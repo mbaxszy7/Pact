@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/mbaxszy7/Pact/compare/v0.1.0...v0.1.1) (2026-10-17)
+
+
+### Bug Fixes
+
+* **ci:** focus release downloads and retry failed jobs once ([#14](https://github.com/mbaxszy7/Pact/issues/14)) ([49daea3](https://github.com/mbaxszy7/Pact/commit/49daea3e86c5b61b22a73f2885a78ed0ec8898ca))
+
 ## 0.1.0 (2026-10-17)
 
 
