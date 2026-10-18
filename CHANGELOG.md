@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/mbaxszy7/Pact/compare/v0.1.2...v0.2.0) (2026-10-18)
+
+
+### Features
+
+* **windows:** validate and deliver native ARM64 builds ([#18](https://github.com/mbaxszy7/Pact/issues/18)) ([06cdccc](https://github.com/mbaxszy7/Pact/commit/06cdcccc018614ecc6c5fc8ffc230269d83677aa))
+
 ## [0.1.2](https://github.com/mbaxszy7/Pact/compare/v0.1.1...v0.1.2) (2026-10-17)
 
 
