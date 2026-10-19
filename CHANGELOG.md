@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.4.0](https://github.com/mbaxszy7/Pact/compare/v0.3.0...v0.4.0) (2026-10-19)
+
+
+### Features
+
+* **desktop:** add GitHub release checks and version settings ([#22](https://github.com/mbaxszy7/Pact/issues/22)) ([97a4872](https://github.com/mbaxszy7/Pact/commit/97a487223b9f340a1b7cbb711072d33a5056041e))
+
+## [0.3.0](https://github.com/mbaxszy7/Pact/compare/v0.2.0...v0.3.0) (2026-10-18)
+
+
+### Features
+
+* **desktop:** add native speed controls and queued steering ([#20](https://github.com/mbaxszy7/Pact/issues/20)) ([7006720](https://github.com/mbaxszy7/Pact/commit/7006720a10a43c94fabaaec8f0cc2e3a1d552734))
+
 ## [0.2.0](https://github.com/mbaxszy7/Pact/compare/v0.1.2...v0.2.0) (2026-10-18)
 
 
