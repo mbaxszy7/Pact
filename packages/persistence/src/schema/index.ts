@@ -825,6 +825,41 @@ export const agentRunActivities = sqliteTable(
   ],
 )
 
+export const sessionCheckpoints = sqliteTable(
+  'session_checkpoints',
+  {
+    id: text('id').primaryKey(),
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    projectId: text('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'restrict' }),
+    runId: text('run_id').references(() => agentRuns.id, { onDelete: 'set null' }),
+    sequence: integer('sequence').notNull(),
+    kind: text('kind', {
+      enum: ['task_baseline', 'turn_settled', 'protective_restore'],
+    }).notNull(),
+    refName: text('ref_name').notNull(),
+    commitOid: text('commit_oid').notNull(),
+    treeOid: text('tree_oid').notNull(),
+    headCommitOid: text('head_commit_oid'),
+    pinned: integer('pinned', { mode: 'boolean' }).notNull().default(false),
+    sourceCheckpointId: text('source_checkpoint_id'),
+    rootDevice: text('root_device'),
+    rootInode: text('root_inode'),
+    skippedPathsJson: text('skipped_paths_json').notNull().default('[]'),
+    incomplete: integer('incomplete', { mode: 'boolean' }).notNull().default(false),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('session_checkpoints_session_sequence_unique').on(table.sessionId, table.sequence),
+    uniqueIndex('session_checkpoints_project_ref_unique').on(table.projectId, table.refName),
+    index('session_checkpoints_project_tree_idx').on(table.projectId, table.treeOid),
+    index('session_checkpoints_session_created_idx').on(table.sessionId, table.createdAt, table.id),
+  ],
+)
+
 export const workspaceChangeSets = sqliteTable(
   'workspace_change_sets',
   {
@@ -840,9 +875,16 @@ export const workspaceChangeSets = sqliteTable(
       .references(() => projects.id, { onDelete: 'restrict' }),
     agentId: text('agent_id', { enum: ['claude', 'codex', 'agy'] }).notNull(),
     root: text('root').notNull(),
-    rootDevice: text('root_device').notNull(),
-    rootInode: text('root_inode').notNull(),
-    stagingRoot: text('staging_root').notNull(),
+    rootDevice: text('root_device'),
+    rootInode: text('root_inode'),
+    preCheckpointId: text('pre_checkpoint_id').references(() => sessionCheckpoints.id, {
+      onDelete: 'set null',
+    }),
+    postCheckpointId: text('post_checkpoint_id').references(() => sessionCheckpoints.id, {
+      onDelete: 'set null',
+    }),
+    preTreeOid: text('pre_tree_oid'),
+    postTreeOid: text('post_tree_oid'),
     state: text('state', {
       enum: ['recording', 'ready', 'mixed', 'undone', 'recovery_required'],
     })
@@ -860,6 +902,9 @@ export const workspaceChangeSets = sqliteTable(
   },
   (table) => [
     index('workspace_change_sets_root_state_idx').on(table.root, table.state),
+    index('workspace_change_sets_session_created_idx').on(table.sessionId, table.createdAt),
+    index('workspace_change_sets_project_pre_tree_idx').on(table.projectId, table.preTreeOid),
+    index('workspace_change_sets_project_post_tree_idx').on(table.projectId, table.postTreeOid),
     index('workspace_change_sets_reconcile_id_idx')
       .on(table.id)
       .where(
@@ -868,76 +913,67 @@ export const workspaceChangeSets = sqliteTable(
   ],
 )
 
-export const workspaceBlobs = sqliteTable(
-  'workspace_blobs',
-  {
-    hash: text('hash').primaryKey(),
-    bytes: integer('bytes').notNull(),
-    createdAt: text('created_at').notNull(),
-  },
-  (table) => [index('workspace_blobs_bytes_idx').on(table.bytes)],
-)
-
 export const workspaceFileChanges = sqliteTable(
   'workspace_file_changes',
   {
     changeSetId: text('change_set_id')
       .notNull()
-      .references(() => workspaceChangeSets.id, { onDelete: 'restrict' }),
+      .references(() => workspaceChangeSets.id, { onDelete: 'cascade' }),
     path: text('path').notNull(),
     previousPath: text('previous_path'),
     kind: text('kind', { enum: ['added', 'modified', 'deleted', 'renamed'] }).notNull(),
-    beforeHash: text('before_hash').references(() => workspaceBlobs.hash, {
-      onDelete: 'restrict',
-    }),
+    beforeBlobOid: text('before_blob_oid'),
+    beforeSha256: text('before_sha256'),
     beforeBytes: integer('before_bytes').notNull(),
     beforeMode: integer('before_mode').notNull(),
-    afterHash: text('after_hash').references(() => workspaceBlobs.hash, {
-      onDelete: 'restrict',
-    }),
+    afterBlobOid: text('after_blob_oid'),
+    afterSha256: text('after_sha256'),
     afterBytes: integer('after_bytes').notNull(),
     afterMode: integer('after_mode').notNull(),
     additions: integer('additions'),
     deletions: integer('deletions'),
-    hidden: integer('hidden', { mode: 'boolean' }).notNull(),
+    hidden: integer('hidden', { mode: 'boolean' }).notNull().default(false),
+    undone: integer('undone', { mode: 'boolean' }).notNull().default(false),
     reason: text('reason'),
-    nativeEvidenceJson: text('native_evidence_json'),
   },
   (table) => [primaryKey({ columns: [table.changeSetId, table.path] })],
 )
 
-export const workspaceChangeIntents = sqliteTable(
-  'workspace_change_intents',
+export const workspaceRestoreOps = sqliteTable(
+  'workspace_restore_ops',
   {
     id: text('id').primaryKey(),
-    changeSetId: text('change_set_id')
+    projectId: text('project_id')
       .notNull()
-      .references(() => workspaceChangeSets.id, { onDelete: 'restrict' }),
-    kind: text('kind', { enum: ['write', 'delete', 'move', 'undo'] }).notNull(),
-    payloadJson: text('payload_json').notNull(),
-    payloadBytes: integer('payload_bytes').notNull(),
-    retainedBytes: integer('retained_bytes').notNull().default(0),
-    status: text('status', { enum: ['pending', 'applied', 'recovery_required'] })
+      .references(() => projects.id, { onDelete: 'restrict' }),
+    sessionId: text('session_id')
       .notNull()
-      .default('pending'),
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    changeSetId: text('change_set_id').references(() => workspaceChangeSets.id, {
+      onDelete: 'set null',
+    }),
+    kind: text('kind', { enum: ['undo', 'checkpoint_restore'] }).notNull(),
+    status: text('status', { enum: ['applying', 'recovery_required', 'completed'] })
+      .notNull()
+      .default('applying'),
+    root: text('root').notNull(),
+    rootDevice: text('root_device'),
+    rootInode: text('root_inode'),
+    protectiveCheckpointId: text('protective_checkpoint_id').references(
+      () => sessionCheckpoints.id,
+      { onDelete: 'set null' },
+    ),
+    targetCheckpointId: text('target_checkpoint_id').references(() => sessionCheckpoints.id, {
+      onDelete: 'set null',
+    }),
+    targetsJson: text('targets_json').notNull().default('[]'),
+    reason: text('reason'),
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),
-    reconciledAt: text('reconciled_at'),
   },
   (table) => [
-    index('workspace_change_intents_set_id_idx').on(table.changeSetId, table.id),
-    index('workspace_change_intents_unreconciled_id_idx')
-      .on(table.id)
-      .where(sql`${table.reconciledAt} IS NULL`),
-    index('workspace_change_intents_unfinished_id_idx')
-      .on(table.id)
-      .where(sql`${table.status} <> 'applied'`),
-    index('workspace_change_intents_bytes_idx').on(table.payloadBytes, table.retainedBytes),
-    index('workspace_change_intents_applied_undo_set_idx')
-      .on(table.changeSetId)
-      .where(
-        sql`${table.kind} = 'undo' AND ${table.status} = 'applied' AND ${table.reconciledAt} IS NULL`,
-      ),
+    index('workspace_restore_ops_root_status_idx').on(table.root, table.status),
+    index('workspace_restore_ops_status_idx').on(table.status),
   ],
 )
 
@@ -2383,10 +2419,9 @@ export const schema = {
   conversationBodyParts,
   anchoredComments,
   agentRuns,
+  sessionCheckpoints,
   workspaceChangeSets,
-  workspaceBlobs,
   workspaceFileChanges,
-  workspaceChangeIntents,
   agentRunActivities,
   nativeAgentContexts,
   nativeRebuildOperations,

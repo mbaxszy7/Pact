@@ -32,10 +32,8 @@ import type {
   SessionPageInput,
   SessionPageScope,
   SessionPageCursor,
-  SessionGroup,
   SessionGroupPage,
   SessionGroupPageInput,
-  SessionGroupPageCursor,
   SessionGroupDetail,
   SessionGroupDetailInput,
   SessionMembership,
@@ -61,8 +59,6 @@ import {
   resolveActiveAgentPair,
   SESSION_CATALOG_PAGE_BYTES,
   SESSION_CATALOG_PAGE_ITEMS,
-  SESSION_GROUP_PAGE_BYTES,
-  SESSION_GROUP_PAGE_ITEMS,
   SIDE_CHAT_LIST_PAGE_BYTES,
   SIDE_CHAT_LIST_PAGE_ITEMS,
   sideChatAnchorSchema,
@@ -71,6 +67,13 @@ import {
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
+import {
+  liveProjects,
+  liveRootSessions,
+  liveSessions,
+  liveSideChatsOf,
+  sidebarVisibleSessions,
+} from './live-predicates.js'
 import {
   refreshNativeSessionMetadata,
   updateSessionNativeMetadata,
@@ -102,7 +105,30 @@ import {
   projectSessionTitle,
   type LatestRunActivity,
 } from './session-projection.js'
+import {
+  bumpCatalogRevision,
+  createSessionGroup as createSessionGroupQuery,
+  dissolveIfSidebarEmpty,
+  dissolveSessionGroup as dissolveSessionGroupQuery,
+  locateSessionNavigation as locateSessionNavigationQuery,
+  moveSessionGroup as moveSessionGroupQuery,
+  navigationCursor,
+  readCatalogRevision,
+  readGroupRevision,
+  readSessionCreationState as readSessionCreationStateQuery,
+  readSessionGroup as readSessionGroupQuery,
+  readSessionGroups as readSessionGroupsQuery,
+  readSessionMembership as readSessionMembershipQuery,
+  sameScope,
+  setSessionGroup as setSessionGroupQuery,
+  shiftMembers,
+  StaleSessionGroupError,
+  type SessionGroupHost,
+  updateSessionGroup as updateSessionGroupQuery,
+} from './session-repository/session-group-queries.js'
 import { trimToSurrogateSafePrefix } from './side-chat-persistence.js'
+
+export { StaleSessionGroupError }
 import {
   assertArchiveCommit,
   assertProjectAvailable,
@@ -112,7 +138,6 @@ import {
 type SessionRow = typeof sessions.$inferSelect
 type SettingsRevisionRow = typeof sessionSettingsRevisions.$inferSelect
 type SettingsRevisionValues = typeof sessionSettingsRevisions.$inferInsert
-type SessionGroupRow = typeof sessionGroups.$inferSelect
 type DrizzleTransaction = Parameters<Parameters<PactDrizzleDatabase['transaction']>[0]>[0]
 
 type NavigationAnchor = {
@@ -121,55 +146,6 @@ type NavigationAnchor = {
   groupPosition?: number | undefined
 }
 type NavigationEntry = { session: CollaborationSession; groupPosition: number | null }
-
-const sidebarVisible = and(
-  isNull(sessions.archivedAt),
-  sql`${sessions.status} <> 'archived'`,
-  eq(sessions.sidebarHidden, false),
-  isNull(sessions.parentSessionId),
-)
-
-function navigationCursor(
-  projectId: string,
-  scope: SessionPageScope,
-  revision: number,
-  direction: SessionPageCursor['direction'],
-  entry: NavigationEntry,
-): SessionPageCursor {
-  return {
-    projectId,
-    scope,
-    revision,
-    direction,
-    id: entry.session.id,
-    createdAt: entry.session.createdAt,
-    groupPosition: entry.groupPosition ?? undefined,
-  }
-}
-
-function toSessionGroup(row: SessionGroupRow): SessionGroup {
-  return {
-    id: row.id,
-    projectId: row.projectId,
-    name: row.name,
-    color: row.color,
-    creationOrdinal: row.creationOrdinal,
-    position: row.position,
-    collapsed: row.collapsed,
-    createdAt: row.createdAt,
-    updatedAt: row.updatedAt,
-  }
-}
-
-function sameScope(left: SessionPageScope, right: SessionPageScope): boolean {
-  if (left.kind !== right.kind) return false
-  if (left.kind === 'ungrouped') return true
-  return right.kind === 'group' && left.groupId === right.groupId
-}
-
-function scopeOf(groupId: string | null): SessionPageScope {
-  return groupId ? { kind: 'group', groupId } : { kind: 'ungrouped' }
-}
 
 function nativeMenuText(value: string): string {
   // Native menu labels must not retain control characters from user-owned titles.
@@ -191,12 +167,6 @@ export interface NewSessionRecord {
 export class StaleCatalogCursorError extends Error {
   constructor() {
     super('The Session Catalog changed while loading. Restart from its first page.')
-  }
-}
-
-export class StaleSessionGroupError extends Error {
-  constructor() {
-    super('Session groups changed while this operation was being saved. Reload and retry.')
   }
 }
 
@@ -398,14 +368,7 @@ export class SessionRepository {
       })
       .from(sessions)
       .innerJoin(projects, eq(projects.id, sessions.projectId))
-      .where(
-        and(
-          eq(sessions.id, sessionId),
-          isNull(sessions.archivedAt),
-          sql`${sessions.status} <> 'archived'`,
-          isNull(projects.archivedAt),
-        ),
-      )
+      .where(and(eq(sessions.id, sessionId), liveSessions(), liveProjects()))
       .get()
     if (!row) return undefined
     const title = projectSessionTitle(
@@ -440,7 +403,7 @@ export class SessionRepository {
         const resolvedSideChat = this.find(sessionId)
         const result: SessionCatalogChange = {
           ...this.change(meta.parentSessionId),
-          groupRevision: SessionRepository.readGroupRevision(transaction, row.projectId).revision,
+          groupRevision: readGroupRevision(transaction, row.projectId).revision,
           ...(resolvedSideChat ? { resolvedSideChat } : {}),
         }
         if (SessionRepository.responseBytes(result) > SESSION_CATALOG_PAGE_BYTES) {
@@ -450,7 +413,7 @@ export class SessionRepository {
       }
       return {
         ...this.change(sessionId),
-        groupRevision: SessionRepository.readGroupRevision(transaction, row.projectId).revision,
+        groupRevision: readGroupRevision(transaction, row.projectId).revision,
       }
     })
   }
@@ -579,15 +542,7 @@ export class SessionRepository {
           ),
         )
         .leftJoin(agentRuns, eq(agentRuns.id, latestRunId))
-        .where(
-          and(
-            eq(sessions.projectId, projectId),
-            isNull(sessions.archivedAt),
-            sql`${sessions.status} <> 'archived'`,
-            isNull(sessions.parentSessionId),
-            after,
-          ),
-        )
+        .where(and(eq(sessions.projectId, projectId), liveRootSessions(), after))
         .orderBy(desc(sessions.createdAt), desc(sessions.id))
         .limit(SESSION_CATALOG_PAGE_ITEMS + 1)
         .all()
@@ -647,11 +602,7 @@ export class SessionRepository {
       if (!parent) throw new Error('Session does not exist.')
       if (parent.parentSessionId) throw new Error('Side chats cannot contain nested side chats.')
 
-      const scopeFilter = and(
-        eq(sessions.parentSessionId, input.parentSessionId),
-        isNull(sessions.archivedAt),
-        sql`${sessions.status} <> 'archived'`,
-      )
+      const scopeFilter = and(liveSideChatsOf(input.parentSessionId))
       const counts = transaction
         .select({
           activeCount: sql<number>`coalesce(sum(CASE WHEN (${sessions.needsAttention} = 1 OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.session_id = "sessions"."id" AND r.fork_source_run_id IS NULL AND r.control_disposition <> 'abandoned' AND r.status IN ('starting', 'running', 'recovering') LIMIT 1)) THEN 1 ELSE 0 END), 0)`,
@@ -827,12 +778,8 @@ export class SessionRepository {
 
   readSessionPage(input: SessionPageInput): SessionPage {
     return this.database.transaction((transaction) => {
-      const revision = SessionRepository.readCatalogRevision(transaction)
-      const { revision: groupRevision } = SessionRepository.readGroupRevision(
-        transaction,
-        input.projectId,
-        'visible',
-      )
+      const revision = readCatalogRevision(transaction)
+      const { revision: groupRevision } = readGroupRevision(transaction, input.projectId, 'visible')
       if (input.scope.kind === 'group') {
         const group = transaction
           .select({ id: sessionGroups.id })
@@ -955,7 +902,7 @@ export class SessionRepository {
               and(
                 eq(sessionGroupMembers.groupId, scope.groupId),
                 eq(sessionGroupMembers.projectId, projectId),
-                sidebarVisible,
+                sidebarVisibleSessions(),
                 groupPosition === undefined
                   ? undefined
                   : forward
@@ -1011,7 +958,7 @@ export class SessionRepository {
           .where(
             and(
               eq(sessions.projectId, projectId),
-              sidebarVisible,
+              sidebarVisibleSessions(),
               sql`NOT EXISTS (SELECT 1 FROM session_group_members m WHERE m.session_id = ${sessions.id})`,
               timestampBoundary,
             ),
@@ -1042,882 +989,52 @@ export class SessionRepository {
     })
   }
 
+  private groupHost(): SessionGroupHost {
+    return {
+      database: this.database,
+      find: (sessionId) => this.find(sessionId),
+      readNavigationWindow: (...args) => SessionRepository.readNavigationWindow(...args),
+    }
+  }
+
   readSessionGroups(input: SessionGroupPageInput): SessionGroupPage {
-    return this.database.transaction((transaction) => {
-      const { revision } = SessionRepository.readGroupRevision(
-        transaction,
-        input.projectId,
-        'visible',
-      )
-      const direction = input.cursor?.direction ?? 'older'
-      if (
-        input.cursor &&
-        (input.cursor.projectId !== input.projectId || input.cursor.revision !== revision)
-      ) {
-        throw new StaleSessionGroupError()
-      }
-      if (input.aroundGroupId) {
-        const target = transaction
-          .select()
-          .from(sessionGroups)
-          .where(
-            and(
-              eq(sessionGroups.projectId, input.projectId),
-              eq(sessionGroups.id, input.aroundGroupId),
-            ),
-          )
-          .get()
-        if (!target) throw new Error('This Session group no longer exists.')
-        const project = eq(sessionGroups.projectId, input.projectId)
-        const before = transaction
-          .select()
-          .from(sessionGroups)
-          .where(and(project, lt(sessionGroups.position, target.position)))
-          .orderBy(desc(sessionGroups.position))
-          .limit(10)
-          .all()
-        const after = transaction
-          .select()
-          .from(sessionGroups)
-          .where(and(project, gt(sessionGroups.position, target.position)))
-          .orderBy(asc(sessionGroups.position))
-          .limit(11)
-          .all()
-        const groups = [...before.slice(0, 9).toReversed(), target, ...after.slice(0, 10)].map(
-          toSessionGroup,
-        )
-        const cursor = (
-          group: SessionGroup,
-          cursorDirection: 'older' | 'newer',
-        ): SessionGroupPageCursor => ({
-          projectId: input.projectId,
-          revision,
-          direction: cursorDirection,
-          position: group.position,
-          id: group.id,
-        })
-        return {
-          kind: 'groups',
-          projectId: input.projectId,
-          revision,
-          groups,
-          previousCursor: before.length > 9 ? cursor(groups[0]!, 'newer') : undefined,
-          nextCursor: after.length > 10 ? cursor(groups.at(-1)!, 'older') : undefined,
-        }
-      }
-      const after = input.cursor
-        ? direction === 'older'
-          ? or(
-              gt(sessionGroups.position, input.cursor.position),
-              and(
-                eq(sessionGroups.position, input.cursor.position),
-                gt(sessionGroups.id, input.cursor.id),
-              ),
-            )
-          : or(
-              lt(sessionGroups.position, input.cursor.position),
-              and(
-                eq(sessionGroups.position, input.cursor.position),
-                lt(sessionGroups.id, input.cursor.id),
-              ),
-            )
-        : undefined
-      const rows = transaction
-        .select()
-        .from(sessionGroups)
-        .where(and(eq(sessionGroups.projectId, input.projectId), after))
-        .orderBy(
-          direction === 'older' ? asc(sessionGroups.position) : desc(sessionGroups.position),
-          direction === 'older' ? asc(sessionGroups.id) : desc(sessionGroups.id),
-        )
-        .limit(SESSION_GROUP_PAGE_ITEMS + 1)
-        .all()
-      const groups = rows.slice(0, SESSION_GROUP_PAGE_ITEMS).map(toSessionGroup)
-      if (direction === 'newer') groups.reverse()
-      if (Buffer.byteLength(JSON.stringify(groups), 'utf8') > SESSION_GROUP_PAGE_BYTES) {
-        throw new Error('Session group page exceeded its byte budget.')
-      }
-      const hasMore = rows.length > groups.length
-      const last = groups.at(-1)
-      const first = groups[0]
-      const nextCursor: SessionGroupPageCursor | undefined =
-        (direction === 'older' ? hasMore : Boolean(input.cursor)) && last
-          ? {
-              projectId: input.projectId,
-              revision,
-              direction: 'older',
-              position: last.position,
-              id: last.id,
-            }
-          : undefined
-      const previousCursor: SessionGroupPageCursor | undefined =
-        (direction === 'newer' ? hasMore : Boolean(input.cursor)) && first
-          ? {
-              projectId: input.projectId,
-              revision,
-              direction: 'newer',
-              position: first.position,
-              id: first.id,
-            }
-          : undefined
-      return {
-        kind: 'groups',
-        projectId: input.projectId,
-        revision,
-        groups,
-        ...(nextCursor ? { nextCursor } : {}),
-        ...(previousCursor ? { previousCursor } : {}),
-      }
-    })
+    return readSessionGroupsQuery(this.database, input)
   }
 
   readSessionGroup(input: SessionGroupDetailInput): SessionGroupDetail {
-    return this.database.transaction((transaction) => {
-      const { revision } = SessionRepository.readGroupRevision(transaction, input.projectId)
-      const row = transaction
-        .select()
-        .from(sessionGroups)
-        .where(
-          and(eq(sessionGroups.projectId, input.projectId), eq(sessionGroups.id, input.groupId)),
-        )
-        .get()
-      if (!row) return { exists: false, revision }
-      const previous = transaction
-        .select({ id: sessionGroups.id })
-        .from(sessionGroups)
-        .where(
-          and(
-            eq(sessionGroups.projectId, input.projectId),
-            or(
-              lt(sessionGroups.position, row.position),
-              and(eq(sessionGroups.position, row.position), lt(sessionGroups.id, row.id)),
-            ),
-          ),
-        )
-        .orderBy(desc(sessionGroups.position), desc(sessionGroups.id))
-        .limit(1)
-        .get()
-      const next = transaction
-        .select({ id: sessionGroups.id })
-        .from(sessionGroups)
-        .where(
-          and(
-            eq(sessionGroups.projectId, input.projectId),
-            or(
-              gt(sessionGroups.position, row.position),
-              and(eq(sessionGroups.position, row.position), gt(sessionGroups.id, row.id)),
-            ),
-          ),
-        )
-        .orderBy(asc(sessionGroups.position), asc(sessionGroups.id))
-        .limit(1)
-        .get()
-      return {
-        exists: true,
-        group: toSessionGroup(row),
-        revision,
-        ...(previous ? { previousGroupId: previous.id } : {}),
-        ...(next ? { nextGroupId: next.id } : {}),
-      }
-    })
+    return readSessionGroupQuery(this.database, input)
   }
 
   readSessionMembership(input: SessionMembershipInput): SessionMembership {
-    return this.database.transaction((transaction) => {
-      const { revision } = SessionRepository.readGroupRevision(transaction, input.projectId)
-      return SessionRepository.readMembership(transaction, input, revision)
-    })
+    return readSessionMembershipQuery(this.database, input)
   }
 
   locateSessionNavigation(input: LocateSessionNavigationInput): LocatedSessionNavigation {
-    return this.database.transaction((transaction) => {
-      const { revision } = SessionRepository.readGroupRevision(
-        transaction,
-        input.projectId,
-        'visible',
-      )
-      const catalogRevision = SessionRepository.readCatalogRevision(transaction)
-      const membership = SessionRepository.readMembership(transaction, input, revision)
-      if (!membership.exists || membership.archived) {
-        return {
-          membership,
-          catalogRevision,
-          sessions: [],
-          groups: [],
-          hasGroups: false,
-        }
-      }
-      if (!membership.createdAt) throw new Error('The Session is unavailable for navigation.')
-      const scope = scopeOf(membership.groupId)
-      const anchor = {
-        id: input.sessionId,
-        createdAt: membership.createdAt,
-        groupPosition: membership.groupPosition,
-      }
-      const olderRows = SessionRepository.readNavigationWindow(
-        transaction,
-        input.projectId,
-        scope,
-        'older',
-        4,
-        anchor,
-        true,
-      )
-      const newerRows = SessionRepository.readNavigationWindow(
-        transaction,
-        input.projectId,
-        scope,
-        'newer',
-        3,
-        anchor,
-      )
-      const window = [...newerRows.slice(0, 2).toReversed(), ...olderRows.slice(0, 3)]
-      const groupPage = membership.groupId
-        ? this.readSessionGroups({ projectId: input.projectId, aroundGroupId: membership.groupId })
-        : undefined
-      const hasGroups = Boolean(
-        groupPage ||
-        transaction
-          .select({ id: sessionGroups.id })
-          .from(sessionGroups)
-          .where(eq(sessionGroups.projectId, input.projectId))
-          .limit(1)
-          .get(),
-      )
-      const lastSession = window.at(-1)
-      const firstSession = window[0]
-      const result: LocatedSessionNavigation = {
-        membership,
-        catalogRevision,
-        sessions: window.map((entry) => entry.session),
-        groups: groupPage?.groups ?? [],
-        hasGroups,
-        ...(lastSession && olderRows.length > 3
-          ? {
-              nextCursor: navigationCursor(
-                input.projectId,
-                scope,
-                catalogRevision,
-                'older',
-                lastSession,
-              ),
-            }
-          : {}),
-        ...(firstSession && newerRows.length > 2
-          ? {
-              previousCursor: navigationCursor(
-                input.projectId,
-                scope,
-                catalogRevision,
-                'newer',
-                firstSession,
-              ),
-            }
-          : {}),
-        nextGroupCursor: groupPage?.nextCursor,
-        previousGroupCursor: groupPage?.previousCursor,
-      }
-      if (Buffer.byteLength(JSON.stringify(result), 'utf8') > SESSION_CATALOG_PAGE_BYTES) {
-        throw new Error('Session navigation exceeds its byte budget.')
-      }
-      return result
-    })
+    return locateSessionNavigationQuery(this.groupHost(), input)
   }
 
   readSessionCreationState(input: SessionCreationStateInput): SessionCreationState {
-    return this.database.transaction((transaction) => {
-      const { revision } = SessionRepository.readGroupRevision(transaction, input.projectId)
-      const catalogRevision = SessionRepository.readCatalogRevision(transaction)
-      const row = transaction
-        .select({ id: sessions.id })
-        .from(sessions)
-        .where(and(eq(sessions.id, input.sessionId), eq(sessions.projectId, input.projectId)))
-        .get()
-      if (!row) return { state: 'absent', revision, catalogRevision }
-      const session = this.find(input.sessionId)
-      if (!session) return { state: 'absent', revision, catalogRevision }
-      return {
-        state: 'present',
-        session,
-        groupId: session.groupId ?? null,
-        revision,
-        catalogRevision,
-      }
-    })
+    return readSessionCreationStateQuery(this.groupHost(), input)
   }
 
   createSessionGroup(input: CreateSessionGroupInput): SessionGroupMutation {
-    const result = this.database.transaction((transaction) => {
-      assertProjectAvailable(transaction, input.projectId)
-      const project = SessionRepository.readGroupRevision(transaction, input.projectId)
-      if (project.revision !== input.expectedRevision) throw new StaleSessionGroupError()
-      if (
-        transaction
-          .select({ id: sessionGroups.id })
-          .from(sessionGroups)
-          .where(eq(sessionGroups.id, input.groupId))
-          .get()
-      ) {
-        throw new Error('This Session group already exists.')
-      }
-      if (input.sessionId) {
-        const session = transaction
-          .select({
-            projectId: sessions.projectId,
-            parentSessionId: sessions.parentSessionId,
-            archivedAt: sessions.archivedAt,
-            status: sessions.status,
-          })
-          .from(sessions)
-          .where(eq(sessions.id, input.sessionId))
-          .get()
-        if (
-          !session ||
-          session.parentSessionId !== null ||
-          session.projectId !== input.projectId ||
-          session.archivedAt ||
-          session.status === 'archived'
-        ) {
-          throw new Error('The Session no longer belongs to this Project.')
-        }
-        const membership = transaction
-          .select({ groupId: sessionGroupMembers.groupId })
-          .from(sessionGroupMembers)
-          .where(eq(sessionGroupMembers.sessionId, input.sessionId))
-          .get()
-        if (membership)
-          throw new Error('Move the Session out of its group before creating a group with it.')
-      }
-      const maxPosition =
-        transaction
-          .select({ value: sql<number>`coalesce(max(${sessionGroups.position}), -1)` })
-          .from(sessionGroups)
-          .where(eq(sessionGroups.projectId, input.projectId))
-          .get()?.value ?? -1
-      const createdAt = new Date().toISOString()
-      transaction
-        .insert(sessionGroups)
-        .values({
-          id: input.groupId,
-          projectId: input.projectId,
-          creationOrdinal: project.nextOrdinal,
-          name: input.name,
-          color: input.color,
-          position: maxPosition + 1,
-          collapsed: false,
-          createdAt,
-          updatedAt: createdAt,
-        })
-        .run()
-      const revision = project.revision + 1
-      transaction
-        .update(projects)
-        .set({
-          sessionGroupRevision: revision,
-          nextSessionGroupOrdinal: project.nextOrdinal + 1,
-        })
-        .where(eq(projects.id, input.projectId))
-        .run()
-      if (input.sessionId) {
-        transaction
-          .insert(sessionGroupMembers)
-          .values({
-            sessionId: input.sessionId,
-            projectId: input.projectId,
-            groupId: input.groupId,
-          })
-          .run()
-        SessionRepository.bumpCatalogRevision(transaction)
-      }
-      const group = transaction
-        .select()
-        .from(sessionGroups)
-        .where(eq(sessionGroups.id, input.groupId))
-        .get()
-      if (!group) throw new Error('The Session group could not be saved.')
-      return { group: toSessionGroup(group), revision }
-    })
-    return {
-      kind: 'group-change',
-      revision: result.revision,
-      group: result.group,
-      ...(input.sessionId
-        ? {
-            session: this.find(input.sessionId),
-            sourceScope: scopeOf(null),
-            targetScope: { kind: 'group', groupId: input.groupId } as const,
-          }
-        : {}),
-    }
+    return createSessionGroupQuery(this.groupHost(), input)
   }
 
   updateSessionGroup(input: UpdateSessionGroupInput): SessionGroupMutation {
-    return this.database.transaction((transaction) => {
-      assertProjectAvailable(transaction, input.projectId)
-      const project = SessionRepository.readGroupRevision(transaction, input.projectId)
-      if (project.revision !== input.expectedRevision) throw new StaleSessionGroupError()
-      const row = transaction
-        .select()
-        .from(sessionGroups)
-        .where(
-          and(eq(sessionGroups.projectId, input.projectId), eq(sessionGroups.id, input.groupId)),
-        )
-        .get()
-      if (!row) throw new Error('This Session group no longer exists.')
-      const updatedAt = new Date().toISOString()
-      transaction
-        .update(sessionGroups)
-        .set({
-          ...(input.name !== undefined ? { name: input.name } : {}),
-          ...(input.color !== undefined ? { color: input.color } : {}),
-          ...(input.collapsed !== undefined ? { collapsed: input.collapsed } : {}),
-          updatedAt,
-        })
-        .where(eq(sessionGroups.id, input.groupId))
-        .run()
-      const revision = project.revision + 1
-      transaction
-        .update(projects)
-        .set({ sessionGroupRevision: revision })
-        .where(eq(projects.id, input.projectId))
-        .run()
-      const group = transaction
-        .select()
-        .from(sessionGroups)
-        .where(eq(sessionGroups.id, input.groupId))
-        .get()
-      if (!group) throw new Error('This Session group no longer exists.')
-      return { kind: 'group-change' as const, revision, group: toSessionGroup(group) }
-    })
+    return updateSessionGroupQuery(this.database, input)
   }
 
   moveSessionGroup(input: MoveSessionGroupInput): SessionGroupMutation {
-    return this.database.transaction((transaction) => {
-      assertProjectAvailable(transaction, input.projectId)
-      const project = SessionRepository.readGroupRevision(transaction, input.projectId)
-      if (project.revision !== input.expectedRevision) throw new StaleSessionGroupError()
-      const moving = transaction
-        .select()
-        .from(sessionGroups)
-        .where(
-          and(eq(sessionGroups.projectId, input.projectId), eq(sessionGroups.id, input.groupId)),
-        )
-        .get()
-      if (!moving) throw new Error('This Session group no longer exists.')
-      const target = transaction
-        .select({ position: sessionGroups.position })
-        .from(sessionGroups)
-        .where(
-          and(
-            eq(sessionGroups.projectId, input.projectId),
-            input.direction
-              ? eq(sessionGroups.position, moving.position + (input.direction === 'up' ? -1 : 1))
-              : eq(sessionGroups.id, input.targetGroupId!),
-          ),
-        )
-        .get()
-      if (!target && !input.direction) throw new Error('The target Session group no longer exists.')
-      const position =
-        !target || target.position === moving.position
-          ? moving.position
-          : input.direction
-            ? target.position
-            : target.position +
-              (input.placement === 'after' ? 1 : 0) -
-              (moving.position < target.position ? 1 : 0)
-      if (position === moving.position) {
-        return {
-          kind: 'group-change' as const,
-          revision: project.revision,
-          group: toSessionGroup(moving),
-        }
-      }
-      const first = Math.min(position, moving.position)
-      const last = Math.max(position, moving.position)
-      transaction
-        .update(sessionGroups)
-        .set({ position: sql`-1 - ${sessionGroups.position}` })
-        .where(
-          and(
-            eq(sessionGroups.projectId, input.projectId),
-            gte(sessionGroups.position, first),
-            lte(sessionGroups.position, last),
-          ),
-        )
-        .run()
-      const shift = position < moving.position ? 1 : -1
-      transaction
-        .update(sessionGroups)
-        .set({
-          position: sql`case when ${sessionGroups.id} = ${moving.id}
-          then ${position} else -1 - ${sessionGroups.position} + ${shift} end`,
-        })
-        .where(and(eq(sessionGroups.projectId, input.projectId), lt(sessionGroups.position, 0)))
-        .run()
-      const revision = project.revision + 1
-      transaction
-        .update(projects)
-        .set({ sessionGroupRevision: revision })
-        .where(eq(projects.id, input.projectId))
-        .run()
-      const group = transaction
-        .select()
-        .from(sessionGroups)
-        .where(eq(sessionGroups.id, input.groupId))
-        .get()
-      if (!group) throw new Error('This Session group no longer exists.')
-      return { kind: 'group-change' as const, revision, group: toSessionGroup(group) }
-    })
+    return moveSessionGroupQuery(this.database, input)
   }
 
   dissolveSessionGroup(input: DissolveSessionGroupInput): SessionGroupMutation {
-    return this.database.transaction((transaction) => {
-      assertProjectAvailable(transaction, input.projectId)
-      const project = SessionRepository.readGroupRevision(transaction, input.projectId)
-      if (project.revision !== input.expectedRevision) throw new StaleSessionGroupError()
-      SessionRepository.deleteGroupAndCompact(transaction, input.projectId, input.groupId)
-      const revision = project.revision + 1
-      transaction
-        .update(projects)
-        .set({ sessionGroupRevision: revision })
-        .where(eq(projects.id, input.projectId))
-        .run()
-      SessionRepository.bumpCatalogRevision(transaction)
-      return {
-        kind: 'group-change' as const,
-        revision,
-        dissolvedGroupId: input.groupId,
-        sourceScope: { kind: 'group', groupId: input.groupId } as const,
-        targetScope: { kind: 'ungrouped' } as const,
-      }
-    })
+    return dissolveSessionGroupQuery(this.database, input)
   }
 
   setSessionGroup(input: SetSessionGroupInput): SessionGroupMutation {
-    const result = this.database.transaction((transaction) => {
-      assertProjectAvailable(transaction, input.projectId)
-      const project = SessionRepository.readGroupRevision(transaction, input.projectId)
-      if (project.revision !== input.expectedRevision) throw new StaleSessionGroupError()
-      const session = transaction
-        .select({
-          projectId: sessions.projectId,
-          parentSessionId: sessions.parentSessionId,
-          archivedAt: sessions.archivedAt,
-          status: sessions.status,
-          sidebarHidden: sessions.sidebarHidden,
-        })
-        .from(sessions)
-        .where(eq(sessions.id, input.sessionId))
-        .get()
-      if (
-        !session ||
-        session.parentSessionId !== null ||
-        session.projectId !== input.projectId ||
-        session.archivedAt ||
-        session.status === 'archived'
-      ) {
-        throw new Error('The Session no longer belongs to this Project.')
-      }
-      if (input.groupId) {
-        const group = transaction
-          .select({ id: sessionGroups.id })
-          .from(sessionGroups)
-          .where(
-            and(eq(sessionGroups.projectId, input.projectId), eq(sessionGroups.id, input.groupId)),
-          )
-          .get()
-        if (!group) throw new Error('The target Session group no longer exists.')
-      }
-      const member = transaction
-        .select({ groupId: sessionGroupMembers.groupId, position: sessionGroupMembers.position })
-        .from(sessionGroupMembers)
-        .where(eq(sessionGroupMembers.sessionId, input.sessionId))
-        .get()
-      const previous = member?.groupId ?? null
-      const sameGroup = previous === input.groupId
-      const placement = input.placement
-      let destination = 0
-      if (placement && placement.kind !== 'first' && input.groupId) {
-        const anchor = transaction
-          .select({ position: sessionGroupMembers.position })
-          .from(sessionGroupMembers)
-          .innerJoin(sessions, eq(sessions.id, sessionGroupMembers.sessionId))
-          .where(
-            and(
-              eq(sessionGroupMembers.groupId, input.groupId),
-              eq(sessionGroupMembers.projectId, input.projectId),
-              eq(sessionGroupMembers.sessionId, placement.sessionId),
-              isNull(sessions.archivedAt),
-              ne(sessions.status, 'archived'),
-            ),
-          )
-          .get()
-        if (!anchor || placement.sessionId === input.sessionId) throw new StaleSessionGroupError()
-        destination = anchor.position + Number(placement.kind === 'after')
-        if (sameGroup && member && member.position < destination) destination--
-      }
-      if (sameGroup && (!placement || member?.position === destination)) {
-        return {
-          revision: project.revision,
-          sourceGroupId: previous,
-          targetGroupId: input.groupId,
-        }
-      }
-
-      if (member) {
-        transaction
-          .delete(sessionGroupMembers)
-          .where(eq(sessionGroupMembers.sessionId, input.sessionId))
-          .run()
-        if (sameGroup && member.position > destination)
-          SessionRepository.shiftMembers(
-            transaction,
-            input.projectId,
-            member.groupId,
-            destination,
-            1,
-            member.position - 1,
-          )
-        else
-          SessionRepository.shiftMembers(
-            transaction,
-            input.projectId,
-            member.groupId,
-            member.position + 1,
-            -1,
-            sameGroup ? destination : undefined,
-          )
-      }
-      if (input.groupId) {
-        if (!sameGroup)
-          SessionRepository.shiftMembers(
-            transaction,
-            input.projectId,
-            input.groupId,
-            destination,
-            1,
-          )
-        transaction
-          .insert(sessionGroupMembers)
-          .values({
-            sessionId: input.sessionId,
-            projectId: input.projectId,
-            groupId: input.groupId,
-            position: destination,
-          })
-          .run()
-        transaction
-          .update(sessionGroups)
-          .set({ collapsed: false })
-          .where(and(eq(sessionGroups.id, input.groupId), eq(sessionGroups.collapsed, true)))
-          .run()
-      }
-      const dissolvedGroupId =
-        previous && !sameGroup && !session.sidebarHidden
-          ? SessionRepository.dissolveIfSidebarEmpty(transaction, input.projectId, previous)
-          : undefined
-      const revision = project.revision + 1
-      transaction
-        .update(projects)
-        .set({ sessionGroupRevision: revision })
-        .where(eq(projects.id, input.projectId))
-        .run()
-      SessionRepository.bumpCatalogRevision(transaction)
-      return {
-        revision,
-        dissolvedGroupId,
-        sourceGroupId: previous,
-        targetGroupId: input.groupId,
-      }
-    })
-    return {
-      kind: 'group-change',
-      revision: result.revision,
-      dissolvedGroupId: result.dissolvedGroupId,
-      session: this.find(input.sessionId),
-      sourceScope: scopeOf(result.sourceGroupId),
-      targetScope: scopeOf(result.targetGroupId),
-    }
-  }
-
-  private static shiftMembers(
-    transaction: DrizzleTransaction,
-    projectId: string,
-    groupId: string,
-    from: number,
-    offset: -1 | 1,
-    to?: number,
-  ): void {
-    const scope = and(
-      eq(sessionGroupMembers.projectId, projectId),
-      eq(sessionGroupMembers.groupId, groupId),
-    )
-    // The negative range lets SQLite enforce uniqueness throughout both updates.
-    transaction
-      .update(sessionGroupMembers)
-      .set({ position: sql`-1 - ${sessionGroupMembers.position}` })
-      .where(
-        and(
-          scope,
-          gte(sessionGroupMembers.position, from),
-          to === undefined ? undefined : lte(sessionGroupMembers.position, to),
-        ),
-      )
-      .run()
-    transaction
-      .update(sessionGroupMembers)
-      .set({ position: sql`-1 - ${sessionGroupMembers.position} + ${offset}` })
-      .where(and(scope, lt(sessionGroupMembers.position, 0)))
-      .run()
-  }
-
-  private static dissolveIfSidebarEmpty(
-    transaction: DrizzleTransaction,
-    projectId: string,
-    groupId: string,
-  ): string | undefined {
-    const visibleMember = transaction
-      .select({ id: sessionGroupMembers.sessionId })
-      .from(sessionGroupMembers)
-      .innerJoin(sessions, eq(sessions.id, sessionGroupMembers.sessionId))
-      .where(
-        and(
-          eq(sessionGroupMembers.groupId, groupId),
-          eq(sessionGroupMembers.projectId, projectId),
-          sidebarVisible,
-        ),
-      )
-      .limit(1)
-      .get()
-    if (visibleMember) return undefined
-    SessionRepository.deleteGroupAndCompact(transaction, projectId, groupId)
-    return groupId
-  }
-
-  private static deleteGroupAndCompact(
-    transaction: DrizzleTransaction,
-    projectId: string,
-    groupId: string,
-  ): void {
-    const row = transaction
-      .select()
-      .from(sessionGroups)
-      .where(and(eq(sessionGroups.projectId, projectId), eq(sessionGroups.id, groupId)))
-      .get()
-    if (!row) throw new Error('This Session group no longer exists.')
-    transaction.delete(sessionGroups).where(eq(sessionGroups.id, groupId)).run()
-    transaction
-      .update(sessionGroups)
-      .set({ position: sql`-1 - ${sessionGroups.position}` })
-      .where(and(eq(sessionGroups.projectId, projectId), gt(sessionGroups.position, row.position)))
-      .run()
-    transaction
-      .update(sessionGroups)
-      .set({ position: sql`-2 - ${sessionGroups.position}` })
-      .where(and(eq(sessionGroups.projectId, projectId), lt(sessionGroups.position, 0)))
-      .run()
-  }
-
-  private static readCatalogRevision(transaction: DrizzleTransaction): number {
-    const row = transaction
-      .select({ revision: sessionCatalogRevisions.revision })
-      .from(sessionCatalogRevisions)
-      .where(eq(sessionCatalogRevisions.id, 1))
-      .get()
-    if (!row) throw new Error('Session Catalog revision is unavailable.')
-    return row.revision
-  }
-
-  private static bumpCatalogRevision(transaction: DrizzleTransaction): void {
-    transaction
-      .update(sessionCatalogRevisions)
-      .set({ revision: sql`${sessionCatalogRevisions.revision} + 1` })
-      .where(eq(sessionCatalogRevisions.id, 1))
-      .run()
-  }
-
-  private static readGroupRevision(
-    transaction: DrizzleTransaction,
-    projectId: string,
-    scope: 'all' | 'visible' = 'all',
-  ): { revision: number; nextOrdinal: number } {
-    const row = transaction
-      .select({
-        revision: projects.sessionGroupRevision,
-        nextOrdinal: projects.nextSessionGroupOrdinal,
-      })
-      .from(projects)
-      .where(
-        and(
-          eq(projects.id, projectId),
-          scope === 'visible' ? isNull(projects.archivedAt) : undefined,
-        ),
-      )
-      .get()
-    if (!row) throw new Error('Project no longer exists.')
-    return row
-  }
-
-  private static readMembership(
-    transaction: DrizzleTransaction,
-    input: SessionMembershipInput,
-    revision: number,
-  ): SessionMembership {
-    const session = transaction
-      .select({
-        id: sessions.id,
-        projectId: sessions.projectId,
-        status: sessions.status,
-        archivedAt: sessions.archivedAt,
-        createdAt: sessions.createdAt,
-      })
-      .from(sessions)
-      .where(and(eq(sessions.id, input.sessionId), eq(sessions.projectId, input.projectId)))
-      .get()
-    if (!session) {
-      return {
-        exists: false,
-        sessionId: input.sessionId,
-        projectId: input.projectId,
-        groupId: null,
-        archived: false,
-        revision,
-      }
-    }
-    const membership = transaction
-      .select({ groupId: sessionGroupMembers.groupId, position: sessionGroupMembers.position })
-      .from(sessionGroupMembers)
-      .where(eq(sessionGroupMembers.sessionId, input.sessionId))
-      .get()
-    const neighbors = membership
-      ? transaction
-          .select({ id: sessionGroupMembers.sessionId, position: sessionGroupMembers.position })
-          .from(sessionGroupMembers)
-          .where(
-            and(
-              eq(sessionGroupMembers.projectId, input.projectId),
-              eq(sessionGroupMembers.groupId, membership.groupId),
-              inArray(sessionGroupMembers.position, [
-                membership.position - 1,
-                membership.position + 1,
-              ]),
-            ),
-          )
-          .all()
-      : []
-    return {
-      exists: true,
-      sessionId: input.sessionId,
-      projectId: input.projectId,
-      groupId: membership?.groupId ?? null,
-      archived: Boolean(session.archivedAt) || session.status === 'archived',
-      createdAt: session.createdAt,
-      groupPosition: membership?.position,
-      previousSessionId:
-        membership && neighbors.find((row) => row.position < membership.position)?.id,
-      nextSessionId: membership && neighbors.find((row) => row.position > membership.position)?.id,
-      revision,
-    }
+    return setSessionGroupQuery(this.groupHost(), input)
   }
 
   find(sessionId: string): CollaborationSession | undefined {
@@ -2013,9 +1130,7 @@ export class SessionRepository {
   ): SessionCatalogChange {
     const groupRevision = this.database.transaction((transaction) => {
       assertProjectAvailable(transaction, record.projectId)
-      const grouping = groupId
-        ? SessionRepository.readGroupRevision(transaction, record.projectId)
-        : undefined
+      const grouping = groupId ? readGroupRevision(transaction, record.projectId) : undefined
       if (grouping && grouping.revision !== expectedGroupRevision) {
         throw new StaleSessionGroupError()
       }
@@ -2062,7 +1177,7 @@ export class SessionRepository {
         )
         .run()
       if (groupId) {
-        SessionRepository.shiftMembers(transaction, record.projectId, groupId, 0, 1)
+        shiftMembers(transaction, record.projectId, groupId, 0, 1)
         transaction
           .insert(sessionGroupMembers)
           .values({ sessionId: record.id, projectId: record.projectId, groupId, position: 0 })
@@ -2075,7 +1190,7 @@ export class SessionRepository {
             .run()
         }
       }
-      SessionRepository.bumpCatalogRevision(transaction)
+      bumpCatalogRevision(transaction)
       return grouping ? grouping.revision + 1 : undefined
     })
     return { ...this.change(record.id), groupRevision }
@@ -2630,7 +1745,7 @@ export class SessionRepository {
       if (row.parentSessionId)
         throw new Error('Side chats do not appear in the main Session sidebar.')
       assertProjectAvailable(transaction, row.projectId)
-      let { revision } = SessionRepository.readGroupRevision(transaction, row.projectId)
+      let { revision } = readGroupRevision(transaction, row.projectId)
       const updated = transaction
         .update(sessions)
         .set({ sidebarHidden: input.hidden })
@@ -2638,7 +1753,7 @@ export class SessionRepository {
         .run()
       const dissolvedGroupId =
         updated.changes && input.hidden && row.groupId
-          ? SessionRepository.dissolveIfSidebarEmpty(transaction, row.projectId, row.groupId)
+          ? dissolveIfSidebarEmpty(transaction, row.projectId, row.groupId)
           : undefined
       if (updated.changes) {
         revision += 1
@@ -2647,7 +1762,7 @@ export class SessionRepository {
           .set({ sessionGroupRevision: revision })
           .where(eq(projects.id, row.projectId))
           .run()
-        SessionRepository.bumpCatalogRevision(transaction)
+        bumpCatalogRevision(transaction)
       }
       return {
         ...this.change(input.sessionId),

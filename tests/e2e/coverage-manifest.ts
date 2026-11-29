@@ -68,7 +68,7 @@ export const e2eBusinessExpansionTargets: ReadonlyArray<E2EMigrationTarget & { a
     area: 'workspace-changes',
     project: 'real',
     path: 'tests/e2e/real-workspace-changes.spec.ts',
-    title: 'real Codex applied patch remains reviewable while unavailable history disables Undo',
+    title: 'real Codex edits record Git checkpoints with Before/After previews and reversible Undo',
   },
   ...(['codex', 'claude'] as const).flatMap((agent) => [
     {

@@ -53,12 +53,17 @@ export {
   workspaceArchiveBlocked,
   archiveScopeHasNativeWork,
 } from './workspace-archive-repository.js'
+export { NON_GIT_RECORDING_UNAVAILABLE_REASON } from './conversation-repository/collaboration-stage-queries.js'
 export {
   WorkspaceChangesRepository,
-  WORKSPACE_INTENT_BYTES,
-  WORKSPACE_ROUND_INTENTS,
+  compareUtf8Path,
+  matchesPhysicalRoot,
+  paginateWorkspaceFileList,
+  toPublicSessionCheckpoint,
+  type PersistedWorkspaceFileChange,
+  type SessionCheckpointRecord,
   type WorkspaceChangeSetRecord,
-  type WorkspaceChangeIntent,
+  type WorkspaceRestoreOpRecord,
 } from './workspace-changes-repository.js'
 export {
   OversizedCatalogSessionError,
@@ -79,10 +84,10 @@ export {
   agentEventJournal,
   agentRunActivities,
   agentRuns,
+  sessionCheckpoints,
   workspaceChangeSets,
-  workspaceBlobs,
   workspaceFileChanges,
-  workspaceChangeIntents,
+  workspaceRestoreOps,
   anchoredComments,
   commentDraftReceipts,
   collaborationTasks,

@@ -44,6 +44,15 @@ import type {
   SchedulingSettings,
   SchedulingState,
   SchedulingStateInput,
+  SessionCheckpointRestoreInput,
+  SessionCheckpointRestorePreview,
+  SessionCheckpointRestorePreviewInput,
+  SessionCheckpointRestoreResult,
+  SessionCheckpointsList,
+  SessionCheckpointsListInput,
+  SessionDiffFileReadInput,
+  SessionDiffPage,
+  SessionDiffReadInput,
   SessionForkInput,
   SessionForkResult,
   SessionNotificationEvent,
@@ -397,7 +406,7 @@ export class Conversation {
     return this.interactions.confirmNativeInputURL(input)
   }
 
-  readWorkspaceChanges(input: WorkspaceChangesReadInput): RpcResult<WorkspaceChangesPage> {
+  readWorkspaceChanges(input: WorkspaceChangesReadInput): Promise<RpcResult<WorkspaceChangesPage>> {
     return this.core.readWorkspaceChanges(input)
   }
 
@@ -409,6 +418,32 @@ export class Conversation {
 
   undoWorkspaceChanges(input: WorkspaceChangesUndoInput): Promise<RpcResult<ConversationPatch>> {
     return this.core.undoWorkspaceChanges(input)
+  }
+
+  listSessionCheckpoints(input: SessionCheckpointsListInput): RpcResult<SessionCheckpointsList> {
+    return this.core.listSessionCheckpoints(input)
+  }
+
+  previewSessionCheckpointRestore(
+    input: SessionCheckpointRestorePreviewInput,
+  ): Promise<RpcResult<SessionCheckpointRestorePreview>> {
+    return this.core.previewSessionCheckpointRestore(input)
+  }
+
+  restoreSessionCheckpoint(
+    input: SessionCheckpointRestoreInput,
+  ): Promise<RpcResult<SessionCheckpointRestoreResult>> {
+    return this.core.restoreSessionCheckpoint(input)
+  }
+
+  readSessionDiff(input: SessionDiffReadInput): Promise<RpcResult<SessionDiffPage>> {
+    return this.core.readSessionDiff(input)
+  }
+
+  readSessionDiffFile(
+    input: SessionDiffFileReadInput,
+  ): Promise<RpcResult<WorkspaceChangeFilePreview>> {
+    return this.core.readSessionDiffFile(input)
   }
 
   actOnCollaboration(input: CollaborationActionInput): Promise<RpcResult<ConversationPatch>> {

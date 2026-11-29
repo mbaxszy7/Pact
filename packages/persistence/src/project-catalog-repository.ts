@@ -1,9 +1,10 @@
-import { and, asc, eq, isNull } from 'drizzle-orm'
+import { and, asc, eq } from 'drizzle-orm'
 
 import type { Project, ProjectCatalogState, ProjectNameChange } from '@pact/contracts'
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
+import { liveProjects } from './live-predicates.js'
 import { updateProjectNativeVisibility } from './native-presence-metadata.js'
 import { projects } from './schema/index.js'
 import { assertArchiveCommit, workspaceArchiveBlocked } from './workspace-archive-repository.js'
@@ -16,7 +17,7 @@ export class ProjectCatalogRepository {
       projects: this.database
         .select()
         .from(projects)
-        .where(isNull(projects.archivedAt))
+        .where(liveProjects())
         .orderBy(asc(projects.createdAt))
         .all()
         .map((project) => ProjectCatalogRepository.toProject(project)),
@@ -69,7 +70,7 @@ export class ProjectCatalogRepository {
     const change = this.database
       .update(projects)
       .set({ name: input.name })
-      .where(and(eq(projects.id, input.projectId), isNull(projects.archivedAt)))
+      .where(and(eq(projects.id, input.projectId), liveProjects()))
       .returning({ projectId: projects.id, name: projects.name })
       .get()
     if (!change) throw new Error('Active Project does not exist.')

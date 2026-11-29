@@ -1,4 +1,5 @@
 import { eq } from 'drizzle-orm'
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -90,16 +91,6 @@ async function* scriptedRun(
   yield { type: 'turn.started', agentId, turnId: `turn:${input.runId}` }
   const path = `file-${native.actors}.ts`
   await writeFile(join(input.cwd, path), 'export const value = 1\n')
-  await input.host?.effects?.recordFileChange?.(
-    {
-      operationId: randomUUID(),
-      path,
-      kind: 'modified',
-      before: 'export const value = 0\n',
-      after: 'export const value = 1\n',
-    },
-    signal,
-  )
   if (native.actors === 1 || native.retainNext) native.background.add(input.runId)
   yield {
     type: 'text.completed',
@@ -455,6 +446,16 @@ async function fixture(agentId: RuntimeAgentId) {
   await writeFile(join(projectDirectory, 'file-1.ts'), 'export const value = 0\n')
   await writeFile(join(projectDirectory, 'file-2.ts'), 'export const value = 0\n')
   await writeFile(join(projectDirectory, 'late.ts'), 'export const late = false\n')
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Fixture',
+    GIT_AUTHOR_EMAIL: 'fixture@example.com',
+    GIT_COMMITTER_NAME: 'Fixture',
+    GIT_COMMITTER_EMAIL: 'fixture@example.com',
+  }
+  execFileSync('git', ['init', '--quiet'], { cwd: projectDirectory, env: gitEnv })
+  execFileSync('git', ['add', '-A'], { cwd: projectDirectory, env: gitEnv })
+  execFileSync('git', ['commit', '-m', 'init', '--quiet'], { cwd: projectDirectory, env: gitEnv })
   const db = await PactDatabase.open({ filePath: ':memory:', migrationsFolder })
   const projectId = randomUUID(),
     sessionId = randomUUID(),
@@ -463,7 +464,7 @@ async function fixture(agentId: RuntimeAgentId) {
     id: projectId,
     name: 'Native recording',
     directoryPath: projectDirectory,
-    kind: 'directory',
+    kind: 'git',
     createdAt: timestamp,
   })
   db.sessionRepository.create(
@@ -500,7 +501,6 @@ async function fixture(agentId: RuntimeAgentId) {
     db.sessionRepository,
     db.projectCatalogRepository,
     join(directory, 'storage'),
-    runDirectoryWorker,
   )
   await workspace.initialize()
   const flow = new Conversation(
@@ -580,73 +580,26 @@ it.each(['codex', 'claude'] as const)(
         dispatchPhase: 'ended',
         nativeOutcome: 'completed',
         nativeEffectsState: 'pending',
-        workspaceChanges: { state: 'recording', fileCount: 1, finalizedAt: null },
       })
-      expect(
-        f.patches.some((patch) =>
-          patch.runs.some(
-            (run) => run.id === firstId && run.workspaceChanges?.state === 'recording',
-          ),
-        ),
-      ).toBe(true)
+      expect(f.workspace.summary(firstId)).toMatchObject({
+        state: 'recording',
+        finalizedAt: null,
+      })
       expect(
         f.db.conversationRepository.nativeContext(f.sessionId, agentId)?.continuationState,
       ).toBe('ready')
       expect(native.background.has(firstId)).toBe(true)
       expect(await f.flow.undoWorkspaceChanges({ changeSetId: firstId })).toMatchObject({
         ok: false,
-        error: { code: 'WORKSPACE_BUSY' },
       })
       const secondId = await f.send()
       expect(secondId).not.toBe(firstId)
       expect(native.actors).toBe(2)
       expect(native.background.has(firstId)).toBe(true)
-      const revision = f.workspace.summary(firstId)!.revision!
-      const input = native.inputs.get(firstId)!
       await writeFile(join(f.projectDirectory, 'late.ts'), 'export const late = true\n')
-      await input.host?.effects?.recordFileChange!(
-        {
-          operationId: randomUUID(),
-          path: 'late.ts',
-          kind: 'modified',
-          before: 'export const late = false\n',
-          after: 'export const late = true\n',
-        },
-        new AbortController().signal,
-      )
-      const recorded = f.db.conversationRepository.findRun(firstId)!.workspaceChanges!
-      expect(recorded).toMatchObject({ state: 'recording', fileCount: 2, finalizedAt: null })
-      expect(recorded.revision).toBeGreaterThan(revision)
       await writeFile(join(f.projectDirectory, 'file-1.ts'), 'export const value = 2\n')
-      await input.host?.effects?.recordFileChange!(
-        {
-          operationId: randomUUID(),
-          path: 'file-1.ts',
-          kind: 'modified',
-          before: 'export const value = 1\n',
-          after: 'export const value = 2\n',
-        },
-        new AbortController().signal,
-      )
-      const sameCounts = f.db.conversationRepository.findRun(firstId)!.workspaceChanges!
-      expect({
-        files: sameCounts.fileCount,
-        additions: sameCounts.additions,
-        deletions: sameCounts.deletions,
-      }).toEqual({
-        files: recorded.fileCount,
-        additions: recorded.additions,
-        deletions: recorded.deletions,
-      })
-      expect(sameCounts.revision).toBeGreaterThan(recorded.revision!)
-      const readable = f.flow.readWorkspaceChanges({ changeSetId: firstId })
-      expect(readable).toMatchObject({
-        ok: true,
-        value: { changeSet: { revision: sameCounts.revision, fileCount: 2 } },
-      })
       expect(await f.flow.undoWorkspaceChanges({ changeSetId: firstId })).toMatchObject({
         ok: false,
-        error: { code: 'WORKSPACE_BUSY' },
       })
       const endingsBefore = f.db.drizzle
         .select()
@@ -657,10 +610,28 @@ it.each(['codex', 'claude'] as const)(
       await vi.waitFor(
         () =>
           expect(f.db.conversationRepository.findRun(firstId)?.workspaceChanges?.state).toBe(
-            'ready',
+            'mixed',
           ),
         { timeout: 10_000 },
       )
+      const readable = await f.flow.readWorkspaceChanges({ changeSetId: firstId })
+      expect(readable).toMatchObject({
+        ok: true,
+        value: {
+          changeSet: {
+            state: 'mixed',
+            undoableFileCount: 0,
+            undoUnavailableReason: expect.stringContaining('overlapped'),
+          },
+        },
+      })
+      if (!readable.ok) throw new Error('Expected readable workspace changes')
+      expect(readable.value.files.map((file) => file.path)).toContain('file-1.ts')
+      expect(readable.value.files.map((file) => file.path)).toContain('late.ts')
+      // Overlapped same-session Run A MUST refuse per-round Undo so it cannot revert Run B's edits.
+      expect(await f.flow.undoWorkspaceChanges({ changeSetId: firstId })).toMatchObject({
+        ok: false,
+      })
       expect(f.db.conversationRepository.findRun(firstId)?.nativeEffectsState).toBe('settled')
       expect(
         f.db.drizzle
@@ -1018,7 +989,7 @@ it.each(['codex', 'claude'] as const)(
       expect(native.background.has(firstId)).toBe(true)
       native.extraBackground = 0
       f.endBackground(firstId)
-      await vi.waitFor(() => expect(f.workspace.summary(firstId)?.state).toBe('ready'))
+      await vi.waitFor(() => expect(f.workspace.summary(firstId)?.state).toBe('mixed'))
     } finally {
       await f.dispose()
     }

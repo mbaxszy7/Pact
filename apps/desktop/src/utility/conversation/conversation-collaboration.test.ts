@@ -490,9 +490,6 @@ async function fixture(
           projectId,
           agentId: run.agentId,
           root: directory,
-          rootDevice: '1',
-          rootInode: '1',
-          stagingRoot: join(directory, '.staging'),
           state: 'ready',
           fileCount: 1,
           additions: 1,
@@ -4614,9 +4611,6 @@ it('waits for terminal workspace finalization before serving collaboration repor
         projectId,
         agentId: run.agentId,
         root: directory,
-        rootDevice: '1',
-        rootInode: '1',
-        stagingRoot: join(directory, '.staging'),
         state: 'ready',
         fileCount: 1,
         additions: 1,
@@ -4655,7 +4649,6 @@ it('waits for terminal workspace finalization before serving collaboration repor
     db.sessionRepository,
     db.projectCatalogRepository,
     join(directory, 'storage'),
-    runDirectoryWorker,
   )
   await workspace.initialize()
   const flow = new Conversation(

@@ -23,13 +23,8 @@ import {
 import {
   collaborationOpenPlanPublishAllowed,
   collaborationPlanRetentionAllowed,
-  collaborationPlanRetentionInputSchema,
-  collaborationInputResultSchema,
-  nativeBackgroundReportIdentitySchema,
-  sessionTitleInputSchema,
 } from '@pact/contracts'
 
-import { recordDiagnostic } from '../../../diagnostics/utility-log'
 import {
   AgentExecutionError,
   classifyAgentError,
@@ -40,11 +35,6 @@ import {
 } from '../agent-execution-error'
 import { ClaudeAnswerAssembler } from '../claude-answer-assembler'
 import {
-  mergeWorkflowInput,
-  mergeWorkflowReview,
-  readWorkflowReview,
-} from '../collaboration-answer'
-import {
   collaborationInputResultAllowed,
   collaborationInstructions,
   collaborationPlanMode,
@@ -53,26 +43,19 @@ import {
   collaborationReviewMode,
   frozenSourceInstructions,
 } from '../collaboration-prompt'
-import {
-  nativeEffectsUncertain,
-  nativeFileChangesSettled,
-  recordNativeChanges,
-  type NativeChanges,
-} from '../native-file-changes'
-import { freezeNativeJsonFrame } from '../native-json-encoder'
+import { nativeEffectsUncertain, nativeFileChangesSettled } from '../native-file-changes'
 import { NativePermissionWait } from '../native-permission-wait'
 import { nativeSkillCatalog } from '../native-skill-catalog'
 import { NativeWorkingMemory, type NativeMemoryReservation } from '../native-working-memory'
 import { PeerAssistanceTurn } from '../peer-assistance-policy'
+import { TurnResourceScope } from '../turn-resource-scope'
+import { ClaudeMessageProjector } from './message-projector'
 import {
-  completedText,
   configureFastMode,
   confirmAutoMode,
   confirmNativeExecutionMode,
-  describeTool,
   drainStderr,
   elicitationHandler,
-  fastModeDisabledDetail,
   isRequestUuid,
   nextWithCancellation,
   permissionHandler,
@@ -103,7 +86,8 @@ import {
  *   PreLease -> BootstrappingSession -> ReadyToDispatch -> DispatchedStreaming
  *     -> TerminalObserved | AbortRequested -> DrainingEffects -> Settled
  *
- * Preserves all Claude CLI protocol invariants (L1-L5):
+ * Owns structured LIFO teardown via `TurnResourceScope` while preserving all
+ * Claude CLI protocol invariants (L1-L5):
  * - L1: Exit code 1 after confirmed interrupt + terminal result + stdin close is normal settlement.
  * - L2: Assembled vs delivered answer tracking via `ClaudeAnswerAssembler`.
  * - L3: Irreversible `unknown` lock on unconfirmed interruption/timeout/overflow.
@@ -134,6 +118,7 @@ export class ClaudeTurnSession {
   private readonly readOnlyStage: boolean
   private readonly showReasoningSummaries: boolean
 
+  private readonly sessionScope = new TurnResourceScope()
   private readonly abortController = new AbortController()
   private readonly observation = new AbortController()
   private readonly queryMemory = new NativeWorkingMemory()
@@ -141,6 +126,7 @@ export class ClaudeTurnSession {
   private readonly nativeWork = new ClaudeNativeWork()
   private readonly permissionWait = new NativePermissionWait()
   private readonly planCapture: ClaudePlanCaptureCoordinator
+  private readonly projector: ClaudeMessageProjector
   private readonly peerAssistanceAllowed: boolean
   private readonly peerTargetAgentId: RuntimeAgentId
   private readonly peerAssistance: PeerAssistanceTurn
@@ -155,25 +141,11 @@ export class ClaudeTurnSession {
   private readonly retentionToolName: string
   private readonly publishPlanToolName: string
 
-  private readonly recordings = new Set<Promise<void>>()
-  private recordingTail = Promise.resolve()
   private readonly actorExitWaiters = new Set<() => void>()
   private actorExitCode: number | null = null
   private actorExitSignal: NodeJS.Signals | null = null
   private interruptConfirmed = false
   private drainTask: Promise<void> | undefined
-  private readonly reasoningBlocks = new Map<
-    number,
-    { activityId: string; text: string; bytes: number; emitted: boolean }
-  >()
-  private reasoningBytes = 0
-  private readonly tools = new Map<
-    string,
-    { toolName: string; title: string; detail?: string | undefined }
-  >()
-  private readonly peerToolCallIds = new Set<string>()
-  private readonly titleCalls = new Map<string, string>()
-  private titleRecorded = false
 
   private session: ReturnType<typeof query> | undefined
   private iterator: AsyncIterator<SDKMessage> | undefined
@@ -181,18 +153,12 @@ export class ClaudeTurnSession {
   private sessionStarted = false
   private permissionRefused = false
   private turnStarted = false
-  private assistantMessageId: string
-  private nativeResultAssistantText = false
-  private nativeResultNumber = 0
-  private resolvedModel: string | null
   private terminalKnown = false
   private terminalOutcome: 'completed' | 'failed' | 'interrupted' | undefined
   private currentRequestMatched = false
   private foregroundReleased = false
   private nativeNotStarted = false
   private inputWithheldError: NativeInputWithheldError | undefined
-  private observedReportableTask = false
-  private foreignBackgroundInput = false
   private observedBackgroundActivity = false
   private pendingRead: Promise<IteratorResult<SDKMessage>> | undefined
   private iteratorDone = false
@@ -209,15 +175,10 @@ export class ClaudeTurnSession {
   private nativeQueueCancellationSupported = false
   private skillCatalogChangedDuringRun = false
   private speedDetail: string | undefined
-  private lastSpeedState: string | undefined
   private projectionFailure: AgentExecutionError | undefined
-  private nativeMessageIdentityUnconfirmed = false
 
-  private readonly deferredResultMemory: NativeMemoryReservation
-  private deferredResult: SDKMessage | undefined
-  private deferredEnding: 'completed' | 'failed' | 'interrupted' | undefined
-  private deferredResultHasText = false
   private inputReservation: NativeMemoryReservation | undefined
+  private removeAbortListener: (() => void) | undefined
 
   private inputOpen = true
   private pendingInput: ClaudeSteeringInput | undefined
@@ -305,8 +266,6 @@ export class ClaudeTurnSession {
     }
 
     this.resolvedSessionId = input.nativeSessionId ?? randomUUID()
-    this.assistantMessageId = input.runId
-    this.resolvedModel = input.model
     this.showReasoningSummaries = supportsReasoningSummaries(input.model)
     this.nativePlanning = collaborationPlanMode(this.workflow, this.authorization)
     this.nativeRetention = collaborationPlanRetentionAllowed(this.workflow, this.authorization)
@@ -325,8 +284,19 @@ export class ClaudeTurnSession {
     this.retentionToolName = `mcp__${runtime.peerServerName}__retain_current_plan`
     this.publishPlanToolName = `mcp__${runtime.peerServerName}__publish_plan`
 
+    // Register base teardowns bottom-to-top in LIFO order so controller cleanup always runs last.
+    runtime.activeControllers.add(this.abortController)
+    this.sessionScope.add('active_controller', () => {
+      runtime.activeControllers.delete(this.abortController)
+    })
+    this.sessionScope.add('source_reader', () => {
+      this.sourceReader?.retire()
+    })
+
     this.answer = new ClaudeAnswerAssembler(input.runId, this.queryMemory)
-    this.deferredResultMemory = this.queryMemory.reserve(0)
+    this.sessionScope.add('answer_dispose', () => {
+      this.answer.dispose()
+    })
 
     this.peerAssistanceAllowed = !this.workflow && input.peerAssistanceAllowed !== false
     const resolvedPeerCandidate = runtime.resolvePeerTarget?.(input.sessionId)
@@ -391,13 +361,83 @@ export class ClaudeTurnSession {
         this.projectionFailure = failure
       },
       failProjection: (error, defer) => this.failProjection(error, defer),
-      observeFiles: (evidence) => this.observeFiles(evidence),
+    })
+    this.sessionScope.add('plan_capture_dispose', () => {
+      this.planCapture.dispose()
+    })
+
+    this.projector = new ClaudeMessageProjector({
+      runtime,
+      input,
+      signal,
+      resolvedSessionId: this.resolvedSessionId,
+      nativeExecutorId: this.nativeExecutorId,
+      queryMemory: this.queryMemory,
+      sessionScope: this.sessionScope,
+      answer: this.answer,
+      nativeWork: this.nativeWork,
+      planCapture: this.planCapture,
+      steeredInputs: this.steeredInputs,
+      showReasoningSummaries: this.showReasoningSummaries,
+      nativePlanning: this.nativePlanning,
+      nativeRetention: this.nativeRetention,
+      nativeOpenPlanPublish: this.nativeOpenPlanPublish,
+      nativeReview: this.nativeReview,
+      nativeInputResult: this.nativeInputResult,
+      titleToolName: this.titleToolName,
+      peerToolName: this.peerToolName,
+      reviewToolName: this.reviewToolName,
+      inputResultToolName: this.inputResultToolName,
+      retentionToolName: this.retentionToolName,
+      publishPlanToolName: this.publishPlanToolName,
+      isSessionStarted: () => this.sessionStarted,
+      isTurnStarted: () => this.turnStarted,
+      markTurnAccepted: () => {
+        this.turnStarted = true
+        this.kernel.recordDispatch('accepted', this.resolvedSessionId, this.nativeExecutorId)
+        this.runtime.recordEvidence(this.input, this.resolvedSessionId, {
+          kind: 'running',
+          source: 'live_runtime',
+        })
+      },
+      isTerminalKnown: () => this.terminalKnown,
+      getTerminalOutcome: () => this.terminalOutcome,
+      isCurrentRequestMatched: () => this.currentRequestMatched,
+      setCurrentRequestMatched: (matched) => {
+        this.currentRequestMatched = matched
+      },
+      isForegroundReleased: () => this.foregroundReleased,
+      isInterruptRequested: () => this.interruptRequested,
+      getProjectionFailure: () => this.projectionFailure,
+      getSpeedDetail: () => this.speedDetail,
+      backgroundWork: () => this.backgroundWork(),
+      unfinishedSteering: () => this.unfinishedSteering(),
+      closeInput: () => this.closeInput(),
+      recordEnding: (outcome) => this.recordEnding(outcome),
+      failProjection: (error, defer) => this.failProjection(error, defer),
+      onObservedBackgroundActivity: () => {
+        this.observedBackgroundActivity = true
+      },
+      onNativeQueueCancellationSupported: (supported) => {
+        this.nativeQueueCancellationSupported = supported
+      },
+      onSkillCatalogChanged: () => {
+        this.skillCatalogChangedDuringRun = true
+        this.runtime.skillCatalogChanged?.()
+      },
+      onSteeredInputConsumed: (entry) => {
+        entry.request.recordConsumption(entry.request.inputId)
+        entry.consumed = true
+        if (this.pendingInput === entry) this.pendingInput = undefined
+        this.wakeInput?.()
+        this.wakeInput = undefined
+      },
+      shiftPeerRequest: () => this.peerRequests.shift(),
     })
 
     runtime.latestExecutorId = this.nativeExecutorId
     runtime.nativeEvidence.delete(input.runId)
     runtime.admitEvidenceCache()
-    runtime.activeControllers.add(this.abortController)
 
     const releasePermissionObservation = this.permissionWait.subscribe(() => {
       if (this.currentRequestMatched && !this.terminalKnown) {
@@ -408,6 +448,12 @@ export class ClaudeTurnSession {
       }
     })
     this.observation.signal.addEventListener('abort', releasePermissionObservation, { once: true })
+  }
+
+  private detachAbortListener(): void {
+    this.signal.removeEventListener('abort', this.onAbort)
+    this.removeAbortListener?.()
+    this.removeAbortListener = undefined
   }
 
   private readonly onAbort = (): void => {
@@ -487,12 +533,8 @@ export class ClaudeTurnSession {
   private failProjection(error: unknown, deferForegroundFailure = false): void {
     if (!this.projectionFailure) {
       this.projectionFailure = classifyAgentError(error)
-      this.reasoningBlocks.clear()
-      this.reasoningBytes = 0
-      this.tools.clear()
       this.answer.discardProjection()
-      this.deferredResult = undefined
-      this.deferredResultMemory.resize(0)
+      this.projector.discardProjectionState()
       this.input.host?.lifecycle?.recordOutputFailure?.(this.projectionFailure)
     }
     // Report once, then let the existing background reader retain control
@@ -668,7 +710,7 @@ export class ClaudeTurnSession {
       if (!entry.yielded) {
         if (this.pendingInput === entry) this.pendingInput = undefined
         this.steeredInputs.delete(request.inputId)
-        entry.reservation?.release()
+        entry.releaseReservation?.()
       }
     }
   }
@@ -723,7 +765,22 @@ export class ClaudeTurnSession {
           undefined,
           this.queryMemory,
           (reservation) => {
+            let released = false
+            let unregister: (() => void) | undefined
+            const release = (): void => {
+              if (released) return
+              released = true
+              try {
+                reservation.release()
+              } finally {
+                entry.reservation = undefined
+                entry.releaseReservation = undefined
+                unregister?.()
+              }
+            }
+            unregister = this.sessionScope.add(`steer_input_mem:${entry.request.inputId}`, release)
             entry.reservation = reservation
+            entry.releaseReservation = release
           },
           {
             priority: 'next',
@@ -773,956 +830,6 @@ export class ClaudeTurnSession {
     }
   }
 
-  private async observeFiles(evidence: NativeChanges): Promise<void> {
-    if (this.recordings.size >= 8) {
-      nativeEffectsUncertain(
-        this.input,
-        'Native file observation exceeded its bounded recording queue.',
-        'recorded_files',
-      )
-      this.reportUnknown()
-      return
-    }
-    const recording = this.recordingTail.then(() =>
-      recordNativeChanges(this.input, evidence, this.observation.signal),
-    )
-    this.recordingTail = recording
-    this.recordings.add(recording)
-    try {
-      await recording
-    } finally {
-      this.recordings.delete(recording)
-    }
-  }
-
-  private async backgroundReport(message: SDKMessage): Promise<void> {
-    const recordBackgroundReport = this.input.host?.effects?.recordBackgroundReport
-    if (
-      this.terminalOutcome !== 'completed' ||
-      !this.observedReportableTask ||
-      this.nativeMessageIdentityUnconfirmed ||
-      this.foreignBackgroundInput ||
-      !recordBackgroundReport
-    )
-      return
-    // A native synthetic update has no client request echo. A different
-    // explicit request on this Query disqualifies its later unstamped frames.
-    const echoed: unknown = Reflect.get(message, 'user_message_uuid')
-    const echoes: unknown = Reflect.get(message, 'user_message_uuids')
-    if (echoed !== undefined || echoes !== undefined) {
-      const ownsInput = (id: unknown): boolean =>
-        typeof id === 'string' &&
-        (id === this.input.runId || this.steeredInputs.get(id)?.finished === true)
-      if (
-        (echoed !== undefined && !ownsInput(echoed)) ||
-        (echoes !== undefined &&
-          (!Array.isArray(echoes) ||
-            echoes.length > 64 ||
-            echoes.some((id: unknown) => !ownsInput(id))))
-      )
-        this.foreignBackgroundInput = true
-      return
-    }
-    if (
-      message.type !== 'assistant' ||
-      message.session_id !== this.resolvedSessionId ||
-      message.parent_tool_use_id !== null ||
-      message.resume_reason ||
-      message.aborted ||
-      message.error ||
-      this.answer.hasNativeMessage(message.message.id) ||
-      !isRequestUuid(message.uuid)
-    )
-      return
-    const identity = nativeBackgroundReportIdentitySchema.parse({
-      agentId: 'claude',
-      runId: this.input.runId,
-      nativeSessionId: this.resolvedSessionId,
-      nativeTurnId: this.input.runId,
-      bindingGeneration: this.input.bindingGeneration ?? 1,
-      executorId: this.nativeExecutorId,
-      frameId: message.uuid,
-      nativeMessageId: message.message.id,
-    })
-    let reservation: NativeMemoryReservation | undefined
-    try {
-      let text: string
-      try {
-        let chars = 0,
-          bytes = 0,
-          blocks = 0,
-          hasText = false
-        // Measurement borrows the SDK's blocks. No joined text or duplicate
-        // block array exists until this same Query admits the full workspace.
-        for (const block of message.message.content) {
-          if (block.type !== 'text') continue
-          if (typeof block.text !== 'string')
-            throw new AgentExecutionError(
-              'protocol_error',
-              'The native background update has an invalid text block.',
-              false,
-            )
-          chars += block.text.length
-          bytes += Buffer.byteLength(block.text)
-          blocks++
-          hasText ||= /\S/u.test(block.text)
-        }
-        if (!hasText) return
-        reservation = this.queryMemory.reserve(4096 + chars * 10 + bytes * 2 + blocks * 16)
-        const parts: string[] = []
-        for (const block of message.message.content)
-          if (block.type === 'text') parts.push(block.text)
-        text = parts.join('')
-      } catch (error) {
-        const recordUnavailable = this.input.host?.effects?.recordBackgroundReportUnavailable
-        if (!recordUnavailable) throw error
-        recordUnavailable(identity)
-        recordDiagnostic({
-          operation: 'native_check',
-          phase: 'failed',
-          level: 'warn',
-          scope: 'run',
-          sessionId: this.input.sessionId,
-          runId: this.input.runId,
-          agentId: this.runtime.id,
-          runtimeBoundary: 'archive',
-          code: classifyAgentError(error).kind,
-        })
-        return
-      }
-      // The consumer borrows this admitted text through its complete seal;
-      // persistence failures retain their existing observation error path.
-      await recordBackgroundReport({ ...identity, text })
-    } finally {
-      reservation?.release()
-    }
-  }
-
-  private *projectMessage(message: SDKMessage): Generator<NormalizedAgentEvent> {
-    const providerSessionId = Reflect.get(message, 'session_id')
-    if (
-      typeof providerSessionId === 'string' &&
-      providerSessionId &&
-      providerSessionId !== this.resolvedSessionId
-    ) {
-      throw new AgentExecutionError(
-        'protocol_error',
-        'Claude Code returned an unexpected Session ID.',
-        false,
-      )
-    }
-    const previousWork = this.backgroundWork()
-    this.nativeWork.observe(message)
-    if (providerSessionId === this.resolvedSessionId && message.type === 'system') {
-      if (message.subtype === 'background_tasks_changed' && message.tasks.length <= 64)
-        this.observedReportableTask ||= message.tasks.some(
-          (task) => task.ambient !== true && this.nativeWork.hasTask(task.task_id),
-        )
-      else if (
-        message.subtype === 'task_started' &&
-        message.ambient !== true &&
-        message.is_backgrounded !== false &&
-        this.nativeWork.hasTask(message.task_id)
-      )
-        this.observedReportableTask = true
-    }
-    if (!this.observedBackgroundActivity && this.nativeWork.pending) {
-      this.observedBackgroundActivity = true
-      nativeEffectsUncertain(
-        this.input,
-        'Native hooks or background work may modify files beyond the available operation evidence.',
-      )
-    }
-    if (this.terminalKnown) {
-      if (!this.nativeWork.active) this.closeInput()
-      if (previousWork !== this.backgroundWork())
-        this.input.host?.effects?.backgroundWorkChanged?.()
-      if (
-        this.observedReportableTask &&
-        providerSessionId === this.resolvedSessionId &&
-        message.type === 'system' &&
-        message.subtype === 'task_notification' &&
-        !message.ambient &&
-        !message.skip_transcript &&
-        message.task_id &&
-        message.task_id.length <= 1024 &&
-        ['completed', 'failed', 'stopped'].includes(message.status)
-      )
-        yield {
-          agentId: 'claude',
-          type: 'tool.completed',
-          turnId: this.input.runId,
-          toolCallId: `background-task:${message.task_id}`,
-          toolName: 'Background task',
-          title: `Background task ${message.status}`,
-          outcome: message.status === 'completed' ? 'completed' : 'failed',
-        }
-    }
-    if (message.type === 'system' && message.subtype === 'init')
-      this.nativeQueueCancellationSupported =
-        Array.isArray(message.capabilities) &&
-        message.capabilities.length <= 256 &&
-        message.capabilities.includes('interrupt_cancel_queued_v1')
-    if (message.type === 'system' && message.subtype === 'commands_changed') {
-      this.skillCatalogChangedDuringRun = true
-      this.runtime.skillCatalogChanged?.()
-    }
-    if (this.terminalKnown && ['assistant', 'stream_event', 'result'].includes(message.type)) return
-    const echoed = Reflect.get(message, 'user_message_uuid')
-    const echoes = Reflect.get(message, 'user_message_uuids')
-    const explicit = typeof echoed === 'string' || Array.isArray(echoes)
-    const inputIds = new Set(
-      [
-        typeof echoed === 'string' ? echoed : undefined,
-        ...(Array.isArray(echoes) && echoes.length <= 64 ? echoes : []),
-      ].filter((value): value is string => typeof value === 'string'),
-    )
-    for (const entry of this.steeredInputs.values()) {
-      if (!entry.yielded || !inputIds.has(entry.request.inputId)) continue
-      if (!entry.consumed && !entry.cancelled) {
-        entry.request.recordConsumption(entry.request.inputId)
-        entry.consumed = true
-        if (this.pendingInput === entry) this.pendingInput = undefined
-        this.wakeInput?.()
-        this.wakeInput = undefined
-      }
-      if (message.type === 'result') entry.finished = true
-    }
-    const matched =
-      inputIds.has(this.input.runId) ||
-      [...this.steeredInputs.values()].some(
-        (entry) => entry.yielded && inputIds.has(entry.request.inputId),
-      )
-    if (explicit && !this.terminalKnown) {
-      if (this.currentRequestMatched && !matched)
-        this.runtime.recordEvidence(this.input, this.resolvedSessionId, {
-          kind: 'no_evidence',
-          reason:
-            'The live native stream changed request identity without a matching terminal receipt.',
-        })
-      this.currentRequestMatched = matched
-    }
-    if (
-      message.type === 'system' &&
-      message.subtype === 'session_state_changed' &&
-      this.currentRequestMatched &&
-      !this.terminalKnown
-    ) {
-      if (message.state === 'requires_action')
-        this.runtime.recordEvidence(this.input, this.resolvedSessionId, {
-          kind: 'waiting_user',
-          source: 'live_runtime',
-        })
-      else if (message.state === 'running')
-        this.runtime.recordEvidence(this.input, this.resolvedSessionId, {
-          kind: 'running',
-          source: 'live_runtime',
-        })
-    }
-    if (
-      ['assistant', 'stream_event', 'result'].includes(message.type) &&
-      !this.currentRequestMatched
-    )
-      return
-    if (message.type === 'system' || message.type === 'result') {
-      const state = Reflect.get(message, 'fast_mode_state')
-      const reason = Reflect.get(message, 'fast_mode_disabled_reason')
-      if (state === 'on' || state === 'off' || state === 'cooldown') {
-        const detail =
-          state === 'cooldown'
-            ? 'Fast is cooling down after a native rate limit. Continuing at standard speed.'
-            : state === 'off'
-              ? (this.speedDetail ?? fastModeDisabledDetail(reason))
-              : undefined
-        const identity = JSON.stringify([state, detail])
-        if (identity !== this.lastSpeedState) {
-          this.lastSpeedState = identity
-          yield {
-            agentId: 'claude',
-            type: 'run.speed.resolved',
-            requested: this.input.speed ?? 'native',
-            speed: state === 'on' ? 'fast' : 'standard',
-            ...(detail ? { detail } : {}),
-          }
-        }
-      }
-    }
-    // SDK initialization alone does not prove this prompt was accepted.
-    const acceptedTurn =
-      (message.type === 'assistant' && !message.error) ||
-      message.type === 'stream_event' ||
-      message.type === 'result'
-    if (!this.turnStarted && this.sessionStarted && acceptedTurn) {
-      this.turnStarted = true
-      this.kernel.recordDispatch('accepted', this.resolvedSessionId, this.nativeExecutorId)
-      this.runtime.recordEvidence(this.input, this.resolvedSessionId, {
-        kind: 'running',
-        source: 'live_runtime',
-      })
-      yield { agentId: 'claude', type: 'turn.started', turnId: this.input.runId }
-    }
-    while (this.peerRequests.length > 0) {
-      const proposal = this.peerRequests.shift()
-      if (proposal) yield proposal
-    }
-
-    const nativeMessageId =
-      message.type === 'assistant' && message.parent_tool_use_id === null
-        ? message.message.id
-        : message.type === 'stream_event' &&
-            !message.parent_tool_use_id &&
-            message.event.type === 'message_start'
-          ? message.event.message.id
-          : undefined
-    if (nativeMessageId !== undefined) {
-      try {
-        this.answer.observeNativeMessage(nativeMessageId)
-      } catch (error) {
-        this.nativeMessageIdentityUnconfirmed = true
-        this.failProjection(error)
-      }
-    }
-
-    if (!this.projectionFailure) {
-      try {
-        if (message.type === 'assistant' && message.parent_tool_use_id === null) {
-          const model = message.message.model
-          if (model && model !== this.resolvedModel) {
-            this.resolvedModel = model
-            yield { agentId: 'claude', type: 'run.model.resolved', model }
-          }
-        }
-
-        if (message.type === 'stream_event' && !message.parent_tool_use_id) {
-          const update = this.answer.stream(message.event)
-          if (update.completed !== undefined)
-            yield {
-              agentId: 'claude',
-              type: 'text.completed',
-              turnId: this.input.runId,
-              outputId: this.answer.outputId,
-              text: update.completed,
-            }
-          if (update.delta) {
-            this.nativeResultAssistantText = true
-            yield {
-              agentId: 'claude',
-              type: 'text.delta',
-              turnId: this.input.runId,
-              outputId: this.answer.outputId,
-              text: update.delta,
-            }
-          }
-          const event = message.event
-          if (event.type === 'message_start') {
-            this.assistantMessageId = event.message.id
-            const model = event.message.model
-            if (typeof model === 'string' && model && model !== this.resolvedModel) {
-              this.resolvedModel = model
-              yield { agentId: 'claude', type: 'run.model.resolved', model }
-            }
-          }
-          if (this.showReasoningSummaries && event.type === 'content_block_start') {
-            const block = event.content_block
-            if (block.type === 'thinking') {
-              if (!this.reasoningBlocks.has(event.index) && this.reasoningBlocks.size >= 64)
-                throw new AgentExecutionError(
-                  'response_too_large',
-                  'Claude reasoning activity exceeded the bounded item owner.',
-                  false,
-                )
-              const activityId = `${this.assistantMessageId}:reasoning:${event.index}`
-              const text = block.thinking ?? ''
-              const bytes = Buffer.byteLength(text, 'utf8')
-              this.reasoningBytes += bytes - (this.reasoningBlocks.get(event.index)?.bytes ?? 0)
-              if (this.reasoningBytes > 2 * 1024 * 1024)
-                throw new AgentExecutionError(
-                  'response_too_large',
-                  'Claude reasoning activity exceeded its 2 MiB owner budget.',
-                  false,
-                )
-              const emitted = Boolean(text.trim())
-              this.reasoningBlocks.set(event.index, { activityId, text, bytes, emitted })
-              if (emitted) {
-                yield {
-                  agentId: 'claude',
-                  type: 'reasoning.summary.delta',
-                  turnId: this.input.runId,
-                  activityId,
-                  text,
-                }
-              }
-            }
-          }
-          if (
-            this.showReasoningSummaries &&
-            event.type === 'content_block_delta' &&
-            event.delta.type === 'thinking_delta'
-          ) {
-            const current = this.reasoningBlocks.get(event.index)
-            if (!current && this.reasoningBlocks.size >= 64)
-              throw new AgentExecutionError(
-                'response_too_large',
-                'Claude reasoning activity exceeded the bounded item owner.',
-                false,
-              )
-            const activityId =
-              current?.activityId ?? `${this.assistantMessageId}:reasoning:${event.index}`
-            const text = event.delta.thinking
-            const deltaBytes = Buffer.byteLength(text, 'utf8')
-            this.reasoningBytes += deltaBytes
-            if (this.reasoningBytes > 2 * 1024 * 1024)
-              throw new AgentExecutionError(
-                'response_too_large',
-                'Claude reasoning activity exceeded its 2 MiB owner budget.',
-                false,
-              )
-            const reasoning = {
-              activityId,
-              text: `${current?.text ?? ''}${text}`,
-              bytes: (current?.bytes ?? 0) + deltaBytes,
-              emitted: current?.emitted ?? false,
-            }
-            this.reasoningBlocks.set(event.index, reasoning)
-            if (!reasoning.emitted && text.trim()) {
-              reasoning.emitted = true
-              yield {
-                agentId: 'claude',
-                type: 'reasoning.summary.delta',
-                turnId: this.input.runId,
-                activityId,
-                text: reasoning.text,
-              }
-            } else if (reasoning.emitted && text) {
-              yield {
-                agentId: 'claude',
-                type: 'reasoning.summary.delta',
-                turnId: this.input.runId,
-                activityId,
-                text,
-              }
-            }
-          }
-          if (this.showReasoningSummaries && event.type === 'content_block_stop') {
-            const reasoning = this.reasoningBlocks.get(event.index)
-            if (reasoning) {
-              this.reasoningBlocks.delete(event.index)
-              this.reasoningBytes -= reasoning.bytes
-              if (reasoning.text.trim()) {
-                yield {
-                  agentId: 'claude',
-                  type: 'reasoning.summary.completed',
-                  turnId: this.input.runId,
-                  activityId: reasoning.activityId,
-                  text: reasoning.text,
-                }
-              }
-            }
-          }
-        }
-
-        if (message.type === 'assistant' && !message.parent_tool_use_id) {
-          for (const block of message.message.content) {
-            if (block.type !== 'tool_use') continue
-            if (this.nativePlanning && ['Write', 'Edit'].includes(block.name)) {
-              if (
-                !this.planCapture.nativePlan ||
-                (block.input &&
-                  typeof block.input === 'object' &&
-                  Reflect.get(block.input, 'file_path') ===
-                    this.planCapture.nativePlan.binding.path)
-              )
-                this.planCapture.blockRetention()
-            }
-            if (this.nativePlanning && block.name === 'AskUserQuestion')
-              this.planCapture.invalidateRetentionForQuestion()
-            if (block.name === this.retentionToolName && this.nativeRetention) {
-              const call = this.planCapture.retentionCall(block.id)
-              if (call.observed) call.invalid = true
-              call.observed = true
-              if (!collaborationPlanRetentionInputSchema.safeParse(block.input).success)
-                call.invalid = true
-              if (call.invalid && this.planCapture.planPublication.retained?.nativeId === block.id)
-                this.planCapture.captureUnavailable()
-              continue
-            }
-            if (
-              block.name === this.titleToolName &&
-              this.input.promptEnvelope.requestSessionTitle
-            ) {
-              if (
-                !this.titleRecorded &&
-                this.titleCalls.size === 0 &&
-                block.id.length > 0 &&
-                block.id.length <= 256
-              ) {
-                const title = sessionTitleInputSchema.safeParse(block.input)
-                if (title.success) this.titleCalls.set(block.id, title.data.title)
-              }
-              continue
-            }
-            if (block.name === this.reviewToolName && this.nativeReview) {
-              const verdict = readWorkflowReview(block.input)
-              if (
-                !block.id ||
-                block.id.length > 1024 ||
-                (!this.planCapture.workflowCalls.has(block.id) &&
-                  this.planCapture.workflowCalls.size >= 64)
-              ) {
-                this.planCapture.workflowProjectionFailed = true
-                throw new AgentExecutionError(
-                  'response_too_large',
-                  'Native review submission activity exceeded its bounded owner.',
-                  false,
-                )
-              }
-              if (verdict) {
-                const prior = this.planCapture.workflowCalls.get(block.id)
-                const merged =
-                  prior?.kind === 'input'
-                    ? { verdict: 'incomplete' as const }
-                    : mergeWorkflowReview(prior?.value, verdict)
-                if (merged.verdict === 'incomplete') this.planCapture.captureReview(merged)
-                this.planCapture.rememberWorkflowCall(block.id, { kind: 'review', value: merged })
-              }
-              continue
-            }
-            if (block.name === this.inputResultToolName && this.nativeInputResult) {
-              if (
-                !block.id ||
-                block.id.length > 1024 ||
-                (!this.planCapture.workflowCalls.has(block.id) &&
-                  this.planCapture.workflowCalls.size >= 64)
-              ) {
-                this.planCapture.workflowProjectionFailed = true
-                throw new AgentExecutionError(
-                  'response_too_large',
-                  'Native input-result activity exceeded its bounded owner.',
-                  false,
-                )
-              }
-              const parsed = collaborationInputResultSchema.safeParse(block.input)
-              if (parsed.success) {
-                const prior = this.planCapture.workflowCalls.get(block.id)
-                const outcome =
-                  prior && prior.kind !== 'input'
-                    ? { outcome: 'incomplete' as const }
-                    : mergeWorkflowInput(prior?.value, parsed.data)
-                if (outcome.outcome === 'incomplete') this.planCapture.captureInputResult(outcome)
-                this.planCapture.rememberWorkflowCall(block.id, { kind: 'input', value: outcome })
-              }
-              continue
-            }
-            if (this.nativeOpenPlanPublish && block.name === this.publishPlanToolName) {
-              if (
-                !block.id ||
-                block.id.length > 1024 ||
-                (!this.planCapture.planCalls.has(block.id) && this.planCapture.planCalls.size >= 64)
-              ) {
-                this.planCapture.workflowProjectionFailed = true
-                throw new AgentExecutionError(
-                  'response_too_large',
-                  'Native plan submission activity exceeded its bounded owner.',
-                  false,
-                )
-              }
-              this.planCapture.planCalls.add(block.id)
-              continue
-            }
-            if (this.nativePlanning && block.name === 'ExitPlanMode') {
-              if (
-                !block.id ||
-                block.id.length > 1024 ||
-                (!this.planCapture.planCalls.has(block.id) && this.planCapture.planCalls.size >= 64)
-              ) {
-                this.planCapture.workflowProjectionFailed = true
-                throw new AgentExecutionError(
-                  'response_too_large',
-                  'Native plan submission activity exceeded its bounded owner.',
-                  false,
-                )
-              }
-              this.planCapture.planCalls.add(block.id)
-              continue
-            }
-            if (block.name === this.peerToolName) {
-              if (!this.peerToolCallIds.has(block.id) && this.peerToolCallIds.size >= 64)
-                throw new AgentExecutionError(
-                  'response_too_large',
-                  'Claude peer activity exceeded the bounded item owner.',
-                  false,
-                )
-              this.peerToolCallIds.add(block.id)
-              continue
-            }
-            const activity = describeTool(block.name, block.input, this.input.cwd)
-            if (block.name === 'Skill' && block.input && typeof block.input === 'object') {
-              const name = Reflect.get(block.input, 'skill')
-              const selected = this.input.promptEnvelope.skillInvocation?.bindings.find(
-                (entry) => entry.agentId === 'claude' && entry.name === name,
-              )
-              if (
-                selected &&
-                (Reflect.get(block.input, 'args') ?? '') !==
-                  this.input.promptEnvelope.skillInvocation!.arguments
-              )
-                activity.title += ' · Arguments differ from request'
-            }
-            if (!this.tools.has(block.id) && this.tools.size >= 64)
-              throw new AgentExecutionError(
-                'response_too_large',
-                'Claude outstanding tool activity exceeded the bounded item owner.',
-                false,
-              )
-            this.tools.set(block.id, { toolName: block.name, ...activity })
-            yield {
-              agentId: 'claude',
-              type: 'tool.started',
-              turnId: this.input.runId,
-              toolCallId: block.id,
-              toolName: block.name,
-              title: activity.title,
-              ...(activity.detail ? { detail: activity.detail } : {}),
-            }
-          }
-        }
-
-        if (
-          message.type === 'user' &&
-          !message.parent_tool_use_id &&
-          Array.isArray(message.message.content)
-        ) {
-          for (const block of message.message.content) {
-            if (block.type !== 'tool_result') continue
-            if (this.terminalKnown && !this.tools.has(block.tool_use_id)) continue
-            const retention = this.planCapture.retentionCalls.get(block.tool_use_id)
-            if (retention) {
-              if (block.is_error || !this.currentRequestMatched || this.terminalKnown)
-                retention.invalid = true
-              else if (retention.succeeded) retention.invalid = true
-              else retention.succeeded = true
-              if (
-                retention.invalid &&
-                this.planCapture.planPublication.retained?.nativeId === block.tool_use_id
-              )
-                this.planCapture.captureUnavailable()
-              continue
-            }
-            const title = this.titleCalls.get(block.tool_use_id)
-            if (title) {
-              if (!block.is_error && !this.titleRecorded) {
-                this.titleRecorded = true
-                yield {
-                  agentId: 'claude',
-                  type: 'session.title.updated',
-                  title,
-                  origin: 'turn_result',
-                }
-              }
-              this.titleCalls.delete(block.tool_use_id)
-              continue
-            }
-            const submission = this.planCapture.workflowCalls.get(block.tool_use_id)
-            if (submission) {
-              this.planCapture.workflowCalls.delete(block.tool_use_id)
-              if (!block.is_error) {
-                if (submission.kind === 'review') this.planCapture.captureReview(submission.value)
-                else if (this.currentRequestMatched && !this.terminalKnown)
-                  this.planCapture.captureInputResult(submission.value)
-              }
-              continue
-            }
-            if (this.planCapture.planCalls.delete(block.tool_use_id)) {
-              if (
-                this.nativeOpenPlanPublish &&
-                !block.is_error &&
-                this.currentRequestMatched &&
-                !this.terminalKnown &&
-                this.planCapture.openPlanPublish.completedMarkdown &&
-                !this.planCapture.planPublication.plan
-              ) {
-                this.planCapture.capturePlan({
-                  nativeId: block.tool_use_id,
-                  text: this.planCapture.openPlanPublish.completedMarkdown,
-                })
-              }
-              continue
-            }
-            if (this.peerToolCallIds.delete(block.tool_use_id)) continue
-            const activity = this.tools.get(block.tool_use_id) ?? {
-              toolName: 'tool',
-              title: 'Used a tool',
-            }
-            this.tools.delete(block.tool_use_id)
-            yield {
-              agentId: 'claude',
-              type: 'tool.completed',
-              turnId: this.input.runId,
-              toolCallId: block.tool_use_id,
-              toolName: activity.toolName,
-              title:
-                activity.toolName === 'Skill'
-                  ? `${activity.title} · ${block.is_error ? 'Invocation failed' : 'Loaded'}`
-                  : activity.title,
-              ...(activity.detail ? { detail: activity.detail } : {}),
-              outcome: block.is_error
-                ? this.interruptRequested || this.signal.aborted
-                  ? 'interrupted'
-                  : 'failed'
-                : 'completed',
-            }
-          }
-        }
-
-        if (message.type === 'assistant' && !message.parent_tool_use_id) {
-          const completed = completedText(message)
-          if (completed) this.nativeResultAssistantText = true
-          const update = this.answer.frame(
-            message.message.id,
-            message.uuid,
-            completed,
-            message.message.content.filter((block) => block.type === 'text').length,
-          )
-          if (update.completed !== undefined)
-            yield {
-              agentId: 'claude',
-              type: 'text.completed',
-              turnId: this.input.runId,
-              outputId: this.answer.outputId,
-              text: update.completed,
-            }
-          if (update.delta)
-            yield {
-              agentId: 'claude',
-              type: 'text.delta',
-              turnId: this.input.runId,
-              outputId: this.answer.outputId,
-              text: update.delta,
-            }
-        }
-      } catch (error) {
-        this.failProjection(error)
-        return
-      }
-    }
-
-    if (message.type === 'result') {
-      if (!matched) {
-        this.runtime.recordEvidence(this.input, this.resolvedSessionId, {
-          kind: 'no_evidence',
-          reason: 'A native result did not identify this exact user request.',
-        })
-        return
-      }
-      this.nativeResultNumber += 1
-      const outcome =
-        message.terminal_reason === 'aborted_streaming' ||
-        message.terminal_reason === 'aborted_tools'
-          ? 'interrupted'
-          : message.subtype === 'success' && !message.is_error
-            ? 'completed'
-            : 'failed'
-      let terminalProjectionFailure: { error: unknown } | undefined
-      if (!this.projectionFailure) {
-        try {
-          const completed = this.answer.finish(outcome !== 'completed')
-          if (completed !== undefined)
-            yield {
-              agentId: 'claude',
-              type: 'text.completed',
-              turnId: this.input.runId,
-              outputId: this.answer.outputId,
-              text: completed,
-            }
-        } catch (error) {
-          try {
-            this.failProjection(error, true)
-          } catch (publicationError) {
-            terminalProjectionFailure = { error: publicationError }
-            try {
-              recordDiagnostic({
-                operation: 'send',
-                scope: 'run',
-                phase: 'failed',
-                level: 'error',
-                runtimeBoundary: 'projection',
-                failureSource: 'classified_error',
-                code: classifyAgentError(publicationError).kind,
-                sessionId: this.input.sessionId,
-                runId: this.input.runId,
-                agentId: 'claude',
-              })
-            } catch {
-              // Optional diagnostics cannot interrupt the native control drain.
-            }
-          }
-        }
-      }
-      if (this.unfinishedSteering()) {
-        this.deferredEnding = outcome
-        if (this.projectionFailure) {
-          if (!this.foregroundReleased)
-            throw terminalProjectionFailure
-              ? terminalProjectionFailure.error
-              : this.projectionFailure
-          return
-        }
-        try {
-          this.deferredResultMemory.resize(4096 + freezeNativeJsonFrame(message) * 6)
-          this.deferredResult = message
-          if (
-            !this.nativeResultAssistantText &&
-            message.subtype === 'success' &&
-            !message.is_error &&
-            message.result
-          ) {
-            const text = this.answer.complete(
-              `${this.input.runId}:result:${this.nativeResultNumber}`,
-              message.result,
-            )
-            if (text !== undefined)
-              yield {
-                agentId: 'claude',
-                type: 'text.completed',
-                turnId: this.input.runId,
-                outputId: this.answer.outputId,
-                text,
-              }
-            this.nativeResultAssistantText = true
-          }
-          this.deferredResultHasText = this.nativeResultAssistantText
-          this.nativeResultAssistantText = false
-        } catch (error) {
-          this.failProjection(error)
-          return
-        }
-        return
-      }
-      this.deferredResult = undefined
-      this.deferredEnding = undefined
-      this.deferredResultMemory.resize(0)
-      if (!this.nativeWork.active) this.closeInput()
-      this.recordEnding(outcome)
-      if (this.projectionFailure) {
-        if (!this.foregroundReleased)
-          throw terminalProjectionFailure ? terminalProjectionFailure.error : this.projectionFailure
-        return
-      }
-      if (message.subtype !== 'success' || message.is_error) {
-        this.runtime.recordEvidence(this.input, this.resolvedSessionId, {
-          kind: 'ended',
-          source: 'live_terminal',
-          outcome,
-          ...(this.answer.text ||
-          (outcome === 'completed' &&
-            (this.planCapture.planPublication.plan || this.planCapture.reviewResult))
-            ? {
-                output: {
-                  outputId: this.answer.outputId,
-                  text: this.answer.text,
-                  completeness: 'partial' as const,
-                },
-              }
-            : {}),
-        })
-        const detail =
-          'errors' in message && message.errors.length > 0
-            ? message.errors.join('\n')
-            : 'Claude Code could not complete the Run.'
-        if (!this.foregroundReleased && !(this.interruptRequested && outcome === 'interrupted'))
-          throw classifyAgentError(new Error(detail))
-        yield { agentId: 'claude', type: 'turn.completed', turnId: this.input.runId, outcome }
-        return
-      }
-      this.planCapture.nativePlan?.finish()
-      if (this.planCapture.nativePlan?.unavailable) this.planCapture.captureUnavailable()
-      let finalText: string | undefined
-      try {
-        if (!this.nativeResultAssistantText && message.result) {
-          const resultText = this.answer.complete(
-            `${this.input.runId}:result:${this.nativeResultNumber}`,
-            message.result,
-          )
-          if (resultText !== undefined)
-            yield {
-              agentId: 'claude',
-              type: 'text.completed',
-              turnId: this.input.runId,
-              outputId: this.answer.outputId,
-              text: resultText,
-            }
-        }
-        finalText =
-          this.answer.finalize() ??
-          (this.planCapture.planPublication.plan && !this.answer.text ? '' : undefined)
-      } catch (error) {
-        this.failProjection(error)
-        return
-      }
-      this.runtime.recordEvidence(this.input, this.resolvedSessionId, {
-        kind: 'ended',
-        source: 'live_terminal',
-        outcome,
-        ...(this.planCapture.planPublication.unavailable ? { planUnavailable: true as const } : {}),
-        ...(this.answer.text ||
-        (outcome === 'completed' &&
-          (this.planCapture.planPublication.plan || this.planCapture.reviewResult))
-          ? {
-              output: {
-                outputId: this.answer.outputId,
-                text: this.answer.text,
-                completeness:
-                  outcome === 'completed' ? ('complete' as const) : ('partial' as const),
-                ...(outcome === 'completed' && this.planCapture.planPublication.plan
-                  ? { plan: this.planCapture.planPublication.plan }
-                  : {}),
-                ...(this.planCapture.planPublication.unavailable
-                  ? { planUnavailable: true as const }
-                  : {}),
-                ...(outcome === 'completed' && this.planCapture.reviewResult
-                  ? { reviewResult: this.planCapture.reviewResult }
-                  : {}),
-                ...(outcome === 'completed' && this.planCapture.inputResult
-                  ? { inputResult: this.planCapture.inputResult }
-                  : {}),
-              },
-            }
-          : {}),
-      })
-      if (finalText !== undefined)
-        yield {
-          agentId: 'claude',
-          type: 'text.completed',
-          turnId: this.input.runId,
-          outputId: this.answer.outputId,
-          text: finalText,
-        }
-      if (outcome === 'completed') {
-        if (this.planCapture.planPublication.plan)
-          yield {
-            agentId: 'claude',
-            type: 'collaboration.plan',
-            turnId: this.input.runId,
-            ...this.planCapture.planPublication.plan,
-          }
-        if (this.planCapture.reviewResult)
-          yield {
-            agentId: 'claude',
-            type: 'collaboration.review',
-            turnId: this.input.runId,
-            ...this.planCapture.reviewResult,
-          }
-      }
-      yield {
-        agentId: 'claude',
-        type: 'turn.completed',
-        turnId: this.input.runId,
-        outcome,
-      }
-      return
-    }
-  }
-
   private releaseExitedQuery(): Promise<void> {
     if (this.releaseExitedTask) return this.releaseExitedTask
     if (
@@ -1734,18 +841,10 @@ export class ClaudeTurnSession {
     // Register before the first await: close/drain callers join the same physical proof and cleanup.
     this.releaseExitedTask = Promise.resolve().then(async () => {
       await this.interruptTask
-      const drained = await Promise.allSettled([this.recordingTail, ...this.recordings])
-      let recordingFailed = drained.some((result) => result.status === 'rejected')
-      while (this.recordings.size) {
-        // oxlint-disable-next-line no-await-in-loop -- Drain the existing bounded recording owner before final proof.
-        const batch = await Promise.allSettled(this.recordings)
-        recordingFailed ||= batch.some((result) => result.status === 'rejected')
-      }
       const settledRoot = (): boolean =>
         this.actorObserved &&
         this.actorExited &&
         this.currentRequestMatched &&
-        !recordingFailed &&
         !this.rootObservationUnknown &&
         this.terminalOutcome === 'completed' &&
         this.readerEof &&
@@ -1754,27 +853,16 @@ export class ClaudeTurnSession {
         !this.projectionFailure &&
         !this.unfinishedSteering() &&
         !this.nativeWork.pending &&
-        this.tools.size === 0 &&
+        this.projector.outstandingToolCount === 0 &&
         this.planCapture.workflowCalls.size === 0 &&
-        this.peerToolCallIds.size === 0 &&
+        this.projector.outstandingPeerCallCount === 0 &&
         this.planCapture.planCalls.size === 0 &&
         !this.permissionWait.waiting
-      const terminalPlanProjectionFailed = await this.planCapture.verifyTerminalPlanOnExit(
-        settledRoot,
-        recordingFailed,
-      )
+      const terminalPlanProjectionFailed =
+        await this.planCapture.verifyTerminalPlanOnExit(settledRoot)
       this.transportReleased = true
-      this.sourceReader?.retire()
-      this.answer.dispose()
-      this.planCapture.dispose()
-      this.inputReservation?.release()
-      this.inputReservation = undefined
-      this.deferredResult = undefined
-      this.deferredResultMemory.release()
-      for (const entry of this.steeredInputs.values()) entry.reservation?.release()
-      this.signal.removeEventListener('abort', this.onAbort)
-      if (this.session) this.runtime.activeSessions.delete(this.session)
-      this.runtime.activeControllers.delete(this.abortController)
+      this.projector.clearDeferredResult()
+      this.sessionScope.dispose()
       const validInterruptedExit =
         this.actorObserved &&
         this.actorExited &&
@@ -1828,12 +916,14 @@ export class ClaudeTurnSession {
     const remainingMs = remainingStopBudgetMs(stopAbort)
     if (remainingMs <= 0) return Promise.resolve(false)
     return new Promise<boolean>((resolve) => {
+      let clearTimer: (() => void) | undefined
       const done = (): void => {
-        clearTimeout(timer)
+        clearTimer?.()
+        clearTimer = undefined
         this.actorExitWaiters.delete(done)
         resolve(this.actorExited)
       }
-      const timer = setTimeout(done, remainingMs)
+      clearTimer = this.sessionScope.setTimeout('actor_exit_wait', done, remainingMs)
       this.actorExitWaiters.add(done)
       if (this.actorExited) done()
     })
@@ -1892,13 +982,8 @@ export class ClaudeTurnSession {
           if (result.done) {
             // oxlint-disable-next-line no-await-in-loop -- Native EOF must include the one bounded Stop receipt before settling queued inputs.
             await this.interruptTask
-            if (this.deferredResult && !this.unfinishedSteering()) {
-              this.nativeResultAssistantText = this.deferredResultHasText
-              for (const event of this.projectMessage(this.deferredResult))
-                this.input.host?.effects?.recordArchivedEvent?.(event)
-            } else if (this.deferredEnding && !this.unfinishedSteering()) {
-              this.recordEnding(this.deferredEnding)
-            }
+            for (const event of this.projector.flushDeferredOnEof())
+              this.input.host?.effects?.recordArchivedEvent?.(event)
             if (!this.terminalKnown && !this.permissionRefused && !this.nativeNotStarted)
               this.runtime.recordEvidence(this.input, this.resolvedSessionId, {
                 kind: 'no_evidence',
@@ -1908,11 +993,11 @@ export class ClaudeTurnSession {
             break
           }
           const hadEnded = this.terminalKnown
-          for (const event of this.projectMessage(result.value))
+          for (const event of this.projector.projectMessage(result.value))
             this.input.host?.effects?.recordArchivedEvent?.(event)
           if (hadEnded) {
             // oxlint-disable-next-line no-await-in-loop -- One background body is durably sealed before reading the next SDK frame.
-            await this.backgroundReport(result.value)
+            await this.projector.backgroundReport(result.value)
           }
         }
       } catch {
@@ -1941,8 +1026,7 @@ export class ClaudeTurnSession {
         }
       } finally {
         this.closeInput()
-        await Promise.allSettled(this.recordings)
-        this.signal.removeEventListener('abort', this.onAbort)
+        this.detachAbortListener()
         this.readerSettled = true
         this.readerEof = effectsKnown
         await this.releaseExitedQuery()
@@ -1996,7 +1080,13 @@ export class ClaudeTurnSession {
           : this.skillInput?.promise,
         this.queryMemory,
         (reservation) => {
-          this.inputReservation = reservation
+          this.inputReservation = this.sessionScope.trackReservation(
+            'root_input_mem',
+            reservation,
+            () => {
+              this.inputReservation = undefined
+            },
+          )
         },
       )) {
         rootYielded = true
@@ -2017,6 +1107,9 @@ export class ClaudeTurnSession {
 
   async *run(): AsyncIterable<NormalizedAgentEvent> {
     this.signal.addEventListener('abort', this.onAbort, { once: true })
+    this.removeAbortListener = this.sessionScope.add('abort_listener', () => {
+      this.signal.removeEventListener('abort', this.onAbort)
+    })
     const peerServer = createClaudeTurnMcpServer({
       serverName: this.runtime.peerServerName,
       input: this.input,
@@ -2179,13 +1272,16 @@ export class ClaudeTurnSession {
             : {}),
         },
       })
-      this.runtime.activeSessions.add(this.session)
+      const createdSession = this.session
+      this.runtime.activeSessions.add(createdSession)
+      this.sessionScope.add('active_session', () => {
+        this.runtime.activeSessions.delete(createdSession)
+      })
 
       this.runtime.backgroundRuns.set(this.input.runId, {
         observation: this.observation,
         sourceGrant: this.sourceGrant,
         sourceReader: this.sourceReader,
-        recordings: this.recordings,
         executorId: this.nativeExecutorId,
         steer: (req, sig) => this.steer(req, sig),
         work: () => this.backgroundWork(),
@@ -2363,16 +1459,11 @@ export class ClaudeTurnSession {
         if (next.done) {
           // oxlint-disable-next-line no-await-in-loop -- Native EOF must include the one bounded Stop receipt before settling queued inputs.
           await this.interruptTask
-          if (this.deferredResult && !this.unfinishedSteering()) {
-            this.nativeResultAssistantText = this.deferredResultHasText
-            yield* this.projectMessage(this.deferredResult)
-          } else if (this.deferredEnding && !this.unfinishedSteering()) {
-            this.recordEnding(this.deferredEnding)
-          }
+          yield* this.projector.flushDeferredOnEof()
           this.iteratorDone = true
           break
         }
-        yield* this.projectMessage(next.value)
+        yield* this.projector.projectMessage(next.value)
         if (this.terminalKnown) {
           break
         }
@@ -2473,13 +1564,11 @@ export class ClaudeTurnSession {
         this.nativeNotStarted &&
         !this.inputWithheldError &&
         !this.observedBackgroundActivity &&
-        !this.recordings.size &&
         !this.permissionWait.waiting
       if (this.session && this.iterator && !this.iteratorDone && !emptyRejectedOwner) {
         void this.startDrain(this.iterator)
       } else {
-        this.signal.removeEventListener('abort', this.onAbort)
-        await Promise.allSettled(this.recordings)
+        this.detachAbortListener()
         if (!this.session || !this.iterator || this.iteratorDone || emptyRejectedOwner) {
           this.readerSettled = true
           this.readerEof = this.iteratorDone || emptyRejectedOwner

@@ -9,6 +9,27 @@ import { createInterface } from 'node:readline'
 
 import { OwnedProcessGroup } from './owned-process-group'
 
+/**
+ * High-volume Codex app-server streaming notifications that non-streaming probes
+ * and read-only history connections never consume (inspired by codex-plugin-cc).
+ * Deliberately excludes `account/updated` so usage probes still observe account switches.
+ */
+export const CODEX_NON_STREAMING_OPT_OUT_NOTIFICATIONS = Object.freeze([
+  'item/agentMessage/delta',
+  'item/plan/delta',
+  'item/reasoning/summaryTextDelta',
+  'item/reasoning/textDelta',
+  'item/commandExecution/outputDelta',
+  'item/fileChange/outputDelta',
+  'command/exec/outputDelta',
+  'process/outputDelta',
+  'rawResponseItem/completed',
+  'rawResponse/completed',
+  'turn/diff/updated',
+  'turn/plan/updated',
+  'thread/tokenUsage/updated',
+] as const)
+
 export async function withProbeTimeout<T>(
   operation: Promise<T>,
   timeoutMs: number,

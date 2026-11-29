@@ -138,30 +138,33 @@ it('upgrades the real 0060 schema through archive and native presence without lo
       projectId,
       agentId: 'codex',
       root: join(root, 'project'),
-      rootDevice: '1',
-      rootInode: '2',
-      stagingRoot: join(root, 'staging'),
+      preCheckpointId: null,
+      preTreeOid: createHash('sha1').update('pre-tree').digest('hex'),
     })
-    changes.recordBlob(beforeVersion.hash, before.byteLength)
-    changes.recordBlob(afterVersion.hash, after.byteLength)
-    changes.recordFiles(run.id, [
-      {
-        path: 'existing.txt',
-        previousPath: null,
-        kind: 'modified',
-        before: beforeVersion,
-        after: afterVersion,
-        beforeAvailable: true,
-        afterAvailable: true,
-        modeKnown: true,
-        undoStrategy: 'three_way',
-        additions: 1,
-        deletions: 1,
-        hidden: false,
-        reason: null,
-      },
-    ])
-    changes.finalize(run.id)
+    changes.settle({
+      id: run.id,
+      postCheckpointId: null,
+      postTreeOid: createHash('sha1').update('post-tree').digest('hex'),
+      files: [
+        {
+          path: 'existing.txt',
+          previousPath: null,
+          kind: 'modified',
+          before: beforeVersion,
+          after: afterVersion,
+          beforeBlobOid: beforeVersion.hash,
+          afterBlobOid: afterVersion.hash,
+          beforeAvailable: true,
+          afterAvailable: true,
+          modeKnown: true,
+          undoStrategy: 'three_way',
+          additions: 1,
+          deletions: 1,
+          hidden: false,
+          reason: null,
+        },
+      ],
+    })
     const blobPaths = [join(root, beforeVersion.hash), join(root, afterVersion.hash)]
     await Promise.all([writeFile(blobPaths[0]!, before), writeFile(blobPaths[1]!, after)])
     database.close()
@@ -169,6 +172,12 @@ it('upgrades the real 0060 schema through archive and native presence without lo
 
     // Build a genuine legacy database from the production migration prefix. Copy
     // fixture facts only through columns that existed then; never rewind a new schema.
+    const retiredLegacyTables = new Set([
+      'workspace_blobs',
+      'workspace_change_intents',
+      'workspace_change_sets',
+      'workspace_file_changes',
+    ])
     const source = new Database(join(root, 'seed.sqlite'), { readonly: true })
     legacy = new Database(filePath)
     const tables = names(
@@ -178,12 +187,27 @@ it('upgrades the real 0060 schema through archive and native presence without lo
         )
         .all(),
     )
+    const sourceTables = new Set(
+      names(
+        source
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> '__drizzle_migrations'",
+          )
+          .all(),
+      ),
+    )
     const facts = new Map<string, { columns: string[]; rows: unknown[] }>()
     try {
       legacy.pragma('foreign_keys = OFF')
       legacy.transaction(() => {
         for (const table of tables) {
-          const columns = names(legacy!.prepare(`PRAGMA table_info("${table}")`).all())
+          if (!sourceTables.has(table) || retiredLegacyTables.has(table)) continue
+          const sourceColumns = new Set(
+            names(source.prepare(`PRAGMA table_info("${table}")`).all()),
+          )
+          const columns = names(legacy!.prepare(`PRAGMA table_info("${table}")`).all()).filter(
+            (name) => sourceColumns.has(name),
+          )
           const projection = columns.map((name) => `"${name}"`).join(', ')
           const rows = source
             .prepare(`SELECT ${projection} FROM "${table}" ORDER BY rowid`)
@@ -232,9 +256,6 @@ it('upgrades the real 0060 schema through archive and native presence without lo
     expect(database.conversationRepository.read(sessionId).messages[0]?.content).toBe(
       'Existing message with image',
     )
-    expect(
-      database.workspaceChangesRepository.readPage({ changeSetId: run.id }).files[0],
-    ).toMatchObject({ path: 'existing.txt', before: beforeVersion, after: afterVersion })
     expect(await readFile(imagePath)).toEqual(image)
     expect(await readFile(blobPaths[0]!)).toEqual(before)
     expect(await readFile(blobPaths[1]!)).toEqual(after)

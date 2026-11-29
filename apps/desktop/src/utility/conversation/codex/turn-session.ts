@@ -42,7 +42,6 @@ import {
   collaborationReadOnly,
   collaborationReviewMode,
 } from '../collaboration-prompt'
-import { nativeEffectsUncertain } from '../native-file-changes'
 import { NativeWorkingMemory } from '../native-working-memory'
 import { TurnResourceScope } from '../turn-resource-scope'
 import { CodexTurnNativeObserver } from './native-event-observer'
@@ -214,9 +213,6 @@ export class CodexTurnSession {
       turns: new Map(),
       turnIds: new Set(),
       steerInputIds: new Set(),
-      recordings: new Set(),
-      recordingBytes: 0,
-      recordingTail: Promise.resolve(),
       foregroundCommands: new Map(),
       foregroundCommandBytes: 0,
       cancellationPending: false,
@@ -398,7 +394,6 @@ export class CodexTurnSession {
         !background.operations.size &&
         !background.spawns.size &&
         !background.interactions.size &&
-        !background.recordings.size &&
         !background.early.length &&
         terminal?.kind === 'ended' &&
         terminal.outcome === 'completed' &&
@@ -1227,57 +1222,6 @@ export class CodexTurnSession {
               yield proposal
             }
           } else {
-            if (Reflect.get(item, 'type') === 'fileChange') {
-              const pendingRecording = observer.getFileChangeRecording(item)
-              if (pendingRecording) {
-                // oxlint-disable-next-line no-await-in-loop -- Preserve applied native operation order without blocking Stop on slow file I/O.
-                await new Promise<void>((resolveRec, rejectRec) => {
-                  const recAbortError = (): AgentExecutionError =>
-                    readRunStopAbortReason(signal)?.reason === 'user_stop'
-                      ? new AgentExecutionError('user_stopped', 'Stopped by the user.', false)
-                      : new AgentExecutionError(
-                          'agent_process_crash',
-                          'Codex was interrupted.',
-                          false,
-                        )
-                  if (signal.aborted) {
-                    rejectRec(recAbortError())
-                    return
-                  }
-                  const onRecAbort = (): void => rejectRec(recAbortError())
-                  signal.addEventListener('abort', onRecAbort, { once: true })
-                  void pendingRecording.then(
-                    () => {
-                      signal.removeEventListener('abort', onRecAbort)
-                      resolveRec()
-                      return undefined
-                    },
-                    (recError: unknown) => {
-                      signal.removeEventListener('abort', onRecAbort)
-                      rejectRec(recError)
-                    },
-                  )
-                })
-              }
-            } else if (
-              [
-                'commandExecution',
-                'mcpToolCall',
-                'collabAgentToolCall',
-                'collabToolCall',
-                'dynamicToolCall',
-              ].includes(String(Reflect.get(item, 'type'))) &&
-              !(
-                Reflect.get(item, 'type') === 'mcpToolCall' &&
-                Reflect.get(item, 'server') === this.runtime.peerServerName &&
-                Reflect.get(item, 'tool') === 'read_collaboration_source'
-              )
-            ) {
-              nativeEffectsUncertain(
-                input,
-                'Native shell, MCP or child-Agent effects are not fully represented by file operation results.',
-              )
-            }
             const activity = describeTool(item, input.cwd, true)
             if (activity) {
               yield {
@@ -1487,18 +1431,14 @@ export class CodexTurnSession {
             this.runtime.disposed ||
             background.closed ||
             background.rootNotStarted ||
-            (background.rootTerminal &&
-              !observer.hasRootOperations() &&
-              background.recordings.size === 0 &&
-              !background.early.length)
-          // Wait up to the 10s monotonic deadline for rootTerminal + root operations/recordings drain.
+            (background.rootTerminal && !observer.hasRootOperations() && !background.early.length)
+          // Wait up to the 10s monotonic deadline for rootTerminal + root operations drain.
           // If rootTerminal arrives while only confirmed-stopped root commands remain open (C2),
           // allow a short 250ms grace window for late item/completed before closing only those commands.
           await waitUntil(
             () =>
               stopTerminalReady() ||
               (background.rootTerminal &&
-                background.recordings.size === 0 &&
                 !background.early.length &&
                 observer.hasStillOpenStoppedCommands()),
             () => remainingStopBudgetMs(stopAbort),
@@ -1614,7 +1554,6 @@ export class CodexTurnSession {
       }
       if (!connection?.isOpen) {
         if (!background.rootNotStarted) background.unknown = true
-        await Promise.allSettled(background.recordings)
         this.runtime.settleNativeBackground(background)
       } else {
         if (!background.rootTerminal && !background.rootNotStarted)

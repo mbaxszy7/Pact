@@ -63,7 +63,7 @@ import {
   preserveMessagesBeforeCutoffMutation,
 } from '../side-chat-persistence.js'
 import { backgroundReportId, validBodyText } from './helpers.js'
-import { confirmedNativeInitialization, recordOutputFailure } from './native-rebuild-queries.js'
+import { confirmedNativeInitialization, recordOutputFailure } from './native-control-queries.js'
 import {
   activeRunStatuses,
   BODY_PART_UNITS,

@@ -56,6 +56,11 @@ import {
   runReexecutionOperations,
   workflowTurns,
 } from '../schema/index.js'
+import {
+  isBoundNonGitCodeFixRun,
+  isLegacy0107CodeChangeRun,
+  isNonGitRecordingUnavailableReason,
+} from './collaboration-stage-queries.js'
 import { storedReceivedMetadata } from './helpers.js'
 import { RunOperationConflictError, type FrozenCollaborationAuthorization } from './types.js'
 
@@ -952,7 +957,11 @@ export function recoverAppliedWorkflowResult(
               ? {
                   kind: 'collaborate',
                   authorization: auth,
-                  hasCodeChanges: repo.runHasRecordedCodeChanges(run.sessionId, runId),
+                  hasCodeChanges:
+                    repo.runHasRecordedCodeChanges(run.sessionId, runId) ||
+                    isLegacy0107CodeChangeRun(run.workspaceRecordingUnavailableReason) ||
+                    (isNonGitRecordingUnavailableReason(run.workspaceRecordingUnavailableReason) &&
+                      isBoundNonGitCodeFixRun(repo, runId, task.review)),
                   hasPublishedPlan: false,
                   ...(planCaptureFailed ? { planCaptureFailed: true } : {}),
                   decision,
@@ -961,7 +970,13 @@ export function recoverAppliedWorkflowResult(
                 ? {
                     kind: 'work',
                     authorization: { ...auth, stage: auth.stage },
-                    hasCodeChanges: repo.runHasRecordedCodeChanges(run.sessionId, runId),
+                    hasCodeChanges:
+                      repo.runHasRecordedCodeChanges(run.sessionId, runId) ||
+                      isLegacy0107CodeChangeRun(run.workspaceRecordingUnavailableReason) ||
+                      ((auth.stage === 'implement' || auth.stage === 'repair') &&
+                        isNonGitRecordingUnavailableReason(
+                          run.workspaceRecordingUnavailableReason,
+                        )),
                     hasPublishedPlan: false,
                     ...(planCaptureFailed ? { planCaptureFailed: true } : {}),
                     decision,

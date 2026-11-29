@@ -153,13 +153,13 @@ test(
 )
 
 test(
-  'real Codex applied patch remains reviewable while unavailable history disables Undo',
+  'real Codex edits record Git checkpoints with Before/After previews and reversible Undo',
   { tag: ['@real', '@real-extended'] },
   async () => {
     test.setTimeout(600_000)
-    const ctx = await launchRealWorkspace('real-native-patch-review')
+    const ctx = await launchRealWorkspace('real-native-codex-checkpoints')
     try {
-      await writeFile(join(ctx.projectDirectory, 'a.ts'), baseline)
+      await writeFile(join(ctx.projectDirectory, 'a.ts'), baseline, { mode: 0o644 })
       if (process.platform === 'win32') {
         // This isolated Windows profile inherits readonly defaults; request the existing
         // Session-scoped Ask mode before exercising a project write.
@@ -184,38 +184,67 @@ test(
       const run = (await readRealConversation(ctx)).runs[0]!
       const page = await settledChanges(ctx, run.id)
       expect(await readFile(join(ctx.projectDirectory, 'a.ts'), 'utf8')).toBe(edited)
+      expect(page.changeSet).toMatchObject({
+        state: 'ready',
+        fileCount: 1,
+        undoUnavailableReason: null,
+      })
       expect(page.files).toHaveLength(1)
       expect(page.files[0]).toMatchObject({
         path: 'a.ts',
-        beforeAvailable: false,
-        undoStrategy: 'unavailable',
+        beforeAvailable: true,
+        afterAvailable: true,
+        undoStrategy: 'three_way',
       })
-      expect(page.files[0]?.patchVersions?.length).toBeGreaterThan(0)
+      const versionsAndCheckpoints = await ctx.page.evaluate(
+        async ({ id, sessionId }) => {
+          const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+          return {
+            before: await bridge.readWorkspaceChangeFile({
+              changeSetId: id,
+              path: 'a.ts',
+              side: 'before',
+            }),
+            after: await bridge.readWorkspaceChangeFile({
+              changeSetId: id,
+              path: 'a.ts',
+              side: 'after',
+            }),
+            checkpoints: await bridge.listSessionCheckpoints?.({ sessionId }),
+          }
+        },
+        { id: run.id, sessionId: ctx.sessionId },
+      )
+      expect(versionsAndCheckpoints.before).toMatchObject({
+        ok: true,
+        value: { status: 'available', file: { content: baseline } },
+      })
+      expect(versionsAndCheckpoints.after).toMatchObject({
+        ok: true,
+        value: { status: 'available', file: { content: edited } },
+      })
+      expect(versionsAndCheckpoints.checkpoints).toMatchObject({
+        ok: true,
+        value: { gitSupported: true, unavailableReason: null },
+      })
+      expect(
+        versionsAndCheckpoints.checkpoints?.ok
+          ? versionsAndCheckpoints.checkpoints.value.checkpoints.length
+          : 0,
+      ).toBeGreaterThanOrEqual(2)
       const card = ctx.page.locator(`[data-pact-workspace-changes="${run.id}"]`)
-      await expect(card.getByRole('button', { name: 'Undo', exact: true })).toBeDisabled()
-      await expect(card).toContainText(/complete|original|final|patch/iu)
-      const patch = await ctx.page.evaluate(async (id) => {
-        const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
-        return bridge.readWorkspaceChangeFile({
-          changeSetId: id,
-          path: 'a.ts',
-          side: 'patch',
-          patchIndex: 0,
-        })
-      }, run.id)
-      expect(patch.ok).toBe(true)
-      expect(JSON.stringify(patch)).toContain('before')
-      expect(JSON.stringify(patch)).toContain('after')
+      await expect(card.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled()
       await card.getByRole('button', { name: 'View changes', exact: true }).click()
       await expect(ctx.page.getByRole('button', { name: 'Close changes preview' })).toBeVisible()
       await ctx.page.getByRole('button', { name: 'Close changes preview' }).click()
+      await card.getByRole('button', { name: 'Undo', exact: true }).click()
+      await expect(card).toContainText('Undone')
+      expect(await readFile(join(ctx.projectDirectory, 'a.ts'), 'utf8')).toBe(baseline)
       await restartRealWorkspace(ctx)
-      await expect(
-        ctx.page
-          .locator(`[data-pact-workspace-changes="${run.id}"]`)
-          .getByRole('button', { name: 'Undo', exact: true }),
-      ).toBeDisabled()
-      expect(await readFile(join(ctx.projectDirectory, 'a.ts'), 'utf8')).toBe(edited)
+      await expect(ctx.page.locator(`[data-pact-workspace-changes="${run.id}"]`)).toContainText(
+        'Undone',
+      )
+      expect(await readFile(join(ctx.projectDirectory, 'a.ts'), 'utf8')).toBe(baseline)
       expect((await readRealConversation(ctx)).runs).toHaveLength(1)
     } finally {
       await closeRealWorkspace(ctx)

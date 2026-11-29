@@ -48,10 +48,28 @@ export function copyLegacyDatabase(
           )
           .all(),
       )
+      const currentTables = new Set(
+        names(
+          current.drizzle.all(
+            sql.raw(
+              "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name <> '__drizzle_migrations'",
+            ),
+          ),
+        ).map((row) => row.name),
+      )
       for (const { name } of tables) {
-        const columns = names(legacy.prepare(`PRAGMA table_info(${quote(name)})`).all()).filter(
-          (column) => name !== 'scheduling_settings' || column.name !== 'selection_json',
+        if (!currentTables.has(name)) continue
+        const currentColumns = new Set(
+          names(current.drizzle.all(sql.raw(`PRAGMA table_info(${quote(name)})`))).map(
+            (column) => column.name,
+          ),
         )
+        const columns = names(legacy.prepare(`PRAGMA table_info(${quote(name)})`).all()).filter(
+          (column) =>
+            currentColumns.has(column.name) &&
+            (name !== 'scheduling_settings' || column.name !== 'selection_json'),
+        )
+        if (columns.length === 0) continue
         const projection = columns.map((column) => quote(column.name)).join(', ')
         const rows = current.drizzle.all<Record<string, unknown>>(
           sql.raw(`SELECT ${projection} FROM ${quote(name)}`),

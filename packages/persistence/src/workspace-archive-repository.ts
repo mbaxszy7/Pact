@@ -10,6 +10,7 @@ import {
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
+import { isSessionLive } from './live-predicates.js'
 import {
   projects,
   sessions,
@@ -96,15 +97,15 @@ export function assertSessionAvailable(
     .from(sessions)
     .where(eq(sessions.id, sessionId))
     .get()
-  if (!session || session.archivedAt || session.status === 'archived')
+  if (!isSessionLive(session))
     throw new WorkspaceArchiveConflictError('This Session is archived. Nothing new was started.')
-  if (session.parentSessionId) {
+  if (session!.parentSessionId) {
     const parent = database
       .select({ archivedAt: sessions.archivedAt, status: sessions.status })
       .from(sessions)
-      .where(eq(sessions.id, session.parentSessionId))
+      .where(eq(sessions.id, session!.parentSessionId))
       .get()
-    if (!parent || parent.archivedAt || parent.status === 'archived')
+    if (!isSessionLive(parent))
       throw new WorkspaceArchiveConflictError(
         'The parent Session is archived. Nothing new was started.',
       )
@@ -112,12 +113,12 @@ export function assertSessionAvailable(
   const project = database
     .select({ archivedAt: projects.archivedAt })
     .from(projects)
-    .where(eq(projects.id, session.projectId))
+    .where(eq(projects.id, session!.projectId))
     .get()
   if (
     !project ||
     project.archivedAt ||
-    workspaceArchiveBlocked(database, session.projectId, sessionId, allowUnresolved)
+    workspaceArchiveBlocked(database, session!.projectId, sessionId, allowUnresolved)
   )
     throw new WorkspaceArchiveConflictError(
       'This Session or its Project is being archived. Nothing new was started.',

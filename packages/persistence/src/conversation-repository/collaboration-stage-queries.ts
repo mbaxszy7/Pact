@@ -30,6 +30,7 @@ import {
   conversationInputBatches,
   conversationInputBatchMembers,
   relayDecisions,
+  runReexecutionOperations,
   sessions,
   sessionSettingsRevisions,
   workflowTurns,
@@ -591,6 +592,90 @@ export function collaborationReplacementProjection(
   }
 }
 
+export const LEGACY_0107_RECORDING_UNAVAILABLE_REASON =
+  'Recorded before upgrading to Git Checkpoints.'
+
+export const NON_GIT_RECORDING_UNAVAILABLE_REASON =
+  'Checkpoints, Diff, and Undo require a Git repository. Initialize Git in this Project (and re-add it if needed) to enable them.'
+
+export function isLegacy0107CodeChangeRun(reason: string | null | undefined): boolean {
+  return reason === LEGACY_0107_RECORDING_UNAVAILABLE_REASON
+}
+
+export function isNonGitRecordingUnavailableReason(reason: string | null | undefined): boolean {
+  return reason === NON_GIT_RECORDING_UNAVAILABLE_REASON
+}
+
+export function isBoundNonGitCodeFixRun(
+  repo: ConversationRepositoryHost,
+  runId: string,
+  review?: CollaborationTask['review'] | null,
+): boolean {
+  let currentRunId: string | undefined = runId
+  const visited = new Set<string>()
+  let isFixLineage = false
+  for (let hop = 0; hop < 32 && currentRunId && !visited.has(currentRunId); hop += 1) {
+    visited.add(currentRunId)
+    const receipt = repo.database
+      .select({
+        action: collaborationActionReceipts.action,
+        basisJson: collaborationActionReceipts.basisJson,
+      })
+      .from(collaborationActionReceipts)
+      .where(eq(collaborationActionReceipts.boundRunId, currentRunId))
+      .limit(1)
+      .get()
+    if (!receipt) {
+      const replacement = repo.database
+        .select({ originalRunId: runReexecutionOperations.originalRunId })
+        .from(runReexecutionOperations)
+        .where(eq(runReexecutionOperations.replacementRunId, currentRunId))
+        .limit(1)
+        .get()
+      currentRunId = replacement?.originalRunId
+      continue
+    }
+    if (receipt.action === 'fix') {
+      isFixLineage = true
+      break
+    }
+    if (receipt.action !== 'retry') break
+    let previousRunId: string | undefined
+    try {
+      const basis: unknown = JSON.parse(receipt.basisJson)
+      if (basis && typeof basis === 'object' && 'handoff' in basis) {
+        const { handoff } = basis
+        if (handoff && typeof handoff === 'object' && 'freshnessGuard' in handoff) {
+          const { freshnessGuard } = handoff
+          if (
+            freshnessGuard &&
+            typeof freshnessGuard === 'object' &&
+            'runId' in freshnessGuard &&
+            typeof freshnessGuard.runId === 'string'
+          ) {
+            previousRunId = freshnessGuard.runId
+          }
+        }
+      }
+    } catch {
+      previousRunId = undefined
+    }
+    currentRunId = previousRunId
+  }
+  if (!isFixLineage) return false
+  if (review !== undefined) {
+    return review?.stage === 'code_review' && review.verdict === 'changes_requested'
+  }
+  const turn = repo.database
+    .select({ stateJson: workflowTurns.stateJson })
+    .from(workflowTurns)
+    .where(eq(workflowTurns.runId, runId))
+    .get()
+  if (!turn) return false
+  const frozen = decodedCollaboration(repo, turn.stateJson)
+  return frozen.review?.stage === 'code_review' && frozen.review.verdict === 'changes_requested'
+}
+
 export function reconcileCompletedCollaboration(
   repo: ConversationRepositoryHost,
   runId: string,
@@ -807,7 +892,13 @@ export function finishCollaboration(
         }),
       )
     } else if (auth.stage === 'collaborate') {
-      const hasCodeChanges = repo.runHasRecordedCodeChanges(run.sessionId, runId)
+      const isBoundCodeFix =
+        isNonGitRecordingUnavailableReason(run.workspaceRecordingUnavailableReason) &&
+        isBoundNonGitCodeFixRun(repo, runId, task.review)
+      const hasCodeChanges =
+        repo.runHasRecordedCodeChanges(run.sessionId, runId) ||
+        isLegacy0107CodeChangeRun(run.workspaceRecordingUnavailableReason) ||
+        isBoundCodeFix
       const hasPublishedPlan = Boolean(planSettled && turn.planBodyId)
       const planCaptureFailed = !hasPublishedPlan && repo.workflowPlanCaptureFailed(runId)
       const unanswered = !supersededInput && repo.workflowPlanHasUnansweredInput(runId)
@@ -833,7 +924,11 @@ export function finishCollaboration(
         }),
       )
     } else if (auth.stage === 'implement' || auth.stage === 'repair' || auth.stage === 'respond') {
-      const hasCodeChanges = repo.runHasRecordedCodeChanges(run.sessionId, runId)
+      const hasCodeChanges =
+        repo.runHasRecordedCodeChanges(run.sessionId, runId) ||
+        isLegacy0107CodeChangeRun(run.workspaceRecordingUnavailableReason) ||
+        ((auth.stage === 'implement' || auth.stage === 'repair') &&
+          isNonGitRecordingUnavailableReason(run.workspaceRecordingUnavailableReason))
       const hasPublishedPlan = Boolean(planSettled && turn.planBodyId)
       const planCaptureFailed = !hasPublishedPlan && repo.workflowPlanCaptureFailed(runId)
       const unanswered = !supersededInput && repo.workflowPlanHasUnansweredInput(runId)

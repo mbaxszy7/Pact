@@ -6013,9 +6013,6 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
     const dispatched: string[] = []
     const evidenceKinds: string[] = []
     const settledReports: Array<{ state: string; reason?: string | undefined }> = []
-    const recordedFileChanges: string[] = []
-    let releaseRecordFileChange!: () => void
-    const recordStarted = Promise.withResolvers<void>()
     let interruptSent = false
     let pushNotify!: (message: object) => void
 
@@ -6087,13 +6084,6 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
               recordNativeEvidence: (ev) => evidenceKinds.push(ev.kind),
             },
             effects: {
-              recordFileChange: async (change) => {
-                recordedFileChanges.push(change.path)
-                recordStarted.resolve()
-                await new Promise<void>((resolve) => {
-                  releaseRecordFileChange = resolve
-                })
-              },
               reportNativeEffects: (report) => {
                 settledReports.push({ state: report.state, reason: report.reason })
               },
@@ -6145,7 +6135,6 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
         method: 'turn/completed',
         params: { threadId: 'th-wave6a-1', turn: { id: 'turn-wave6a-1', status: 'completed' } },
       })
-      await recordStarted.promise
       await vi.waitFor(() => {
         expect(evidenceKinds).toContain('ended')
       })
@@ -6153,16 +6142,11 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
       abortController.abort()
       await iter.return?.()
 
-      // Must NOT send turn/interrupt to an already-ended turn, and must NOT settle before recordFileChange finishes.
+      // Must NOT send turn/interrupt to an already-ended turn, and settles cleanly once drained.
       expect(interruptSent).toBe(false)
-      expect(recordedFileChanges).toEqual(['/project/a.ts'])
-      expect(settledReports.some((r) => r.state === 'settled')).toBe(false)
-
-      releaseRecordFileChange()
       await vi.waitFor(() => {
         expect(settledReports).toContainEqual({ state: 'settled', reason: 'native_work_drained' })
       })
-      expect(recordedFileChanges).toEqual(['/project/a.ts'])
     } finally {
       await adapter.dispose()
     }

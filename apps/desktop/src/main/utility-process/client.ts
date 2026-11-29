@@ -97,11 +97,6 @@ import type {
   SessionSpeedSaveInput,
   UtilityRequest,
   UtilityResponse,
-  WorkspaceChangeFileReadInput,
-  WorkspaceChangeFilePreview,
-  WorkspaceChangesPage,
-  WorkspaceChangesReadInput,
-  WorkspaceChangesUndoInput,
   SchedulingSettings,
   SchedulingSettingsSave,
   SchedulingState,
@@ -176,6 +171,16 @@ import {
 import { RelayCredentialCrypto } from '../modules/settings/relay-credential-crypto'
 import { AgyStorageOperations } from './agy-storage-operations'
 import { DirectoryFileOperations } from './directory-file-operations'
+import {
+  forwardListSessionCheckpoints,
+  forwardPreviewSessionCheckpointRestore,
+  forwardReadSessionDiff,
+  forwardReadSessionDiffFile,
+  forwardReadWorkspaceChangeFile,
+  forwardReadWorkspaceChanges,
+  forwardRestoreSessionCheckpoint,
+  type WorkspaceChangesUtilityClientMethods,
+} from './workspace-changes-client'
 
 const REQUEST_TIMEOUT_MS = 2_000
 const STARTUP_TIMEOUT_MS = 10_000
@@ -189,7 +194,6 @@ const DEFAULT_SESSION_SETTINGS_TIMEOUT_MS = 45_000
 const PROVIDER_USAGE_REFRESH_TIMEOUT_MS = 40_000
 const SKILL_OPERATION_TIMEOUT_MS = 40_000
 const WORKSPACE_OPERATION_TIMEOUT_MS = 5_000
-const WORKSPACE_FILE_READ_TIMEOUT_MS = 15_000
 const COLLABORATION_ACTION_TIMEOUT_MS: Record<CollaborationAction, number> = {
   execute: CONVERSATION_SEND_TIMEOUT_MS,
   review_plan: CONVERSATION_SEND_TIMEOUT_MS,
@@ -230,7 +234,7 @@ export type NativeQuitPreparationAttempt =
   | { kind: 'not-sent'; error: AppError }
   | { kind: 'attempted'; result: RpcResult<NativeQuitPreparation> }
 
-export interface UtilityProcessClient {
+export interface UtilityProcessClient extends WorkspaceChangesUtilityClientMethods {
   getSchedulingState(input: SchedulingStateInput): Promise<RpcResult<SchedulingState>>
   getSchedulingSettings(): Promise<RpcResult<SchedulingSettings>>
   saveSchedulingSettings(input: SchedulingSettingsSave): Promise<RpcResult<SchedulingSettings>>
@@ -432,11 +436,6 @@ export interface UtilityProcessClient {
   subscribeConversation(listener: (patch: ConversationPatch, progress: boolean) => void): () => void
   subscribeSessionNotifications?(listener: (event: SessionNotificationEvent) => void): () => void
   readProjectFile(input: ProjectFileReadInput): Promise<RpcResult<ProjectFile>>
-  readWorkspaceChanges(input: WorkspaceChangesReadInput): Promise<RpcResult<WorkspaceChangesPage>>
-  readWorkspaceChangeFile(
-    input: WorkspaceChangeFileReadInput,
-  ): Promise<RpcResult<WorkspaceChangeFilePreview>>
-  undoWorkspaceChanges(input: WorkspaceChangesUndoInput): Promise<RpcResult<ConversationPatch>>
   listTerminals(input: TerminalListInput): Promise<RpcResult<TerminalListResult>>
   createTerminal(input: TerminalCreateInput): Promise<RpcResult<TerminalSummary>>
   setTerminalVisibility(
@@ -2460,48 +2459,42 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
     )
   }
 
-  async readWorkspaceChanges(
-    input: WorkspaceChangesReadInput,
-  ): Promise<RpcResult<WorkspaceChangesPage>> {
-    const result = await this.request(
-      { type: 'workspace-changes.read.request', input },
-      'workspace-changes.response',
-      WORKSPACE_OPERATION_TIMEOUT_MS,
-    )
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'workspace-changes.response'
-      ? result.response.result
-      : {
-          ok: false,
-          error: { code: 'INTERNAL', message: 'Unexpected workspace changes response.' },
-        }
-  }
+  readWorkspaceChanges: WorkspaceChangesUtilityClientMethods['readWorkspaceChanges'] = (input) =>
+    forwardReadWorkspaceChanges((r, t, ms) => this.request(r, t, ms), input)
 
-  async readWorkspaceChangeFile(
-    input: WorkspaceChangeFileReadInput,
-  ): Promise<RpcResult<WorkspaceChangeFilePreview>> {
-    const result = await this.request(
-      { type: 'workspace-changes.file-read.request', input },
-      'workspace-changes.file-response',
-      WORKSPACE_FILE_READ_TIMEOUT_MS,
-    )
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'workspace-changes.file-response'
-      ? result.response.result
-      : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected saved preview response.' } }
-  }
+  readWorkspaceChangeFile: WorkspaceChangesUtilityClientMethods['readWorkspaceChangeFile'] = (
+    input,
+  ) => forwardReadWorkspaceChangeFile((r, t, ms) => this.request(r, t, ms), input)
 
-  async undoWorkspaceChanges(
-    input: WorkspaceChangesUndoInput,
-  ): Promise<RpcResult<ConversationPatch>> {
-    return ElectronUtilityProcessClient.toConversationPatchResult(
+  undoWorkspaceChanges: WorkspaceChangesUtilityClientMethods['undoWorkspaceChanges'] = async (
+    input,
+  ) =>
+    ElectronUtilityProcessClient.toConversationPatchResult(
       await this.request(
         { type: 'workspace-changes.undo.request', input },
         'conversation.patch.response',
         WORKSPACE_UNDO_TIMEOUT_MS,
       ),
     )
-  }
+
+  listSessionCheckpoints: NonNullable<
+    WorkspaceChangesUtilityClientMethods['listSessionCheckpoints']
+  > = (input) => forwardListSessionCheckpoints((r, t, ms) => this.request(r, t, ms), input)
+
+  previewSessionCheckpointRestore: NonNullable<
+    WorkspaceChangesUtilityClientMethods['previewSessionCheckpointRestore']
+  > = (input) => forwardPreviewSessionCheckpointRestore((r, t, ms) => this.request(r, t, ms), input)
+
+  restoreSessionCheckpoint: NonNullable<
+    WorkspaceChangesUtilityClientMethods['restoreSessionCheckpoint']
+  > = (input) => forwardRestoreSessionCheckpoint((r, t, ms) => this.request(r, t, ms), input)
+
+  readSessionDiff: NonNullable<WorkspaceChangesUtilityClientMethods['readSessionDiff']> = (input) =>
+    forwardReadSessionDiff((r, t, ms) => this.request(r, t, ms), input)
+
+  readSessionDiffFile: NonNullable<WorkspaceChangesUtilityClientMethods['readSessionDiffFile']> = (
+    input,
+  ) => forwardReadSessionDiffFile((r, t, ms) => this.request(r, t, ms), input)
 
   async listTerminals(input: TerminalListInput): Promise<RpcResult<TerminalListResult>> {
     const result = await this.request(
@@ -2633,7 +2626,7 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
     const result = await this.request(
       { type: 'terminal.snapshot.request', input },
       'terminal.snapshot.response',
-      WORKSPACE_FILE_READ_TIMEOUT_MS,
+      15_000,
     )
     if (result.kind !== 'response') return { ok: false, error: result.error }
     return result.response.type === 'terminal.snapshot.response'

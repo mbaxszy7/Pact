@@ -1,16 +1,23 @@
-import { and, asc, count, eq, gt, inArray, isNull, ne, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, gt, inArray, lt, ne, or, sql } from 'drizzle-orm'
+import { randomUUID } from 'node:crypto'
 
 import {
+  SESSION_CHECKPOINT_PAGE_ITEMS,
+  SESSION_CHECKPOINT_PINNED_LIMIT,
+  SESSION_CHECKPOINT_RETENTION,
   WORKSPACE_CHANGE_FILES,
   WORKSPACE_CHANGE_PAGE_FILES,
   WORKSPACE_CHANGES_PAGE_BYTES,
-  WORKSPACE_FILE_BYTES,
-  WORKSPACE_STORAGE_BYTES,
+  checkpointRefNameSchema,
+  gitOidSchema,
+  sessionCheckpointSchema,
   workspaceChangeSetSchema,
   workspaceChangesPageSchema,
   workspaceChangesReadInputSchema,
   workspaceFileChangeSchema,
   type RuntimeAgentId,
+  type SessionCheckpoint,
+  type SessionCheckpointKind,
   type WorkspaceChangeSet,
   type WorkspaceChangesPage,
   type WorkspaceChangesReadInput,
@@ -19,38 +26,57 @@ import {
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
+import { appendAgentEvent } from './agent-event-journal.js'
 import {
+  agentEventJournal,
   agentRuns,
-  pactSchemaMeta,
+  sessionCheckpoints,
   sessions,
-  workspaceBlobs,
-  workspaceChangeIntents,
   workspaceChangeSets,
   workspaceFileChanges,
+  workspaceRestoreOps,
 } from './schema/index.js'
 
-export const WORKSPACE_ROUND_INTENTS = 1_024
-export const WORKSPACE_INTENT_BYTES = 1024 * 1024
-const PENDING_INTENT_PAGE_ITEMS = 100
-const STORAGE_BYTES_KEY = 'workspace_storage_bytes'
+const RECOVERABLE_SET_PAGE_ITEMS = 100
+const MAX_SKIPPED_PATHS_STORED = 256
+const PROTECTIVE_CHECKPOINT_RETENTION = 3
 
 export type WorkspaceChangeSetRecord = WorkspaceChangeSet & {
   root: string
-  rootDevice: string
-  rootInode: string
-  stagingRoot: string
+  rootDevice: string | null
+  rootInode: string | null
+  preTreeOid: string | null
+  postTreeOid: string | null
 }
 
-export interface WorkspaceChangeIntent {
+export type SessionCheckpointRecord = SessionCheckpoint & {
+  rootDevice: string | null
+  rootInode: string | null
+  skippedPaths: string[]
+  incomplete: boolean
+}
+
+export type PersistedWorkspaceFileChange = WorkspaceFileChange & {
+  beforeBlobOid: string | null
+  afterBlobOid: string | null
+}
+
+export interface WorkspaceRestoreOpRecord {
   id: string
-  changeSetId: string
-  kind: 'write' | 'delete' | 'move' | 'undo'
-  payload: Record<string, unknown>
-  retainedBytes: number
-  status: 'pending' | 'applied' | 'recovery_required'
+  projectId: string
+  sessionId: string
+  changeSetId: string | null
+  kind: 'undo' | 'checkpoint_restore'
+  status: 'applying' | 'recovery_required' | 'completed'
+  root: string
+  rootDevice: string | null
+  rootInode: string | null
+  protectiveCheckpointId: string | null
+  targetCheckpointId: string | null
+  targets: string[]
+  reason: string | null
   createdAt: string
   updatedAt: string
-  reconciledAt: string | null
 }
 
 type WorkspaceChangesQueryDb = Pick<PactDrizzleDatabase, 'select'>
@@ -69,9 +95,9 @@ export function aggregateWorkspaceFileStats(
   const row = database
     .select({
       visibleCount: sql<number>`coalesce(sum(case when ${workspaceFileChanges.hidden} = 0 then 1 else 0 end), 0)`,
-      undoableCount: sql<number>`coalesce(sum(case when ${workspaceFileChanges.hidden} = 0 and coalesce(json_extract(${workspaceFileChanges.nativeEvidenceJson}, '$.undoStrategy'), '') not in ('unavailable', 'patch') and coalesce(json_extract(${workspaceFileChanges.nativeEvidenceJson}, '$.beforeAvailable'), 1) != 0 and coalesce(json_extract(${workspaceFileChanges.nativeEvidenceJson}, '$.afterAvailable'), 1) != 0 and coalesce(json_extract(${workspaceFileChanges.nativeEvidenceJson}, '$.undone'), 0) = 0 then 1 else 0 end), 0)`,
-      notUndoneVisibleCount: sql<number>`coalesce(sum(case when ${workspaceFileChanges.hidden} = 0 and coalesce(json_extract(${workspaceFileChanges.nativeEvidenceJson}, '$.undone'), 0) = 0 then 1 else 0 end), 0)`,
-      incompleteCount: sql<number>`coalesce(sum(case when ${workspaceFileChanges.additions} is null or ${workspaceFileChanges.deletions} is null then 1 else 0 end), 0)`,
+      undoableCount: sql<number>`coalesce(sum(case when ${workspaceFileChanges.hidden} = 0 and ${workspaceFileChanges.undone} = 0 and ${workspaceFileChanges.reason} IS NULL then 1 else 0 end), 0)`,
+      notUndoneVisibleCount: sql<number>`coalesce(sum(case when ${workspaceFileChanges.hidden} = 0 and ${workspaceFileChanges.undone} = 0 then 1 else 0 end), 0)`,
+      incompleteCount: sql<number>`coalesce(sum(case when ${workspaceFileChanges.hidden} = 0 and (${workspaceFileChanges.additions} is null or ${workspaceFileChanges.deletions} is null) then 1 else 0 end), 0)`,
     })
     .from(workspaceFileChanges)
     .where(eq(workspaceFileChanges.changeSetId, changeSetId))
@@ -95,7 +121,7 @@ export function firstUnavailableFileReason(
       and(
         eq(workspaceFileChanges.changeSetId, changeSetId),
         eq(workspaceFileChanges.hidden, false),
-        sql`coalesce(json_extract(${workspaceFileChanges.nativeEvidenceJson}, '$.undone'), 0) = 0`,
+        eq(workspaceFileChanges.undone, false),
         sql`${workspaceFileChanges.reason} IS NOT NULL`,
       ),
     )
@@ -105,19 +131,25 @@ export function firstUnavailableFileReason(
   return row?.reason ?? null
 }
 
+function stripInternalChangeSetFields(row: typeof workspaceChangeSets.$inferSelect) {
+  const {
+    root,
+    rootDevice,
+    rootInode,
+    preTreeOid,
+    postTreeOid,
+    projectionPending: _projectionPending,
+    ...persisted
+  } = row
+  return { persisted, internal: { root, rootDevice, rootInode, preTreeOid, postTreeOid } }
+}
+
 /** Single authoritative summary builder shared by repository reads and publication validation. */
 export function buildWorkspaceChangeSetSummary(
   database: WorkspaceChangesQueryDb,
   row: typeof workspaceChangeSets.$inferSelect,
 ): WorkspaceChangeSet {
-  const {
-    root: _root,
-    rootDevice: _rootDevice,
-    rootInode: _rootInode,
-    stagingRoot: _stagingRoot,
-    projectionPending: _projectionPending,
-    ...persisted
-  } = row
+  const { persisted } = stripInternalChangeSetFields(row)
   const stats = aggregateWorkspaceFileStats(database, row.id)
   const roundWideBlocked =
     persisted.state === 'undone' ||
@@ -128,7 +160,7 @@ export function buildWorkspaceChangeSetSummary(
     persisted.undoUnavailableReason ??
     (persisted.state !== 'undone' && stats.notUndoneVisibleCount > stats.undoableCount
       ? (firstUnavailableFileReason(database, row.id) ??
-        'Complete original and final native file versions are unavailable for Undo.')
+        'Complete Git snapshot versions are unavailable for Undo.')
       : null)
   return workspaceChangeSetSchema.parse({
     ...persisted,
@@ -138,9 +170,956 @@ export function buildWorkspaceChangeSetSummary(
   })
 }
 
-/** Durable metadata only: Utility owns blob writes and filesystem application/recovery. */
+function parseJsonStringArray(raw: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter((item): item is string => typeof item === 'string')
+  } catch {
+    return []
+  }
+}
+
+function* chunked<T>(items: readonly T[], size = 128): Generator<T[]> {
+  for (let offset = 0; offset < items.length; offset += size) {
+    yield items.slice(offset, offset + size)
+  }
+}
+
+export function compareUtf8Path(a: string, b: string): number {
+  return Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'))
+}
+
+export function toPublicSessionCheckpoint(
+  row: SessionCheckpointRecord | typeof sessionCheckpoints.$inferSelect,
+): SessionCheckpoint {
+  const { rootDevice: _d, rootInode: _i, incomplete: _inc, ...rest } = row
+  const {
+    skippedPaths: _sp,
+    skippedPathsJson: _sj,
+    ...publicFields
+  } = rest as Record<string, unknown>
+  return sessionCheckpointSchema.parse(publicFields)
+}
+
+export function matchesPhysicalRoot(
+  storedDevice: string | null,
+  storedInode: string | null,
+  expectedDevice: string | null | undefined,
+  expectedInode: string | null | undefined,
+): boolean {
+  if (!storedDevice || !storedInode || !expectedDevice || !expectedInode) return true
+  return storedDevice === expectedDevice && storedInode === expectedInode
+}
+
+export function sliceWorkspaceFilePage(
+  candidates: readonly WorkspaceFileChange[],
+  hasRowsBeyond: boolean,
+  buildEnvelope: (files: WorkspaceFileChange[], nextPath: string | null) => unknown,
+): { files: WorkspaceFileChange[]; nextPath: string | null } {
+  const encoder = new TextEncoder()
+  const files: WorkspaceFileChange[] = []
+  for (let index = 0; index < candidates.length; index += 1) {
+    const candidate = candidates[index]!
+    const hasMoreAfter = index < candidates.length - 1 || hasRowsBeyond
+    const candidateNext = hasMoreAfter ? candidate.path : null
+    const probe = [...files, candidate]
+    if (
+      encoder.encode(JSON.stringify(buildEnvelope(probe, candidateNext))).byteLength >
+        WORKSPACE_CHANGES_PAGE_BYTES &&
+      files.length > 0
+    ) {
+      break
+    }
+    files.push(candidate)
+  }
+  const hasMore = files.length < candidates.length || hasRowsBeyond
+  return { files, nextPath: hasMore ? (files.at(-1)?.path ?? null) : null }
+}
+
+export function paginateWorkspaceFileList(
+  allFiles: readonly WorkspaceFileChange[],
+  afterPath: string | undefined,
+  buildEnvelope: (files: WorkspaceFileChange[], nextPath: string | null) => unknown,
+): { files: WorkspaceFileChange[]; nextPath: string | null } {
+  const sorted = [...allFiles].toSorted((a, b) => compareUtf8Path(a.path, b.path))
+  const filtered =
+    afterPath === undefined
+      ? sorted
+      : sorted.filter((file) => compareUtf8Path(file.path, afterPath) > 0)
+  return sliceWorkspaceFilePage(
+    filtered.slice(0, WORKSPACE_CHANGE_PAGE_FILES),
+    filtered.length > WORKSPACE_CHANGE_PAGE_FILES,
+    buildEnvelope,
+  )
+}
+
+/** Durable Git-ref checkpoint, round change-set, and restore-intent metadata; Utility owns Git subprocesses and disk I/O. */
+const NOT_FORKED_SET_SQL = sql`NOT EXISTS (SELECT 1 FROM ${agentRuns} r WHERE r.id=${workspaceChangeSets.runId} AND r.fork_source_run_id IS NOT NULL)`
+const FORKED_SET_SQL = sql`EXISTS (SELECT 1 FROM ${agentRuns} r WHERE r.id=${workspaceChangeSets.runId} AND r.fork_source_run_id IS NOT NULL)`
+
 export class WorkspaceChangesRepository {
   constructor(private readonly database: PactDrizzleDatabase) {}
+
+  // Session Checkpoints
+
+  nextCheckpointSequence(sessionId: string): number {
+    const row = this.database
+      .select({
+        maxSequence: sql<number>`coalesce(max(${sessionCheckpoints.sequence}), 0)`,
+      })
+      .from(sessionCheckpoints)
+      .where(eq(sessionCheckpoints.sessionId, sessionId))
+      .get()
+    return (row?.maxSequence ?? 0) + 1
+  }
+
+  recordCheckpoint(input: {
+    id?: string
+    sessionId: string
+    projectId: string
+    runId?: string | null
+    sequence: number
+    kind: SessionCheckpointKind
+    refName?: string
+    commitOid: string
+    treeOid: string
+    headCommitOid?: string | null
+    pinned?: boolean
+    sourceCheckpointId?: string | null
+    rootDevice?: string | null
+    rootInode?: string | null
+    skippedPaths?: string[]
+    incomplete?: boolean
+    createdAt?: string
+  }): SessionCheckpointRecord {
+    const canonicalRef = checkpointRefNameSchema.parse(
+      `refs/pact/checkpoints/${input.sessionId}/${input.sequence}`,
+    )
+    if (input.refName !== undefined && input.refName !== canonicalRef) {
+      throw new Error('Checkpoint refName does not match sessionId and sequence.')
+    }
+    this.assertSessionInProject(
+      input.sessionId,
+      input.projectId,
+      'Checkpoint Session does not belong to this Project.',
+    )
+    if (input.runId) {
+      const run = this.database
+        .select({ sessionId: agentRuns.sessionId })
+        .from(agentRuns)
+        .where(eq(agentRuns.id, input.runId))
+        .get()
+      if (!run || run.sessionId !== input.sessionId) {
+        throw new Error('Checkpoint runId does not belong to this Session.')
+      }
+    }
+    const checkpoint = sessionCheckpointSchema.parse({
+      id: input.id ?? randomUUID(),
+      sessionId: input.sessionId,
+      projectId: input.projectId,
+      runId: input.runId ?? null,
+      sequence: input.sequence,
+      kind: input.kind,
+      refName: canonicalRef,
+      commitOid: gitOidSchema.parse(input.commitOid),
+      treeOid: gitOidSchema.parse(input.treeOid),
+      headCommitOid: input.headCommitOid ? gitOidSchema.parse(input.headCommitOid) : null,
+      pinned: input.pinned ?? false,
+      sourceCheckpointId: input.sourceCheckpointId ?? null,
+      createdAt: input.createdAt ?? new Date().toISOString(),
+    })
+    const uniqueSkipped = [...new Set(input.skippedPaths ?? [])]
+    const skippedPaths = uniqueSkipped.slice(0, MAX_SKIPPED_PATHS_STORED)
+    const incomplete = Boolean(input.incomplete) || uniqueSkipped.length > MAX_SKIPPED_PATHS_STORED
+    const rootDevice = input.rootDevice ?? null
+    const rootInode = input.rootInode ?? null
+    this.database.transaction(() => {
+      if (checkpoint.pinned) {
+        this.assertPinLimitAvailable(checkpoint.sessionId)
+      }
+      this.database
+        .insert(sessionCheckpoints)
+        .values({
+          ...checkpoint,
+          rootDevice,
+          rootInode,
+          skippedPathsJson: JSON.stringify(skippedPaths),
+          incomplete,
+        })
+        .run()
+    })
+    return { ...checkpoint, rootDevice, rootInode, skippedPaths, incomplete }
+  }
+
+  findCheckpoint(id: string): SessionCheckpointRecord | undefined {
+    const row = this.database
+      .select()
+      .from(sessionCheckpoints)
+      .where(eq(sessionCheckpoints.id, id))
+      .get()
+    return row ? WorkspaceChangesRepository.toCheckpointRecord(row) : undefined
+  }
+
+  listCheckpointsPage(
+    sessionId: string,
+    afterSequence?: number,
+  ): { checkpoints: SessionCheckpoint[]; nextSequence: number | null } {
+    const rows = this.database
+      .select()
+      .from(sessionCheckpoints)
+      .where(
+        and(
+          eq(sessionCheckpoints.sessionId, sessionId),
+          afterSequence === undefined ? undefined : gt(sessionCheckpoints.sequence, afterSequence),
+        ),
+      )
+      .orderBy(asc(sessionCheckpoints.sequence))
+      .limit(SESSION_CHECKPOINT_PAGE_ITEMS + 1)
+      .all()
+    const hasMore = rows.length > SESSION_CHECKPOINT_PAGE_ITEMS
+    const checkpoints = rows.slice(0, SESSION_CHECKPOINT_PAGE_ITEMS).map(toPublicSessionCheckpoint)
+    return {
+      checkpoints,
+      nextSequence: hasMore ? (checkpoints.at(-1)?.sequence ?? null) : null,
+    }
+  }
+
+  findBaselineCheckpoint(sessionId: string): SessionCheckpointRecord | undefined {
+    const row = this.database
+      .select()
+      .from(sessionCheckpoints)
+      .where(eq(sessionCheckpoints.sessionId, sessionId))
+      .orderBy(
+        sql`case when ${sessionCheckpoints.kind} = 'task_baseline' then 0 else 1 end`,
+        asc(sessionCheckpoints.sequence),
+      )
+      .limit(1)
+      .get()
+    return row ? WorkspaceChangesRepository.toCheckpointRecord(row) : undefined
+  }
+
+  findLatestCheckpoint(
+    sessionId: string,
+    options?: { excludeProtective?: boolean },
+  ): SessionCheckpointRecord | undefined {
+    const row = this.database
+      .select()
+      .from(sessionCheckpoints)
+      .where(
+        and(
+          eq(sessionCheckpoints.sessionId, sessionId),
+          options?.excludeProtective
+            ? ne(sessionCheckpoints.kind, 'protective_restore')
+            : undefined,
+        ),
+      )
+      .orderBy(desc(sessionCheckpoints.sequence))
+      .limit(1)
+      .get()
+    return row ? WorkspaceChangesRepository.toCheckpointRecord(row) : undefined
+  }
+
+  private assertPinLimitAvailable(sessionId: string): void {
+    const countRow = this.database
+      .select({ count: sql<number>`count(*)` })
+      .from(sessionCheckpoints)
+      .where(and(eq(sessionCheckpoints.sessionId, sessionId), eq(sessionCheckpoints.pinned, true)))
+      .get()
+    if ((countRow?.count ?? 0) >= SESSION_CHECKPOINT_PINNED_LIMIT) {
+      throw new Error(
+        `At most ${SESSION_CHECKPOINT_PINNED_LIMIT} checkpoints can be pinned per Session.`,
+      )
+    }
+  }
+
+  setCheckpointPinned(id: string, pinned: boolean): SessionCheckpoint {
+    return this.database.transaction(() => {
+      const existing = this.findCheckpoint(id)
+      if (!existing) throw new Error('Session Checkpoint does not exist.')
+      if (pinned && !existing.pinned) {
+        this.assertPinLimitAvailable(existing.sessionId)
+      }
+      const updated = this.database
+        .update(sessionCheckpoints)
+        .set({ pinned })
+        .where(eq(sessionCheckpoints.id, id))
+        .returning()
+        .get()
+      if (!updated) throw new Error('Session Checkpoint does not exist.')
+      return toPublicSessionCheckpoint(updated)
+    })
+  }
+
+  /** Lists all tracked checkpoint ref names for a Session (used for bounded orphan ref cleanup under lock). */
+  listSessionCheckpointRefNames(sessionId: string): Set<string> {
+    const rows = this.database
+      .select({ refName: sessionCheckpoints.refName })
+      .from(sessionCheckpoints)
+      .where(eq(sessionCheckpoints.sessionId, sessionId))
+      .all()
+    return new Set(rows.map((r) => r.refName))
+  }
+
+  /**
+   * Returns up to `maxBatch` unpinned checkpoints beyond `retention`, ALWAYS protecting (before
+   * counting FIFO slots): pinned, earliest baseline, latest protective & non-protective,
+   * `extraProtectedIds`, recording/unfinished-restore refs, cross-session forks, and other roots.
+   */
+  findPrunableCheckpoints(
+    sessionId: string,
+    retention = SESSION_CHECKPOINT_RETENTION,
+    options: {
+      maxBatch?: number
+      extraProtectedIds?: ReadonlySet<string>
+      rootDevice?: string
+      rootInode?: string
+    } = {},
+  ): SessionCheckpointRecord[] {
+    const maxBatch = Math.max(1, Math.min(64, options.maxBatch ?? 64))
+    const protectedIds = new Set<string>(options.extraProtectedIds)
+    const pickAnchor = (filter: ReturnType<typeof eq>, ascending = false) =>
+      this.database
+        .select({ id: sessionCheckpoints.id, projectId: sessionCheckpoints.projectId })
+        .from(sessionCheckpoints)
+        .where(and(eq(sessionCheckpoints.sessionId, sessionId), filter))
+        .orderBy(ascending ? asc(sessionCheckpoints.sequence) : desc(sessionCheckpoints.sequence))
+        .limit(1)
+        .get()
+    const anchors = [
+      pickAnchor(eq(sessionCheckpoints.kind, 'task_baseline'), true),
+      pickAnchor(eq(sessionCheckpoints.kind, 'protective_restore')),
+      pickAnchor(ne(sessionCheckpoints.kind, 'protective_restore')),
+    ]
+    let projectId: string | undefined
+    for (const anchor of anchors) {
+      if (!anchor) continue
+      protectedIds.add(anchor.id)
+      projectId ??= anchor.projectId
+    }
+    if (!projectId) return []
+
+    const activeRefs = [
+      ...this.database
+        .select({
+          a: workspaceChangeSets.preCheckpointId,
+          b: workspaceChangeSets.postCheckpointId,
+        })
+        .from(workspaceChangeSets)
+        .where(
+          and(
+            eq(workspaceChangeSets.sessionId, sessionId),
+            eq(workspaceChangeSets.state, 'recording'),
+          ),
+        )
+        .all(),
+      ...this.database
+        .select({
+          a: workspaceRestoreOps.protectiveCheckpointId,
+          b: workspaceRestoreOps.targetCheckpointId,
+        })
+        .from(workspaceRestoreOps)
+        .where(
+          and(
+            eq(workspaceRestoreOps.sessionId, sessionId),
+            ne(workspaceRestoreOps.status, 'completed'),
+          ),
+        )
+        .all(),
+    ]
+    for (const ref of activeRefs) {
+      if (ref.a) protectedIds.add(ref.a)
+      if (ref.b) protectedIds.add(ref.b)
+    }
+
+    // Pre-seed trees already anchored by pinned or ID-protected checkpoints on this physical root so
+    // duplicate ordinary checkpoints with the same Fork-inherited tree still age out via FIFO.
+    const anchoredProtectedTrees = new Set<string>()
+    const protectedList = [...protectedIds]
+    for (const anchorRow of this.database
+      .select({
+        treeOid: sessionCheckpoints.treeOid,
+        rootDevice: sessionCheckpoints.rootDevice,
+        rootInode: sessionCheckpoints.rootInode,
+      })
+      .from(sessionCheckpoints)
+      .where(
+        and(
+          eq(sessionCheckpoints.sessionId, sessionId),
+          or(
+            eq(sessionCheckpoints.pinned, true),
+            protectedList.length > 0 ? inArray(sessionCheckpoints.id, protectedList) : undefined,
+          ),
+        ),
+      )
+      .all()) {
+      if (
+        matchesPhysicalRoot(
+          anchorRow.rootDevice,
+          anchorRow.rootInode,
+          options.rootDevice,
+          options.rootInode,
+        )
+      ) {
+        anchoredProtectedTrees.add(anchorRow.treeOid)
+      }
+    }
+
+    const prunable: SessionCheckpointRecord[] = []
+    const checkedTrees = new Map<string, boolean>()
+    const PAGE_SIZE = 128
+    let cursorSequence: number | undefined
+    let keptUnprotected = 0
+    let keptProtective = 0
+    const extraProtectiveSlots = Math.max(0, PROTECTIVE_CHECKPOINT_RETENTION - 1)
+
+    for (let page = 0; page < 64 && prunable.length < maxBatch; page += 1) {
+      const rows = this.database
+        .select()
+        .from(sessionCheckpoints)
+        .where(
+          and(
+            eq(sessionCheckpoints.sessionId, sessionId),
+            eq(sessionCheckpoints.pinned, false),
+            cursorSequence === undefined
+              ? undefined
+              : lt(sessionCheckpoints.sequence, cursorSequence),
+          ),
+        )
+        .orderBy(desc(sessionCheckpoints.sequence))
+        .limit(PAGE_SIZE)
+        .all()
+      if (rows.length === 0) break
+      cursorSequence = rows.at(-1)!.sequence
+
+      const matchingRows = rows.filter((r) =>
+        matchesPhysicalRoot(r.rootDevice, r.rootInode, options.rootDevice, options.rootInode),
+      )
+      const uncachedTrees = [
+        ...new Set(
+          matchingRows
+            .filter(
+              (r) =>
+                !protectedIds.has(r.id) &&
+                !anchoredProtectedTrees.has(r.treeOid) &&
+                !checkedTrees.has(r.treeOid),
+            )
+            .map((r) => r.treeOid),
+        ),
+      ]
+      if (uncachedTrees.length > 0) {
+        const referenced = new Set<string>()
+        // Protect cross-session tree anchors ONLY for Fork-inherited history or in-flight/recovery
+        // work on the SAME physical root; ordinary settled Sessions age out independently.
+        for (const col of [
+          workspaceChangeSets.preTreeOid,
+          workspaceChangeSets.postTreeOid,
+        ] as const) {
+          for (const hit of this.database
+            .select({
+              oid: col,
+              rootDevice: workspaceChangeSets.rootDevice,
+              rootInode: workspaceChangeSets.rootInode,
+            })
+            .from(workspaceChangeSets)
+            .where(
+              and(
+                eq(workspaceChangeSets.projectId, projectId),
+                ne(workspaceChangeSets.sessionId, sessionId),
+                inArray(col, uncachedTrees),
+                or(
+                  inArray(workspaceChangeSets.state, ['recording', 'recovery_required']),
+                  FORKED_SET_SQL,
+                ),
+              ),
+            )
+            .all()) {
+            if (
+              hit.oid &&
+              matchesPhysicalRoot(
+                hit.rootDevice,
+                hit.rootInode,
+                options.rootDevice,
+                options.rootInode,
+              )
+            ) {
+              referenced.add(hit.oid)
+            }
+          }
+        }
+        for (const oid of uncachedTrees) checkedTrees.set(oid, referenced.has(oid))
+      }
+
+      for (const row of matchingRows) {
+        if (protectedIds.has(row.id)) {
+          anchoredProtectedTrees.add(row.treeOid)
+          continue
+        }
+        if (row.kind === 'protective_restore') {
+          if (keptProtective < extraProtectiveSlots) {
+            keptProtective += 1
+            anchoredProtectedTrees.add(row.treeOid)
+            continue
+          }
+        } else if (keptUnprotected < retention) {
+          keptUnprotected += 1
+          anchoredProtectedTrees.add(row.treeOid)
+          continue
+        }
+        if (checkedTrees.get(row.treeOid) && !anchoredProtectedTrees.has(row.treeOid)) {
+          // Keep ONE deterministic newest representative per cross-session protected tree so
+          // duplicate ordinary checkpoints with the same tree still age out cleanly.
+          anchoredProtectedTrees.add(row.treeOid)
+          continue
+        }
+        prunable.push(WorkspaceChangesRepository.toCheckpointRecord(row))
+        if (prunable.length >= maxBatch) break
+      }
+      if (rows.length < PAGE_SIZE) break
+    }
+    return prunable
+  }
+
+  /** Deletes pruned checkpoints in chunks, degrading unanchored change sets and bumping affected revisions. */
+  deleteCheckpoints(ids: string[]): WorkspaceChangeSet[] {
+    if (ids.length === 0) return []
+    const affectedIds = new Set<string>()
+    const agedOutReason =
+      'This round aged out of the retained checkpoint window; its Git snapshot is no longer pinned for Undo.'
+    this.database.transaction(() => {
+      const deleting: Array<{
+        projectId: string
+        sessionId: string
+        treeOid: string
+        rootDevice: string | null
+        rootInode: string | null
+      }> = []
+      const directSetIds = new Set<string>()
+      for (const chunk of chunked(ids)) {
+        deleting.push(
+          ...this.database
+            .select({
+              projectId: sessionCheckpoints.projectId,
+              sessionId: sessionCheckpoints.sessionId,
+              treeOid: sessionCheckpoints.treeOid,
+              rootDevice: sessionCheckpoints.rootDevice,
+              rootInode: sessionCheckpoints.rootInode,
+            })
+            .from(sessionCheckpoints)
+            .where(inArray(sessionCheckpoints.id, chunk))
+            .all(),
+        )
+        for (const r of this.database
+          .select({ id: workspaceChangeSets.id })
+          .from(workspaceChangeSets)
+          .where(
+            or(
+              inArray(workspaceChangeSets.preCheckpointId, chunk),
+              inArray(workspaceChangeSets.postCheckpointId, chunk),
+            ),
+          )
+          .all()) {
+          directSetIds.add(r.id)
+        }
+      }
+      if (deleting.length === 0) return
+      for (const chunk of chunked(ids)) {
+        this.database.delete(sessionCheckpoints).where(inArray(sessionCheckpoints.id, chunk)).run()
+      }
+
+      const byProject = new Map<
+        string,
+        {
+          projectId: string
+          trees: Map<string, Array<{ rootDevice: string | null; rootInode: string | null }>>
+        }
+      >()
+      for (const row of deleting) {
+        let bucket = byProject.get(row.projectId)
+        if (!bucket) {
+          bucket = { projectId: row.projectId, trees: new Map() }
+          byProject.set(row.projectId, bucket)
+        }
+        let roots = bucket.trees.get(row.treeOid)
+        if (!roots) {
+          roots = []
+          bucket.trees.set(row.treeOid, roots)
+        }
+        if (!roots.some((r) => r.rootDevice === row.rootDevice && r.rootInode === row.rootInode)) {
+          roots.push({ rootDevice: row.rootDevice, rootInode: row.rootInode })
+        }
+      }
+      const degradedIds = new Set<string>()
+      for (const { projectId, trees } of byProject.values()) {
+        const treeList = [...trees.keys()]
+        const survivingAnchors = new Map<
+          string,
+          Array<{ rootDevice: string | null; rootInode: string | null }>
+        >()
+        for (const chunk of chunked(treeList)) {
+          for (const r of this.database
+            .select({
+              oid: sessionCheckpoints.treeOid,
+              rootDevice: sessionCheckpoints.rootDevice,
+              rootInode: sessionCheckpoints.rootInode,
+            })
+            .from(sessionCheckpoints)
+            .where(
+              and(
+                eq(sessionCheckpoints.projectId, projectId),
+                inArray(sessionCheckpoints.treeOid, chunk),
+              ),
+            )
+            .all()) {
+            let list = survivingAnchors.get(r.oid)
+            if (!list) {
+              list = []
+              survivingAnchors.set(r.oid, list)
+            }
+            list.push({ rootDevice: r.rootDevice, rootInode: r.rootInode })
+          }
+        }
+        const treeLostAnchorForRoot = (
+          oid: string | null,
+          rootDevice: string | null,
+          rootInode: string | null,
+        ): boolean => {
+          if (!oid) return false
+          const deletedRoots = trees.get(oid)
+          if (
+            !deletedRoots ||
+            !deletedRoots.some((dr) =>
+              matchesPhysicalRoot(rootDevice, rootInode, dr.rootDevice, dr.rootInode),
+            )
+          ) {
+            return false
+          }
+          const survivors = survivingAnchors.get(oid) ?? []
+          return !survivors.some((sr) =>
+            matchesPhysicalRoot(rootDevice, rootInode, sr.rootDevice, sr.rootInode),
+          )
+        }
+        for (const chunk of chunked(treeList)) {
+          for (const setRow of this.database
+            .select({
+              id: workspaceChangeSets.id,
+              state: workspaceChangeSets.state,
+              undoUnavailableReason: workspaceChangeSets.undoUnavailableReason,
+              rootDevice: workspaceChangeSets.rootDevice,
+              rootInode: workspaceChangeSets.rootInode,
+              preTreeOid: workspaceChangeSets.preTreeOid,
+              postTreeOid: workspaceChangeSets.postTreeOid,
+            })
+            .from(workspaceChangeSets)
+            .where(
+              and(
+                eq(workspaceChangeSets.projectId, projectId),
+                NOT_FORKED_SET_SQL,
+                or(
+                  inArray(workspaceChangeSets.preTreeOid, chunk),
+                  inArray(workspaceChangeSets.postTreeOid, chunk),
+                ),
+              ),
+            )
+            .all()) {
+            if (
+              setRow.state === 'undone' ||
+              setRow.state === 'recovery_required' ||
+              degradedIds.has(setRow.id)
+            ) {
+              continue
+            }
+            const lostPre = treeLostAnchorForRoot(
+              setRow.preTreeOid,
+              setRow.rootDevice,
+              setRow.rootInode,
+            )
+            const lostPost = treeLostAnchorForRoot(
+              setRow.postTreeOid,
+              setRow.rootDevice,
+              setRow.rootInode,
+            )
+            if (!lostPre && !lostPost) continue
+            degradedIds.add(setRow.id)
+            this.bumpChangeSet(setRow.id, {
+              state: 'mixed',
+              undoUnavailableReason: setRow.undoUnavailableReason ?? agedOutReason,
+            })
+            affectedIds.add(setRow.id)
+          }
+        }
+      }
+      for (const setId of directSetIds) {
+        if (degradedIds.has(setId)) continue
+        this.bumpChangeSet(setId, {})
+        affectedIds.add(setId)
+      }
+    })
+    return [...affectedIds].map((id) => this.summary(id))
+  }
+
+  // Durable Restore / Undo Operation Intents
+
+  beginRestoreOp(
+    input: Omit<
+      WorkspaceRestoreOpRecord,
+      'id' | 'status' | 'reason' | 'createdAt' | 'updatedAt' | 'changeSetId' | 'targetCheckpointId'
+    > & { id?: string; changeSetId?: string | null; targetCheckpointId?: string | null },
+  ): WorkspaceRestoreOpRecord {
+    const now = new Date().toISOString()
+    const targets = [...new Set(input.targets)]
+    if (targets.length > WORKSPACE_CHANGE_FILES * 2) {
+      throw new Error('Restore operation exceeds the maximum tracked endpoint budget.')
+    }
+    this.assertSessionInProject(
+      input.sessionId,
+      input.projectId,
+      'Restore operation Session does not belong to this Project.',
+    )
+    if (input.changeSetId) {
+      const setRow = this.find(input.changeSetId)
+      if (!setRow || setRow.sessionId !== input.sessionId || setRow.projectId !== input.projectId) {
+        throw new Error('Restore operation change set does not belong to this Session.')
+      }
+    }
+    for (const cpId of [input.targetCheckpointId, input.protectiveCheckpointId]) {
+      if (!cpId) continue
+      const cp = this.findCheckpoint(cpId)
+      if (!cp || cp.sessionId !== input.sessionId || cp.projectId !== input.projectId) {
+        throw new Error('Restore operation checkpoint does not belong to this Session.')
+      }
+    }
+    const { targets: _t, ...fields } = input
+    const base = {
+      ...fields,
+      id: input.id ?? randomUUID(),
+      changeSetId: input.changeSetId ?? null,
+      targetCheckpointId: input.targetCheckpointId ?? null,
+      status: 'applying' as const,
+      reason: null,
+      createdAt: now,
+      updatedAt: now,
+    }
+    this.database
+      .insert(workspaceRestoreOps)
+      .values({ ...base, targetsJson: JSON.stringify(targets) })
+      .run()
+    return { ...base, targets }
+  }
+
+  /** Removes a restore op that aborted BEFORE the first disk write. */
+  cancelRestoreOpBeforeWrite(opId: string): void {
+    this.database
+      .delete(workspaceRestoreOps)
+      .where(and(eq(workspaceRestoreOps.id, opId), eq(workspaceRestoreOps.status, 'applying')))
+      .run()
+  }
+
+  /**
+   * Atomically completes a verified Checkpoint Restore op, writes its audit fact, and optionally
+   * clears matching-physical-root recovery barriers in the same SQLite transaction.
+   */
+  completeCheckpointRestoreOp(input: {
+    opId?: string | null
+    sessionId: string
+    checkpointId: string
+    protectiveCheckpointId: string | null
+    appliedFileCount: number
+    targetTreeOid: string
+    liveTreeOidBefore: string
+    resolveRootRecovery?: {
+      root: string
+      rootDevice?: string | null
+      rootInode?: string | null
+      clearOrphanedApplying?: boolean
+    }
+  }): WorkspaceChangeSet[] {
+    if (input.opId) {
+      if (input.appliedFileCount < 0) throw new Error('Invalid appliedFileCount.')
+    } else if (input.appliedFileCount !== 0 || input.targetTreeOid !== input.liveTreeOidBefore) {
+      throw new Error(
+        'Completing a Checkpoint Restore with workspace mutations requires an active restore opId.',
+      )
+    }
+    const now = new Date().toISOString()
+    const updatedSetIds: string[] = []
+    this.database.transaction((transaction) => {
+      if (input.opId) {
+        const status = this.consumeApplyingRestoreOp(transaction, input.opId, {
+          kind: 'checkpoint_restore',
+          sessionId: input.sessionId,
+          targetCheckpointId: input.checkpointId,
+          now,
+        })
+        if (status === 'already_completed') return
+      }
+      appendAgentEvent(transaction, {
+        sessionId: input.sessionId,
+        runId: `checkpoint_restore:${input.checkpointId}`,
+        eventType: 'workspace.checkpoint_restored',
+        payload: JSON.stringify({
+          ...(input.opId ? { opId: input.opId } : {}),
+          checkpointId: input.checkpointId,
+          protectiveCheckpointId: input.protectiveCheckpointId,
+          appliedFileCount: input.appliedFileCount,
+          targetTreeOid: input.targetTreeOid,
+          liveTreeOidBefore: input.liveTreeOidBefore,
+          nativeContextPolicy: 'workspace_files_only',
+        }),
+        createdAt: now,
+      })
+      if (input.resolveRootRecovery) {
+        updatedSetIds.push(
+          ...this.resolveRecoveryForRootTx(
+            input.resolveRootRecovery.root,
+            input.resolveRootRecovery.rootDevice,
+            input.resolveRootRecovery.rootInode,
+            now,
+            {
+              clearOrphanedApplying: Boolean(input.resolveRootRecovery.clearOrphanedApplying),
+              excludeOpId: input.opId ?? undefined,
+            },
+          ),
+        )
+      }
+    })
+    return updatedSetIds.map((id) => this.summary(id))
+  }
+
+  /** Marks an in-progress restore/undo op recovery_required (and its changeSet if undo) after partial writes. */
+  markRestoreOpRecoveryRequired(opId: string, reason: string): WorkspaceChangeSet | undefined {
+    const sanitized = WorkspaceChangesRepository.reason(reason)
+    const now = new Date().toISOString()
+    let updatedChangeSetId: string | null = null
+    this.database.transaction(() => {
+      const op = this.database
+        .select()
+        .from(workspaceRestoreOps)
+        .where(eq(workspaceRestoreOps.id, opId))
+        .get()
+      if (!op || op.status === 'completed') return
+      this.database
+        .update(workspaceRestoreOps)
+        .set({ status: 'recovery_required', reason: sanitized, updatedAt: now })
+        .where(eq(workspaceRestoreOps.id, opId))
+        .run()
+      if (op.changeSetId) {
+        const setRow = this.find(op.changeSetId)
+        if (setRow && setRow.state !== 'undone') {
+          this.bumpChangeSet(op.changeSetId, {
+            state: 'recovery_required',
+            undoUnavailableReason: setRow.undoUnavailableReason ?? sanitized,
+          })
+          updatedChangeSetId = op.changeSetId
+        }
+      }
+    })
+    return updatedChangeSetId ? this.summary(updatedChangeSetId) : undefined
+  }
+
+  /** Reconciles any `applying` restore ops left by a crash into `recovery_required` on startup (zero disk writes). */
+  reconcileInterruptedRestoreOps(): WorkspaceChangeSet[] {
+    const reason =
+      'A previous Undo or Checkpoint Restore did not confirm completion before Pact exited. Inspect workspace files or restore from the protective checkpoint.'
+    return this.database
+      .select({ id: workspaceRestoreOps.id })
+      .from(workspaceRestoreOps)
+      .where(eq(workspaceRestoreOps.status, 'applying'))
+      .all()
+      .flatMap((op) => {
+        const updated = this.markRestoreOpRecoveryRequired(op.id, reason)
+        return updated ? [updated] : []
+      })
+  }
+
+  /** Clears matching-identity root recovery_required ops/change sets (excluding frozen Fork history). */
+  resolveRecoveryForRoot(
+    root: string,
+    rootDevice?: string | null,
+    rootInode?: string | null,
+    options?: { clearOrphanedApplying?: boolean },
+  ): WorkspaceChangeSet[] {
+    const now = new Date().toISOString()
+    let updatedSetIds: string[] = []
+    this.database.transaction(() => {
+      updatedSetIds = this.resolveRecoveryForRootTx(root, rootDevice, rootInode, now, options)
+    })
+    return updatedSetIds.map((id) => this.summary(id))
+  }
+
+  private resolveRecoveryForRootTx(
+    root: string,
+    rootDevice: string | null | undefined,
+    rootInode: string | null | undefined,
+    now: string,
+    options?: { clearOrphanedApplying?: boolean; excludeOpId?: string | undefined },
+  ): string[] {
+    const updatedSetIds: string[] = []
+    const matches = (r: { rootDevice: string | null; rootInode: string | null }) =>
+      matchesPhysicalRoot(r.rootDevice, r.rootInode, rootDevice, rootInode)
+    const ops = this.database
+      .select({
+        id: workspaceRestoreOps.id,
+        rootDevice: workspaceRestoreOps.rootDevice,
+        rootInode: workspaceRestoreOps.rootInode,
+        reason: workspaceRestoreOps.reason,
+      })
+      .from(workspaceRestoreOps)
+      .where(
+        and(
+          eq(workspaceRestoreOps.root, root),
+          options?.clearOrphanedApplying
+            ? ne(workspaceRestoreOps.status, 'completed')
+            : eq(workspaceRestoreOps.status, 'recovery_required'),
+        ),
+      )
+      .all()
+    for (const op of ops) {
+      if (op.id === options?.excludeOpId || !matches(op)) continue
+      this.database
+        .update(workspaceRestoreOps)
+        .set({
+          status: 'completed',
+          reason: op.reason ?? 'Resolved by a later Checkpoint Restore.',
+          updatedAt: now,
+        })
+        .where(eq(workspaceRestoreOps.id, op.id))
+        .run()
+    }
+    const sets = this.database
+      .select({
+        id: workspaceChangeSets.id,
+        rootDevice: workspaceChangeSets.rootDevice,
+        rootInode: workspaceChangeSets.rootInode,
+      })
+      .from(workspaceChangeSets)
+      .where(
+        and(
+          eq(workspaceChangeSets.root, root),
+          eq(workspaceChangeSets.state, 'recovery_required'),
+          NOT_FORKED_SET_SQL,
+        ),
+      )
+      .all()
+    for (const setRow of sets) {
+      if (!matches(setRow)) continue
+      const stats = aggregateWorkspaceFileStats(this.database, setRow.id)
+      const nextState =
+        stats.visibleCount > 0 && stats.notUndoneVisibleCount === 0
+          ? ('undone' as const)
+          : stats.undoableCount === stats.notUndoneVisibleCount
+            ? ('ready' as const)
+            : ('mixed' as const)
+      this.bumpChangeSet(setRow.id, {
+        state: nextState,
+        undoUnavailableReason: null,
+      })
+      updatedSetIds.push(setRow.id)
+    }
+    return updatedSetIds
+  }
+
+  // Per-Round Workspace Change Sets
 
   begin(input: {
     runId: string
@@ -148,9 +1127,10 @@ export class WorkspaceChangesRepository {
     projectId: string
     agentId: RuntimeAgentId
     root: string
-    rootDevice: string
-    rootInode: string
-    stagingRoot: string
+    rootDevice?: string | null
+    rootInode?: string | null
+    preCheckpointId: string | null
+    preTreeOid: string | null
   }): WorkspaceChangeSet {
     const run = this.database
       .select({
@@ -167,21 +1147,25 @@ export class WorkspaceChangesRepository {
       run.sessionId !== input.sessionId ||
       run.projectId !== input.projectId ||
       run.agentId !== input.agentId
-    )
+    ) {
       throw new Error('Workspace changes do not belong to this Agent Run.')
-    for (const path of [input.root, input.stagingRoot]) {
-      if (!path || path.length > 4096) throw new Error('Invalid workspace storage path.')
     }
-    WorkspaceChangesRepository.validateRootIdentity(input.rootDevice, input.rootInode)
+    if (!input.root || input.root.length > 4096) throw new Error('Invalid workspace root path.')
+    const validatedPreTreeOid =
+      input.preTreeOid === null ? null : gitOidSchema.parse(input.preTreeOid)
     const previous = this.find(input.runId)
     if (previous) {
       if (
         previous.root !== input.root ||
-        previous.rootDevice !== input.rootDevice ||
-        previous.rootInode !== input.rootInode ||
-        previous.stagingRoot !== input.stagingRoot
-      )
-        throw new Error('Workspace change storage cannot be replaced.')
+        !matchesPhysicalRoot(
+          previous.rootDevice,
+          previous.rootInode,
+          input.rootDevice,
+          input.rootInode,
+        )
+      ) {
+        throw new Error('Workspace change root cannot be replaced.')
+      }
       return this.summary(input.runId)
     }
     const changeSet = workspaceChangeSetSchema.parse({
@@ -191,6 +1175,8 @@ export class WorkspaceChangesRepository {
       projectId: input.projectId,
       agentId: input.agentId,
       state: 'recording',
+      preCheckpointId: input.preCheckpointId,
+      postCheckpointId: null,
       fileCount: 0,
       additions: 0,
       deletions: 0,
@@ -203,12 +1189,185 @@ export class WorkspaceChangesRepository {
       .values({
         ...changeSet,
         root: input.root,
-        rootDevice: input.rootDevice,
-        rootInode: input.rootInode,
-        stagingRoot: input.stagingRoot,
+        rootDevice: input.rootDevice ?? null,
+        rootInode: input.rootInode ?? null,
+        preTreeOid: validatedPreTreeOid,
+        postTreeOid: null,
       })
       .run()
     return this.summary(input.runId)
+  }
+
+  /** Atomically replaces a recording round's file list from a Git tree diff and finalizes it. */
+  settle(input: {
+    id: string
+    postCheckpointId: string | null
+    postTreeOid: string | null
+    files: PersistedWorkspaceFileChange[]
+    undoUnavailableReason?: string | null
+    effectsUncertain?: boolean
+  }): WorkspaceChangeSet {
+    if (input.files.length > WORKSPACE_CHANGE_FILES) {
+      throw new Error('Workspace changes exceed the round file limit.')
+    }
+    const parsedFiles = input.files.map(({ beforeBlobOid, afterBlobOid, ...pub }) => ({
+      ...workspaceFileChangeSchema.parse(pub),
+      beforeBlobOid: beforeBlobOid === null ? null : gitOidSchema.parse(beforeBlobOid),
+      afterBlobOid: afterBlobOid === null ? null : gitOidSchema.parse(afterBlobOid),
+    }))
+    const validatedPostTreeOid =
+      input.postTreeOid === null ? null : gitOidSchema.parse(input.postTreeOid)
+    const roundWideReason = WorkspaceChangesRepository.reason(
+      input.undoUnavailableReason ?? undefined,
+    )
+    this.database.transaction(() => {
+      const current = this.require(input.id)
+      const hasPublishedRunSummary = this.hasPublishedSummary(current.runId)
+      if (current.state !== 'recording' && current.state !== 'recovery_required') {
+        if (current.fileCount === 0 && !hasPublishedRunSummary) {
+          this.database
+            .update(workspaceChangeSets)
+            .set({ projectionPending: false })
+            .where(
+              and(
+                eq(workspaceChangeSets.id, input.id),
+                eq(workspaceChangeSets.projectionPending, true),
+              ),
+            )
+            .run()
+        }
+        return
+      }
+      this.database
+        .delete(workspaceFileChanges)
+        .where(eq(workspaceFileChanges.changeSetId, input.id))
+        .run()
+      for (const file of parsedFiles) {
+        this.database
+          .insert(workspaceFileChanges)
+          .values(WorkspaceChangesRepository.fileRow(input.id, file))
+          .run()
+      }
+      const visible = parsedFiles.filter((file) => !file.hidden)
+      const stats = aggregateWorkspaceFileStats(this.database, input.id)
+      const effectiveReason = current.undoUnavailableReason ?? roundWideReason
+      const nextState =
+        current.state === 'recovery_required'
+          ? ('recovery_required' as const)
+          : stats.visibleCount > 0 && stats.notUndoneVisibleCount === 0
+            ? ('undone' as const)
+            : effectiveReason === null && stats.undoableCount === stats.notUndoneVisibleCount
+              ? ('ready' as const)
+              : ('mixed' as const)
+      this.bumpChangeSet(input.id, {
+        postCheckpointId: input.postCheckpointId,
+        postTreeOid: validatedPostTreeOid,
+        state: nextState,
+        fileCount: visible.length,
+        additions: visible.reduce((total, file) => total + (file.additions ?? 0), 0),
+        deletions: visible.reduce((total, file) => total + (file.deletions ?? 0), 0),
+        undoUnavailableReason: nextState === 'undone' ? null : effectiveReason,
+        effectsUncertain: Boolean(current.effectsUncertain || input.effectsUncertain),
+        finalizedAt: current.finalizedAt ?? new Date().toISOString(),
+        projectionPending:
+          stats.visibleCount > 0 || nextState === 'recovery_required' || hasPublishedRunSummary,
+      })
+    })
+    return this.summary(input.id)
+  }
+
+  /** Drops an untouched 0-file recording row cleanly so read-only turns leave no ghost change set. */
+  discardEmptyRecording(id: string): boolean {
+    return this.database.transaction(() => {
+      const r = this.find(id)
+      if (!r || r.state !== 'recording' || r.effectsUncertain || r.undoUnavailableReason !== null) {
+        return false
+      }
+      if (this.hasPublishedSummary(r.runId)) return false
+      this.database.delete(workspaceChangeSets).where(eq(workspaceChangeSets.id, id)).run()
+      return true
+    })
+  }
+
+  observeUncertainEffects(id: string): void {
+    this.bumpChangeSet(id, { effectsUncertain: true })
+  }
+
+  /** Marks an interrupted recording round finalized on startup without modifying disk. */
+  recoverInterruptedRecording(id: string, customReason?: string): WorkspaceChangeSet {
+    this.database.transaction(() => {
+      const current = this.require(id)
+      if (current.state !== 'recording') return
+      const reason =
+        WorkspaceChangesRepository.reason(customReason) ??
+        'This round was interrupted before its closing Git checkpoint could be captured. Use a Session Checkpoint to inspect or restore workspace files.'
+      this.bumpChangeSet(id, {
+        state: 'mixed',
+        projectionPending:
+          current.fileCount > 0 || this.hasPublishedSummary(current.runId) || Boolean(reason),
+        undoUnavailableReason: current.undoUnavailableReason ?? reason,
+        finalizedAt: current.finalizedAt ?? new Date().toISOString(),
+      })
+    })
+    return this.summary(id)
+  }
+
+  /** Marks specific or all visible files as undone and completes paired restore op atomically. */
+  markFilesUndone(
+    changeSetId: string,
+    targetPaths: string[] | 'all',
+    opId?: string,
+  ): WorkspaceChangeSet {
+    this.database.transaction((transaction) => {
+      const current = this.require(changeSetId)
+      const now = new Date().toISOString()
+      if (opId) {
+        const status = this.consumeApplyingRestoreOp(transaction, opId, {
+          kind: 'undo',
+          sessionId: current.sessionId,
+          changeSetId,
+          now,
+        })
+        if (status === 'already_completed') return
+      }
+      if (current.state === 'undone') return
+      if (current.state !== 'ready' && current.state !== 'mixed') {
+        throw new Error('This round cannot complete Undo safely.')
+      }
+      if (current.undoUnavailableReason !== null) throw new Error(current.undoUnavailableReason)
+      if (targetPaths !== 'all' && targetPaths.length === 0) {
+        throw new Error('No files were selected for Undo.')
+      }
+      transaction
+        .update(workspaceFileChanges)
+        .set({ undone: true })
+        .where(
+          targetPaths === 'all'
+            ? and(
+                eq(workspaceFileChanges.changeSetId, changeSetId),
+                eq(workspaceFileChanges.hidden, false),
+                eq(workspaceFileChanges.undone, false),
+              )
+            : and(
+                eq(workspaceFileChanges.changeSetId, changeSetId),
+                inArray(workspaceFileChanges.path, targetPaths),
+              ),
+        )
+        .run()
+      const stats = aggregateWorkspaceFileStats(this.database, changeSetId)
+      const nextState =
+        stats.notUndoneVisibleCount === 0
+          ? ('undone' as const)
+          : stats.undoableCount === stats.notUndoneVisibleCount
+            ? ('ready' as const)
+            : ('mixed' as const)
+      this.bumpChangeSet(changeSetId, {
+        state: nextState,
+        undoUnavailableReason: nextState === 'undone' ? null : current.undoUnavailableReason,
+        finalizedAt: current.finalizedAt ?? now,
+      })
+    })
+    return this.summary(changeSetId)
   }
 
   summary(id: string): WorkspaceChangeSet {
@@ -218,16 +1377,7 @@ export class WorkspaceChangesRepository {
       .where(eq(workspaceChangeSets.id, id))
       .get()
     if (!row) throw new Error('Workspace changes do not exist.')
-    WorkspaceChangesRepository.validateRootIdentity(row.rootDevice, row.rootInode)
     return buildWorkspaceChangeSetSummary(this.database, row)
-  }
-
-  state(id: string): WorkspaceChangeSet['state'] | undefined {
-    return this.database
-      .select({ state: workspaceChangeSets.state })
-      .from(workspaceChangeSets)
-      .where(eq(workspaceChangeSets.id, id))
-      .get()?.state
   }
 
   find(id: string): WorkspaceChangeSetRecord | undefined {
@@ -236,14 +1386,13 @@ export class WorkspaceChangesRepository {
       .from(workspaceChangeSets)
       .where(eq(workspaceChangeSets.id, id))
       .get()
-    if (!row) return undefined
-    return WorkspaceChangesRepository.toSet(row)
+    return row ? WorkspaceChangesRepository.toSet(row) : undefined
   }
 
   /** Cold startup reconciliation reads only metadata; no Project file is touched. */
   recoverableSets(afterId?: string): WorkspaceChangeSetRecord[] {
-    const unpublished = this.database
-      .select({ id: workspaceChangeSets.id })
+    return this.database
+      .select()
       .from(workspaceChangeSets)
       .where(
         and(
@@ -252,60 +1401,198 @@ export class WorkspaceChangesRepository {
           sql`(${workspaceChangeSets.projectionPending} = 1 OR ${workspaceChangeSets.state} = 'recording' OR ${workspaceChangeSets.finalizedAt} IS NULL)`,
         ),
       )
-    const appliedUndo = this.database
-      .select({ id: workspaceChangeSets.id })
-      .from(workspaceChangeIntents)
-      .innerJoin(
-        workspaceChangeSets,
-        eq(workspaceChangeIntents.changeSetId, workspaceChangeSets.id),
-      )
-      .where(
-        and(
-          afterId === undefined ? undefined : gt(workspaceChangeSets.id, afterId),
-          ne(workspaceChangeSets.state, 'undone'),
-          sql`${workspaceChangeIntents.kind} = 'undo' AND ${workspaceChangeIntents.status} = 'applied' AND ${workspaceChangeIntents.reconciledAt} IS NULL`,
-        ),
-      )
-    const candidates = unpublished
-      .union(appliedUndo)
-      .orderBy(asc(sql`id`))
-      .limit(PENDING_INTENT_PAGE_ITEMS)
-    return this.database
-      .select()
-      .from(workspaceChangeSets)
-      .where(inArray(workspaceChangeSets.id, candidates))
       .orderBy(asc(workspaceChangeSets.id))
+      .limit(RECOVERABLE_SET_PAGE_ITEMS)
       .all()
       .map((changeSet) => WorkspaceChangesRepository.toSet(changeSet))
   }
 
-  hasRecoveryForRoot(root: string): boolean {
+  hasRecoveryForRoot(root: string, rootDevice?: string | null, rootInode?: string | null): boolean {
+    const matches = (r: { rootDevice: string | null; rootInode: string | null }) =>
+      matchesPhysicalRoot(r.rootDevice, r.rootInode, rootDevice, rootInode)
+    const setRows = this.database
+      .select({
+        rootDevice: workspaceChangeSets.rootDevice,
+        rootInode: workspaceChangeSets.rootInode,
+      })
+      .from(workspaceChangeSets)
+      .where(
+        and(
+          eq(workspaceChangeSets.root, root),
+          sql`NOT EXISTS (SELECT 1 FROM ${agentRuns} r WHERE r.id=${workspaceChangeSets.runId} AND r.fork_source_run_id IS NOT NULL)`,
+          eq(workspaceChangeSets.state, 'recovery_required'),
+        ),
+      )
+      .all()
+    if (setRows.some(matches)) return true
+    return this.database
+      .select({
+        rootDevice: workspaceRestoreOps.rootDevice,
+        rootInode: workspaceRestoreOps.rootInode,
+      })
+      .from(workspaceRestoreOps)
+      .where(and(eq(workspaceRestoreOps.root, root), ne(workspaceRestoreOps.status, 'completed')))
+      .all()
+      .some(matches)
+  }
+
+  private assertSessionInProject(sessionId: string, projectId: string, message: string): void {
+    const row = this.database
+      .select({ projectId: sessions.projectId })
+      .from(sessions)
+      .where(eq(sessions.id, sessionId))
+      .get()
+    if (!row || row.projectId !== projectId) throw new Error(message)
+  }
+
+  private hasCheckpointRestoreAudit(
+    db: Pick<PactDrizzleDatabase, 'select'>,
+    sessionId: string,
+    checkpointId: string,
+    opId: string,
+  ): boolean {
+    const rows = db
+      .select({ payload: agentEventJournal.payload })
+      .from(agentEventJournal)
+      .where(
+        and(
+          eq(agentEventJournal.sessionId, sessionId),
+          eq(agentEventJournal.runId, `checkpoint_restore:${checkpointId}`),
+          eq(agentEventJournal.eventType, 'workspace.checkpoint_restored'),
+        ),
+      )
+      .limit(32)
+      .all()
+    for (const row of rows) {
+      try {
+        const parsed: unknown = JSON.parse(row.payload)
+        if (
+          parsed &&
+          typeof parsed === 'object' &&
+          'opId' in parsed &&
+          parsed.opId === opId &&
+          'checkpointId' in parsed &&
+          parsed.checkpointId === checkpointId
+        ) {
+          return true
+        }
+      } catch {
+        /* Ignore malformed audit rows. */
+      }
+    }
+    return false
+  }
+
+  private consumeApplyingRestoreOp(
+    db: Pick<PactDrizzleDatabase, 'select' | 'update'>,
+    opId: string,
+    expected: {
+      kind: 'undo' | 'checkpoint_restore'
+      sessionId: string
+      changeSetId?: string
+      targetCheckpointId?: string
+      now: string
+    },
+  ): 'consumed' | 'already_completed' {
+    const op = db
+      .select({
+        kind: workspaceRestoreOps.kind,
+        sessionId: workspaceRestoreOps.sessionId,
+        changeSetId: workspaceRestoreOps.changeSetId,
+        targetCheckpointId: workspaceRestoreOps.targetCheckpointId,
+        status: workspaceRestoreOps.status,
+        reason: workspaceRestoreOps.reason,
+      })
+      .from(workspaceRestoreOps)
+      .where(eq(workspaceRestoreOps.id, opId))
+      .get()
+    if (!op || op.kind !== expected.kind || op.sessionId !== expected.sessionId) {
+      throw new Error('Restore operation does not match the target resource.')
+    }
+    if (op.status === 'completed') {
+      if (expected.kind === 'checkpoint_restore' && expected.targetCheckpointId !== undefined) {
+        if (
+          !this.hasCheckpointRestoreAudit(db, expected.sessionId, expected.targetCheckpointId, opId)
+        ) {
+          throw new Error('Restore operation does not match the target resource.')
+        }
+        return 'already_completed'
+      }
+      if (
+        (expected.changeSetId !== undefined && op.changeSetId !== expected.changeSetId) ||
+        op.reason !== null
+      ) {
+        throw new Error('Restore operation does not match the target resource.')
+      }
+      return 'already_completed'
+    }
+    if (
+      (expected.changeSetId !== undefined && op.changeSetId !== expected.changeSetId) ||
+      (expected.targetCheckpointId !== undefined &&
+        op.targetCheckpointId !== expected.targetCheckpointId)
+    ) {
+      throw new Error('Restore operation does not match the target resource.')
+    }
+    if (op.status !== 'applying') throw new Error('Restore operation is not in applying state.')
+    const updated = db
+      .update(workspaceRestoreOps)
+      .set({ status: 'completed', updatedAt: expected.now })
+      .where(
+        and(
+          eq(workspaceRestoreOps.id, opId),
+          eq(workspaceRestoreOps.kind, expected.kind),
+          eq(workspaceRestoreOps.sessionId, expected.sessionId),
+          expected.changeSetId !== undefined
+            ? eq(workspaceRestoreOps.changeSetId, expected.changeSetId)
+            : undefined,
+          expected.targetCheckpointId !== undefined
+            ? eq(workspaceRestoreOps.targetCheckpointId, expected.targetCheckpointId)
+            : undefined,
+          eq(workspaceRestoreOps.status, 'applying'),
+        ),
+      )
+      .run()
+    if (updated.changes !== 1) {
+      throw new Error('Restore operation could not be transitioned to completed.')
+    }
+    return 'consumed'
+  }
+
+  private bumpChangeSet(
+    id: string,
+    fields: Partial<typeof workspaceChangeSets.$inferInsert>,
+  ): void {
+    this.database
+      .update(workspaceChangeSets)
+      .set({
+        projectionPending: true,
+        ...fields,
+        revision: sql`${workspaceChangeSets.revision} + 1`,
+      })
+      .where(eq(workspaceChangeSets.id, id))
+      .run()
+  }
+
+  private hasPublishedSummary(runId: string): boolean {
     return (
       this.database
-        .select({ id: workspaceChangeSets.id })
-        .from(workspaceChangeSets)
-        .where(
-          and(
-            eq(workspaceChangeSets.root, root),
-            sql`NOT EXISTS (SELECT 1 FROM ${agentRuns} r WHERE r.id=${workspaceChangeSets.runId} AND r.fork_source_run_id IS NOT NULL)`,
-            eq(workspaceChangeSets.state, 'recovery_required'),
-          ),
-        )
-        .limit(1)
-        .get() !== undefined
+        .select({ summary: agentRuns.workspaceChangesJson })
+        .from(agentRuns)
+        .where(eq(agentRuns.id, runId))
+        .get()?.summary != null
     )
   }
 
-  file(id: string, path: string): WorkspaceFileChange | undefined {
+  file(id: string, path: string): PersistedWorkspaceFileChange | undefined {
     const row = this.database
       .select()
       .from(workspaceFileChanges)
       .where(and(eq(workspaceFileChanges.changeSetId, id), eq(workspaceFileChanges.path, path)))
       .get()
-    return row ? WorkspaceChangesRepository.toFile(row) : undefined
+    return row ? WorkspaceChangesRepository.toPersistedFile(row) : undefined
   }
 
-  files(id: string): WorkspaceFileChange[] {
+  files(id: string): PersistedWorkspaceFileChange[] {
     this.require(id)
     const rows = this.database
       .select()
@@ -314,9 +1601,10 @@ export class WorkspaceChangesRepository {
       .orderBy(asc(workspaceFileChanges.path))
       .limit(WORKSPACE_CHANGE_FILES + 1)
       .all()
-    if (rows.length > WORKSPACE_CHANGE_FILES)
+    if (rows.length > WORKSPACE_CHANGE_FILES) {
       throw new Error('Workspace changes exceed the round file limit.')
-    return rows.map((row) => WorkspaceChangesRepository.toFile(row))
+    }
+    return rows.map((row) => WorkspaceChangesRepository.toPersistedFile(row))
   }
 
   readPage(input: WorkspaceChangesReadInput): WorkspaceChangesPage {
@@ -335,721 +1623,20 @@ export class WorkspaceChangesRepository {
       .limit(WORKSPACE_CHANGE_PAGE_FILES + 1)
       .all()
     const changeSet = this.summary(changeSetId)
-    const candidates = rows.slice(0, WORKSPACE_CHANGE_PAGE_FILES)
-    const hasRowsBeyondCandidates = rows.length > WORKSPACE_CHANGE_PAGE_FILES
-    const encoder = new TextEncoder()
-    const prefixBytes = encoder.encode(
-      `{"changeSet":${JSON.stringify(changeSet)},"files":[`,
-    ).byteLength
-    const suffixBeforeNextPathBytes = encoder.encode('],"nextPath":').byteLength
-    const closingBraceBytes = 1
-    const files: WorkspaceFileChange[] = []
-    let filesBytes = 0
-    for (let index = 0; index < candidates.length; index += 1) {
-      const candidate = WorkspaceChangesRepository.toFile(candidates[index]!)
-      const hasMoreAfterCandidate = index < candidates.length - 1 || hasRowsBeyondCandidates
-      const candidateNextPath = hasMoreAfterCandidate ? candidate.path : null
-      const fileBytes = encoder.encode(JSON.stringify(candidate)).byteLength
-      const commaBytes = files.length > 0 ? 1 : 0
-      const nextPathBytes = encoder.encode(JSON.stringify(candidateNextPath)).byteLength
-      const totalBytes =
-        prefixBytes +
-        filesBytes +
-        commaBytes +
-        fileBytes +
-        suffixBeforeNextPathBytes +
-        nextPathBytes +
-        closingBraceBytes
-      if (totalBytes > WORKSPACE_CHANGES_PAGE_BYTES && files.length > 0) break
-      files.push(candidate)
-      filesBytes += commaBytes + fileBytes
-    }
-    const hasMore = files.length < candidates.length || hasRowsBeyondCandidates
-    return workspaceChangesPageSchema.parse({
-      changeSet,
-      files,
-      nextPath: hasMore ? (files.at(-1)?.path ?? null) : null,
+    const candidates = rows.slice(0, WORKSPACE_CHANGE_PAGE_FILES).map((row) => {
+      const {
+        beforeBlobOid: _b,
+        afterBlobOid: _a,
+        ...pub
+      } = WorkspaceChangesRepository.toPersistedFile(row)
+      return pub
     })
-  }
-
-  recordFiles(id: string, changes: WorkspaceFileChange[], reason?: string): WorkspaceChangeSet {
-    if (changes.length > WORKSPACE_CHANGE_FILES)
-      throw new Error('Workspace changes exceed the round file limit.')
-    const parsed = changes.map((change) => workspaceFileChangeSchema.parse(change))
-    const unavailableReason = WorkspaceChangesRepository.reason(reason)
-    this.database.transaction(() => {
-      const current = this.require(id)
-      if (current.state !== 'recording')
-        throw new Error('Finalized workspace versions cannot be replaced.')
-      const files = new Map(this.files(id).map((file) => [file.path, file]))
-      for (const change of parsed) {
-        const previous = files.get(change.path)
-        const before = previous?.before ?? change.before
-        const previousPath = previous?.previousPath ?? change.previousPath
-        const next: WorkspaceFileChange = {
-          ...change,
-          before,
-          // An observation gap invalidates the endpoint, not its last confirmed bytes.
-          after: change.afterAvailable === false && previous ? previous.after : change.after,
-          previousPath,
-          kind:
-            change.afterAvailable === false && previous
-              ? previous.kind
-              : change.beforeAvailable === false || change.afterAvailable === false
-                ? change.kind
-                : previousPath
-                  ? 'renamed'
-                  : before.hash === null
-                    ? 'added'
-                    : change.after.hash === null
-                      ? 'deleted'
-                      : 'modified',
-          beforeAvailable: previous?.beforeAvailable ?? change.beforeAvailable,
-          modeKnown:
-            previous?.modeKnown === false || change.modeKnown === false
-              ? false
-              : (previous?.modeKnown ?? change.modeKnown),
-          patchVersions: [...(previous?.patchVersions ?? []), ...(change.patchVersions ?? [])],
-          undone: previous?.undone ?? change.undone,
-          reason: previous?.reason ?? change.reason,
-        }
-        if (next.beforeAvailable === false || next.afterAvailable === false) {
-          next.additions = null
-          next.deletions = null
-        }
-        // A later complete operation cannot turn an unknown original into a known absence.
-        if (
-          next.beforeAvailable === false ||
-          next.afterAvailable === false ||
-          next.undoStrategy === 'patch' ||
-          previous?.undoStrategy === 'unavailable' ||
-          (next.reason !== null && next.undoStrategy === undefined)
-        ) {
-          next.undoStrategy = 'unavailable'
-          next.reason ??=
-            'Complete original and final native file versions are unavailable for Undo.'
-        }
-        if (
-          previousPath === null &&
-          next.beforeAvailable !== false &&
-          next.afterAvailable !== false &&
-          next.undoStrategy !== 'unavailable' &&
-          before.hash === next.after.hash &&
-          before.bytes === next.after.bytes &&
-          (next.modeKnown === false || before.mode === next.after.mode)
-        ) {
-          files.delete(next.path)
-          this.database
-            .delete(workspaceFileChanges)
-            .where(
-              and(
-                eq(workspaceFileChanges.changeSetId, id),
-                eq(workspaceFileChanges.path, next.path),
-              ),
-            )
-            .run()
-          continue
-        }
-        files.set(next.path, next)
-        workspaceFileChangeSchema.parse(next)
-        if (files.size > WORKSPACE_CHANGE_FILES)
-          throw new Error('Workspace changes exceed the round file limit.')
-        this.database
-          .insert(workspaceFileChanges)
-          .values(WorkspaceChangesRepository.fileRow(id, next))
-          .onConflictDoUpdate({
-            target: [workspaceFileChanges.changeSetId, workspaceFileChanges.path],
-            set: {
-              previousPath: next.previousPath,
-              kind: next.kind,
-              afterHash: next.after.hash,
-              afterBytes: next.after.bytes,
-              afterMode: next.after.mode,
-              additions: next.additions,
-              deletions: next.deletions,
-              hidden: next.hidden,
-              reason: next.reason,
-              nativeEvidenceJson: WorkspaceChangesRepository.fileRow(id, next).nativeEvidenceJson,
-            },
-          })
-          .run()
-      }
-      const all = [...files.values()]
-      const visible = all.filter((file) => !file.hidden)
-      this.database
-        .update(workspaceChangeSets)
-        .set({
-          projectionPending: true,
-          revision: sql`${workspaceChangeSets.revision} + 1`,
-          fileCount: visible.length,
-          additions: visible.reduce((total, file) => total + (file.additions ?? 0), 0),
-          deletions: visible.reduce((total, file) => total + (file.deletions ?? 0), 0),
-          undoUnavailableReason: current.undoUnavailableReason ?? unavailableReason ?? null,
-        })
-        .where(eq(workspaceChangeSets.id, id))
-        .run()
-    })
-    return this.summary(id)
-  }
-
-  observeUncertainEffects(id: string): void {
-    this.database
-      .update(workspaceChangeSets)
-      .set({
-        effectsUncertain: true,
-        projectionPending: true,
-        revision: sql`${workspaceChangeSets.revision} + 1`,
-      })
-      .where(eq(workspaceChangeSets.id, id))
-      .run()
-  }
-
-  /** Restart cannot prove the final endpoint of a native recording that never settled. */
-  recoverInterruptedRecording(id: string): WorkspaceChangeSet {
-    this.database.transaction(() => {
-      const current = this.require(id)
-      if (current.state !== 'recording') return
-      const run = this.database
-        .select({
-          nativeEffectsState: agentRuns.nativeEffectsState,
-          workspaceChangesJson: agentRuns.workspaceChangesJson,
-        })
-        .from(agentRuns)
-        .where(eq(agentRuns.id, current.runId))
-        .get()
-      if (run?.nativeEffectsState === 'settled') return
-      const hasPublishedRunSummary = run?.workspaceChangesJson != null
-      const reason =
-        'Native file recording was interrupted before completion was confirmed. Original versions, last confirmed bytes and patches are retained; the final version and Undo are unavailable.'
-      for (const file of this.files(id)) {
-        const unavailable: WorkspaceFileChange = {
-          ...file,
-          afterAvailable: false,
-          undoStrategy: 'unavailable',
-          reason: file.reason ?? reason,
-          additions: null,
-          deletions: null,
-        }
-        this.database
-          .update(workspaceFileChanges)
-          .set({
-            nativeEvidenceJson: WorkspaceChangesRepository.fileRow(id, unavailable)
-              .nativeEvidenceJson,
-            reason: unavailable.reason,
-            additions: null,
-            deletions: null,
-          })
-          .where(
-            and(eq(workspaceFileChanges.changeSetId, id), eq(workspaceFileChanges.path, file.path)),
-          )
-          .run()
-      }
-      this.database
-        .update(workspaceChangeSets)
-        .set({
-          state: 'mixed',
-          projectionPending: current.fileCount > 0 || hasPublishedRunSummary,
-          revision: sql`${workspaceChangeSets.revision} + 1`,
-          additions: 0,
-          deletions: 0,
-          undoUnavailableReason: current.undoUnavailableReason ?? reason,
-          finalizedAt: current.finalizedAt ?? new Date().toISOString(),
-        })
-        .where(eq(workspaceChangeSets.id, id))
-        .run()
-    })
-    return this.summary(id)
-  }
-
-  finalize(id: string): WorkspaceChangeSet {
-    this.database.transaction(() => {
-      const current = this.require(id)
-      const hasPublishedRunSummary =
-        this.database
-          .select({ summary: agentRuns.workspaceChangesJson })
-          .from(agentRuns)
-          .where(eq(agentRuns.id, current.runId))
-          .get()?.summary != null
-      if (current.state !== 'recording' && current.state !== 'recovery_required') {
-        if (current.fileCount === 0 && !hasPublishedRunSummary) {
-          this.database
-            .update(workspaceChangeSets)
-            .set({ projectionPending: false })
-            .where(
-              and(eq(workspaceChangeSets.id, id), eq(workspaceChangeSets.projectionPending, true)),
-            )
-            .run()
-        }
-        return
-      }
-      const unfinished = this.database
-        .select({ id: workspaceChangeIntents.id })
-        .from(workspaceChangeIntents)
-        .where(
-          and(
-            eq(workspaceChangeIntents.changeSetId, id),
-            ne(workspaceChangeIntents.status, 'applied'),
-            isNull(workspaceChangeIntents.reconciledAt),
-          ),
-        )
-        .limit(1)
-        .get()
-      const recoveryRequired = current.state === 'recovery_required' || unfinished !== undefined
-      const stats = aggregateWorkspaceFileStats(this.database, id)
-      const roundWideReason =
-        current.undoUnavailableReason ??
-        (unfinished ? 'This round contains an unfinished file operation.' : null)
-      const nextState = recoveryRequired
-        ? ('recovery_required' as const)
-        : stats.visibleCount > 0 && stats.notUndoneVisibleCount === 0
-          ? ('undone' as const)
-          : roundWideReason === null && stats.undoableCount === stats.notUndoneVisibleCount
-            ? ('ready' as const)
-            : ('mixed' as const)
-      const shouldProject =
-        stats.visibleCount > 0 || nextState === 'recovery_required' || hasPublishedRunSummary
-      this.database
-        .update(workspaceChangeSets)
-        .set({
-          projectionPending: shouldProject,
-          revision: sql`${workspaceChangeSets.revision} + 1`,
-          state: nextState,
-          undoUnavailableReason: nextState === 'undone' ? null : roundWideReason,
-          finalizedAt: current.finalizedAt ?? new Date().toISOString(),
-        })
-        .where(eq(workspaceChangeSets.id, id))
-        .run()
-    })
-    return this.summary(id)
-  }
-
-  markRecoveryRequired(id: string, reason: string): WorkspaceChangeSet {
-    const current = this.require(id)
-    if (current.state === 'undone') throw new Error('The round has already been undone.')
-    this.database
-      .update(workspaceChangeSets)
-      .set({
-        projectionPending: true,
-        revision: sql`${workspaceChangeSets.revision} + 1`,
-        state: 'recovery_required',
-        undoUnavailableReason:
-          current.undoUnavailableReason ?? WorkspaceChangesRepository.reason(reason),
-      })
-      .where(eq(workspaceChangeSets.id, id))
-      .run()
-    return this.summary(id)
-  }
-
-  /** Metadata settlement is atomic here; filesystem application remains Utility-owned. */
-  completeUndo(intentId: string, id: string): WorkspaceChangeSet {
-    this.database.transaction(() => {
-      const intent = this.findIntent(intentId)
-      const current = this.require(id)
-      if (
-        !intent ||
-        intent.changeSetId !== id ||
-        intent.kind !== 'undo' ||
-        intent.payload['path'] !== undefined
-      )
-        throw new Error('This Undo intent does not belong to the round.')
-      if (current.state === 'undone' && intent.status === 'applied' && intent.reconciledAt === null)
-        return
-      if (intent.status !== 'pending' || intent.reconciledAt !== null)
-        throw new Error('This Undo intent is not pending and cannot complete Undo.')
-      if (current.state !== 'ready' || current.undoUnavailableReason !== null)
-        throw new Error('This round cannot complete Undo safely.')
-      const remainingVisible = this.files(id).filter((file) => !file.hidden && !file.undone)
-      if (remainingVisible.some((file) => !WorkspaceChangesRepository.isUndoable(file)))
-        throw new Error('This round contains listed files whose Undo evidence is incomplete.')
-      for (const file of remainingVisible) {
-        const updated: WorkspaceFileChange = { ...file, undone: true }
-        this.database
-          .update(workspaceFileChanges)
-          .set({
-            nativeEvidenceJson: WorkspaceChangesRepository.fileRow(id, updated).nativeEvidenceJson,
-          })
-          .where(
-            and(eq(workspaceFileChanges.changeSetId, id), eq(workspaceFileChanges.path, file.path)),
-          )
-          .run()
-      }
-      this.database
-        .update(workspaceChangeIntents)
-        .set({ status: 'applied', reconciledAt: null, updatedAt: new Date().toISOString() })
-        .where(eq(workspaceChangeIntents.id, intentId))
-        .run()
-      this.database
-        .update(workspaceChangeSets)
-        .set({
-          state: 'undone',
-          undoUnavailableReason: null,
-          projectionPending: true,
-          revision: sql`${workspaceChangeSets.revision} + 1`,
-          finalizedAt: current.finalizedAt ?? new Date().toISOString(),
-        })
-        .where(eq(workspaceChangeSets.id, id))
-        .run()
-    })
-    return this.summary(id)
-  }
-
-  /** Marks one file undone; transitions the round to `undone` ONLY when every listed file is undone. */
-  markFileUndone(changeSetId: string, path: string, intentId: string): WorkspaceChangeSet {
-    this.database.transaction(() => {
-      const current = this.require(changeSetId)
-      const intent = this.findIntent(intentId)
-      if (
-        !intent ||
-        intent.changeSetId !== changeSetId ||
-        intent.kind !== 'undo' ||
-        typeof intent.payload['path'] !== 'string' ||
-        intent.payload['path'] !== path
-      )
-        throw new Error('This Undo intent does not match the target file.')
-      const target = this.file(changeSetId, path)
-      if (!target || target.hidden)
-        throw new Error('The requested file does not belong to this round.')
-      const now = new Date().toISOString()
-      if (target.undone) {
-        if (intent.status === 'applied' && intent.reconciledAt !== null) return
-        throw new Error('This file has already been undone by another operation.')
-      }
-      if (intent.status !== 'pending' || intent.reconciledAt !== null)
-        throw new Error('This Undo intent is not pending and cannot complete Undo.')
-      const perFileAllowed =
-        current.undoUnavailableReason === null &&
-        (current.state === 'ready' || current.state === 'mixed')
-      if (!perFileAllowed || !WorkspaceChangesRepository.isUndoable(target))
-        throw new Error('This round cannot complete Undo safely.')
-      const updated: WorkspaceFileChange = { ...target, undone: true }
-      this.database
-        .update(workspaceFileChanges)
-        .set({
-          nativeEvidenceJson: WorkspaceChangesRepository.fileRow(changeSetId, updated)
-            .nativeEvidenceJson,
-        })
-        .where(
-          and(
-            eq(workspaceFileChanges.changeSetId, changeSetId),
-            eq(workspaceFileChanges.path, path),
-          ),
-        )
-        .run()
-      this.database
-        .update(workspaceChangeIntents)
-        .set({ status: 'applied', reconciledAt: now, updatedAt: now })
-        .where(eq(workspaceChangeIntents.id, intentId))
-        .run()
-      const stats = aggregateWorkspaceFileStats(this.database, changeSetId)
-      const nextState =
-        stats.notUndoneVisibleCount === 0
-          ? ('undone' as const)
-          : current.undoUnavailableReason === null &&
-              stats.undoableCount === stats.notUndoneVisibleCount
-            ? ('ready' as const)
-            : ('mixed' as const)
-      this.database
-        .update(workspaceChangeSets)
-        .set({
-          state: nextState,
-          undoUnavailableReason: nextState === 'undone' ? null : current.undoUnavailableReason,
-          projectionPending: true,
-          revision: sql`${workspaceChangeSets.revision} + 1`,
-          finalizedAt: current.finalizedAt ?? now,
-        })
-        .where(eq(workspaceChangeSets.id, changeSetId))
-        .run()
-    })
-    return this.summary(changeSetId)
-  }
-
-  /** Settles observed state only; original intent payloads and recovery blobs remain intact. */
-  settleRecovery(id: string, observedIntentIds: string[], reason: string): WorkspaceChangeSet {
-    if (!observedIntentIds.length || observedIntentIds.length > WORKSPACE_ROUND_INTENTS)
-      throw new Error('Invalid recovery observation count.')
-    const observed = new Set(observedIntentIds)
-    if (observed.size !== observedIntentIds.length)
-      throw new Error('Recovery observations contain duplicate intents.')
-    const observedReason = WorkspaceChangesRepository.reason(reason)
-    this.database.transaction(() => {
-      const current = this.require(id)
-      if (current.state !== 'recovery_required')
-        throw new Error('This round is not waiting for filesystem reconciliation.')
-      const unresolved = this.intents(id).filter(
-        (intent) =>
-          intent.reconciledAt === null && (intent.status !== 'applied' || intent.kind === 'undo'),
-      )
-      if (
-        unresolved.length !== observed.size ||
-        unresolved.some((intent) => !observed.has(intent.id))
-      )
-        throw new Error('Not every interrupted operation has been observed.')
-      const now = new Date().toISOString()
-      this.database
-        .update(workspaceChangeSets)
-        .set({
-          state: 'mixed',
-          projectionPending: true,
-          revision: sql`${workspaceChangeSets.revision} + 1`,
-          finalizedAt: current.finalizedAt ?? now,
-          undoUnavailableReason: observedReason,
-        })
-        .where(eq(workspaceChangeSets.id, id))
-        .run()
-      this.database
-        .update(workspaceChangeIntents)
-        .set({
-          reconciledAt: now,
-          updatedAt: now,
-        })
-        .where(
-          and(
-            eq(workspaceChangeIntents.changeSetId, id),
-            inArray(workspaceChangeIntents.id, observedIntentIds),
-            isNull(workspaceChangeIntents.reconciledAt),
-          ),
-        )
-        .run()
-    })
-    return this.summary(id)
-  }
-
-  /** All retained blob versions and write-ahead payloads count toward storage admission. */
-  blobBytes(): number {
-    const stored = this.database
-      .select({ value: pactSchemaMeta.value })
-      .from(pactSchemaMeta)
-      .where(eq(pactSchemaMeta.key, STORAGE_BYTES_KEY))
-      .get()
-    if (stored) return WorkspaceChangesRepository.parseStorageBytes(stored.value)
-    return this.database.transaction(() => {
-      const existing = this.database
-        .select({ value: pactSchemaMeta.value })
-        .from(pactSchemaMeta)
-        .where(eq(pactSchemaMeta.key, STORAGE_BYTES_KEY))
-        .get()
-      if (existing) return WorkspaceChangesRepository.parseStorageBytes(existing.value)
-      // One cold reconstruction for an older/missing counter, never one SUM per file.
-      const blobs =
-        this.database
-          .select({ bytes: sql<number>`coalesce(sum(${workspaceBlobs.bytes}), 0)` })
-          .from(workspaceBlobs)
-          .get()?.bytes ?? 0
-      const intents =
-        this.database
-          .select({
-            bytes: sql<number>`coalesce(sum(${workspaceChangeIntents.payloadBytes} + ${workspaceChangeIntents.retainedBytes}), 0)`,
-          })
-          .from(workspaceChangeIntents)
-          .get()?.bytes ?? 0
-      const total = WorkspaceChangesRepository.parseStorageBytes(String(blobs + intents))
-      this.database
-        .insert(pactSchemaMeta)
-        .values({ key: STORAGE_BYTES_KEY, value: String(total) })
-        .run()
-      return total
-    })
-  }
-
-  recordBlob(hash: string, bytes: number): void {
-    if (
-      !/^[a-f\d]{64}$/u.test(hash) ||
-      !Number.isSafeInteger(bytes) ||
-      bytes < 0 ||
-      bytes > WORKSPACE_FILE_BYTES
+    const paged = sliceWorkspaceFilePage(
+      candidates,
+      rows.length > WORKSPACE_CHANGE_PAGE_FILES,
+      (files, nextPath) => ({ changeSet, files, nextPath }),
     )
-      throw new Error('Invalid workspace blob metadata.')
-    this.database.transaction(() => {
-      const existing = this.database
-        .select()
-        .from(workspaceBlobs)
-        .where(eq(workspaceBlobs.hash, hash))
-        .get()
-      if (existing) {
-        if (existing.bytes !== bytes)
-          throw new Error('Workspace blob size does not match its hash.')
-        return
-      }
-      const storedBytes = this.blobBytes()
-      if (storedBytes + bytes > WORKSPACE_STORAGE_BYTES)
-        throw new Error('Workspace recovery storage is full.')
-      this.database
-        .insert(workspaceBlobs)
-        .values({ hash, bytes, createdAt: new Date().toISOString() })
-        .run()
-      this.storeStorageBytes(storedBytes + bytes)
-    })
-  }
-
-  intent(
-    input: Pick<WorkspaceChangeIntent, 'id' | 'changeSetId' | 'kind' | 'payload'> & {
-      status?: WorkspaceChangeIntent['status']
-      retainedBytes?: number
-    },
-  ): WorkspaceChangeIntent {
-    if (!input.id || input.id.length > 512 || !WorkspaceChangesRepository.isPayload(input.payload))
-      throw new Error('Invalid workspace operation intent.')
-    const retainedBytes = input.retainedBytes ?? 0
-    if (!Number.isSafeInteger(retainedBytes) || retainedBytes < 0)
-      throw new Error('Invalid workspace backup size.')
-    const payloadJson = JSON.stringify(input.payload)
-    const payloadBytes = Buffer.byteLength(payloadJson, 'utf8')
-    if (payloadBytes > WORKSPACE_INTENT_BYTES)
-      throw new Error('Workspace operation intent is too large.')
-    const payload: unknown = JSON.parse(payloadJson)
-    if (!WorkspaceChangesRepository.isPayload(payload))
-      throw new Error('Invalid workspace operation intent.')
-    let exceededStorage = false
-    this.database.transaction(() => {
-      const existing = this.database
-        .select()
-        .from(workspaceChangeIntents)
-        .where(eq(workspaceChangeIntents.id, input.id))
-        .get()
-      if (existing) {
-        if (
-          existing.changeSetId !== input.changeSetId ||
-          existing.kind !== input.kind ||
-          existing.payloadJson !== payloadJson
-        )
-          throw new Error('Workspace operation intent cannot be replaced.')
-        if (retainedBytes > existing.retainedBytes) {
-          const storedBytes = this.blobBytes() + retainedBytes - existing.retainedBytes
-          exceededStorage = storedBytes > WORKSPACE_STORAGE_BYTES
-          this.database
-            .update(workspaceChangeIntents)
-            .set({
-              retainedBytes,
-              ...(exceededStorage ? { status: 'recovery_required' as const } : {}),
-              updatedAt: new Date().toISOString(),
-            })
-            .where(eq(workspaceChangeIntents.id, input.id))
-            .run()
-          this.storeStorageBytes(storedBytes)
-          if (exceededStorage)
-            this.markRecoveryRequired(
-              input.changeSetId,
-              'An external change exceeded the reserved workspace backup storage.',
-            )
-        }
-        return
-      }
-      const current = this.require(input.changeSetId)
-      const intentPath = input.payload['path']
-      if (
-        input.kind === 'undo' &&
-        intentPath !== undefined &&
-        (typeof intentPath !== 'string' || intentPath.length === 0 || intentPath.length > 4096)
-      )
-        throw new Error('Invalid workspace operation intent.')
-      const isSingleFileUndo = input.kind === 'undo' && typeof intentPath === 'string'
-      const undoAllowed =
-        current.undoUnavailableReason === null &&
-        (current.state === 'ready' || (isSingleFileUndo && current.state === 'mixed'))
-      if (input.kind === 'undo' ? !undoAllowed : current.state !== 'recording')
-        throw new Error('This workspace round cannot accept another operation.')
-      const intents =
-        this.database
-          .select({ value: count() })
-          .from(workspaceChangeIntents)
-          .where(eq(workspaceChangeIntents.changeSetId, input.changeSetId))
-          .get()?.value ?? 0
-      if (intents >= WORKSPACE_ROUND_INTENTS)
-        throw new Error('Workspace changes exceed the round operation limit.')
-      const storedBytes = this.blobBytes() + payloadBytes + retainedBytes
-      if (storedBytes > WORKSPACE_STORAGE_BYTES)
-        throw new Error('Workspace recovery storage is full.')
-      const now = new Date().toISOString()
-      this.database
-        .insert(workspaceChangeIntents)
-        .values({
-          id: input.id,
-          changeSetId: input.changeSetId,
-          kind: input.kind,
-          payloadJson,
-          payloadBytes,
-          retainedBytes,
-          status: input.status ?? 'pending',
-          createdAt: now,
-          updatedAt: now,
-        })
-        .run()
-      this.storeStorageBytes(storedBytes)
-    })
-    if (exceededStorage)
-      throw new Error(
-        'Workspace recovery storage exceeded its limit; recovery evidence was preserved.',
-      )
-    const intent = this.findIntent(input.id)
-    if (!intent) throw new Error('Workspace operation intent was not saved.')
-    return intent
-  }
-
-  findIntent(id: string): WorkspaceChangeIntent | undefined {
-    const row = this.database
-      .select()
-      .from(workspaceChangeIntents)
-      .where(eq(workspaceChangeIntents.id, id))
-      .get()
-    return row ? WorkspaceChangesRepository.toIntent(row) : undefined
-  }
-
-  completeIntent(id: string, status: 'applied' | 'recovery_required'): WorkspaceChangeIntent {
-    const current = this.findIntent(id)
-    if (!current) throw new Error('Workspace operation intent does not exist.')
-    if (current.status === 'applied' && status !== 'applied')
-      throw new Error('An applied workspace intent cannot be reopened.')
-    this.database
-      .update(workspaceChangeIntents)
-      .set({ status, updatedAt: new Date().toISOString() })
-      .where(eq(workspaceChangeIntents.id, id))
-      .run()
-    const updated = this.findIntent(id)
-    if (!updated) throw new Error('Workspace operation intent does not exist.')
-    return updated
-  }
-
-  /** The file owner proved no installation began; retain the audit without claiming Undo. */
-  cancelUnappliedUndo(id: string): void {
-    const current = this.findIntent(id)
-    if (!current || current.kind !== 'undo' || current.status !== 'pending' || current.reconciledAt)
-      throw new Error('This Undo intent cannot be cancelled before application.')
-    this.database
-      .update(workspaceChangeIntents)
-      .set({ reconciledAt: new Date().toISOString() })
-      .where(eq(workspaceChangeIntents.id, id))
-      .run()
-  }
-
-  pendingIntents(afterId?: string): WorkspaceChangeIntent[] {
-    return this.database
-      .select()
-      .from(workspaceChangeIntents)
-      .where(
-        and(
-          isNull(workspaceChangeIntents.reconciledAt),
-          sql`(${workspaceChangeIntents.status} <> 'applied' OR (${workspaceChangeIntents.kind} = 'undo' AND EXISTS (SELECT 1 FROM ${workspaceChangeSets} WHERE ${workspaceChangeSets.id} = ${workspaceChangeIntents.changeSetId} AND ${workspaceChangeSets.state} <> 'undone')))`,
-          afterId === undefined ? undefined : gt(workspaceChangeIntents.id, afterId),
-        ),
-      )
-      .orderBy(asc(workspaceChangeIntents.id))
-      .limit(PENDING_INTENT_PAGE_ITEMS)
-      .all()
-      .map((row) => WorkspaceChangesRepository.toIntent(row))
-  }
-
-  intents(id: string): WorkspaceChangeIntent[] {
-    this.require(id)
-    const rows = this.database
-      .select()
-      .from(workspaceChangeIntents)
-      .where(eq(workspaceChangeIntents.changeSetId, id))
-      .orderBy(asc(workspaceChangeIntents.id))
-      .limit(WORKSPACE_ROUND_INTENTS + 1)
-      .all()
-    if (rows.length > WORKSPACE_ROUND_INTENTS)
-      throw new Error('Workspace changes exceed the round operation limit.')
-    return rows.map((row) => WorkspaceChangesRepository.toIntent(row))
+    return workspaceChangesPageSchema.parse({ changeSet, ...paged })
   }
 
   private require(id: string): WorkspaceChangeSetRecord {
@@ -1058,133 +1645,77 @@ export class WorkspaceChangesRepository {
     return record
   }
 
-  private storeStorageBytes(bytes: number): void {
-    const value = String(WorkspaceChangesRepository.parseStorageBytes(String(bytes)))
-    this.database
-      .update(pactSchemaMeta)
-      .set({ value })
-      .where(eq(pactSchemaMeta.key, STORAGE_BYTES_KEY))
-      .run()
-  }
-
-  private static parseStorageBytes(value: string): number {
-    const bytes = Number(value)
-    if (!/^\d+$/u.test(value) || !Number.isSafeInteger(bytes) || bytes < 0)
-      throw new Error('The durable workspace storage counter is invalid.')
-    return bytes
-  }
-
-  private static toSet(row: typeof workspaceChangeSets.$inferSelect): WorkspaceChangeSetRecord {
-    const {
-      root,
-      rootDevice,
-      rootInode,
-      stagingRoot,
-      projectionPending: _projectionPending,
-      ...summary
-    } = row
-    WorkspaceChangesRepository.validateRootIdentity(rootDevice, rootInode)
-    return { ...workspaceChangeSetSchema.parse(summary), root, rootDevice, rootInode, stagingRoot }
-  }
-
-  private static validateRootIdentity(device: string, inode: string): void {
-    if (!/^(0|[1-9]\d{0,39})$/u.test(device) || !/^(0|[1-9]\d{0,39})$/u.test(inode))
-      throw new Error('The Project directory identity is invalid.')
-  }
-
   private static reason(value: string | undefined): string | null {
     if (value === undefined) return null
     if (!value || value.length > 1024) throw new Error('Invalid workspace Undo warning.')
     return value
   }
 
-  private static toFile(row: typeof workspaceFileChanges.$inferSelect): WorkspaceFileChange {
-    const rawEvidence: unknown = row.nativeEvidenceJson ? JSON.parse(row.nativeEvidenceJson) : null
-    const evidence = WorkspaceChangesRepository.isPayload(rawEvidence) ? rawEvidence : {}
-    return workspaceFileChangeSchema.parse({
-      path: row.path,
-      previousPath: row.previousPath,
-      kind: row.kind,
-      before: { hash: row.beforeHash, bytes: row.beforeBytes, mode: row.beforeMode },
-      after: { hash: row.afterHash, bytes: row.afterBytes, mode: row.afterMode },
-      additions: row.additions,
-      deletions: row.deletions,
-      hidden: row.hidden,
-      reason: row.reason,
-      ...(evidence['beforeAvailable'] !== undefined
-        ? { beforeAvailable: evidence['beforeAvailable'] }
-        : {}),
-      ...(evidence['afterAvailable'] !== undefined
-        ? { afterAvailable: evidence['afterAvailable'] }
-        : {}),
-      ...(evidence['modeKnown'] !== undefined ? { modeKnown: evidence['modeKnown'] } : {}),
-      ...(evidence['undoStrategy'] !== undefined ? { undoStrategy: evidence['undoStrategy'] } : {}),
-      ...(evidence['undone'] !== undefined ? { undone: evidence['undone'] } : {}),
-      ...(evidence['patchVersions'] !== undefined
-        ? { patchVersions: evidence['patchVersions'] }
-        : {}),
-    })
+  private static toCheckpointRecord(
+    row: typeof sessionCheckpoints.$inferSelect,
+  ): SessionCheckpointRecord {
+    return {
+      ...toPublicSessionCheckpoint(row),
+      rootDevice: row.rootDevice,
+      rootInode: row.rootInode,
+      skippedPaths: parseJsonStringArray(row.skippedPathsJson),
+      incomplete: row.incomplete,
+    }
+  }
+
+  private static toSet(row: typeof workspaceChangeSets.$inferSelect): WorkspaceChangeSetRecord {
+    const { persisted, internal } = stripInternalChangeSetFields(row)
+    return { ...workspaceChangeSetSchema.parse(persisted), ...internal }
+  }
+
+  private static toPersistedFile(
+    row: typeof workspaceFileChanges.$inferSelect,
+  ): PersistedWorkspaceFileChange {
+    const available = row.reason === null
+    return {
+      ...workspaceFileChangeSchema.parse({
+        path: row.path,
+        previousPath: row.previousPath,
+        kind: row.kind,
+        before: { hash: row.beforeSha256, bytes: row.beforeBytes, mode: row.beforeMode },
+        after: { hash: row.afterSha256, bytes: row.afterBytes, mode: row.afterMode },
+        additions: row.additions,
+        deletions: row.deletions,
+        hidden: row.hidden,
+        reason: row.reason,
+        beforeAvailable: available,
+        afterAvailable: available,
+        modeKnown: available,
+        undoStrategy: available ? 'three_way' : 'unavailable',
+        undone: row.undone,
+      }),
+      beforeBlobOid: row.beforeBlobOid,
+      afterBlobOid: row.afterBlobOid,
+    }
   }
 
   private static fileRow(
     id: string,
-    file: WorkspaceFileChange,
+    file: PersistedWorkspaceFileChange,
   ): typeof workspaceFileChanges.$inferInsert {
     return {
       changeSetId: id,
       path: file.path,
       previousPath: file.previousPath,
       kind: file.kind,
-      beforeHash: file.before.hash,
+      beforeBlobOid: file.beforeBlobOid,
+      beforeSha256: file.before.hash,
       beforeBytes: file.before.bytes,
       beforeMode: file.before.mode,
-      afterHash: file.after.hash,
+      afterBlobOid: file.afterBlobOid,
+      afterSha256: file.after.hash,
       afterBytes: file.after.bytes,
       afterMode: file.after.mode,
       additions: file.additions,
       deletions: file.deletions,
       hidden: file.hidden,
+      undone: Boolean(file.undone),
       reason: file.reason,
-      nativeEvidenceJson: JSON.stringify({
-        beforeAvailable: file.beforeAvailable,
-        afterAvailable: file.afterAvailable,
-        modeKnown: file.modeKnown,
-        undoStrategy: file.undoStrategy,
-        ...(file.undone !== undefined ? { undone: file.undone } : {}),
-        patchVersions: file.patchVersions,
-      }),
     }
-  }
-
-  private static isUndoable(file: WorkspaceFileChange): boolean {
-    return (
-      !file.hidden &&
-      file.undoStrategy !== 'unavailable' &&
-      file.undoStrategy !== 'patch' &&
-      file.beforeAvailable !== false &&
-      file.afterAvailable !== false &&
-      !file.undone
-    )
-  }
-
-  private static toIntent(row: typeof workspaceChangeIntents.$inferSelect): WorkspaceChangeIntent {
-    const payload: unknown = JSON.parse(row.payloadJson)
-    if (!WorkspaceChangesRepository.isPayload(payload))
-      throw new Error('The saved workspace intent is invalid.')
-    return {
-      id: row.id,
-      changeSetId: row.changeSetId,
-      kind: row.kind,
-      payload,
-      retainedBytes: row.retainedBytes,
-      status: row.status,
-      createdAt: row.createdAt,
-      updatedAt: row.updatedAt,
-      reconciledAt: row.reconciledAt,
-    }
-  }
-
-  private static isPayload(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value)
   }
 }

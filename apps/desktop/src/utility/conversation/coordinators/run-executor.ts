@@ -317,6 +317,18 @@ export class RunExecutor {
         run.workspaceChanges !== undefined)
     ) {
       this.core.publish(this.core.conversations.recordWorkspaceChanges(summary))
+    } else if (
+      summary &&
+      summary.fileCount === 0 &&
+      summary.state === 'mixed' &&
+      summary.undoUnavailableReason
+    ) {
+      this.core.publish(
+        this.core.conversations.recordWorkspaceRecordingUnavailable(
+          runId,
+          summary.undoUnavailableReason,
+        ),
+      )
     }
   }
 
@@ -1277,31 +1289,9 @@ export class RunExecutor {
               if (owner.foregroundExited) owner.release?.()
             }
           },
-          anchorFileBeforeEdit: async (path, ioSignal) => {
+          recordUncertainEffects: () => {
             if (!stillOwned()) return
-            await this.core.workspaceChanges?.anchorBeforeFirstTouch(run.id, path, ioSignal)
-          },
-          recordFileChange: async (change, ioSignal) => {
-            if (!stillOwned()) return
-            await this.core.workspaceChanges?.record(run.id, change, ioSignal)
-            const updated = this.core.conversations.findRun(run.id)
-            const recorded = this.core.workspaceChanges?.summary(run.id)
-            if (
-              stillOwned() &&
-              updated?.dispatchPhase === 'ended' &&
-              recorded &&
-              recorded.fileCount > 0
-            ) {
-              this.core.publish(this.core.conversations.recordWorkspaceChanges(recorded))
-            }
-          },
-          recordUncertainEffects: (reason, scope) => {
-            if (!stillOwned()) return
-            if (scope === 'recorded_files') {
-              this.core.workspaceChanges?.uncertain(run.id, reason)
-            } else {
-              this.core.workspaceChanges?.observeUncertainEffects(run.id)
-            }
+            this.core.workspaceChanges?.observeUncertainEffects(run.id)
           },
           backgroundWorkChanged: () => {
             if (stillOwned()) {

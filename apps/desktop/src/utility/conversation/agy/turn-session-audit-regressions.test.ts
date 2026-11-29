@@ -1207,20 +1207,12 @@ describe('Astra Shard 2 Antigravity regressions (S2-F1..S2-F9)', () => {
         })
       }
     })
-    const recordedPaths: string[] = []
     const adapter2 = new AgyAgentAdapter({ appDataDir, processFactory: () => harness2.child })
     try {
       const events = await collectEvents(
         adapter2.run(
           makeRunInput(cwd, {
             nativeSessionId: sid2,
-            host: {
-              effects: {
-                recordFileChange: async (change) => {
-                  recordedPaths.push(change.path)
-                },
-              },
-            },
           }),
           new AbortController().signal,
         ),
@@ -1231,8 +1223,6 @@ describe('Astra Shard 2 Antigravity regressions (S2-F1..S2-F9)', () => {
       expect(events.some((e) => e.type === 'tool.completed' && e.toolCallId === 'cur-edit-1')).toBe(
         true,
       )
-      expect(recordedPaths).not.toContain('stale.ts')
-      expect(recordedPaths).toContain('fresh.ts')
     } finally {
       await adapter2.dispose()
     }
@@ -2275,138 +2265,6 @@ describe('Final Astra Audit Antigravity regressions (B-F1..B-F12)', () => {
         sqlFix.close()
       }
     }
-
-    // Part 3 (B-F7): Retained daemon completes while a file-change recording is still blocked ->
-    // MUST NOT report settled or abort observation until recordingTail finishes!
-    {
-      const harness = createAcpHarness()
-      const sid = randomUUID()
-      const fileChangeStarted = Promise.withResolvers<void>()
-      const releaseFileChange = Promise.withResolvers<void>()
-      let fileChangeSignalAborted = false
-      const effects: Array<{ state: string; reason?: string | undefined }> = []
-
-      harness.onClientFrame((frame) => {
-        if (frame.method === 'initialize') {
-          harness.sendToClient({ jsonrpc: '2.0', id: frame.id, result: { protocolVersion: 1 } })
-        } else if (frame.method === 'session/new') {
-          harness.sendToClient({
-            jsonrpc: '2.0',
-            id: frame.id,
-            result: { sessionId: sid, configOptions: defaultConfigOptions() },
-          })
-        } else if (
-          frame.method === 'session/set_mode' ||
-          frame.method === 'session/set_config_option'
-        ) {
-          harness.sendToClient({
-            jsonrpc: '2.0',
-            id: frame.id,
-            result: { configOptions: defaultConfigOptions() },
-          })
-        } else if (frame.method === 'session/prompt') {
-          harness.sendToClient({
-            jsonrpc: '2.0',
-            method: 'session/update',
-            params: {
-              sessionId: sid,
-              update: {
-                sessionUpdate: 'tool_call_update',
-                toolCallId: 'tc-bf7-daemon',
-                name: 'run_command',
-                args: { IsDaemon: true, CommandLine: 'npm run dev' },
-                status: 'completed',
-                rawOutput: { taskId: 'bg-bf7' },
-              },
-            },
-          })
-          harness.sendToClient({
-            jsonrpc: '2.0',
-            method: 'session/update',
-            params: {
-              sessionId: sid,
-              update: {
-                sessionUpdate: 'tool_call_update',
-                toolCallId: 'tc-bf7-edit',
-                name: 'edit_file',
-                status: 'completed',
-                args: { Path: join(cwd, 'slow-file.ts') },
-                content: [
-                  {
-                    type: 'diff',
-                    path: join(cwd, 'slow-file.ts'),
-                    oldText: 'old',
-                    newText: 'new',
-                  },
-                ],
-              },
-            },
-          })
-          harness.sendToClient({
-            jsonrpc: '2.0',
-            id: frame.id,
-            result: { stopReason: 'end_turn', execution_id: 'exec-bf7-rec' },
-          })
-        }
-      })
-
-      const adapter = new AgyAgentAdapter({ appDataDir, processFactory: () => harness.child })
-      try {
-        const runId = randomUUID()
-        const stream = adapter.run(
-          makeRunInput(cwd, {
-            runId,
-            host: {
-              effects: {
-                recordFileChange: async (_change, recSignal) => {
-                  fileChangeStarted.resolve()
-                  await releaseFileChange.promise
-                  fileChangeSignalAborted = recSignal?.aborted ?? false
-                },
-                reportNativeEffects: (r) => effects.push(r),
-              },
-            },
-          }),
-          new AbortController().signal,
-        )
-        const iter = stream[Symbol.asyncIterator]()
-        // Exit consumer early after file recording starts (while daemon + recording are both active!).
-        while (true) {
-          const step = await iter.next()
-          if (step.done) break
-          if (step.value.type === 'tool.completed' && step.value.toolCallId === 'tc-bf7-edit') {
-            await fileChangeStarted.promise
-            await iter.return?.()
-            break
-          }
-        }
-        // Wait for root end_turn to hand off to retained background observer.
-        await new Promise((r) => setTimeout(r, 30))
-        // Daemon completes FIRST while file recording is STILL blocked!
-        harness.sendToClient({
-          jsonrpc: '2.0',
-          method: 'session/update',
-          params: {
-            sessionId: sid,
-            update: { sessionUpdate: 'background_task_completed', taskId: 'bg-bf7' },
-          },
-        })
-        await new Promise((r) => setTimeout(r, 35))
-        // MUST NOT settle while file recording is still in flight!
-        expect(effects.some((e) => e.state === 'settled')).toBe(false)
-
-        releaseFileChange.resolve()
-        await vi.waitFor(() => {
-          expect(effects.filter((e) => e.state === 'settled')).toHaveLength(1)
-        })
-        expect(fileChangeSignalAborted).toBe(false)
-        expect(effects.some((e) => e.state === 'unknown')).toBe(false)
-        expect(adapter.hasActiveBackgroundWork(runId)).toBe(false)
-      } finally {
-        releaseFileChange.resolve()
-        await adapter.dispose()
-      }
-    }
   })
 
   it('B-F8 & B-F9: commits compact ended before delayed first daemon ACK report in SQLite, ignores set_mode replay, binds delayed taskId alias, and preserves Med #14 compact completion', async () => {
@@ -2866,26 +2724,24 @@ describe('Final Astra Audit Antigravity regressions (B-F1..B-F12)', () => {
       }
     })
 
-    const recordedPaths: string[] = []
     const adapter = new AgyAgentAdapter({ appDataDir, processFactory: () => harness.child })
     try {
-      await collectEvents(
+      const events = await collectEvents(
         adapter.run(
           makeRunInput(cwd, {
             nativeSessionId: sid,
-            host: {
-              effects: {
-                recordFileChange: async (change) => {
-                  recordedPaths.push(change.path)
-                },
-              },
-            },
           }),
           new AbortController().signal,
         ),
       )
-      expect(recordedPaths.filter((p) => p === 'staged-fresh.ts')).toHaveLength(1)
-      expect(recordedPaths.filter((p) => p === 'evicted-hist.ts')).toHaveLength(0)
+      const completedTools = events
+        .filter(
+          (ev): ev is Extract<NormalizedAgentEvent, { type: 'tool.completed' }> =>
+            ev.type === 'tool.completed',
+        )
+        .map((ev) => ev.toolCallId)
+      expect(completedTools.filter((id) => id === 'cur-staged-1')).toHaveLength(1)
+      expect(completedTools.filter((id) => id === 'hist-0')).toHaveLength(0)
     } finally {
       await adapter.dispose()
     }
@@ -4554,101 +4410,6 @@ describe('Final Astra Audit Antigravity regressions (B-F1..B-F12)', () => {
         expect(completedTexts).toEqual(['Prefix Hidden suffix'])
         expect(recordedOutputs).toEqual(['Prefix Hidden suffix'])
       } finally {
-        await adapter.dispose()
-      }
-    }
-
-    // 3. B2-first-half: prompt returns cancelled quickly while workspace recording blocks past Stop deadline ->
-    // foreground exits at Stop deadline with `unknown` while recording finishes safely in background.
-    {
-      const harness = createAcpHarness()
-      const sid = randomUUID()
-      const recordingStarted = Promise.withResolvers<void>()
-      const releaseRecording = Promise.withResolvers<void>()
-      let recordingSignalAborted = false
-      let promptId: unknown
-      harness.onClientFrame((frame) => {
-        if (frame.method === 'initialize') {
-          harness.sendToClient({ jsonrpc: '2.0', id: frame.id, result: { protocolVersion: 1 } })
-        } else if (frame.method === 'session/new') {
-          harness.sendToClient({
-            jsonrpc: '2.0',
-            id: frame.id,
-            result: { sessionId: sid, configOptions: defaultConfigOptions() },
-          })
-        } else if (
-          frame.method === 'session/set_mode' ||
-          frame.method === 'session/set_config_option'
-        ) {
-          harness.sendToClient({
-            jsonrpc: '2.0',
-            id: frame.id,
-            result: { configOptions: defaultConfigOptions() },
-          })
-        } else if (frame.method === 'session/prompt') {
-          promptId = frame.id
-          harness.sendToClient({
-            jsonrpc: '2.0',
-            method: 'session/update',
-            params: {
-              sessionId: sid,
-              update: {
-                sessionUpdate: 'tool_call_update',
-                toolCallId: 'tc-slow-rec',
-                name: 'edit_file',
-                status: 'completed',
-                args: { Path: join(cwd, 'slow.txt') },
-                content: [
-                  {
-                    type: 'diff',
-                    path: join(cwd, 'slow.txt'),
-                    oldText: 'before',
-                    newText: 'after',
-                  },
-                ],
-              },
-            },
-          })
-        } else if (frame.method === 'session/cancel') {
-          harness.sendToClient({
-            jsonrpc: '2.0',
-            id: promptId,
-            result: { stopReason: 'cancelled', execution_id: 'exec-slow-rec' },
-          })
-        }
-      })
-      const adapter = new AgyAgentAdapter({ appDataDir, processFactory: () => harness.child })
-      const abort = new AbortController()
-      const effects: string[] = []
-      const runInput = makeRunInput(cwd, {
-        host: {
-          effects: {
-            recordFileChange: async (_change, sig) => {
-              sig?.addEventListener('abort', () => {
-                recordingSignalAborted = true
-              })
-              recordingStarted.resolve()
-              await releaseRecording.promise
-            },
-            reportNativeEffects: (r) => effects.push(r.state),
-          },
-        },
-      })
-      try {
-        const runPromise = collectEvents(adapter.run(runInput, abort.signal))
-        await recordingStarted.promise
-        const startedAt = performance.now()
-        abort.abort(createRunStopAbortReason('user_stop', startedAt + 150))
-        await runPromise
-        const elapsedMs = performance.now() - startedAt
-        expect(elapsedMs).toBeLessThan(900)
-        expect(effects).toContain('unknown')
-        expect(recordingSignalAborted).toBe(false)
-        expect(adapter.hasActiveBackgroundWork(runInput.runId)).toBe(true)
-        releaseRecording.resolve()
-        await vi.waitFor(() => expect(adapter.hasActiveBackgroundWork(runInput.runId)).toBe(false))
-      } finally {
-        releaseRecording.resolve()
         await adapter.dispose()
       }
     }

@@ -26,6 +26,7 @@ import type {
 
 import { nativeCodexSkillListSchema } from '@pact/contracts'
 
+import { CODEX_NON_STREAMING_OPT_OUT_NOTIFICATIONS } from '../../native-info-probe'
 import {
   AgentExecutionError,
   classifyAgentError,
@@ -1954,7 +1955,10 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
                   title: 'Pact native history reader',
                   version: '0.0.0',
                 },
-            capabilities: { experimentalApi: true },
+            capabilities: {
+              experimentalApi: true,
+              optOutNotificationMethods: [...CODEX_NON_STREAMING_OPT_OUT_NOTIFICATIONS],
+            },
           },
           { timeoutMs: 10_000, signal: readSignal },
         )

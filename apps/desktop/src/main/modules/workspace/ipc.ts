@@ -33,6 +33,11 @@ import {
   sessionSettingsSaveInputSchema,
   sessionPermissionSaveInputSchema,
   sessionSpeedSaveInputSchema,
+  sessionCheckpointRestoreInputSchema,
+  sessionCheckpointRestorePreviewInputSchema,
+  sessionCheckpointsListInputSchema,
+  sessionDiffFileReadInputSchema,
+  sessionDiffReadInputSchema,
   workspaceChangeFileReadInputSchema,
   workspaceChangesReadInputSchema,
   workspaceChangesUndoInputSchema,
@@ -516,6 +521,61 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
+  ipcMain.handle(IPC_CHANNELS.sessionCheckpointsList, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionCheckpointsListInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.listSessionCheckpoints
+      ? utilityClient.listSessionCheckpoints(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Session.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionCheckpointRestorePreview, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionCheckpointRestorePreviewInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.previewSessionCheckpointRestore
+      ? utilityClient.previewSessionCheckpointRestore(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Session Checkpoint.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionCheckpointRestore, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionCheckpointRestoreInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.restoreSessionCheckpoint
+      ? utilityClient.restoreSessionCheckpoint(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Session Checkpoint.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionDiffRead, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionDiffReadInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.readSessionDiff
+      ? utilityClient.readSessionDiff(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Session diff request.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionDiffFileRead, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionDiffFileReadInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.readSessionDiffFile
+      ? utilityClient.readSessionDiffFile(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Session diff file.' },
+        })
+  })
+
   return () => {
     ipcMain.removeHandler(IPC_CHANNELS.workspaceArchivePrepare)
     ipcMain.removeHandler(IPC_CHANNELS.workspaceArchiveRead)
@@ -548,5 +608,10 @@ export function registerWorkspaceIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.workspaceChangesRead)
     ipcMain.removeHandler(IPC_CHANNELS.workspaceChangeFileRead)
     ipcMain.removeHandler(IPC_CHANNELS.workspaceChangesUndo)
+    ipcMain.removeHandler(IPC_CHANNELS.sessionCheckpointsList)
+    ipcMain.removeHandler(IPC_CHANNELS.sessionCheckpointRestorePreview)
+    ipcMain.removeHandler(IPC_CHANNELS.sessionCheckpointRestore)
+    ipcMain.removeHandler(IPC_CHANNELS.sessionDiffRead)
+    ipcMain.removeHandler(IPC_CHANNELS.sessionDiffFileRead)
   }
 }

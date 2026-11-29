@@ -55,7 +55,8 @@ export interface ClaudeSteeringInput {
   consumed: boolean
   finished: boolean
   cancelled: boolean
-  reservation?: NativeMemoryReservation
+  reservation?: NativeMemoryReservation | undefined
+  releaseReservation?: (() => void) | undefined
 }
 
 export type PlanCaptureFailureCode = NonNullable<DiagnosticEvent['planCapture']>['code']
@@ -75,7 +76,6 @@ export type PlanSubmissionRejection = {
 
 export interface ClaudeBackgroundRunOwner {
   observation: AbortController
-  recordings: Set<Promise<void>>
   executorId: string
   sourceGrant?: { runId: string; grant: string; active: boolean } | undefined
   sourceReader?: AgentCollaborationSourceReader | undefined
