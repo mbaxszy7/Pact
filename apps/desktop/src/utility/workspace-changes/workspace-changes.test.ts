@@ -1,65 +1,34 @@
-import { execFile } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { eq } from 'drizzle-orm'
+import { execFileSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import {
   chmod,
   link,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
-  rename,
   realpath,
+  rename,
   rm,
   stat,
   symlink,
+  truncate,
   writeFile,
-  type FileHandle,
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
-import { promisify } from 'node:util'
-import { describe, expect, it, vi } from 'vitest'
+import { join, resolve } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
 
-const fileRace = vi.hoisted(() => ({
-  afterOpen: undefined as
-    | ((path: string, flags: string | number | undefined, handle: FileHandle) => Promise<void>)
-    | undefined,
-  beforeRemove: undefined as ((path: string) => Promise<void>) | undefined,
-}))
-vi.mock('node:fs/promises', async (original) => {
-  const actual = await original<typeof import('node:fs/promises')>()
-  return {
-    ...actual,
-    open: async (...args: Parameters<typeof actual.open>) => {
-      const handle = await actual.open(...args)
-      try {
-        if (typeof args[0] === 'string') await fileRace.afterOpen?.(args[0], args[1], handle)
-        return handle
-      } catch (error) {
-        await handle.close()
-        throw error
-      }
-    },
-    rm: async (...args: Parameters<typeof actual.rm>) => {
-      if (typeof args[0] === 'string') await fileRace.beforeRemove?.(args[0])
-      return actual.rm(...args)
-    },
-  }
-})
+import type { DefaultSessionSettings } from '@pact/contracts'
 
-import type { NativeFileChange } from '@pact/agent-runtime'
-import type {
-  DefaultSessionSettings,
-  DirectoryFileOperationInput,
-  DirectoryFileOperationResult,
-} from '@pact/contracts'
+import { agentEventJournal, PactDatabase, sessions } from '@pact/persistence'
 
-import { PactDatabase } from '@pact/persistence'
-
-import { runDirectoryWorker } from './directory-worker.test-support'
+import { captureTreeSnapshot } from './git-checkpoint-store'
 import {
+  NON_GIT_UNAVAILABLE_REASON,
   WorkspaceChangeError,
   WorkspaceChanges,
-  type WorkspaceReservation,
 } from './workspace-changes'
 
 const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle')
@@ -72,982 +41,482 @@ const settings: DefaultSessionSettings = {
     agy: { model: null, effort: null },
   },
   maxDiscussionRounds: 6,
-
   maxReviewCycles: 3,
   maxRepairAttempts: 3,
 }
-async function fixture(
-  directoryOperation: (
-    input: DirectoryFileOperationInput,
-    signal: AbortSignal,
-  ) => Promise<DirectoryFileOperationResult> = runDirectoryWorker,
-) {
-  const temporary = await mkdtemp(join(tmpdir(), 'pact-workspace-test-'))
-  const directory = await realpath(temporary),
-    root = join(directory, 'project'),
-    storage = join(directory, 'storage'),
-    filePath = join(directory, 'pact.sqlite')
-  let fixtureDatabase: PactDatabase | undefined
-  let fixtureModule: WorkspaceChanges | undefined
-  try {
-    await mkdir(root)
-    await promisify(execFile)('git', ['init', '--quiet', root])
-    const db = await PactDatabase.open({ filePath, migrationsFolder })
-    fixtureDatabase = db
-    const projectId = crypto.randomUUID(),
-      sessionId = crypto.randomUUID(),
-      createdAt = new Date().toISOString()
-    db.projectCatalogRepository.add({
-      id: projectId,
-      name: 'Workspace',
-      kind: 'git',
-      directoryPath: root,
-      createdAt,
-    })
-    db.sessionRepository.create(
-      { id: sessionId, projectId, title: 'Workspace', createdAt },
-      settings,
-    )
+
+const cleanups: Array<() => Promise<void>> = []
+
+afterEach(async () => {
+  await Promise.all(cleanups.splice(0).map((fn) => fn()))
+})
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test User',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test User',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    },
+  }).trim()
+}
+
+async function createFixture(options: { gitInit?: boolean; initialCommit?: boolean } = {}) {
+  const gitInit = options.gitInit ?? true
+  const initialCommit = options.initialCommit ?? true
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'pact-git-checkpoints-')))
+  const projectRoot = join(base, 'repo')
+  const storageRoot = join(base, 'storage')
+  const dbPath = join(base, 'pact.sqlite')
+  await mkdir(projectRoot, { recursive: true })
+  await mkdir(storageRoot, { recursive: true })
+
+  if (gitInit) {
+    git(projectRoot, ['init', '--quiet'])
+    if (initialCommit) {
+      await writeFile(join(projectRoot, 'README.md'), '# Initial\n')
+      await mkdir(join(projectRoot, 'src'), { recursive: true })
+      await writeFile(
+        join(projectRoot, 'src', 'app.ts'),
+        ['line 1', 'line 2', 'line 3', 'line 4', 'line 5', 'line 6', 'line 7', ''].join('\n'),
+      )
+      git(projectRoot, ['add', '-A'])
+      git(projectRoot, ['commit', '-m', 'initial commit', '--quiet'])
+    }
+  } else {
+    await writeFile(join(projectRoot, 'note.txt'), 'plain directory\n')
+  }
+
+  const db = await PactDatabase.open({ filePath: dbPath, migrationsFolder })
+  const projectId = randomUUID()
+  const sessionId = randomUUID()
+  const createdAt = new Date().toISOString()
+  db.projectCatalogRepository.add({
+    id: projectId,
+    name: gitInit ? 'Git Project' : 'Plain Directory',
+    directoryPath: projectRoot,
+    kind: gitInit ? 'git' : 'directory',
+    createdAt,
+  })
+  db.sessionRepository.create({ id: sessionId, projectId, title: 'Session', createdAt }, settings)
+
+  const module = new WorkspaceChanges(
+    db.workspaceChangesRepository,
+    db.sessionRepository,
+    db.projectCatalogRepository,
+    storageRoot,
+  )
+  await module.initialize()
+
+  let closed = false
+  const close = async () => {
+    if (closed) return
+    closed = true
+    try {
+      await module.dispose()
+    } catch {
+      /* Crash-simulation tests may intentionally close SQLite before dispose(). */
+    }
+    try {
+      db.close()
+    } catch {
+      /* Already closed by crash-simulation test. */
+    }
+  }
+  cleanups.push(async () => {
+    await close()
+    await rm(base, { recursive: true, force: true })
+  })
+
+  let lastRun: { id: string; agentId: 'claude' | 'codex' } | undefined
+  const startRun = async (agentId: 'claude' | 'codex' = 'codex', prompt = 'Edit files') => {
+    if (lastRun) {
+      db.conversationRepository.applyEvent(sessionId, lastRun.id, {
+        agentId: lastRun.agentId,
+        type: 'turn.completed',
+        turnId: lastRun.id,
+        outcome: 'completed',
+      })
+    }
+    const session = db.drizzle
+      .select({
+        commentsRevision: sessions.commentsRevision,
+        settingsRevision: sessions.settingsRevision,
+      })
+      .from(sessions)
+      .where(eq(sessions.id, sessionId))
+      .get()
     const run = db.conversationRepository.beginRun({
       sessionId,
-      clientMessageId: crypto.randomUUID(),
-      content: 'Edit files',
-      expectedCommentsRevision: 0,
+      clientMessageId: randomUUID(),
+      content: prompt,
+      expectedCommentsRevision: session?.commentsRevision ?? 0,
       commentIds: [],
-      agentId: 'codex',
-      settingsRevision: 1,
+      agentId,
+      settingsRevision: session?.settingsRevision ?? 1,
       model: null,
       effort: null,
     }).run
-    const module = new WorkspaceChanges(
-      db.workspaceChangesRepository,
-      db.sessionRepository,
-      db.projectCatalogRepository,
-      storage,
-      directoryOperation,
-      filePath,
-    )
-    fixtureModule = module
-    await module.initialize()
-    const signal = new AbortController().signal
-    await module.start(run, signal)
-    return {
-      directory,
-      root,
-      storage,
-      filePath,
-      db,
-      run,
-      module,
-      signal,
-      async close() {
-        await module.dispose()
-        db.close()
-        await rm(directory, { recursive: true })
-      },
-    }
-  } catch (error) {
-    await fixtureModule?.dispose()
-    fixtureDatabase?.close()
-    await rm(directory, { recursive: true })
-    throw error
+    lastRun = { id: run.id, agentId }
+    const issue = await module.start(run, new AbortController().signal)
+    return { run, issue }
   }
-}
-type Fixture = Awaited<ReturnType<typeof fixture>>
 
-function newRun(f: Fixture, projectId: string, title: string) {
-  const sessionId = crypto.randomUUID()
-  f.db.sessionRepository.create(
-    { id: sessionId, projectId, title, createdAt: new Date().toISOString() },
-    settings,
-  )
-  return f.db.conversationRepository.beginRun({
+  return {
+    base,
+    projectRoot,
+    storageRoot,
+    dbPath,
+    db,
+    module,
+    projectId,
     sessionId,
-    clientMessageId: crypto.randomUUID(),
-    content: title,
-    expectedCommentsRevision: 0,
-    commentIds: [],
-    agentId: 'codex',
-    settingsRevision: 1,
-    model: null,
-    effort: null,
-  }).run
-}
-
-function rejectReservationCloses(module: WorkspaceChanges) {
-  const failures: Array<{
-    reservation: WorkspaceReservation
-    restore: () => void
-    close: () => Promise<void>
-    calls: () => number
-  }> = []
-  const originalRelease = module.release.bind(module)
-  const release = vi.spyOn(module, 'release').mockImplementation(async (...args) => {
-    const [reservation] = args
-    const originalClose = reservation.handle.close.bind(reservation.handle)
-    const close = vi
-      .spyOn(reservation.handle, 'close')
-      .mockRejectedValueOnce(new Error('Controlled directory close rejection.'))
-    failures.push({
-      reservation,
-      restore: () => close.mockRestore(),
-      close: originalClose,
-      calls: () => close.mock.calls.length,
-    })
-    await originalRelease(...args)
-  })
-  return { failures, release }
-}
-
-async function cleanupFaultFixture(
-  f: Fixture,
-  closeFailures: ReturnType<typeof rejectReservationCloses>['failures'] = [],
-) {
-  fileRace.beforeRemove = undefined
-  try {
-    for (const failure of closeFailures) failure.restore()
-    await Promise.all(closeFailures.map((failure) => failure.close()))
-    try {
-      await f.module.dispose()
-    } catch (error) {
-      // Only these explicit cleanup-fault fixtures may retain this precise NACK.
-      // Every other error remains visible; real descriptors have already been closed.
-      if (!(error instanceof WorkspaceChangeError) || error.code !== 'WORKSPACE_RECOVERY_REQUIRED')
-        throw error
-    }
-  } finally {
-    vi.restoreAllMocks()
-    f.db.close()
-    await rm(f.directory, { recursive: true })
+    startRun,
+    close,
   }
 }
 
-async function outcome<T>(work: Promise<T>) {
-  return work.then(
-    (value) => ({ status: 'fulfilled' as const, value }),
-    (error: unknown) => ({
-      status: 'rejected' as const,
-      code:
-        error instanceof WorkspaceChangeError
-          ? error.code
-          : error instanceof Error
-            ? error.message
-            : 'unknown',
-    }),
-  )
-}
-async function record(
-  f: Fixture,
-  path: string,
-  before: string,
-  after: string,
-  extra: Partial<NativeFileChange> = {},
-) {
-  await mkdir(resolve(f.root, path, '..'), { recursive: true })
-  await writeFile(join(f.root, path), after)
-  await f.module.record(
-    f.run.id,
-    { operationId: crypto.randomUUID(), path, kind: 'modified', before, after, ...extra },
-    f.signal,
-  )
-}
-const before = [
-  'export const agent = "before";',
-  '',
-  ...Array.from({ length: 10 }, (_, index) => `// stable ${index}`),
-  '',
-  'export const user = "before";',
-  '',
-].join('\n')
-const after = before.replace('agent = "before"', 'agent = "after"')
-
-describe('Passive native file results and whole-card Undo', () => {
-  it('retains failed start preparation slots and never repeats begin or close for the same Run', async () => {
-    const f = await fixture()
-    await f.module.finish(f.run.id)
-    const closeFault = rejectReservationCloses(f.module)
-    const begin = vi.spyOn(f.module, 'begin').mockImplementation(() => {
-      throw new Error('Controlled recording begin rejection.')
+describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
+  it('immediately rejects non-Git plain directories with an explicit unavailable notice and zero Git work', async () => {
+    const f = await createFixture({ gitInit: false })
+    const { run, issue } = await f.startRun('claude')
+    expect(issue).toBe(NON_GIT_UNAVAILABLE_REASON)
+    expect(await f.module.finish(run.id)).toBeUndefined()
+    expect(f.module.listCheckpoints({ sessionId: f.sessionId })).toEqual({
+      sessionId: f.sessionId,
+      gitSupported: false,
+      unavailableReason: NON_GIT_UNAVAILABLE_REASON,
+      checkpoints: [],
     })
-    try {
-      const projectId = f.db.sessionRepository.find(f.run.sessionId)!.projectId
-      const runs = Array.from({ length: 6 }, (_, index) =>
-        newRun(f, projectId, `Preparation ${index}`),
-      )
-      const firstAttempt = f.module.start(runs[0]!, f.signal)
-      const first = await outcome(firstAttempt)
-      const firstCalls = { begin: begin.mock.calls.length, close: closeFault.failures.length }
-      const repeatedAttempt = f.module.start(runs[0]!, f.signal)
-      expect(repeatedAttempt).toBe(firstAttempt)
-      await outcome(repeatedAttempt)
-      const repeatedCalls = { begin: begin.mock.calls.length, close: closeFault.failures.length }
-      for (const run of runs.slice(1, 5))
-        // oxlint-disable-next-line no-await-in-loop -- Fill the same production five preparation slots with sequential true directory reservations.
-        await outcome(f.module.start(run, f.signal))
-      const sixth = await outcome(f.module.start(runs[5]!, f.signal))
-      const scope = { kind: 'session', sessionId: runs[0]!.sessionId } as const
-      expect(f.module.hasPendingFinalization(scope)).toBe(true)
-      expect(f.module.hasPendingFinalization({ kind: 'project', projectId })).toBe(true)
-      await expect(f.module.awaitFinalization(scope)).rejects.toMatchObject({
-        code: 'WORKSPACE_RECOVERY_REQUIRED',
-      })
-      await expect(f.module.awaitFinalization(scope)).rejects.toMatchObject({
-        code: 'WORKSPACE_RECOVERY_REQUIRED',
-      })
-      const handlesOpen = await Promise.all(
-        closeFault.failures.map(async (failure) =>
-          (await failure.reservation.handle.stat()).isDirectory(),
-        ),
-      )
-      const disposal = await outcome(f.module.dispose())
-      expect({
-        first,
-        firstCalls,
-        repeatedCalls,
-        sixth,
-        beginCalls: begin.mock.calls.length,
-        closeCalls: closeFault.failures.map((failure) => failure.calls()),
-        openHandles: handlesOpen.filter(Boolean).length,
-        disposal,
-      }).toMatchObject({
-        first: { status: 'rejected', code: 'WORKSPACE_RECOVERY_REQUIRED' },
-        firstCalls: { begin: 1, close: 1 },
-        repeatedCalls: { begin: 1, close: 1 },
-        sixth: { status: 'fulfilled', value: expect.stringContaining('recording slots') },
-        beginCalls: 5,
-        closeCalls: [1, 1, 1, 1, 1],
-        openHandles: 5,
-        disposal: { status: 'rejected', code: 'WORKSPACE_RECOVERY_REQUIRED' },
-      })
-    } finally {
-      await cleanupFaultFixture(f, closeFault.failures)
-    }
-  })
-
-  it('retains the early reserve handle when directory stat and close both fail without repeating public start or scoped checks', async () => {
-    const f = await fixture()
-    await f.module.finish(f.run.id)
-    const failures: Array<{
-      handle: FileHandle
-      restore: () => void
-      close: () => Promise<void>
-      calls: () => number
-    }> = []
-    fileRace.afterOpen = async (path, flags, handle) => {
-      if (path !== f.root || flags === 'wx') return
-      const originalClose = handle.close.bind(handle)
-      const close = vi
-        .spyOn(handle, 'close')
-        .mockRejectedValueOnce(new Error('Controlled early reserve close rejection.'))
-      const identity = vi
-        .spyOn(handle, 'stat')
-        .mockRejectedValueOnce(new Error('Controlled early directory stat rejection.'))
-      failures.push({
-        handle,
-        close: originalClose,
-        restore: () => {
-          close.mockRestore()
-          identity.mockRestore()
-        },
-        calls: () => close.mock.calls.length,
-      })
-    }
-    try {
-      const projectId = f.db.sessionRepository.find(f.run.sessionId)!.projectId
-      const run = newRun(f, projectId, 'Early reserve failure')
-      const first = f.module.start(run, f.signal)
-      await expect(first).rejects.toMatchObject({ code: 'WORKSPACE_RECOVERY_REQUIRED' })
-      const repeated = f.module.start(run, f.signal)
-      expect(repeated).toBe(first)
-      await expect(repeated).rejects.toMatchObject({ code: 'WORKSPACE_RECOVERY_REQUIRED' })
-      expect(failures).toHaveLength(1)
-      expect((await failures[0]!.handle.stat()).isDirectory()).toBe(true)
-      const scope = { kind: 'session', sessionId: run.sessionId } as const
-      expect(f.module.hasPendingFinalization(scope)).toBe(true)
-      expect(f.module.hasPendingFinalization({ kind: 'project', projectId })).toBe(true)
-      expect(f.module.hasPendingFinalization({ kind: 'session', sessionId: f.run.sessionId })).toBe(
-        false,
-      )
-      await expect(f.module.awaitFinalization(scope)).rejects.toMatchObject({
-        code: 'WORKSPACE_RECOVERY_REQUIRED',
-      })
-      await expect(f.module.awaitFinalization(scope)).rejects.toMatchObject({
-        code: 'WORKSPACE_RECOVERY_REQUIRED',
-      })
-      expect(failures.map((failure) => failure.calls())).toEqual([1])
-      await expect(f.module.dispose()).rejects.toMatchObject({
-        code: 'WORKSPACE_RECOVERY_REQUIRED',
-      })
-      expect(failures.map((failure) => failure.calls())).toEqual([1])
-    } finally {
-      fileRace.afterOpen = undefined
-      for (const failure of failures) failure.restore()
-      await Promise.all(
-        failures.map(async (failure) => {
-          await failure.close()
-          await expect(failure.handle.stat()).rejects.toMatchObject({ code: 'EBADF' })
-        }),
-      )
-      await cleanupFaultFixture(f)
-    }
-  })
-
-  it('retains all five failed Undo cleanup owners and rejects a sixth before replacing Project files', async () => {
-    const f = await fixture()
-    let closeFault: ReturnType<typeof rejectReservationCloses> | undefined
-    try {
-      const cards: Array<{ id: string; path: string }> = []
-      await record(f, 'undo.ts', 'Before\n', 'After\n')
-      await f.module.finish(f.run.id)
-      cards.push({ id: f.run.id, path: join(f.root, 'undo.ts') })
-      for (let index = 1; index < 6; index += 1) {
-        const root = join(f.directory, `project-${index}`)
-        // oxlint-disable-next-line no-await-in-loop -- Six distinct real Project roots/cards are admitted and completed before any fault injection.
-        await mkdir(root)
-        const projectId = crypto.randomUUID()
-        f.db.projectCatalogRepository.add({
-          id: projectId,
-          name: `Undo ${index}`,
-          kind: 'directory',
-          directoryPath: root,
-          createdAt: new Date().toISOString(),
-        })
-        const run = newRun(f, projectId, `Undo ${index}`)
-        // oxlint-disable-next-line no-await-in-loop -- Keep native capture fixture construction sequential to bound directory workers.
-        await f.module.start(run, f.signal)
-        const path = join(root, 'undo.ts')
-        // oxlint-disable-next-line no-await-in-loop -- A real native result must follow the actual file write.
-        await writeFile(path, 'After\n')
-        // oxlint-disable-next-line no-await-in-loop -- Recording persists real versions and SQLite metadata before finalization.
-        await f.module.record(
-          run.id,
-          {
-            operationId: crypto.randomUUID(),
-            path: 'undo.ts',
-            kind: 'modified',
-            before: 'Before\n',
-            after: 'After\n',
-          },
-          f.signal,
-        )
-        // oxlint-disable-next-line no-await-in-loop -- Finish the real existing owner before admitting the next fixture Run.
-        await f.module.finish(run.id)
-        cards.push({ id: run.id, path })
-      }
-      closeFault = rejectReservationCloses(f.module)
-      const failures = []
-      for (const card of cards.slice(0, 5))
-        // oxlint-disable-next-line no-await-in-loop -- Each actual Undo completes its file install and then reaches the controlled physical close failure.
-        failures.push(await outcome(f.module.undo(card.id)))
-      const callsBeforeRepeat = closeFault.failures.length
-      await outcome(f.module.undo(cards[0]!.id))
-      const callsAfterRepeat = closeFault.failures.length
-      const sixth = await outcome(f.module.undo(cards[5]!.id))
-      const scope = { kind: 'session', sessionId: f.run.sessionId } as const
-      expect(f.module.hasPendingFinalization(scope)).toBe(true)
-      await expect(f.module.awaitFinalization(scope)).rejects.toMatchObject({
-        code: 'WORKSPACE_RECOVERY_REQUIRED',
-      })
-      await expect(f.module.awaitFinalization(scope)).rejects.toMatchObject({
-        code: 'WORKSPACE_RECOVERY_REQUIRED',
-      })
-      const sixthContent = await readFile(cards[5]!.path, 'utf8')
-      const handlesOpen = await Promise.all(
-        closeFault.failures.map(async (failure) =>
-          (await failure.reservation.handle.stat()).isDirectory(),
-        ),
-      )
-      const disposal = await outcome(f.module.dispose())
-      expect({
-        failures,
-        callsBeforeRepeat,
-        callsAfterRepeat,
-        sixth,
-        sixthContent,
-        closeCalls: closeFault.failures.map((failure) => failure.calls()),
-        openHandles: handlesOpen.filter(Boolean).length,
-        disposal,
-      }).toMatchObject({
-        failures: Array.from({ length: 5 }, () => ({
-          status: 'rejected',
-          code: 'WORKSPACE_RECOVERY_REQUIRED',
-        })),
-        callsBeforeRepeat: 5,
-        callsAfterRepeat: 5,
-        sixth: { status: 'rejected', code: 'WORKSPACE_BUSY' },
-        sixthContent: 'After\n',
-        closeCalls: [1, 1, 1, 1, 1],
-        openHandles: 5,
-        disposal: { status: 'rejected', code: 'WORKSPACE_RECOVERY_REQUIRED' },
-      })
-    } finally {
-      await cleanupFaultFixture(f, closeFault?.failures)
-    }
-  }, 20_000)
-
-  it('retains failed Undo pruning and blocks another card in the same Project without more cleanup or writes', async () => {
-    const f = await fixture(async (input, signal) => {
-      const result = await runDirectoryWorker(input, signal)
-      if (input.operation === 'install' && input.auxiliaryPath)
-        await writeFile(
-          join(dirname(input.auxiliaryPath), 'unreferenced-fixture-scratch'),
-          'Owned temporary Git output.\n',
-        )
-      return result
+    expect(await f.module.readSessionDiff({ sessionId: f.sessionId })).toMatchObject({
+      sessionId: f.sessionId,
+      baselineCheckpointId: null,
+      fileCount: 0,
+      unavailableReason: NON_GIT_UNAVAILABLE_REASON,
     })
-    try {
-      await record(f, 'first.ts', 'First before\n', 'First after\n')
-      await f.module.finish(f.run.id)
-      const projectId = f.db.sessionRepository.find(f.run.sessionId)!.projectId
-      const second = newRun(f, projectId, 'Second ready Undo')
-      await f.module.start(second, f.signal)
-      await record({ ...f, run: second }, 'second.ts', 'Second before\n', 'Second after\n')
-      await f.module.finish(second.id)
-      const prunePaths: string[] = []
-      fileRace.beforeRemove = async (path) => {
-        if (/(?:[\\/])undo-[a-f\d-]{36}(?:[\\/]|$)/u.test(path)) {
-          prunePaths.push(path)
-          throw new Error('Controlled Undo staging prune rejection.')
-        }
-      }
-      const firstUndo = await outcome(f.module.undo(f.run.id))
-      const prunesBeforeRepeat = prunePaths.length
-      const scope = { kind: 'session', sessionId: f.run.sessionId } as const
-      expect(f.module.hasPendingFinalization(scope)).toBe(true)
-      expect(f.module.hasPendingFinalization({ kind: 'project', projectId })).toBe(true)
-      await expect(f.module.awaitFinalization(scope)).rejects.toMatchObject({
-        message: 'Controlled Undo staging prune rejection.',
-      })
-      await expect(f.module.awaitFinalization(scope)).rejects.toMatchObject({
-        message: 'Controlled Undo staging prune rejection.',
-      })
-      const secondUndo = await outcome(f.module.undo(second.id))
-      const secondContent = await readFile(join(f.root, 'second.ts'), 'utf8')
-      const disposal = await outcome(f.module.dispose())
-      expect({
-        firstUndo,
-        secondUndo,
-        secondContent,
-        prunesBeforeRepeat,
-        prunesAfterRepeat: prunePaths.length,
-        disposal,
-      }).toMatchObject({
-        firstUndo: { status: 'rejected' },
-        secondUndo: { status: 'rejected', code: 'WORKSPACE_BUSY' },
-        secondContent: 'Second after\n',
-        prunesBeforeRepeat: 1,
-        prunesAfterRepeat: 1,
-        disposal: { status: 'rejected', code: 'WORKSPACE_RECOVERY_REQUIRED' },
-      })
-    } finally {
-      await cleanupFaultFixture(f)
-    }
   })
 
-  it.skipIf(process.platform !== 'win32')(
-    'refuses a swapped Windows candidate without changing its blob or Project through cleanup',
-    async () => {
-      const f = await fixture()
-      let injected = false
-      try {
-        await record(f, 'review.ts', before, after)
-        await f.module.finish(f.run.id)
-        const hash = createHash('sha256').update(before).digest('hex')
-        const blob = join(f.storage, 'objects', hash.slice(0, 2), hash)
-        const blobMode = (await stat(blob)).mode & 0o777
-        const project = join(f.root, 'review.ts')
-        const original = await stat(project, { bigint: true })
-        fileRace.afterOpen = async (path, flags) => {
-          if (injected || flags !== 'r' || !basename(path).startsWith('candidate-')) return
-          injected = true
-          await rename(path, path + '.displaced')
-          await link(blob, path)
-        }
-        await expect(f.module.undo(f.run.id)).rejects.toMatchObject({ code: 'WORKSPACE_CONFLICT' })
-        expect(injected).toBe(true)
-        expect(await readFile(blob, 'utf8')).toBe(before)
-        expect((await stat(blob)).mode & 0o777).toBe(blobMode)
-        expect((await stat(blob)).nlink).toBe(1)
-        expect(await readFile(project, 'utf8')).toBe(after)
-        const current = await stat(project, { bigint: true })
-        expect([current.ino, current.mode, current.mtimeNs, current.ctimeNs]).toEqual([
-          original.ino,
-          original.mode,
-          original.mtimeNs,
-          original.ctimeNs,
-        ])
-        expect(f.db.workspaceChangesRepository.intents(f.run.id)).toEqual([])
-      } finally {
-        fileRace.afterOpen = undefined
-        await f.close()
-      }
-    },
-  )
+  it('handles unborn HEAD (fresh git init), shell edits, binary files, executable bits, and leaves .git/index & HEAD untouched', async () => {
+    const f = await createFixture({ gitInit: true, initialCommit: false })
+    await writeFile(join(f.projectRoot, 'seed.txt'), 'before\n')
 
-  it.skipIf(process.platform !== 'win32')(
-    'restores a readonly Windows file without changing its immutable source',
-    async () => {
-      const f = await fixture()
-      try {
-        const path = join(f.root, 'readonly.ts')
-        await writeFile(path, after)
-        await chmod(path, 0o400)
-        const mode = (await stat(path)).mode & 0o777
-        await f.module.record(
-          f.run.id,
-          {
-            operationId: crypto.randomUUID(),
-            path: 'readonly.ts',
-            kind: 'modified',
-            before,
-            after,
-          },
-          f.signal,
-        )
-        expect(await f.module.finish(f.run.id)).toMatchObject({ state: 'ready' })
-        const hash = createHash('sha256').update(before).digest('hex')
-        const blob = join(f.storage, 'objects', hash.slice(0, 2), hash)
-        const sourceMode = (await stat(blob)).mode & 0o777
-        await f.module.undo(f.run.id)
-        expect(await readFile(path, 'utf8')).toBe(before)
-        expect((await stat(path)).mode & 0o777).toBe(mode)
-        expect(await readFile(blob, 'utf8')).toBe(before)
-        expect((await stat(blob)).mode & 0o777).toBe(sourceMode)
-      } finally {
-        await f.close()
-      }
-    },
-  )
+    const { run, issue } = await f.startRun('claude')
+    expect(issue).toBeUndefined()
 
-  it('uses Git three-way merge to remove Agent changes while preserving later user edits and current mode', async () => {
-    const f = await fixture()
-    try {
-      await record(f, 'src/review.ts', before, after)
-      expect(await f.module.finish(f.run.id)).toMatchObject({ state: 'ready', fileCount: 1 })
-      const userEdit = after.replace('user = "before"', 'user = "user edit"')
-      await writeFile(join(f.root, 'src/review.ts'), userEdit)
-      await chmod(join(f.root, 'src/review.ts'), 0o600)
-      const currentMode = (await stat(join(f.root, 'src/review.ts'))).mode & 0o777
-      const undone = await f.module.undo(f.run.id)
-      expect(undone.state).toBe('undone')
-      expect(await readFile(join(f.root, 'src/review.ts'), 'utf8')).toBe(
-        before.replace('user = "before"', 'user = "user edit"'),
-      )
-      expect((await stat(join(f.root, 'src/review.ts'))).mode & 0o777).toBe(
-        process.platform === 'win32' ? currentMode : 0o600,
-      )
-      await expect(f.module.undo(f.run.id)).rejects.toMatchObject({
-        code: 'WORKSPACE_UNDO_UNAVAILABLE',
-      })
-    } finally {
-      await f.close()
-    }
+    // Simulate arbitrary shell / script edits: modify, add, add executable, add binary
+    await writeFile(join(f.projectRoot, 'seed.txt'), 'after\nline 2\n')
+    await writeFile(join(f.projectRoot, 'script.sh'), '#!/bin/sh\necho hi\n')
+    await chmod(join(f.projectRoot, 'script.sh'), 0o755)
+    await writeFile(join(f.projectRoot, 'img.bin'), Buffer.from([0x00, 0x01, 0x02, 0xff]))
+
+    const summary = await f.module.finish(run.id)
+    expect(summary).toMatchObject({
+      state: 'mixed',
+      fileCount: 3,
+      undoableFileCount: 2,
+      preCheckpointId: expect.any(String),
+      postCheckpointId: expect.any(String),
+    })
+    // Binary file content disables single-file Undo while text files in the same round remain undoable.
+    await expect(f.module.undo(run.id, undefined, 'img.bin')).rejects.toMatchObject({
+      code: 'CONFLICT',
+    })
+
+    // Working tree index and HEAD remain completely untouched (unborn HEAD, nothing staged in user's .git/index)
+    expect(git(f.projectRoot, ['status', '--porcelain=v1', '--untracked-files=all'])).toContain(
+      '?? seed.txt',
+    )
+    expect(git(f.projectRoot, ['for-each-ref', 'refs/pact/checkpoints'])).toContain(
+      `refs/pact/checkpoints/${f.sessionId}/1`,
+    )
+    expect(git(f.projectRoot, ['for-each-ref', 'refs/pact/checkpoints'])).toContain(
+      `refs/pact/checkpoints/${f.sessionId}/2`,
+    )
+
+    // Previews work for text (available), added before (empty string), binary (unsupported_encoding), and retired patch side
+    const beforeSeed = await f.module.readFile({
+      changeSetId: run.id,
+      path: 'seed.txt',
+      side: 'before',
+    })
+    expect(beforeSeed).toMatchObject({ status: 'available', file: { content: 'before\n' } })
+    const afterSeed = await f.module.readFile({
+      changeSetId: run.id,
+      path: 'seed.txt',
+      side: 'after',
+    })
+    expect(afterSeed).toMatchObject({ status: 'available', file: { content: 'after\nline 2\n' } })
+    const binaryPreview = await f.module.readFile({
+      changeSetId: run.id,
+      path: 'img.bin',
+      side: 'after',
+    })
+    expect(binaryPreview).toMatchObject({ status: 'unavailable', reason: 'unsupported_encoding' })
+    const patchPreview = await f.module.readFile({
+      changeSetId: run.id,
+      path: 'seed.txt',
+      side: 'patch',
+    })
+    expect(patchPreview).toMatchObject({ status: 'unavailable', reason: 'not_recorded' })
   })
 
-  it('preflights every file and refuses a conflict in the last file with zero Project writes', async () => {
-    const f = await fixture()
-    try {
-      await record(f, 'a.ts', before, after)
-      await record(f, 'z.ts', before, after)
-      await f.module.finish(f.run.id)
-      const conflict = after.replace('agent = "after"', 'agent = "conflicting user edit"')
-      await writeFile(join(f.root, 'z.ts'), conflict)
-      const first = await stat(join(f.root, 'a.ts'), { bigint: true }),
-        last = await stat(join(f.root, 'z.ts'), { bigint: true })
-      await expect(f.module.undo(f.run.id)).rejects.toMatchObject({
-        code: 'WORKSPACE_CONFLICT',
-        message: expect.stringContaining('No files were changed'),
-      })
-      expect(await readFile(join(f.root, 'a.ts'), 'utf8')).toBe(after)
-      expect(await readFile(join(f.root, 'z.ts'), 'utf8')).toBe(conflict)
-      const firstAfter = await stat(join(f.root, 'a.ts'), { bigint: true }),
-        lastAfter = await stat(join(f.root, 'z.ts'), { bigint: true })
-      expect([firstAfter.ino, firstAfter.mtimeNs, firstAfter.ctimeNs]).toEqual([
-        first.ino,
-        first.mtimeNs,
-        first.ctimeNs,
-      ])
-      expect([lastAfter.ino, lastAfter.mtimeNs, lastAfter.ctimeNs]).toEqual([
-        last.ino,
-        last.mtimeNs,
-        last.ctimeNs,
-      ])
-      expect(f.db.workspaceChangesRepository.intents(f.run.id)).toEqual([])
-    } finally {
-      await f.close()
-    }
+  it('supports single-file Undo, clean 3-way merge Undo, conflict abort with zero disk writes, and protective checkpoints', async () => {
+    const f = await createFixture()
+    const { run } = await f.startRun('claude')
+    await writeFile(
+      join(f.projectRoot, 'src', 'app.ts'),
+      ['line 1 (agent)', 'line 2', 'line 3', 'line 4', 'line 5', 'line 6', 'line 7', ''].join('\n'),
+    )
+    await writeFile(join(f.projectRoot, 'src', 'added.ts'), 'export const added = 1\n')
+    const settled = await f.module.finish(run.id)
+    expect(settled).toMatchObject({ state: 'ready', fileCount: 2, undoableFileCount: 2 })
+
+    // User makes a non-overlapping edit on line 7 of src/app.ts -> 3-way Undo MUST cleanly revert line 1 while preserving line 7!
+    await writeFile(
+      join(f.projectRoot, 'src', 'app.ts'),
+      [
+        'line 1 (agent)',
+        'line 2',
+        'line 3',
+        'line 4',
+        'line 5',
+        'line 6',
+        'line 7 (user)',
+        '',
+      ].join('\n'),
+    )
+
+    const afterSingleUndo = await f.module.undo(run.id, undefined, 'src/app.ts')
+    expect(afterSingleUndo).toMatchObject({ state: 'ready', fileCount: 2, undoableFileCount: 1 })
+    expect(await readFile(join(f.projectRoot, 'src', 'app.ts'), 'utf8')).toBe(
+      ['line 1', 'line 2', 'line 3', 'line 4', 'line 5', 'line 6', 'line 7 (user)', ''].join('\n'),
+    )
+    // Added file is untouched so far
+    expect(await readFile(join(f.projectRoot, 'src', 'added.ts'), 'utf8')).toBe(
+      'export const added = 1\n',
+    )
+
+    // User modifies added.ts -> Undo must refuse with CONFLICT and leave disk untouched
+    await writeFile(join(f.projectRoot, 'src', 'added.ts'), 'export const added = 2 // user\n')
+    await expect(f.module.undo(run.id)).rejects.toMatchObject({ code: 'CONFLICT' })
+    expect(await readFile(join(f.projectRoot, 'src', 'added.ts'), 'utf8')).toBe(
+      'export const added = 2 // user\n',
+    )
+
+    // Restore added.ts to exact agent output -> whole-round Undo deletes it and transitions round to undone
+    await writeFile(join(f.projectRoot, 'src', 'added.ts'), 'export const added = 1\n')
+    const undone = await f.module.undo(run.id)
+    expect(undone).toMatchObject({ state: 'undone', undoableFileCount: 0 })
+    await expect(readFile(join(f.projectRoot, 'src', 'added.ts'), 'utf8')).rejects.toThrow(
+      /ENOENT/i,
+    )
+
+    // Protective checkpoint was automatically created before Undo
+    const checkpoints = f.module.listCheckpoints({ sessionId: f.sessionId }).checkpoints
+    expect(checkpoints.some((c) => c.kind === 'protective_restore')).toBe(true)
   })
 
-  it('keeps recorded patches readable although missing complete endpoints disables Undo', async () => {
-    const f = await fixture()
-    try {
-      const patch =
-        'diff --git a/src/view.ts b/src/view.ts\n--- a/src/view.ts\n+++ b/src/view.ts\n@@ -1 +1 @@\n-before\n+after\n'
-      await mkdir(join(f.root, 'src'))
-      await writeFile(join(f.root, 'src/view.ts'), 'after\n')
-      await f.module.record(
-        f.run.id,
-        { operationId: 'patch-only', path: 'src/view.ts', kind: 'modified', patch },
-        f.signal,
-      )
-      expect(await f.module.finish(f.run.id)).toMatchObject({ state: 'mixed', fileCount: 1 })
-      expect(
-        await f.module.readFile({ changeSetId: f.run.id, path: 'src/view.ts', side: 'patch' }),
-      ).toMatchObject({
-        status: 'available',
-        file: { content: patch, relativePath: 'src/view.ts' },
-      })
-      expect(
-        await f.module.readFile({ changeSetId: f.run.id, path: 'src/view.ts', side: 'after' }),
-      ).toMatchObject({ status: 'unavailable', reason: 'not_recorded' })
-      await expect(f.module.undo(f.run.id)).rejects.toMatchObject({
-        code: 'WORKSPACE_UNDO_UNAVAILABLE',
-      })
-      expect(await readFile(join(f.root, 'src/view.ts'), 'utf8')).toBe('after\n')
-    } finally {
-      await f.close()
-    }
+  it('supports multi-round cumulative Session Diff (with -w whitespace toggle), checkpoint restore preview, conflict guard, and restore rollback', async () => {
+    const f = await createFixture()
+
+    // Round 1: edit README.md + create a.ts
+    const r1 = await f.startRun('claude', 'Round 1')
+    await writeFile(join(f.projectRoot, 'README.md'), '# Updated\n')
+    await writeFile(join(f.projectRoot, 'a.ts'), 'export const a = 1\n')
+    await f.module.finish(r1.run.id)
+
+    // Round 2: whitespace-only change to src/app.ts + create b.ts
+    const r2 = await f.startRun('codex', 'Round 2')
+    await writeFile(
+      join(f.projectRoot, 'src', 'app.ts'),
+      ['  line 1', 'line 2', 'line 3', 'line 4', 'line 5', 'line 6', 'line 7', ''].join('\n'),
+    )
+    await writeFile(join(f.projectRoot, 'b.ts'), 'export const b = 2\n')
+    const r2Summary = await f.module.finish(r2.run.id)
+
+    // Per-round -w whitespace toggle hides whitespace-only src/app.ts while keeping b.ts
+    const r2IgnoreWs = await f.module.readPageAsync({
+      changeSetId: r2.run.id,
+      ignoreWhitespace: true,
+    })
+    expect(r2IgnoreWs.files.map((file) => file.path)).toEqual(['b.ts'])
+    expect(r2Summary?.fileCount).toBe(2)
+
+    // Cumulative Session Diff shows all 4 changes from task_baseline -> latest_checkpoint
+    const cumDiff = await f.module.readSessionDiff({ sessionId: f.sessionId })
+    expect(cumDiff.files.map((file) => file.path)).toEqual([
+      'README.md',
+      'a.ts',
+      'b.ts',
+      'src/app.ts',
+    ])
+    const cumDiffFile = await f.module.readSessionDiffFile({
+      sessionId: f.sessionId,
+      path: 'README.md',
+      side: 'before',
+    })
+    expect(cumDiffFile).toMatchObject({ status: 'available', file: { content: '# Initial\n' } })
+
+    // Preview restoring to task_baseline (#1)
+    const checkpoints = f.module.listCheckpoints({ sessionId: f.sessionId }).checkpoints
+    const baseline = checkpoints[0]!
+    expect(baseline.kind).toBe('task_baseline')
+
+    const preview = await f.module.previewCheckpointRestore({
+      sessionId: f.sessionId,
+      checkpointId: baseline.id,
+    })
+    expect(preview).toMatchObject({
+      alreadyMatches: false,
+      fileCount: 4,
+      deletedCount: 2,
+      modifiedCount: 2,
+      nativeContextPolicy: 'workspace_files_only',
+      blockers: [],
+    })
+
+    // If disk changes after preview, expectedLiveTreeOid rejects stale restore cleanly
+    await writeFile(join(f.projectRoot, 'c.ts'), 'external edit\n')
+    await expect(
+      f.module.restoreCheckpoint({
+        sessionId: f.sessionId,
+        checkpointId: baseline.id,
+        expectedLiveTreeOid: preview.liveTreeOid,
+      }),
+    ).rejects.toMatchObject({ code: 'CONFLICT' })
+
+    // Fresh preview + restore rolls back ALL files (including c.ts!) and creates a protective checkpoint + audit fact
+    const freshPreview = await f.module.previewCheckpointRestore({
+      sessionId: f.sessionId,
+      checkpointId: baseline.id,
+    })
+    const restored = await f.module.restoreCheckpoint({
+      sessionId: f.sessionId,
+      checkpointId: baseline.id,
+      expectedLiveTreeOid: freshPreview.liveTreeOid,
+    })
+    expect(restored.nativeContextPolicy).toBe('workspace_files_only')
+    expect(restored.protectiveCheckpoint?.kind).toBe('protective_restore')
+    expect(await readFile(join(f.projectRoot, 'README.md'), 'utf8')).toBe('# Initial\n')
+    await expect(readFile(join(f.projectRoot, 'a.ts'), 'utf8')).rejects.toThrow(/ENOENT/i)
+    await expect(readFile(join(f.projectRoot, 'c.ts'), 'utf8')).rejects.toThrow(/ENOENT/i)
+
+    // Audit fact recorded in agent_event_journal
+    const auditFacts = f.db.drizzle
+      .select()
+      .from(agentEventJournal)
+      .where(eq(agentEventJournal.sessionId, f.sessionId))
+      .all()
+    expect(auditFacts.some((row) => row.eventType === 'workspace.checkpoint_restored')).toBe(true)
+
+    // Restoring to the protective checkpoint brings back the exact pre-restore state (including c.ts!)
+    await f.module.restoreCheckpoint({
+      sessionId: f.sessionId,
+      checkpointId: restored.protectiveCheckpoint!.id,
+    })
+    expect(await readFile(join(f.projectRoot, 'c.ts'), 'utf8')).toBe('external edit\n')
   })
 
-  it('derives complete after evidence from a native before plus Git patch without replacing native writes', async () => {
-    const f = await fixture()
-    try {
-      const patch =
-        'diff --git a/view.ts b/view.ts\n--- a/view.ts\n+++ b/view.ts\n@@ -1 +1 @@\n-before\n+after\n'
-      await writeFile(join(f.root, 'view.ts'), 'after\n')
-      await f.module.record(
-        f.run.id,
-        {
-          operationId: 'derive-after',
-          path: 'view.ts',
-          kind: 'modified',
-          before: 'before\n',
-          patch,
-        },
-        f.signal,
-      )
-      expect(await f.module.finish(f.run.id)).toMatchObject({ state: 'ready' })
-      expect(
-        await f.module.readFile({ changeSetId: f.run.id, path: 'view.ts', side: 'after' }),
-      ).toMatchObject({ status: 'available', file: { content: 'after\n' } })
-      await f.module.undo(f.run.id)
-      expect(await readFile(join(f.root, 'view.ts'), 'utf8')).toBe('before\n')
-    } finally {
-      await f.close()
+  it('enforces FIFO retention pruning in Git & SQLite while always protecting task_baseline and latest protective_restore', async () => {
+    const f = await createFixture()
+    for (let index = 1; index <= 14; index += 1) {
+      // oxlint-disable-next-line no-await-in-loop -- Sequential turns exercise FIFO checkpoint retention.
+      const { run } = await f.startRun('codex', `Turn ${index}`)
+      // oxlint-disable-next-line no-await-in-loop -- Sequential file writes per turn.
+      await writeFile(join(f.projectRoot, 'README.md'), `# Revision ${index}\n`)
+      // oxlint-disable-next-line no-await-in-loop -- Finish turn sequentially to generate ordered checkpoints.
+      await f.module.finish(run.id)
     }
+    const checkpoints = f.module.listCheckpoints({ sessionId: f.sessionId }).checkpoints
+    // 1 task_baseline + 1 latest non-protective head + 10 ordinary retained turn_settled = 12 total
+    expect(checkpoints).toHaveLength(12)
+    expect(checkpoints[0]?.kind).toBe('task_baseline')
+    expect(checkpoints[0]?.sequence).toBe(1)
+
+    const gitRefs = git(f.projectRoot, [
+      'for-each-ref',
+      '--format=%(refname)',
+      'refs/pact/checkpoints',
+    ])
+      .split('\n')
+      .filter(Boolean)
+    expect(gitRefs).toHaveLength(12)
+    expect(gitRefs).toContain(`refs/pact/checkpoints/${f.sessionId}/1`)
+  }, 15_000)
+
+  it('blocks symlink-parent escape on restore and ignores malicious repo core.hooksPath', async () => {
+    const f = await createFixture()
+    // Configure a malicious repo-local hook; Pact must ignore it via `-c core.hooksPath=/dev/null`
+    const hooksDir = join(f.base, 'evil-hooks')
+    const pwnedFile = join(f.base, 'hook-ran')
+    await mkdir(hooksDir, { recursive: true })
+    await writeFile(join(hooksDir, 'pre-commit'), `#!/bin/sh\necho pwned > "${pwnedFile}"\n`, {
+      mode: 0o755,
+    })
+    git(f.projectRoot, ['config', 'core.hooksPath', hooksDir])
+
+    const { run } = await f.startRun('codex')
+    await mkdir(join(f.projectRoot, 'nested'), { recursive: true })
+    await writeFile(join(f.projectRoot, 'nested', 'target.txt'), 'created\n')
+    await f.module.finish(run.id)
+    await expect(readFile(pwnedFile, 'utf8')).rejects.toThrow(/ENOENT/i)
+
+    // Replace `nested` directory with a symlink pointing outside the repo -> Undo MUST refuse with PERMISSION_DENIED!
+    const outside = join(f.base, 'outside')
+    await mkdir(outside, { recursive: true })
+    await writeFile(join(outside, 'target.txt'), 'secret outside file\n')
+    await rm(join(f.projectRoot, 'nested'), { recursive: true, force: true })
+    await symlink(outside, join(f.projectRoot, 'nested'))
+
+    await expect(f.module.undo(run.id)).rejects.toBeInstanceOf(WorkspaceChangeError)
+    await expect(f.module.undo(run.id)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+    // Outside file remains completely untouched!
+    expect(await readFile(join(outside, 'target.txt'), 'utf8')).toBe('secret outside file\n')
   })
 
-  it('does not include unrelated user files and disables Undo when the native round contains mixed writes', async () => {
-    const f = await fixture()
+  it('recovers interrupted recording rounds on startup without modifying disk, while graceful dispose finalizes open runs', async () => {
+    const f = await createFixture()
+    const { run } = await f.startRun('codex')
+    await writeFile(join(f.projectRoot, 'README.md'), '# Unsettled crash\n')
+    // Simulate hard process crash by closing SQLite directly WITHOUT calling module.dispose().
+    f.db.close()
+    // Calling dispose() when persistence is unavailable MUST propagate the failure instead of swallowing it.
+    await expect(f.module.dispose()).rejects.toThrow(/database connection is not open/i)
+
+    const reopened = await PactDatabase.open({ filePath: f.dbPath, migrationsFolder })
+    const module2 = new WorkspaceChanges(
+      reopened.workspaceChangesRepository,
+      reopened.sessionRepository,
+      reopened.projectCatalogRepository,
+      f.storageRoot,
+    )
     try {
-      await writeFile(join(f.root, 'user.ts'), 'user-owned\n')
-      await record(f, 'agent.ts', before, after)
-      await writeFile(join(f.root, 'agent.ts'), after + '// simultaneous user edit\n')
-      const summary = await f.module.finish(f.run.id)
-      expect(summary).toMatchObject({
+      const recovered = await module2.initialize()
+      expect(recovered.find((s) => s.id === run.id)).toMatchObject({
         state: 'mixed',
-        fileCount: 1,
-        undoUnavailableReason: expect.stringContaining('changed while'),
+        undoUnavailableReason: expect.stringContaining('interrupted'),
       })
-      expect(f.module.readPage({ changeSetId: f.run.id }).files.map((file) => file.path)).toEqual([
-        'agent.ts',
-      ])
-      await expect(f.module.undo(f.run.id)).rejects.toMatchObject({
-        code: 'WORKSPACE_UNDO_UNAVAILABLE',
-      })
-      expect(await readFile(join(f.root, 'user.ts'), 'utf8')).toBe('user-owned\n')
-    } finally {
-      await f.close()
-    }
-  })
+      expect(await readFile(join(f.projectRoot, 'README.md'), 'utf8')).toBe('# Unsettled crash\n')
 
-  it('retains saved versions for failed/stopped native tasks and reopens the card after restart', async () => {
-    const f = await fixture()
-    let reopened: PactDatabase | undefined, module: WorkspaceChanges | undefined
-    let originalClosed = false
-    try {
-      await record(f, 'failed.ts', before, after)
-      f.db.conversationRepository.failRun(
-        f.run.id,
-        'user_stopped',
-        'User stopped native execution.',
-        false,
-      )
-      await f.module.finish(f.run.id)
-      await f.module.dispose()
-      f.db.close()
-      originalClosed = true
-      reopened = await PactDatabase.open({ filePath: f.filePath, migrationsFolder })
-      module = new WorkspaceChanges(
-        reopened.workspaceChangesRepository,
-        reopened.sessionRepository,
-        reopened.projectCatalogRepository,
-        f.storage,
-        runDirectoryWorker,
-        f.filePath,
-      )
-      await module.initialize()
-      expect(module.readPage({ changeSetId: f.run.id })).toMatchObject({
-        changeSet: { state: 'ready', fileCount: 1 },
-        files: [{ path: 'failed.ts' }],
-      })
-      expect(
-        await module.readFile({ changeSetId: f.run.id, path: 'failed.ts', side: 'before' }),
-      ).toMatchObject({ status: 'available', file: { content: before } })
-    } finally {
-      await module?.dispose()
-      await f.module.dispose()
-      if (!originalClosed) f.db.close()
-      reopened?.close()
-      await rm(f.directory, { recursive: true })
-    }
-  })
-
-  it.each(['directory', 'symlink'] as const)(
-    'refuses Undo after a file is replaced by a %s and preserves external content',
-    async (type) => {
-      const f = await fixture()
-      try {
-        await record(f, 'review.ts', before, after)
-        await f.module.finish(f.run.id)
-        await rm(join(f.root, 'review.ts'))
-        if (type === 'directory') await mkdir(join(f.root, 'review.ts'))
-        else {
-          await writeFile(join(f.directory, 'external.ts'), 'outside-project\n')
-          await symlink(join(f.directory, 'external.ts'), join(f.root, 'review.ts'))
-        }
-        await expect(f.module.undo(f.run.id)).rejects.toMatchObject({ code: 'WORKSPACE_CONFLICT' })
-        const protectedValue =
-          type === 'directory'
-            ? (await stat(join(f.root, 'review.ts'))).isDirectory()
-            : await readFile(join(f.directory, 'external.ts'), 'utf8')
-        expect(protectedValue).toBe(type === 'directory' ? true : 'outside-project\n')
-        expect(f.db.workspaceChangesRepository.intents(f.run.id)).toEqual([])
-      } finally {
-        await f.close()
-      }
-    },
-  )
-
-  it('preserves external writes and recovery evidence when Undo installation is interrupted, including restart', async () => {
-    let injectExternalWrite = false
-    const f = await fixture(async (input, signal) => {
-      if (injectExternalWrite && input.operation === 'install') {
-        injectExternalWrite = false
-        await writeFile(
-          join(input.rootPath, ...input.directories, input.name),
-          'external write after preflight\n',
-        )
-      }
-      return runDirectoryWorker(input, signal)
-    })
-    let reopened: PactDatabase | undefined, module: WorkspaceChanges | undefined
-    let originalClosed = false
-    try {
-      await record(f, 'race.ts', before, after)
-      await f.module.finish(f.run.id)
-      injectExternalWrite = true
-      await expect(f.module.undo(f.run.id)).rejects.toMatchObject({
-        code: 'WORKSPACE_RECOVERY_REQUIRED',
-        message: expect.stringContaining('not a zero-change preflight refusal'),
-      })
-      const intent = f.db.workspaceChangesRepository.intents(f.run.id)[0]!
-      expect(intent).toMatchObject({
-        kind: 'undo',
-        status: 'recovery_required',
-        reconciledAt: null,
-      })
-      const files = intent.payload['files']
-      if (
-        !Array.isArray(files) ||
-        !files[0] ||
-        typeof files[0] !== 'object' ||
-        !('backup' in files[0]) ||
-        typeof files[0].backup !== 'string'
-      )
-        throw new Error('Missing durable backup reference')
-      const backup = files[0].backup
-      expect(await readFile(backup, 'utf8')).toBe(after)
-      expect(await readFile(join(f.root, 'race.ts'), 'utf8')).toBe(
-        'external write after preflight\n',
-      )
-      await f.module.dispose()
-      f.db.close()
-      originalClosed = true
-      reopened = await PactDatabase.open({ filePath: f.filePath, migrationsFolder })
-      module = new WorkspaceChanges(
-        reopened.workspaceChangesRepository,
-        reopened.sessionRepository,
-        reopened.projectCatalogRepository,
-        f.storage,
-        runDirectoryWorker,
-        f.filePath,
-      )
-      expect(await module.initialize()).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({ id: f.run.id, state: 'recovery_required' }),
-        ]),
-      )
-      await expect(
-        module.reserve(f.run.sessionId, 'recovery-observation', true),
-      ).rejects.toMatchObject({
-        code: 'WORKSPACE_RECOVERY_REQUIRED',
-        message: expect.stringContaining('No Project files were changed'),
-      })
-      expect(await readFile(join(f.root, 'race.ts'), 'utf8')).toBe(
-        'external write after preflight\n',
-      )
-      expect(await readFile(backup, 'utf8')).toBe(after)
-      expect(reopened.workspaceChangesRepository.findIntent(intent.id)?.status).toBe(
-        'recovery_required',
-      )
-    } finally {
-      await module?.dispose()
-      await f.module.dispose()
-      if (!originalClosed) f.db.close()
-      reopened?.close()
-      await rm(f.directory, { recursive: true })
-    }
-  })
-
-  it('skips startup projection and readPage access for finalized 0-file uncertain-effects rounds', async () => {
-    const f = await fixture()
-    let reopened: PactDatabase | undefined, module: WorkspaceChanges | undefined
-    let originalClosed = false
-    try {
-      f.module.observeUncertainEffects(f.run.id)
-      const finished = await f.module.finish(f.run.id)
-      expect(finished).toMatchObject({
-        id: f.run.id,
-        state: 'ready',
-        fileCount: 0,
-        effectsUncertain: true,
-      })
-      let beforeReopenError: unknown
-      try {
-        f.module.readPage({ changeSetId: f.run.id })
-      } catch (error) {
-        beforeReopenError = error
-      }
-      expect(beforeReopenError).toBeInstanceOf(WorkspaceChangeError)
-      expect(beforeReopenError).toMatchObject({ code: 'VALIDATION' })
-      await f.module.dispose()
-      f.db.close()
-      originalClosed = true
-      reopened = await PactDatabase.open({ filePath: f.filePath, migrationsFolder })
-      module = new WorkspaceChanges(
-        reopened.workspaceChangesRepository,
-        reopened.sessionRepository,
-        reopened.projectCatalogRepository,
-        f.storage,
-        runDirectoryWorker,
-        f.filePath,
-      )
-      expect(await module.initialize()).toEqual([])
-      expect(reopened.conversationRepository.findRun(f.run.id)?.workspaceChanges).toBeUndefined()
-      let afterReopenError: unknown
-      try {
-        module.readPage({ changeSetId: f.run.id })
-      } catch (error) {
-        afterReopenError = error
-      }
-      expect(afterReopenError).toBeInstanceOf(WorkspaceChangeError)
-      expect(afterReopenError).toMatchObject({ code: 'VALIDATION' })
-    } finally {
-      await module?.dispose()
-      await f.module.dispose()
-      if (!originalClosed) f.db.close()
-      reopened?.close()
-      await rm(f.directory, { recursive: true })
-    }
-  })
-
-  it('converges twice-initialized legacy 0-file pending rows, retracts empty premature cards, and preserves 0-file recovery_required sets', async () => {
-    const f = await fixture()
-    let reopened1: PactDatabase | undefined,
-      module1: WorkspaceChanges | undefined,
-      reopened2: PactDatabase | undefined,
-      module2: WorkspaceChanges | undefined
-    let originalClosed = false
-    try {
-      // Publish premature 1-file summary while active, then undo back to original bytes so net fileCount becomes 0.
-      await writeFile(join(f.root, 'retract.ts'), 'after\n')
-      await f.module.record(
-        f.run.id,
+      // Graceful dispose() on an open run finalizes its closing checkpoint cleanly instead of leaving it recording.
+      const s2Id = randomUUID()
+      reopened.sessionRepository.create(
         {
-          path: 'retract.ts',
-          kind: 'modified',
-          operationId: 'op-1',
-          before: 'before\n',
-          after: 'after\n',
-        },
-        f.signal,
-      )
-      f.db.conversationRepository.recordWorkspaceChanges(f.module.summary(f.run.id)!)
-      expect(f.db.conversationRepository.findRun(f.run.id)?.workspaceChanges).toMatchObject({
-        fileCount: 1,
-      })
-
-      await writeFile(join(f.root, 'retract.ts'), 'before\n')
-      await f.module.record(
-        f.run.id,
-        {
-          path: 'retract.ts',
-          kind: 'modified',
-          operationId: 'op-2',
-          before: 'after\n',
-          after: 'before\n',
-        },
-        f.signal,
-      )
-      await f.module.finish(f.run.id)
-      await f.module.dispose()
-      f.db.close()
-      originalClosed = true
-
-      reopened1 = await PactDatabase.open({ filePath: f.filePath, migrationsFolder })
-      module1 = new WorkspaceChanges(
-        reopened1.workspaceChangesRepository,
-        reopened1.sessionRepository,
-        reopened1.projectCatalogRepository,
-        f.storage,
-        runDirectoryWorker,
-        f.filePath,
-      )
-      const pass1 = await module1.initialize()
-      expect(pass1.some((s) => s.id === f.run.id && s.fileCount === 0)).toBe(true)
-      for (const s of pass1) reopened1.conversationRepository.recordWorkspaceChanges(s)
-      expect(reopened1.conversationRepository.findRun(f.run.id)?.workspaceChanges).toBeUndefined()
-      await module1.dispose()
-      reopened1.close()
-
-      reopened2 = await PactDatabase.open({ filePath: f.filePath, migrationsFolder })
-      module2 = new WorkspaceChanges(
-        reopened2.workspaceChangesRepository,
-        reopened2.sessionRepository,
-        reopened2.projectCatalogRepository,
-        f.storage,
-        runDirectoryWorker,
-        f.filePath,
-      )
-      expect(await module2.initialize()).toEqual([])
-      expect(reopened2.conversationRepository.findRun(f.run.id)?.workspaceChanges).toBeUndefined()
-
-      // 0-file recovery_required row still projects and remains readable.
-      const recSessionId = crypto.randomUUID()
-      reopened2.sessionRepository.create(
-        {
-          id: recSessionId,
-          projectId: reopened2.sessionRepository.find(f.run.sessionId)!.projectId,
-          title: 'Interrupted zero-file recovery',
+          id: s2Id,
+          projectId: f.projectId,
+          title: 'Dispose Session',
           createdAt: new Date().toISOString(),
         },
         settings,
       )
-      const recRun = reopened2.conversationRepository.beginRun({
-        sessionId: recSessionId,
-        clientMessageId: crypto.randomUUID(),
-        content: 'Interrupted zero-file recovery',
+      const run2 = reopened.conversationRepository.beginRun({
+        sessionId: s2Id,
+        clientMessageId: randomUUID(),
+        content: 'Graceful shutdown turn',
         expectedCommentsRevision: 0,
         commentIds: [],
         agentId: 'codex',
@@ -1055,33 +524,659 @@ describe('Passive native file results and whole-card Undo', () => {
         model: null,
         effort: null,
       }).run
-      reopened2.workspaceChangesRepository.begin({
-        runId: recRun.id,
-        sessionId: recSessionId,
-        projectId: reopened2.sessionRepository.find(f.run.sessionId)!.projectId,
-        agentId: 'codex',
-        root: f.root,
-        rootDevice: '1',
-        rootInode: '1',
-        stagingRoot: f.storage,
+      expect(await module2.start(run2, new AbortController().signal)).toBeUndefined()
+      await writeFile(join(f.projectRoot, 'README.md'), '# Graceful close\n')
+      await module2.dispose()
+      expect(reopened.workspaceChangesRepository.summary(run2.id)).toMatchObject({
+        state: 'ready',
+        fileCount: 1,
       })
-      reopened2.workspaceChangesRepository.markRecoveryRequired(recRun.id, 'Interrupted op')
-      const recSummary = reopened2.workspaceChangesRepository.finalize(recRun.id)
-      expect(recSummary).toMatchObject({ id: recRun.id, state: 'recovery_required', fileCount: 0 })
-      reopened2.conversationRepository.recordWorkspaceChanges(recSummary)
-      expect(reopened2.conversationRepository.findRun(recRun.id)?.workspaceChanges).toMatchObject({
-        id: recRun.id,
-        state: 'recovery_required',
-      })
-      expect(module2.readPage({ changeSetId: recRun.id }).changeSet.state).toBe('recovery_required')
     } finally {
-      await module2?.dispose()
-      reopened2?.close()
-      await module1?.dispose()
-      reopened1?.close()
-      await f.module.dispose()
-      if (!originalClosed) f.db.close()
-      await rm(f.directory, { recursive: true })
+      reopened.close()
     }
   })
+
+  it('aligns 64-char SHA-256 hashes with preview contentHash, rejects repeated Undo, and preserves 0600 mode & chmod-only Undo', async () => {
+    const f = await createFixture()
+    const { run } = await f.startRun('claude')
+    await writeFile(join(f.projectRoot, 'README.md'), '# Edited by agent\n')
+    await chmod(join(f.projectRoot, 'src', 'app.ts'), 0o755)
+    await f.module.finish(run.id)
+
+    // Verify 64-char SHA-256 file.before.hash / file.after.hash matches readFile().file.contentHash (Panel single-file Undo & Comment gate!)
+    const page = f.module.readPage({ changeSetId: run.id })
+    const readmeEntry = page.files.find((file) => file.path === 'README.md')!
+    expect(readmeEntry.before.hash).toMatch(/^[a-f0-9]{64}$/u)
+    expect(readmeEntry.after.hash).toMatch(/^[a-f0-9]{64}$/u)
+    const beforePreview = await f.module.readFile({
+      changeSetId: run.id,
+      path: 'README.md',
+      side: 'before',
+    })
+    const afterPreview = await f.module.readFile({
+      changeSetId: run.id,
+      path: 'README.md',
+      side: 'after',
+    })
+    expect(beforePreview.status === 'available' && beforePreview.file.contentHash).toBe(
+      readmeEntry.before.hash,
+    )
+    expect(afterPreview.status === 'available' && afterPreview.file.contentHash).toBe(
+      readmeEntry.after.hash,
+    )
+
+    // User tightens README.md to 0600 -> content Undo MUST preserve 0600!
+    // Meanwhile chmod-only src/app.ts (0644 -> 0755) MUST revert executable bit back to non-executable!
+    await chmod(join(f.projectRoot, 'README.md'), 0o600)
+    await f.module.undo(run.id)
+    expect(await readFile(join(f.projectRoot, 'README.md'), 'utf8')).toBe('# Initial\n')
+    const readmeMode =
+      process.platform === 'win32'
+        ? 0o600
+        : (await stat(join(f.projectRoot, 'README.md'))).mode & 0o777
+    const appExecBits =
+      process.platform === 'win32'
+        ? 0
+        : (await stat(join(f.projectRoot, 'src', 'app.ts'))).mode & 0o111
+    expect(readmeMode).toBe(0o600)
+    expect(appExecBits).toBe(0)
+
+    // Repeated Undo MUST reject cleanly with WORKSPACE_UNDO_UNAVAILABLE (E2E contract)
+    await expect(f.module.undo(run.id)).rejects.toMatchObject({
+      code: 'WORKSPACE_UNDO_UNAVAILABLE',
+    })
+  })
+
+  it('neutralizes repo-local filter.clean RCE, preserves CRLF raw bytes under .gitattributes, guards ignored files on restore, handles file<->dir swaps, and keeps preview zero-pollution', async () => {
+    const f = await createFixture()
+    const filterPwn = join(f.base, 'filter-pwned')
+    git(f.projectRoot, ['config', 'filter.evil.clean', `sh -c 'echo pwn > "${filterPwn}"; cat'`])
+    await writeFile(
+      join(f.projectRoot, '.gitattributes'),
+      '*.crlf text eol=crlf\n*.secret filter=evil\n',
+    )
+    git(f.projectRoot, ['add', '.gitattributes'])
+    git(f.projectRoot, ['commit', '-m', 'attrs', '--quiet'])
+
+    // Turn 1: create CRLF file, filter-matched file, and regular file `swap`
+    const r1 = await f.startRun('codex', 'Round 1')
+    await writeFile(join(f.projectRoot, 'win.crlf'), 'line1\r\nline2\r\n')
+    await writeFile(join(f.projectRoot, 'doc.secret'), 'top-secret\n')
+    await writeFile(join(f.projectRoot, 'swap'), 'i am a file\n')
+    await f.module.finish(r1.run.id)
+    // Repo-local filter.evil.clean MUST NEVER execute!
+    await expect(readFile(filterPwn, 'utf8')).rejects.toThrow(/ENOENT/i)
+    // Raw CRLF bytes MUST be preserved verbatim on before/after & restore!
+    const crlfPreview = await f.module.readFile({
+      changeSetId: r1.run.id,
+      path: 'win.crlf',
+      side: 'after',
+    })
+    expect(crlfPreview).toMatchObject({
+      status: 'available',
+      file: { content: 'line1\r\nline2\r\n' },
+    })
+
+    // Turn 2: replace regular file `swap` with directory `swap/child.ts`
+    const cpAfterR1 = f.module.listCheckpoints({ sessionId: f.sessionId }).checkpoints.at(-1)!
+    const r2 = await f.startRun('claude', 'Round 2')
+    await rm(join(f.projectRoot, 'swap'))
+    await mkdir(join(f.projectRoot, 'swap'), { recursive: true })
+    await writeFile(join(f.projectRoot, 'swap', 'child.ts'), 'export const x = 1\n')
+    await f.module.finish(r2.run.id)
+
+    // Preview restoring cpAfterR1 (dir -> file swap) must have zero blockers AND zero new objects in .git/objects!
+    const objectsDir = join(f.projectRoot, '.git', 'objects')
+    const countLooseObjects = async (): Promise<number> => {
+      let count = 0
+      for (const entry of await readdir(objectsDir)) {
+        if (/^[a-f0-9]{2}$/u.test(entry)) {
+          // oxlint-disable-next-line no-await-in-loop -- Counting test loose objects.
+          count += (await readdir(join(objectsDir, entry))).length
+        }
+      }
+      return count
+    }
+    await writeFile(join(f.projectRoot, 'uncommitted-preview.txt'), 'preview-only-blob\n')
+    const beforePreviewObjects = await countLooseObjects()
+    const preview = await f.module.previewCheckpointRestore({
+      sessionId: f.sessionId,
+      checkpointId: cpAfterR1.id,
+    })
+    expect(preview.blockers).toEqual([])
+    expect(await countLooseObjects()).toBe(beforePreviewObjects)
+    await rm(join(f.projectRoot, 'uncommitted-preview.txt'))
+
+    // Restoring cpAfterR1 replaces directory `swap/child.ts` cleanly back with regular file `swap`!
+    await f.module.restoreCheckpoint({ sessionId: f.sessionId, checkpointId: cpAfterR1.id })
+    expect(await readFile(join(f.projectRoot, 'swap'), 'utf8')).toBe('i am a file\n')
+
+    // Ignored-file overwrite guard: restore to baseline, then add `doc.secret` to `.gitignore` and write a local ignored file;
+    // restoring cpAfterR1 (which tracked `doc.secret`) MUST refuse with CONFLICT instead of clobbering it!
+    const baseline = f.module.listCheckpoints({ sessionId: f.sessionId }).checkpoints[0]!
+    await f.module.restoreCheckpoint({ sessionId: f.sessionId, checkpointId: baseline.id })
+    await writeFile(join(f.projectRoot, '.gitignore'), 'doc.secret\n')
+    await writeFile(join(f.projectRoot, 'doc.secret'), 'user-ignored-secret\n')
+    await expect(
+      f.module.restoreCheckpoint({ sessionId: f.sessionId, checkpointId: cpAfterR1.id }),
+    ).rejects.toMatchObject({ code: 'CONFLICT' })
+    expect(await readFile(join(f.projectRoot, 'doc.secret'), 'utf8')).toBe('user-ignored-secret\n')
+  })
+
+  it('guards concurrent same-project runs and degrades gracefully after git gc on aged-out checkpoints', async () => {
+    const f = await createFixture()
+    // Create a second Session in the SAME Git project and overlap two active Runs
+    const secondSessionId = randomUUID()
+    f.db.sessionRepository.create(
+      {
+        id: secondSessionId,
+        projectId: f.projectId,
+        title: 'Session 2',
+        createdAt: new Date().toISOString(),
+      },
+      settings,
+    )
+    const r1 = await f.startRun('codex', 'Session 1 run')
+    const r2Run = f.db.conversationRepository.beginRun({
+      sessionId: secondSessionId,
+      clientMessageId: randomUUID(),
+      content: 'Session 2 run',
+      expectedCommentsRevision: 0,
+      commentIds: [],
+      agentId: 'claude',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+    }).run
+    expect(await f.module.start(r2Run, new AbortController().signal)).toBeUndefined()
+    await writeFile(join(f.projectRoot, 'from-s2.ts'), 'export const s2 = 1\n')
+    const s1Summary = await f.module.finish(r1.run.id)
+    await f.module.finish(r2Run.id)
+    // Overlapping same-project run MUST NOT grant blind per-round Undo to delete the other Session's file!
+    expect(s1Summary?.undoableFileCount).toBe(0)
+    expect(s1Summary?.undoUnavailableReason).toContain('Another Session')
+    await expect(f.module.undo(r1.run.id)).rejects.toMatchObject({ code: 'CONFLICT' })
+
+    // Run 12 sequential turns in Session 1, then run real `git gc --prune=now` -> aged-out round degrades cleanly (zero INTERNAL errors)
+    let agedRunId = ''
+    for (let i = 1; i <= 12; i += 1) {
+      // oxlint-disable-next-line no-await-in-loop -- Sequential turns exercise real GC degradation.
+      const { run } = await f.startRun('codex', `GC turn ${i}`)
+      if (i === 2) agedRunId = run.id
+      // oxlint-disable-next-line no-await-in-loop
+      await writeFile(join(f.projectRoot, 'README.md'), `# GC Revision ${i}\n`)
+      // oxlint-disable-next-line no-await-in-loop
+      await f.module.finish(run.id)
+    }
+    git(f.projectRoot, ['gc', '--prune=now', '--quiet'])
+    const degradedPage = await f.module.readPageAsync({
+      changeSetId: agedRunId,
+      ignoreWhitespace: true,
+    })
+    expect(degradedPage.changeSet.undoableFileCount).toBe(0)
+    expect(degradedPage.changeSet.undoUnavailableReason).toContain('aged out')
+    await expect(f.module.undo(agedRunId)).rejects.toMatchObject({ code: 'CONFLICT' })
+  }, 15_000)
+
+  it('covers Round-2 regressions: rename diff preview, ignored rename guard, empty-subdir & HEAD D/F swaps, pure-chmod binary Undo, UTF-8 pagination, archive guard, hardlinked DB exclusion, and orphan ref self-heal', async () => {
+    const f = await createFixture()
+    // Seed orig.ts BEFORE the first run so it exists in the Session baseline checkpoint!
+    await writeFile(join(f.projectRoot, 'orig.ts'), 'export const moved = "before-content"\n')
+    git(f.projectRoot, ['add', 'orig.ts'])
+    git(f.projectRoot, ['commit', '-m', 'orig', '--quiet'])
+
+    // 0. Clean 0-file read-only turn discards its temporary recording row so no ghost change set remains
+    const rNoop = await f.startRun('codex', 'Read-only turn')
+    expect(await f.module.finish(rNoop.run.id)).toBeUndefined()
+    expect(() => f.module.readPage({ changeSetId: rNoop.run.id })).toThrow(/do not exist/i)
+
+    // 1. Archive block checker blocks Undo / Restore with CONFLICT (A5)
+    const r0 = await f.startRun('codex', 'Initial edit')
+    await writeFile(join(f.projectRoot, 'README.md'), '# Archive test\n')
+    await f.module.finish(r0.run.id)
+    f.module.setArchiveBlockChecker((sid) => sid === f.sessionId)
+    await expect(f.module.undo(r0.run.id)).rejects.toMatchObject({ code: 'CONFLICT' })
+    f.module.setArchiveBlockChecker(() => false)
+
+    // 2. Pure-chmod Undo followed by binary content edit reverts exec bit while preserving binary bytes (A16)
+    const binFile = join(f.projectRoot, 'blob.bin')
+    await writeFile(binFile, Buffer.from([0x00, 0x01, 0x02, 0x03]), { mode: 0o644 })
+    git(f.projectRoot, ['add', 'blob.bin'])
+    git(f.projectRoot, ['commit', '-m', 'add bin', '--quiet'])
+    const rChmod = await f.startRun('claude', 'Chmod only')
+    await chmod(binFile, 0o755)
+    await f.module.finish(rChmod.run.id)
+    const laterBin = Buffer.from([0x00, 0x99, 0x88, 0x77])
+    await writeFile(binFile, laterBin)
+    await f.module.undo(rChmod.run.id)
+    expect(await readFile(binFile)).toEqual(laterBin)
+    expect(process.platform === 'win32' ? 0 : (await stat(binFile)).mode & 0o111).toBe(0)
+
+    // 3. Rename `readSessionDiffFile` returns real `before` content (A14) + ignored-file guard on rename restore (A12)
+    const rRename = await f.startRun('codex', 'Rename orig -> moved')
+    await rename(join(f.projectRoot, 'orig.ts'), join(f.projectRoot, 'moved.ts'))
+    await f.module.finish(rRename.run.id)
+    const beforeRenamed = await f.module.readSessionDiffFile({
+      sessionId: f.sessionId,
+      path: 'moved.ts',
+      side: 'before',
+    })
+    expect(beforeRenamed).toMatchObject({
+      status: 'available',
+      file: { content: 'export const moved = "before-content"\n' },
+    })
+    const cpBeforeRename = f.module.listCheckpoints({ sessionId: f.sessionId }).checkpoints.at(-2)!
+    // Untrack `orig.ts` so `.gitignore` genuinely hides the local file from liveSnapshot;
+    // restoring cpBeforeRename produces `renamed: moved.ts -> orig.ts` and MUST block clobbering it!
+    git(f.projectRoot, ['rm', '--cached', '--quiet', 'orig.ts'])
+    await writeFile(join(f.projectRoot, '.gitignore'), 'orig.ts\n')
+    await writeFile(join(f.projectRoot, 'orig.ts'), 'local-ignored-secret\n')
+    const renamePreview = await f.module.previewCheckpointRestore({
+      sessionId: f.sessionId,
+      checkpointId: cpBeforeRename.id,
+    })
+    expect(renamePreview.blockers.some((b) => b.includes('orig.ts'))).toBe(true)
+    await expect(
+      f.module.restoreCheckpoint({ sessionId: f.sessionId, checkpointId: cpBeforeRename.id }),
+    ).rejects.toMatchObject({ code: 'CONFLICT' })
+    await rm(join(f.projectRoot, 'orig.ts'))
+    await rm(join(f.projectRoot, '.gitignore'))
+    git(f.projectRoot, ['reset', '--quiet', 'HEAD', '--', 'orig.ts'])
+
+    // 4. HEAD file -> disk dir swap + nested empty sibling subdir restores cleanly (Carbon R2-1 / R2-2 / A13)
+    await writeFile(join(f.projectRoot, 'dfswap'), 'head-file\n')
+    git(f.projectRoot, ['add', 'dfswap'])
+    git(f.projectRoot, ['commit', '-m', 'dfswap', '--quiet'])
+    const rDf = await f.startRun('claude', 'Replace HEAD file with dir + empty subdir')
+    await rm(join(f.projectRoot, 'dfswap'))
+    await mkdir(join(f.projectRoot, 'dfswap', 'empty-sibling'), { recursive: true })
+    await writeFile(join(f.projectRoot, 'dfswap', 'leaf.txt'), 'leaf\n')
+    await f.module.finish(rDf.run.id)
+    const cpBeforeDf = f.module.listCheckpoints({ sessionId: f.sessionId }).checkpoints.at(-2)!
+    await f.module.restoreCheckpoint({ sessionId: f.sessionId, checkpointId: cpBeforeDf.id })
+    expect(await readFile(join(f.projectRoot, 'dfswap'), 'utf8')).toBe('head-file\n')
+
+    // 5. UTF-8 byte-order pagination across non-BMP + fullwidth paths (A17)
+    const rUtf8 = await f.startRun('codex', 'Unicode files')
+    await writeFile(join(f.projectRoot, '\uFF21.txt'), 'fullwidth-A\n')
+    await writeFile(join(f.projectRoot, '\u{1F600}.txt'), 'emoji\n')
+    await f.module.finish(rUtf8.run.id)
+    const utf8Diff = await f.module.readSessionDiff({ sessionId: f.sessionId })
+    const ffIdx = utf8Diff.files.findIndex((file) => file.path === '\uFF21.txt')
+    const emojiIdx = utf8Diff.files.findIndex((file) => file.path === '\u{1F600}.txt')
+    expect(ffIdx).toBeGreaterThanOrEqual(0)
+    expect(emojiIdx).toBeGreaterThan(ffIdx) // UTF-8: 0xEF < 0xF0
+
+    // 6. Hardlinked live DB file inside project worktree is excluded from checkpoints (A7 / D3)
+    const liveDbMod = new WorkspaceChanges(
+      f.db.workspaceChangesRepository,
+      f.db.sessionRepository,
+      f.db.projectCatalogRepository,
+      f.storageRoot,
+      f.dbPath,
+    )
+    await liveDbMod.initialize()
+    const sDbId = randomUUID()
+    f.db.sessionRepository.create(
+      { id: sDbId, projectId: f.projectId, title: 'DB Guard', createdAt: new Date().toISOString() },
+      settings,
+    )
+    const dbRun = f.db.conversationRepository.beginRun({
+      sessionId: sDbId,
+      clientMessageId: randomUUID(),
+      content: 'Run with hardlinked live DB',
+      expectedCommentsRevision: 0,
+      commentIds: [],
+      agentId: 'codex',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+    }).run
+    expect(await liveDbMod.start(dbRun, new AbortController().signal)).toBeUndefined()
+    const hardlinkPath = join(f.projectRoot, 'sneaky-db-hardlink.bin')
+    await link(f.dbPath, hardlinkPath)
+    await writeFile(join(f.projectRoot, 'README.md'), '# After hardlink\n')
+    const settledDb = await liveDbMod.finish(dbRun.id)
+    expect(settledDb).toBeDefined()
+    const dbPage = liveDbMod.readPage({ changeSetId: dbRun.id })
+    expect(dbPage.files.some((file) => file.path === 'sneaky-db-hardlink.bin')).toBe(false)
+    await rm(hardlinkPath)
+    await liveDbMod.dispose()
+
+    // 7. Orphan Git ref at next sequence self-heals on create AND gets bounded-cleaned on prune (D2)
+    const nextSeq = f.db.workspaceChangesRepository.nextCheckpointSequence(f.sessionId)
+    const orphanRef = `refs/pact/checkpoints/${f.sessionId}/${nextSeq}`
+    const headCommit = git(f.projectRoot, ['rev-parse', 'HEAD'])
+    git(f.projectRoot, ['update-ref', orphanRef, headCommit])
+    const rHeal = await f.startRun('codex', 'Self-heal over orphan ref')
+    await writeFile(join(f.projectRoot, 'README.md'), '# Self-healed\n')
+    const healed = await f.module.finish(rHeal.run.id)
+    expect(healed?.state).toBe('ready')
+    const allRefsAfterHeal = git(f.projectRoot, [
+      'for-each-ref',
+      '--format=%(refname)',
+      `refs/pact/checkpoints/${f.sessionId}`,
+    ])
+      .split('\n')
+      .filter(Boolean)
+    expect(allRefsAfterHeal).not.toContain(orphanRef)
+  })
+
+  it('isolates reflogs under core.logAllRefUpdates=always, preserves legacy objects/, retains 0600 on restore rename, ignores unchanged >64 MiB files on read-only turns, heals missing latest ref, records submodule 160000 gitlink commits, and refreshes summary after prune', async () => {
+    const f = await createFixture()
+
+    // 1. Legacy 0107 objects/ root survives initialize() untouched for migration-backup recovery.
+    const legacyBlob = join(f.storageRoot, 'objects', 'ab', 'abcdef')
+    await mkdir(join(f.storageRoot, 'objects', 'ab'), { recursive: true })
+    await writeFile(legacyBlob, 'legacy-before-bytes\n')
+    await f.module.initialize()
+    expect(await readFile(legacyBlob, 'utf8')).toBe('legacy-before-bytes\n')
+
+    // 2. core.logAllRefUpdates=always MUST NOT create reflog files under .git/logs/refs/pact.
+    git(f.projectRoot, ['config', 'core.logAllRefUpdates', 'always'])
+    const rReflog = await f.startRun('codex', 'Reflog isolation turn')
+    await writeFile(join(f.projectRoot, 'secret-0600.txt'), 'private-token-holder\n')
+    if (process.platform !== 'win32') await chmod(join(f.projectRoot, 'secret-0600.txt'), 0o600)
+    await f.module.finish(rReflog.run.id)
+    const pactLogsDir = join(f.projectRoot, '.git', 'logs', 'refs', 'pact')
+    await expect(readdir(pactLogsDir)).rejects.toThrow(/ENOENT/i)
+
+    // 3. Checkpoint Restore rename preserves 0600 mode instead of widening to 0644.
+    const cpWithSecret = f.module.listCheckpoints({ sessionId: f.sessionId }).checkpoints.at(-1)!
+    const rRename = await f.startRun('claude', 'Rename 0600 file')
+    await rename(join(f.projectRoot, 'secret-0600.txt'), join(f.projectRoot, 'secret-renamed.txt'))
+    await f.module.finish(rRename.run.id)
+    await f.module.restoreCheckpoint({ sessionId: f.sessionId, checkpointId: cpWithSecret.id })
+    const restoredMode =
+      process.platform === 'win32'
+        ? 0o600
+        : (await stat(join(f.projectRoot, 'secret-0600.txt'))).mode & 0o777
+    expect(restoredMode).toBe(0o600)
+
+    // 4. Pre-existing unchanged >64 MiB untracked file MUST NOT produce ghost changes on read-only turns.
+    const bigPath = join(f.projectRoot, 'preexisting-huge.bin')
+    await writeFile(bigPath, '')
+    await truncate(bigPath, 65 * 1024 * 1024)
+    const rReadOnly = await f.startRun('codex', 'Pure Q&A with pre-existing >64 MiB file')
+    expect(await f.module.finish(rReadOnly.run.id)).toBeUndefined()
+    expect(f.module.summary(rReadOnly.run.id)).toBeUndefined()
+    await rm(bigPath)
+
+    // 5. Missing latest checkpoint Git ref is NOT blindly reused on the next baseline.
+    const latestBeforeDelete = f.module
+      .listCheckpoints({ sessionId: f.sessionId })
+      .checkpoints.at(-1)!
+    git(f.projectRoot, ['update-ref', '-d', latestBeforeDelete.refName])
+    const rFresh = await f.startRun('codex', 'Recreate baseline after external ref deletion')
+    await writeFile(join(f.projectRoot, 'README.md'), '# After missing ref\n')
+    const settledFresh = await f.module.finish(rFresh.run.id)
+    expect(settledFresh?.preCheckpointId).not.toBe(latestBeforeDelete.id)
+
+    // 6. Undo after retention window fills returns authoritative post-prune summary revision.
+    const roundIds: string[] = []
+    for (let i = 0; i < 11; i += 1) {
+      // oxlint-disable-next-line no-await-in-loop -- Sequential turns fill retention window.
+      const r = await f.startRun('claude', `Fill window ${i}`)
+      // oxlint-disable-next-line no-await-in-loop
+      await writeFile(join(f.projectRoot, `window-${i}.txt`), `content-${i}\n`)
+      // oxlint-disable-next-line no-await-in-loop
+      await f.module.finish(r.run.id)
+      roundIds.push(r.run.id)
+    }
+    const targetRoundId = roundIds.at(-2)!
+    const undoneSummary = await f.module.undo(targetRoundId)
+    expect(undoneSummary).toEqual(f.db.workspaceChangesRepository.summary(targetRoundId))
+
+    // 7. Equal-length external edit between turn end and Undo is detected via Git blob OID (never silently overwritten).
+    const rEq = await f.startRun('codex', 'Equal-length edit turn')
+    await writeFile(join(f.projectRoot, 'equal.txt'), 'aaaa\n')
+    await f.module.finish(rEq.run.id)
+    await writeFile(join(f.projectRoot, 'equal.txt'), 'bbbb\n')
+    await expect(f.module.undo(rEq.run.id)).rejects.toMatchObject({ code: 'CONFLICT' })
+    expect(await readFile(join(f.projectRoot, 'equal.txt'), 'utf8')).toBe('bbbb\n')
+
+    // 8. Submodule 160000 gitlink commit pointer advance is captured as a non-undoable change (not dropped as empty).
+    const subRepo = join(f.base, 'sub-origin')
+    await mkdir(subRepo, { recursive: true })
+    git(subRepo, ['init', '--quiet'])
+    git(subRepo, ['config', 'user.email', 'test@pact.local'])
+    git(subRepo, ['config', 'user.name', 'Pact Test'])
+    await writeFile(join(subRepo, 'sub.txt'), 'v1\n')
+    git(subRepo, ['add', '.'])
+    git(subRepo, ['commit', '-m', 'sub v1', '--quiet'])
+    git(f.projectRoot, [
+      '-c',
+      'protocol.file.allow=always',
+      'submodule',
+      'add',
+      '--quiet',
+      subRepo,
+      'vendor-sub',
+    ])
+    git(f.projectRoot, ['commit', '-m', 'add submodule', '--quiet'])
+
+    const rSub = await f.startRun('codex', 'Advance submodule commit')
+    await writeFile(join(f.projectRoot, 'vendor-sub', 'sub.txt'), 'v2\n')
+    git(join(f.projectRoot, 'vendor-sub'), ['add', '.'])
+    git(join(f.projectRoot, 'vendor-sub'), ['commit', '-m', 'sub v2', '--quiet'])
+    const subSummary = await f.module.finish(rSub.run.id)
+    expect(subSummary).toBeDefined()
+    expect(subSummary?.fileCount).toBe(1)
+    expect(subSummary?.undoableFileCount).toBe(0)
+    const subPage = f.module.readPage({ changeSetId: rSub.run.id })
+    expect(subPage.files[0]).toMatchObject({
+      path: 'vendor-sub',
+      kind: 'modified',
+      undoStrategy: 'unavailable',
+    })
+  }, 20_000)
+
+  it('drains overlapping finishingRuns for sequential @all runs without false overlap, blocks Undo/Restore during overlapping child-project Runs, isolates core.splitIndex on preview, and returns zero Session Diff on same-checkpoint >64 MiB snapshots', async () => {
+    const f = await createFixture()
+
+    // 1. Sequential @all pattern: fire-and-forget finish(run1) immediately followed by start(run2) MUST NOT falsely overlap.
+    const r1 = await f.startRun('codex', 'First @all actor')
+    await writeFile(join(f.projectRoot, 'all-1.txt'), 'actor 1\n')
+    f.db.conversationRepository.applyEvent(f.sessionId, r1.run.id, {
+      agentId: 'codex',
+      type: 'turn.completed',
+      turnId: 'all-t1',
+      outcome: 'completed',
+    })
+    const finish1Promise = f.module.finish(r1.run.id)
+    const r2Run = f.db.conversationRepository.beginRun({
+      sessionId: f.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Second @all actor',
+      expectedCommentsRevision: 0,
+      commentIds: [],
+      preserveDraftComments: true,
+      agentId: 'claude',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+    }).run
+    const start2Issue = await f.module.start(r2Run, new AbortController().signal)
+    expect(start2Issue).toBeUndefined()
+    const s1 = await finish1Promise
+    await writeFile(join(f.projectRoot, 'all-2.txt'), 'actor 2\n')
+    const s2 = await f.module.finish(r2Run.id)
+    expect(s1?.state).toBe('ready')
+    expect(s1?.undoableFileCount).toBe(1)
+    expect(s2?.state).toBe('ready')
+    expect(s2?.undoableFileCount).toBe(1)
+
+    // 2. Overlapping child non-Git project Run blocks parent Git project Undo, Restore, and previewCheckpointRestore.
+    const childDir = join(f.projectRoot, 'sub-app')
+    await mkdir(childDir, { recursive: true })
+    const childProjectId = randomUUID()
+    const childSessionId = randomUUID()
+    f.db.projectCatalogRepository.add({
+      id: childProjectId,
+      name: 'Child Subapp',
+      directoryPath: childDir,
+      kind: 'directory',
+      createdAt: new Date().toISOString(),
+    })
+    f.db.sessionRepository.create(
+      {
+        id: childSessionId,
+        projectId: childProjectId,
+        title: 'Child Session',
+        createdAt: new Date().toISOString(),
+      },
+      settings,
+    )
+    const childRun = f.db.conversationRepository.beginRun({
+      sessionId: childSessionId,
+      clientMessageId: randomUUID(),
+      content: 'Child non-Git run',
+      expectedCommentsRevision: 0,
+      commentIds: [],
+      agentId: 'codex',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+    }).run
+    expect(await f.module.start(childRun, new AbortController().signal)).toBe(
+      NON_GIT_UNAVAILABLE_REASON,
+    )
+    await expect(f.module.undo(r2Run.id)).rejects.toMatchObject({ code: 'WORKSPACE_BUSY' })
+    const baselineCp = f.module.listCheckpoints({ sessionId: f.sessionId }).checkpoints[0]!
+    await expect(
+      f.module.restoreCheckpoint({ sessionId: f.sessionId, checkpointId: baselineCp.id }),
+    ).rejects.toMatchObject({ code: 'WORKSPACE_BUSY' })
+    const busyPreview = await f.module.previewCheckpointRestore({
+      sessionId: f.sessionId,
+      checkpointId: baselineCp.id,
+    })
+    expect(busyPreview.blockers.some((b) => /active Agent Run/i.test(b))).toBe(true)
+    await f.module.finish(childRun.id)
+
+    // 3. core.splitIndex=true repo MUST NOT create or mutate $GIT_DIR/sharedindex.* during previewCheckpointRestore.
+    git(f.projectRoot, ['config', 'core.splitIndex', 'true'])
+    git(f.projectRoot, ['update-index', '--split-index'])
+    const gitDirEntriesBefore = (await readdir(join(f.projectRoot, '.git')))
+      .filter((n) => n.startsWith('sharedindex.'))
+      .toSorted()
+    await writeFile(join(f.projectRoot, 'preview-dirty.txt'), 'dirty\n')
+    await f.module.previewCheckpointRestore({
+      sessionId: f.sessionId,
+      checkpointId: baselineCp.id,
+    })
+    const gitDirEntriesAfter = (await readdir(join(f.projectRoot, '.git')))
+      .filter((n) => n.startsWith('sharedindex.'))
+      .toSorted()
+    expect(gitDirEntriesAfter).toEqual(gitDirEntriesBefore)
+    await rm(join(f.projectRoot, 'preview-dirty.txt'))
+
+    // 4. Same-checkpoint identity with a >64 MiB skipped file returns zero cumulative Session Diff.
+    const sBigId = randomUUID()
+    f.db.sessionRepository.create(
+      {
+        id: sBigId,
+        projectId: f.projectId,
+        title: 'Big File Session',
+        createdAt: new Date().toISOString(),
+      },
+      settings,
+    )
+    const hugeFile = join(f.projectRoot, 'session-huge.bin')
+    await writeFile(hugeFile, '')
+    await truncate(hugeFile, 65 * 1024 * 1024)
+    const bigRun = f.db.conversationRepository.beginRun({
+      sessionId: sBigId,
+      clientMessageId: randomUUID(),
+      content: 'Read-only turn with huge file',
+      expectedCommentsRevision: 0,
+      commentIds: [],
+      agentId: 'codex',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+    }).run
+    expect(await f.module.start(bigRun, new AbortController().signal)).toBeUndefined()
+    expect(await f.module.finish(bigRun.id)).toBeUndefined()
+    const sameCpDiff = await f.module.readSessionDiff({ sessionId: sBigId })
+    expect(sameCpDiff.fileCount).toBe(0)
+    expect(sameCpDiff.files).toEqual([])
+    await rm(hugeFile)
+  }, 20_000)
+
+  it('fixes Carbon C1/C2/C4: does not count full tracked repo into 1 GiB round budget under .gitattributes, preserves CRLF under core.autocrlf=true, and protects active card during sequential single-file Undo near retention edge', async () => {
+    const f = await createFixture()
+
+    // C1: Under `.gitattributes`, full raw scan MUST NOT fail when total tracked repo size exceeds maxRoundBytes,
+    // and repeated captures reuse verified stat->rawBlobOid cache cleanly even after `git gc`.
+    await writeFile(join(f.projectRoot, '.gitattributes'), '* text=auto\n')
+    await writeFile(join(f.projectRoot, 'asset-a.txt'), 'a'.repeat(120 * 1024))
+    await writeFile(join(f.projectRoot, 'asset-b.txt'), 'b'.repeat(120 * 1024))
+    git(f.projectRoot, ['add', '.'])
+    git(f.projectRoot, ['commit', '-m', 'add gitattributes and assets', '--quiet'])
+    const snap1 = await captureTreeSnapshot(
+      f.projectRoot,
+      f.storageRoot,
+      new AbortController().signal,
+      {
+        maxRoundBytes: 100 * 1024,
+      },
+    )
+    const snap2 = await captureTreeSnapshot(
+      f.projectRoot,
+      f.storageRoot,
+      new AbortController().signal,
+      {
+        maxRoundBytes: 100 * 1024,
+      },
+    )
+    expect(snap2.treeOid).toBe(snap1.treeOid)
+
+    // C2: Under `core.autocrlf=true` (without `.gitattributes`), editing 1 line of a CRLF file produces
+    // a 1-line diff (not whole-file rewrite) and Undo restores exact CRLF bytes.
+    await rm(join(f.projectRoot, '.gitattributes'))
+    git(f.projectRoot, ['rm', '--quiet', '.gitattributes'])
+    git(f.projectRoot, ['config', '--local', 'core.autocrlf', 'true'])
+    const crlfOriginal = 'line1\r\nline2\r\nline3\r\nline4\r\nline5\r\n'
+    await writeFile(join(f.projectRoot, 'crlf.txt'), crlfOriginal)
+    git(f.projectRoot, ['add', 'crlf.txt'])
+    git(f.projectRoot, ['commit', '-m', 'commit crlf under autocrlf', '--quiet'])
+    // Re-checkout so HEAD has LF blob while disk has CRLF with clean index stat cache.
+    await rm(join(f.projectRoot, 'crlf.txt'))
+    git(f.projectRoot, ['checkout', '--', 'crlf.txt'])
+    expect(await readFile(join(f.projectRoot, 'crlf.txt'), 'utf8')).toBe(crlfOriginal)
+
+    const rCrlf = await f.startRun('codex', 'Edit 1 line in CRLF file')
+    await writeFile(
+      join(f.projectRoot, 'crlf.txt'),
+      'line1\r\nline2\r\nline3-edited\r\nline4\r\nline5\r\n',
+    )
+    const crlfSummary = await f.module.finish(rCrlf.run.id)
+    expect(crlfSummary?.additions).toBe(1)
+    expect(crlfSummary?.deletions).toBe(1)
+    await f.module.undo(rCrlf.run.id)
+    expect(await readFile(join(f.projectRoot, 'crlf.txt'), 'utf8')).toBe(crlfOriginal)
+    git(f.projectRoot, ['config', '--local', '--unset', 'core.autocrlf'])
+
+    // C4: Sequential single-file Undo on a 3-file card near the 10-slot retention edge MUST NOT prune its own checkpoints.
+    const rMulti = await f.startRun('claude', 'Create 3 files')
+    await writeFile(join(f.projectRoot, 'm1.txt'), 'one\n')
+    await writeFile(join(f.projectRoot, 'm2.txt'), 'two\n')
+    await writeFile(join(f.projectRoot, 'm3.txt'), 'three\n')
+    await f.module.finish(rMulti.run.id)
+    for (let i = 0; i < 9; i += 1) {
+      // oxlint-disable-next-line no-await-in-loop -- Fill session retention to the edge of rMulti.
+      const rPad = await f.startRun('codex', `Pad turn ${i}`)
+      // oxlint-disable-next-line no-await-in-loop
+      await writeFile(join(f.projectRoot, `pad-${i}.txt`), `pad ${i}\n`)
+      // oxlint-disable-next-line no-await-in-loop
+      await f.module.finish(rPad.run.id)
+    }
+    const afterM1 = await f.module.undo(rMulti.run.id, undefined, 'm1.txt')
+    expect(afterM1.undoableFileCount).toBe(2)
+    const afterM2 = await f.module.undo(rMulti.run.id, undefined, 'm2.txt')
+    expect(afterM2.undoableFileCount).toBe(1)
+    const afterM3 = await f.module.undo(rMulti.run.id, undefined, 'm3.txt')
+    expect(afterM3.state).toBe('undone')
+    expect(afterM3.undoableFileCount).toBe(0)
+  }, 20_000)
 })

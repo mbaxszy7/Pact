@@ -19,7 +19,12 @@ import {
 } from '@pact/contracts'
 
 import { codexProcessEnvironment } from '../conversation/codex-process-environment'
-import { runClaudeInfoProbe, runCodexInfoProbe, withProbeTimeout } from '../native-info-probe'
+import {
+  CODEX_NON_STREAMING_OPT_OUT_NOTIFICATIONS,
+  runClaudeInfoProbe,
+  runCodexInfoProbe,
+  withProbeTimeout,
+} from '../native-info-probe'
 import { OwnedProcessGroup } from '../owned-process-group'
 import {
   isUnsafeWindowsCmdPath,
@@ -966,7 +971,10 @@ export class ProviderUsage {
       maxTotalBytes: MAX_RAW_BYTES,
       initializeParams: {
         clientInfo: { name: 'pact', title: 'Pact', version: '0.0.0' },
-        capabilities: { experimentalApi: true },
+        capabilities: {
+          experimentalApi: true,
+          optOutNotificationMethods: [...CODEX_NON_STREAMING_OPT_OUT_NOTIFICATIONS],
+        },
       },
       ownProbe: (probeSignal, onCloseInput) => {
         currentProbe = this.ownProbe(probeSignal, onCloseInput)

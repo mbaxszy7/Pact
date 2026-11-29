@@ -5,16 +5,9 @@ import type { AgentAnswerAssembler } from '../agent-answer-assembler'
 import type { CodexAppServerConnection } from '../codex-app-server-connection'
 import type { TurnResourceScope } from '../turn-resource-scope'
 
-import {
-  codexFileChanges,
-  nativeEffectsUncertain,
-  nativeFileChangesSettled,
-  recordNativeChanges,
-} from '../native-file-changes'
+import { nativeEffectsUncertain, nativeFileChangesSettled } from '../native-file-changes'
 import { freezeNativeJsonFrame } from '../native-json-encoder'
 import {
-  CODEX_MAX_PENDING_RECORDINGS,
-  CODEX_MAX_PENDING_RECORDING_BYTES,
   CODEX_STOP_COMMANDS,
   CODEX_STOP_IDENTITY_BYTES,
   applyCodexWorkflowMcpToolCall,
@@ -76,7 +69,6 @@ export class CodexTurnNativeObserver {
   readonly approvalItems = new Map<string, ApprovalItem>()
 
   private readonly observed = new WeakSet<object>()
-  private readonly fileChangeRecordings = new WeakMap<object, Promise<void>>()
   private replaying = false
   private handledNativeFactSeq = 0
   private rootAcceptedPersisted = false
@@ -93,10 +85,6 @@ export class CodexTurnNativeObserver {
 
   cacheApprovalItem(item: object, threadId: unknown, turnId: unknown): void {
     cacheApprovalItem(this.approvalItems, item, threadId, turnId)
-  }
-
-  getFileChangeRecording(item: object): Promise<void> | undefined {
-    return this.fileChangeRecordings.get(item)
   }
 
   rejectServerRequest(req: object, message: string): void {
@@ -333,7 +321,6 @@ export class CodexTurnNativeObserver {
       !background.operations.size &&
       !background.spawns.size &&
       !background.interactions.size &&
-      !background.recordings.size &&
       !background.early.length &&
       !background.cancellationPending &&
       !background.untrackedWork
@@ -1161,44 +1148,6 @@ export class CodexTurnNativeObserver {
     }
     if (eventMethod === 'item/completed') {
       const item = Reflect.get(eventParams, 'item')
-      if (item && typeof item === 'object' && Reflect.get(item, 'type') === 'fileChange') {
-        const evidence = codexFileChanges(item, input.cwd)
-        const nativeId = Reflect.get(item, 'id')
-        evidence.changes = evidence.changes.map((change, index) => ({
-          ...change,
-          ...(typeof nativeId === 'string'
-            ? {
-                operationId: root ? `${nativeId}:${index}` : `${eventThread}:${nativeId}:${index}`,
-              }
-            : { unavailableReason: 'The native operation identity was unavailable.' }),
-        }))
-        const evidenceBytes = Buffer.byteLength(JSON.stringify(evidence), 'utf8')
-        // S3-F3: Single bounded sequential FIFO queue for ALL owned fileChange recordings;
-        // overflow immediately fails closed (`recorded_files` uncertain) with no foreground drop path.
-        if (
-          background.recordings.size >= CODEX_MAX_PENDING_RECORDINGS ||
-          background.recordingBytes + evidenceBytes > CODEX_MAX_PENDING_RECORDING_BYTES
-        ) {
-          this.fileChangeRecordings.set(item, Promise.resolve())
-          this.reportUnknown(
-            'Native file evidence exceeded its bounded recording queue.',
-            'recorded_files',
-          )
-        } else {
-          background.recordingBytes += evidenceBytes
-          const recording = background.recordingTail.then(() =>
-            recordNativeChanges(input, evidence, background.observation.signal),
-          )
-          background.recordingTail = recording.catch(() => undefined)
-          background.recordings.add(recording)
-          this.fileChangeRecordings.set(item, recording)
-          void recording.finally(() => {
-            background.recordings.delete(recording)
-            background.recordingBytes = Math.max(0, background.recordingBytes - evidenceBytes)
-            this.maybeSettle()
-          })
-        }
-      }
       if (item && typeof item === 'object')
         runtime.trackNativeBackground(
           background,

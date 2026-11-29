@@ -354,8 +354,6 @@ export interface RunEffectsSink {
   recordBackgroundReportUnavailable?:
     | ((identity: NativeBackgroundReportIdentity) => void)
     | undefined
-  anchorFileBeforeEdit?: ((path: string, signal: AbortSignal) => Promise<void>) | undefined
-  recordFileChange?: ((change: NativeFileChange, signal: AbortSignal) => Promise<void>) | undefined
   recordUncertainEffects?:
     | ((reason: string, scope?: 'unlisted' | 'recorded_files') => void)
     | undefined
@@ -424,23 +422,6 @@ export interface AgentOpenPlanFinalIntent {
   progressToken?: string | undefined
   nativePlanId?: string | undefined
   candidateMarkdown: string
-}
-
-/** Native operation evidence, not a whole-working-tree diff or a proposed edit. */
-export interface NativeFileChange {
-  /** A failed/partial native attempt can invalidate prior evidence, not prove a new edit. */
-  invalidateOnly?: true
-  operationId?: string
-  path: string
-  kind: 'added' | 'modified' | 'deleted' | 'renamed'
-  previousPath?: string
-  /** Undefined means unavailable; null means a positively known absent file. */
-  before?: string | null
-  after?: string | null
-  /** Complete single-file Git patch from the native result. */
-  patch?: string
-  mixed?: boolean
-  unavailableReason?: string
 }
 
 /** An immutable Pact image resolved inside Utility, never a Renderer-supplied path. */

@@ -338,9 +338,8 @@ export async function planRevisionFixture(
       projectId,
       agentId: run.agentId,
       root: '/fixture',
-      rootDevice: '1',
-      rootInode: '2',
-      stagingRoot: '/private-fixture',
+      preCheckpointId: null,
+      preTreeOid: createHash('sha256').update('pre-tree').digest('hex'),
     })
     const beforeVer = {
       hash: createHash('sha256').update('before').digest('hex'),
@@ -352,26 +351,30 @@ export async function planRevisionFixture(
       bytes: Buffer.byteLength(after),
       mode: 0o644,
     }
-    ws.recordBlob(beforeVer.hash, beforeVer.bytes)
-    ws.recordBlob(afterVer.hash, afterVer.bytes)
-    ws.recordFiles(runId, [
-      {
-        path,
-        previousPath: null,
-        kind: 'modified',
-        before: beforeVer,
-        after: afterVer,
-        beforeAvailable: true,
-        afterAvailable: true,
-        modeKnown: false,
-        undoStrategy: 'three_way',
-        additions: 1,
-        deletions: 1,
-        hidden: false,
-        reason: null,
-      },
-    ])
-    const summary = ws.finalize(runId)
+    const summary = ws.settle({
+      id: runId,
+      postCheckpointId: null,
+      postTreeOid: createHash('sha256').update('post-tree').digest('hex'),
+      files: [
+        {
+          path,
+          previousPath: null,
+          kind: 'modified',
+          before: beforeVer,
+          after: afterVer,
+          beforeBlobOid: beforeVer.hash,
+          afterBlobOid: afterVer.hash,
+          beforeAvailable: true,
+          afterAvailable: true,
+          modeKnown: true,
+          undoStrategy: 'three_way',
+          additions: 1,
+          deletions: 1,
+          hidden: false,
+          reason: null,
+        },
+      ],
+    })
     repo.recordWorkspaceChanges(summary)
   }
   return {

@@ -167,12 +167,18 @@ async function bootstrap(
     openedDatabase.sessionRepository,
     openedDatabase.projectCatalogRepository,
     runtimeWorkspaceStorageRoot,
-    (input, signal) => directoryOwner.run(input, signal),
-    runtimeDatabaseFile === ':memory:' ? undefined : await realpath(runtimeDatabaseFile),
+    runtimeDatabaseFile,
   )
   const workspaceOwner = workspaceChanges
   for (const summary of await workspaceOwner.initialize()) {
-    openedDatabase.conversationRepository.recordWorkspaceChanges(summary)
+    if (summary.fileCount === 0 && summary.state === 'mixed' && summary.undoUnavailableReason) {
+      openedDatabase.conversationRepository.recordWorkspaceRecordingUnavailable(
+        summary.runId,
+        summary.undoUnavailableReason,
+      )
+    } else {
+      openedDatabase.conversationRepository.recordWorkspaceChanges(summary)
+    }
   }
 
   const runtimePreparation = new RuntimePreparation(openedDatabase.runtimePreparationRepository, {
@@ -1942,13 +1948,15 @@ async function bootstrap(
 
       case 'workspace-changes.read.request': {
         const { input, requestId } = request.data
-        parentPort.postMessage(
-          utilityResponseSchema.parse({
-            type: 'workspace-changes.response',
-            requestId,
-            result: conversationOwner.readWorkspaceChanges(input),
-          }),
-        )
+        runRequest(async () => {
+          parentPort.postMessage(
+            utilityResponseSchema.parse({
+              type: 'workspace-changes.response',
+              requestId,
+              result: await conversationOwner.readWorkspaceChanges(input),
+            }),
+          )
+        })
         return
       }
 
@@ -1974,6 +1982,74 @@ async function bootstrap(
               type: 'conversation.patch.response',
               requestId,
               result: await conversationOwner.undoWorkspaceChanges(input),
+            }),
+          )
+        })
+        return
+      }
+
+      case 'session-checkpoints.list.request': {
+        const { input, requestId } = request.data
+        parentPort.postMessage(
+          utilityResponseSchema.parse({
+            type: 'session-checkpoints.list.response',
+            requestId,
+            result: conversationOwner.listSessionCheckpoints(input),
+          }),
+        )
+        return
+      }
+
+      case 'session-checkpoints.preview-restore.request': {
+        const { input, requestId } = request.data
+        runRequest(async () => {
+          parentPort.postMessage(
+            utilityResponseSchema.parse({
+              type: 'session-checkpoints.preview-restore.response',
+              requestId,
+              result: await conversationOwner.previewSessionCheckpointRestore(input),
+            }),
+          )
+        })
+        return
+      }
+
+      case 'session-checkpoints.restore.request': {
+        const { input, requestId } = request.data
+        runRequest(async () => {
+          parentPort.postMessage(
+            utilityResponseSchema.parse({
+              type: 'session-checkpoints.restore.response',
+              requestId,
+              result: await conversationOwner.restoreSessionCheckpoint(input),
+            }),
+          )
+        })
+        return
+      }
+
+      case 'session-diff.read.request': {
+        const { input, requestId } = request.data
+        runRequest(async () => {
+          parentPort.postMessage(
+            utilityResponseSchema.parse({
+              type: 'session-diff.response',
+              requestId,
+              result: await conversationOwner.readSessionDiff(input),
+            }),
+          )
+        })
+        return
+      }
+
+      case 'session-diff.file-read.request': {
+        const { input, requestId } = request.data
+        runRequest(async () => {
+          parentPort.postMessage(
+            utilityResponseSchema.parse({
+              type: 'workspace-changes.file-response',
+              requestId,
+              result: await conversationOwner.readSessionDiffFile(input),
             }),
           )
         })

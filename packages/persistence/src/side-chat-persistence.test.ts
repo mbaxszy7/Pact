@@ -1361,9 +1361,6 @@ describe('side-chat persistence', () => {
           projectId,
           agentId: 'codex',
           root: '/tmp/root',
-          rootDevice: '1',
-          rootInode: '1',
-          stagingRoot: '/tmp/staging',
           createdAt: now,
         })
         .run()

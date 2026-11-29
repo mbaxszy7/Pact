@@ -29,12 +29,7 @@ import { recordDiagnostic } from '../../../diagnostics/utility-log'
 import { AgentActivityDetail } from '../agent-activity-detail'
 import { AgentExecutionError, classifyAgentError } from '../agent-execution-error'
 import { AGY_PROMPT_ACCEPT_TIMEOUT_MS } from '../agy-acp-connection'
-import {
-  AgyRoundEffectsTracker,
-  collectAgyTargetPaths,
-  nativeEffectsUncertain,
-  type NativeChanges,
-} from '../native-file-changes'
+import { collectAgyTargetPaths } from '../native-file-changes'
 import { NativeFrameWriteError } from '../native-frame-writer'
 import { NativePermissionWait } from '../native-permission-wait'
 import {
@@ -685,7 +680,6 @@ export class AgyNotificationProjector {
     activeRun: ActiveAgyRun
     cwd: string
     mcpServer: AgyRunMcpServer
-    roundTracker: AgyRoundEffectsTracker
     answer: AgentAnswerAssembler
     tools: Map<string, AgyToolState>
     approvedBrainPlanCalls: Map<
@@ -722,7 +716,6 @@ export class AgyNotificationProjector {
     canAdmitWorkflowEffect?: (() => boolean) | undefined
     onForegroundDeltaDropped?: () => void
     reportUnknown: (reason: string) => void
-    observeFiles: (evidence: NativeChanges) => void
     signal: AbortSignal
   }): Generator<NormalizedAgentEvent> {
     const emitted: NormalizedAgentEvent[] = []
@@ -1484,47 +1477,6 @@ export class AgyNotificationProjector {
               rawToolName: verifiedAuthToolName || state.name,
               ...(state.progressToken !== undefined ? { progressToken: state.progressToken } : {}),
             })
-          }
-
-          // File change & round command/tool uncertainty classification (`B9` / Module 6).
-          const conflictedArgsSources = [state.mergedArgs, state.args, state.rawInput].filter(
-            isPlainObject,
-          )
-          const hasToolConflict = Boolean(state.argsConflicted || state.toolIdentityConflicted)
-          const mergedItem = {
-            name: state.name,
-            status: state.status,
-            args: hasToolConflict ? undefined : (state.mergedArgs ?? state.args),
-            rawInput: hasToolConflict ? undefined : state.rawInput,
-            rawOutput: state.rawOutput,
-            content: state.content,
-            locations: state.locations,
-            argsConflicted: Boolean(state.argsConflicted),
-            toolIdentityConflicted: Boolean(state.toolIdentityConflicted),
-            conflictedArgsSources,
-          }
-          const isFileTool =
-            state.name === 'write_file' ||
-            state.name === 'edit_file' ||
-            state.name === 'delete_file' ||
-            state.name === 'remove_file' ||
-            state.name === 'move_file' ||
-            state.name === 'rename_file'
-          if (state.toolIdentityConflicted || isFileTool) {
-            const fileEvidence = context.roundTracker.observeFileTool(mergedItem)
-            fileEvidence.changes = fileEvidence.changes.map((change, index) => ({
-              ...change,
-              operationId: `${state.toolCallId}:${index}`,
-            }))
-            if (fileEvidence.changes.length > 0 || fileEvidence.uncertain) {
-              context.observeFiles(fileEvidence)
-            }
-          }
-          if (state.toolIdentityConflicted || !isFileTool) {
-            const nonFile = context.roundTracker.observeNonFileTool(mergedItem)
-            if (nonFile.uncertain && nonFile.reason) {
-              nativeEffectsUncertain(input, nonFile.reason, nonFile.scope)
-            }
           }
 
           // Immediately release heavy tool payload fields and progressToken on completion while

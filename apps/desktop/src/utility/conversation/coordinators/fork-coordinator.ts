@@ -200,12 +200,20 @@ export class ForkCoordinator {
           this.core.conversations.sessionHasNativeWork(sourceSessionId)
         )
           throw new Error('The source session started native work. No fork was created.')
-        const operation = this.core.conversations.commitFork(
-          input.operationId,
-          selection,
-          boundaries,
-          input.confirmedFullAccessAgents,
-        )
+        const commitFork = () =>
+          this.core.conversations.commitFork(
+            input.operationId,
+            selection,
+            boundaries,
+            input.confirmedFullAccessAgents,
+          )
+        const operation = this.core.workspaceChanges
+          ? await this.core.workspaceChanges.runWithProjectLock(
+              session.projectId,
+              owner.controller.signal,
+              commitFork,
+            )
+          : commitFork()
         owner.sessionId = operation.sessionId
         owner.operationId = operation.id
         const change = this.core.sessions.change(operation.sessionId)
@@ -351,21 +359,32 @@ export class ForkCoordinator {
         ? { witness: intent.witness }
         : {}),
       onDispatched: async (executorId) => {
-        if (!current())
-          throw new Error('The fork settings or operation changed before native dispatch.')
-        this.core.workspaceChanges?.cancelUndoForNativeSession(sessionId)
-        dispatchedExecutor = executorId
-        this.core.publish(
-          this.core.conversations.updateForkIntent(sessionId, operationId, agentId, {
-            executorId,
-            settingsRevision,
-            phase,
-            dispatched: true,
-            state: phase === 'fork' ? 'forking' : 'initializing',
-            nativeWorkState: 'pending',
-            reason: null,
-          }),
-        )
+        const recordDispatched = async (): Promise<void> => {
+          if (!current())
+            throw new Error('The fork settings or operation changed before native dispatch.')
+          this.core.workspaceChanges?.cancelUndoForNativeSession(sessionId)
+          dispatchedExecutor = executorId
+          this.core.publish(
+            this.core.conversations.updateForkIntent(sessionId, operationId, agentId, {
+              executorId,
+              settingsRevision,
+              phase,
+              dispatched: true,
+              state: phase === 'fork' ? 'forking' : 'initializing',
+              nativeWorkState: 'pending',
+              reason: null,
+            }),
+          )
+        }
+        if (this.core.workspaceChanges) {
+          await this.core.workspaceChanges.runWithProjectLock(
+            prepared.session.projectId,
+            owner.controller.signal,
+            recordDispatched,
+          )
+        } else {
+          await recordDispatched()
+        }
       },
       onCandidate: async (nativeSessionId, witness) => {
         if (!current()) throw new Error('The fork candidate owner changed.')

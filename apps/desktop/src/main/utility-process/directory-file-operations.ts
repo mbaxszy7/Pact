@@ -6,7 +6,6 @@ import {
   directoryFileOperationResultSchema,
   MAX_DIRECTORY_REQUEST_BYTES,
   PROJECT_FILE_PREVIEW_TIMEOUT_MS,
-  WORKSPACE_OPERATION_TIMEOUT_MS,
   type DirectoryFileOperationInput,
   type DirectoryFileOperationResult,
 } from '@pact/contracts'
@@ -67,14 +66,11 @@ export class DirectoryFileOperations {
         code: 'TOO_LARGE',
         message: 'The directory operation exceeds its request size.',
       })
-    const deadlineMs =
-      parsed.data.operation === 'preview'
-        ? Math.max(
-            0,
-            Math.min(PROJECT_FILE_PREVIEW_TIMEOUT_MS, parsed.data.deadlineAt - Date.now()),
-          )
-        : WORKSPACE_OPERATION_TIMEOUT_MS
-    if (parsed.data.operation === 'preview' && deadlineMs === 0)
+    const deadlineMs = Math.max(
+      0,
+      Math.min(PROJECT_FILE_PREVIEW_TIMEOUT_MS, parsed.data.deadlineAt - Date.now()),
+    )
+    if (deadlineMs === 0)
       return Promise.resolve({
         ok: false,
         code: 'CANCELLED',

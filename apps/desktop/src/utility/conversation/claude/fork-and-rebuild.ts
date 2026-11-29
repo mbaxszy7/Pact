@@ -401,7 +401,6 @@ export class ClaudeLifecycleCoordinator {
       this.runtime.forkInitializing.delete(input.operationId)
       this.runtime.backgroundRuns.set(input.operationId, {
         observation,
-        recordings: new Set(),
         executorId,
       })
       const owned = session
@@ -790,7 +789,6 @@ export class ClaudeLifecycleCoordinator {
       await ClaudeLifecycleCoordinator.prepareNativeSeed(input, source, signal)
     const controller = new AbortController()
     const observation = new AbortController()
-    const recordings = new Set<Promise<void>>()
     const permissionWait = new NativePermissionWait()
     const accepted = new Set<string>()
     const nativeWork = new ClaudeNativeWork()
@@ -907,7 +905,6 @@ export class ClaudeLifecycleCoordinator {
       this.runtime.activeSessions.add(session)
       this.runtime.backgroundRuns.set(input.rebuildId, {
         observation,
-        recordings,
         executorId: nativeExecutorId,
       })
       const ownedSession = session

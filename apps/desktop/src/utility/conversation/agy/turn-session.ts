@@ -4,7 +4,6 @@ import type { AgentRunInput } from '@pact/agent-runtime'
 import type { NormalizedAgentEvent, SessionPermissionMode } from '@pact/contracts'
 
 import {
-  awaitWithinStopBudget,
   readRunStopAbortReason,
   remainingStopBudgetMs,
   RunLifecycleKernel,
@@ -34,11 +33,6 @@ import {
   createAgyRootFrameNotWrittenProof,
 } from '../agy-acp-connection'
 import { collaborationReadOnly } from '../collaboration-prompt'
-import {
-  AgyRoundEffectsTracker,
-  nativeEffectsUncertain,
-  recordNativeChanges,
-} from '../native-file-changes'
 import { NativePermissionWait } from '../native-permission-wait'
 import { bindAgySkillSelections } from '../native-skill-catalog'
 import { TurnResourceScope } from '../turn-resource-scope'
@@ -168,7 +162,6 @@ export class AgyTurnSession {
     let rootFirstByteWritten = false
     let rootWithheldByGuard = false
     let inputWithheldError: NativeInputWithheldError | undefined
-    let retainTimedOutRecordings = false
     let promptEnteredTransport = false
     let rootConfirmedNotSent = false
     const isConfirmedZeroBytesSent = (): boolean =>
@@ -379,8 +372,6 @@ export class AgyTurnSession {
     const interactionControllers = interactionRouter.interactionControllers
     const cancelDisownedInteractions = (): void => interactionRouter.cancelDisowned()
     const abortOutstandingInteractions = (): void => interactionRouter.abortAll()
-    const recordings = new Set<Promise<void>>()
-    let recordingTail = Promise.resolve()
     const effectsReporter = new AgyTurnEffectsReporter({
       runtime: this.runtime,
       input,
@@ -514,7 +505,6 @@ export class AgyTurnSession {
             !effectsReporter.isUnknownReported &&
             !activeRun!.backgroundUnconfirmed &&
             activeRun!.activeBackgroundTasks.size === 0 &&
-            recordings.size === 0 &&
             !(backgroundObserver?.hasPendingWork() ?? false)
           runIsolated(() =>
             this.runtime.invalidateNonTerminalEvidence(input.runId, resolvedSessionId),
@@ -529,12 +519,9 @@ export class AgyTurnSession {
             !this.runtime.disposed &&
             Boolean(
               activeRun &&
-              (activeRun.activeBackgroundTasks.size > 0 ||
-                (retainTimedOutRecordings && recordings.size > 0)) &&
+              activeRun.activeBackgroundTasks.size > 0 &&
               rootTerminal &&
-              (compactTerminalCommitted ||
-                finalTerminalEvidenceCommitted ||
-                retainTimedOutRecordings),
+              (compactTerminalCommitted || finalTerminalEvidenceCommitted),
             )
           runIsolated(() =>
             cleanupForegroundResources?.({ keepForeignExecReservation: retainBackground }),
@@ -607,7 +594,6 @@ export class AgyTurnSession {
               sessionStream = undefined
             })
             if (!isEmergency) {
-              await recordingTail.catch(() => undefined)
               await backgroundObserver?.awaitTail().catch(() => undefined)
             }
             // Carbon B-3: Detach activeRun BEFORE reporting terminal effects so RunExecutor sees
@@ -1228,12 +1214,6 @@ export class AgyTurnSession {
       })
 
       const turnEpoch = this.runtime.nextTurnEpoch++
-      const roundTracker = new AgyRoundEffectsTracker(
-        lease.canonicalCwd,
-        mcpServer.serverName,
-        this.runtime.primaryAppDataDir,
-        resolvedSessionId,
-      )
 
       const knownForeignExecutionIds = new Set<string>()
       for (const other of this.runtime.activeRuns.values()) {
@@ -1402,8 +1382,6 @@ export class AgyTurnSession {
         isRootTerminal: () => rootTerminal,
         hasVerifiedRootOutcome: () => liveTerminalOutcome !== undefined || rootTerminal,
         ensureCompactEndedCommitted,
-        awaitRecordings: () => recordingTail,
-        hasPendingRecordings: () => recordings.size > 0,
         detachBeforeTerminalReport: detachActiveRun,
         reportSettled,
         reportUnknown,
@@ -1657,27 +1635,6 @@ export class AgyTurnSession {
       let currentThoughtIndex = 0
       let sessionTitleEmitted = false
 
-      const observeFiles = (evidence: Parameters<typeof recordNativeChanges>[1]): void => {
-        if (recordings.size >= 8) {
-          nativeEffectsUncertain(
-            input,
-            'Native Antigravity file observation exceeded its bounded recording queue.',
-            'recorded_files',
-          )
-          reportUnknown('Native file recording queue exceeded capacity.')
-          return
-        }
-        const task = recordingTail.then(() =>
-          recordNativeChanges(input, evidence, observation.signal),
-        )
-        recordingTail = task
-        recordings.add(task)
-        void task.finally(() => {
-          recordings.delete(task)
-          observer.onRecordingsSettled()
-        })
-      }
-
       const projectValidatedFrame = (
         validated: ValidatedAgyFrame,
       ): Generator<NormalizedAgentEvent> => {
@@ -1690,7 +1647,6 @@ export class AgyTurnSession {
           activeRun: activeRun!,
           cwd: lease!.canonicalCwd,
           mcpServer,
-          roundTracker,
           answer,
           tools,
           approvedBrainPlanCalls: collaboration.approvedBrainPlanCalls,
@@ -1736,7 +1692,6 @@ export class AgyTurnSession {
             foregroundDeltaDropped = true
           },
           reportUnknown,
-          observeFiles,
           signal,
         })
       }
@@ -2153,18 +2108,6 @@ export class AgyTurnSession {
         })
 
         const activeStopAbort = readRunStopAbortReason(signal)
-        if (activeStopAbort?.reason === 'user_stop' && recordings.size > 0) {
-          const drainedInBudget = await awaitWithinStopBudget(recordingTail, activeStopAbort)
-          if (!drainedInBudget) {
-            retainTimedOutRecordings = true
-            activeRun.backgroundUnconfirmed = true
-            reportUnknown(
-              'Antigravity workspace file recording did not finish before the Stop deadline.',
-            )
-          }
-        } else {
-          await recordingTail
-        }
         await input.host?.lifecycle?.waitForRootOutput?.()
         drainBufferedPostCutoff?.()
         await observer.awaitTail()
@@ -2294,12 +2237,9 @@ export class AgyTurnSession {
             keepForeignExecReservation:
               !emergencyCleanedUp &&
               !this.runtime.disposed &&
-              (activeRun.activeBackgroundTasks.size > 0 ||
-                (retainTimedOutRecordings && recordings.size > 0)) &&
+              activeRun.activeBackgroundTasks.size > 0 &&
               rootTerminal &&
-              (compactTerminalCommitted ||
-                finalTerminalEvidenceCommitted ||
-                retainTimedOutRecordings),
+              (compactTerminalCommitted || finalTerminalEvidenceCommitted),
           })
         }
       }
@@ -2314,22 +2254,6 @@ export class AgyTurnSession {
       await stopPrePromptDrain?.(false).catch(() => undefined)
       stopStreamPump?.()
       this.runtime.invalidateNonTerminalEvidence(input.runId, resolvedSessionId)
-      const catchStopAbort = readRunStopAbortReason(signal)
-      if (catchStopAbort?.reason === 'user_stop' && recordings.size > 0) {
-        const drainedInBudget = await awaitWithinStopBudget(
-          recordingTail.catch(() => undefined),
-          catchStopAbort,
-        )
-        if (!drainedInBudget) {
-          retainTimedOutRecordings = true
-          if (activeRun) activeRun.backgroundUnconfirmed = true
-          reportUnknown(
-            'Antigravity workspace file recording did not finish before the Stop deadline.',
-          )
-        }
-      } else {
-        await recordingTail.catch(() => undefined)
-      }
       const confirmedZeroBytesSent = isConfirmedZeroBytesSent()
       if (!effectsReporter.isUnknownReported) {
         if (confirmedZeroBytesSent) {

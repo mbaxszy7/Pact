@@ -1492,7 +1492,11 @@ test(
           expect(run.agentId).toBe('codex')
           expect(ws.hasChangeSet).toBe(true)
           expect(ws.files.map((file) => file.path)).toEqual(['parse-port.mjs'])
-          expect(ws.files[0]?.patchVersions?.length).toBeGreaterThan(0)
+          expect(ws.files[0]).toMatchObject({
+            beforeAvailable: true,
+            afterAvailable: true,
+            undoStrategy: 'three_way',
+          })
         } else if (
           run.collaboration?.stage === 'repair' ||
           run.collaboration?.stage === 'collaborate'
@@ -1500,7 +1504,11 @@ test(
           expect(run.agentId).toBe('codex')
           if (ws.hasChangeSet) {
             expect(ws.files.map((file) => file.path)).toEqual(['parse-port.mjs'])
-            expect(ws.files[0]?.patchVersions?.length).toBeGreaterThan(0)
+            expect(ws.files[0]).toMatchObject({
+              beforeAvailable: true,
+              afterAvailable: true,
+              undoStrategy: 'three_way',
+            })
           }
         } else {
           expect({

@@ -14,20 +14,23 @@ const root = {
 }
 
 describe('directoryFileOperationInputSchema', () => {
-  it.each(['capture', 'stash', 'install', 'absent'] as const)(
-    'still accepts the %s mutation variant unchanged',
-    (operation) => {
-      const parsed = directoryFileOperationInputSchema.safeParse({
-        operation,
-        ...root,
-        directories: ['a'],
-        name: 'file.txt',
-        auxiliaryPath: '/tmp/aux',
-        maximumBytes: 8,
-      })
-      expect(parsed.success).toBe(true)
-    },
-  )
+  it.each([
+    'capture',
+    'stash',
+    'install',
+    'absent',
+    'mkdir_parents',
+    'inspect_parents',
+    'rmdir_verified',
+  ])('rejects retired %s mutation operation', (operation) => {
+    const parsed = directoryFileOperationInputSchema.safeParse({
+      operation,
+      ...root,
+      directories: ['a'],
+      name: 'file.txt',
+    })
+    expect(parsed.success).toBe(false)
+  })
 
   it('accepts a bounded preview request with its own deadline', () => {
     const parsed = directoryFileOperationInputSchema.parse({
@@ -63,7 +66,7 @@ describe('directoryFileOperationInputSchema', () => {
     ).toBe(false)
   })
 
-  it('keeps POSIX backslash names in the preview component but not the mutation component', () => {
+  it('keeps POSIX backslash names in the preview component', () => {
     const backslash = { ...root, directories: [] as string[], name: 'a\\b.md' }
     expect(
       directoryFileOperationInputSchema.safeParse({
@@ -72,12 +75,6 @@ describe('directoryFileOperationInputSchema', () => {
         deadlineAt: Date.now() + 5_000,
       }).success,
     ).toBe(true)
-    expect(
-      directoryFileOperationInputSchema.safeParse({
-        operation: 'capture',
-        ...backslash,
-      }).success,
-    ).toBe(false)
   })
 })
 

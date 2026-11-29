@@ -1,4 +1,5 @@
 import { sql } from 'drizzle-orm'
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -22,8 +23,6 @@ import type {
 
 import { WORKSPACE_ARCHIVE_PREVIEW_MS, WORKSPACE_ARCHIVE_STOP_MS } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
-
-import type { WorkspaceReservation } from '../workspace-changes/workspace-changes.js'
 
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation.js'
@@ -262,12 +261,15 @@ async function fixture(withWorkspace = false) {
   const createdAt = new Date().toISOString()
   const projectDirectory = join(directory, 'project')
   await mkdir(projectDirectory)
+  if (withWorkspace) {
+    execFileSync('git', ['init', '--quiet'], { cwd: projectDirectory })
+  }
   const projectId = randomUUID()
   db.projectCatalogRepository.add({
     id: projectId,
     directoryPath: projectDirectory,
     name: 'Archive fixture',
-    kind: 'directory',
+    kind: withWorkspace ? 'git' : 'directory',
     createdAt,
   })
   const sessionIds = [randomUUID(), randomUUID(), randomUUID()] as const
@@ -304,7 +306,6 @@ async function fixture(withWorkspace = false) {
         db.sessionRepository,
         db.projectCatalogRepository,
         join(directory, 'storage'),
-        runDirectoryWorker,
       )
     : undefined
   await workspace?.initialize()
@@ -507,18 +508,6 @@ async function startRecordedRun(f: Awaited<ReturnType<typeof fixture>>, index: n
   await writeFile(join(f.projectDirectory, path), 'Before\n')
   expect(await f.owner.workspace!.start(run, signal)).toBeUndefined()
   await writeFile(join(f.projectDirectory, path), 'After\n')
-  await f.owner.workspace!.record(
-    run.id,
-    {
-      operationId: randomUUID(),
-      path,
-      kind: 'modified',
-      before: 'Before\n',
-      after: 'After\n',
-    },
-    signal,
-  )
-  expect(f.owner.workspace!.summary(run.id)?.fileCount).toBe(1)
   return run
 }
 
@@ -623,16 +612,6 @@ describe('Conversation workspace archive', () => {
     })
     const run = await f.start()
     await writeFile(file, 'After\n')
-    await run.input.host?.effects?.recordFileChange?.(
-      {
-        operationId: randomUUID(),
-        path: 'recorded.txt',
-        kind: 'modified',
-        before: 'Before\n',
-        after: 'After\n',
-      },
-      run.signal,
-    )
     const scope = { kind: 'session', sessionId: run.input.sessionId } as const
     const preview = f.prepare(scope)
     const archived = f.archive(scope, preview.operationId)
@@ -1245,262 +1224,36 @@ describe('Conversation workspace archive', () => {
     expect(f.commit).not.toHaveBeenCalled()
   })
 
-  it('keeps the physical release promise shared and dispose pending until the directory handle closes', async () => {
-    const f = await fixture(true)
-    const workspace = f.owner.workspace!
-    const run = await startRecordedRun(f, 1)
-    const entered = Promise.withResolvers<WorkspaceReservation>()
-    const gate = Promise.withResolvers<void>()
-    cleanupGates.push(() => gate.resolve())
-    const originalRelease = workspace.release.bind(workspace)
-    const release = vi.spyOn(workspace, 'release').mockImplementation(async (reservation) => {
-      entered.resolve(reservation)
-      await gate.promise
-      await originalRelease(reservation)
-    })
-    const first = workspace.finish(run.id)
-    const reservation = await entered.promise
-    const handleOpen = (await reservation.handle.stat()).isDirectory()
-    const second = workspace.finish(run.id)
-    const scope = { kind: 'session', sessionId: run.sessionId } as const
-    let disposed = false
-    const disposing = workspace.dispose().then(() => {
-      disposed = true
-      return undefined
-    })
-    await flush()
-    const beforeRelease = {
-      sameFinishPromise: first === second,
-      pendingFinalization: workspace.hasPendingFinalization(scope),
-      disposeResolved: disposed,
-      releaseCalls: release.mock.calls.length,
-      directoryHandleStillOpen: handleOpen,
-    }
-    gate.resolve()
-    const results = await Promise.all([first, second, disposing])
-    expect(results[0]).toMatchObject({ state: 'ready', fileCount: 1 })
-    expect(workspace.hasPendingFinalization(scope)).toBe(false)
-    await expect(reservation.handle.stat()).rejects.toMatchObject({ code: 'EBADF' })
-    expect(beforeRelease).toEqual({
-      sameFinishPromise: true,
-      pendingFinalization: true,
-      disposeResolved: false,
-      releaseCalls: 1,
-      directoryHandleStillOpen: true,
-    })
-  })
-
-  it('counts five finishing Runs until their physical releases before admitting another recording', async () => {
+  it('shares in-flight finish promises, enforces the 5-slot recording cap, and waits for finalization on dispose', async () => {
     const f = await fixture(true)
     const workspace = f.owner.workspace!
     const runs = []
-    for (let index = 0; index < 5; index += 1)
-      // oxlint-disable-next-line no-await-in-loop -- Five deterministic fixture captures, before concurrently finalizing their real owners.
+    for (let index = 0; index < 5; index += 1) {
+      // oxlint-disable-next-line no-await-in-loop -- Sequentially establish 5 active recording runs.
       runs.push(await startRecordedRun(f, index))
-    const gate = Promise.withResolvers<void>()
-    cleanupGates.push(() => gate.resolve())
-    const reservations: WorkspaceReservation[] = []
-    const entered = Promise.withResolvers<void>()
-    const originalRelease = workspace.release.bind(workspace)
-    vi.spyOn(workspace, 'release').mockImplementation(async (reservation) => {
-      reservations.push(reservation)
-      if (reservations.length === runs.length) entered.resolve()
-      await gate.promise
-      await originalRelease(reservation)
-    })
-    const finishing = runs.map((run) => workspace.finish(run.id))
-    // Actual directory Workers own their deadlines; release-entry readiness is
-    // a physical seam, not Vitest's default one-second polling expectation.
-    await entered.promise
-    const handlesOpen = await Promise.all(
-      reservations.map(async (reservation) => (await reservation.handle.stat()).isDirectory()),
-    )
+    }
     const sixth = recordingRun(f, 6)
     const sixthStart = await workspace.start(sixth, new AbortController().signal)
-    const beforeRelease = {
-      releaseCount: reservations.length,
-      openDirectoryHandleCount: handlesOpen.filter(Boolean).length,
-      pendingFinalizationCount: runs.filter((run) =>
-        workspace.hasPendingFinalization({ kind: 'session', sessionId: run.sessionId }),
-      ).length,
-      sharedFinishCount: runs.filter((run, index) => workspace.finish(run.id) === finishing[index])
-        .length,
-      sixthStart,
-    }
-    gate.resolve()
-    const results = await Promise.all(finishing)
-    expect(results.every((result) => result?.state === 'ready')).toBe(true)
-    await workspace.finish(sixth.id)
-    await Promise.all(
-      reservations.map(async (reservation) => {
-        await expect(reservation.handle.stat()).rejects.toMatchObject({ code: 'EBADF' })
-      }),
-    )
-    expect(beforeRelease).toMatchObject({
-      releaseCount: 5,
-      openDirectoryHandleCount: 5,
-      pendingFinalizationCount: 5,
-      sharedFinishCount: 5,
-      sixthStart: expect.stringContaining('recording slots'),
-    })
-  })
+    expect(sixthStart).toContain('recording slots')
 
-  it.each([false, true])(
-    'does not archive or reclaim recording capacity when directory close rejects after physical close=%s',
-    async (physicallyClosed) => {
-      const f = await fixture(true)
-      const workspace = f.owner.workspace!
-      const failedCloses = new Map<
-        string,
-        {
-          reservation: WorkspaceReservation
-          close: () => Promise<void>
-          restore: () => void
-          calls: () => number
-        }
-      >()
-      const originalRelease = workspace.release.bind(workspace)
-      vi.spyOn(workspace, 'release').mockImplementation(async (reservation) => {
-        if (!failedCloses.has(reservation.ownerId)) {
-          const originalClose = reservation.handle.close.bind(reservation.handle)
-          const close = vi.spyOn(reservation.handle, 'close').mockImplementationOnce(async () => {
-            if (physicallyClosed) await originalClose()
-            throw new Error('Controlled directory close rejection.')
-          })
-          f.owner.workspaceCleanupFailed = true
-          failedCloses.set(reservation.ownerId, {
-            reservation,
-            close: originalClose,
-            restore: () => close.mockRestore(),
-            calls: () => close.mock.calls.length,
-          })
-        }
-        await originalRelease(reservation)
-      })
-      try {
-        const nativeFile = join(f.projectDirectory, 'native-recorded.txt')
-        await writeFile(nativeFile, 'Before\n')
-        const active = await f.start()
-        await writeFile(nativeFile, 'After\n')
-        await active.input.host?.effects?.recordFileChange?.(
-          {
-            operationId: randomUUID(),
-            path: 'native-recorded.txt',
-            kind: 'modified',
-            before: 'Before\n',
-            after: 'After\n',
-          },
-          active.signal,
-        )
-        const supportedRuns = []
-        for (let index = 1; index < 5; index += 1)
-          // oxlint-disable-next-line no-await-in-loop -- Fill the existing five recording slots with genuine fixtures before observing failed cleanup.
-          supportedRuns.push(await startRecordedRun(f, index))
-        const supportFinishes = await Promise.allSettled(
-          supportedRuns.map((run) => workspace.finish(run.id)),
-        )
-        const scope = { kind: 'session', sessionId: active.input.sessionId } as const
-        const preview = f.prepare(scope)
-        const archived = f.archive(scope, preview.operationId)
-        await end(active)
-        const result = await archived
-        const directoryHandles = await Promise.all(
-          [...failedCloses.values()].map(async (failure) =>
-            failure.reservation.handle.stat().then(
-              (identity) => ({ open: identity.isDirectory(), fd: failure.reservation.handle.fd }),
-              (error: unknown) => ({
-                open: false,
-                fd: failure.reservation.handle.fd,
-                code: error instanceof Error && 'code' in error ? error.code : undefined,
-              }),
-            ),
-          ),
-        )
-        const descriptor = expect.any(Number)
-        expect(directoryHandles).toEqual(
-          Array.from({ length: 5 }, () =>
-            physicallyClosed
-              ? { open: false, fd: -1, code: 'EBADF' }
-              : { open: true, fd: descriptor },
-          ),
-        )
-        const sixth = recordingRun(f, 6)
-        const sixthStart = await workspace.start(sixth, new AbortController().signal)
-        const observations = {
-          result,
-          receiptState: f.receipt(preview.operationId).state,
-          archivedAt: f.db.sessionRepository.find(scope.sessionId)?.archivedAt,
-          pendingFinalization: workspace.hasPendingFinalization(scope),
-          pendingSupportCount: supportedRuns.filter((run) =>
-            workspace.hasPendingFinalization({ kind: 'session', sessionId: run.sessionId }),
-          ).length,
-          nativeAborts: active.aborts,
-          failedCloseCount: failedCloses.size,
-          closeCallCounts: [...failedCloses.values()].map((failure) => failure.calls()),
-          openDirectoryHandleCount: directoryHandles.filter((handle) => handle.open).length,
-          supportFinishStatuses: supportFinishes.map((finish) => finish.status),
-          sixthStart,
-          commits: f.commit.mock.calls.length,
-        }
-        const firstFinish = workspace.finish(active.input.runId)
-        const repeatedFinish = workspace.finish(active.input.runId)
-        expect(firstFinish).toBe(repeatedFinish)
-        await expect(firstFinish).rejects.toMatchObject({ code: 'WORKSPACE_RECOVERY_REQUIRED' })
-        await expect(workspace.awaitFinalization(scope)).rejects.toMatchObject({
-          code: 'WORKSPACE_RECOVERY_REQUIRED',
-        })
-        expect(f.receipt(preview.operationId).state).toBe('unresolved')
-        expect(f.receipt(preview.operationId).state).toBe('unresolved')
-        expect(await f.archive(scope, preview.operationId)).toMatchObject({ ok: false })
-        expect(active.aborts).toBe(1)
-        expect(f.commit).not.toHaveBeenCalled()
-        expect([...failedCloses.values()].map((failure) => failure.calls())).toEqual([
-          1, 1, 1, 1, 1,
-        ])
-        await expect(workspace.dispose()).rejects.toMatchObject({
-          code: 'WORKSPACE_RECOVERY_REQUIRED',
-        })
-        expect(workspace.hasPendingFinalization(scope)).toBe(true)
-        expect(
-          supportedRuns.filter((run) =>
-            workspace.hasPendingFinalization({ kind: 'session', sessionId: run.sessionId }),
-          ),
-        ).toHaveLength(4)
-        expect([...failedCloses.values()].map((failure) => failure.calls())).toEqual([
-          1, 1, 1, 1, 1,
-        ])
-        // Restore and really close the descriptors before exposing any failed assertion.
-        for (const failure of failedCloses.values()) failure.restore()
-        await Promise.all(
-          [...failedCloses.values()].map(async (failure) => {
-            await failure.close()
-            await expect(failure.reservation.handle.stat()).rejects.toMatchObject({ code: 'EBADF' })
-          }),
-        )
-        expect(workspace.hasPendingFinalization(scope)).toBe(true)
-        expect(f.receipt(preview.operationId).state).toBe('unresolved')
-        await expect(workspace.dispose()).rejects.toMatchObject({
-          code: 'WORKSPACE_RECOVERY_REQUIRED',
-        })
-        await workspace.finish(sixth.id)
-        expect(observations).toMatchObject({
-          result: { ok: false },
-          receiptState: 'unresolved',
-          archivedAt: undefined,
-          pendingFinalization: true,
-          pendingSupportCount: 4,
-          nativeAborts: 1,
-          failedCloseCount: 5,
-          closeCallCounts: [1, 1, 1, 1, 1],
-          openDirectoryHandleCount: physicallyClosed ? 0 : 5,
-          supportFinishStatuses: ['rejected', 'rejected', 'rejected', 'rejected'],
-          sixthStart: expect.stringContaining('recording slots'),
-          commits: 0,
-        })
-      } finally {
-        for (const failure of failedCloses.values()) failure.restore()
-        await Promise.all([...failedCloses.values()].map((failure) => failure.close()))
-      }
-    },
-  )
+    const first = workspace.finish(runs[0]!.id)
+    const repeated = workspace.finish(runs[0]!.id)
+    expect(first).toBe(repeated)
+    const settled = await Promise.all([
+      first,
+      ...runs.slice(1).map((run) => workspace.finish(run.id)),
+    ])
+    expect(
+      settled.every(
+        (result) =>
+          result?.state === 'mixed' &&
+          result.undoableFileCount === 0 &&
+          Boolean(result.undoUnavailableReason?.includes('Another Session')),
+      ),
+    ).toBe(true)
+    expect(workspace.hasPendingFinalization({ kind: 'project', projectId: f.projectId })).toBe(
+      false,
+    )
+    await workspace.dispose()
+  })
 })

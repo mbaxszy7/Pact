@@ -15,11 +15,6 @@ export const MAX_PRODUCTION_FILE_LINES = 2500
  */
 export const LEGACY_FILE_LINE_RATCHET = Object.freeze({
   'apps/desktop/src/main/utility-process/client.ts': 3264,
-  'packages/persistence/src/side-chat-persistence.ts': 2878,
-  'packages/persistence/src/conversation-repository/handoff-source-queries.ts': 2857,
-  'packages/persistence/src/session-repository.ts': 2805,
-  'packages/persistence/src/conversation-repository/relay-decision-queries.ts': 2762,
-  'packages/persistence/src/conversation-repository/native-rebuild-queries.ts': 2738,
   'apps/desktop/src/utility/conversation/native-fork-worker.ts': 2640,
   'apps/desktop/src/renderer/src/components/project-file/WorkspaceChangesPanel.tsx': 2612,
 })

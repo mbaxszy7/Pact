@@ -2462,58 +2462,13 @@ describe('Claude Agent lifecycle', () => {
       }
     },
   )
-  it('retains an exited and drained query until its accepted file evidence is durable, then reports its generation once', async () => {
-    const recorded = Promise.withResolvers<void>()
-    let observationSignal: AbortSignal | undefined
-    const recordFileChange = vi.fn<
-      NonNullable<NonNullable<NonNullable<AgentRunInput['host']>['effects']>['recordFileChange']>
-    >((_change, signal) => {
-      observationSignal = signal
-      return recorded.promise
-    })
+  it('settles an exited and drained interrupted query once with its native generation', async () => {
     const generation = 'native-generation-7'
     const f = cancellationFixture(undefined, {
       nativeGeneration: generation,
-      host: {
-        effects: {
-          recordFileChange,
-        },
-      },
     })
-    let hookWork: Promise<unknown> | undefined
     try {
       await f.ready()
-      const hook = f.options().hooks!.PostToolUse![0]!.hooks[0]!
-      hookWork = hook(
-        {
-          hook_event_name: 'PostToolUse',
-          session_id: runInput().nativeSessionId,
-          transcript_path: '/project/native-transcript.jsonl',
-          cwd: runInput().cwd,
-          tool_name: 'Write',
-          tool_use_id: 'write-7',
-          tool_input: { file_path: '/project/a.txt', content: 'after\n' },
-          tool_response: {
-            filePath: '/project/a.txt',
-            type: 'update',
-            originalFile: 'before\n',
-            content: 'after\n',
-          },
-        },
-        'write-7',
-        { signal: f.options().abortController!.signal },
-      )
-      await vi.waitFor(() => expect(recordFileChange).toHaveBeenCalledOnce())
-      expect(recordFileChange).toHaveBeenCalledWith(
-        {
-          path: '/project/a.txt',
-          kind: 'modified',
-          before: 'before\n',
-          after: 'after\n',
-          operationId: 'write-7:0',
-        },
-        observationSignal,
-      )
       f.controller.abort()
       await f.outcome
       f.child.emit('close', 1, null)
@@ -2529,23 +2484,13 @@ describe('Claude Agent lifecycle', () => {
           user_message_uuid: runInput().runId,
         } as SDKMessage,
       })
-      await vi.waitFor(() => expect(f.readCount()).toBe(3))
-      expect(f.evidence).toHaveBeenCalledWith(
-        expect.objectContaining({ kind: 'ended', outcome: 'interrupted' }),
-      )
-      expect(f.adapter.diagnostics()).toEqual({ activeQueries: 1, activeSessions: 1 })
-      expect(f.adapter.hasActiveBackgroundWork(runInput().runId)).toBe(true)
-      expect(observationSignal?.aborted).toBe(false)
-      expect(
-        f.report.mock.calls.filter(([report]) => report.reason === 'native_observation_released'),
-      ).toHaveLength(0)
-      recorded.resolve()
-      await hookWork
       await vi.waitFor(() =>
         expect(f.adapter.diagnostics()).toEqual({ activeQueries: 0, activeSessions: 0 }),
       )
+      expect(f.evidence).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: 'ended', outcome: 'interrupted' }),
+      )
       expect(f.adapter.hasActiveBackgroundWork(runInput().runId)).toBe(false)
-      expect(observationSignal?.aborted).toBe(true)
       expect(f.report).toHaveBeenLastCalledWith({
         runId: runInput().runId,
         generation,
@@ -2558,8 +2503,6 @@ describe('Claude Agent lifecycle', () => {
         f.report.mock.calls.filter(([report]) => report.reason === 'native_observation_released'),
       ).toHaveLength(1)
     } finally {
-      recorded.resolve()
-      await hookWork
       await f.dispose()
     }
   })

@@ -36,12 +36,6 @@ import {
 } from '../claude-native-plan'
 import { mergeWorkflowInput, mergeWorkflowReview } from '../collaboration-answer'
 import { collaborationToolAllowed } from '../collaboration-prompt'
-import {
-  anchorNativeFileBeforeEdit,
-  claudeFileChanges,
-  nativeEffectsUncertain,
-  type NativeChanges,
-} from '../native-file-changes'
 import { isRequestUuid } from './permissions-and-settings'
 
 export interface ClaudePlanCaptureHost {
@@ -71,7 +65,6 @@ export interface ClaudePlanCaptureHost {
   readonly getProjectionFailure: () => AgentExecutionError | undefined
   readonly setProjectionFailure: (failure: AgentExecutionError) => void
   readonly failProjection: (error: unknown, deferForegroundFailure?: boolean) => void
-  readonly observeFiles: (evidence: NativeChanges) => Promise<void>
 }
 
 export interface ClaudeRetentionCallState {
@@ -658,20 +651,13 @@ export class ClaudePlanCaptureCoordinator {
 
   buildSdkHooks(): Partial<Record<HookEvent, HookCallbackMatcher[]>> {
     const {
-      input,
       workflow,
       nativePlanning,
       nativeRetention,
       readOnlyStage,
       peerServerName,
-      peerToolName,
-      titleToolName,
-      reviewToolName,
-      inputResultToolName,
       retentionToolName,
-      publishPlanToolName,
       resolvedSessionId,
-      observationSignal,
     } = this.host
 
     return {
@@ -680,20 +666,7 @@ export class ClaudePlanCaptureCoordinator {
           hooks: [
             async (hook) => {
               if (hook.hook_event_name !== 'PreToolUse') return {}
-              const anchorWriteOrEdit = async (): Promise<void> => {
-                if (hook.tool_name !== 'Write' && hook.tool_name !== 'Edit') return
-                const rawPath =
-                  hook.tool_input && typeof hook.tool_input === 'object'
-                    ? (Reflect.get(hook.tool_input, 'file_path') ??
-                      Reflect.get(hook.tool_input, 'path'))
-                    : undefined
-                if (typeof rawPath === 'string' && rawPath && rawPath.length <= 4096)
-                  await anchorNativeFileBeforeEdit(input, rawPath, observationSignal)
-              }
-              if (!workflow) {
-                await anchorWriteOrEdit()
-                return {}
-              }
+              if (!workflow) return {}
               if (nativePlanning && hook.tool_name === 'AskUserQuestion') {
                 this.invalidateTerminalPlanIntent()
                 if (!hook.agent_id && hook.session_id === resolvedSessionId)
@@ -726,10 +699,7 @@ export class ClaudePlanCaptureCoordinator {
                 (!readOnlyStage ||
                   nativePlanning ||
                   collaborationToolAllowed(hook.tool_name, peerServerName))
-              if (allowed) {
-                if (!nativePlanning) await anchorWriteOrEdit()
-                return {}
-              }
+              if (allowed) return {}
               return {
                 hookSpecificOutput: {
                   hookEventName: 'PreToolUse' as const,
@@ -754,38 +724,6 @@ export class ClaudePlanCaptureCoordinator {
               if (nativePlanning && ['Write', 'Edit', 'ExitPlanMode'].includes(hook.tool_name)) {
                 await this.observePlanHook(hook, 'success')
                 return {}
-              }
-              if (nativePlanning && ['AskUserQuestion', 'TodoWrite'].includes(hook.tool_name))
-                return {}
-              if (hook.tool_name === 'Write' || hook.tool_name === 'Edit') {
-                const evidence = claudeFileChanges(hook.tool_name, hook.tool_response, input.cwd)
-                evidence.changes = evidence.changes.map((change, index) => ({
-                  ...change,
-                  operationId: `${hook.tool_use_id}:${index}`,
-                }))
-                await this.host.observeFiles(evidence)
-              } else if (
-                hook.tool_name !== peerToolName &&
-                hook.tool_name !== titleToolName &&
-                hook.tool_name !== `mcp__${peerServerName}__read_collaboration_source` &&
-                hook.tool_name !== reviewToolName &&
-                hook.tool_name !== inputResultToolName &&
-                hook.tool_name !== retentionToolName &&
-                hook.tool_name !== publishPlanToolName &&
-                ![
-                  'Read',
-                  'Grep',
-                  'Glob',
-                  'WebSearch',
-                  'WebFetch',
-                  'AskUserQuestion',
-                  'TodoWrite',
-                ].includes(hook.tool_name)
-              ) {
-                nativeEffectsUncertain(
-                  input,
-                  'Native shell, MCP, skill or child-tool effects are not fully represented by file operation results.',
-                )
               }
               return {}
             },
@@ -816,32 +754,6 @@ export class ClaudePlanCaptureCoordinator {
                 await this.observePlanHook(hook, 'failure')
                 return {}
               }
-              if (
-                hook.hook_event_name !== 'PostToolUseFailure' ||
-                nativePlanning ||
-                !['Write', 'Edit'].includes(hook.tool_name)
-              )
-                return {}
-              const path =
-                hook.tool_input && typeof hook.tool_input === 'object'
-                  ? Reflect.get(hook.tool_input, 'file_path')
-                  : undefined
-              const knownPath = typeof path === 'string' && path.length > 0 && path.length <= 4096
-              const reason = 'A failed native file operation may have left a partial final version.'
-              await this.host.observeFiles({
-                changes: knownPath
-                  ? [
-                      {
-                        path,
-                        kind: 'modified',
-                        invalidateOnly: true,
-                        unavailableReason: reason,
-                      },
-                    ]
-                  : [],
-                uncertain: reason,
-                ...(!knownPath ? { invalidatesPriorEvidence: true } : {}),
-              })
               return {}
             },
           ],
@@ -854,10 +766,7 @@ export class ClaudePlanCaptureCoordinator {
    * Verifies terminal full-root plan retention or submission proof after query exit.
    * Returns whether terminal plan projection failed.
    */
-  async verifyTerminalPlanOnExit(
-    settledRoot: () => boolean,
-    initialRecordingFailed: boolean,
-  ): Promise<boolean> {
+  async verifyTerminalPlanOnExit(settledRoot: () => boolean): Promise<boolean> {
     const intent = this.terminalPlanIntent
     const eligible = (): boolean =>
       Boolean(
@@ -869,7 +778,7 @@ export class ClaudePlanCaptureCoordinator {
         (!this.inputResult || this.inputResult.outcome === 'explanation_only') &&
         settledRoot(),
       )
-    let terminalPlanProjectionFailed = initialRecordingFailed
+    let terminalPlanProjectionFailed = false
     const commitRetained = (candidate: CollaborationRetainedPlan): void => {
       const confirmed: CollaborationRetainedPlan = {
         ...candidate,

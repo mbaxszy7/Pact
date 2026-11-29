@@ -5,7 +5,6 @@ import {
   directoryFileOperationMessageSchema,
   MAX_DIRECTORY_REQUEST_BYTES,
   PROJECT_FILE_PREVIEW_TIMEOUT_MS,
-  WORKSPACE_OPERATION_TIMEOUT_MS,
   type DirectoryFileOperationInput,
   type DirectoryFileOperationResult,
 } from '@pact/contracts'
@@ -52,14 +51,11 @@ export class UtilityDirectoryFileClient {
         code: 'IO',
         message: 'The directory operation input is invalid.',
       })
-    const deadlineMs =
-      parsed.data.operation === 'preview'
-        ? Math.max(
-            0,
-            Math.min(PROJECT_FILE_PREVIEW_TIMEOUT_MS, parsed.data.deadlineAt - Date.now()),
-          )
-        : WORKSPACE_OPERATION_TIMEOUT_MS
-    if (parsed.data.operation === 'preview' && deadlineMs === 0)
+    const deadlineMs = Math.max(
+      0,
+      Math.min(PROJECT_FILE_PREVIEW_TIMEOUT_MS, parsed.data.deadlineAt - Date.now()),
+    )
+    if (deadlineMs === 0)
       return Promise.resolve({
         ok: false,
         code: 'CANCELLED',

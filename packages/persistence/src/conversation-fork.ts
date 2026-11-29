@@ -1477,6 +1477,8 @@ export function commitFork(
           id,
           runId: id,
           sessionId,
+          preCheckpointId: null,
+          postCheckpointId: null,
           undoUnavailableReason: 'Inherited history is read-only.',
           projectionPending: false,
         })

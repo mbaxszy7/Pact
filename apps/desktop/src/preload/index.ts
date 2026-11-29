@@ -589,6 +589,12 @@ const bridge: DesktopBridge = {
   readWorkspaceChanges: (input) => invoke(IPC_CHANNELS.workspaceChangesRead, input),
   readWorkspaceChangeFile: (input) => invoke(IPC_CHANNELS.workspaceChangeFileRead, input),
   undoWorkspaceChanges: (input) => invoke(IPC_CHANNELS.workspaceChangesUndo, input),
+  listSessionCheckpoints: (input) => invoke(IPC_CHANNELS.sessionCheckpointsList, input),
+  previewSessionCheckpointRestore: (input) =>
+    invoke(IPC_CHANNELS.sessionCheckpointRestorePreview, input),
+  restoreSessionCheckpoint: (input) => invoke(IPC_CHANNELS.sessionCheckpointRestore, input),
+  readSessionDiff: (input) => invoke(IPC_CHANNELS.sessionDiffRead, input),
+  readSessionDiffFile: (input) => invoke(IPC_CHANNELS.sessionDiffFileRead, input),
   onConversationChanged,
   getAppearanceSettings: () => invoke(IPC_CHANNELS.appearanceGet),
   updateAppearanceSettings: (input) => invoke(IPC_CHANNELS.appearanceUpdate, input),

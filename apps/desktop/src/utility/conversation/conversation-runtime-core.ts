@@ -17,6 +17,15 @@ import type {
   NormalizedAgentEvent,
   RpcResult,
   RuntimeAgentId,
+  SessionCheckpointRestoreInput,
+  SessionCheckpointRestorePreview,
+  SessionCheckpointRestorePreviewInput,
+  SessionCheckpointRestoreResult,
+  SessionCheckpointsList,
+  SessionCheckpointsListInput,
+  SessionDiffFileReadInput,
+  SessionDiffPage,
+  SessionDiffReadInput,
   SessionNotificationEvent,
   WorkspaceChangeFilePreview,
   WorkspaceChangeFileReadInput,
@@ -250,6 +259,19 @@ export class ConversationRuntimeCore {
       conversations,
       workspaceChanges,
       images,
+    })
+    workspaceChanges?.setArchiveBlockChecker((sessionId) =>
+      this.conversations.archives.blocksSession(sessionId),
+    )
+    workspaceChanges?.setOnChangeSetsUpdated((summaries) => {
+      for (const summary of summaries) {
+        if (!this.conversations.findRun(summary.runId)) continue
+        try {
+          this.publish(this.conversations.recordWorkspaceChanges(summary))
+        } catch {
+          /* Failed live publication remains projectionPending=true for startup recovery. */
+        }
+      }
     })
   }
 
@@ -1279,10 +1301,12 @@ export class ConversationRuntimeCore {
     void this.images?.releaseOwner(ownerKey).catch(() => undefined)
   }
 
-  readWorkspaceChanges(input: WorkspaceChangesReadInput): RpcResult<WorkspaceChangesPage> {
+  async readWorkspaceChanges(
+    input: WorkspaceChangesReadInput,
+  ): Promise<RpcResult<WorkspaceChangesPage>> {
     try {
       if (!this.workspaceChanges) throw new Error('Protected file changes are unavailable.')
-      return { ok: true, value: this.workspaceChanges.readPage(input) }
+      return { ok: true, value: await this.workspaceChanges.readPageAsync(input) }
     } catch (error) {
       return this.sendFailure(error)
     }
@@ -1309,22 +1333,11 @@ export class ConversationRuntimeCore {
       }
       const targetPathValue: unknown = Reflect.get(input, 'path')
       const targetPath = typeof targetPathValue === 'string' ? targetPathValue : undefined
-      const undoTarget: {
-        undo(
-          id: string,
-          projectBusy?: (projectId: string) => boolean,
-          path?: string,
-        ): ReturnType<WorkspaceChanges['undo']>
-      } = this.workspaceChanges
-      const summary = await (targetPath !== undefined
-        ? undoTarget.undo(
-            input.changeSetId,
-            (projectId) => this.gate.projectHasNativeWork(projectId),
-            targetPath,
-          )
-        : this.workspaceChanges.undo(input.changeSetId, (projectId) =>
-            this.gate.projectHasNativeWork(projectId),
-          ))
+      const summary = await this.workspaceChanges.undo(
+        input.changeSetId,
+        (projectId) => this.gate.projectHasNativeWork(projectId),
+        targetPath,
+      )
       const patch = this.conversations.recordWorkspaceChanges(summary)
       this.publish(patch)
       return { ok: true, value: patch }
@@ -1334,6 +1347,72 @@ export class ConversationRuntimeCore {
       if (run && summary?.state === 'recovery_required') {
         this.publish(this.conversations.recordWorkspaceChanges(summary))
       }
+      return this.sendFailure(error)
+    }
+  }
+
+  listSessionCheckpoints(input: SessionCheckpointsListInput): RpcResult<SessionCheckpointsList> {
+    try {
+      if (!this.workspaceChanges) throw new Error('Session Checkpoints are unavailable.')
+      return { ok: true, value: this.workspaceChanges.listCheckpoints(input) }
+    } catch (error) {
+      return this.sendFailure(error)
+    }
+  }
+
+  async previewSessionCheckpointRestore(
+    input: SessionCheckpointRestorePreviewInput,
+  ): Promise<RpcResult<SessionCheckpointRestorePreview>> {
+    try {
+      if (!this.workspaceChanges || this.disposed) {
+        throw new Error('Session Checkpoints are unavailable.')
+      }
+      return {
+        ok: true,
+        value: await this.workspaceChanges.previewCheckpointRestore(input, (projectId) =>
+          this.gate.projectHasNativeWork(projectId),
+        ),
+      }
+    } catch (error) {
+      return this.sendFailure(error)
+    }
+  }
+
+  async restoreSessionCheckpoint(
+    input: SessionCheckpointRestoreInput,
+  ): Promise<RpcResult<SessionCheckpointRestoreResult>> {
+    if (this.gate.nativeQuitSealed()) return this.quitPrepared()
+    try {
+      if (!this.workspaceChanges || this.disposed) {
+        throw new Error('Session Checkpoints are unavailable.')
+      }
+      return {
+        ok: true,
+        value: await this.workspaceChanges.restoreCheckpoint(input, (projectId) =>
+          this.gate.projectHasNativeWork(projectId),
+        ),
+      }
+    } catch (error) {
+      return this.sendFailure(error)
+    }
+  }
+
+  async readSessionDiff(input: SessionDiffReadInput): Promise<RpcResult<SessionDiffPage>> {
+    try {
+      if (!this.workspaceChanges) throw new Error('Session Diff is unavailable.')
+      return { ok: true, value: await this.workspaceChanges.readSessionDiff(input) }
+    } catch (error) {
+      return this.sendFailure(error)
+    }
+  }
+
+  async readSessionDiffFile(
+    input: SessionDiffFileReadInput,
+  ): Promise<RpcResult<WorkspaceChangeFilePreview>> {
+    try {
+      if (!this.workspaceChanges) throw new Error('Session Diff is unavailable.')
+      return { ok: true, value: await this.workspaceChanges.readSessionDiffFile(input) }
+    } catch (error) {
       return this.sendFailure(error)
     }
   }

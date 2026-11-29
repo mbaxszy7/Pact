@@ -249,13 +249,9 @@ export class ClaudeAgentAdapter implements AgentAdapter {
       ...sessions.map((session) => session.return(undefined)),
       ...this.runtime.backgroundDrains,
     ])
-    // Drain acknowledged file facts before releasing the native observation signal.
-    await Promise.allSettled(
-      [...this.runtime.backgroundRuns.values()].map(async (owner) => {
-        await Promise.allSettled(owner.recordings)
-        owner.observation.abort()
-      }),
-    )
+    for (const owner of this.runtime.backgroundRuns.values()) {
+      owner.observation.abort()
+    }
     this.runtime.activeControllers.clear()
     this.runtime.forkInitializing.clear()
     this.runtime.activeSessions.clear()

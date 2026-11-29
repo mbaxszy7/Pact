@@ -1,6 +1,6 @@
 import { expect } from '@playwright/test'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { mkdir, stat, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -189,14 +189,13 @@ test(
         expect(afterMonaco?.counters.every((row) => row.business.messages > 0)).toBe(true)
         const root = await stat(directory, { bigint: true })
         const input = {
-          operation: 'capture' as const,
+          operation: 'preview' as const,
           rootPath: directory,
           rootDevice: root.dev.toString(),
           rootInode: root.ino.toString(),
           directories: [],
           name: 'fixture.json',
-          auxiliaryPath: join(fixture.directory, 'captured.json'),
-          maximumBytes: 1024,
+          deadlineAt: Date.now() + 5_000,
         }
         const actual = await app.evaluate(
           async (_electron, args) => {
@@ -259,8 +258,8 @@ test(
           existed: true,
           hash: expectedHash,
           bytes: Buffer.byteLength(text),
+          preview: { content: text },
         })
-        expect(await readFile(input.auxiliaryPath, 'utf8')).toBe(text)
         expect(actual.traffic).toMatchObject({
           complete: true,
           activeTransports: 0,

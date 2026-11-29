@@ -778,9 +778,7 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
           reason: 'The native executor connection closed without a matching terminal receipt.',
         })
       background.release?.()
-      void Promise.allSettled(background.recordings).then(() =>
-        this.runtime.settleNativeBackground(background),
-      )
+      this.runtime.settleNativeBackground(background)
     }
   }
 

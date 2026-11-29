@@ -47,8 +47,6 @@ export interface AgyTurnBackgroundObserverHost {
   readonly isRootTerminal: () => boolean
   readonly hasVerifiedRootOutcome?: (() => boolean) | undefined
   readonly ensureCompactEndedCommitted?: (() => boolean) | undefined
-  readonly awaitRecordings?: (() => Promise<void>) | undefined
-  readonly hasPendingRecordings?: (() => boolean) | undefined
   readonly detachBeforeTerminalReport?: (() => void) | undefined
   readonly reportSettled: () => void
   readonly reportUnknown: (reason: string) => void
@@ -134,16 +132,7 @@ export class AgyTurnBackgroundObserver {
   }
 
   hasPendingWork(): boolean {
-    return (
-      this.postCutoffBgQueuedCount > 0 ||
-      this.pendingPreTerminalEntries.length > 0 ||
-      Boolean(this.host.hasPendingRecordings?.())
-    )
-  }
-
-  onRecordingsSettled(): void {
-    const activeRun = this.host.getActiveRun()
-    if (activeRun) this.maybeFinishRetainedBackground(activeRun)
+    return this.postCutoffBgQueuedCount > 0 || this.pendingPreTerminalEntries.length > 0
   }
 
   flushPreTerminalEntries(): void {
@@ -317,14 +306,12 @@ export class AgyTurnBackgroundObserver {
         if (
           activeRun.activeBackgroundTasks.size === 0 &&
           !activeRun.backgroundUnconfirmed &&
-          !this.host.hasPendingRecordings?.() &&
           this.host.canSettleEffects()
         ) {
           this.host.reportSettled()
         } else if (
           activeRun.activeBackgroundTasks.size > 0 ||
           activeRun.backgroundUnconfirmed ||
-          this.host.hasPendingRecordings?.() ||
           !this.host.canSettleEffects()
         ) {
           this.host.reportUnknown(
@@ -343,11 +330,7 @@ export class AgyTurnBackgroundObserver {
       finalize()
       return
     }
-    const waitTasks: Promise<unknown>[] = [this.postCutoffBackgroundTail]
-    if (this.host.awaitRecordings) {
-      waitTasks.push(this.host.awaitRecordings().catch(() => undefined))
-    }
-    void Promise.allSettled(waitTasks).finally(finalize)
+    void this.postCutoffBackgroundTail.finally(finalize)
   }
 
   /**

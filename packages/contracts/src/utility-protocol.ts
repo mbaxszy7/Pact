@@ -337,10 +337,28 @@ import {
   type WorkspaceArchiveReceipt,
 } from './workspace-archive.js'
 import {
+  sessionCheckpointRestoreInputSchema,
+  sessionCheckpointRestorePreviewInputSchema,
+  sessionCheckpointRestorePreviewSchema,
+  sessionCheckpointRestoreResultSchema,
+  sessionCheckpointsListInputSchema,
+  sessionCheckpointsListSchema,
+  sessionDiffFileReadInputSchema,
+  sessionDiffPageSchema,
+  sessionDiffReadInputSchema,
   workspaceChangeFileReadInputSchema,
   workspaceChangesReadInputSchema,
   workspaceChangesPageSchema,
   workspaceChangesUndoInputSchema,
+  type SessionCheckpointRestoreInput,
+  type SessionCheckpointRestorePreview,
+  type SessionCheckpointRestorePreviewInput,
+  type SessionCheckpointRestoreResult,
+  type SessionCheckpointsList,
+  type SessionCheckpointsListInput,
+  type SessionDiffFileReadInput,
+  type SessionDiffPage,
+  type SessionDiffReadInput,
   type WorkspaceChangeFileReadInput,
   type WorkspaceChangesReadInput,
   type WorkspaceChangesPage,
@@ -847,6 +865,31 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     input: workspaceChangesUndoInputSchema,
   }),
   z.strictObject({
+    type: z.literal('session-checkpoints.list.request'),
+    requestId: z.string().uuid(),
+    input: sessionCheckpointsListInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('session-checkpoints.preview-restore.request'),
+    requestId: z.string().uuid(),
+    input: sessionCheckpointRestorePreviewInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('session-checkpoints.restore.request'),
+    requestId: z.string().uuid(),
+    input: sessionCheckpointRestoreInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('session-diff.read.request'),
+    requestId: z.string().uuid(),
+    input: sessionDiffReadInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('session-diff.file-read.request'),
+    requestId: z.string().uuid(),
+    input: sessionDiffFileReadInputSchema,
+  }),
+  z.strictObject({
     type: z.literal('side-chat.create.request'),
     requestId: z.string().uuid(),
     input: createSideChatInputSchema,
@@ -1219,6 +1262,26 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
     result: rpcResultSchema(workspaceChangeFilePreviewSchema),
   }),
   z.strictObject({
+    type: z.literal('session-checkpoints.list.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(sessionCheckpointsListSchema),
+  }),
+  z.strictObject({
+    type: z.literal('session-checkpoints.preview-restore.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(sessionCheckpointRestorePreviewSchema),
+  }),
+  z.strictObject({
+    type: z.literal('session-checkpoints.restore.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(sessionCheckpointRestoreResultSchema),
+  }),
+  z.strictObject({
+    type: z.literal('session-diff.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(sessionDiffPageSchema),
+  }),
+  z.strictObject({
     type: z.literal('side-chat.create.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(createSideChatReceiptSchema),
@@ -1558,6 +1621,19 @@ export interface DesktopBridge {
     input: WorkspaceChangeFileReadInput,
   ): Promise<RpcResult<WorkspaceChangeFilePreview>>
   undoWorkspaceChanges(input: WorkspaceChangesUndoInput): Promise<RpcResult<ConversationPatch>>
+  listSessionCheckpoints?(
+    input: SessionCheckpointsListInput,
+  ): Promise<RpcResult<SessionCheckpointsList>>
+  previewSessionCheckpointRestore?(
+    input: SessionCheckpointRestorePreviewInput,
+  ): Promise<RpcResult<SessionCheckpointRestorePreview>>
+  restoreSessionCheckpoint?(
+    input: SessionCheckpointRestoreInput,
+  ): Promise<RpcResult<SessionCheckpointRestoreResult>>
+  readSessionDiff?(input: SessionDiffReadInput): Promise<RpcResult<SessionDiffPage>>
+  readSessionDiffFile?(
+    input: SessionDiffFileReadInput,
+  ): Promise<RpcResult<WorkspaceChangeFilePreview>>
   getAppearanceSettings(): Promise<RpcResult<AppearanceSnapshot>>
   updateAppearanceSettings(input: AppearanceSettingsUpdate): Promise<RpcResult<AppearanceSnapshot>>
   resetAppearanceSettings(input: AppearanceSettingsReset): Promise<RpcResult<AppearanceSnapshot>>

@@ -29,6 +29,7 @@ import {
 import type { HandoffSourceRef } from './conversation-repository.js'
 
 import { appendAgentEvent } from './agent-event-journal.js'
+import { NON_GIT_RECORDING_UNAVAILABLE_REASON } from './conversation-repository/collaboration-stage-queries.js'
 import {
   configureDecisionFixtureCredential,
   decisionHttpOwnerFixture,
@@ -346,32 +347,36 @@ function recordCodeChange(
     projectId: f.projectId,
     agentId: run.agentId,
     root: '/fixture',
-    rootDevice: '1',
-    rootInode: '2',
-    stagingRoot: '/private-fixture',
+    preCheckpointId: null,
+    preTreeOid: hash('pre-tree'),
   })
   const beforeVer = { hash: hash('before'), bytes: 6, mode: 0o644 }
   const afterVer = { hash: hash(after), bytes: Buffer.byteLength(after), mode: 0o644 }
-  ws.recordBlob(beforeVer.hash, beforeVer.bytes)
-  ws.recordBlob(afterVer.hash, afterVer.bytes)
-  ws.recordFiles(runId, [
-    {
-      path,
-      previousPath: null,
-      kind: 'modified',
-      before: beforeVer,
-      after: afterVer,
-      beforeAvailable: true,
-      afterAvailable: true,
-      modeKnown: false,
-      undoStrategy: 'three_way',
-      additions: 1,
-      deletions: 1,
-      hidden: false,
-      reason: null,
-    },
-  ])
-  f.repo.recordWorkspaceChanges(ws.finalize(runId))
+  const summary = ws.settle({
+    id: runId,
+    postCheckpointId: null,
+    postTreeOid: hash('post-tree'),
+    files: [
+      {
+        path,
+        previousPath: null,
+        kind: 'modified',
+        before: beforeVer,
+        after: afterVer,
+        beforeBlobOid: beforeVer.hash,
+        afterBlobOid: afterVer.hash,
+        beforeAvailable: true,
+        afterAvailable: true,
+        modeKnown: true,
+        undoStrategy: 'three_way',
+        additions: 1,
+        deletions: 1,
+        hidden: false,
+        reason: null,
+      },
+    ],
+  })
+  f.repo.recordWorkspaceChanges(summary)
 }
 
 function readDocument(
@@ -4714,5 +4719,83 @@ describe('Open-mode plan publish intent, recovery, failure matrix, legacy repair
       pauseReason: 'stopped',
       review: { runId: reviewRun.id, verdict: 'changes_requested' },
     })
+  })
+
+  it('preserves non-Git Fix issues code-fix lineage across Retry while excluding Update plan Retry and Git capacity-full fallback', async () => {
+    const nonGitReason = NON_GIT_RECORDING_UNAVAILABLE_REASON
+
+    // Case 1: code_review changes_requested -> Fix issues fails -> Retry succeeds in non-Git repo -> sets unreviewedCodeActor.
+    const fCode = await fixture(':memory:', undefined, { primary: 'codex', split: true })
+    fCode.finish(fCode.first.run.id, { plan: '# Plan\nStep 1' })
+    fCode.finish(advance(fCode).id, { verdict: 'accepted' })
+    const impl = advance(fCode, 'execute')
+    fCode.repo.recordWorkspaceRecordingUnavailable(impl.id, nonGitReason)
+    fCode.finish(impl.id, { answer: 'Implemented in non-Git directory.' })
+    const codeReview = advance(fCode, 'review_code')
+    fCode.finish(codeReview.id, { verdict: 'changes_requested', answer: 'Please fix bug.' })
+
+    const fixRun = advance(fCode, 'fix')
+    fCode.repo.failRun(
+      fixRun.id,
+      'protocol_error',
+      'Transient disconnect during Fix issues.',
+      false,
+    )
+    fCode.repo.finishCollaboration(fixRun.id, false, 'Transient disconnect during Fix issues.')
+
+    const retriedFix = advance(fCode, 'retry')
+    fCode.repo.recordWorkspaceRecordingUnavailable(retriedFix.id, nonGitReason)
+    fCode.finish(retriedFix.id, { answer: 'Fixed issues after retry.' })
+    expect(fCode.repo.collaboration(fCode.sessionId)).toMatchObject({
+      openMode: true,
+      unreviewedCodeActor: retriedFix.agentId,
+    })
+
+    // Case 2: plan_review changes_requested -> Update plan fails -> Retry succeeds in non-Git repo -> MUST NOT set unreviewedCodeActor.
+    const fPlan = await fixture(':memory:', undefined, { primary: 'codex', split: true })
+    fPlan.finish(fPlan.first.run.id, { plan: '# Plan v1\nStep 1' })
+    fPlan.finish(advance(fPlan).id, { verdict: 'accepted' })
+    const implPlan = advance(fPlan, 'execute')
+    fPlan.repo.recordWorkspaceRecordingUnavailable(implPlan.id, nonGitReason)
+    fPlan.finish(implPlan.id, { answer: 'Implemented.' })
+    fPlan.finish(advance(fPlan, 'review_code').id, { verdict: 'accepted' })
+
+    fPlan.receive(fPlan.input('Draft a new plan in Open Mode.'))
+    const planDraftRun = fPlan.materialize().run
+    fPlan.finish(planDraftRun.id, { plan: '# Plan v2\nRevise flow', answer: 'Drafted v2.' })
+    const planRev = advance(fPlan, 'review_plan')
+    fPlan.finish(planRev.id, { verdict: 'changes_requested', answer: 'Tighten step 2.' })
+
+    const updatePlanRun = advance(fPlan, 'fix')
+    fPlan.repo.failRun(
+      updatePlanRun.id,
+      'protocol_error',
+      'Transient disconnect on Update plan.',
+      false,
+    )
+    fPlan.repo.finishCollaboration(updatePlanRun.id, false, 'Transient disconnect on Update plan.')
+
+    const retriedUpdatePlan = advance(fPlan, 'retry')
+    fPlan.repo.recordWorkspaceRecordingUnavailable(retriedUpdatePlan.id, nonGitReason)
+    fPlan.finish(retriedUpdatePlan.id, {
+      plan: '# Plan v3\nTightened step 2',
+      answer: 'Updated plan.',
+    })
+    expect(fPlan.repo.collaboration(fPlan.sessionId)?.unreviewedCodeActor).toBeUndefined()
+    expect(fPlan.repo.collaboration(fPlan.sessionId)?.unreviewedPlanActor).toBe(
+      retriedUpdatePlan.agentId,
+    )
+
+    // Case 3: Git recording-slot-full unavailable reason on a text-only implement turn MUST NOT fabricate unreviewedCodeActor.
+    const fSlots = await fixture(':memory:', undefined, { primary: 'codex', split: true })
+    fSlots.finish(fSlots.first.run.id, { plan: '# Plan\nStep 1' })
+    fSlots.finish(advance(fSlots).id, { verdict: 'accepted' })
+    const implSlots = advance(fSlots, 'execute')
+    fSlots.repo.recordWorkspaceRecordingUnavailable(
+      implSlots.id,
+      'File change recording is unavailable because its bounded recording slots are occupied. The native Agent can continue; these edits cannot be undone in Pact.',
+    )
+    fSlots.finish(implSlots.id, { answer: 'Text-only response without file edits.' })
+    expect(fSlots.repo.collaboration(fSlots.sessionId)?.unreviewedCodeActor).toBeUndefined()
   })
 })

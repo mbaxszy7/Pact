@@ -770,4 +770,168 @@ describe('complete migration compatibility through PactDatabase.open', () => {
       upgraded.close()
     }
   })
+
+  it('upgrades a populated 0107 database cleanly to 0108 under foreign_keys=ON by retiring legacy workspace blob/intent tables', async () => {
+    const { filePath } = await fixture()
+    historical(filePath, 108)
+    const now = '2026-11-29T00:00:00.000Z'
+    const projectId = randomUUID()
+    const sessionId = randomUUID()
+    const runId = randomUUID()
+    const workflowRunId = randomUUID()
+    const unappliedWorkflowRunId = randomUUID()
+    const taskId = randomUUID()
+    const msgId = randomUUID()
+    const workflowMsgId = randomUUID()
+    const unappliedMsgId = randomUUID()
+    const blobHash = 'a'.repeat(64)
+    const raw = new Database(filePath)
+    try {
+      raw.pragma('foreign_keys = ON')
+      raw.transaction(() => {
+        raw
+          .prepare(
+            'INSERT INTO projects (id, name, directory_path, kind, created_at) VALUES (?, ?, ?, ?, ?)',
+          )
+          .run(projectId, 'Legacy', '/legacy-git', 'git', now)
+        raw
+          .prepare(
+            "INSERT INTO sessions (id, project_id, title, status, settings_revision, created_at, updated_at) VALUES (?, ?, 'Legacy', 'idle', 1, ?, ?)",
+          )
+          .run(sessionId, projectId, now, now)
+        raw
+          .prepare(
+            "INSERT INTO agent_runs (id, session_id, user_message_id, agent_id, status, attempt_count, settings_revision, workspace_changes_json, created_at, updated_at) VALUES (?, ?, ?, 'codex', 'completed', 1, 1, '{\"stale\":true}', ?, ?)",
+          )
+          .run(runId, sessionId, msgId, now, now)
+        raw
+          .prepare(
+            "INSERT INTO agent_runs (id, session_id, user_message_id, agent_id, status, attempt_count, settings_revision, created_at, updated_at) VALUES (?, ?, ?, 'codex', 'completed', 1, 1, ?, ?)",
+          )
+          .run(workflowRunId, sessionId, workflowMsgId, now, now)
+        raw
+          .prepare(
+            "INSERT INTO agent_runs (id, session_id, user_message_id, agent_id, status, attempt_count, settings_revision, created_at, updated_at) VALUES (?, ?, ?, 'codex', 'failed', 1, 1, ?, ?)",
+          )
+          .run(unappliedWorkflowRunId, sessionId, unappliedMsgId, now, now)
+        raw
+          .prepare(
+            "INSERT INTO collaboration_tasks (id, session_id, state_json, active, updated_at) VALUES (?, ?, '{}', 1, ?)",
+          )
+          .run(taskId, sessionId, now)
+        raw
+          .prepare(
+            "INSERT INTO workflow_turns (run_id, task_id, stage, actor, input_sequence, task_revision, authorization_json, state_json, applied, created_at) VALUES (?, ?, 'implement', 'codex', 1, 1, '{}', '{}', 1, ?)",
+          )
+          .run(workflowRunId, taskId, now)
+        raw
+          .prepare(
+            "INSERT INTO workflow_turns (run_id, task_id, stage, actor, input_sequence, task_revision, authorization_json, state_json, applied, created_at) VALUES (?, ?, 'collaborate', 'codex', 2, 2, '{}', '{}', 0, ?)",
+          )
+          .run(unappliedWorkflowRunId, taskId, now)
+        raw
+          .prepare('INSERT INTO workspace_blobs (hash, bytes, created_at) VALUES (?, ?, ?)')
+          .run(blobHash, 12, now)
+        raw
+          .prepare(
+            "INSERT INTO workspace_change_sets (id, run_id, session_id, project_id, agent_id, root, root_device, root_inode, staging_root, state, created_at) VALUES (?, ?, ?, ?, 'codex', '/legacy-git', '1', '2', '/staging', 'ready', ?)",
+          )
+          .run(runId, runId, sessionId, projectId, now)
+        raw
+          .prepare(
+            "INSERT INTO workspace_change_sets (id, run_id, session_id, project_id, agent_id, root, root_device, root_inode, staging_root, state, file_count, created_at) VALUES (?, ?, ?, ?, 'codex', '/legacy-git', '1', '2', '/staging', 'ready', 1, ?)",
+          )
+          .run(workflowRunId, workflowRunId, sessionId, projectId, now)
+        raw
+          .prepare(
+            "INSERT INTO workspace_change_sets (id, run_id, session_id, project_id, agent_id, root, root_device, root_inode, staging_root, state, file_count, created_at) VALUES (?, ?, ?, ?, 'codex', '/legacy-git', '1', '2', '/staging', 'ready', 1, ?)",
+          )
+          .run(unappliedWorkflowRunId, unappliedWorkflowRunId, sessionId, projectId, now)
+        raw
+          .prepare(
+            "INSERT INTO workspace_file_changes (change_set_id, path, kind, before_hash, before_bytes, before_mode, after_hash, after_bytes, after_mode, hidden) VALUES (?, 'a.ts', 'modified', ?, 12, 420, ?, 12, 420, 0)",
+          )
+          .run(runId, blobHash, blobHash)
+        raw
+          .prepare(
+            "INSERT INTO workspace_file_changes (change_set_id, path, kind, before_hash, before_bytes, before_mode, after_hash, after_bytes, after_mode, hidden) VALUES (?, 'impl.ts', 'modified', ?, 12, 420, ?, 12, 420, 0)",
+          )
+          .run(workflowRunId, blobHash, blobHash)
+        raw
+          .prepare(
+            "INSERT INTO workspace_file_changes (change_set_id, path, kind, before_hash, before_bytes, before_mode, after_hash, after_bytes, after_mode, hidden) VALUES (?, 'unapplied.ts', 'modified', ?, 12, 420, ?, 12, 420, 0)",
+          )
+          .run(unappliedWorkflowRunId, blobHash, blobHash)
+        raw
+          .prepare(
+            "INSERT INTO workspace_change_intents (id, change_set_id, kind, payload_json, payload_bytes, created_at, updated_at) VALUES (?, ?, 'undo', '{}', 2, ?, ?)",
+          )
+          .run(randomUUID(), runId, now, now)
+        raw
+          .prepare(
+            "INSERT INTO workspace_change_intents (id, change_set_id, kind, status, payload_json, payload_bytes, created_at, updated_at, reconciled_at) VALUES (?, ?, 'undo', 'applied', '{}', 2, ?, ?, ?)",
+          )
+          .run(randomUUID(), runId, now, now, now)
+        raw
+          .prepare(
+            "INSERT OR REPLACE INTO pact_schema_meta (key, value) VALUES ('workspace_storage_bytes', '14')",
+          )
+          .run()
+      })()
+    } finally {
+      raw.close()
+    }
+
+    const upgraded = await PactDatabase.open({ filePath, migrationsFolder: folder })
+    try {
+      const legacyTables = upgraded.drizzle.all<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('workspace_blobs', 'workspace_change_intents')",
+      )
+      expect(legacyTables).toEqual([])
+      const newTables = upgraded.drizzle.all<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('session_checkpoints', 'workspace_change_sets', 'workspace_file_changes', 'workspace_restore_ops') ORDER BY name",
+      )
+      expect(newTables.map((t) => t.name)).toEqual([
+        'session_checkpoints',
+        'workspace_change_sets',
+        'workspace_file_changes',
+        'workspace_restore_ops',
+      ])
+      const migratedOps = upgraded.drizzle.all<{ status: string; root: string }>(
+        'SELECT status, root FROM workspace_restore_ops',
+      )
+      expect(migratedOps).toEqual([{ status: 'recovery_required', root: '/legacy-git' }])
+      expect(upgraded.workspaceChangesRepository.hasRecoveryForRoot('/legacy-git')).toBe(true)
+      const runRow = upgraded.drizzle.get<{
+        workspace_changes_json: string | null
+        workspace_recording_unavailable_reason: string | null
+      }>(
+        `SELECT workspace_changes_json, workspace_recording_unavailable_reason FROM agent_runs WHERE id = '${runId}'`,
+      )
+      expect(runRow?.workspace_changes_json).toBeNull()
+      expect(runRow?.workspace_recording_unavailable_reason).toBeNull()
+      const workflowRunRow = upgraded.drizzle.get<{
+        workspace_recording_unavailable_reason: string | null
+      }>(
+        `SELECT workspace_recording_unavailable_reason FROM agent_runs WHERE id = '${workflowRunId}'`,
+      )
+      expect(workflowRunRow?.workspace_recording_unavailable_reason).toBe(
+        'Recorded before upgrading to Git Checkpoints.',
+      )
+      const unappliedWorkflowRunRow = upgraded.drizzle.get<{
+        workspace_recording_unavailable_reason: string | null
+      }>(
+        `SELECT workspace_recording_unavailable_reason FROM agent_runs WHERE id = '${unappliedWorkflowRunId}'`,
+      )
+      expect(unappliedWorkflowRunRow?.workspace_recording_unavailable_reason).toBe(
+        'Recorded before upgrading to Git Checkpoints.',
+      )
+      const storageMeta = upgraded.drizzle.get<{ value: string }>(
+        "SELECT value FROM pact_schema_meta WHERE key = 'workspace_storage_bytes'",
+      )
+      expect(storageMeta).toBeUndefined()
+    } finally {
+      upgraded.close()
+    }
+  })
 })

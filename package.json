@@ -10,6 +10,7 @@
     "bench:catalog": "vitest bench --mode benchmark --run packages/persistence/src/session-repository.test.ts -t CatalogBenchmark --reporter=verbose",
     "build": "pnpm -r --if-present build",
     "check": "pnpm docs:check && pnpm arch:check && pnpm format:check && pnpm lint && pnpm db:check && pnpm typecheck && pnpm test",
+    "codex:protocol-drift": "node scripts/check-codex-protocol-drift.mjs",
     "db:check": "pnpm --filter @pact/persistence db:check",
     "db:generate": "pnpm --filter @pact/persistence db:generate",
     "db:migrate:dev": "pnpm --filter @pact/persistence db:migrate:dev",

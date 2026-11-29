@@ -17,7 +17,11 @@ import type { DiagnosticEvent } from '@pact/contracts/diagnostics'
 import { DefaultSessionSettingsRepository } from '@pact/persistence'
 
 import { recordDiagnostic } from '../../diagnostics/utility-log'
-import { runClaudeInfoProbe, runCodexInfoProbe } from '../native-info-probe'
+import {
+  CODEX_NON_STREAMING_OPT_OUT_NOTIFICATIONS,
+  runClaudeInfoProbe,
+  runCodexInfoProbe,
+} from '../native-info-probe'
 import { OwnedProcessGroup, OwnedProcessIdentityError } from '../owned-process-group'
 import {
   AgyProbeError,
@@ -1216,7 +1220,12 @@ export class DefaultSessionSettings {
       timeoutMessage: 'Model catalog timed out.',
       maxFrameBytes: MAX_CODEX_MESSAGE_BYTES,
       maxTotalBytes: 2 * MAX_CODEX_MESSAGE_BYTES,
-      initializeParams: { clientInfo: { name: 'pact', title: 'Pact', version: '0.0.0' } },
+      initializeParams: {
+        clientInfo: { name: 'pact', title: 'Pact', version: '0.0.0' },
+        capabilities: {
+          optOutNotificationMethods: [...CODEX_NON_STREAMING_OPT_OUT_NOTIFICATIONS],
+        },
+      },
       ownProbe: (probeSignal, onCloseInput) => this.ownProbe(probeSignal, onCloseInput),
       inspect: async (transport) => {
         const collected: CodexModel[] = []

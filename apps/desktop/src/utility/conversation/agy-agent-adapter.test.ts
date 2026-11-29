@@ -1,6 +1,7 @@
-import Database from 'better-sqlite3'
 /* oxlint-disable typescript/no-unsafe-type-assertion, no-await-in-loop -- ACP protocol harness models stdio streams, JSON-RPC frames, and sequential stream-step assertions directly. */
-import { execFile, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import type { ChildProcessWithoutNullStreams } from 'node:child_process'
+
+import Database from 'better-sqlite3'
 import { createHash, randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
@@ -8,7 +9,6 @@ import { connect as netConnect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
-import { promisify } from 'node:util'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import {
@@ -38,8 +38,6 @@ import {
 import { PactDatabase } from '@pact/persistence'
 
 import * as utilityLog from '../../diagnostics/utility-log.js'
-import { runDirectoryWorker } from '../workspace-changes/directory-worker.test-support.js'
-import { WorkspaceChanges } from '../workspace-changes/workspace-changes.js'
 import { AGY_SESSION_LIFECYCLE_RPC_TIMEOUT_MS, AgyAcpConnectionPool } from './agy-acp-connection.js'
 import {
   AgyAgentAdapter,
@@ -2016,25 +2014,13 @@ describe('AgyAgentAdapter B5 Elicitation, S5 Title/Peer MCP, B8 Steer & Backgrou
       }
     })
 
-    const recordedChanges: unknown[] = []
     const adapter = new AgyAgentAdapter({
       appDataDir,
       processFactory: () => harness,
     })
 
     const events = await collectEvents(
-      adapter.run(
-        makeBaseRunInput(cwd, {
-          host: {
-            effects: {
-              recordFileChange: async (change) => {
-                recordedChanges.push(change)
-              },
-            },
-          },
-        }),
-        new AbortController().signal,
-      ),
+      adapter.run(makeBaseRunInput(cwd), new AbortController().signal),
     )
 
     expect(events.some((ev) => ev.type === 'tool.completed' && ev.toolName === 'edit_file')).toBe(
@@ -2045,15 +2031,6 @@ describe('AgyAgentAdapter B5 Elicitation, S5 Title/Peer MCP, B8 Steer & Backgrou
         (ev) => ev.type === 'text.completed' && ev.text === 'Updated coalesced.ts cleanly.',
       ),
     ).toBe(true)
-    expect(recordedChanges).toEqual([
-      {
-        path: 'coalesced.ts',
-        kind: 'modified',
-        before: 'export const v = 1\n',
-        after: 'export const v = 2\n',
-        operationId: 'tc-coalesced-1:0',
-      },
-    ])
 
     await adapter.dispose()
   })
@@ -18760,11 +18737,6 @@ describe('AgyAgentAdapter Wave-3 converged Run & Open-mode regressions', () => {
               collaborationAuthorization: authorization,
             },
             host: {
-              effects: {
-                recordFileChange: async () => {
-                  await new Promise((r) => setTimeout(r, 25))
-                },
-              },
               workflow: {
                 recordOpenPlanFinalIntent: (intent) => {
                   if (failFirstIntentPersist) {
@@ -21877,214 +21849,7 @@ describe('AgyAgentAdapter Wave-6 audit regressions', () => {
     }
   })
 
-  it('prevents conflicted write_file Overwrite updates or cross-Brain moves from creating undoable WorkspaceChanges entries', async () => {
-    const root = await realpath(await mkdtemp(join(tmpdir(), 'pact-agy-ws-conflict-')))
-    const cwd = join(root, 'workspace')
-    const storageRoot = join(root, 'storage')
-    const appDataDir = join(root, 'gemini', 'antigravity-cli')
-    const filePath = join(root, 'pact.sqlite')
-    const migrationsFolder = resolve(
-      import.meta.dirname,
-      '../../../../../packages/persistence/drizzle',
-    )
-    const nativeSessionId = randomUUID()
-    const existingFile = join(cwd, 'existing.mjs')
-    const movedFile = join(cwd, 'cross-moved.mjs')
-    const brainPlan = join(appDataDir, 'brain', nativeSessionId, 'implementation_plan.md')
-    await Promise.all([
-      mkdir(cwd, { recursive: true }),
-      mkdir(storageRoot, { recursive: true }),
-      mkdir(join(appDataDir, 'brain', nativeSessionId), { recursive: true }),
-    ])
-    await promisify(execFile)('git', ['init', '--quiet', cwd])
-    await writeFile(existingFile, 'export const v = 1\n', 'utf8')
-    await writeFile(movedFile, 'export const moved = 1\n', 'utf8')
-
-    const db = await PactDatabase.open({ filePath, migrationsFolder })
-    const projectId = randomUUID()
-    const sessionId = randomUUID()
-    const createdAt = new Date().toISOString()
-    db.projectCatalogRepository.add({
-      id: projectId,
-      name: 'Workspace',
-      kind: 'git',
-      directoryPath: cwd,
-      createdAt,
-    })
-    db.sessionRepository.create(
-      { id: sessionId, projectId, title: 'Conflict test', createdAt },
-      {
-        primaryAgentId: 'agy',
-        secondaryAgentId: 'codex',
-        agents: {
-          claude: { model: null, effort: null },
-          codex: { model: null, effort: null },
-          agy: { model: null, effort: null },
-        },
-        maxDiscussionRounds: 6,
-        maxReviewCycles: 3,
-        maxRepairAttempts: 3,
-      },
-    )
-    const run = db.conversationRepository.beginRun({
-      sessionId,
-      clientMessageId: randomUUID(),
-      content: 'Edit workspace files',
-      expectedCommentsRevision: 0,
-      commentIds: [],
-      agentId: 'agy',
-      settingsRevision: 1,
-      model: null,
-      effort: null,
-    }).run
-
-    const wsChanges = new WorkspaceChanges(
-      db.workspaceChangesRepository,
-      db.sessionRepository,
-      db.projectCatalogRepository,
-      storageRoot,
-      runDirectoryWorker,
-      filePath,
-    )
-    await wsChanges.initialize()
-    const runAbort = new AbortController()
-    await wsChanges.start(run, runAbort.signal)
-
-    const harness = createAcpHarness()
-    harness.onClientFrame((frame) => {
-      if (frame.method === 'initialize') {
-        harness.sendToClient({ jsonrpc: '2.0', id: frame.id, result: { protocolVersion: 1 } })
-      } else if (frame.method === 'session/new') {
-        harness.sendToClient({
-          jsonrpc: '2.0',
-          id: frame.id,
-          result: defaultSessionNewResult(nativeSessionId),
-        })
-      } else if (
-        frame.method === 'session/set_mode' ||
-        frame.method === 'session/set_model' ||
-        frame.method === 'session/set_config_option'
-      ) {
-        harness.sendToClient({
-          jsonrpc: '2.0',
-          id: frame.id,
-          result: {
-            configOptions: [
-              { id: 'model', currentValue: 'gemini-4-carbon' },
-              { id: 'thought_level', currentValue: 'high' },
-            ],
-          },
-        })
-      } else if (frame.method === 'session/prompt') {
-        // Conflicted write_file: Overwrite flips false -> true across updates without oldText!
-        harness.sendToClient({
-          jsonrpc: '2.0',
-          method: 'session/update',
-          params: {
-            sessionId: nativeSessionId,
-            update: {
-              sessionUpdate: 'tool_call',
-              toolCallId: 'tc-conflict-write',
-              name: 'write_file',
-              status: 'pending',
-              args: { Path: existingFile, Overwrite: false },
-            },
-          },
-        })
-        harness.sendToClient({
-          jsonrpc: '2.0',
-          method: 'session/update',
-          params: {
-            sessionId: nativeSessionId,
-            update: {
-              sessionUpdate: 'tool_call_update',
-              toolCallId: 'tc-conflict-write',
-              name: 'write_file',
-              status: 'completed',
-              args: { Path: existingFile, Overwrite: true },
-              content: [{ type: 'diff', path: existingFile, newText: 'export const v = 2\n' }],
-            },
-          },
-        })
-        // Cross-Brain/workspace move diff.
-        harness.sendToClient({
-          jsonrpc: '2.0',
-          method: 'session/update',
-          params: {
-            sessionId: nativeSessionId,
-            update: {
-              sessionUpdate: 'tool_call_update',
-              toolCallId: 'tc-cross-move',
-              name: 'edit_file',
-              status: 'completed',
-              args: { Path: brainPlan },
-              content: [
-                {
-                  type: 'diff',
-                  path: brainPlan,
-                  movePath: movedFile,
-                  oldText: '# p',
-                  newText: 'export const moved = 1\n',
-                },
-              ],
-            },
-          },
-        })
-        setTimeout(() => {
-          harness.sendToClient({ jsonrpc: '2.0', id: frame.id, result: { stopReason: 'end_turn' } })
-        }, 25)
-      }
-    })
-
-    const adapter = new AgyAgentAdapter({
-      appDataDir,
-      processFactory: () => harness.child,
-    })
-    try {
-      await collectEvents(
-        adapter.run(
-          makeBaseRunInput(cwd, {
-            sessionId,
-            runId: run.id,
-            host: {
-              effects: {
-                recordFileChange: async (change, sig) => {
-                  await wsChanges.record(run.id, change, sig)
-                },
-                recordUncertainEffects: (reason) => {
-                  wsChanges.uncertain(run.id, reason)
-                },
-                reportNativeEffects: (effect) => {
-                  if (effect.state === 'unknown') {
-                    wsChanges.observeUncertainEffects(run.id)
-                  }
-                },
-              },
-            },
-          }),
-          runAbort.signal,
-        ),
-      )
-      const summary = await wsChanges.finish(run.id)
-      expect(summary?.state).toBe('mixed')
-      const page = wsChanges.readPage({ changeSetId: run.id })
-      const existingEntry = page.files.find((f) => f.path === 'existing.mjs')
-      expect(existingEntry).toBeDefined()
-      expect(existingEntry?.kind).not.toBe('added')
-      const movedEntry = page.files.find((f) => f.path === 'cross-moved.mjs')
-      expect(movedEntry?.kind).toBe('renamed')
-      await expect(wsChanges.undo(run.id)).rejects.toMatchObject({
-        code: 'WORKSPACE_UNDO_UNAVAILABLE',
-      })
-    } finally {
-      await adapter.dispose()
-      await wsChanges.dispose()
-      db.close()
-      await rm(root, { recursive: true, force: true }).catch(() => undefined)
-    }
-  })
-
-  it('drains trailing session/load replay continuously across set_mode, set_config_option, and trajectory identity read without queue overflow or phantom file edits', async () => {
+  it('drains trailing session/load replay continuously across set_mode, set_config_option, and trajectory identity read without queue overflow or phantom tool events', async () => {
     const { cwd, appDataDir } = await createEnv()
     const targetPath = join(cwd, 'historical.ts')
     await writeFile(targetPath, 'export const live = true\n', 'utf8')
@@ -22185,7 +21950,6 @@ describe('AgyAgentAdapter Wave-6 audit regressions', () => {
       }
     })
 
-    const recordedChanges: unknown[] = []
     const effectStates: string[] = []
     const adapter = new AgyAgentAdapter({
       appDataDir,
@@ -22215,9 +21979,6 @@ describe('AgyAgentAdapter Wave-6 audit regressions', () => {
             nativeSessionId,
             host: {
               effects: {
-                recordFileChange: async (change) => {
-                  recordedChanges.push(change)
-                },
                 reportNativeEffects: (report) => {
                   effectStates.push(report.state)
                 },
@@ -22238,7 +21999,7 @@ describe('AgyAgentAdapter Wave-6 audit regressions', () => {
         .map((ev) => ev.text)
         .join('')
       expect(answerText).toBe('Live turn reply.')
-      expect(recordedChanges).toEqual([])
+      expect(events.filter((ev) => ev.type === 'tool.completed')).toEqual([])
       expect(effectStates).not.toContain('unknown')
       expect(effectStates).toContain('settled')
     } finally {
@@ -22280,7 +22041,6 @@ describe('AgyAgentAdapter Wave-6 audit regressions', () => {
       }
     })
 
-    const recordedChanges: unknown[] = []
     const effectStates: string[] = []
     const dispatchPhases: string[] = []
     const adapter = new AgyAgentAdapter({
@@ -22347,9 +22107,6 @@ describe('AgyAgentAdapter Wave-6 audit regressions', () => {
                   },
                 },
                 effects: {
-                  recordFileChange: async (change) => {
-                    recordedChanges.push(change)
-                  },
                   reportNativeEffects: (report) => {
                     effectStates.push(report.state)
                   },
@@ -22364,7 +22121,6 @@ describe('AgyAgentAdapter Wave-6 audit regressions', () => {
       expect(harness.requests.some((r) => r.method === 'session/prompt')).toBe(false)
       expect(dispatchPhases).toContain('rejected')
       expect(dispatchPhases).not.toContain('possibly_sent')
-      expect(recordedChanges).toEqual([])
       expect(effectStates).not.toContain('unknown')
       expect(effectStates).toContain('settled')
     } finally {
@@ -22496,7 +22252,6 @@ describe('AgyAgentAdapter Wave-6 audit regressions', () => {
       }
     })
 
-    const recordedChanges: Array<{ path: string; kind: string }> = []
     const adapter = new AgyAgentAdapter({
       appDataDir,
       processFactory: () => harness.child,
@@ -22514,19 +22269,18 @@ describe('AgyAgentAdapter Wave-6 audit regressions', () => {
         adapter.run(
           makeBaseRunInput(cwd, {
             nativeSessionId,
-            host: {
-              effects: {
-                recordFileChange: async (change) => {
-                  recordedChanges.push({ path: change.path, kind: change.kind })
-                },
-              },
-            },
           }),
           new AbortController().signal,
         ),
       )
       expect(events.some((ev) => ev.type === 'text.completed' && ev.text === 'Done.')).toBe(true)
-      expect(recordedChanges).toEqual([{ path: 'live.ts', kind: 'modified' }])
+      const completedTools = events
+        .filter(
+          (ev): ev is Extract<NormalizedAgentEvent, { type: 'tool.completed' }> =>
+            ev.type === 'tool.completed',
+        )
+        .map((ev) => ev.toolCallId)
+      expect(completedTools).toEqual(['tc-live-fresh-2'])
     } finally {
       await adapter.dispose()
     }

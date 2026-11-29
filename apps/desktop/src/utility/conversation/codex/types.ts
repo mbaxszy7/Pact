@@ -375,8 +375,6 @@ export interface EarlyNativeFact {
   candidateKind?: 'root_turn' | 'startup_hook' | 'child' | undefined
 }
 
-export const CODEX_MAX_PENDING_RECORDINGS = 64
-export const CODEX_MAX_PENDING_RECORDING_BYTES = 8 * 1024 * 1024
 export const CODEX_MAX_REASONING_ITEMS = 64
 export const CODEX_MAX_REASONING_PREFIX_BYTES = 2 * 1024 * 1024
 
@@ -492,9 +490,6 @@ export interface NativeBackground {
   primaryTurnId?: string | undefined
   turns: Map<string, string>
   turnIds: Set<string>
-  recordings: Set<Promise<void>>
-  recordingBytes: number
-  recordingTail: Promise<void>
   // Current foreground Root only, <=64 identities / 64 KiB. Abort transfers
   // this selection to one bounded cancellation, never adding later work.
   foregroundCommands: Map<string, string | undefined>

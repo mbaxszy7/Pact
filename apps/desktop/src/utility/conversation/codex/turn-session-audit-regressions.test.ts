@@ -475,187 +475,6 @@ describe('CodexTurnSession Astra Shard 3 audit regressions', () => {
     })
   })
 
-  it.each(['resume_foreground', 'close_foreground'] as const)(
-    'S3-F3a: records all 9 blocked fileChange completions in exact native order without dropping item #9 (%s)',
-    async (mode) => {
-      const unblockFirst = Promise.withResolvers<void>()
-      let notifyRef: Send | undefined
-      const harness = createFakeCodexProcess((request, respond, notify) => {
-        notifyRef = notify
-        if (request.method === 'thread/start') {
-          respond({ id: request.id, result: defaultThreadStartResult(`th-s3-f3-${mode}`) })
-        } else if (request.method === 'turn/start') {
-          respond({ id: request.id, result: { turn: { id: `turn-s3-f3-${mode}` } } })
-        }
-      })
-      const adapter = new CodexAgentAdapter('/fake/codex', () => harness.child)
-      openAdapters.push(adapter)
-
-      const recordedOps: string[] = []
-      const terminalObserved = Promise.withResolvers<void>()
-      const settled = Promise.withResolvers<{ state: string; reason?: string }>()
-      const input = baseRunInput({
-        host: {
-          lifecycle: {
-            recordNativeEvidence: (entry) => {
-              if (entry.kind === 'ended') terminalObserved.resolve()
-            },
-          },
-          effects: {
-            recordFileChange: async (change) => {
-              if (recordedOps.length === 0) await unblockFirst.promise
-              recordedOps.push(change.operationId ?? change.path)
-            },
-            reportNativeEffects: (report) => {
-              if (report.state !== 'pending' && report.reason !== 'native_completion_pending') {
-                settled.resolve(report)
-              }
-            },
-          },
-        },
-      })
-
-      const iterator = adapter.run(input, new AbortController().signal)[Symbol.asyncIterator]()
-      while (true) {
-        // oxlint-disable-next-line no-await-in-loop -- Step until turn.started.
-        const step = await iterator.next()
-        if (step.done) break
-        if (step.value.type === 'turn.started') break
-      }
-
-      // While foreground is paused, deliver 9 distinct fileChange completions AND turn/completed
-      for (let i = 1; i <= 9; i += 1) {
-        notifyRef?.({
-          method: 'item/completed',
-          params: {
-            threadId: `th-s3-f3-${mode}`,
-            turnId: `turn-s3-f3-${mode}`,
-            item: {
-              id: `fc-${i}`,
-              type: 'fileChange',
-              status: 'completed',
-              changes: [{ path: `/project/file-${i}.ts`, kind: { type: 'update' } }],
-            },
-          },
-        })
-      }
-      notifyRef?.({
-        method: 'turn/completed',
-        params: {
-          threadId: `th-s3-f3-${mode}`,
-          turn: { id: `turn-s3-f3-${mode}`, status: 'completed' },
-        },
-      })
-      await terminalObserved.promise
-      unblockFirst.resolve()
-
-      if (mode === 'close_foreground') {
-        await iterator.return?.(undefined)
-      } else {
-        while (true) {
-          // oxlint-disable-next-line no-await-in-loop -- Drain foreground to completion.
-          const step = await iterator.next()
-          if (step.done) break
-        }
-      }
-
-      const finalReport = await settled.promise
-      expect(finalReport.state).toBe('settled')
-      expect(recordedOps).toEqual([
-        'fc-1:0',
-        'fc-2:0',
-        'fc-3:0',
-        'fc-4:0',
-        'fc-5:0',
-        'fc-6:0',
-        'fc-7:0',
-        'fc-8:0',
-        'fc-9:0',
-      ])
-    },
-  )
-
-  it('S3-F3b: fails closed on genuine fileChange queue capacity overflow (>64 pending)', async () => {
-    const unblockFirst = Promise.withResolvers<void>()
-    let notifyRef: Send | undefined
-    const harness = createFakeCodexProcess((request, respond, notify) => {
-      notifyRef = notify
-      if (request.method === 'thread/start') {
-        respond({ id: request.id, result: defaultThreadStartResult('th-s3-f3-overflow') })
-      } else if (request.method === 'turn/start') {
-        respond({ id: request.id, result: { turn: { id: 'turn-s3-f3-overflow' } } })
-      }
-    })
-    const adapter = new CodexAgentAdapter('/fake/codex', () => harness.child)
-    openAdapters.push(adapter)
-
-    const uncertainCalls: Array<{ reason: string; scope?: string | undefined }> = []
-    const overflowObserved = Promise.withResolvers<void>()
-    const settledReports: Array<{ state: string; reason?: string }> = []
-    let firstBlocked = false
-    const input = baseRunInput({
-      host: {
-        effects: {
-          recordFileChange: async () => {
-            if (!firstBlocked) {
-              firstBlocked = true
-              await unblockFirst.promise
-            }
-          },
-          recordUncertainEffects: (reason, scope) => {
-            uncertainCalls.push({ reason, scope })
-            if (scope === 'recorded_files') overflowObserved.resolve()
-          },
-          reportNativeEffects: (report) => {
-            settledReports.push(report)
-          },
-        },
-      },
-    })
-
-    const iterator = adapter.run(input, new AbortController().signal)[Symbol.asyncIterator]()
-    while (true) {
-      // oxlint-disable-next-line no-await-in-loop -- Step until turn.started.
-      const step = await iterator.next()
-      if (step.done || step.value.type === 'turn.started') break
-    }
-
-    for (let i = 1; i <= 66; i += 1) {
-      notifyRef?.({
-        method: 'item/completed',
-        params: {
-          threadId: 'th-s3-f3-overflow',
-          turnId: 'turn-s3-f3-overflow',
-          item: {
-            id: `fc-ov-${i}`,
-            type: 'fileChange',
-            status: 'completed',
-            changes: [{ path: `/project/ov-${i}.ts`, kind: { type: 'update' } }],
-          },
-        },
-      })
-    }
-    notifyRef?.({
-      method: 'turn/completed',
-      params: {
-        threadId: 'th-s3-f3-overflow',
-        turn: { id: 'turn-s3-f3-overflow', status: 'completed' },
-      },
-    })
-    await overflowObserved.promise
-    unblockFirst.resolve()
-    while (true) {
-      // oxlint-disable-next-line no-await-in-loop -- Drain turn completion.
-      const step = await iterator.next()
-      if (step.done) break
-    }
-    await flushMicrotasks(20)
-
-    expect(uncertainCalls.some((call) => call.scope === 'recorded_files')).toBe(true)
-    expect(settledReports.some((report) => report.state === 'unknown')).toBe(true)
-    expect(settledReports.every((report) => report.state !== 'settled')).toBe(true)
-  })
-
   it('S3-F4: releases pre-write Stop, sends one turn/interrupt on late ACK after post-write Stop, and settles drained when terminal precedes interrupt error', async () => {
     // Part A: Pre-write Stop via canDispatch returning false -> not_sent, observer released immediately
     {
@@ -1192,17 +1011,11 @@ describe('CodexTurnSession Astra Shard 3 audit regressions', () => {
     const adapter = new CodexAgentAdapter('/fake/codex', () => harness.child)
     openAdapters.push(adapter)
 
-    const recordedOps: string[] = []
     const requestUserInput = vi.fn<() => Promise<{ action: 'accept' }>>(async () => ({
       action: 'accept' as const,
     }))
     const input = baseRunInput({
       host: {
-        effects: {
-          recordFileChange: async (change) => {
-            recordedOps.push(change.operationId ?? change.path)
-          },
-        },
         interactions: { requestUserInput },
       },
     })
@@ -1210,7 +1023,6 @@ describe('CodexTurnSession Astra Shard 3 audit regressions', () => {
       void event
     }
     await vi.waitFor(() => expect(adapter.hasActiveBackgroundWork(input.runId)).toBe(false))
-    expect(recordedOps).toEqual(['child-af1:child-fc-1:0'])
     expect(requestUserInput).toHaveBeenCalledTimes(1)
   })
 
@@ -1429,10 +1241,6 @@ describe('CodexTurnSession Astra Shard 3 audit regressions', () => {
           },
         },
         effects: {
-          recordFileChange: async () => {
-            fileRecordingStarted.resolve()
-            await unblockFile.promise
-          },
           recordArchivedEvent: (event) => {
             archived.push(event)
           },
@@ -1450,19 +1258,6 @@ describe('CodexTurnSession Astra Shard 3 audit regressions', () => {
             params: {
               threadId: 'th-af5',
               turnId: 'turn-af5',
-              item: {
-                id: 'fc-block',
-                type: 'fileChange',
-                status: 'completed',
-                changes: [{ path: '/project/a.ts', kind: { type: 'update' } }],
-              },
-            },
-          })
-          notifyRef?.({
-            method: 'item/completed',
-            params: {
-              threadId: 'th-af5',
-              turnId: 'turn-af5',
               item: { id: 'ans-af5', type: 'agentMessage', text: 'Authoritative complete answer.' },
             },
           })
@@ -1470,6 +1265,8 @@ describe('CodexTurnSession Astra Shard 3 audit regressions', () => {
             method: 'turn/completed',
             params: { threadId: 'th-af5', turn: { id: 'turn-af5', status: 'completed' } },
           })
+          fileRecordingStarted.resolve()
+          await unblockFile.promise
         }
       }
     })()
@@ -1764,10 +1561,6 @@ describe('CodexTurnSession Astra Shard 3 audit regressions', () => {
             },
           },
           effects: {
-            recordFileChange: async () => {
-              fileStarted.resolve()
-              await unblockFile.promise
-            },
             recordArchivedEvent: (ev) => {
               repo.applyArchivedEvent(sessionId, started.run.id, ev)
             },
@@ -1787,19 +1580,7 @@ describe('CodexTurnSession Astra Shard 3 audit regressions', () => {
                 delta: 'Prefix ',
               },
             })
-            notifyRef?.({
-              method: 'item/completed',
-              params: {
-                threadId: 'th-ca7',
-                turnId: 'turn-ca7',
-                item: {
-                  id: 'fc-ca7',
-                  type: 'fileChange',
-                  status: 'completed',
-                  changes: [{ path: '/project/a.ts', kind: { type: 'update' } }],
-                },
-              },
-            })
+          } else if (ev.type === 'text.delta') {
             notifyRef?.({
               method: 'item/completed',
               params: {
@@ -1816,6 +1597,8 @@ describe('CodexTurnSession Astra Shard 3 audit regressions', () => {
               method: 'turn/completed',
               params: { threadId: 'th-ca7', turn: { id: 'turn-ca7', status: 'completed' } },
             })
+            fileStarted.resolve()
+            await unblockFile.promise
           }
         }
       })()
