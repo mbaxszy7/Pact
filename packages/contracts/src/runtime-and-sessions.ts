@@ -2,6 +2,10 @@ import { z } from 'zod'
 
 import { AGENTS } from './collaboration.js'
 import { agentSpeedSchema, sessionPermissionModeSchema } from './execution-settings.js'
+import {
+  SESSION_WORKTREE_ENV_MAX_FILES,
+  sessionWorktreeSummarySchema,
+} from './session-worktrees.js'
 import { sideChatAnchorSchema, sideChatOriginSchema } from './side-chats.js'
 
 export const runtimeAgentIdSchema = z.enum(AGENTS)
@@ -198,7 +202,10 @@ export const projectArchiveInputSchema = z.strictObject({
 })
 export type ProjectArchiveInput = z.infer<typeof projectArchiveInputSchema>
 
-export const projectContextInputSchema = z.strictObject({ projectId: z.string().uuid() })
+export const projectContextInputSchema = z.strictObject({
+  projectId: z.string().uuid(),
+  sessionId: z.string().uuid().optional(),
+})
 export type ProjectContextInput = z.infer<typeof projectContextInputSchema>
 export const projectContextSchema = z.strictObject({
   projectId: z.string().uuid(),
@@ -288,6 +295,7 @@ export const collaborationSessionSchema = z.strictObject({
   sideChatOrigin: sideChatOriginSchema.optional(),
   sideChatAnchor: sideChatAnchorSchema.optional(),
   sideChatHasContext: z.boolean().optional(),
+  worktree: sessionWorktreeSummarySchema.optional(),
 })
 export type CollaborationSession = z.infer<typeof collaborationSessionSchema>
 
@@ -324,6 +332,15 @@ export const sessionCatalogChangeSchema = z.strictObject({
   dissolvedGroupId: z.string().uuid().optional(),
   session: collaborationSessionSchema,
   resolvedSideChat: collaborationSessionSchema.optional(),
+  copiedEnvFiles: z
+    .array(z.string().min(1).max(255))
+    .max(SESSION_WORKTREE_ENV_MAX_FILES)
+    .optional(),
+  skippedEnvSymlinks: z
+    .array(z.string().min(1).max(255))
+    .max(SESSION_WORKTREE_ENV_MAX_FILES)
+    .optional(),
+  worktreeRemoved: z.boolean().optional(),
 })
 export type SessionCatalogChange = z.infer<typeof sessionCatalogChangeSchema>
 

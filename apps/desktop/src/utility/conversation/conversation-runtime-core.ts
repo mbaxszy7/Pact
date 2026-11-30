@@ -121,6 +121,10 @@ import {
   pathsOverlap,
   type SessionWorkspaceRootResolver,
 } from '../session-workspace/session-workspace-root'
+import {
+  SessionWorktreeError,
+  type SessionWorktreeManager,
+} from '../session-worktree/session-worktree-manager'
 import { WorkspaceChangeError } from '../workspace-changes/workspace-changes'
 import { isPathInsideRoot } from '../workspace-changes/workspace-git'
 import { AgentExecutionError } from './agent-execution-error'
@@ -263,6 +267,7 @@ export class ConversationRuntimeCore {
     }) => Promise<string | null> | string | null,
     readonly terminalCoordinator?: ConversationTerminalCoordinator,
     readonly resolveSessionWorkspaceRoot: SessionWorkspaceRootResolver = defaultResolveSessionWorkspaceRoot,
+    readonly sessionWorktrees?: SessionWorktreeManager,
   ) {
     this.contextBroker = new CrossAgentContextBroker({
       conversations,
@@ -350,7 +355,7 @@ export class ConversationRuntimeCore {
       ok: false,
       error: {
         code:
-          error instanceof WorkspaceChangeError
+          error instanceof WorkspaceChangeError || error instanceof SessionWorktreeError
             ? error.code
             : error instanceof RunOperationConflictError ||
                 error instanceof SideChatPersistenceError ||
@@ -515,10 +520,59 @@ export class ConversationRuntimeCore {
       codex: discoveredPaths.codex ?? '',
       agy: discoveredPaths.agy ?? '',
     }
-    const resolvedWorkspace = this.resolveSessionWorkspaceRoot(session, project)
+    try {
+      await this.sessionWorktrees?.assertSessionWorkspacePresent(sessionId)
+    } catch (error) {
+      return this.sendFailure(error)
+    }
+    const currentSession = this.sessions.find(sessionId)
+    if (!currentSession || currentSession.status === 'archived') {
+      return { ok: false, error: { code: 'VALIDATION', message: 'Session is unavailable.' } }
+    }
+    const resolvedWorkspace = this.resolveSessionWorkspaceRoot(currentSession, project)
     return {
       ok: true,
-      value: { session, projectDirectory: resolvedWorkspace.effectiveCwd, executablePaths },
+      value: {
+        session: currentSession,
+        projectDirectory: resolvedWorkspace.effectiveCwd,
+        executablePaths,
+      },
+    }
+  }
+
+  refreshSessionWorktreeMetadata(rootSessionId: string): void {
+    if (this.disposed) return
+    const targetIds = new Set<string>([rootSessionId])
+    for (const sid of this.interestedSessionIds) {
+      if (sid === rootSessionId) continue
+      const candidate = this.sessions.find(sid)
+      if (candidate?.parentSessionId === rootSessionId) {
+        targetIds.add(sid)
+      }
+    }
+    for (const sid of targetIds) {
+      try {
+        this.publish(this.conversations.metadataPatch(sid))
+      } catch {
+        // Ignore if session was archived or removed concurrently.
+      }
+    }
+  }
+
+  handleSessionWorkspaceSwitched(sessionId: string, previousWorktreePath?: string): void {
+    const prefix = `${sessionId}:`
+    for (const key of this.skillCatalogs.keys()) {
+      if (key.startsWith(prefix)) this.skillCatalogs.delete(key)
+    }
+    for (const [key, discovery] of this.skillDiscoveries.entries()) {
+      if (discovery.sessionId === sessionId || key.startsWith(prefix)) {
+        discovery.invalidated = true
+        discovery.controller.abort()
+        this.skillDiscoveries.delete(key)
+      }
+    }
+    if (previousWorktreePath) {
+      void this.evictIdleAdaptersForCwd(previousWorktreePath).catch(() => undefined)
     }
   }
 
@@ -1499,12 +1553,23 @@ export class ConversationRuntimeCore {
           (checkpoint) => {
             const session = this.sessions.find(input.sessionId)
             if (!session) return {}
-            return this.conversations.evaluateCheckpointRestoreContext({
+            const context = this.conversations.evaluateCheckpointRestoreContext({
               sessionId: input.sessionId,
               checkpoint,
               settings: session.settings,
               settingsRevision: session.settingsRevision,
             })
+            if (session.worktree) {
+              return {
+                ...context,
+                forkEligibility: {
+                  eligible: false,
+                  reason:
+                    'Restore and fork is not supported for isolated worktree Sessions yet. Use Restore without forking instead.',
+                },
+              }
+            }
+            return context
           },
         ),
       }

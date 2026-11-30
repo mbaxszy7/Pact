@@ -1,3 +1,5 @@
+import { GitBranch } from 'lucide-react'
+
 import type {
   AnchoredComment,
   CollaborationSession,
@@ -67,6 +69,7 @@ export interface SideChatDetailViewProps {
   onOpenProjectFile: (target: ProjectFileTarget, sideChatId: string) => void
   onUndoWorkspaceChanges: (changeSetId: string, path?: string) => Promise<boolean>
   onUndoWorkspaceFile?: ((changeSetId: string, path: string) => Promise<boolean>) | undefined
+  onRecreateWorktree?: ((sessionId: string) => Promise<void>) | undefined
   activeWorkspaceDiff?: ActiveWorkspaceDiffTarget | undefined
   activeWorkspaceFilePath?: string | undefined
 }
@@ -99,6 +102,7 @@ export function SideChatDetailView({
   onOpenProjectFile,
   onUndoWorkspaceChanges,
   onUndoWorkspaceFile,
+  onRecreateWorktree,
   activeWorkspaceDiff,
   activeWorkspaceFilePath,
 }: SideChatDetailViewProps): React.JSX.Element | null {
@@ -140,6 +144,7 @@ export function SideChatDetailView({
       readyAgentSet.has(agentId),
     ) &&
     sideSession.status !== 'archived'
+  const effectiveSideWorktree = sideSnapshot?.session.worktree ?? sideSession.worktree
   const sideChatMainSyncEnabled =
     lockedSettingsLoaded &&
     !sideChatSettingsLoading &&
@@ -163,6 +168,31 @@ export function SideChatDetailView({
             >
               Try again
             </button>
+          </div>
+        ) : null}
+        {effectiveSideWorktree ? (
+          <div className="mx-section mt-2 flex shrink-0 items-center justify-between gap-2 text-caption text-tertiary">
+            <span
+              className={`inline-flex max-w-full items-center gap-1 rounded-pill border px-2 py-0.5 font-mono text-[11px] ${
+                effectiveSideWorktree.status === 'missing'
+                  ? 'border-status-warning/40 bg-status-warning-muted text-status-warning-foreground'
+                  : 'border-border bg-surface-muted text-secondary'
+              }`}
+              title={
+                effectiveSideWorktree.status === 'missing'
+                  ? `Worktree directory missing on disk: ${effectiveSideWorktree.canonicalPath}`
+                  : `Inherited isolated worktree: ${effectiveSideWorktree.branchName}\n${effectiveSideWorktree.canonicalPath}`
+              }
+            >
+              <GitBranch
+                aria-hidden="true"
+                className={`size-3 shrink-0 ${
+                  effectiveSideWorktree.status === 'missing' ? '' : 'text-focus'
+                }`}
+                strokeWidth={1.9}
+              />
+              <span className="truncate">{effectiveSideWorktree.branchName}</span>
+            </span>
           </div>
         ) : null}
         <div className="flex min-h-0 flex-1 flex-col">
@@ -240,6 +270,7 @@ export function SideChatDetailView({
             }
             onPrepareWorkspaceChanges={onPrepareWorkspaceChanges}
             onOpenProjectFile={(target) => onOpenProjectFile(target, sideChatId)}
+            onRecreateWorktree={onRecreateWorktree}
             messageNavigation={
               messageNavigation?.sessionId === sideChatId ? messageNavigation : undefined
             }

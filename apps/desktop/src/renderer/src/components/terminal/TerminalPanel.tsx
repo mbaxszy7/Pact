@@ -1,4 +1,13 @@
-import { ChevronDown, Maximize2, Minimize2, Plus, SquareTerminal, X } from 'lucide-react'
+import {
+  ChevronDown,
+  Folder,
+  GitBranch,
+  Maximize2,
+  Minimize2,
+  Plus,
+  SquareTerminal,
+  X,
+} from 'lucide-react'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import { MAX_TERMINALS_PER_PROJECT, type TerminalSummary } from '@pact/contracts'
@@ -31,6 +40,8 @@ interface TerminalPanelProps {
   pendingClose?: PendingCloseConfirmation | undefined
   onSelectTab: (terminalId: string) => void
   onCreateTab: () => void
+  onCreateMainTab?: (() => void) | undefined
+  activeWorktreeBranch?: string | undefined
   onRequestCloseTab: (terminalId: string) => void
   onConfirmCloseTab: () => void
   onCancelCloseTab: () => void
@@ -80,6 +91,8 @@ export function TerminalPanel({
   pendingClose,
   onSelectTab,
   onCreateTab,
+  onCreateMainTab,
+  activeWorktreeBranch,
   onRequestCloseTab,
   onConfirmCloseTab,
   onCancelCloseTab,
@@ -92,6 +105,8 @@ export function TerminalPanel({
   const sheetFrameRef = useRef<HTMLDivElement>(null)
   const slotRef = useRef<HTMLDivElement>(null)
   const cancelCloseBtnRef = useRef<HTMLButtonElement>(null)
+  const createMenuRef = useRef<HTMLDivElement>(null)
+  const createMenuId = `terminal-create-menu-${projectId}`
   const [dragging, setDragging] = useState(false)
   const [containerHeight, setContainerHeight] = useState(() =>
     Math.max(400, window.innerHeight - 60),
@@ -548,6 +563,7 @@ export function TerminalPanel({
                       role="presentation"
                       className="pact-terminal-tab-group"
                       data-active={isSelected ? 'true' : 'false'}
+                      data-worktree={tab.worktreeId ? 'true' : 'false'}
                     >
                       <button
                         type="button"
@@ -556,11 +572,14 @@ export function TerminalPanel({
                         aria-selected={isSelected}
                         aria-controls={`terminal-tabpanel-${projectId}`}
                         tabIndex={isSelected ? 0 : -1}
-                        title={
-                          tab.foregroundCommand
-                            ? `${tab.title} — ${tab.foregroundCommand}`
-                            : tab.title
-                        }
+                        title={[
+                          tab.title,
+                          tab.worktreeBranch ? `Worktree: ${tab.worktreeBranch}` : undefined,
+                          tab.foregroundCommand,
+                          tab.cwd,
+                        ]
+                          .filter(Boolean)
+                          .join(' — ')}
                         className="pact-terminal-tab-trigger"
                         onClick={() => {
                           onSelectTab(tab.id)
@@ -584,7 +603,21 @@ export function TerminalPanel({
                           aria-hidden="true"
                           className={`size-1.5 shrink-0 rounded-pill ${statusDotClass(tab)}`}
                         />
-                        <span className="truncate">{tab.title}</span>
+                        {tab.worktreeId ? (
+                          <GitBranch
+                            aria-hidden="true"
+                            className="size-3 shrink-0 text-focus"
+                            strokeWidth={1.9}
+                          />
+                        ) : null}
+                        <span className={tab.worktreeBranch ? 'shrink-0' : 'truncate'}>
+                          {tab.title}
+                        </span>
+                        {tab.worktreeBranch ? (
+                          <span className="max-w-32 truncate font-mono text-[11px] font-normal text-tertiary">
+                            {tab.worktreeBranch}
+                          </span>
+                        ) : null}
                         {tab.state === 'exited' &&
                         tab.exitCode !== null &&
                         tab.exitCode !== undefined ? (
@@ -613,15 +646,88 @@ export function TerminalPanel({
               <button
                 type="button"
                 className="pact-terminal-icon-btn"
-                aria-label="New terminal"
+                aria-label={
+                  activeWorktreeBranch
+                    ? `New terminal in worktree ${activeWorktreeBranch}`
+                    : 'New terminal'
+                }
                 title={
-                  canAddMore ? 'New terminal' : `Maximum ${MAX_TERMINALS_PER_PROJECT} tabs open`
+                  !canAddMore
+                    ? `Maximum ${MAX_TERMINALS_PER_PROJECT} tabs open`
+                    : activeWorktreeBranch
+                      ? `New terminal in worktree (${activeWorktreeBranch})`
+                      : 'New terminal'
                 }
                 disabled={busy || !canAddMore}
                 onClick={onCreateTab}
               >
                 <Plus aria-hidden="true" className="size-3.5" strokeWidth={1.9} />
               </button>
+              {activeWorktreeBranch && onCreateMainTab ? (
+                <>
+                  <button
+                    type="button"
+                    popoverTarget={createMenuId}
+                    className="pact-terminal-icon-btn -ml-1"
+                    style={{ anchorName: `--${createMenuId}` }}
+                    aria-label="Choose new terminal directory"
+                    title="Choose terminal directory"
+                    disabled={busy || !canAddMore}
+                  >
+                    <ChevronDown aria-hidden="true" className="size-3" strokeWidth={1.9} />
+                  </button>
+                  <div
+                    id={createMenuId}
+                    ref={createMenuRef}
+                    popover="auto"
+                    role="menu"
+                    aria-label="New terminal directory"
+                    className="pact-project-popover pact-composer-popover !w-64"
+                    style={{ positionAnchor: `--${createMenuId}` }}
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="pact-composer-menu-item"
+                      onClick={() => {
+                        createMenuRef.current?.hidePopover()
+                        onCreateTab()
+                      }}
+                    >
+                      <GitBranch
+                        aria-hidden="true"
+                        className="size-4 shrink-0 text-focus"
+                        strokeWidth={1.75}
+                      />
+                      <span className="min-w-0 text-left">
+                        <span className="block font-medium">New terminal in worktree</span>
+                        <span className="block truncate font-mono text-[11px] text-secondary">
+                          {activeWorktreeBranch} (default)
+                        </span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="pact-composer-menu-item"
+                      onClick={() => {
+                        createMenuRef.current?.hidePopover()
+                        onCreateMainTab()
+                      }}
+                    >
+                      <Folder
+                        aria-hidden="true"
+                        className="size-4 shrink-0 text-secondary"
+                        strokeWidth={1.75}
+                      />
+                      <span className="min-w-0 text-left">
+                        <span className="block font-medium">New terminal in main directory</span>
+                        <span className="block text-[11px] text-tertiary">Project root</span>
+                      </span>
+                    </button>
+                  </div>
+                </>
+              ) : null}
             </div>
 
             <div className="flex shrink-0 items-center gap-0.5">

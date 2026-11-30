@@ -13,11 +13,13 @@ import type {
   NativeQuitSessionRow,
   NativeSessionRow,
   RpcResult,
+  SessionWorktreeArchiveDisposition,
   WorkspaceArchivePrepareInput,
   WorkspaceArchivePreview,
   WorkspaceArchiveReceipt,
   WorkspaceArchiveScope,
   WorkspaceArchiveTask,
+  WorkspaceArchiveWorktreeInfo,
 } from '@pact/contracts'
 
 import {
@@ -373,7 +375,23 @@ export class ArchiveAndQuitCoordinator {
     return { ok: true, value: { operationId: input.operationId, cancelled: true } }
   }
 
-  prepareWorkspaceArchive(input: WorkspaceArchivePrepareInput): RpcResult<WorkspaceArchivePreview> {
+  async prepareWorkspaceArchiveWithWorktreeStatus(
+    input: WorkspaceArchivePrepareInput,
+  ): Promise<RpcResult<WorkspaceArchivePreview>> {
+    if (this.core.disposed) return this.core.shuttingDown()
+    let worktreeInfo: WorkspaceArchiveWorktreeInfo | undefined
+    if (input.scope.kind === 'session' && this.core.sessionWorktrees) {
+      worktreeInfo = await this.core.sessionWorktrees.inspectWorktreeForArchive(
+        input.scope.sessionId,
+      )
+    }
+    return this.prepareWorkspaceArchive(input, worktreeInfo)
+  }
+
+  prepareWorkspaceArchive(
+    input: WorkspaceArchivePrepareInput,
+    inspectedWorktree?: WorkspaceArchiveWorktreeInfo,
+  ): RpcResult<WorkspaceArchivePreview> {
     if (this.core.disposed) return this.core.shuttingDown()
     try {
       // A fresh user request may inspect old receipts; it never repeats their Stop or commit.
@@ -381,11 +399,24 @@ export class ArchiveAndQuitCoordinator {
         this.readWorkspaceArchive(operationId)
       const context = this.core.conversations.archives.context(input.scope)
       const work = this.archiveWork(input.scope)
+      let worktree: WorkspaceArchiveWorktreeInfo | undefined = inspectedWorktree
+      if (!worktree && input.scope.kind === 'session') {
+        const targetSession = this.core.sessions.find(input.scope.sessionId)
+        if (targetSession && !targetSession.parentSessionId && targetSession.worktree) {
+          worktree = {
+            ...targetSession.worktree,
+            dirtyFileCount: null,
+            aheadCommitCount: null,
+          }
+        }
+      }
       const terminals =
         input.scope.kind === 'project'
           ? (this.core.terminalCoordinator?.listBlockingProjectSummaries(input.scope.projectId) ??
             [])
-          : []
+          : worktree
+            ? (this.core.terminalCoordinator?.listBlockingWorktreeSummaries?.(worktree.id) ?? [])
+            : []
       return {
         ok: true,
         value: this.core.conversations.archives.prepare(
@@ -395,6 +426,7 @@ export class ArchiveAndQuitCoordinator {
             ...context,
             tasks: work.tasks,
             ...(terminals.length > 0 ? { terminals } : {}),
+            ...(worktree ? { worktree } : {}),
             ...(work.blockedReason ? { blockedReason: work.blockedReason } : {}),
             expiresAt: new Date(Date.now() + WORKSPACE_ARCHIVE_PREVIEW_MS).toISOString(),
           },
@@ -578,6 +610,7 @@ export class ArchiveAndQuitCoordinator {
     operationId: string | undefined,
     commit: (operationId: string) => RpcResult<T>,
     readCommitted: () => RpcResult<T>,
+    options?: { worktreeDisposition?: SessionWorktreeArchiveDisposition | undefined },
   ): Promise<RpcResult<T>> {
     if (this.core.disposed) return this.core.shuttingDown()
     const id = operationId ?? randomUUID()
@@ -585,6 +618,12 @@ export class ArchiveAndQuitCoordinator {
     let confirmedTasks: WorkspaceArchiveTask[] = []
     let claimed = false
     let releaseTerminalLock: (() => void) | undefined
+    const worktreeDisposition = options?.worktreeDisposition ?? 'keep'
+    const targetSession =
+      scope.kind === 'session' ? this.core.sessions.find(scope.sessionId) : undefined
+    const sessionWorktree =
+      targetSession && !targetSession.parentSessionId ? targetSession.worktree : undefined
+    const removingWorktree = Boolean(sessionWorktree && worktreeDisposition === 'remove')
     try {
       const previous = this.core.conversations.archives.read(id)
       if (previous && JSON.stringify(previous.preview.scope) !== JSON.stringify(scope))
@@ -598,6 +637,14 @@ export class ArchiveAndQuitCoordinator {
         releaseTerminalLock = this.core.terminalCoordinator.acquireProjectArchiveLock(
           scope.projectId,
         )
+      } else if (
+        removingWorktree &&
+        sessionWorktree &&
+        this.core.terminalCoordinator?.acquireWorktreeArchiveLock
+      ) {
+        releaseTerminalLock = this.core.terminalCoordinator.acquireWorktreeArchiveLock(
+          sessionWorktree.id,
+        )
       }
       if (!operationId) {
         const preview = this.prepareWorkspaceArchive({ operationId: id, scope })
@@ -605,10 +652,14 @@ export class ArchiveAndQuitCoordinator {
         if (
           preview.value.tasks.length ||
           (preview.value.terminals?.length ?? 0) > 0 ||
+          preview.value.worktree ||
           preview.value.blockedReason
         )
           throw new WorkspaceArchiveConflictError(
-            preview.value.blockedReason ?? 'Review the running tasks before archiving this item.',
+            preview.value.blockedReason ??
+              (preview.value.worktree
+                ? 'Confirm whether to keep or remove the worktree before archiving this Session.'
+                : 'Review the running tasks before archiving this item.'),
           )
       }
       const work = this.archiveWork(scope)
@@ -787,11 +838,40 @@ export class ArchiveAndQuitCoordinator {
         }
         await this.core.terminalCoordinator.releaseIdleProjectTerminals(scope.projectId)
       }
-      const archivedResult = this.core.conversations.archives.finish(id, outcomes, () => {
-        const result = commit(id)
-        if (!result.ok) throw new WorkspaceArchiveConflictError(result.error.message)
-        return result
-      })
+      let worktreeRemovedInFlight = false
+      if (removingWorktree && sessionWorktree) {
+        if (this.core.terminalCoordinator?.closeWorktreeTerminals) {
+          const closed = await this.core.terminalCoordinator.closeWorktreeTerminals(
+            sessionWorktree.id,
+          )
+          if (!closed.closedAll) {
+            throw new WorkspaceArchiveConflictError(
+              'Open terminals in this worktree could not be confirmed closed. Nothing was archived or deleted.',
+            )
+          }
+        }
+        const eviction = await this.core.evictIdleAdaptersForCwd(sessionWorktree.canonicalPath)
+        if (!eviction.drained) {
+          throw new WorkspaceArchiveConflictError(
+            'An active or unconfirmed agent process is still using this worktree. Wait for it to finish, or choose Keep worktree on disk.',
+          )
+        }
+        await this.core.sessionWorktrees?.removeWorktreeForArchive(sessionWorktree.id)
+        worktreeRemovedInFlight = true
+      }
+      let archivedResult: RpcResult<T>
+      try {
+        archivedResult = this.core.conversations.archives.finish(id, outcomes, () => {
+          const result = commit(id)
+          if (!result.ok) throw new WorkspaceArchiveConflictError(result.error.message)
+          return result
+        })
+      } catch (finishError) {
+        if (worktreeRemovedInFlight && sessionWorktree) {
+          this.core.sessionWorktrees?.reconcileFailedArchiveRemoval(sessionWorktree.id)
+        }
+        throw finishError
+      }
       releaseTerminalLock?.()
       releaseTerminalLock = undefined
       const archivedSessionIds = new Set<string>(scopeSessionIds)
@@ -803,12 +883,20 @@ export class ArchiveAndQuitCoordinator {
       )
       if (scope.kind === 'project') {
         const project = this.core.projects.find(scope.projectId)
+        const worktreePaths =
+          this.core.sessionWorktrees?.listWorktreePathsForProject(scope.projectId) ?? []
+        for (const wtPath of worktreePaths) {
+          retireTasks.push(this.core.evictIdleAdaptersForCwd(wtPath))
+        }
         for (const pool of new Set([
           ...this.core.agyConnectionPools.values(),
           ...this.core.retiringAgyPools,
         ])) {
           if (project) {
             retireTasks.push(pool.retireFullAccess({ cwd: project.directoryPath }))
+          }
+          for (const wtPath of worktreePaths) {
+            retireTasks.push(pool.retireFullAccess({ cwd: wtPath }))
           }
           retireTasks.push(
             pool.retireFullAccess({

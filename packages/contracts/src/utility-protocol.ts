@@ -77,8 +77,10 @@ import {
   type SessionForkResult,
   sessionCheckpointRestoreAndForkInputSchema,
   sessionCheckpointRestoreAndForkResultSchema,
+  sessionWorktreeMutationResultSchema,
   type SessionCheckpointRestoreAndForkInput,
   type SessionCheckpointRestoreAndForkResult,
+  type SessionWorktreeMutationResult,
   type ConversationQueueActionInput,
   type ConversationQueueReturnInput,
   type ConversationQueueEnabledInput,
@@ -262,6 +264,17 @@ import {
   type SchedulingActivityRead,
   type SchedulingActivityPage,
 } from './scheduling-settings.js'
+import {
+  projectWorktreeListInputSchema,
+  projectWorktreeOverviewSchema,
+  sessionWorktreeBindInputSchema,
+  sessionWorktreeRecreateInputSchema,
+  type ProjectWorktreeListInput,
+  type ProjectWorktreeOverview,
+  type SessionWorktreeArchiveDisposition,
+  type SessionWorktreeBindInput,
+  type SessionWorktreeRecreateInput,
+} from './session-worktrees.js'
 import {
   createSideChatInputSchema,
   createSideChatReceiptSchema,
@@ -899,6 +912,21 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     input: sessionDiffFileReadInputSchema,
   }),
   z.strictObject({
+    type: z.literal('project-worktrees.list.request'),
+    requestId: z.string().uuid(),
+    input: projectWorktreeListInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('session-worktree.bind.request'),
+    requestId: z.string().uuid(),
+    input: sessionWorktreeBindInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('session-worktree.recreate.request'),
+    requestId: z.string().uuid(),
+    input: sessionWorktreeRecreateInputSchema,
+  }),
+  z.strictObject({
     type: z.literal('side-chat.create.request'),
     requestId: z.string().uuid(),
     input: createSideChatInputSchema,
@@ -1296,6 +1324,21 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
     result: rpcResultSchema(sessionDiffPageSchema),
   }),
   z.strictObject({
+    type: z.literal('project-worktrees.list.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(projectWorktreeOverviewSchema),
+  }),
+  z.strictObject({
+    type: z.literal('session-worktree.bind.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(sessionWorktreeMutationResultSchema),
+  }),
+  z.strictObject({
+    type: z.literal('session-worktree.recreate.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(sessionWorktreeMutationResultSchema),
+  }),
+  z.strictObject({
     type: z.literal('side-chat.create.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(createSideChatReceiptSchema),
@@ -1533,8 +1576,21 @@ export interface DesktopBridge {
   createSession(input: SessionCreateInput): Promise<RpcResult<SessionCatalogChange>>
   renameSession(input: SessionRenameInput): Promise<RpcResult<SessionCatalogChange>>
   markSessionRead(input: SessionMarkReadInput): Promise<RpcResult<SessionCatalogChange>>
-  archiveSession(sessionId: string, operationId?: string): Promise<RpcResult<SessionCatalogChange>>
+  archiveSession(
+    sessionId: string,
+    operationId?: string,
+    worktreeDisposition?: SessionWorktreeArchiveDisposition,
+  ): Promise<RpcResult<SessionCatalogChange>>
   restoreSession(sessionId: string): Promise<RpcResult<SessionCatalogChange>>
+  listProjectWorktrees?(
+    input: ProjectWorktreeListInput,
+  ): Promise<RpcResult<ProjectWorktreeOverview>>
+  bindSessionWorktree?(
+    input: SessionWorktreeBindInput,
+  ): Promise<RpcResult<SessionWorktreeMutationResult>>
+  recreateSessionWorktree?(
+    input: SessionWorktreeRecreateInput,
+  ): Promise<RpcResult<SessionWorktreeMutationResult>>
   setSessionSidebarHidden(
     input: SessionSidebarHiddenInput,
   ): Promise<RpcResult<SessionCatalogChange>>

@@ -771,6 +771,13 @@
       "when": 1795960153129,
       "tag": "0109_workspace_sync_watermark",
       "breakpoints": true
+    },
+    {
+      "idx": 110,
+      "version": "6",
+      "when": 1796026618446,
+      "tag": "0110_session_worktrees",
+      "breakpoints": true
     }
   ]
 }

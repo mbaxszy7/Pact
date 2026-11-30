@@ -8,6 +8,7 @@ import type {
   RelayDecisionAnswer,
   RuntimeAgentId,
   SessionCatalogChange,
+  SessionCreateWorktreeInput,
   SessionPermissionSaveInput,
   SessionSpeedSaveInput,
   SideChatSyncMainReceipt,
@@ -188,6 +189,13 @@ export interface ConversationViewProps {
   onOpenProjectFile: (target: ProjectFileTarget) => void
   onOpenComment: (comment: AnchoredComment) => void
   onNotice: (message: string) => void
+  projectName?: string | undefined
+  onBindWorktree?:
+    | ((sessionId: string, target: SessionCreateWorktreeInput) => Promise<void>)
+    | undefined
+  onRecreateWorktree?: ((sessionId: string) => Promise<void>) | undefined
+  onArchiveSession?: ((sessionId: string) => void) | undefined
+  onJumpToSession?: ((sessionId: string) => void) | undefined
   messageNavigation?: ConversationMessageNavigation | undefined
 }
 
@@ -272,6 +280,11 @@ export function ConversationView({
   onOpenProjectFile,
   onOpenComment,
   onNotice,
+  projectName,
+  onBindWorktree,
+  onRecreateWorktree,
+  onArchiveSession,
+  onJumpToSession,
   messageNavigation,
 }: ConversationViewProps): React.JSX.Element {
   const [forkPoint, setForkPoint] = useState<{
@@ -2157,6 +2170,11 @@ export function ConversationView({
         workspaceRecoveryRequired={workspaceRecoveryRequired}
         recoveringWorkspace={recoveringWorkspace}
         onRecoverWorkspace={workspaceRecoveryRequired ? handleRecoverWorkspace : undefined}
+        projectName={projectName}
+        onBindWorktree={onBindWorktree}
+        onRecreateWorktree={onRecreateWorktree}
+        onArchiveSession={onArchiveSession}
+        onJumpToSession={onJumpToSession}
       />
 
       {replacement && replacementTask ? (

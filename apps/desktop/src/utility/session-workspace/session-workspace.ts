@@ -44,11 +44,17 @@ import {
   ProjectCatalogRepository,
   SessionRepository,
   SessionSettingsConflictError,
+  SessionWorktreeConflictError,
   StaleCatalogCursorError,
   StaleSessionGroupError,
 } from '@pact/persistence'
 
 import { DefaultSessionSettings } from '../default-session-settings/default-session-settings'
+import {
+  SessionWorktreeError,
+  type PreparedNewWorktree,
+  type SessionWorktreeManager,
+} from '../session-worktree/session-worktree-manager'
 import {
   defaultResolveSessionWorkspaceRoot,
   type SessionWorkspaceRootResolver,
@@ -64,6 +70,7 @@ export class SessionWorkspace {
     private readonly onTitleChanged?: (sessionId: string) => void,
     private readonly onNativeMetadataChanged?: () => void,
     private readonly resolveSessionWorkspaceRoot: SessionWorkspaceRootResolver = defaultResolveSessionWorkspaceRoot,
+    private readonly sessionWorktrees?: SessionWorktreeManager,
   ) {}
 
   readQuitRecent(): NativeSessionRow[] {
@@ -310,6 +317,81 @@ export class SessionWorkspace {
       )
       if (!validation.ok) return validation
       const createdAt = new Date().toISOString()
+
+      const worktreeRequest = input.worktree
+      if (worktreeRequest && worktreeRequest.mode !== 'main') {
+        if (!this.sessionWorktrees) {
+          return {
+            ok: false,
+            error: {
+              code: 'RUNTIME_UNAVAILABLE',
+              message: 'Isolated worktrees are unavailable in this runtime.',
+            },
+          }
+        }
+        if (worktreeRequest.mode === 'reuse') {
+          await this.sessionWorktrees.assertPreservedWorktreeReady(
+            input.projectId,
+            worktreeRequest.worktreeId,
+          )
+          return {
+            ok: true,
+            value: this.sessions.create(
+              {
+                id: input.sessionId,
+                projectId: input.projectId,
+                title: 'New session',
+                createdAt,
+              },
+              input.settings,
+              input.groupId ?? null,
+              input.expectedGroupRevision,
+              { mode: 'reuse', worktreeId: worktreeRequest.worktreeId },
+            ),
+          }
+        }
+        let prepared: PreparedNewWorktree | undefined
+        try {
+          prepared = await this.sessionWorktrees.prepareNewWorktree(input.projectId, {
+            baseRef: worktreeRequest.baseRef,
+            branchName: worktreeRequest.branchName,
+          })
+          const created = this.sessions.create(
+            {
+              id: input.sessionId,
+              projectId: input.projectId,
+              title: 'New session',
+              createdAt,
+            },
+            input.settings,
+            input.groupId ?? null,
+            input.expectedGroupRevision,
+            {
+              mode: 'new',
+              worktreeId: prepared.worktreeId,
+              canonicalPath: prepared.canonicalPath,
+              branchName: prepared.branchName,
+              baseCommitOid: prepared.baseCommitOid,
+            },
+          )
+          return {
+            ok: true,
+            value: {
+              ...created,
+              ...(prepared.copiedEnvFiles.length
+                ? { copiedEnvFiles: prepared.copiedEnvFiles }
+                : {}),
+              ...(prepared.skippedEnvSymlinks.length
+                ? { skippedEnvSymlinks: prepared.skippedEnvSymlinks }
+                : {}),
+            },
+          }
+        } catch (error) {
+          if (prepared) await prepared.rollback()
+          throw error
+        }
+      }
+
       return {
         ok: true,
         value: this.sessions.create(
@@ -334,7 +416,12 @@ export class SessionWorkspace {
 
   archive(input: SessionArchiveInput): RpcResult<SessionCatalogChange> {
     try {
-      return { ok: true, value: this.sessions.archive(input.sessionId, input.operationId) }
+      return {
+        ok: true,
+        value: this.sessions.archive(input.sessionId, input.operationId, {
+          removeWorktree: input.worktreeDisposition === 'remove',
+        }),
+      }
     } catch (error) {
       return SessionWorkspace.catalogMutationFailure(error, 'Session could not be deleted.')
     } finally {
@@ -625,14 +712,15 @@ export class SessionWorkspace {
     return { ok: true, value: { session, projectDirectory: effectiveCwd } }
   }
 
-  private static catalogMutationFailure(
-    error: unknown,
-    fallback: string,
-  ): {
-    ok: false
-    error: { code: 'CONFLICT' | 'INTERNAL' | 'UNCERTAIN'; message: string }
-  } {
-    if (error instanceof SessionSettingsConflictError || error instanceof StaleSessionGroupError) {
+  private static catalogMutationFailure(error: unknown, fallback: string): RpcResult<never> {
+    if (error instanceof SessionWorktreeError) {
+      return { ok: false, error: { code: error.code, message: error.message } }
+    }
+    if (
+      error instanceof SessionSettingsConflictError ||
+      error instanceof StaleSessionGroupError ||
+      error instanceof SessionWorktreeConflictError
+    ) {
       return { ok: false, error: { code: 'CONFLICT', message: error.message } }
     }
     return error instanceof OversizedCatalogSessionError

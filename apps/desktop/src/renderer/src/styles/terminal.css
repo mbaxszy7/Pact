@@ -149,6 +149,10 @@
       box-shadow 140ms var(--ease-silk-out);
   }
 
+  .pact-terminal-tab-group[data-worktree='true'] {
+    max-width: 18rem;
+  }
+
   .pact-terminal-tab-group[data-active='true'] {
     background: var(--pact-surface-raised);
     border-color: var(--pact-border);

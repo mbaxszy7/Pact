@@ -10,6 +10,7 @@ import {
   FolderClosed,
   FolderOpen,
   FolderPlus,
+  GitBranch,
   LoaderCircle,
   MessageSquare,
   MoreHorizontal,
@@ -1362,7 +1363,11 @@ export function ProjectNavigation({
                     data-selected={selected}
                     aria-disabled={row.pending || undefined}
                     aria-current={selected ? 'page' : undefined}
-                    aria-label={session.title}
+                    aria-label={
+                      session.worktree
+                        ? `${session.title} · Worktree ${session.worktree.branchName}`
+                        : session.title
+                    }
                     data-nav-primary
                     type="button"
                     onClick={() => {
@@ -1372,12 +1377,27 @@ export function ProjectNavigation({
                       onSelectSession(session.id)
                     }}
                   >
-                    <MessageSquare
-                      aria-hidden="true"
-                      className="size-3.5 shrink-0"
-                      strokeWidth={1.75}
-                    />
-                    <span className="min-w-0 flex-1 truncate" title={session.title}>
+                    {session.worktree ? (
+                      <GitBranch
+                        aria-hidden="true"
+                        className="size-3.5 shrink-0 text-focus"
+                        strokeWidth={1.9}
+                      />
+                    ) : (
+                      <MessageSquare
+                        aria-hidden="true"
+                        className="size-3.5 shrink-0"
+                        strokeWidth={1.75}
+                      />
+                    )}
+                    <span
+                      className="min-w-0 flex-1 truncate"
+                      title={
+                        session.worktree
+                          ? `${session.title} · Worktree: ${session.worktree.branchName}`
+                          : session.title
+                      }
+                    >
                       {session.title}
                     </span>
                     <SessionActivityIndicator

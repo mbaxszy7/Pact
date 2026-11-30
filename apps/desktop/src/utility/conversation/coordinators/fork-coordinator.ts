@@ -137,6 +137,16 @@ export class ForkCoordinator {
         const prepared = await this.core.prepareSession(sourceSessionId, owner.controller.signal)
         if (!prepared.ok) return prepared
         const session = prepared.value.session
+        if (session.worktree) {
+          return {
+            ok: false,
+            error: {
+              code: 'CONFLICT',
+              message:
+                'Forking an isolated worktree Session is not supported yet. Start a new Session in a worktree instead.',
+            },
+          }
+        }
         if (
           this.core.conversations.sessionHasNativeWork(sourceSessionId) ||
           this.core.conversations.forkOperation(sourceSessionId)?.ready === false
@@ -376,6 +386,16 @@ export class ForkCoordinator {
       const prepared = await this.core.prepareSession(input.sessionId, owner.controller.signal)
       if (!prepared.ok) return prepared
       const session = prepared.value.session
+      if (session.worktree) {
+        return {
+          ok: false,
+          error: {
+            code: 'CONFLICT',
+            message:
+              'Restore and fork is not supported for isolated worktree Sessions yet. Use Restore without forking instead.',
+          },
+        }
+      }
       if (
         this.core.conversations.sessionHasNativeWork(input.sessionId) ||
         this.core.conversations.forkOperation(input.sessionId)?.ready === false

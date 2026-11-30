@@ -135,6 +135,43 @@ export const projects = sqliteTable('projects', {
   nextSessionGroupOrdinal: integer('next_session_group_ordinal').notNull().default(1),
 })
 
+export const sessionWorktrees = sqliteTable(
+  'session_worktrees',
+  {
+    id: text('id').primaryKey(),
+    projectId: text('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'restrict' }),
+    canonicalPath: text('canonical_path').notNull(),
+    branchName: text('branch_name').notNull(),
+    baseRef: text('base_ref').notNull(),
+    baseCommitOid: text('base_commit_oid'),
+    status: text('status', {
+      enum: ['creating', 'active', 'preserved', 'missing', 'removing', 'removed'],
+    })
+      .notNull()
+      .default('creating'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+    removedAt: text('removed_at'),
+  },
+  (table) => [
+    uniqueIndex('session_worktrees_canonical_path_live_unique')
+      .on(table.canonicalPath)
+      .where(sql`${table.status} <> 'removed'`),
+    index('session_worktrees_project_status_idx').on(
+      table.projectId,
+      table.status,
+      table.updatedAt,
+      table.id,
+    ),
+    check(
+      'session_worktrees_status_check',
+      sql.raw("status IN ('creating', 'active', 'preserved', 'missing', 'removing', 'removed')"),
+    ),
+  ],
+)
+
 export const sessions = sqliteTable(
   'sessions',
   {
@@ -189,6 +226,7 @@ export const sessions = sqliteTable(
     anchorQuotePreview: text('anchor_quote_preview'),
     anchorStartOffset: integer('anchor_start_offset'),
     anchorEndOffset: integer('anchor_end_offset'),
+    worktreeId: text('worktree_id').references(() => sessionWorktrees.id, { onDelete: 'restrict' }),
     mutationSeq: integer('mutation_seq').notNull().default(0),
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),
@@ -208,6 +246,11 @@ export const sessions = sqliteTable(
       .on(table.projectId, table.createdAt, table.id)
       .where(sql`${table.status} <> 'archived'`),
     index('sessions_parent_created_id_idx').on(table.parentSessionId, table.createdAt, table.id),
+    uniqueIndex('sessions_active_worktree_unique')
+      .on(table.worktreeId)
+      .where(
+        sql`${table.worktreeId} IS NOT NULL AND ${table.parentSessionId} IS NULL AND ${table.archivedAt} IS NULL AND ${table.status} <> 'archived'`,
+      ),
     uniqueIndex('sessions_id_project_unique').on(table.id, table.projectId),
     check(
       'sessions_side_chat_origin_check',
@@ -2419,6 +2462,7 @@ export const schema = {
   sessionCatalogRevisions,
   runtimeCliPaths,
   projects,
+  sessionWorktrees,
   sessions,
   sessionSettingsRevisions,
   conversationMessages,

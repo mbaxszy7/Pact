@@ -52,6 +52,7 @@ import type {
   ListSideChatsPage,
   SideChatCursor,
   SideChatSummary,
+  SessionWorktreeSummary,
 } from '@pact/contracts'
 
 import {
@@ -89,6 +90,7 @@ import {
   relayDecisions,
   sessionCatalogRevisions,
   sessionSettingsRevisions,
+  sessionWorktrees,
   sessions,
   sessionForkOperations,
   nativeAgentContexts,
@@ -126,6 +128,10 @@ import {
   type SessionGroupHost,
   updateSessionGroup as updateSessionGroupQuery,
 } from './session-repository/session-group-queries.js'
+import {
+  SessionWorktreeConflictError,
+  toSessionWorktreeSummary,
+} from './session-worktree-repository.js'
 import { trimToSurrogateSafePrefix } from './side-chat-persistence.js'
 
 export { StaleSessionGroupError }
@@ -521,6 +527,7 @@ export class SessionRepository {
           session: sessions,
           forkError: sessionForkErrorExpr,
           settings: sessionSettingsRevisions,
+          worktree: sessionWorktrees,
           latestRun: {
             agentId: agentRuns.agentId,
             status: agentRuns.status,
@@ -541,6 +548,7 @@ export class SessionRepository {
             eq(sessionSettingsRevisions.revision, sessions.settingsRevision),
           ),
         )
+        .leftJoin(sessionWorktrees, eq(sessionWorktrees.id, sessions.worktreeId))
         .leftJoin(agentRuns, eq(agentRuns.id, latestRunId))
         .where(and(eq(sessions.projectId, projectId), liveRootSessions(), after))
         .orderBy(desc(sessions.createdAt), desc(sessions.id))
@@ -557,6 +565,14 @@ export class SessionRepository {
           row.latestRun ?? undefined,
           row.latestCompletedMessageSequence ?? undefined,
           row.groupId,
+          undefined,
+          row.worktree
+            ? row.worktree.status === 'removed'
+              ? row.session.status === 'archived'
+                ? undefined
+                : { ...toSessionWorktreeSummary(row.worktree), status: 'missing' as const }
+              : toSessionWorktreeSummary(row.worktree)
+            : undefined,
         )
         if (row.forkError) projected.activity = { state: 'error' }
         const entityBytes = Buffer.byteLength(JSON.stringify(projected), 'utf8') + 1
@@ -930,6 +946,7 @@ export class SessionRepository {
       .select({
         session: sessions,
         settings: sessionSettingsRevisions,
+        worktree: sessionWorktrees,
         forkError: sessionForkErrorExpr,
         latestRun: {
           agentId: agentRuns.agentId,
@@ -944,6 +961,7 @@ export class SessionRepository {
       })
       .from(sessions)
       .innerJoin(sessionSettingsRevisions, settingsJoin)
+      .leftJoin(sessionWorktrees, eq(sessionWorktrees.id, sessions.worktreeId))
       .leftJoin(agentRuns, eq(agentRuns.id, latestRunId))
     const rows = candidates
       ? projection
@@ -976,6 +994,14 @@ export class SessionRepository {
         row.latestRun ?? undefined,
         row.latestCompletedMessageSequence ?? undefined,
         scope.kind === 'group' ? scope.groupId : null,
+        undefined,
+        row.worktree
+          ? row.worktree.status === 'removed'
+            ? row.session.status === 'archived'
+              ? undefined
+              : { ...toSessionWorktreeSummary(row.worktree), status: 'missing' as const }
+            : toSessionWorktreeSummary(row.worktree)
+          : undefined,
       )
       if (row.forkError) session.activity = { state: 'error' }
       return { session, groupPosition: position }
@@ -1094,6 +1120,34 @@ export class SessionRepository {
       .from(sessionGroupMembers)
       .where(eq(sessionGroupMembers.sessionId, sessionId))
       .get()
+    let worktreeSummary: SessionWorktreeSummary | undefined
+    if (row) {
+      let effectiveWorktreeId = row.session.worktreeId
+      if (!effectiveWorktreeId && row.session.parentSessionId) {
+        effectiveWorktreeId =
+          this.database
+            .select({ worktreeId: sessions.worktreeId })
+            .from(sessions)
+            .where(eq(sessions.id, row.session.parentSessionId))
+            .get()?.worktreeId ?? null
+      }
+      if (effectiveWorktreeId) {
+        const wt = this.database
+          .select()
+          .from(sessionWorktrees)
+          .where(eq(sessionWorktrees.id, effectiveWorktreeId))
+          .get()
+        if (wt) {
+          if (wt.status === 'removed') {
+            if (row.session.status !== 'archived') {
+              worktreeSummary = { ...toSessionWorktreeSummary(wt), status: 'missing' }
+            }
+          } else {
+            worktreeSummary = toSessionWorktreeSummary(wt)
+          }
+        }
+      }
+    }
     const projected = row
       ? SessionRepository.toSession(
           row.session,
@@ -1102,6 +1156,7 @@ export class SessionRepository {
           latestCompletedMessage?.sequence,
           membership?.groupId ?? null,
           row.session.parentSessionId ? Boolean(row.sideChatHasContext) : undefined,
+          worktreeSummary,
         )
       : undefined
     if (projected && row?.forkError) projected.activity = { state: 'error' }
@@ -1127,6 +1182,13 @@ export class SessionRepository {
     settings: DefaultSessionSettings,
     groupId: string | null = null,
     expectedGroupRevision?: number,
+    worktree?: {
+      mode: 'new' | 'reuse'
+      worktreeId: string
+      canonicalPath?: string
+      branchName?: string
+      baseCommitOid?: string | null
+    },
   ): SessionCatalogChange {
     const groupRevision = this.database.transaction((transaction) => {
       assertProjectAvailable(transaction, record.projectId)
@@ -1142,10 +1204,68 @@ export class SessionRepository {
           .get()
         if (!group) throw new Error('The target Session group no longer exists.')
       }
+      if (worktree) {
+        const wt = transaction
+          .select()
+          .from(sessionWorktrees)
+          .where(eq(sessionWorktrees.id, worktree.worktreeId))
+          .get()
+        if (!wt || wt.projectId !== record.projectId) {
+          throw new SessionWorktreeConflictError('This worktree does not belong to this Project.')
+        }
+        if (worktree.mode === 'new') {
+          if (wt.status !== 'creating') {
+            throw new SessionWorktreeConflictError('This worktree is no longer available to bind.')
+          }
+          transaction
+            .update(sessionWorktrees)
+            .set({
+              status: 'active',
+              ...(worktree.canonicalPath !== undefined
+                ? { canonicalPath: worktree.canonicalPath }
+                : {}),
+              ...(worktree.branchName !== undefined ? { branchName: worktree.branchName } : {}),
+              ...(worktree.baseCommitOid !== undefined
+                ? { baseCommitOid: worktree.baseCommitOid }
+                : {}),
+              updatedAt: record.createdAt,
+            })
+            .where(eq(sessionWorktrees.id, worktree.worktreeId))
+            .run()
+        } else {
+          const activeOwner = transaction
+            .select({ id: sessions.id, title: sessions.title })
+            .from(sessions)
+            .where(
+              and(
+                eq(sessions.worktreeId, worktree.worktreeId),
+                isNull(sessions.parentSessionId),
+                isNull(sessions.archivedAt),
+                ne(sessions.status, 'archived'),
+              ),
+            )
+            .limit(1)
+            .get()
+          if (activeOwner) {
+            throw new SessionWorktreeConflictError(
+              `This worktree is currently in use by “${activeOwner.title}”.`,
+            )
+          }
+          if (wt.status !== 'preserved') {
+            throw new SessionWorktreeConflictError('This worktree is not available for reuse.')
+          }
+          transaction
+            .update(sessionWorktrees)
+            .set({ status: 'active', updatedAt: record.createdAt })
+            .where(eq(sessionWorktrees.id, worktree.worktreeId))
+            .run()
+        }
+      }
       transaction
         .insert(sessions)
         .values({
           ...record,
+          ...(worktree ? { worktreeId: worktree.worktreeId } : {}),
           titleSource: 'placeholder',
           status: 'draft',
           settingsRevision: 1,
@@ -1629,7 +1749,11 @@ export class SessionRepository {
     return this.change(sessionId)
   }
 
-  archive(sessionId: string, operationId?: string): SessionCatalogChange {
+  archive(
+    sessionId: string,
+    operationId?: string,
+    options?: { removeWorktree?: boolean },
+  ): SessionCatalogChange {
     const archivedAt = new Date().toISOString()
     this.database.transaction((transaction) => {
       const target = transaction
@@ -1637,6 +1761,7 @@ export class SessionRepository {
           id: sessions.id,
           parentSessionId: sessions.parentSessionId,
           archivedAt: sessions.archivedAt,
+          worktreeId: sessions.worktreeId,
         })
         .from(sessions)
         .where(eq(sessions.id, sessionId))
@@ -1654,6 +1779,26 @@ export class SessionRepository {
         .returning({ id: sessions.id })
         .all()
       if (updated.length === 0) return
+      if (!target.parentSessionId && target.worktreeId) {
+        if (options?.removeWorktree) {
+          transaction
+            .update(sessionWorktrees)
+            .set({ status: 'removed', removedAt: archivedAt, updatedAt: archivedAt })
+            .where(eq(sessionWorktrees.id, target.worktreeId))
+            .run()
+        } else {
+          transaction
+            .update(sessionWorktrees)
+            .set({ status: 'preserved', updatedAt: archivedAt })
+            .where(
+              and(
+                eq(sessionWorktrees.id, target.worktreeId),
+                eq(sessionWorktrees.status, 'active'),
+              ),
+            )
+            .run()
+        }
+      }
       for (const row of updated) updateSessionNativeMetadata(transaction, row.id)
       transaction
         .update(sessionCatalogRevisions)
@@ -1661,7 +1806,8 @@ export class SessionRepository {
         .where(eq(sessionCatalogRevisions.id, 1))
         .run()
     })
-    return this.change(sessionId)
+    const change = this.change(sessionId)
+    return options?.removeWorktree ? { ...change, worktreeRemoved: true } : change
   }
 
   restore(sessionId: string): SessionCatalogChange {
@@ -1674,6 +1820,7 @@ export class SessionRepository {
           parentSessionId: sessions.parentSessionId,
           status: sessions.status,
           archivedAt: sessions.archivedAt,
+          worktreeId: sessions.worktreeId,
         })
         .from(sessions)
         .where(eq(sessions.id, sessionId))
@@ -1692,6 +1839,44 @@ export class SessionRepository {
       }
       const archivedFilter = sql`(${sessions.archivedAt} IS NOT NULL OR ${sessions.status} = 'archived')`
       if (!target.archivedAt && target.status !== 'archived') return
+      if (!target.parentSessionId && target.worktreeId) {
+        const worktree = transaction
+          .select()
+          .from(sessionWorktrees)
+          .where(eq(sessionWorktrees.id, target.worktreeId))
+          .get()
+        if (!worktree || worktree.status === 'removed' || worktree.status === 'removing') {
+          throw new SessionWorktreeConflictError(
+            'This Session’s worktree was removed and cannot be restored.',
+          )
+        }
+        const activeOwner = transaction
+          .select({ id: sessions.id, title: sessions.title })
+          .from(sessions)
+          .where(
+            and(
+              eq(sessions.worktreeId, target.worktreeId),
+              isNull(sessions.parentSessionId),
+              isNull(sessions.archivedAt),
+              ne(sessions.status, 'archived'),
+              ne(sessions.id, sessionId),
+            ),
+          )
+          .limit(1)
+          .get()
+        if (activeOwner) {
+          throw new SessionWorktreeConflictError(
+            `This Session’s worktree is now in use by “${activeOwner.title}”.`,
+          )
+        }
+        if (worktree.status === 'preserved') {
+          transaction
+            .update(sessionWorktrees)
+            .set({ status: 'active', updatedAt: restoredAt })
+            .where(eq(sessionWorktrees.id, target.worktreeId))
+            .run()
+        }
+      }
       const cascadeScope = target.parentSessionId
         ? and(eq(sessions.id, sessionId), archivedFilter)
         : or(
@@ -1781,7 +1966,22 @@ export class SessionRepository {
       .where(eq(sessionCatalogRevisions.id, 1))
       .get()?.revision
     if (revision === undefined) throw new Error('Session Catalog revision is unavailable.')
-    const result: SessionCatalogChange = { kind: 'change', revision, session }
+    let worktreeRemoved = false
+    if (session.status === 'archived') {
+      const bound = this.database
+        .select({ status: sessionWorktrees.status })
+        .from(sessions)
+        .innerJoin(sessionWorktrees, eq(sessions.worktreeId, sessionWorktrees.id))
+        .where(eq(sessions.id, sessionId))
+        .get()
+      worktreeRemoved = bound?.status === 'removed'
+    }
+    const result: SessionCatalogChange = {
+      kind: 'change',
+      revision,
+      session,
+      ...(worktreeRemoved ? { worktreeRemoved: true } : {}),
+    }
     if (SessionRepository.responseBytes(result) > SESSION_CATALOG_PAGE_BYTES) {
       throw new OversizedCatalogSessionError(session)
     }
@@ -1837,6 +2037,7 @@ export class SessionRepository {
     latestCompletedMessageSequence?: number,
     groupId: string | null = null,
     sideChatHasContext?: boolean,
+    worktree?: SessionWorktreeSummary,
   ): CollaborationSession {
     const title = projectSessionTitle(
       session.title,
@@ -1862,6 +2063,7 @@ export class SessionRepository {
     if (groupId) result.groupId = groupId
     if (session.archivedAt) result.archivedAt = session.archivedAt
     if (session.sidebarHidden) result.sidebarHidden = true
+    if (worktree) result.worktree = worktree
     if (session.parentSessionId) {
       result.parentSessionId = session.parentSessionId
       if (sideChatHasContext !== undefined) result.sideChatHasContext = sideChatHasContext

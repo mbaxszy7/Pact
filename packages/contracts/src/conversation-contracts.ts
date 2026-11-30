@@ -47,6 +47,12 @@ import {
   sessionPageScopeSchema,
   type RuntimeAgentId,
 } from './runtime-and-sessions.js'
+import {
+  SESSION_WORKTREE_ENV_MAX_FILES,
+  sessionCreateWorktreeInputSchema,
+  sessionWorktreeArchiveDispositionSchema,
+  sessionWorktreeSummarySchema,
+} from './session-worktrees.js'
 import { CONVERSATION_ACTIVE_SESSIONS_PER_VIEWER, originSideChatSchema } from './side-chats.js'
 import { skillSelectionsSchema } from './skills.js'
 import {
@@ -127,6 +133,7 @@ export const sessionCreateInputSchema = z
     groupId: z.string().uuid().optional(),
     expectedGroupRevision: z.number().int().nonnegative().optional(),
     settings: defaultSessionSettingsSchema,
+    worktree: sessionCreateWorktreeInputSchema.optional(),
   })
   .refine(
     (input) => Boolean(input.groupId) === (input.expectedGroupRevision !== undefined),
@@ -143,8 +150,16 @@ export type SessionSettingsInput = z.infer<typeof sessionSettingsInputSchema>
 export const sessionArchiveInputSchema = z.strictObject({
   sessionId: z.string().uuid(),
   operationId: z.string().uuid().optional(),
+  worktreeDisposition: sessionWorktreeArchiveDispositionSchema.optional(),
 })
 export type SessionArchiveInput = z.infer<typeof sessionArchiveInputSchema>
+
+export const sessionWorktreeMutationResultSchema = z.strictObject({
+  change: sessionCatalogChangeSchema,
+  copiedEnvFiles: z.array(z.string().min(1).max(255)).max(SESSION_WORKTREE_ENV_MAX_FILES),
+  skippedEnvSymlinks: z.array(z.string().min(1).max(255)).max(SESSION_WORKTREE_ENV_MAX_FILES),
+})
+export type SessionWorktreeMutationResult = z.infer<typeof sessionWorktreeMutationResultSchema>
 
 export const sessionSidebarHiddenInputSchema = z.strictObject({
   sessionId: z.string().uuid(),
@@ -875,6 +890,7 @@ export const conversationSnapshotSchema = z.strictObject({
     activity: sessionActivitySchema,
     hasUnread: z.boolean(),
     updatedAt: z.string().datetime(),
+    worktree: sessionWorktreeSummarySchema.optional(),
   }),
   messages: z.array(conversationMessageSchema),
   comments: z.array(anchoredCommentSchema),

@@ -73,6 +73,14 @@ export {
   StaleSessionGroupError,
   type NewSessionRecord,
 } from './session-repository.js'
+export {
+  SessionWorktreeConflictError,
+  SessionWorktreeRepository,
+  toSessionWorktreeSummary,
+  type CreateSessionWorktreeRecordInput,
+  type ProjectWorktreeOwnershipRecord,
+  type SessionWorktreeRecord,
+} from './session-worktree-repository.js'
 
 export {
   type RuntimeAgentId,
@@ -107,6 +115,7 @@ export {
   sessionCatalogRevisions,
   pactSchemaMeta,
   projects,
+  sessionWorktrees,
   nativeAgentContexts,
   runtimeCliPaths,
   sessions,

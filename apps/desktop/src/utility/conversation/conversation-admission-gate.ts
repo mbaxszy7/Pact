@@ -41,8 +41,11 @@ export class ConversationAdmissionGate {
     includeBackground = false,
     ignoreFork?: object,
     allowUnresolvedArchive = false,
+    ignoreWorkspaceSwitch = false,
   ): boolean {
     return (
+      (!ignoreWorkspaceSwitch &&
+        Boolean(this.core.sessionWorktrees?.isSessionWorkspaceBusy(sessionId))) ||
       this.core.conversations.archives.blocksSession(sessionId, allowUnresolvedArchive) ||
       [...this.core.nativeForks.values()].some(
         (owner) =>
@@ -134,6 +137,7 @@ export class ConversationAdmissionGate {
 
   forkBlocked(sessionId: string): boolean {
     return (
+      Boolean(this.core.sessions.find(sessionId)?.worktree) ||
       this.hasSessionOperation(sessionId, true) ||
       this.core.conversations.sessionHasNativeWork(sessionId) ||
       this.core.conversations.sourceHasPendingFork(sessionId) ||

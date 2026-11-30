@@ -30,6 +30,7 @@ import type {
   NativePermissionDecision,
   RuntimeAgentId,
   SchedulingState,
+  SessionCreateWorktreeInput,
   SessionPermissionSaveInput,
   SessionSpeedSaveInput,
   SideChatSyncMainReceipt,
@@ -414,6 +415,13 @@ export interface ComposerIslandProps {
   workspaceRecoveryRequired?: boolean | undefined
   recoveringWorkspace?: boolean | undefined
   onRecoverWorkspace?: (() => void) | undefined
+  projectName?: string | undefined
+  onBindWorktree?:
+    | ((sessionId: string, target: SessionCreateWorktreeInput) => Promise<void>)
+    | undefined
+  onRecreateWorktree?: ((sessionId: string) => Promise<void>) | undefined
+  onArchiveSession?: ((sessionId: string) => void) | undefined
+  onJumpToSession?: ((sessionId: string) => void) | undefined
   onRespondNativePermission?: (
     operationId: string,
     permissionId: string,
@@ -540,8 +548,15 @@ export function ComposerIsland({
   workspaceRecoveryRequired = false,
   recoveringWorkspace = false,
   onRecoverWorkspace,
+  projectName,
+  onBindWorktree,
+  onRecreateWorktree,
+  onArchiveSession,
+  onJumpToSession,
 }: ComposerIslandProps): React.JSX.Element {
   const [imageDropActive, setImageDropActive] = useState(false)
+  const [switchingWorkspace, setSwitchingWorkspace] = useState(false)
+  const [recreatingWorktree, setRecreatingWorktree] = useState(false)
   const [dismissedArriveKey, setDismissedArriveKey] = useState<string | number | undefined>()
   const focusedArriveKeyRef = useRef<string | number | undefined>(undefined)
   const skillMenuRef = useRef<HTMLDivElement>(null)
@@ -555,6 +570,33 @@ export function ComposerIsland({
   const queue = snapshot?.queue
   const queuedInput = queue?.input
   const queueActions = history.queueActions
+  const effectiveWorktree = snapshot?.session.worktree ?? session.worktree
+  const worktreeMissing = effectiveWorktree?.status === 'missing'
+  const canSwitchWorkspace =
+    !isSideChat &&
+    !responseInProgress &&
+    session.status !== 'archived' &&
+    Boolean(snapshot) &&
+    (snapshot?.messages.length ?? 0) === 0 &&
+    (snapshot?.runs.length ?? 0) === 0
+  const handleBindWorktree = async (target: SessionCreateWorktreeInput): Promise<void> => {
+    if (!onBindWorktree || switchingWorkspace) return
+    setSwitchingWorkspace(true)
+    try {
+      await onBindWorktree(session.id, target)
+    } finally {
+      setSwitchingWorkspace(false)
+    }
+  }
+  const handleRecreateWorktree = async (): Promise<void> => {
+    if (!onRecreateWorktree || recreatingWorktree) return
+    setRecreatingWorktree(true)
+    try {
+      await onRecreateWorktree(session.id)
+    } finally {
+      setRecreatingWorktree(false)
+    }
+  }
 
   const isHandoffArriving =
     handoffArriveKey !== undefined && handoffArriveKey !== dismissedArriveKey
@@ -627,6 +669,57 @@ export function ComposerIsland({
         className="pact-composer-dock-fade pointer-events-none absolute inset-x-0 -top-5 h-5"
       />
       <div className={`pact-input-dock-inner mx-auto flex ${CONVERSATION_WIDTH} flex-col gap-2`}>
+        {worktreeMissing && effectiveWorktree ? (
+          <section
+            aria-label="Worktree recovery"
+            data-pact-worktree-missing-banner
+            className="rounded-control bg-status-warning-muted px-group py-3 text-caption text-status-warning-foreground"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <h3 className="flex items-center gap-2 font-medium">
+                  <TriangleAlert
+                    aria-hidden="true"
+                    className="size-4 shrink-0"
+                    strokeWidth={1.75}
+                  />
+                  Worktree directory is missing on disk
+                </h3>
+                <p className="mt-1 leading-relaxed opacity-90">
+                  <span className="font-mono">{effectiveWorktree.canonicalPath}</span> was removed
+                  outside Pact. Recreate the worktree from branch{' '}
+                  <span className="font-mono">{effectiveWorktree.branchName}</span> or archive this
+                  session to keep its chat history.
+                </p>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                {onArchiveSession && !isSideChat ? (
+                  <button
+                    type="button"
+                    disabled={recreatingWorktree || responseInProgress}
+                    onClick={() => onArchiveSession(session.id)}
+                    className="h-8 cursor-pointer rounded-control border border-current/30 px-3 text-caption font-medium hover:bg-surface-raised/30 focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-45"
+                  >
+                    Archive session
+                  </button>
+                ) : null}
+                {onRecreateWorktree ? (
+                  <button
+                    type="button"
+                    disabled={recreatingWorktree || responseInProgress}
+                    onClick={() => void handleRecreateWorktree()}
+                    className="pact-pressable inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-control bg-surface-inverse px-3 text-caption font-medium text-inverse hover:opacity-90 focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
+                  >
+                    {recreatingWorktree ? (
+                      <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" />
+                    ) : null}
+                    {recreatingWorktree ? 'Recreating…' : 'Recreate worktree'}
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          </section>
+        ) : null}
         {workspaceRecoveryRequired && onRecoverWorkspace ? (
           <section
             aria-label="Workspace recovery"
@@ -1480,14 +1573,17 @@ export function ComposerIsland({
                         aria-label={isMainRoute ? 'Send to main' : 'Send message'}
                         title={isMainRoute ? 'Send to main' : 'Send message'}
                         disabled={
-                          isBtwReady
+                          worktreeMissing ||
+                          switchingWorkspace ||
+                          recreatingWorktree ||
+                          (isBtwReady
                             ? commonComposerBlocked || btwSubmitting || !onOpenBtwSideChat
                             : isMainRoute
                               ? mainSyncComposerBlocked || !onSyncToMain
                               : disabled ||
                                 !hasDraft ||
                                 hasReplacement ||
-                                (responseInProgress && !queueEnabled && !hasUnfinishedTask)
+                                (responseInProgress && !queueEnabled && !hasUnfinishedTask))
                         }
                         onClick={() => void onSubmit()}
                       >
@@ -1555,9 +1651,16 @@ export function ComposerIsland({
                   <ProjectContextMenu
                     key={`${session.id}-${session.projectId}`}
                     projectId={session.projectId}
+                    projectName={projectName}
+                    sessionId={session.id}
+                    worktree={effectiveWorktree}
+                    canSwitchWorkspace={canSwitchWorkspace}
+                    switchingWorkspace={switchingWorkspace}
+                    onBindWorktree={onBindWorktree ? handleBindWorktree : undefined}
+                    onJumpToSession={onJumpToSession}
                     platform={platform}
                     visible={visible && !inputTakeover}
-                    refreshKey={`${latestRun?.id ?? ''}:${latestRun?.status ?? ''}`}
+                    refreshKey={`${latestRun?.id ?? ''}:${latestRun?.status ?? ''}:${effectiveWorktree?.id ?? 'main'}:${effectiveWorktree?.status ?? ''}`}
                     onNotice={onNotice}
                   />
                 </div>

@@ -11,6 +11,9 @@ import {
   projectContextInputSchema,
   projectNameChangeSchema,
   projectFileReadInputSchema,
+  projectWorktreeListInputSchema,
+  sessionWorktreeBindInputSchema,
+  sessionWorktreeRecreateInputSchema,
   sessionArchiveInputSchema,
   sessionSidebarHiddenInputSchema,
   sessionCatalogPageInputSchema,
@@ -394,9 +397,13 @@ export function registerWorkspaceIpcHandlers(
 
   ipcMain.handle(
     IPC_CHANNELS.sessionArchive,
-    (event, sessionIdInput: unknown, operationId: unknown) => {
+    (event, sessionIdInput: unknown, operationId: unknown, worktreeDisposition: unknown) => {
       trust.assertTrustedMainFrame(event)
-      const input = sessionArchiveInputSchema.safeParse({ sessionId: sessionIdInput, operationId })
+      const input = sessionArchiveInputSchema.safeParse({
+        sessionId: sessionIdInput,
+        operationId,
+        ...(worktreeDisposition !== undefined ? { worktreeDisposition } : {}),
+      })
       return input.success
         ? utilityClient.archiveSession(input.data)
         : Promise.resolve({
@@ -591,6 +598,42 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
+  ipcMain.handle(IPC_CHANNELS.projectWorktreesList, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = projectWorktreeListInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.listProjectWorktrees
+      ? utilityClient.listProjectWorktrees(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Project.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionWorktreeBind, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionWorktreeBindInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.bindSessionWorktree
+      ? utilityClient.bindSessionWorktree(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: {
+            code: 'VALIDATION' as const,
+            message: 'Choose a valid Session workspace option.',
+          },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionWorktreeRecreate, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionWorktreeRecreateInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.recreateSessionWorktree
+      ? utilityClient.recreateSessionWorktree(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Session.' },
+        })
+  })
+
   return () => {
     ipcMain.removeHandler(IPC_CHANNELS.workspaceArchivePrepare)
     ipcMain.removeHandler(IPC_CHANNELS.workspaceArchiveRead)
@@ -598,6 +641,9 @@ export function registerWorkspaceIpcHandlers(
     projectCatalog.dispose()
     ipcMain.removeHandler(IPC_CHANNELS.projectContextRead)
     ipcMain.removeHandler(IPC_CHANNELS.projectDirectoryOpen)
+    ipcMain.removeHandler(IPC_CHANNELS.projectWorktreesList)
+    ipcMain.removeHandler(IPC_CHANNELS.sessionWorktreeBind)
+    ipcMain.removeHandler(IPC_CHANNELS.sessionWorktreeRecreate)
     ipcMain.removeHandler(IPC_CHANNELS.nativeInputRead)
     ipcMain.removeHandler(IPC_CHANNELS.nativeInputRespond)
     ipcMain.removeHandler(IPC_CHANNELS.nativeInputOpen)

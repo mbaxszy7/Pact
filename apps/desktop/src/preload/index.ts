@@ -21,6 +21,8 @@ import {
   monacoIpcObservationSchema,
   projectContextSchema,
   projectDirectoryOpenResultSchema,
+  projectWorktreeOverviewSchema,
+  sessionWorktreeMutationResultSchema,
   workspaceArchivePreviewSchema,
   workspaceArchiveReceiptSchema,
   nativeSessionResolveInputSchema,
@@ -496,9 +498,35 @@ const bridge: DesktopBridge = {
   createSession: (input) => invoke(IPC_CHANNELS.sessionCreate, input),
   renameSession: (input) => invoke(IPC_CHANNELS.sessionRename, input),
   markSessionRead: (input) => invoke(IPC_CHANNELS.sessionMarkRead, input),
-  archiveSession: (sessionId, operationId) =>
-    invoke(IPC_CHANNELS.sessionArchive, sessionId, operationId),
+  archiveSession: (sessionId, operationId, worktreeDisposition) =>
+    worktreeDisposition !== undefined
+      ? invoke(IPC_CHANNELS.sessionArchive, sessionId, operationId, worktreeDisposition)
+      : invoke(IPC_CHANNELS.sessionArchive, sessionId, operationId),
   restoreSession: (sessionId) => invoke(IPC_CHANNELS.sessionRestore, sessionId),
+  listProjectWorktrees: async (input) => {
+    const result = rpcResultSchema(projectWorktreeOverviewSchema).safeParse(
+      await invoke(IPC_CHANNELS.projectWorktreesList, input),
+    )
+    return result.success
+      ? result.data
+      : { ok: false, error: { code: 'INTERNAL', message: 'Invalid project worktrees response.' } }
+  },
+  bindSessionWorktree: async (input) => {
+    const result = rpcResultSchema(sessionWorktreeMutationResultSchema).safeParse(
+      await invoke(IPC_CHANNELS.sessionWorktreeBind, input),
+    )
+    return result.success
+      ? result.data
+      : { ok: false, error: { code: 'INTERNAL', message: 'Invalid session worktree response.' } }
+  },
+  recreateSessionWorktree: async (input) => {
+    const result = rpcResultSchema(sessionWorktreeMutationResultSchema).safeParse(
+      await invoke(IPC_CHANNELS.sessionWorktreeRecreate, input),
+    )
+    return result.success
+      ? result.data
+      : { ok: false, error: { code: 'INTERNAL', message: 'Invalid worktree recreate response.' } }
+  },
   setSessionSidebarHidden: (input) => invoke(IPC_CHANNELS.sessionSidebarHiddenSet, input),
   getSessionSettings: (sessionId, activePair) =>
     activePair !== undefined

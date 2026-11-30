@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react'
 
 import type {
+  SessionWorktreeArchiveDisposition,
   WorkspaceArchivePreview,
   WorkspaceArchiveReceipt,
   WorkspaceArchiveScope,
@@ -32,7 +33,7 @@ export interface ArchiveFlow {
   archiveError: string | undefined
   archiveStopping: boolean
   requestArchive: (scope: WorkspaceArchiveScope, resultId?: string) => Promise<void>
-  confirmArchive: () => Promise<void>
+  confirmArchive: (worktreeDisposition?: SessionWorktreeArchiveDisposition) => Promise<void>
   closeArchive: () => void
   checkArchive: () => Promise<void>
   checkArchiveResult: (result: ArchiveResult, inDialog?: boolean) => Promise<void>
@@ -85,13 +86,15 @@ export function useArchiveFlow({
     operationId?: string,
     prepared?: WorkspaceArchivePreview,
     selectionEpoch = userSelectionEpochRef.current,
+    worktreeDisposition?: SessionWorktreeArchiveDisposition,
   ): Promise<boolean> => {
     const session =
       sessionWorkspace.catalog?.sessions.find((item) => item.id === sessionId) ??
       (prepared?.scope.kind === 'session' && prepared.scope.sessionId === sessionId
         ? { id: sessionId, title: prepared.title, projectId: prepared.projectId }
         : undefined)
-    if (!session || !(await sessionWorkspace.archive(sessionId, operationId))) return false
+    if (!session || !(await sessionWorkspace.archive(sessionId, operationId, worktreeDisposition)))
+      return false
     purgeSideChatCaches({ sessionId })
     if (selectionEpoch !== userSelectionEpochRef.current) return true
     onSessionArchived(sessionId, session.projectId)
@@ -119,9 +122,16 @@ export function useArchiveFlow({
   const completeArchive = (
     item: WorkspaceArchivePreview,
     selectionEpoch = userSelectionEpochRef.current,
+    worktreeDisposition?: SessionWorktreeArchiveDisposition,
   ): Promise<boolean> =>
     item.scope.kind === 'session'
-      ? archiveSession(item.scope.sessionId, item.operationId, item, selectionEpoch)
+      ? archiveSession(
+          item.scope.sessionId,
+          item.operationId,
+          item,
+          selectionEpoch,
+          worktreeDisposition,
+        )
       : archiveProject(item.scope.projectId, item.operationId, item, selectionEpoch)
 
   // This ref is the synchronous admission view of the same App-owned result projection.
@@ -181,15 +191,16 @@ export function useArchiveFlow({
         : state === 'failed'
           ? 'Not archived. Tasks changed or this confirmation expired—review again.'
           : undefined)
-    const sidebarRemoved = archiveResultsRef.current.find(
-      (entry) => entry.id === id,
-    )?.sidebarRemoved
+    const existingEntry = archiveResultsRef.current.find((entry) => entry.id === id)
+    const sidebarRemoved = existingEntry?.sidebarRemoved
+    const worktreeRemoved = Boolean(receipt.worktreeRemoved || existingEntry?.worktreeRemoved)
     recordArchiveResult({
       id,
       item: archiveItem(item),
       state,
       preview: item,
       receipt,
+      ...(state === 'archived' && worktreeRemoved ? { worktreeRemoved: true as const } : {}),
       ...(state !== 'archived' && sidebarRemoved ? { sidebarRemoved } : {}),
       ...(message ? { message } : {}),
     })
@@ -214,6 +225,7 @@ export function useArchiveFlow({
     id: string,
     item: WorkspaceArchivePreview,
     selectionEpoch = userSelectionEpochRef.current,
+    worktreeDisposition?: SessionWorktreeArchiveDisposition,
   ): Promise<void> => {
     if (archiveStoppingRef.current) return
     archiveStoppingRef.current = true
@@ -221,8 +233,16 @@ export function useArchiveFlow({
     setArchiveAction({ id, kind: 'archiving' })
     setArchiveError(undefined)
     try {
-      if (await completeArchive(item, selectionEpoch)) {
-        recordArchiveResult({ id, item: archiveItem(item), state: 'archived', preview: item })
+      if (await completeArchive(item, selectionEpoch, worktreeDisposition)) {
+        recordArchiveResult({
+          id,
+          item: archiveItem(item),
+          state: 'archived',
+          preview: item,
+          ...(worktreeDisposition === 'remove' && item.worktree
+            ? { worktreeRemoved: true as const }
+            : {}),
+        })
         setArchivePreview(undefined)
         archiveBusyRef.current = false
       } else {
@@ -364,7 +384,8 @@ export function useArchiveFlow({
           preview: prepared,
           message: prepared.blockedReason,
         })
-      else if (!prepared.tasks.length) await runArchive(id, prepared, selectionEpoch)
+      else if (!prepared.tasks.length && !prepared.worktree)
+        await runArchive(id, prepared, selectionEpoch)
     } catch (error) {
       const message =
         error instanceof Error && error.message.length <= 2048
@@ -380,9 +401,16 @@ export function useArchiveFlow({
     }
   }
 
-  const confirmArchive = async (): Promise<void> => {
+  const confirmArchive = async (
+    worktreeDisposition?: SessionWorktreeArchiveDisposition,
+  ): Promise<void> => {
     if (!archivePreview || archiveStoppingRef.current || !archiveResultId) return
-    await runArchive(archiveResultId, archivePreview)
+    await runArchive(
+      archiveResultId,
+      archivePreview,
+      userSelectionEpochRef.current,
+      worktreeDisposition,
+    )
   }
 
   const checkArchive = async (): Promise<void> => {
@@ -445,6 +473,7 @@ export function useArchiveFlow({
   const restoreArchived = async (result: ArchiveResult): Promise<void> => {
     if (
       archiveBusyRef.current ||
+      result.worktreeRemoved ||
       (result.state !== 'archived' && !result.sidebarRemoved) ||
       !archiveResultsRef.current.some((item) => item.id === result.id)
     )

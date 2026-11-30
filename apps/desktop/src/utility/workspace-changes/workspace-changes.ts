@@ -78,7 +78,7 @@ import {
   type SnapshotMetadata,
   type VerifiedGitRoot,
 } from './git-checkpoint-store'
-import { CancellableSemaphore } from './workspace-git'
+import { GitLockPool } from './git-lock-pool'
 import {
   CHECKPOINT_RESTORE_NOTICE,
   WorkspaceChangeError,
@@ -97,15 +97,11 @@ export const NON_GIT_UNAVAILABLE_REASON = NON_GIT_RECORDING_UNAVAILABLE_REASON
 const RECORDING_RUNS = 5
 const MAX_ACTIVE_WRITE_OPS = 5
 const RECOVERY_PAGE_LIMIT = 1024
-const MAX_LOCK_WAITERS_PER_CHECKOUT = 16
-const MAX_LOCK_WAITERS_PER_SHARED_GIT_DIR = 32
 const MAX_ORPHAN_REFS_PER_PRUNE = 16
 
 function fail(code: AppError['code'], message: string): never {
   throw new WorkspaceChangeError(code, message)
 }
-
-const busyErr = (msg: string) => () => new WorkspaceChangeError('WORKSPACE_BUSY', msg)
 
 interface ActiveRunRecording {
   run: AgentRun
@@ -171,8 +167,7 @@ export class WorkspaceChanges {
    * Strict lock partial order (MUST NEVER invert):
    *   checkoutSemaphores(canonicalRoot) -> sharedGitCommonDirSemaphores(gitCommonDir) -> gitChildSemaphore
    */
-  private readonly checkoutSemaphores = new Map<string, CancellableSemaphore>()
-  private readonly sharedGitCommonDirSemaphores = new Map<string, CancellableSemaphore>()
+  private readonly lockPool: GitLockPool
   private readonly activeWriteOps = new Set<ActiveWriteOperation>()
   private protectedLiveDbScope: ProtectedLiveDbScope | undefined
   private onChangeSetsUpdated: ((summaries: WorkspaceChangeSet[]) => void) | undefined
@@ -186,7 +181,11 @@ export class WorkspaceChanges {
     private readonly storageRoot: string,
     private readonly liveDatabaseFile?: string,
     private readonly resolveSessionWorkspaceRoot: SessionWorkspaceRootResolver = defaultResolveSessionWorkspaceRoot,
-  ) {}
+    lockPool?: GitLockPool,
+  ) {
+    this.lockPool =
+      lockPool ?? new GitLockPool((message) => new WorkspaceChangeError('WORKSPACE_BUSY', message))
+  }
 
   setOnChangeSetsUpdated(handler: (summaries: WorkspaceChangeSet[]) => void): void {
     this.onChangeSetsUpdated = handler
@@ -1352,8 +1351,7 @@ export class WorkspaceChanges {
     )
     await Promise.all([
       ...[...this.activeWriteOps].map((op) => op.done.catch(() => undefined)),
-      ...[...this.checkoutSemaphores.values()].map((sem) => sem.drain()),
-      ...[...this.sharedGitCommonDirSemaphores.values()].map((sem) => sem.drain()),
+      this.lockPool.drainAll(),
     ])
     clearRawBlobCache()
     for (const outcome of finishOutcomes) {
@@ -1964,28 +1962,12 @@ export class WorkspaceChanges {
     )
   }
 
-  private async withCheckoutLock<T>(
+  private withCheckoutLock<T>(
     canonicalRoot: string,
     task: () => Promise<T>,
     signal: AbortSignal,
   ): Promise<T> {
-    let semaphore = this.checkoutSemaphores.get(canonicalRoot)
-    if (!semaphore) {
-      semaphore = new CancellableSemaphore(
-        1,
-        MAX_LOCK_WAITERS_PER_CHECKOUT,
-        busyErr('Too many workspace operations are already queued for this checkout.'),
-        busyErr('Workspace operation was cancelled while waiting for the checkout lock.'),
-      )
-      this.checkoutSemaphores.set(canonicalRoot, semaphore)
-    }
-    try {
-      return await semaphore.run(signal, task)
-    } finally {
-      if (semaphore.isIdle() && this.checkoutSemaphores.get(canonicalRoot) === semaphore) {
-        this.checkoutSemaphores.delete(canonicalRoot)
-      }
-    }
+    return this.lockPool.withCheckoutLock(canonicalRoot, task, signal)
   }
 
   /**
@@ -1993,28 +1975,12 @@ export class WorkspaceChanges {
    * `packed-refs.lock`) across a repository and all its linked worktrees.
    * Callers MUST NEVER acquire `withCheckoutLock` while holding this lock.
    */
-  private async withSharedGitCommonDirLock<T>(
+  private withSharedGitCommonDirLock<T>(
     gitCommonDir: string,
     task: () => Promise<T>,
     signal: AbortSignal,
   ): Promise<T> {
-    let semaphore = this.sharedGitCommonDirSemaphores.get(gitCommonDir)
-    if (!semaphore) {
-      semaphore = new CancellableSemaphore(
-        1,
-        MAX_LOCK_WAITERS_PER_SHARED_GIT_DIR,
-        busyErr('Too many Git ref operations are already queued for this repository.'),
-        busyErr('Git ref operation was cancelled while waiting for the repository lock.'),
-      )
-      this.sharedGitCommonDirSemaphores.set(gitCommonDir, semaphore)
-    }
-    try {
-      return await semaphore.run(signal, task)
-    } finally {
-      if (semaphore.isIdle() && this.sharedGitCommonDirSemaphores.get(gitCommonDir) === semaphore) {
-        this.sharedGitCommonDirSemaphores.delete(gitCommonDir)
-      }
-    }
+    return this.lockPool.withSharedGitCommonDirLock(gitCommonDir, task, signal)
   }
 }
 

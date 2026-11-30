@@ -80,6 +80,12 @@ interface ManagedTerminalEntry {
   suppressOutputPump?: boolean | undefined
 }
 
+export interface TerminalTargetResolution {
+  readonly cwd: string
+  readonly worktreeId: string | null
+  readonly worktreeBranch: string | null
+}
+
 export interface TerminalManagerOptions {
   projectCatalog: ProjectCatalogRepository
   helperExecutablePath?: string | undefined
@@ -87,6 +93,13 @@ export interface TerminalManagerOptions {
   onOutputEvent: (event: TerminalOutputEvent) => void
   onStateEvent: (event: TerminalStateEvent) => void
   isQuitSealed: () => boolean
+  resolveTerminalTarget?: (
+    projectId: string,
+    sessionId: string | undefined,
+    target: 'session_workspace' | 'main_directory' | undefined,
+  ) => TerminalTargetResolution
+  onMissingWorktree?: (worktreeId: string) => void
+  isSessionOrWorktreeBusy?: (sessionId: string | undefined, worktreeId: string | null) => boolean
 }
 
 export interface TerminalDisposeSummary {
@@ -159,6 +172,7 @@ export class TerminalManager {
   private readonly terminals = new Map<string, ManagedTerminalEntry>()
   private readonly activeByProject = new Map<string, string>()
   private readonly projectArchiveLockCounts = new Map<string, number>()
+  private readonly worktreeArchiveLockCounts = new Map<string, number>()
   private readonly recentCreates = new Map<
     string,
     { projectId: string; promise: Promise<RpcResult<TerminalSummary>>; expiresAt: number }
@@ -281,6 +295,28 @@ export class TerminalManager {
       })
     }
 
+    const targetResolution: TerminalTargetResolution = this.options.resolveTerminalTarget
+      ? this.options.resolveTerminalTarget(input.projectId, input.sessionId, input.target)
+      : { cwd: project.directoryPath, worktreeId: null, worktreeBranch: null }
+    if (targetResolution.worktreeId && this.isWorktreeArchiveLocked(targetResolution.worktreeId)) {
+      return Promise.resolve({
+        ok: false,
+        error: {
+          code: 'WORKSPACE_BUSY',
+          message: 'This worktree is being archived or removed. Wait until archiving settles.',
+        },
+      })
+    }
+    if (this.options.isSessionOrWorktreeBusy?.(input.sessionId, targetResolution.worktreeId)) {
+      return Promise.resolve({
+        ok: false,
+        error: {
+          code: 'WORKSPACE_BUSY',
+          message: 'This Session’s workspace is being updated. Try again in a moment.',
+        },
+      })
+    }
+
     const usedIndices = new Set(existingForProject.map((item) => item.summary.index))
     let index = 1
     while (usedIndices.has(index) && index <= MAX_TOTAL_TERMINALS) index += 1
@@ -296,7 +332,11 @@ export class TerminalManager {
       index,
       title: defaultTitle,
       shell: process.platform === 'win32' ? 'powershell.exe' : 'zsh',
-      cwd: project.directoryPath,
+      cwd: targetResolution.cwd,
+      ...(targetResolution.worktreeId ? { worktreeId: targetResolution.worktreeId } : {}),
+      ...(targetResolution.worktreeBranch
+        ? { worktreeBranch: targetResolution.worktreeBranch }
+        : {}),
       state: 'starting',
       hasActiveChild: false,
       childCount: 0,
@@ -440,6 +480,12 @@ export class TerminalManager {
         if (this.isProjectArchiveLocked(input.projectId)) {
           throw new Error('This Project is being archived.')
         }
+        if (
+          targetResolution.worktreeId &&
+          this.isWorktreeArchiveLocked(targetResolution.worktreeId)
+        ) {
+          throw new Error('This worktree is being archived or removed.')
+        }
         const liveProject = this.options.projectCatalog.find(input.projectId)
         if (!liveProject || liveProject.archivedAt) {
           throw new Error('This Project is no longer active.')
@@ -449,10 +495,32 @@ export class TerminalManager {
         }
       }
 
-      const canonicalDir = await realpath(project.directoryPath)
-      const dirStat = await stat(canonicalDir)
-      if (!dirStat.isDirectory() || canonicalDir !== project.directoryPath) {
-        throw new Error('Project directory is invalid or changed.')
+      let canonicalDir: string
+      try {
+        canonicalDir = await realpath(targetResolution.cwd)
+        const dirStat = await stat(canonicalDir)
+        if (!dirStat.isDirectory() || canonicalDir !== targetResolution.cwd) {
+          throw new Error(
+            targetResolution.worktreeId
+              ? 'Worktree directory is invalid or changed.'
+              : 'Project directory is invalid or changed.',
+          )
+        }
+      } catch (dirError) {
+        if (
+          targetResolution.worktreeId &&
+          dirError &&
+          typeof dirError === 'object' &&
+          'code' in dirError &&
+          dirError.code === 'ENOENT'
+        ) {
+          this.options.onMissingWorktree?.(targetResolution.worktreeId)
+          throw new Error(
+            'Worktree directory is missing on disk. Recreate the worktree or open a terminal in the main directory.',
+            { cause: dirError },
+          )
+        }
+        throw dirError
       }
       checkStillAdmitted()
 
@@ -769,6 +837,54 @@ export class TerminalManager {
       .filter((entry) => entry.summary.projectId === projectId && isBlockingState(entry.summary))
       .slice(0, MAX_TOTAL_TERMINALS)
       .map((entry) => toQuitSummaryRow(entry.summary))
+  }
+
+  listBlockingWorktreeSummaries(worktreeId: string): TerminalQuitSummaryRow[] {
+    return [...this.terminals.values()]
+      .filter((entry) => entry.summary.worktreeId === worktreeId)
+      .slice(0, MAX_TOTAL_TERMINALS)
+      .map((entry) => toQuitSummaryRow(entry.summary))
+  }
+
+  hasActiveTerminalsForWorktree(worktreeId: string): boolean {
+    return [...this.terminals.values()].some((entry) => entry.summary.worktreeId === worktreeId)
+  }
+
+  acquireWorktreeArchiveLock(worktreeId: string): () => void {
+    const current = this.worktreeArchiveLockCounts.get(worktreeId) ?? 0
+    this.worktreeArchiveLockCounts.set(worktreeId, current + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const nowCount = this.worktreeArchiveLockCounts.get(worktreeId) ?? 0
+      if (nowCount <= 1) this.worktreeArchiveLockCounts.delete(worktreeId)
+      else this.worktreeArchiveLockCounts.set(worktreeId, nowCount - 1)
+    }
+  }
+
+  async closeWorktreeTerminals(worktreeId: string): Promise<{ closedAll: boolean }> {
+    const targets = [...this.terminals.values()].filter(
+      (entry) => entry.summary.worktreeId === worktreeId,
+    )
+    if (targets.length === 0) return { closedAll: true }
+    const results = await Promise.all(
+      targets.map((entry) =>
+        this.shutdownEntry(entry, {
+          force: true,
+          graceMs: 0,
+          deadlineMs: 3_800,
+          reason: 'closed',
+        }).catch(() => false),
+      ),
+    )
+    return {
+      closedAll: results.every(Boolean) && !this.hasActiveTerminalsForWorktree(worktreeId),
+    }
+  }
+
+  private isWorktreeArchiveLocked(worktreeId: string): boolean {
+    return (this.worktreeArchiveLockCounts.get(worktreeId) ?? 0) > 0
   }
 
   acquireProjectArchiveLock(projectId: string): () => void {

@@ -4,6 +4,7 @@ import {
   FileDiff,
   FileText,
   FolderClosed,
+  GitBranch,
   MessagesSquare,
   Pencil,
   SlidersHorizontal,
@@ -176,6 +177,31 @@ export function SessionHeader({
           </>
         ) : null}
         <EditableSessionTitle session={session} saving={saving} onSave={onSave} />
+        {session.worktree ? (
+          <button
+            type="button"
+            data-session-worktree-pill={session.worktree.status}
+            title={`Isolated worktree: ${session.worktree.branchName} (base: ${session.worktree.baseRef})\n${session.worktree.canonicalPath}`}
+            onClick={() => {
+              void window.pact.openProjectDirectory({
+                projectId: session.projectId,
+                sessionId: session.id,
+              })
+            }}
+            className={`hidden max-w-44 shrink-0 cursor-pointer items-center gap-1 rounded-pill border px-2 py-0.5 font-mono text-caption transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus sm:inline-flex ${
+              session.worktree.status === 'missing'
+                ? 'border-status-warning/40 bg-status-warning-muted text-status-warning-foreground'
+                : 'border-border bg-surface-muted text-secondary'
+            }`}
+          >
+            <GitBranch
+              aria-hidden="true"
+              className={`size-3 shrink-0 ${session.worktree.status === 'missing' ? '' : 'text-focus'}`}
+              strokeWidth={1.9}
+            />
+            <span className="truncate">{session.worktree.branchName}</span>
+          </button>
+        ) : null}
         {statusPill ? (
           <span
             data-session-status-pill={statusPill.tone}

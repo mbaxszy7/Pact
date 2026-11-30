@@ -76,6 +76,7 @@ export class SendAndSteerCoordinator {
   ): Promise<RpcResult<ConversationPatch>> {
     let releaseImages: (() => void) | undefined
     try {
+      this.core.sessionWorktrees?.assertSessionWorkspaceAdmissibleSync(input.sessionId)
       const held = this.core.conversations.heldPreparedInputPatch(input)
       if (held) return { ok: true, value: held }
       const savedTask = this.core.conversations.collaboration(input.sessionId)
@@ -239,6 +240,9 @@ export class SendAndSteerCoordinator {
             throw new RunOperationConflictError(
               `This Pact ${prefix.pact} stage belongs to ${actor}. Remove the conflicting Agent recipient; your draft is preserved.`,
             )
+        }
+        if (this.core.sessionWorktrees) {
+          await this.core.sessionWorktrees.assertSessionWorkspacePresent(input.sessionId)
         }
         const bodyOwner = ownerKey ?? 'pact-received-input'
         let retainedId = input.inputId
