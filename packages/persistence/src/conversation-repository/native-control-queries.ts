@@ -864,6 +864,65 @@ export function verifyRebuildReceipt(
     throw new RunOperationConflictError('The rebuild receipt belongs to another recovery target.')
 }
 
+/**
+ * Bounded indexed query returning distinct Session IDs that currently have unsettled native
+ * work across the database (active runs, pending/unknown effects, native rebuilds, or fork intents).
+ * Callers check `truncated` and fail closed when more than `limit` sessions have unsettled work.
+ */
+export function listSessionIdsWithNativeWork(
+  repo: ConversationRepositoryHost,
+  limit = 128,
+): { sessionIds: string[]; truncated: boolean } {
+  const safeLimit = Math.max(1, Math.min(limit, 256))
+  const fetchLimit = safeLimit + 1
+  const sessionIds = new Set<string>()
+  let truncated = false
+  const addId = (id: string | null | undefined): void => {
+    if (!id) return
+    if (sessionIds.size >= safeLimit && !sessionIds.has(id)) {
+      truncated = true
+      return
+    }
+    sessionIds.add(id)
+  }
+
+  const runRows = repo.database.all<{ sessionId: string }>(
+    sql`SELECT DISTINCT ${agentRuns.sessionId} AS sessionId
+      FROM ${agentRuns} INDEXED BY agent_runs_session_unsettled_work_idx
+      WHERE ${agentRuns.forkSourceRunId} IS NULL
+        AND ((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned')
+          OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown'))
+      LIMIT ${fetchLimit}`,
+  )
+  if (runRows.length > safeLimit) truncated = true
+  for (const row of runRows) addId(row.sessionId)
+  if (truncated) return { sessionIds: [...sessionIds], truncated: true }
+
+  const rebuildRows = repo.database.all<{ sessionId: string }>(
+    sql`SELECT DISTINCT ${nativeRebuildOperations.sessionId} AS sessionId
+      FROM ${nativeRebuildOperations} INDEXED BY native_rebuild_operations_unsettled_work_idx
+      WHERE ${nativeRebuildOperations.nativeWorkState} IN ('pending', 'unknown')
+      LIMIT ${fetchLimit}`,
+  )
+  if (rebuildRows.length > safeLimit) truncated = true
+  for (const row of rebuildRows) addId(row.sessionId)
+  if (truncated) return { sessionIds: [...sessionIds], truncated: true }
+
+  const forkRows = repo.database.all<{ sessionId: string | null }>(
+    sql`SELECT DISTINCT ${sessionForkOperations.sessionId} AS sessionId
+      FROM ${nativeForkIntents} INDEXED BY native_fork_intents_work_idx
+      INNER JOIN ${sessionForkOperations}
+        ON ${sessionForkOperations.id} = ${nativeForkIntents.operationId}
+      WHERE ${nativeForkIntents.nativeWorkState} IN ('pending', 'unknown')
+      LIMIT ${fetchLimit}`,
+  )
+  if (forkRows.length > safeLimit) truncated = true
+  for (const row of forkRows) {
+    addId(row.sessionId)
+  }
+  return { sessionIds: [...sessionIds], truncated }
+}
+
 /** Indexed Project-wide facts, including old bindings whose native work is not settled. */
 export function projectHasNativeWork(repo: ConversationRepositoryHost, projectId: string): boolean {
   if (

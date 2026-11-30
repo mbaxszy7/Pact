@@ -356,6 +356,9 @@ export class NativeRecoveryCoordinator {
       bindingGeneration: run.bindingGeneration ?? 1,
       executorId: run.executorId,
     }
+    const runSession = this.core.sessions.find(run.sessionId)!
+    const runProject = this.core.projects.find(runSession.projectId)!
+    const effectiveCwd = this.core.resolveSessionWorkspaceRoot(runSession, runProject).effectiveCwd
     await this.runNativeCheck(
       controller,
       (checkContext, checkSignal) =>
@@ -364,8 +367,7 @@ export class NativeRecoveryCoordinator {
             ...proof,
             requestId: run.id,
             agentId: run.agentId,
-            cwd: this.core.projects.find(this.core.sessions.find(run.sessionId)!.projectId)!
-              .directoryPath,
+            cwd: effectiveCwd,
             model: run.model,
             effort: run.effort,
             unresolvedInputIds: ids,
@@ -415,6 +417,7 @@ export class NativeRecoveryCoordinator {
           const session = this.core.sessions.find(run.sessionId),
             project = session && this.core.projects.find(session.projectId)
           if (!session || !project) throw new Error('The project is unavailable.')
+          const effectiveCwd = this.core.resolveSessionWorkspaceRoot(session, project).effectiveCwd
           const executable = await this.core.runtimePreparation.findRecoveryExecutable(
             run.agentId,
             controller.signal,
@@ -425,7 +428,7 @@ export class NativeRecoveryCoordinator {
             run.agentId,
             executable,
             controller.signal,
-            project.directoryPath,
+            effectiveCwd,
             (acquired) => {
               const owner = this.core.nativeChecks.get(key)
               if (owner?.controller !== controller || controller.signal.aborted)
@@ -466,7 +469,7 @@ export class NativeRecoveryCoordinator {
                   run.nativeSessionId!,
                 ),
                 ...(run.executorId ? { executorId: run.executorId } : {}),
-                cwd: project.directoryPath,
+                cwd: effectiveCwd,
                 model: run.model,
                 effort: run.effort,
               },
@@ -650,6 +653,7 @@ export class NativeRecoveryCoordinator {
           const session = this.core.sessions.find(sessionId)
           const project = session && this.core.projects.find(session.projectId)
           if (!session || !project) throw new Error('The Session project is unavailable.')
+          const effectiveCwd = this.core.resolveSessionWorkspaceRoot(session, project).effectiveCwd
           let adapter = backgroundOwner?.adapter
           if (adapter) {
             const owner = this.core.nativeChecks.get(key)
@@ -672,7 +676,7 @@ export class NativeRecoveryCoordinator {
               agentId,
               executable,
               controller.signal,
-              project.directoryPath,
+              effectiveCwd,
               (acquired) => {
                 const owner = this.core.nativeChecks.get(key)
                 if (owner?.controller !== controller || controller.signal.aborted)
@@ -740,7 +744,7 @@ export class NativeRecoveryCoordinator {
                   requestId: initialized.rebuildId,
                   nativeSessionId: initialized.nativeSessionId,
                   bindingGeneration: initialized.bindingGeneration,
-                  cwd: project.directoryPath,
+                  cwd: effectiveCwd,
                   model: session.settings.agents[agentId].model,
                   effort: session.settings.agents[agentId].effort,
                   confirmedInitialization: {
@@ -822,7 +826,7 @@ export class NativeRecoveryCoordinator {
                       },
                     }
                   : {}),
-                cwd: project.directoryPath,
+                cwd: effectiveCwd,
                 model: session.settings.agents[agentId].model,
                 effort: session.settings.agents[agentId].effort,
                 observeNativeTitle: observeCheckedTitle,
@@ -1155,6 +1159,7 @@ export class NativeRecoveryCoordinator {
           const session = this.core.sessions.find(sessionId)
           const project = session && this.core.projects.find(session.projectId)
           if (!session || !project) throw new Error('The Session project is unavailable.')
+          const effectiveCwd = this.core.resolveSessionWorkspaceRoot(session, project).effectiveCwd
           const executable = await this.core.runtimePreparation.findRecoveryExecutable(
             agentId,
             controller.signal,
@@ -1165,7 +1170,7 @@ export class NativeRecoveryCoordinator {
             agentId,
             executable,
             controller.signal,
-            project.directoryPath,
+            effectiveCwd,
             (acquired) => {
               const owner = this.core.nativeChecks.get(key)
               if (owner?.controller !== controller || controller.signal.aborted)
@@ -1184,7 +1189,7 @@ export class NativeRecoveryCoordinator {
                 rebuildId: operation.id,
                 sessionId,
                 resolveImage: (id, _signal) => this.core.resolveRebuildImage(sessionId, id),
-                cwd: project.directoryPath,
+                cwd: effectiveCwd,
                 model: session.settings.agents[agentId].model,
                 effort: session.settings.agents[agentId].effort,
                 ...(operation.provisionalNativeSessionId

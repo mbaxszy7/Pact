@@ -1178,6 +1178,7 @@ function assertLiveMatchesSnapshot(
 interface CheckpointRestoreBaseInput {
   canonicalRoot: string
   gitDir: string
+  gitCommonDir?: string | undefined
   rootDevice: string | null
   rootInode: string | null
   storageRoot: string
@@ -1213,6 +1214,7 @@ export async function previewCheckpointRestore(
     input.signal,
     {
       gitDir: input.gitDir,
+      ...(input.gitCommonDir ? { gitCommonDir: input.gitCommonDir } : {}),
       gitObjectsDir: input.gitObjectsDir,
       protectedLiveDbScope: input.protectedLiveDbScope,
       ephemeralPreview: true,
@@ -1355,6 +1357,7 @@ export async function executeCheckpointRestore(
     input.signal,
     {
       gitDir: input.gitDir,
+      ...(input.gitCommonDir ? { gitCommonDir: input.gitCommonDir } : {}),
       protectedLiveDbScope: input.protectedLiveDbScope,
     },
   )

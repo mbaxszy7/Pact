@@ -85,10 +85,13 @@ export class InteractionAndTitleCoordinator {
     if (fork && !fork.ready) return undefined
     const binding = this.core.conversations.nativeContext(sessionId, 'codex')
     const project = this.core.projects.find(session.projectId)
+    const effectiveCwd = project
+      ? this.core.resolveSessionWorkspaceRoot(session, project).effectiveCwd
+      : undefined
     if (
       !binding?.nativeSessionId ||
       !project ||
-      cached.cwd !== project.directoryPath ||
+      cached.cwd !== effectiveCwd ||
       !['ready', 'responding'].includes(binding.continuationState ?? '')
     )
       return undefined

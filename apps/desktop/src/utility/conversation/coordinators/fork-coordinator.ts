@@ -182,8 +182,8 @@ export class ForkCoordinator {
             input.confirmedFullAccessAgents,
           )
         const operation = this.core.workspaceChanges
-          ? await this.core.workspaceChanges.runWithProjectLock(
-              session.projectId,
+          ? await this.core.workspaceChanges.runWithCheckoutLock(
+              sourceSessionId,
               owner.controller.signal,
               commitFork,
             )
@@ -462,7 +462,8 @@ export class ForkCoordinator {
             ? { expectedLiveTreeOid: input.expectedLiveTreeOid }
             : {}),
         },
-        (projectId) => this.core.gate.projectHasNativeWork(projectId, owner),
+        (projectId, canonicalRoot) =>
+          this.core.gate.workspaceRootHasNativeWork(projectId, canonicalRoot, owner),
         {
           onCommittedInTransaction: (_transaction, outcome) => {
             if (outcome.appliedFileCount > 0) {
@@ -756,8 +757,8 @@ export class ForkCoordinator {
           )
         }
         if (this.core.workspaceChanges) {
-          await this.core.workspaceChanges.runWithProjectLock(
-            prepared.session.projectId,
+          await this.core.workspaceChanges.runWithCheckoutLock(
+            sessionId,
             owner.controller.signal,
             recordDispatched,
           )

@@ -246,11 +246,17 @@ export class SkillsCoordinator {
       controller.signal.throwIfAborted()
       const executableGeneration = [executable, executableInfo?.size, executableInfo?.mtimeMs]
       const currentSession = this.core.sessions.find(sessionId)
+      const currentProject = currentSession && this.core.projects.find(currentSession.projectId)
+      const currentEffectiveCwd =
+        currentSession && currentProject
+          ? this.core.resolveSessionWorkspaceRoot(currentSession, currentProject).effectiveCwd
+          : undefined
       const binding = this.core.conversations.nativeContext(sessionId, agentId)
       const adapterEntry = this.core.adapters.get(key)
       currentKey = JSON.stringify([
         executableGeneration,
         currentSession?.projectId,
+        currentEffectiveCwd,
         currentSession?.settingsRevision,
         binding?.bindingGeneration,
         adapterEntry?.executablePath,
@@ -291,6 +297,7 @@ export class SkillsCoordinator {
       const refreshedKey = JSON.stringify([
         executableGeneration,
         currentSession?.projectId,
+        context.value.projectDirectory,
         currentSession?.settingsRevision,
         binding?.bindingGeneration,
         context.value.executablePaths[agentId],

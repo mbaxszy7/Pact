@@ -49,6 +49,10 @@ import {
 } from '@pact/persistence'
 
 import { DefaultSessionSettings } from '../default-session-settings/default-session-settings'
+import {
+  defaultResolveSessionWorkspaceRoot,
+  type SessionWorkspaceRootResolver,
+} from './session-workspace-root'
 
 export class SessionWorkspace {
   private pendingCreation: SessionCreationStateInput | undefined
@@ -59,6 +63,7 @@ export class SessionWorkspace {
     private readonly defaultSettings: DefaultSessionSettings,
     private readonly onTitleChanged?: (sessionId: string) => void,
     private readonly onNativeMetadataChanged?: () => void,
+    private readonly resolveSessionWorkspaceRoot: SessionWorkspaceRootResolver = defaultResolveSessionWorkspaceRoot,
   ) {}
 
   readQuitRecent(): NativeSessionRow[] {
@@ -616,7 +621,8 @@ export class SessionWorkspace {
     if (!project) {
       return { ok: false, error: { code: 'VALIDATION', message: 'Project no longer exists.' } }
     }
-    return { ok: true, value: { session, projectDirectory: project.directoryPath } }
+    const effectiveCwd = this.resolveSessionWorkspaceRoot(session, project).effectiveCwd
+    return { ok: true, value: { session, projectDirectory: effectiveCwd } }
   }
 
   private static catalogMutationFailure(

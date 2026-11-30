@@ -934,6 +934,85 @@ it('queries only the target Project and retains old-generation work through aban
   }
 })
 
+it('listSessionIdsWithNativeWork returns bounded unsettled session IDs using only partial/work indexes', async () => {
+  const f = await fixture()
+  try {
+    expect(f.repo.listSessionIdsWithNativeWork()).toEqual({ sessionIds: [], truncated: false })
+
+    // Create a second session in the same project so truncation & per-session membership are verified.
+    const secondSessionId = randomUUID()
+    f.db.sessionRepository.create(
+      {
+        id: secondSessionId,
+        projectId: f.projectId,
+        title: 'Second Session',
+        createdAt: new Date().toISOString(),
+      },
+      f.db.sessionRepository.find(f.sessionId)!.settings,
+    )
+
+    const run1 = start(f).run
+    expect(f.repo.listSessionIdsWithNativeWork()).toEqual({
+      sessionIds: [f.sessionId],
+      truncated: false,
+    })
+
+    const run2 = f.repo.beginRun({
+      sessionId: secondSessionId,
+      clientMessageId: randomUUID(),
+      content: 'Second active run',
+      expectedCommentsRevision: 0,
+      commentIds: [],
+      agentId: 'codex',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+    }).run
+
+    const both = f.repo.listSessionIdsWithNativeWork(128)
+    expect(both.truncated).toBe(false)
+    expect(both.sessionIds.toSorted()).toEqual([f.sessionId, secondSessionId].toSorted())
+
+    const bounded = f.repo.listSessionIdsWithNativeWork(1)
+    expect(bounded.truncated).toBe(true)
+    expect(bounded.sessionIds).toHaveLength(1)
+
+    // Verify all 3 hot SQL queries strictly use their partial/composite indexes (zero table scans).
+    const runPlan = f.db.drizzle.all(
+      sql`EXPLAIN QUERY PLAN SELECT DISTINCT session_id AS sessionId
+        FROM agent_runs INDEXED BY agent_runs_session_unsettled_work_idx
+        WHERE fork_source_run_id IS NULL
+          AND ((status IN ('starting', 'running', 'recovering') AND control_disposition <> 'abandoned')
+            OR native_effects_state IN ('pending', 'unknown'))
+        LIMIT 129`,
+    )
+    const rebuildPlan = f.db.drizzle.all(
+      sql`EXPLAIN QUERY PLAN SELECT DISTINCT session_id AS sessionId
+        FROM native_rebuild_operations INDEXED BY native_rebuild_operations_unsettled_work_idx
+        WHERE native_work_state IN ('pending', 'unknown')
+        LIMIT 129`,
+    )
+    const forkPlan = f.db.drizzle.all(
+      sql`EXPLAIN QUERY PLAN SELECT DISTINCT f.session_id AS sessionId
+        FROM native_fork_intents i INDEXED BY native_fork_intents_work_idx
+        INNER JOIN session_fork_operations f ON f.id = i.operation_id
+        WHERE i.native_work_state IN ('pending', 'unknown')
+        LIMIT 129`,
+    )
+    expect(JSON.stringify(runPlan)).toContain('agent_runs_session_unsettled_work_idx')
+    expect(JSON.stringify(rebuildPlan)).toContain('native_rebuild_operations_unsettled_work_idx')
+    expect(JSON.stringify(forkPlan)).toContain('native_fork_intents_work_idx')
+
+    f.repo.failRun(run1.id, 'user_stopped', 'Done', false)
+    f.repo.recordNativeEffects(run1.id, 'settled')
+    f.repo.failRun(run2.id, 'user_stopped', 'Done', false)
+    f.repo.recordNativeEffects(run2.id, 'settled')
+    expect(f.repo.listSessionIdsWithNativeWork()).toEqual({ sessionIds: [], truncated: false })
+  } finally {
+    f.db.close()
+  }
+})
+
 it('keeps creation-work identity independent of superseded recovery stages and late failures', async () => {
   const f = await fixture()
   try {

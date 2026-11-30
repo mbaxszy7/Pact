@@ -292,7 +292,15 @@ export class CollaborationAndHandoffCoordinator {
     )
     const opportunity = this.core.conversations.initialTaskRoleOpportunity(input, orderedPair)
     if (!opportunity) return
-    const configurationKey = this.core.runtimePreparation.catalogIdentity(prepared.projectDirectory)
+    const currentEffectiveCwd = (): string | undefined => {
+      const liveSession = this.core.sessions.find(input.sessionId)
+      const liveProject = liveSession && this.core.projects.find(liveSession.projectId)
+      return liveSession && liveProject
+        ? this.core.resolveSessionWorkspaceRoot(liveSession, liveProject).effectiveCwd
+        : undefined
+    }
+    const initialEffectiveCwd = currentEffectiveCwd() ?? prepared.projectDirectory
+    const configurationKey = this.core.runtimePreparation.catalogIdentity(initialEffectiveCwd)
     let material: { inputSha256: string; sourceFingerprint: string } | undefined
     const outcome = await this.core.scheduling.evaluateDecision(
       {
@@ -342,9 +350,12 @@ export class CollaborationAndHandoffCoordinator {
             candidateId: initialTaskRoleCandidateIdSchema.parse(candidateId),
           }
         }
-        options.preparedSelectionCurrent = () =>
-          this.core.runtimePreparation.catalogIdentity(prepared.projectDirectory) ===
-          configurationKey
+        options.preparedSelectionCurrent = () => {
+          const liveCwd = currentEffectiveCwd()
+          return Boolean(
+            liveCwd && this.core.runtimePreparation.catalogIdentity(liveCwd) === configurationKey,
+          )
+        }
       }
     }
   }

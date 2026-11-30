@@ -49,16 +49,23 @@ const ALLOWED_EXTRA_ENV_KEYS = new Set([
   'GIT_COMMITTER_DATE',
 ])
 
+export type GitOperationPriority = 'interactive' | 'background'
+
 interface SemaphoreWaiter {
   grant: () => void
   signal: AbortSignal
   onAbort: () => void
 }
 
-/** Bounded FIFO cancellable semaphore shared by Git child slots and per-Project locks. */
+/**
+ * Bounded cancellable semaphore shared by Git child slots and per-checkout/repo locks.
+ * Grants `'interactive'` waiters ahead of `'background'` waiters (FIFO within each tier)
+ * while strictly preserving the configured `capacity` and total `maxWaiters` budgets.
+ */
 export class CancellableSemaphore {
   private held = 0
-  private readonly waiters: SemaphoreWaiter[] = []
+  private readonly interactiveWaiters: SemaphoreWaiter[] = []
+  private readonly backgroundWaiters: SemaphoreWaiter[] = []
   private readonly drainResolvers: Array<() => void> = []
 
   constructor(
@@ -68,7 +75,24 @@ export class CancellableSemaphore {
     private readonly onCancel: () => Error,
   ) {}
 
-  acquire(signal: AbortSignal): Promise<() => void> {
+  private totalWaiters(): number {
+    return this.interactiveWaiters.length + this.backgroundWaiters.length
+  }
+
+  private dequeueNextWaiter(): SemaphoreWaiter | undefined {
+    return this.interactiveWaiters.shift() ?? this.backgroundWaiters.shift()
+  }
+
+  private notifyDrainIfIdle(): void {
+    if (this.isIdle()) {
+      for (const resolveDrain of this.drainResolvers.splice(0)) resolveDrain()
+    }
+  }
+
+  acquire(
+    signal: AbortSignal,
+    priority: GitOperationPriority = 'interactive',
+  ): Promise<() => void> {
     if (signal.aborted) {
       return Promise.reject(signal.reason instanceof Error ? signal.reason : this.onCancel())
     }
@@ -77,22 +101,21 @@ export class CancellableSemaphore {
       if (released) return
       released = true
       this.held = Math.max(0, this.held - 1)
-      while (this.held < this.capacity && this.waiters.length > 0) {
-        const next = this.waiters.shift()
+      while (this.held < this.capacity && this.totalWaiters() > 0) {
+        const next = this.dequeueNextWaiter()
         if (!next || next.signal.aborted) continue
         this.held += 1
         next.grant()
         return
       }
-      if (this.held === 0 && this.waiters.length === 0) {
-        for (const resolveDrain of this.drainResolvers.splice(0)) resolveDrain()
-      }
+      this.notifyDrainIfIdle()
     }
     if (this.held < this.capacity) {
       this.held += 1
       return Promise.resolve(release)
     }
-    if (this.waiters.length >= this.maxWaiters) return Promise.reject(this.onBusy())
+    if (this.totalWaiters() >= this.maxWaiters) return Promise.reject(this.onBusy())
+    const queue = priority === 'background' ? this.backgroundWaiters : this.interactiveWaiters
     return new Promise<() => void>((resolve, reject) => {
       const waiter: SemaphoreWaiter = {
         grant: () => {
@@ -101,18 +124,23 @@ export class CancellableSemaphore {
         },
         signal,
         onAbort: () => {
-          const idx = this.waiters.indexOf(waiter)
-          if (idx >= 0) this.waiters.splice(idx, 1)
+          const idx = queue.indexOf(waiter)
+          if (idx >= 0) queue.splice(idx, 1)
+          this.notifyDrainIfIdle()
           reject(signal.reason instanceof Error ? signal.reason : this.onCancel())
         },
       }
       signal.addEventListener('abort', waiter.onAbort, { once: true })
-      this.waiters.push(waiter)
+      queue.push(waiter)
     })
   }
 
-  async run<T>(signal: AbortSignal, task: () => Promise<T>): Promise<T> {
-    const release = await this.acquire(signal)
+  async run<T>(
+    signal: AbortSignal,
+    task: () => Promise<T>,
+    priority: GitOperationPriority = 'interactive',
+  ): Promise<T> {
+    const release = await this.acquire(signal, priority)
     try {
       signal.throwIfAborted()
       return await task()
@@ -122,7 +150,7 @@ export class CancellableSemaphore {
   }
 
   isIdle(): boolean {
-    return this.held === 0 && this.waiters.length === 0
+    return this.held === 0 && this.totalWaiters() === 0
   }
 
   drain(): Promise<void> {
@@ -181,6 +209,8 @@ export interface WorkspaceGitBufferOptions {
   timeoutMs?: number
   /** Outer trusted project root whose subtree must never supply the Git executable (e.g. for submodule queries). */
   trustRoot?: string
+  /** Scheduling tier within the fixed 5-child Git budget (defaults to `'interactive'`). */
+  priority?: GitOperationPriority
 }
 
 export interface WorkspaceGitBufferResult {
@@ -191,14 +221,14 @@ export interface WorkspaceGitBufferResult {
 
 /**
  * Inspects effective repo/worktree/included config read-only and returns `-c` overrides that
- * neutralize any repo-defined `filter.*` or `diff.*` drivers so Git never runs repo-configured code.
+ * neutralize any repo-defined `filter.*`, `diff.*`, or `merge.*` drivers so Git never runs repo-configured code.
  */
 export async function readRepoDriverDisableArgs(
   cwd: string,
   signal: AbortSignal,
 ): Promise<string[]> {
   const result = await workspaceGitBuffer(
-    ['config', '--includes', '--name-only', '-z', '--get-regexp', '^(filter|diff)\\.'],
+    ['config', '--includes', '--name-only', '-z', '--get-regexp', '^(filter|diff|merge)\\.'],
     cwd,
     signal,
     { maxOutputBytes: 64 * 1024, allowedExitCodes: [0, 1] },
@@ -212,6 +242,7 @@ export async function readRepoDriverDisableArgs(
   }
   const filterDrivers = new Set<string>()
   const diffDrivers = new Set<string>()
+  const mergeDrivers = new Set<string>()
   for (const rawLine of decodedOutput.split('\0')) {
     if (!rawLine) continue
     const firstDot = rawLine.indexOf('.')
@@ -224,6 +255,7 @@ export async function readRepoDriverDisableArgs(
     }
     if (prefix === 'filter') filterDrivers.add(name)
     else if (prefix === 'diff') diffDrivers.add(name)
+    else if (prefix === 'merge') mergeDrivers.add(name)
   }
   const overrides: string[] = []
   for (const name of filterDrivers) {
@@ -236,6 +268,9 @@ export async function readRepoDriverDisableArgs(
   }
   for (const name of diffDrivers) {
     overrides.push('-c', `diff.${name}.textconv=`, '-c', `diff.${name}.command=`)
+  }
+  for (const name of mergeDrivers) {
+    overrides.push('-c', `merge.${name}.driver=`)
   }
   return overrides
 }
@@ -266,7 +301,10 @@ export async function workspaceGitBuffer(
     operationSignal.throwIfAborted()
     const executable = await findGit(options.trustRoot ?? cwd, operationSignal)
     operationSignal.throwIfAborted()
-    releaseSlot = await gitChildSemaphore.acquire(operationSignal)
+    releaseSlot = await gitChildSemaphore.acquire(
+      operationSignal,
+      options.priority ?? 'interactive',
+    )
     operationSignal.throwIfAborted()
 
     const env = buildMinimalGitEnv(cwd, options.env)

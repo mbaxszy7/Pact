@@ -90,6 +90,7 @@ import type {
 import type { LogicalIpcWorkerTraffic } from '../../shared/logical-ipc-traffic'
 import type { ProjectFileReader } from '../project-file/project-file-reader'
 import type { RuntimePreparation } from '../runtime-preparation/runtime-preparation'
+import type { SessionWorkspaceRootResolver } from '../session-workspace/session-workspace-root'
 import type { WorkspaceChanges } from '../workspace-changes/workspace-changes'
 import type { ConversationImages } from './conversation-images'
 import type { ConversationTerminalCoordinator } from './conversation-types'
@@ -144,6 +145,7 @@ export class Conversation {
       deadlineAt: number
     }) => Promise<string | null> | string | null,
     terminalCoordinator?: ConversationTerminalCoordinator,
+    resolveSessionWorkspaceRoot?: SessionWorkspaceRootResolver,
   ) {
     this.core = new ConversationRuntimeCore(
       conversations,
@@ -156,6 +158,7 @@ export class Conversation {
       ipcTraffic,
       loadDecisionCredential,
       terminalCoordinator,
+      resolveSessionWorkspaceRoot,
     )
     this.gate = new ConversationAdmissionGate(this.core)
     this.scheduling = new SchedulingDecisionCoordinator(this.core)
@@ -196,6 +199,12 @@ export class Conversation {
 
   reconcileSessionSettingsChanged(sessionId: string): Promise<void> {
     return this.core.reconcileSessionSettingsChanged(sessionId)
+  }
+
+  evictIdleAdaptersForCwd(
+    cwd: string,
+  ): Promise<{ readonly evictedAdapters: number; readonly drained: boolean }> {
+    return this.core.evictIdleAdaptersForCwd(cwd)
   }
 
   subscribeSchedulingChanges(listener: () => void): () => void {

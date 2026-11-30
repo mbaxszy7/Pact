@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { join } from 'node:path'
+import { realpath } from 'node:fs/promises'
+import { join, resolve as resolvePath } from 'node:path'
 import { Worker } from 'node:worker_threads'
 
 import type { AgentAdapter, AgentPromptImage } from '@pact/agent-runtime'
@@ -114,7 +115,14 @@ import type { SideChatCoordinator } from './coordinators/side-chat-coordinator'
 import type { SkillsCoordinator } from './coordinators/skills-coordinator'
 
 import { observeWorkerTraffic } from '../../shared/logical-ipc-traffic'
+import {
+  canonicalizePathSync,
+  defaultResolveSessionWorkspaceRoot,
+  pathsOverlap,
+  type SessionWorkspaceRootResolver,
+} from '../session-workspace/session-workspace-root'
 import { WorkspaceChangeError } from '../workspace-changes/workspace-changes'
+import { isPathInsideRoot } from '../workspace-changes/workspace-git'
 import { AgentExecutionError } from './agent-execution-error'
 import { AgyAcpConnectionPool } from './agy-acp-connection'
 import { AgyAgentAdapter, buildAgyPactMcpServerName } from './agy-agent-adapter'
@@ -254,6 +262,7 @@ export class ConversationRuntimeCore {
       deadlineAt: number
     }) => Promise<string | null> | string | null,
     readonly terminalCoordinator?: ConversationTerminalCoordinator,
+    readonly resolveSessionWorkspaceRoot: SessionWorkspaceRootResolver = defaultResolveSessionWorkspaceRoot,
   ) {
     this.contextBroker = new CrossAgentContextBroker({
       conversations,
@@ -427,13 +436,8 @@ export class ConversationRuntimeCore {
     if (cached?.retireFullAccess) {
       retireTasks.push(cached.retireFullAccess({ cwd: cached.cwd, sessionId }))
     }
-    for (const pool of this.agyConnectionPools.values()) {
-      retireTasks.push(
-        pool.retireFullAccess({
-          ...(project ? { cwd: project.directoryPath } : {}),
-          sessionId,
-        }),
-      )
+    for (const pool of new Set([...this.agyConnectionPools.values(), ...this.retiringAgyPools])) {
+      retireTasks.push(pool.retireFullAccess({ sessionId }))
     }
     if (retireTasks.length) {
       await Promise.all(retireTasks)
@@ -511,9 +515,165 @@ export class ConversationRuntimeCore {
       codex: discoveredPaths.codex ?? '',
       agy: discoveredPaths.agy ?? '',
     }
+    const resolvedWorkspace = this.resolveSessionWorkspaceRoot(session, project)
     return {
       ok: true,
-      value: { session, projectDirectory: project.directoryPath, executablePaths },
+      value: { session, projectDirectory: resolvedWorkspace.effectiveCwd, executablePaths },
+    }
+  }
+
+  private isCachedAdapterIdleEligible(candidate: CachedAdapter): boolean {
+    return (
+      !candidate.adapter.hasActiveBackgroundWork?.() &&
+      [...this.nativeChecks.values()].every((owner) => owner.adapter !== candidate.adapter) &&
+      [...this.skillDiscoveries.values()].every(
+        (owner) => owner.sessionId !== candidate.sessionId || owner.agentId !== candidate.agentId,
+      ) &&
+      [...this.activeExecutions.values()].every(
+        (execution) =>
+          execution.run.sessionId !== candidate.sessionId ||
+          execution.protectedAgentId !== candidate.agentId,
+      ) &&
+      [...this.nativeRebuilds.entries()].every(
+        ([rebuildSessionId, rebuild]) =>
+          rebuildSessionId !== candidate.sessionId || rebuild.agentId !== candidate.agentId,
+      ) &&
+      [...this.preparingSends.values()].every(
+        (preparing) =>
+          preparing.input.sessionId !== candidate.sessionId ||
+          preparing.protectedAgentId !== candidate.agentId,
+      ) &&
+      [...this.preparingContinuations.values()].every(
+        (preparing) =>
+          preparing.sessionId !== candidate.sessionId ||
+          preparing.protectedAgentId !== candidate.agentId,
+      ) &&
+      [...this.nativeForks.values()].every(
+        (owner) => (owner.sessionId ?? owner.sourceSessionId) !== candidate.sessionId,
+      )
+    )
+  }
+
+  private async disposeIdleCachedAdapter(
+    targetKey: string,
+    candidate: CachedAdapter,
+    retireSessionLease = false,
+  ): Promise<void> {
+    const title = this.titleEnrichments.get(candidate.sessionId)
+    if (title?.agentId === candidate.agentId) {
+      this.interactions.cancelTitleEnrichment(candidate.sessionId)
+      await title.promise
+    }
+    if (candidate.agentId === 'codex') {
+      await this.interactions.cancelNativeTitleSync(candidate.sessionId)
+    }
+    await Promise.all([
+      candidate.adapter.dispose(),
+      retireSessionLease && candidate.retireFullAccess
+        ? candidate.retireFullAccess({ cwd: candidate.cwd, sessionId: candidate.sessionId })
+        : Promise.resolve(),
+      candidate.disposeExtra ? candidate.disposeExtra() : Promise.resolve(),
+    ])
+    this.adapters.delete(targetKey)
+  }
+
+  private hasActiveWorkInSubtree(targetCanonical: string): boolean {
+    const sessionOverlaps = (sessionId: string): boolean => {
+      const session = this.sessions.find(sessionId)
+      const project = session ? this.projects.find(session.projectId) : undefined
+      if (!session || !project) return true
+      const effectiveCwd = this.resolveSessionWorkspaceRoot(session, project).effectiveCwd
+      return pathsOverlap(canonicalizePathSync(effectiveCwd), targetCanonical)
+    }
+    if (this.gate?.workspaceRootHasNativeWork('', targetCanonical)) {
+      return true
+    }
+    if (
+      !this.gate &&
+      ([...this.preparingSends.values()].some((entry) => sessionOverlaps(entry.input.sessionId)) ||
+        [...this.preparingContinuations.values()].some((entry) =>
+          sessionOverlaps(entry.sessionId),
+        ) ||
+        [...this.activeExecutions.values()].some((entry) => sessionOverlaps(entry.run.sessionId)) ||
+        [...this.nativeRebuilds.keys()].some(sessionOverlaps) ||
+        [...this.forkPreparations.keys()].some(sessionOverlaps) ||
+        [...this.nativeForks.values()].some((owner) =>
+          sessionOverlaps(owner.sessionId ?? owner.sourceSessionId),
+        ) ||
+        [...this.adapters.values()].some(
+          (entry) =>
+            Boolean(entry.adapter.hasActiveBackgroundWork?.()) &&
+            (pathsOverlap(canonicalizePathSync(entry.cwd), targetCanonical) ||
+              sessionOverlaps(entry.sessionId)),
+        ))
+    ) {
+      return true
+    }
+    return (
+      [...this.routingOpenInputs.keys()].some(sessionOverlaps) ||
+      [...this.skillDiscoveries.values()].some((owner) => sessionOverlaps(owner.sessionId)) ||
+      [...this.nativeChecks.entries()].some(([key, owner]) => {
+        const sessionId = key.split(':')[0]
+        if (sessionId && sessionOverlaps(sessionId)) return true
+        if (!owner.adapter) return false
+        for (const cached of this.adapters.values()) {
+          if (
+            cached.adapter === owner.adapter &&
+            pathsOverlap(canonicalizePathSync(cached.cwd), targetCanonical)
+          ) {
+            return true
+          }
+        }
+        return false
+      })
+    )
+  }
+
+  /**
+   * Evicts and disposes idle cached adapters (Claude, Codex, Agy) rooted at or inside `cwd`.
+   * Only retires pooled Agy ACP connections (`'standard'` and `'full'`) when the target subtree
+   * has zero non-idle adapters and zero active/preparing/checking runtime work; reports explicit
+   * `{ evictedAdapters, drained }` so callers never remove a directory while handles remain open.
+   */
+  async evictIdleAdaptersForCwd(
+    cwd: string,
+  ): Promise<{ readonly evictedAdapters: number; readonly drained: boolean }> {
+    const previous = this.adapterSlotTail
+    const gate = Promise.withResolvers<void>()
+    this.adapterSlotTail = gate.promise
+    await previous
+    try {
+      const targetCanonical = await realpath(cwd).catch(() => resolvePath(cwd))
+      const idleEntries: Array<[string, CachedAdapter]> = []
+      const busyEntries: Array<[string, CachedAdapter]> = []
+      for (const entry of this.adapters.entries()) {
+        const [, candidate] = entry
+        const candidateCanonical = canonicalizePathSync(candidate.cwd)
+        if (!isPathInsideRoot(candidateCanonical, targetCanonical)) continue
+        if (this.isCachedAdapterIdleEligible(candidate)) {
+          idleEntries.push(entry)
+        } else {
+          busyEntries.push(entry)
+        }
+      }
+      for (const [key, candidate] of idleEntries) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Dispose each idle adapter cleanly under the adapter slot gate.
+        await this.disposeIdleCachedAdapter(key, candidate, true)
+      }
+      if (busyEntries.length > 0 || this.hasActiveWorkInSubtree(targetCanonical)) {
+        return { evictedAdapters: idleEntries.length, drained: false }
+      }
+      const pools = new Set([...this.agyConnectionPools.values(), ...this.retiringAgyPools])
+      if (pools.size === 0) {
+        return { evictedAdapters: idleEntries.length, drained: true }
+      }
+      const results = await Promise.all([...pools].map((pool) => pool.retireCwd(targetCanonical)))
+      return {
+        evictedAdapters: idleEntries.length,
+        drained: results.every((result) => result.drained),
+      }
+    } finally {
+      gate.resolve()
     }
   }
 
@@ -572,56 +732,6 @@ export class ConversationRuntimeCore {
         onAcquired?.(cached.adapter)
         return cached.adapter
       }
-      const isCachedAdapterIdleEligible = (candidate: CachedAdapter): boolean =>
-        !candidate.adapter.hasActiveBackgroundWork?.() &&
-        [...this.nativeChecks.values()].every((owner) => owner.adapter !== candidate.adapter) &&
-        [...this.skillDiscoveries.values()].every(
-          (owner) => owner.sessionId !== candidate.sessionId || owner.agentId !== candidate.agentId,
-        ) &&
-        [...this.activeExecutions.values()].every(
-          (execution) =>
-            execution.run.sessionId !== candidate.sessionId ||
-            execution.protectedAgentId !== candidate.agentId,
-        ) &&
-        [...this.nativeRebuilds.entries()].every(
-          ([rebuildSessionId, rebuild]) =>
-            rebuildSessionId !== candidate.sessionId || rebuild.agentId !== candidate.agentId,
-        ) &&
-        [...this.preparingSends.values()].every(
-          (preparing) =>
-            preparing.input.sessionId !== candidate.sessionId ||
-            preparing.protectedAgentId !== candidate.agentId,
-        ) &&
-        [...this.preparingContinuations.values()].every(
-          (preparing) =>
-            preparing.sessionId !== candidate.sessionId ||
-            preparing.protectedAgentId !== candidate.agentId,
-        ) &&
-        [...this.nativeForks.values()].every(
-          (owner) => (owner.sessionId ?? owner.sourceSessionId) !== candidate.sessionId,
-        )
-      const disposeIdleCachedAdapter = async (
-        targetKey: string,
-        candidate: CachedAdapter,
-        retireSessionLease = false,
-      ): Promise<void> => {
-        const title = this.titleEnrichments.get(candidate.sessionId)
-        if (title?.agentId === candidate.agentId) {
-          this.interactions.cancelTitleEnrichment(candidate.sessionId)
-          await title.promise
-        }
-        if (candidate.agentId === 'codex') {
-          await this.interactions.cancelNativeTitleSync(candidate.sessionId)
-        }
-        await Promise.all([
-          candidate.adapter.dispose(),
-          retireSessionLease && candidate.retireFullAccess
-            ? candidate.retireFullAccess({ cwd: candidate.cwd, sessionId: candidate.sessionId })
-            : Promise.resolve(),
-          candidate.disposeExtra ? candidate.disposeExtra() : Promise.resolve(),
-        ])
-        this.adapters.delete(targetKey)
-      }
       if (cached) {
         if ([...this.nativeChecks.values()].some((owner) => owner.adapter === cached.adapter)) {
           throw new RunOperationConflictError(
@@ -633,7 +743,7 @@ export class ConversationRuntimeCore {
             'The previous native runtime still has background work. Its configuration will not be replaced while it is running.',
           )
         }
-        await disposeIdleCachedAdapter(key, cached)
+        await this.disposeIdleCachedAdapter(key, cached)
       }
       const acquiringParentId = this.sessions.find(sessionId)?.parentSessionId
       const evictionPriority = (candidateSessionId: string): number => {
@@ -652,7 +762,7 @@ export class ConversationRuntimeCore {
         let idleScore = Number.POSITIVE_INFINITY
         for (const entry of this.adapters) {
           const [, candidate] = entry
-          if (!isCachedAdapterIdleEligible(candidate)) continue
+          if (!this.isCachedAdapterIdleEligible(candidate)) continue
           const score = evictionPriority(candidate.sessionId)
           if (score < idleScore) {
             idle = entry
@@ -663,7 +773,7 @@ export class ConversationRuntimeCore {
         if (!idle) throw new Error('No idle Agent Adapter slot is available.')
         const [idleKey, candidate] = idle
         // oxlint-disable-next-line eslint/no-await-in-loop -- Reclaim each slot completely before admitting its replacement.
-        await disposeIdleCachedAdapter(idleKey, candidate, true)
+        await this.disposeIdleCachedAdapter(idleKey, candidate, true)
       }
       if (this.disposed || signal?.aborted) {
         throw new Error('Pact is shutting down or recovery was cancelled.')
@@ -751,7 +861,7 @@ export class ConversationRuntimeCore {
               )
               for (const [refKey, refEntry] of referencingEntries) {
                 // oxlint-disable-next-line eslint/no-await-in-loop -- Detach idle cached adapters bound to this retiring pool.
-                await disposeIdleCachedAdapter(refKey, refEntry, false)
+                await this.disposeIdleCachedAdapter(refKey, refEntry, false)
               }
               await retirement.physical
               if (candidatePool.occupiedProcessSlotCount === 0) {
@@ -780,7 +890,9 @@ export class ConversationRuntimeCore {
                 const referencingEntries = [...this.adapters.entries()].filter(
                   ([, entry]) => entry.connectionPool === candidatePool,
                 )
-                if (referencingEntries.every(([, entry]) => isCachedAdapterIdleEligible(entry))) {
+                if (
+                  referencingEntries.every(([, entry]) => this.isCachedAdapterIdleEligible(entry))
+                ) {
                   // oxlint-disable-next-line no-await-in-loop -- Retire idle pool atomically and confirm physical release before replacing slot.
                   const evicted = await tryEvictCandidatePool(
                     candidatePoolKey,
@@ -1345,7 +1457,8 @@ export class ConversationRuntimeCore {
       const targetPath = typeof targetPathValue === 'string' ? targetPathValue : undefined
       const summary = await this.workspaceChanges.undo(
         input.changeSetId,
-        (projectId) => this.gate.projectHasNativeWork(projectId),
+        (projectId, canonicalRoot) =>
+          this.gate.workspaceRootHasNativeWork(projectId, canonicalRoot),
         targetPath,
       )
       const patch = this.conversations.recordWorkspaceChanges(summary)
@@ -1381,7 +1494,8 @@ export class ConversationRuntimeCore {
         ok: true,
         value: await this.workspaceChanges.previewCheckpointRestore(
           input,
-          (projectId) => this.gate.projectHasNativeWork(projectId),
+          (projectId, canonicalRoot) =>
+            this.gate.workspaceRootHasNativeWork(projectId, canonicalRoot),
           (checkpoint) => {
             const session = this.sessions.find(input.sessionId)
             if (!session) return {}
@@ -1422,7 +1536,8 @@ export class ConversationRuntimeCore {
         | undefined
       const value = await this.workspaceChanges.restoreCheckpoint(
         input,
-        (projectId) => this.gate.projectHasNativeWork(projectId),
+        (projectId, canonicalRoot) =>
+          this.gate.workspaceRootHasNativeWork(projectId, canonicalRoot),
         {
           onCommittedInTransaction: (transaction, outcome) => {
             recordedOutcome = this.conversations.recordWorkspaceRestoreOutcomeInTx(transaction, {

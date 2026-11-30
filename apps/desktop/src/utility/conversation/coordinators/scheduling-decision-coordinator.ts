@@ -78,10 +78,11 @@ export class SchedulingDecisionCoordinator {
     const project = session && this.core.projects.find(session.projectId)
     if (!session || !project)
       throw new RunOperationConflictError('The scheduling context is unavailable.')
+    const effectiveCwd = this.core.resolveSessionWorkspaceRoot(session, project).effectiveCwd
     return {
       sessionId,
-      cwd: project.directoryPath,
-      key: JSON.stringify([sessionId, project.id, project.directoryPath]),
+      cwd: effectiveCwd,
+      key: JSON.stringify([sessionId, project.id, effectiveCwd]),
     }
   }
 
@@ -255,14 +256,20 @@ export class SchedulingDecisionCoordinator {
         const session = this.core.sessions.find(requestedSessionId)
         if (!session || session.status === 'archived') return undefined
         const project = this.core.projects.find(session.projectId)
-        return project && !project.archivedAt ? { session, project } : undefined
+        return project && !project.archivedAt
+          ? {
+              session,
+              project,
+              effectiveCwd: this.core.resolveSessionWorkspaceRoot(session, project).effectiveCwd,
+            }
+          : undefined
       } catch {
         return undefined
       }
     }
     const scope = available()
     if (!scope) return { kind: 'unavailable', reason: 'stale' }
-    const { session, project } = scope
+    const { session, project, effectiveCwd } = scope
     const configurationGeneration = this.core.conversations.schedulingConfigurationGeneration()
     const credentialRevision = settings.credential.revision
     if (signal.aborted || this.core.disposed) return { kind: 'unavailable', reason: 'cancelled' }
@@ -285,7 +292,7 @@ export class SchedulingDecisionCoordinator {
       const saved = this.core.conversations.schedulingSettings()
       return (
         liveScope.project.id === project.id &&
-        liveScope.project.directoryPath === project.directoryPath &&
+        liveScope.effectiveCwd === effectiveCwd &&
         !invocationSignal.aborted &&
         saved.enabled &&
         saved.credential.configured &&
@@ -439,7 +446,7 @@ export class SchedulingDecisionCoordinator {
             this.core.decisionRuntime = undefined
           const liveScope = available()
           const unchanged =
-            liveScope?.project.directoryPath === project.directoryPath &&
+            liveScope?.effectiveCwd === effectiveCwd &&
             this.core.conversations.schedulingConfigurationGeneration() === configurationGeneration
           if (
             evaluationId &&
