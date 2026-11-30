@@ -36,6 +36,7 @@ import { ProjectFileReader } from './project-file/project-file-reader'
 import { ProviderUsage } from './provider-usage/provider-usage'
 import { RuntimePreparation } from './runtime-preparation/runtime-preparation'
 import { SessionWorkspace } from './session-workspace/session-workspace'
+import { defaultResolveSessionWorkspaceRoot } from './session-workspace/session-workspace-root'
 import { TerminalManager, type TerminalDisposeSummary } from './terminal/terminal-manager'
 import { UtilityDirectoryFileClient } from './workspace-changes/directory-file-client'
 import { WorkspaceChanges } from './workspace-changes/workspace-changes'
@@ -162,12 +163,14 @@ async function bootstrap(
   const directoryOwner = new UtilityDirectoryFileClient(parentPort)
   directoryFiles = directoryOwner
 
+  const resolveSessionWorkspaceRoot = defaultResolveSessionWorkspaceRoot
   workspaceChanges = new WorkspaceChanges(
     openedDatabase.workspaceChangesRepository,
     openedDatabase.sessionRepository,
     openedDatabase.projectCatalogRepository,
     runtimeWorkspaceStorageRoot,
     runtimeDatabaseFile,
+    resolveSessionWorkspaceRoot,
   )
   const workspaceOwner = workspaceChanges
   for (const summary of await workspaceOwner.initialize()) {
@@ -196,6 +199,7 @@ async function bootstrap(
     openedDatabase.sessionRepository,
     openedDatabase.projectCatalogRepository,
     (input, signal) => directoryOwner.run(input, signal),
+    resolveSessionWorkspaceRoot,
   )
   const sessionWorkspace = new SessionWorkspace(
     openedDatabase.projectCatalogRepository,
@@ -203,6 +207,7 @@ async function bootstrap(
     defaultSessionSettings,
     (sessionId) => conversation?.sessionTitleChanged(sessionId),
     () => conversation?.nativeMetadataChanged(),
+    resolveSessionWorkspaceRoot,
   )
   const images = new ConversationImages(
     openedDatabase.conversationRepository,
@@ -276,6 +281,7 @@ async function bootstrap(
       return opened.key
     },
     terminalManager,
+    resolveSessionWorkspaceRoot,
   )
   const unsubscribeScheduling = conversation.subscribeSchedulingChanges(() => {
     parentPort.postMessage(utilityEventSchema.parse({ type: 'scheduling.changed.event' }))

@@ -6,6 +6,7 @@ import { projectSessionIssues } from '@pact/persistence'
 import type { ConversationRuntimeCore } from './conversation-runtime-core'
 import type { NativeObservation } from './conversation-types'
 
+import { canonicalizePathSync, pathsOverlap } from '../session-workspace/session-workspace-root'
 import { isCodexArchivedSessionRejection } from './agent-execution-error'
 import { safeNativePermissionText } from './native-permission-wait'
 import { presentSessionIssues } from './session-issues'
@@ -172,6 +173,60 @@ export class ConversationAdmissionGate {
       ) ||
       [...this.core.adapters.values()].some(
         (entry) => belongs(entry.sessionId) && entry.adapter.hasActiveBackgroundWork?.(),
+      )
+    )
+  }
+
+  /**
+   * Checkout-scoped native work predicate replacing coarse `projectId` busy gating.
+   * Checks durable unsettled work across all Projects plus live in-memory runtime owners,
+   * matching by canonical `effectiveCwd` overlap (`pathsOverlap`) and failing closed when
+   * SQLite results exceed the bounded window or reference missing session/project records.
+   */
+  workspaceRootHasNativeWork(
+    projectId: string,
+    targetCanonicalRoot: string,
+    ignoredForkOwner?: object,
+  ): boolean {
+    if (!targetCanonicalRoot) {
+      return this.projectHasNativeWork(projectId, ignoredForkOwner)
+    }
+    const targetRoot = canonicalizePathSync(targetCanonicalRoot)
+    const sessionOverlapsTarget = (sessionId: string): boolean => {
+      const session = this.core.sessions.find(sessionId)
+      const project = session ? this.core.projects.find(session.projectId) : undefined
+      if (!session || !project) return true
+      const effectiveCwd = this.core.resolveSessionWorkspaceRoot(session, project).effectiveCwd
+      return pathsOverlap(canonicalizePathSync(effectiveCwd), targetRoot)
+    }
+
+    const durable = this.core.conversations.listSessionIdsWithNativeWork(128)
+    if (durable.truncated || durable.sessionIds.some(sessionOverlapsTarget)) {
+      return true
+    }
+
+    return (
+      [...this.core.preparingSends.values()].some((entry) =>
+        sessionOverlapsTarget(entry.input.sessionId),
+      ) ||
+      [...this.core.preparingContinuations.values()].some((entry) =>
+        sessionOverlapsTarget(entry.sessionId),
+      ) ||
+      [...this.core.activeExecutions.values()].some((entry) =>
+        sessionOverlapsTarget(entry.run.sessionId),
+      ) ||
+      [...this.core.nativeRebuilds.keys()].some(sessionOverlapsTarget) ||
+      [...this.core.forkPreparations.keys()].some(sessionOverlapsTarget) ||
+      [...this.core.nativeForks.values()].some(
+        (owner) =>
+          owner !== ignoredForkOwner &&
+          sessionOverlapsTarget(owner.sessionId ?? owner.sourceSessionId),
+      ) ||
+      [...this.core.adapters.values()].some(
+        (entry) =>
+          Boolean(entry.adapter.hasActiveBackgroundWork?.()) &&
+          (pathsOverlap(canonicalizePathSync(entry.cwd), targetRoot) ||
+            sessionOverlapsTarget(entry.sessionId)),
       )
     )
   }

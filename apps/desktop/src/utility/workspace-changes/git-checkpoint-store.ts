@@ -18,7 +18,12 @@ import {
 } from '@pact/contracts'
 import { compareUtf8Path, type PersistedWorkspaceFileChange } from '@pact/persistence'
 
-import { isPathInsideRoot, readRepoDriverDisableArgs, workspaceGitBuffer } from './workspace-git'
+import {
+  isPathInsideRoot,
+  readRepoDriverDisableArgs,
+  workspaceGitBuffer,
+  type GitOperationPriority,
+} from './workspace-git'
 
 const METADATA_OUTPUT_BYTES = 4 * 1024 * 1024
 const STAT_CONCURRENCY = 16
@@ -320,6 +325,7 @@ export async function captureTreeSnapshot(
   signal: AbortSignal,
   options: {
     gitDir?: string
+    gitCommonDir?: string
     gitObjectsDir?: string
     protectedLiveDbScope?: ProtectedLiveDbScope
     ephemeralPreview?: boolean
@@ -348,14 +354,25 @@ export async function captureTreeSnapshot(
     // On Windows (where global core.autocrlf=true is default), always use raw-byte snapshots
     // backed by the bounded stat→rawBlobOid cache so HEAD LF vs worktree CRLF never drift.
     let requiresFullRawScan = hasProtectedDbInsideWorktree || process.platform === 'win32'
-    if (headCommitOid !== null && !requiresFullRawScan && options.gitDir) {
-      // oxlint-disable-next-line no-await-in-loop
-      const infoAttr = await stat(join(options.gitDir, 'info', 'attributes')).catch(() => null)
-      if (infoAttr && infoAttr.size > 0) requiresFullRawScan = true
+    if (headCommitOid !== null && !requiresFullRawScan) {
+      const infoAttrDirs = [
+        ...(options.gitDir ? [options.gitDir] : []),
+        ...(options.gitCommonDir && options.gitCommonDir !== options.gitDir
+          ? [options.gitCommonDir]
+          : []),
+      ]
+      for (const dir of infoAttrDirs) {
+        // oxlint-disable-next-line no-await-in-loop -- At most 2 paths (gitDir + gitCommonDir).
+        const infoAttr = await stat(join(dir, 'info', 'attributes')).catch(() => null)
+        if (infoAttr && infoAttr.size > 0) {
+          requiresFullRawScan = true
+          break
+        }
+      }
     }
     if (headCommitOid !== null && !requiresFullRawScan) {
       // oxlint-disable-next-line no-await-in-loop
-      const [attrCheck, lsFlagsCheck, localAutocrlf] = await Promise.all([
+      const [attrCheck, lsFlagsCheck, effectiveAutocrlf] = await Promise.all([
         workspaceGitBuffer(
           [
             ...driverDisableArgs,
@@ -376,17 +393,17 @@ export async function captureTreeSnapshot(
           maxOutputBytes: METADATA_OUTPUT_BYTES,
         }),
         workspaceGitBuffer(
-          ['config', '--includes', '--local', '--get', 'core.autocrlf'],
+          ['config', '--includes', '--show-scope', '-z', '--get-all', 'core.autocrlf'],
           cwd,
           signal,
           {
             allowedExitCodes: [0, 1],
-            maxOutputBytes: 1024,
+            maxOutputBytes: 16 * 1024,
           },
         ),
       ])
       const autocrlfVal =
-        localAutocrlf.code === 0 ? localAutocrlf.stdout.toString('utf8').trim().toLowerCase() : ''
+        effectiveAutocrlf.code === 0 ? readEffectiveScopedConfigValue(effectiveAutocrlf.stdout) : ''
       if (
         attrCheck.stdout.length > 0 ||
         hasHiddenIndexFlags(lsFlagsCheck.stdout) ||
@@ -838,13 +855,14 @@ export async function listCheckpointRefsForSession(
   cwd: string,
   sessionId: string,
   signal: AbortSignal,
+  options: { priority?: GitOperationPriority } = {},
 ): Promise<SessionCheckpointGitRef[]> {
   const prefix = `refs/pact/checkpoints/${sessionId}/`
   const result = await workspaceGitBuffer(
     ['for-each-ref', '--format=%(refname) %(objectname)', prefix],
     cwd,
     signal,
-    { maxOutputBytes: 256 * 1024 },
+    { maxOutputBytes: 256 * 1024, ...(options.priority ? { priority: options.priority } : {}) },
   )
   const refs: SessionCheckpointGitRef[] = []
   for (const raw of result.stdout.toString('utf8').split(/\r?\n/u)) {
@@ -895,6 +913,7 @@ export async function deleteCheckpointRef(
   refName: string,
   expectedCommitOid: string,
   signal: AbortSignal,
+  options: { priority?: GitOperationPriority } = {},
 ): Promise<boolean> {
   const validRef = checkpointRefNameSchema.parse(refName)
   const validCommit = gitOidSchema.parse(expectedCommitOid)
@@ -911,9 +930,111 @@ export async function deleteCheckpointRef(
     ],
     cwd,
     signal,
-    { allowNonZero: true, maxOutputBytes: 4096 },
+    {
+      allowedExitCodes: [0, 1, 128],
+      maxOutputBytes: 4096,
+      ...(options.priority ? { priority: options.priority } : {}),
+    },
   )
   return result.code === 0 || (await revParseQuiet(cwd, validRef, signal)) === null
+}
+
+/**
+ * Conditionally deletes a batch of direct checkpoint refs in ONE `git update-ref --stdin -z`
+ * transaction, falling back to a single filtered retry if any ref was already absent or moved.
+ * Returns the set of refNames confirmed deleted (or already absent).
+ */
+export async function deleteCheckpointRefsBatch(
+  cwd: string,
+  targets: ReadonlyArray<{ refName: string; expectedCommitOid: string }>,
+  signal: AbortSignal,
+  options: { priority?: GitOperationPriority } = {},
+): Promise<Set<string>> {
+  const deleted = new Set<string>()
+  if (targets.length === 0) return deleted
+
+  const dedupedByRef = new Map<string, string | null>()
+  for (const target of targets) {
+    const refName = checkpointRefNameSchema.parse(target.refName)
+    const expectedCommitOid = gitOidSchema.parse(target.expectedCommitOid)
+    const existing = dedupedByRef.get(refName)
+    if (existing === undefined) {
+      dedupedByRef.set(refName, expectedCommitOid)
+    } else if (existing !== expectedCommitOid) {
+      // Conflicting expected OIDs for the same refName: skip fail-closed rather than aborting batch.
+      dedupedByRef.set(refName, null)
+    }
+  }
+  const validated = [...dedupedByRef.entries()]
+    .filter((entry): entry is [string, string] => entry[1] !== null)
+    .map(([refName, expectedCommitOid]) => ({ refName, expectedCommitOid }))
+  if (validated.length === 0) return deleted
+  const priorityOpt = options.priority ? { priority: options.priority } : {}
+  const runBatchDelete = (items: ReadonlyArray<{ refName: string; expectedCommitOid: string }>) => {
+    const stdin = Buffer.from(
+      items.map((item) => `delete ${item.refName}\0${item.expectedCommitOid}\0`).join(''),
+      'utf8',
+    )
+    return workspaceGitBuffer(
+      [
+        ...DURABLE_GIT_WRITE_ARGS,
+        '-c',
+        'core.logAllRefUpdates=false',
+        'update-ref',
+        '--no-deref',
+        '--stdin',
+        '-z',
+      ],
+      cwd,
+      signal,
+      { allowedExitCodes: [0, 1, 128], stdin, maxOutputBytes: 4096, ...priorityOpt },
+    )
+  }
+
+  const firstAttempt = await runBatchDelete(validated)
+  if (firstAttempt.code === 0) {
+    for (const item of validated) deleted.add(item.refName)
+    return deleted
+  }
+
+  // Transaction aborted (e.g., one ref already missing or moved): inspect live refs in ONE read
+  // and retry only those still pointing directly at their expected commit OID.
+  const inspect = await workspaceGitBuffer(
+    [
+      'for-each-ref',
+      '--format=%(refname)%00%(symref)%00%(objectname)',
+      '--',
+      ...validated.map((item) => item.refName),
+    ],
+    cwd,
+    signal,
+    { allowNonZero: true, maxOutputBytes: 256 * 1024, ...priorityOpt },
+  )
+  if (inspect.code !== 0) return deleted
+  const liveByRef = new Map<string, { symref: string; commitOid: string }>()
+  for (const line of inspect.stdout.toString('utf8').split(/\r?\n/u)) {
+    if (!line) continue
+    const [name, symref, commitOid] = line.split('\0')
+    if (name && commitOid !== undefined) {
+      liveByRef.set(name, { symref: symref ?? '', commitOid })
+    }
+  }
+  const retryTargets: Array<{ refName: string; expectedCommitOid: string }> = []
+  for (const item of validated) {
+    const live = liveByRef.get(item.refName)
+    if (!live) {
+      deleted.add(item.refName)
+    } else if (live.symref === '' && live.commitOid === item.expectedCommitOid) {
+      retryTargets.push(item)
+    }
+  }
+  if (retryTargets.length > 0) {
+    const retryAttempt = await runBatchDelete(retryTargets)
+    if (retryAttempt.code === 0) {
+      for (const item of retryTargets) deleted.add(item.refName)
+    }
+  }
+  return deleted
 }
 
 export async function diffTrees(
@@ -1544,6 +1665,19 @@ async function runBoundedPool<T>(
   await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => runner()))
   if (firstError !== undefined) throw firstError
   signal.throwIfAborted()
+}
+
+function readEffectiveScopedConfigValue(stdout: Buffer): string {
+  if (stdout.length === 0) return ''
+  const tokens = stdout.toString('utf8').split('\0')
+  let effective = ''
+  for (let i = 0; i + 1 < tokens.length; i += 2) {
+    const scope = tokens[i]?.trim().toLowerCase()
+    const value = tokens[i + 1]?.trim().toLowerCase() ?? ''
+    if (!scope || scope === 'command') continue
+    effective = value
+  }
+  return effective
 }
 
 function hasHiddenIndexFlags(lsFilesVOutput: Buffer): boolean {

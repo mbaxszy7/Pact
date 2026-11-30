@@ -53,10 +53,17 @@ import {
 } from '@pact/persistence'
 
 import {
+  canonicalizePathSync,
+  defaultResolveSessionWorkspaceRoot,
+  pathsOverlap,
+  type SessionWorkspaceRootResolver,
+} from '../session-workspace/session-workspace-root'
+import {
   captureTreeSnapshot,
   checkpointRefNameFor,
   clearRawBlobCache,
   deleteCheckpointRef,
+  deleteCheckpointRefsBatch,
   diffTrees,
   GitObjectMissingError,
   GitRoundBudgetError,
@@ -71,7 +78,7 @@ import {
   type SnapshotMetadata,
   type VerifiedGitRoot,
 } from './git-checkpoint-store'
-import { CancellableSemaphore, isPathInsideRoot } from './workspace-git'
+import { CancellableSemaphore } from './workspace-git'
 import {
   CHECKPOINT_RESTORE_NOTICE,
   WorkspaceChangeError,
@@ -83,12 +90,15 @@ import {
 
 export { WorkspaceChangeError } from './workspace-restore-engine'
 
+export type WorkspaceBusyChecker = (projectId: string, canonicalRoot: string) => boolean
+
 export const NON_GIT_UNAVAILABLE_REASON = NON_GIT_RECORDING_UNAVAILABLE_REASON
 
 const RECORDING_RUNS = 5
 const MAX_ACTIVE_WRITE_OPS = 5
 const RECOVERY_PAGE_LIMIT = 1024
-const MAX_LOCK_WAITERS_PER_PROJECT = 16
+const MAX_LOCK_WAITERS_PER_CHECKOUT = 16
+const MAX_LOCK_WAITERS_PER_SHARED_GIT_DIR = 32
 const MAX_ORPHAN_REFS_PER_PRUNE = 16
 
 function fail(code: AppError['code'], message: string): never {
@@ -157,7 +167,12 @@ export class WorkspaceChanges {
     string,
     { sessionId: string; projectId: string; error: Error }
   >()
-  private readonly projectSemaphores = new Map<string, CancellableSemaphore>()
+  /**
+   * Strict lock partial order (MUST NEVER invert):
+   *   checkoutSemaphores(canonicalRoot) -> sharedGitCommonDirSemaphores(gitCommonDir) -> gitChildSemaphore
+   */
+  private readonly checkoutSemaphores = new Map<string, CancellableSemaphore>()
+  private readonly sharedGitCommonDirSemaphores = new Map<string, CancellableSemaphore>()
   private readonly activeWriteOps = new Set<ActiveWriteOperation>()
   private protectedLiveDbScope: ProtectedLiveDbScope | undefined
   private onChangeSetsUpdated: ((summaries: WorkspaceChangeSet[]) => void) | undefined
@@ -170,6 +185,7 @@ export class WorkspaceChanges {
     private readonly projects: ProjectCatalogRepository,
     private readonly storageRoot: string,
     private readonly liveDatabaseFile?: string,
+    private readonly resolveSessionWorkspaceRoot: SessionWorkspaceRootResolver = defaultResolveSessionWorkspaceRoot,
   ) {}
 
   setOnChangeSetsUpdated(handler: (summaries: WorkspaceChangeSet[]) => void): void {
@@ -217,21 +233,26 @@ export class WorkspaceChanges {
     if (previous) return previous.attempt
     const session = this.sessions.find(run.sessionId)
     const project = session ? this.projects.find(session.projectId) : undefined
-    if (project) this.cancelPreflightWritesForScope(project.id, resolve(project.directoryPath))
+    const workspace =
+      session && project ? this.resolveSessionWorkspaceRoot(session, project) : undefined
+    const initialCanonicalRoot = workspace
+      ? canonicalizePathSync(workspace.effectiveCwd)
+      : undefined
+    if (initialCanonicalRoot) this.cancelPreflightWritesForScope(initialCanonicalRoot)
     if (this.runs.has(run.id)) return Promise.resolve(undefined)
     if (this.disposed) return Promise.resolve('Pact is closing.')
-    if (!session || session.status === 'archived' || !project || project.archivedAt) {
+    if (!session || session.status === 'archived' || !project || project.archivedAt || !workspace) {
       return Promise.resolve('This Project is unavailable.')
     }
     const deferred = Promise.withResolvers<string | undefined>()
     const preparation: PendingTask<string | undefined> = {
       sessionId: run.sessionId,
       projectId: project.id,
-      canonicalRoot: resolve(project.directoryPath),
+      canonicalRoot: initialCanonicalRoot!,
       attempt: deferred.promise,
     }
     this.preparingRuns.set(run.id, preparation)
-    void this.startInternal(run, project, preparation, signal)
+    void this.startInternal(run, project, workspace.effectiveCwd, preparation, signal)
       .then(deferred.resolve, deferred.reject)
       .finally(() => {
         if (this.preparingRuns.get(run.id) === preparation) {
@@ -245,12 +266,11 @@ export class WorkspaceChanges {
   private async startInternal(
     run: AgentRun,
     project: { id: string; kind: 'git' | 'directory'; directoryPath: string },
+    directoryPath: string,
     preparation: PendingTask<string | undefined>,
     signal: AbortSignal,
   ): Promise<string | undefined> {
-    const canonicalDir = await realpath(project.directoryPath).catch(() =>
-      resolve(project.directoryPath),
-    )
+    const canonicalDir = await realpath(directoryPath).catch(() => resolve(directoryPath))
     preparation.canonicalRoot = canonicalDir
     // Mutual exclusion BEFORE registering activeNativeRuns / capacity / non-Git early exits:
     // cancel overlapping preflight ops, drain overlapping applying disk writes, AND drain
@@ -267,7 +287,7 @@ export class WorkspaceChanges {
       sessionId: run.sessionId,
       canonicalRoot: canonicalDir,
     })
-    this.markConcurrentRunsOverlapped(project.id, run.id, canonicalDir)
+    this.markConcurrentRunsOverlapped(run.id, canonicalDir)
 
     if (project.kind !== 'git') return NON_GIT_UNAVAILABLE_REASON
     const occupiedRecordingIds = new Set([...this.runs.keys(), ...this.preparingRuns.keys()])
@@ -275,7 +295,7 @@ export class WorkspaceChanges {
     if (occupiedRecordingIds.size >= RECORDING_RUNS) {
       return 'File change recording is unavailable because its bounded recording slots are occupied. The native Agent can continue; these edits cannot be undone in Pact.'
     }
-    return await this.prepareGitBaseline(run, project.id, project.directoryPath, signal)
+    return await this.prepareGitBaseline(run, project.id, directoryPath, signal)
   }
 
   private async prepareGitBaseline(
@@ -286,14 +306,17 @@ export class WorkspaceChanges {
   ): Promise<string | undefined> {
     try {
       return await this.withLockedGitRoot(
-        projectId,
         directoryPath,
         async ({ verifiedRoot, protectedDb, signal }) => {
           const snapshot = await captureTreeSnapshot(
             verifiedRoot.topLevel,
             this.storageRoot,
             signal,
-            { gitDir: verifiedRoot.gitDir, protectedLiveDbScope: protectedDb },
+            {
+              gitDir: verifiedRoot.gitDir,
+              gitCommonDir: verifiedRoot.gitCommonDir,
+              protectedLiveDbScope: protectedDb,
+            },
           )
           const latest = this.repository.findLatestCheckpoint(run.sessionId, {
             excludeProtective: true,
@@ -337,7 +360,7 @@ export class WorkspaceChanges {
 
           const overlapped =
             this.overlappedRunIds.has(run.id) ||
-            this.markConcurrentRunsOverlapped(projectId, run.id, verifiedRoot.topLevel)
+            this.markConcurrentRunsOverlapped(run.id, verifiedRoot.topLevel)
 
           this.repository.begin({
             runId: run.id,
@@ -423,7 +446,6 @@ export class WorkspaceChanges {
     let persisted = false
     try {
       const result = await this.withLockedGitRoot(
-        active.projectId,
         active.root,
         async ({ verifiedRoot, protectedDb, signal }) => {
           try {
@@ -443,7 +465,11 @@ export class WorkspaceChanges {
               verifiedRoot.topLevel,
               this.storageRoot,
               signal,
-              { gitDir: verifiedRoot.gitDir, protectedLiveDbScope: protectedDb },
+              {
+                gitDir: verifiedRoot.gitDir,
+                gitCommonDir: verifiedRoot.gitCommonDir,
+                protectedLiveDbScope: protectedDb,
+              },
             )
             const diff = await diffTrees(
               verifiedRoot.topLevel,
@@ -571,7 +597,7 @@ export class WorkspaceChanges {
 
   async readPageAsync(input: WorkspaceChangesReadInput): Promise<WorkspaceChangesPage> {
     const parsed = workspaceChangesReadInputSchema.parse(input)
-    const { record, project } = this.requireAccessibleChangeSet(parsed.changeSetId)
+    const { record } = this.requireAccessibleChangeSet(parsed.changeSetId)
     if (!parsed.ignoreWhitespace || !record.preTreeOid || !record.postTreeOid) {
       return this.repository.readPage(parsed)
     }
@@ -579,7 +605,7 @@ export class WorkspaceChanges {
     if (persistedFiles.length === 0) return this.repository.readPage(parsed)
     return await this.withVerifiedChangeSetRoot(
       record,
-      project.directoryPath,
+      record.root,
       async (verifiedRoot, signal) => {
         let diff: Awaited<ReturnType<typeof diffTrees>>
         try {
@@ -634,7 +660,7 @@ export class WorkspaceChanges {
 
   async readFile(input: WorkspaceChangeFileReadInput): Promise<WorkspaceChangeFilePreview> {
     const parsed = workspaceChangeFileReadInputSchema.parse(input)
-    const { record, project } = this.requireAccessibleChangeSet(parsed.changeSetId)
+    const { record } = this.requireAccessibleChangeSet(parsed.changeSetId)
     const side = parsed.side
     if (side === 'patch') {
       return unavailableFilePreview(
@@ -649,25 +675,22 @@ export class WorkspaceChanges {
     const file = this.repository.file(parsed.changeSetId, parsed.path)
     if (!file || file.hidden)
       fail('VALIDATION', 'The requested file does not belong to this round.')
-    return await this.withVerifiedChangeSetRoot(
-      record,
-      project.directoryPath,
-      (verifiedRoot, signal) =>
-        this.readDiffEntryPreview({
-          cwd: verifiedRoot.topLevel,
-          changeSetId: record.id,
-          sessionId: record.sessionId,
-          entry: file,
-          side,
-          updatedAt: record.finalizedAt ?? record.createdAt,
-          signal,
-        }),
+    return await this.withVerifiedChangeSetRoot(record, record.root, (verifiedRoot, signal) =>
+      this.readDiffEntryPreview({
+        cwd: verifiedRoot.topLevel,
+        changeSetId: record.id,
+        sessionId: record.sessionId,
+        entry: file,
+        side,
+        updatedAt: record.finalizedAt ?? record.createdAt,
+        signal,
+      }),
     )
   }
 
   async undo(
     changeSetId: string,
-    projectBusy?: (projectId: string) => boolean,
+    workspaceBusy?: WorkspaceBusyChecker,
     targetPath?: string,
   ): Promise<WorkspaceChangeSet> {
     const { record, project } = this.requireAccessibleChangeSet(changeSetId)
@@ -677,8 +700,8 @@ export class WorkspaceChanges {
     return await this.runWriteOperation({
       sessionId: record.sessionId,
       projectId: record.projectId,
-      directoryPath: project.directoryPath,
-      projectBusy,
+      directoryPath: record.root,
+      workspaceBusy,
       protectCheckpointIds: [record.preCheckpointId, record.postCheckpointId].filter(
         (id): id is string => id !== null,
       ),
@@ -739,7 +762,11 @@ export class WorkspaceChanges {
               verifiedRoot.topLevel,
               this.storageRoot,
               signal,
-              { gitDir: verifiedRoot.gitDir, protectedLiveDbScope: protectedDb },
+              {
+                gitDir: verifiedRoot.gitDir,
+                gitCommonDir: verifiedRoot.gitCommonDir,
+                protectedLiveDbScope: protectedDb,
+              },
             )
             if (preUndoSnapshot.incomplete || preUndoSnapshot.skippedPaths.length > 0) {
               fail(
@@ -828,23 +855,26 @@ export class WorkspaceChanges {
 
   async previewCheckpointRestore(
     input: SessionCheckpointRestorePreviewInput,
-    projectBusy?: (projectId: string) => boolean,
+    workspaceBusy?: WorkspaceBusyChecker,
     evaluateContext?: (checkpoint: SessionCheckpointRecord) => {
       forkEligibility?: SessionCheckpointForkEligibility | undefined
       targetAnchor?: SessionCheckpointTargetAnchor | null | undefined
     },
   ): Promise<SessionCheckpointRestorePreview> {
     const parsed = sessionCheckpointRestorePreviewInputSchema.parse(input)
-    const { project, checkpoint } = this.requireGitCheckpoint(parsed.sessionId, parsed.checkpointId)
+    const { project, effectiveCwd, checkpoint } = this.requireGitCheckpoint(
+      parsed.sessionId,
+      parsed.checkpointId,
+    )
     return await this.withLockedGitRoot(
-      project.id,
-      project.directoryPath,
+      effectiveCwd,
       async ({ verifiedRoot, protectedDb, signal }) => {
         this.requireAccessibleSession(parsed.sessionId)
         const context = evaluateContext?.(checkpoint)
         return await previewCheckpointRestore({
           canonicalRoot: verifiedRoot.topLevel,
           gitDir: verifiedRoot.gitDir,
+          gitCommonDir: verifiedRoot.gitCommonDir,
           gitObjectsDir: verifiedRoot.gitObjectsDir,
           rootDevice: verifiedRoot.rootDevice,
           rootInode: verifiedRoot.rootInode,
@@ -852,8 +882,8 @@ export class WorkspaceChanges {
           protectedLiveDbScope: protectedDb,
           checkpoint,
           projectBusy:
-            Boolean(projectBusy?.(project.id)) ||
-            this.hasOverlappingActiveNativeRun(project.id, verifiedRoot.topLevel),
+            Boolean(workspaceBusy?.(project.id, verifiedRoot.topLevel)) ||
+            this.hasOverlappingActiveNativeRun(verifiedRoot.topLevel),
           ...(context?.forkEligibility !== undefined
             ? { forkEligibility: context.forkEligibility }
             : {}),
@@ -866,7 +896,7 @@ export class WorkspaceChanges {
 
   async restoreCheckpoint(
     input: SessionCheckpointRestoreInput,
-    projectBusy?: (projectId: string) => boolean,
+    workspaceBusy?: WorkspaceBusyChecker,
     options?: {
       onCommittedInTransaction?: (
         transaction: Parameters<
@@ -886,13 +916,16 @@ export class WorkspaceChanges {
     },
   ): Promise<SessionCheckpointRestoreResult> {
     const parsed = sessionCheckpointRestoreInputSchema.parse(input)
-    const { project, checkpoint } = this.requireGitCheckpoint(parsed.sessionId, parsed.checkpointId)
+    const { project, effectiveCwd, checkpoint } = this.requireGitCheckpoint(
+      parsed.sessionId,
+      parsed.checkpointId,
+    )
 
     return await this.runWriteOperation({
       sessionId: parsed.sessionId,
       projectId: project.id,
-      directoryPath: project.directoryPath,
-      projectBusy,
+      directoryPath: effectiveCwd,
+      workspaceBusy,
       execute: async ({
         verifiedRoot,
         protectedDb,
@@ -906,6 +939,7 @@ export class WorkspaceChanges {
         const outcome = await executeCheckpointRestore({
           canonicalRoot: verifiedRoot.topLevel,
           gitDir: verifiedRoot.gitDir,
+          gitCommonDir: verifiedRoot.gitCommonDir,
           rootDevice: verifiedRoot.rootDevice,
           rootInode: verifiedRoot.rootInode,
           storageRoot: this.storageRoot,
@@ -1001,7 +1035,7 @@ export class WorkspaceChanges {
   async readSessionDiff(input: SessionDiffReadInput): Promise<SessionDiffPage> {
     const parsed = sessionDiffReadInputSchema.parse(input)
     const target = parsed.target ?? 'latest_checkpoint'
-    const { project } = this.requireAccessibleSession(parsed.sessionId)
+    const { project, effectiveCwd } = this.requireAccessibleSession(parsed.sessionId)
     if (project.kind !== 'git') {
       return emptySessionDiffPage(parsed.sessionId, target, NON_GIT_UNAVAILABLE_REASON)
     }
@@ -1010,7 +1044,7 @@ export class WorkspaceChanges {
 
     return await this.withSessionDiffContext(
       parsed.sessionId,
-      project,
+      effectiveCwd,
       baseline,
       target,
       async (ctx) => {
@@ -1074,14 +1108,14 @@ export class WorkspaceChanges {
     const parsed = sessionDiffFileReadInputSchema.parse(input)
     const safePath = validateSafeRelativePath(parsed.path)
     const target = parsed.target ?? 'latest_checkpoint'
-    const { project } = this.requireAccessibleSession(parsed.sessionId)
+    const { project, effectiveCwd } = this.requireAccessibleSession(parsed.sessionId)
     if (project.kind !== 'git') fail('VALIDATION', NON_GIT_UNAVAILABLE_REASON)
     const baseline = this.repository.findBaselineCheckpoint(parsed.sessionId)
     if (!baseline) fail('VALIDATION', 'No Session Checkpoint baseline exists yet.')
 
     return await this.withSessionDiffContext(
       parsed.sessionId,
-      project,
+      effectiveCwd,
       baseline,
       target,
       async (ctx) => {
@@ -1142,26 +1176,28 @@ export class WorkspaceChanges {
 
   // Coordination, cancellation, and disposal
 
-  async runWithProjectLock<T>(
-    projectId: string,
+  async runWithCheckoutLock<T>(
+    sessionId: string,
     signal: AbortSignal,
     task: () => Promise<T> | T,
   ): Promise<T> {
-    return await this.withProjectLock(projectId, async () => await task(), signal)
+    const { effectiveCwd } = this.requireAccessibleSession(sessionId)
+    const canonicalRoot = canonicalizePathSync(effectiveCwd)
+    return await this.withCheckoutLock(canonicalRoot, async () => await task(), signal)
   }
 
   cancelUndoForNativeSession(sessionId: string): void {
     const session = this.sessions.find(sessionId)
     const project = session ? this.projects.find(session.projectId) : undefined
-    if (project) this.cancelPreflightWritesForScope(project.id, resolve(project.directoryPath))
+    if (session && project) {
+      const workspace = this.resolveSessionWorkspaceRoot(session, project)
+      this.cancelPreflightWritesForScope(canonicalizePathSync(workspace.effectiveCwd))
+    }
   }
 
-  private cancelPreflightWritesForScope(projectId: string, canonicalDir: string): void {
+  private cancelPreflightWritesForScope(canonicalDir: string): void {
     for (const op of this.activeWriteOps) {
-      if (
-        op.phase === 'preflight' &&
-        (op.projectId === projectId || pathsOverlap(op.canonicalRoot, canonicalDir))
-      ) {
+      if (op.phase === 'preflight' && pathsOverlap(op.canonicalRoot, canonicalDir)) {
         op.controller.abort(
           new WorkspaceChangeError(
             'WORKSPACE_BUSY',
@@ -1179,18 +1215,17 @@ export class WorkspaceChanges {
     signal: AbortSignal,
   ): Promise<void> {
     for (;;) {
-      this.cancelPreflightWritesForScope(projectId, canonicalDir)
+      this.cancelPreflightWritesForScope(canonicalDir)
       const overlappingApplying = [...this.activeWriteOps].filter(
-        (op) =>
-          op.phase === 'applying' &&
-          (op.projectId === projectId || pathsOverlap(op.canonicalRoot, canonicalDir)),
+        (op) => op.phase === 'applying' && pathsOverlap(op.canonicalRoot, canonicalDir),
       )
       const overlappingFinishing = [...this.finishingRuns.entries()]
         .filter(
           ([otherRunId, task]) =>
             otherRunId !== runId &&
-            (task.projectId === projectId ||
-              (task.canonicalRoot !== undefined && pathsOverlap(task.canonicalRoot, canonicalDir))),
+            (task.canonicalRoot !== undefined
+              ? pathsOverlap(task.canonicalRoot, canonicalDir)
+              : task.projectId === projectId),
         )
         .map(([, task]) => task.attempt)
       if (overlappingApplying.length === 0 && overlappingFinishing.length === 0) return
@@ -1209,9 +1244,9 @@ export class WorkspaceChanges {
     }
   }
 
-  private hasOverlappingActiveNativeRun(projectId: string, canonicalRoot: string): boolean {
+  private hasOverlappingActiveNativeRun(canonicalRoot: string): boolean {
     for (const other of this.activeNativeRuns.values()) {
-      if (other.projectId === projectId || pathsOverlap(other.canonicalRoot, canonicalRoot)) {
+      if (pathsOverlap(other.canonicalRoot, canonicalRoot)) {
         return true
       }
     }
@@ -1220,12 +1255,11 @@ export class WorkspaceChanges {
 
   private hasOverlappingWriteOp(
     excludeOp: ActiveWriteOperation | null,
-    projectId: string,
     canonicalRoot: string,
   ): boolean {
     for (const op of this.activeWriteOps) {
       if (op === excludeOp) continue
-      if (op.projectId !== projectId && pathsOverlap(op.canonicalRoot, canonicalRoot)) {
+      if (op.canonicalRoot !== canonicalRoot && pathsOverlap(op.canonicalRoot, canonicalRoot)) {
         return true
       }
     }
@@ -1318,7 +1352,8 @@ export class WorkspaceChanges {
     )
     await Promise.all([
       ...[...this.activeWriteOps].map((op) => op.done.catch(() => undefined)),
-      ...[...this.projectSemaphores.values()].map((sem) => sem.drain()),
+      ...[...this.checkoutSemaphores.values()].map((sem) => sem.drain()),
+      ...[...this.sharedGitCommonDirSemaphores.values()].map((sem) => sem.drain()),
     ])
     clearRawBlobCache()
     for (const outcome of finishOutcomes) {
@@ -1334,7 +1369,7 @@ export class WorkspaceChanges {
     sessionId: string
     projectId: string
     directoryPath: string
-    projectBusy?: ((projectId: string) => boolean) | undefined
+    workspaceBusy?: WorkspaceBusyChecker | undefined
     protectCheckpointIds?: readonly string[]
     execute: (ctx: {
       verifiedRoot: VerifiedGitRoot
@@ -1359,7 +1394,14 @@ export class WorkspaceChanges {
     }>
   }): Promise<T> {
     if (this.disposed) fail('PERMISSION_DENIED', 'Pact is closing.')
-    this.assertArchiveAndBusyClear(input.sessionId, input.projectId, input.projectBusy)
+    const initialCanonicalRoot = canonicalizePathSync(input.directoryPath)
+    this.assertArchiveAndBusyClear(
+      input.sessionId,
+      input.projectId,
+      input.workspaceBusy,
+      initialCanonicalRoot,
+      null,
+    )
     if (this.activeWriteOps.size >= MAX_ACTIVE_WRITE_OPS) {
       fail(
         'WORKSPACE_BUSY',
@@ -1373,7 +1415,7 @@ export class WorkspaceChanges {
     this.assertArchiveAndBusyClear(
       input.sessionId,
       input.projectId,
-      input.projectBusy,
+      input.workspaceBusy,
       canonicalRoot,
       null,
     )
@@ -1391,15 +1433,15 @@ export class WorkspaceChanges {
     this.activeWriteOps.add(writeOp)
     try {
       const protectedDb = await this.getProtectedLiveDbScope()
-      return await this.withProjectLock(
-        input.projectId,
+      return await this.withCheckoutLock(
+        canonicalRoot,
         async () => {
           const assertPreflightReady = (): void => {
             deadline.signal.throwIfAborted()
             this.assertArchiveAndBusyClear(
               input.sessionId,
               input.projectId,
-              input.projectBusy,
+              input.workspaceBusy,
               writeOp.canonicalRoot,
               writeOp,
             )
@@ -1518,7 +1560,6 @@ export class WorkspaceChanges {
   }
 
   private async withLockedGitRoot<T>(
-    projectId: string,
     directoryPath: string,
     task: (ctx: {
       verifiedRoot: VerifiedGitRoot
@@ -1529,9 +1570,12 @@ export class WorkspaceChanges {
   ): Promise<T> {
     const deadline = createDeadlineController(WORKSPACE_OPERATION_TIMEOUT_MS, parentSignal)
     try {
-      const protectedDb = await this.getProtectedLiveDbScope()
-      return await this.withProjectLock(
-        projectId,
+      const [protectedDb, canonicalRoot] = await Promise.all([
+        this.getProtectedLiveDbScope(),
+        realpath(directoryPath).catch(() => resolve(directoryPath)),
+      ])
+      return await this.withCheckoutLock(
+        canonicalRoot,
         async () => {
           deadline.signal.throwIfAborted()
           const verifiedRoot = await this.resolveCanonicalGitRoot(directoryPath, deadline.signal)
@@ -1561,14 +1605,13 @@ export class WorkspaceChanges {
 
   private async withSessionDiffContext<T>(
     sessionId: string,
-    project: { id: string; directoryPath: string },
+    directoryPath: string,
     baseline: SessionCheckpointRecord,
     target: 'latest_checkpoint' | 'working_tree',
     task: (ctx: SessionDiffContext) => Promise<T>,
   ): Promise<T> {
     return await this.withLockedGitRoot(
-      project.id,
-      project.directoryPath,
+      directoryPath,
       async ({ verifiedRoot, protectedDb, signal }) => {
         this.requireAccessibleSession(sessionId)
         const assertCheckpointRoot = (cp: SessionCheckpointRecord): void => {
@@ -1590,6 +1633,7 @@ export class WorkspaceChanges {
         if (target === 'working_tree') {
           const live = await captureTreeSnapshot(verifiedRoot.topLevel, this.storageRoot, signal, {
             gitDir: verifiedRoot.gitDir,
+            gitCommonDir: verifiedRoot.gitCommonDir,
             gitObjectsDir: verifiedRoot.gitObjectsDir,
             protectedLiveDbScope: protectedDb,
             ephemeralPreview: true,
@@ -1625,15 +1669,11 @@ export class WorkspaceChanges {
     )
   }
 
-  private markConcurrentRunsOverlapped(
-    projectId: string,
-    runId: string,
-    canonicalRoot: string,
-  ): boolean {
+  private markConcurrentRunsOverlapped(runId: string, canonicalRoot: string): boolean {
     let overlapped = false
     for (const [otherRunId, other] of this.activeNativeRuns) {
       if (otherRunId === runId) continue
-      if (other.projectId !== projectId && !pathsOverlap(other.canonicalRoot, canonicalRoot)) {
+      if (!pathsOverlap(other.canonicalRoot, canonicalRoot)) {
         continue
       }
       overlapped = true
@@ -1699,8 +1739,8 @@ export class WorkspaceChanges {
   private assertArchiveAndBusyClear(
     sessionId: string,
     projectId: string,
-    projectBusy?: (projectId: string) => boolean,
-    canonicalRoot?: string,
+    workspaceBusy: WorkspaceBusyChecker | undefined,
+    canonicalRoot: string,
     excludeWriteOp?: ActiveWriteOperation | null,
   ): void {
     if (this.isSessionArchiveBlocked?.(sessionId)) {
@@ -1710,18 +1750,15 @@ export class WorkspaceChanges {
       )
     }
     if (
-      projectBusy?.(projectId) ||
-      (canonicalRoot !== undefined && this.hasOverlappingActiveNativeRun(projectId, canonicalRoot))
+      workspaceBusy?.(projectId, canonicalRoot) ||
+      this.hasOverlappingActiveNativeRun(canonicalRoot)
     ) {
       fail(
         'WORKSPACE_BUSY',
         'Wait for the active Agent Run in this Project to finish before modifying workspace files.',
       )
     }
-    if (
-      canonicalRoot !== undefined &&
-      this.hasOverlappingWriteOp(excludeWriteOp ?? null, projectId, canonicalRoot)
-    ) {
+    if (this.hasOverlappingWriteOp(excludeWriteOp ?? null, canonicalRoot)) {
       fail(
         'WORKSPACE_BUSY',
         'Another Undo or Checkpoint Restore is already modifying files in an overlapping directory.',
@@ -1736,13 +1773,17 @@ export class WorkspaceChanges {
 
   private requireAccessibleSession(sessionId: string): {
     project: { id: string; directoryPath: string; kind: 'git' | 'directory' }
+    effectiveCwd: string
   } {
     const session = this.sessions.find(sessionId)
     const project = session ? this.projects.find(session.projectId) : undefined
     if (!session || session.status === 'archived' || !project || project.archivedAt) {
       fail('VALIDATION', 'This Session or Project is unavailable.')
     }
-    return { project }
+    return {
+      project,
+      effectiveCwd: this.resolveSessionWorkspaceRoot(session, project).effectiveCwd,
+    }
   }
 
   private requireAccessibleChangeSet(changeSetId: string): {
@@ -1774,14 +1815,18 @@ export class WorkspaceChanges {
   private requireGitCheckpoint(
     sessionId: string,
     checkpointId: string,
-  ): { project: { id: string; directoryPath: string }; checkpoint: SessionCheckpointRecord } {
-    const { project } = this.requireAccessibleSession(sessionId)
+  ): {
+    project: { id: string; directoryPath: string }
+    effectiveCwd: string
+    checkpoint: SessionCheckpointRecord
+  } {
+    const { project, effectiveCwd } = this.requireAccessibleSession(sessionId)
     if (project.kind !== 'git') fail('VALIDATION', NON_GIT_UNAVAILABLE_REASON)
     const checkpoint = this.repository.findCheckpoint(checkpointId)
     if (!checkpoint || checkpoint.sessionId !== sessionId || checkpoint.projectId !== project.id) {
       fail('VALIDATION', 'This Session Checkpoint does not belong to the requested Session.')
     }
-    return { project, checkpoint }
+    return { project, effectiveCwd, checkpoint }
   }
 
   private async resolveCanonicalGitRoot(
@@ -1808,56 +1853,62 @@ export class WorkspaceChanges {
       signal: AbortSignal
     },
   ): Promise<SessionCheckpointRecord> {
-    const { topLevel: cwd, rootDevice, rootInode } = verifiedRoot
-    let sequence = this.repository.nextCheckpointSequence(input.sessionId)
-    let refName = checkpointRefNameFor(input.sessionId, sequence)
-    let commitOid: string
-    const writeRef = () =>
-      writeCheckpointRef(
-        cwd,
-        {
-          refName,
-          treeOid: input.snapshot.treeOid,
-          headCommitOid: input.snapshot.headCommitOid,
-          message: input.message,
-        },
-        input.signal,
-      )
-    try {
-      ;({ commitOid } = await writeRef())
-    } catch (firstError) {
-      const refs = await listCheckpointRefsForSession(cwd, input.sessionId, input.signal).catch(
-        () => [],
-      )
-      const maxGitSeq = refs.reduce((max, ref) => Math.max(max, ref.sequence), 0)
-      if (maxGitSeq < sequence) throw firstError
-      sequence = maxGitSeq + 1
-      refName = checkpointRefNameFor(input.sessionId, sequence)
-      ;({ commitOid } = await writeRef())
-    }
-    try {
-      return this.repository.recordCheckpoint({
-        sessionId: input.sessionId,
-        projectId: input.projectId,
-        runId: input.runId,
-        sequence,
-        kind: input.kind,
-        refName,
-        commitOid,
-        ...input.snapshot,
-        sourceCheckpointId: input.sourceCheckpointId ?? null,
-        rootDevice,
-        rootInode,
-      })
-    } catch (error) {
-      const comp = createDeadlineController(5_000)
-      try {
-        await deleteCheckpointRef(cwd, refName, commitOid, comp.signal).catch(() => undefined)
-      } finally {
-        comp.dispose()
-      }
-      throw error
-    }
+    return await this.withSharedGitCommonDirLock(
+      verifiedRoot.gitCommonDir,
+      async () => {
+        const { topLevel: cwd, rootDevice, rootInode } = verifiedRoot
+        let sequence = this.repository.nextCheckpointSequence(input.sessionId)
+        let refName = checkpointRefNameFor(input.sessionId, sequence)
+        let commitOid: string
+        const writeRef = () =>
+          writeCheckpointRef(
+            cwd,
+            {
+              refName,
+              treeOid: input.snapshot.treeOid,
+              headCommitOid: input.snapshot.headCommitOid,
+              message: input.message,
+            },
+            input.signal,
+          )
+        try {
+          ;({ commitOid } = await writeRef())
+        } catch (firstError) {
+          const refs = await listCheckpointRefsForSession(cwd, input.sessionId, input.signal).catch(
+            () => [],
+          )
+          const maxGitSeq = refs.reduce((max, ref) => Math.max(max, ref.sequence), 0)
+          if (maxGitSeq < sequence) throw firstError
+          sequence = maxGitSeq + 1
+          refName = checkpointRefNameFor(input.sessionId, sequence)
+          ;({ commitOid } = await writeRef())
+        }
+        try {
+          return this.repository.recordCheckpoint({
+            sessionId: input.sessionId,
+            projectId: input.projectId,
+            runId: input.runId,
+            sequence,
+            kind: input.kind,
+            refName,
+            commitOid,
+            ...input.snapshot,
+            sourceCheckpointId: input.sourceCheckpointId ?? null,
+            rootDevice,
+            rootInode,
+          })
+        } catch (error) {
+          const comp = createDeadlineController(5_000)
+          try {
+            await deleteCheckpointRef(cwd, refName, commitOid, comp.signal).catch(() => undefined)
+          } finally {
+            comp.dispose()
+          }
+          throw error
+        }
+      },
+      input.signal,
+    )
   }
 
   private async pruneSessionCheckpointsLocked(
@@ -1875,61 +1926,93 @@ export class WorkspaceChanges {
         ...(extraProtectedIds?.size ? { extraProtectedIds } : {}),
       },
     )
-    const deletedIds: string[] = []
-    for (const cp of prunable) {
-      if (signal.aborted) break
-      if (
-        await deleteCheckpointRef(verifiedRoot.topLevel, cp.refName, cp.commitOid, signal).catch(
-          () => false,
-        )
-      ) {
-        deletedIds.push(cp.id)
-      }
-    }
-    if (deletedIds.length > 0) {
-      const updatedSets = this.repository.deleteCheckpoints(deletedIds)
-      if (updatedSets.length > 0) this.onChangeSetsUpdated?.(updatedSets)
-    }
-
     if (signal.aborted) return
-    const gitRefs = await listCheckpointRefsForSession(
-      verifiedRoot.topLevel,
-      sessionId,
-      signal,
-    ).catch(() => [])
-    if (gitRefs.length === 0) return
+    const gitRefs = await listCheckpointRefsForSession(verifiedRoot.topLevel, sessionId, signal, {
+      priority: 'background',
+    }).catch(() => [])
     const trackedRefs = this.repository.listSessionCheckpointRefNames(sessionId)
-    let cleaned = 0
-    for (const ref of gitRefs) {
-      if (signal.aborted || cleaned >= MAX_ORPHAN_REFS_PER_PRUNE) break
-      if (trackedRefs.has(ref.refName)) continue
-      cleaned += 1
-      await deleteCheckpointRef(verifiedRoot.topLevel, ref.refName, ref.commitOid, signal).catch(
-        () => undefined,
-      )
-    }
+    const prunableRefNames = new Set(prunable.map((cp) => cp.refName))
+    const orphanTargets = gitRefs
+      .filter((ref) => !trackedRefs.has(ref.refName) && !prunableRefNames.has(ref.refName))
+      .slice(0, MAX_ORPHAN_REFS_PER_PRUNE)
+      .map((ref) => ({ refName: ref.refName, expectedCommitOid: ref.commitOid }))
+    if (prunable.length === 0 && orphanTargets.length === 0) return
+
+    await this.withSharedGitCommonDirLock(
+      verifiedRoot.gitCommonDir,
+      async () => {
+        if (prunable.length > 0 && !signal.aborted) {
+          const deletedRefs = await deleteCheckpointRefsBatch(
+            verifiedRoot.topLevel,
+            prunable.map((cp) => ({ refName: cp.refName, expectedCommitOid: cp.commitOid })),
+            signal,
+            { priority: 'background' },
+          ).catch(() => new Set<string>())
+          const deletedIds = prunable.filter((cp) => deletedRefs.has(cp.refName)).map((cp) => cp.id)
+          if (deletedIds.length > 0) {
+            const updatedSets = this.repository.deleteCheckpoints(deletedIds)
+            if (updatedSets.length > 0) this.onChangeSetsUpdated?.(updatedSets)
+          }
+        }
+        if (orphanTargets.length > 0 && !signal.aborted) {
+          await deleteCheckpointRefsBatch(verifiedRoot.topLevel, orphanTargets, signal, {
+            priority: 'background',
+          }).catch(() => undefined)
+        }
+      },
+      signal,
+    )
   }
 
-  private async withProjectLock<T>(
-    projectId: string,
+  private async withCheckoutLock<T>(
+    canonicalRoot: string,
     task: () => Promise<T>,
     signal: AbortSignal,
   ): Promise<T> {
-    let semaphore = this.projectSemaphores.get(projectId)
+    let semaphore = this.checkoutSemaphores.get(canonicalRoot)
     if (!semaphore) {
       semaphore = new CancellableSemaphore(
         1,
-        MAX_LOCK_WAITERS_PER_PROJECT,
-        busyErr('Too many workspace operations are already queued for this Project.'),
-        busyErr('Workspace operation was cancelled while waiting for the Project lock.'),
+        MAX_LOCK_WAITERS_PER_CHECKOUT,
+        busyErr('Too many workspace operations are already queued for this checkout.'),
+        busyErr('Workspace operation was cancelled while waiting for the checkout lock.'),
       )
-      this.projectSemaphores.set(projectId, semaphore)
+      this.checkoutSemaphores.set(canonicalRoot, semaphore)
     }
     try {
       return await semaphore.run(signal, task)
     } finally {
-      if (semaphore.isIdle() && this.projectSemaphores.get(projectId) === semaphore) {
-        this.projectSemaphores.delete(projectId)
+      if (semaphore.isIdle() && this.checkoutSemaphores.get(canonicalRoot) === semaphore) {
+        this.checkoutSemaphores.delete(canonicalRoot)
+      }
+    }
+  }
+
+  /**
+   * Leaf lock serializing shared Git common-dir ref updates (`refs/pact/checkpoints/*` and
+   * `packed-refs.lock`) across a repository and all its linked worktrees.
+   * Callers MUST NEVER acquire `withCheckoutLock` while holding this lock.
+   */
+  private async withSharedGitCommonDirLock<T>(
+    gitCommonDir: string,
+    task: () => Promise<T>,
+    signal: AbortSignal,
+  ): Promise<T> {
+    let semaphore = this.sharedGitCommonDirSemaphores.get(gitCommonDir)
+    if (!semaphore) {
+      semaphore = new CancellableSemaphore(
+        1,
+        MAX_LOCK_WAITERS_PER_SHARED_GIT_DIR,
+        busyErr('Too many Git ref operations are already queued for this repository.'),
+        busyErr('Git ref operation was cancelled while waiting for the repository lock.'),
+      )
+      this.sharedGitCommonDirSemaphores.set(gitCommonDir, semaphore)
+    }
+    try {
+      return await semaphore.run(signal, task)
+    } finally {
+      if (semaphore.isIdle() && this.sharedGitCommonDirSemaphores.get(gitCommonDir) === semaphore) {
+        this.sharedGitCommonDirSemaphores.delete(gitCommonDir)
       }
     }
   }
@@ -1997,10 +2080,6 @@ function emptySessionDiffPage(
 function stripBlobOids(file: PersistedWorkspaceFileChange): WorkspaceFileChange {
   const { beforeBlobOid: _b, afterBlobOid: _a, ...publicFile } = file
   return publicFile
-}
-
-function pathsOverlap(a: string, b: string): boolean {
-  return isPathInsideRoot(a, b) || isPathInsideRoot(b, a)
 }
 
 async function raceWithAbort<T>(

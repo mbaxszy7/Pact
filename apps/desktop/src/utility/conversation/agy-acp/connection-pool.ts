@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { realpath } from 'node:fs/promises'
+import { resolve as resolvePath } from 'node:path'
 
 import type {
   AgyAcpConnectionPoolOptions,
@@ -13,6 +14,7 @@ import type {
 } from './protocol'
 
 import { OwnedProcessGroup } from '../../owned-process-group'
+import { isPathInsideRoot } from '../../workspace-changes/workspace-git'
 import {
   AgentExecutionError,
   NativeCapacityError,
@@ -31,6 +33,12 @@ import {
   formatAndValidateAgyOwnedSpawnArgs,
   resolveConfiguredAgyGeminiDir,
 } from './protocol'
+
+export interface AgyPoolCwdRetirementResult {
+  readonly drained: boolean
+  readonly activeCount: number
+  readonly unconfirmedCount: number
+}
 
 export class AgyAcpConnectionPool {
   private readonly entries = new Map<string, PooledConnectionEntry>()
@@ -477,11 +485,16 @@ export class AgyAcpConnectionPool {
   }
 
   /**
-   * Retires Full access for a specific `sessionId` (or all sessions in `cwd`), draining
-   * any active sibling runs and immediately closing idle `'full'` connections.
+   * Retires Full access for a specific `sessionId` (or matching sessions / all sessions in `cwd`),
+   * draining any active sibling runs and immediately closing idle `'full'` connections.
    */
   async retireFullAccess(
-    options: { sessionId?: string; cwd?: string; canonicalCwd?: string } = {},
+    options: {
+      sessionId?: string
+      cwd?: string
+      canonicalCwd?: string
+      matchesSession?: (sessionId: string) => boolean
+    } = {},
   ): Promise<void> {
     let targetCanonical = options.canonicalCwd
     if (!targetCanonical && options.cwd) {
@@ -496,7 +509,17 @@ export class AgyAcpConnectionPool {
       if (entry.permissionScope !== 'full') continue
       if (targetCanonical && entry.canonicalCwd !== targetCanonical) continue
       if (options.sessionId) {
-        entry.fullAccessSessions.delete(options.sessionId)
+        const removed = entry.fullAccessSessions.delete(options.sessionId)
+        if (!targetCanonical && !removed) continue
+      } else if (options.matchesSession) {
+        let matched = false
+        for (const sid of Array.from(entry.fullAccessSessions)) {
+          if (options.matchesSession(sid)) {
+            entry.fullAccessSessions.delete(sid)
+            matched = true
+          }
+        }
+        if (!matched) continue
       } else {
         entry.fullAccessSessions.clear()
       }
@@ -520,6 +543,89 @@ export class AgyAcpConnectionPool {
       }
     }
     if (closings.length > 0) await Promise.all(closings)
+  }
+
+  /**
+   * Retires and closes all pooled connections (`'standard'` and `'full'`) rooted at or inside
+   * `cwd` so directory deletion / worktree removal never leaves child processes holding open handles.
+   * Active entries are marked retiring + `closeWhenIdle` without clearing active Full Access leases,
+   * and the returned receipt reports `drained: false` whenever active, starting, or unconfirmed
+   * closing processes still hold handles inside `cwd`.
+   */
+  async retireCwd(cwd: string): Promise<AgyPoolCwdRetirementResult> {
+    let targetCanonical: string
+    try {
+      targetCanonical = await realpath(cwd)
+    } catch {
+      targetCanonical = resolvePath(cwd)
+    }
+    this.recheckUnconfirmedClosings()
+    const closings = new Set<Promise<void>>()
+    let activeCount = 0
+    for (const entry of [...this.entries.values(), ...this.retiringEntries]) {
+      if (!isPathInsideRoot(entry.canonicalCwd, targetCanonical)) continue
+      const isBusy =
+        entry.activeLeases.size > 0 ||
+        Boolean(entry.starting) ||
+        Boolean(
+          entry.connection?.isOpen && entry.connection.hasActiveWorkExcludingUnconfirmedCloses(),
+        )
+      if (!entry.retiring) {
+        entry.retiring = true
+        clearTimeout(entry.idleTimer)
+        entry.idleTimer = undefined
+        if (this.entries.get(entry.key) === entry) {
+          this.entries.delete(entry.key)
+        }
+        if (entry.activeLeases.size > 0 || this.hasPhysicalSlot(entry)) {
+          this.retiringEntries.add(entry)
+        }
+      }
+      if (isBusy) {
+        activeCount += 1
+        entry.closeWhenIdle = true
+        continue
+      }
+      if (entry.permissionScope === 'full') {
+        entry.fullAccessSessions.clear()
+        entry.drainingFullAccess = true
+      }
+      if (entry.connection) {
+        closings.add(
+          this.closeEntryConnection(
+            entry,
+            new Error('Antigravity ACP connection retired for workspace directory cleanup.'),
+          ),
+        )
+      } else if (entry.closing) {
+        closings.add(entry.closing)
+      }
+    }
+    for (const conn of this.activeClosingConnections) {
+      if (!isPathInsideRoot(conn.canonicalCwd, targetCanonical)) continue
+      const existingClose = conn.existingClosePromise()
+      if (existingClose) closings.add(existingClose)
+    }
+    if (closings.size > 0) {
+      await Promise.allSettled(closings)
+    }
+    this.recheckUnconfirmedClosings()
+    let unconfirmedCount = 0
+    for (const conn of this.unconfirmedClosingConnections) {
+      if (!conn.isPhysicallyReleased && isPathInsideRoot(conn.canonicalCwd, targetCanonical)) {
+        unconfirmedCount += 1
+      }
+    }
+    for (const conn of this.activeClosingConnections) {
+      if (!conn.isPhysicallyReleased && isPathInsideRoot(conn.canonicalCwd, targetCanonical)) {
+        unconfirmedCount += 1
+      }
+    }
+    return {
+      drained: activeCount === 0 && unconfirmedCount === 0,
+      activeCount,
+      unconfirmedCount,
+    }
   }
 
   capShutdownDeadline(deadlineAt: number): void {

@@ -16,6 +16,11 @@ import type {
 import { PROJECT_FILE_PREVIEW_TIMEOUT_MS } from '@pact/contracts'
 import { ProjectCatalogRepository, SessionRepository } from '@pact/persistence'
 
+import {
+  defaultResolveSessionWorkspaceRoot,
+  type SessionWorkspaceRootResolver,
+} from '../session-workspace/session-workspace-root'
+
 const MAX_FILE_BYTES = 1024 * 1024
 
 class ProjectFileError extends Error {}
@@ -33,6 +38,7 @@ export class ProjectFileReader {
       input: DirectoryFileOperationInput,
       signal: AbortSignal,
     ) => Promise<DirectoryFileOperationResult>,
+    private readonly resolveSessionWorkspaceRoot: SessionWorkspaceRootResolver = defaultResolveSessionWorkspaceRoot,
   ) {}
 
   read(input: ProjectFileReadInput): Promise<RpcResult<ProjectFile>> {
@@ -77,7 +83,8 @@ export class ProjectFileReader {
         throw new ProjectFileError('This Project is unavailable.')
       }
 
-      const projectRoot = await realpath(project.directoryPath)
+      const effectiveCwd = this.resolveSessionWorkspaceRoot(session, project).effectiveCwd
+      const projectRoot = await realpath(effectiveCwd)
       signal.throwIfAborted()
       let localPath = /^file:/iu.test(input.path) ? fileURLToPath(input.path) : input.path
       if (process.platform === 'win32') localPath = localPath.replace(/^\/(?=[a-z]:[\\/])/iu, '')

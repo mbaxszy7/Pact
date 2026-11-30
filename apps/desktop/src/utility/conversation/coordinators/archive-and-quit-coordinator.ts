@@ -803,10 +803,18 @@ export class ArchiveAndQuitCoordinator {
       )
       if (scope.kind === 'project') {
         const project = this.core.projects.find(scope.projectId)
-        if (project) {
-          for (const pool of this.core.agyConnectionPools.values()) {
+        for (const pool of new Set([
+          ...this.core.agyConnectionPools.values(),
+          ...this.core.retiringAgyPools,
+        ])) {
+          if (project) {
             retireTasks.push(pool.retireFullAccess({ cwd: project.directoryPath }))
           }
+          retireTasks.push(
+            pool.retireFullAccess({
+              matchesSession: (sid) => this.core.sessions.find(sid)?.projectId === scope.projectId,
+            }),
+          )
         }
       }
       await Promise.allSettled(retireTasks)

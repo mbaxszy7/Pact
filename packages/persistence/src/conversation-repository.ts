@@ -1921,6 +1921,10 @@ export class ConversationRepository {
     return eventStreamQueries.settleKnownNativeEnding(this.host, runId, failure)
   }
 
+  listSessionIdsWithNativeWork(limit = 128): { sessionIds: string[]; truncated: boolean } {
+    return nativeControlQueries.listSessionIdsWithNativeWork(this.host, limit)
+  }
+
   projectHasNativeWork(projectId: string): boolean {
     return nativeControlQueries.projectHasNativeWork(this.host, projectId)
   }

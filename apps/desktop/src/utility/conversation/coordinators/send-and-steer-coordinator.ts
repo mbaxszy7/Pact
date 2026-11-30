@@ -854,9 +854,16 @@ export class SendAndSteerCoordinator {
           const context = this.core.conversations.nativeContext(input.sessionId, actor)
           return !context || context.continuationState === 'ready'
         })
-        const scope = this.core.projects.find(session.projectId)
+        const currentEffectiveCwd = (): string | undefined => {
+          const liveSession = this.core.sessions.find(input.sessionId)
+          const liveProject = liveSession && this.core.projects.find(liveSession.projectId)
+          return liveSession && liveProject
+            ? this.core.resolveSessionWorkspaceRoot(liveSession, liveProject).effectiveCwd
+            : undefined
+        }
+        const initialEffectiveCwd = currentEffectiveCwd()
         const configurationKey =
-          scope && this.core.runtimePreparation.catalogIdentity(scope.directoryPath)
+          initialEffectiveCwd && this.core.runtimePreparation.catalogIdentity(initialEffectiveCwd)
         let material: { inputSha256: string; sourceFingerprint: string } | undefined
         const outcome = await this.core.scheduling.evaluateDecision(
           {
@@ -1008,12 +1015,12 @@ export class SendAndSteerCoordinator {
             ...outcome.evaluationReceipt,
             candidateId: parsedSelectedRoute.data,
           }
-          options.preparedSelectionCurrent = () =>
-            Boolean(
-              scope &&
-              this.core.runtimePreparation.catalogIdentity(scope.directoryPath) ===
-                configurationKey,
+          options.preparedSelectionCurrent = () => {
+            const liveCwd = currentEffectiveCwd()
+            return Boolean(
+              liveCwd && this.core.runtimePreparation.catalogIdentity(liveCwd) === configurationKey,
             )
+          }
         }
         if (
           outcome.kind === 'selection' &&
@@ -1023,8 +1030,12 @@ export class SendAndSteerCoordinator {
           !controller.signal.aborted &&
           !this.core.disposed &&
           !this.core.interactions.pendingNativeInteractions(input.sessionId).length &&
-          scope &&
-          this.core.runtimePreparation.catalogIdentity(scope.directoryPath) === configurationKey
+          (() => {
+            const liveCwd = currentEffectiveCwd()
+            return Boolean(
+              liveCwd && this.core.runtimePreparation.catalogIdentity(liveCwd) === configurationKey,
+            )
+          })()
         ) {
           try {
             this.core.conversations.proposePreparedInputInformation({
