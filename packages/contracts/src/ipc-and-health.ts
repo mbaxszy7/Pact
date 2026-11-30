@@ -125,6 +125,7 @@ export const IPC_CHANNELS = {
   sessionCheckpointsList: 'pact:session-checkpoints:list',
   sessionCheckpointRestorePreview: 'pact:session-checkpoints:preview-restore',
   sessionCheckpointRestore: 'pact:session-checkpoints:restore',
+  sessionCheckpointRestoreAndFork: 'pact:session-checkpoints:restore-and-fork',
   sessionDiffRead: 'pact:session-diff:read',
   sessionDiffFileRead: 'pact:session-diff:file-read',
   sideChatCreate: 'pact:side-chat:create',

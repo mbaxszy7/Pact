@@ -5,7 +5,7 @@ import 'monaco-editor/features/codicon/register.js'
 // Vite's `?worker` transform supplies these default constructors at bundle time.
 // oxlint-disable-next-line import/default
 import EditorWorker from 'monaco-editor/editor/editor.worker.js?worker'
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react'
 
 import { IPC_TRAFFIC_UNIT, MAX_COMMENT_QUOTE_LENGTH } from '@pact/contracts'
 
@@ -37,6 +37,15 @@ export interface RenderedViewerTarget {
   beforeContentHash?: string | undefined
 }
 
+export interface DiffHunkState {
+  readonly currentIndex: number
+  readonly total: number
+}
+
+export interface ProjectDiffViewerHandle {
+  goToHunk: (direction: -1 | 1) => void
+}
+
 interface ProjectCodeViewerProps {
   path: string
   content: string
@@ -44,6 +53,7 @@ interface ProjectCodeViewerProps {
   language: string
   location?: FileLocation | undefined
   openRequest?: unknown
+  wordWrap?: boolean | undefined
   onCreateComment?: ((selection: CodeCommentSelection) => void) | undefined
   onRenderedTargetChange?: ((mounted: RenderedViewerTarget | undefined) => void) | undefined
 }
@@ -55,6 +65,11 @@ interface ProjectDiffViewerProps {
   beforeContentHash?: string | undefined
   afterContentHash?: string | undefined
   language: string
+  renderSideBySide?: boolean | undefined
+  wordWrap?: boolean | undefined
+  ignoreWhitespace?: boolean | undefined
+  viewerRef?: React.RefObject<ProjectDiffViewerHandle | null> | undefined
+  onHunkStateChange?: ((state: DiffHunkState) => void) | undefined
   onCreateComment?: ((selection: CodeCommentSelection) => void) | undefined
   onRenderedTargetChange?: ((mounted: RenderedViewerTarget | undefined) => void) | undefined
 }
@@ -251,6 +266,7 @@ export function ProjectCodeViewer({
   language,
   location,
   openRequest,
+  wordWrap = false,
   onCreateComment,
   onRenderedTargetChange,
 }: ProjectCodeViewerProps): React.JSX.Element {
@@ -640,6 +656,10 @@ export function ProjectCodeViewer({
     }
   }, [authority, content, language, normalizedHash, normalizedPath, path, targetKey])
 
+  useEffect(() => {
+    editorRef.current?.updateOptions({ wordWrap: wordWrap ? 'on' : 'off' })
+  }, [wordWrap])
+
   if (loadError) throw loadError
 
   return (
@@ -675,6 +695,26 @@ export function ProjectCodeViewer({
   )
 }
 
+function hunkAnchorLine(change: monaco.editor.ILineChange): number {
+  return Math.max(1, change.modifiedStartLineNumber)
+}
+
+function resolveHunkIndexForLine(
+  changes: readonly monaco.editor.ILineChange[],
+  lineNumber: number,
+): number {
+  if (changes.length === 0) return -1
+  let best = 0
+  for (let index = 0; index < changes.length; index += 1) {
+    const change = changes[index]!
+    const start = hunkAnchorLine(change)
+    const end = Math.max(start, change.modifiedEndLineNumber)
+    if (lineNumber >= start && lineNumber <= end) return index
+    if (start <= lineNumber) best = index
+  }
+  return best
+}
+
 export function ProjectDiffViewer({
   path,
   before,
@@ -682,6 +722,11 @@ export function ProjectDiffViewer({
   beforeContentHash,
   afterContentHash,
   language,
+  renderSideBySide = true,
+  wordWrap = false,
+  ignoreWhitespace = false,
+  viewerRef,
+  onHunkStateChange,
   onCreateComment,
   onRenderedTargetChange,
 }: ProjectDiffViewerProps): React.JSX.Element {
@@ -710,15 +755,35 @@ export function ProjectDiffViewer({
     targetKey,
     onCreateComment,
   })
+  const diffOptionsRef = useRef({ renderSideBySide, wordWrap, ignoreWhitespace })
   const onRenderedTargetChangeRef = useRef(onRenderedTargetChange)
+  const onHunkStateChangeRef = useRef(onHunkStateChange)
+  const goToHunkRef = useRef<((direction: -1 | 1) => void) | undefined>(undefined)
   const poolRef = useRef(new Map<string, PooledDiffEntry>())
   const activeKeyRef = useRef<string | undefined>(undefined)
+  const pendingJumpTargetKeyRef = useRef<string | undefined>(undefined)
+  const lineChangesRef = useRef<monaco.editor.ILineChange[]>([])
+  const activeHunkIndexRef = useRef(-1)
+  const lastPublishedHunkRef = useRef<DiffHunkState>({ currentIndex: -1, total: 0 })
+  const publishHunkStateRef = useRef<((currentIndex: number, total: number) => void) | undefined>(
+    undefined,
+  )
   const modelVersionRef = useRef(0)
   const jsonSupportRef = useRef<ProjectFileLanguageSupport | undefined>(undefined)
   const [selectionAction, setSelectionAction] = useState<CodeSelectionAction | undefined>()
   const [ready, setReady] = useState(false)
   const [loadError, setLoadError] = useState<Error | undefined>()
   const [timedOut, setTimedOut] = useState(false)
+
+  useImperativeHandle(
+    viewerRef,
+    () => ({
+      goToHunk: (direction: -1 | 1) => {
+        goToHunkRef.current?.(direction)
+      },
+    }),
+    [],
+  )
 
   useLayoutEffect(() => {
     targetPropsRef.current = {
@@ -731,17 +796,23 @@ export function ProjectDiffViewer({
       targetKey,
       onCreateComment,
     }
+    diffOptionsRef.current = { renderSideBySide, wordWrap, ignoreWhitespace }
     onRenderedTargetChangeRef.current = onRenderedTargetChange
+    onHunkStateChangeRef.current = onHunkStateChange
   }, [
     after,
     before,
+    ignoreWhitespace,
     language,
     normalizedBeforeHash,
     normalizedHash,
     normalizedPath,
     onCreateComment,
+    onHunkStateChange,
     onRenderedTargetChange,
+    renderSideBySide,
     targetKey,
+    wordWrap,
   ])
 
   // Persistent Monaco DiffEditor: mount once, dispose only on unmount.
@@ -751,28 +822,52 @@ export function ProjectDiffViewer({
     const workerEnv = acquireWorkerEnvironment()
     let diffEditor: monaco.editor.IStandaloneDiffEditor | undefined
     let diffUpdateListener: monaco.IDisposable | undefined
+    let cursorListener: monaco.IDisposable | undefined
     let selectionListener: monaco.IDisposable | undefined
     let scrollListener: monaco.IDisposable | undefined
     let layoutListener: monaco.IDisposable | undefined
     let commentAction: monaco.IDisposable | undefined
+    let nextHunkAction: monaco.IDisposable | undefined
+    let prevHunkAction: monaco.IDisposable | undefined
+    let originalNextHunkAction: monaco.IDisposable | undefined
+    let originalPrevHunkAction: monaco.IDisposable | undefined
     let themeObserver: MutationObserver | undefined
     let systemTheme: MediaQueryList | undefined
     let disposed = false
     const syncTheme = (): void => monaco.editor.setTheme(activeTheme())
     const pool = poolRef.current
+    const publishHunkState = (currentIndex: number, total: number): void => {
+      activeHunkIndexRef.current = currentIndex
+      const prev = lastPublishedHunkRef.current
+      if (prev.currentIndex === currentIndex && prev.total === total) return
+      const next: DiffHunkState = { currentIndex, total }
+      lastPublishedHunkRef.current = next
+      onHunkStateChangeRef.current?.(next)
+    }
+    publishHunkStateRef.current = publishHunkState
     const dispose = (): void => {
       if (disposed) return
       disposed = true
       themeObserver?.disconnect()
       systemTheme?.removeEventListener('change', syncTheme)
       diffUpdateListener?.dispose()
+      cursorListener?.dispose()
       selectionListener?.dispose()
       scrollListener?.dispose()
       layoutListener?.dispose()
       commentAction?.dispose()
+      nextHunkAction?.dispose()
+      prevHunkAction?.dispose()
+      originalNextHunkAction?.dispose()
+      originalPrevHunkAction?.dispose()
+      goToHunkRef.current = undefined
+      publishHunkStateRef.current = undefined
       diffEditorRef.current = undefined
       mountedModelRef.current = undefined
       activeKeyRef.current = undefined
+      pendingJumpTargetKeyRef.current = undefined
+      lineChangesRef.current = []
+      publishHunkState(-1, 0)
       onRenderedTargetChangeRef.current?.(undefined)
       if (diffEditor) {
         diffEditor.setModel(null)
@@ -788,6 +883,7 @@ export function ProjectDiffViewer({
     }
     try {
       definePactThemes()
+      const initialOptions = diffOptionsRef.current
       const currentEditor = monaco.editor.createDiffEditor(host, {
         readOnly: true,
         domReadOnly: true,
@@ -795,25 +891,25 @@ export function ProjectDiffViewer({
         automaticLayout: true,
         ariaLabel: 'Saved file changes',
         accessibilitySupport: 'auto',
-        renderSideBySide: true,
-        useInlineViewWhenSpaceIsLimited: true,
+        renderSideBySide: initialOptions.renderSideBySide,
+        useInlineViewWhenSpaceIsLimited: initialOptions.renderSideBySide,
         renderSideBySideInlineBreakpoint: 560,
         maxComputationTime: 2_000,
         diffAlgorithm: 'advanced',
-        renderOverviewRuler: false,
+        renderOverviewRuler: true,
         renderMarginRevertIcon: false,
-        ignoreTrimWhitespace: false,
+        ignoreTrimWhitespace: initialOptions.ignoreWhitespace,
         minimap: { enabled: false },
         overviewRulerBorder: false,
-        overviewRulerLanes: 0,
+        overviewRulerLanes: 2,
         lineNumbersMinChars: 4,
         lineDecorationsWidth: DIFF_DECORATION_WIDTH,
         glyphMargin: false,
         scrollBeyondLastLine: false,
         smoothScrolling: true,
         stickyScroll: { enabled: false },
-        wordWrap: 'off',
-        diffWordWrap: 'off',
+        wordWrap: initialOptions.wordWrap ? 'on' : 'off',
+        diffWordWrap: initialOptions.wordWrap ? 'on' : 'off',
         fontFamily: 'JetBrains Mono Variable, SFMono-Regular, Consolas, monospace',
         fontSize: 13,
         lineHeight: 20,
@@ -823,10 +919,81 @@ export function ProjectDiffViewer({
       })
       diffEditor = currentEditor
       diffEditorRef.current = currentEditor
-      diffUpdateListener = currentEditor.onDidUpdateDiff(() => {
-        if (!disposed) setTimedOut(currentEditor.getLineChanges() === null)
-      })
+      const originalEditor = currentEditor.getOriginalEditor()
       const modifiedEditor = currentEditor.getModifiedEditor()
+      const goToHunk = (direction: -1 | 1): void => {
+        if (disposed) return
+        const changes = lineChangesRef.current
+        if (changes.length === 0) return
+        const nextIndex =
+          activeHunkIndexRef.current < 0
+            ? direction > 0
+              ? 0
+              : changes.length - 1
+            : (activeHunkIndexRef.current + direction + changes.length) % changes.length
+        const targetLine = hunkAnchorLine(changes[nextIndex]!)
+        publishHunkState(nextIndex, changes.length)
+        modifiedEditor.setPosition({ lineNumber: targetLine, column: 1 })
+        modifiedEditor.revealLineInCenter(targetLine, monaco.editor.ScrollType.Smooth)
+      }
+      goToHunkRef.current = goToHunk
+      diffUpdateListener = currentEditor.onDidUpdateDiff(() => {
+        if (disposed) return
+        const changes = currentEditor.getLineChanges()
+        setTimedOut(changes === null)
+        const nextChanges = changes ?? []
+        lineChangesRef.current = nextChanges
+        const mounted = mountedModelRef.current
+        const target = targetPropsRef.current
+        if (!mounted || !isDiffModelAligned(currentEditor, mounted, target)) return
+        if (pendingJumpTargetKeyRef.current === target.targetKey) {
+          pendingJumpTargetKeyRef.current = undefined
+          if (nextChanges.length > 0) {
+            const firstLine = hunkAnchorLine(nextChanges[0]!)
+            publishHunkState(0, nextChanges.length)
+            modifiedEditor.setPosition({ lineNumber: firstLine, column: 1 })
+            modifiedEditor.revealLineInCenterIfOutsideViewport(
+              firstLine,
+              monaco.editor.ScrollType.Immediate,
+            )
+            return
+          }
+          publishHunkState(-1, 0)
+          return
+        }
+        if (nextChanges.length === 0) {
+          publishHunkState(-1, 0)
+          return
+        }
+        const cursorLine = modifiedEditor.getPosition()?.lineNumber ?? 1
+        publishHunkState(resolveHunkIndexForLine(nextChanges, cursorLine), nextChanges.length)
+      })
+      cursorListener = modifiedEditor.onDidChangeCursorPosition((event) => {
+        if (disposed || lineChangesRef.current.length === 0) return
+        const nextIndex = resolveHunkIndexForLine(lineChangesRef.current, event.position.lineNumber)
+        if (nextIndex !== activeHunkIndexRef.current) {
+          publishHunkState(nextIndex, lineChangesRef.current.length)
+        }
+      })
+      const nextHunkDescriptor: monaco.editor.IActionDescriptor = {
+        id: 'pact.diff-next-change',
+        label: 'Go to next change',
+        keybindings: [monaco.KeyCode.F7, monaco.KeyMod.Alt | monaco.KeyCode.DownArrow],
+        run: () => goToHunk(1),
+      }
+      const prevHunkDescriptor: monaco.editor.IActionDescriptor = {
+        id: 'pact.diff-previous-change',
+        label: 'Go to previous change',
+        keybindings: [
+          monaco.KeyMod.Shift | monaco.KeyCode.F7,
+          monaco.KeyMod.Alt | monaco.KeyCode.UpArrow,
+        ],
+        run: () => goToHunk(-1),
+      }
+      nextHunkAction = modifiedEditor.addAction(nextHunkDescriptor)
+      prevHunkAction = modifiedEditor.addAction(prevHunkDescriptor)
+      originalNextHunkAction = originalEditor.addAction(nextHunkDescriptor)
+      originalPrevHunkAction = originalEditor.addAction(prevHunkDescriptor)
       const updateSelectionAction = (): void => {
         const mounted = mountedModelRef.current
         const target = targetPropsRef.current
@@ -966,16 +1133,12 @@ export function ProjectDiffViewer({
         pool.set(key, entry)
       }
 
-      const currentModel = diffEditor.getModel()
-      if (
-        !currentModel ||
-        currentModel.original !== entry.original ||
-        currentModel.modified !== entry.modified
-      ) {
-        diffEditor.setModel({ original: entry.original, modified: entry.modified })
+      const willRestoreViewState = Boolean(entry.viewState && !contentChanged)
+      const isFreshOrChanged = !willRestoreViewState && (prevKey !== key || contentChanged)
+      if (prevKey !== key || contentChanged) {
+        lineChangesRef.current = []
+        publishHunkStateRef.current?.(-1, 0)
       }
-      stalePairToDispose?.original.dispose()
-      stalePairToDispose?.modified.dispose()
       mountedModelRef.current = {
         modified: entry.modified,
         path: key,
@@ -987,6 +1150,18 @@ export function ProjectDiffViewer({
         targetKey,
       }
       activeKeyRef.current = key
+      pendingJumpTargetKeyRef.current = isFreshOrChanged ? targetKey : undefined
+
+      const currentModel = diffEditor.getModel()
+      if (
+        !currentModel ||
+        currentModel.original !== entry.original ||
+        currentModel.modified !== entry.modified
+      ) {
+        diffEditor.setModel({ original: entry.original, modified: entry.modified })
+      }
+      stalePairToDispose?.original.dispose()
+      stalePairToDispose?.modified.dispose()
 
       // Evict after attaching the active pair so we never dispose currently attached models.
       while (pool.size > MAX_POOLED_DIFF_ENTRIES) {
@@ -1000,9 +1175,22 @@ export function ProjectDiffViewer({
         }
       }
 
-      if (entry.viewState && !contentChanged) {
+      if (willRestoreViewState && entry.viewState) {
         diffEditor.restoreViewState(entry.viewState)
-      } else if (prevKey !== key || contentChanged) {
+        const restoredChanges = diffEditor.getLineChanges()
+        if (restoredChanges !== null) {
+          lineChangesRef.current = restoredChanges
+          if (restoredChanges.length === 0) {
+            publishHunkStateRef.current?.(-1, 0)
+          } else {
+            const cursorLine = diffEditor.getModifiedEditor().getPosition()?.lineNumber ?? 1
+            publishHunkStateRef.current?.(
+              resolveHunkIndexForLine(restoredChanges, cursorLine),
+              restoredChanges.length,
+            )
+          }
+        }
+      } else if (isFreshOrChanged && pendingJumpTargetKeyRef.current === targetKey) {
         diffEditor.getOriginalEditor().setScrollTop(0)
         diffEditor.getOriginalEditor().setScrollLeft(0)
         diffEditor.getModifiedEditor().setScrollTop(0)
@@ -1095,6 +1283,16 @@ export function ProjectDiffViewer({
     normalizedPath,
     targetKey,
   ])
+
+  useEffect(() => {
+    diffEditorRef.current?.updateOptions({
+      renderSideBySide,
+      useInlineViewWhenSpaceIsLimited: renderSideBySide,
+      wordWrap: wordWrap ? 'on' : 'off',
+      diffWordWrap: wordWrap ? 'on' : 'off',
+      ignoreTrimWhitespace: ignoreWhitespace,
+    })
+  }, [ignoreWhitespace, renderSideBySide, wordWrap])
 
   if (loadError) throw loadError
 
@@ -1365,6 +1563,8 @@ function definePactThemes(): void {
       'diffEditor.removedLineBackground': '#FFF0EE',
       'diffEditor.insertedTextBackground': '#16883F22',
       'diffEditor.removedTextBackground': '#B4231822',
+      'diffEditorOverview.insertedForeground': '#16883F99',
+      'diffEditorOverview.removedForeground': '#B4231899',
     },
   })
   monaco.editor.defineTheme('pact-dark', {
@@ -1384,6 +1584,8 @@ function definePactThemes(): void {
       'diffEditor.removedLineBackground': '#402421',
       'diffEditor.insertedTextBackground': '#5EE58A24',
       'diffEditor.removedTextBackground': '#FF8A8024',
+      'diffEditorOverview.insertedForeground': '#5EE58A99',
+      'diffEditorOverview.removedForeground': '#FF8A8099',
     },
   })
 }

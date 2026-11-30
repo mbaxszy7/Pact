@@ -25,7 +25,7 @@ import {
 } from './collaboration.js'
 import { agentSpeedSchema, sessionPermissionModeSchema } from './execution-settings.js'
 import { conversationImageSchema, conversationImagesSchema } from './images.js'
-import { CONVERSATION_INTEREST_ITEMS } from './ipc-and-health.js'
+import { appErrorSchema, CONVERSATION_INTEREST_ITEMS } from './ipc-and-health.js'
 import { nativePermissionRequestSchema, NATIVE_PERMISSION_REQUESTS } from './native-permissions.js'
 import {
   preparedInputContinuationSchema,
@@ -49,7 +49,13 @@ import {
 } from './runtime-and-sessions.js'
 import { CONVERSATION_ACTIVE_SESSIONS_PER_VIEWER, originSideChatSchema } from './side-chats.js'
 import { skillSelectionsSchema } from './skills.js'
-import { workspaceChangeSetSchema, WORKSPACE_PREVIEW_BYTES } from './workspace-changes.js'
+import {
+  gitOidSchema,
+  sessionCheckpointRestoreResultSchema,
+  workspaceChangeSetSchema,
+  workspaceRestoreMessageMetaSchema,
+  WORKSPACE_PREVIEW_BYTES,
+} from './workspace-changes.js'
 
 export const moveSessionGroupInputSchema = z
   .strictObject({
@@ -269,6 +275,39 @@ export const sessionForkResultSchema = z.discriminatedUnion('kind', [
 ])
 export type SessionForkResult = z.infer<typeof sessionForkResultSchema>
 
+export const sessionCheckpointRestoreAndForkInputSchema = z.strictObject({
+  sessionId: z.string().uuid(),
+  checkpointId: z.string().uuid(),
+  expectedLiveTreeOid: gitOidSchema.optional(),
+  operationId: z.string().uuid(),
+  messageId: z.string().uuid(),
+  messageRevision: z.number().int().nonnegative(),
+  settingsRevision: z.number().int().positive(),
+  sourceRevision: z.string().min(1).max(128),
+  confirmedFullAccessAgents: z.array(runtimeAgentIdSchema).max(2),
+})
+export type SessionCheckpointRestoreAndForkInput = z.infer<
+  typeof sessionCheckpointRestoreAndForkInputSchema
+>
+
+export const sessionCheckpointRestoreAndForkResultSchema = z.strictObject({
+  restoreResult: sessionCheckpointRestoreResultSchema,
+  fork: z.discriminatedUnion('status', [
+    z.strictObject({
+      status: z.literal('created'),
+      change: sessionCatalogChangeSchema,
+      operation: sessionForkOperationSchema,
+    }),
+    z.strictObject({
+      status: z.literal('failed'),
+      error: appErrorSchema,
+    }),
+  ]),
+})
+export type SessionCheckpointRestoreAndForkResult = z.infer<
+  typeof sessionCheckpointRestoreAndForkResultSchema
+>
+
 export const conversationMessageRouteSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('primary'), agentId: runtimeAgentIdSchema }),
   z.strictObject({ type: z.literal('agent'), agentId: runtimeAgentIdSchema }),
@@ -323,7 +362,7 @@ export const conversationRunContextSchema = z.strictObject({
 })
 export type ConversationRunContext = z.infer<typeof conversationRunContextSchema>
 
-export const conversationMessageSchema = z.strictObject({
+const conversationMessageBaseSchema = z.strictObject({
   historicalBackgroundReport: z.literal(true).optional(),
   outputSnapshot: z
     .strictObject({
@@ -345,6 +384,7 @@ export const conversationMessageSchema = z.strictObject({
   pendingAgentId: runtimeAgentIdSchema.optional(),
   sourceMessageId: z.string().uuid().optional(),
   originSideChat: originSideChatSchema.optional(),
+  workspaceRestore: workspaceRestoreMessageMetaSchema.optional(),
   content: z.string(),
   contentRevision: z.number().int().nonnegative(),
   state: z.enum(['complete', 'streaming', 'incomplete']),
@@ -352,6 +392,17 @@ export const conversationMessageSchema = z.strictObject({
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
 })
+const hasValidWorkspaceRestoreRole = (message: {
+  role: 'user' | 'assistant' | 'system'
+  workspaceRestore?: unknown
+}): boolean => !message.workspaceRestore || message.role === 'system'
+export const conversationMessageSchema = conversationMessageBaseSchema.refine(
+  hasValidWorkspaceRestoreRole,
+  'Only system messages can carry workspaceRestore metadata.',
+)
+const conversationMessageMetadataSchema = conversationMessageBaseSchema
+  .omit({ content: true })
+  .refine(hasValidWorkspaceRestoreRole, 'Only system messages can carry workspaceRestore metadata.')
 export type ConversationMessage = z.infer<typeof conversationMessageSchema>
 
 /** An Assistant update with an origin Message and no canonical reply or Turn slot. */
@@ -1053,7 +1104,7 @@ const conversationPageMessageSchema = z.discriminatedUnion('kind', [
   }),
   z.strictObject({
     kind: z.literal('oversized'),
-    message: conversationMessageSchema.omit({ content: true }),
+    message: conversationMessageMetadataSchema,
     contentBytes: z.number().int().positive(),
     preview: z.string(),
     previewChars: z.number().int().nonnegative(),
@@ -1323,7 +1374,7 @@ const patchTextSchema = z
 
 const conversationMessageChangeSchema = z
   .strictObject({
-    message: conversationMessageSchema.omit({ content: true }),
+    message: conversationMessageMetadataSchema,
     mode: z.enum(['replace', 'append', 'advance', 'metadata', 'invalidate']),
     text: patchTextSchema.optional(),
     previousRevision: z.number().int().nonnegative().optional(),

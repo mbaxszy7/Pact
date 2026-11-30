@@ -373,6 +373,7 @@ export const conversationMessages = sqliteTable(
     routePendingAgentId: text('route_pending_agent_id', { enum: ['claude', 'codex', 'agy'] }),
     sourceMessageId: text('source_message_id'),
     originSideChatJson: text('origin_side_chat_json'),
+    workspaceRestoreJson: text('workspace_restore_json'),
     content: text('content').notNull(),
     contentRevision: integer('content_revision').notNull().default(0),
     state: text('state', { enum: ['complete', 'streaming', 'incomplete'] }).notNull(),
@@ -1029,6 +1030,7 @@ export const nativeAgentContexts = sqliteTable(
     rebuiltThroughSequence: integer('rebuilt_through_sequence'),
     forkThroughSequence: integer('fork_through_sequence'),
     deliveredCutoffIdsJson: text('delivered_cutoff_ids_json'),
+    workspaceSyncJournalSeq: integer('workspace_sync_journal_seq').notNull().default(-1),
     updatedAt: text('updated_at').notNull(),
   },
   (table) => [
@@ -1066,6 +1068,11 @@ export const agentEventJournal = sqliteTable(
       .on(table.sessionId)
       .where(
         sql`${table.eventType} = 'session.title.updated' AND json_extract(${table.payload}, '$.titleAdopted') = 1`,
+      ),
+    index('agent_event_journal_workspace_sync_idx')
+      .on(table.sessionId, table.sequence)
+      .where(
+        sql`${table.eventType} IN ('workspace.checkpoint_restored', 'workspace.round_undone')`,
       ),
   ],
 )

@@ -113,6 +113,9 @@ export interface EditorialMessageItemProps {
   onAcceptPeerProposal: (proposalId: string) => Promise<boolean>
   onDismissPeerProposal: (proposalId: string) => Promise<boolean>
   onViewSavedResponse: (messageId: string) => void
+  onRequestRestoreCheckpoint?:
+    | ((checkpointId: string, options?: { fromForkedDivider?: boolean }) => void)
+    | undefined
   renderWorkspaceChanges: (changeSet: WorkspaceChangeSet) => React.JSX.Element
 }
 
@@ -184,6 +187,7 @@ export function EditorialMessageItem({
   onAcceptPeerProposal,
   onDismissPeerProposal,
   onViewSavedResponse,
+  onRequestRestoreCheckpoint,
   renderWorkspaceChanges,
 }: EditorialMessageItemProps): React.JSX.Element | null {
   const { message } = row
@@ -320,6 +324,54 @@ export function EditorialMessageItem({
   }
 
   if (message.role === 'system') {
+    const workspaceRestore = message.workspaceRestore
+    if (workspaceRestore) {
+      const canUndoRestore = Boolean(
+        !isSideChat &&
+        workspaceRestore.protectiveCheckpointAvailable &&
+        workspaceRestore.protectiveCheckpointId &&
+        onRequestRestoreCheckpoint,
+      )
+      const undoLabel = workspaceRestore.forkedSessionId ? 'Undo restore' : 'Undo'
+      return (
+        <div
+          data-pact-message-id={message.id}
+          data-pact-restore-divider
+          tabIndex={-1}
+          ref={(element) => onRegisterMessageElement(message.id, element)}
+          title={
+            workspaceRestore.forkedSessionId
+              ? 'Workspace files were restored and a new session was forked. Agents in this session are notified on your next message.'
+              : 'Workspace files were restored. Agents are notified on your next message.'
+          }
+          className="flex items-center gap-3 py-2 text-caption text-tertiary"
+        >
+          <span aria-hidden="true" className="h-px min-w-8 flex-1 bg-border-strong" />
+          <span className="inline-flex shrink-0 items-center gap-1.5">
+            <span>{message.content}</span>
+            {canUndoRestore ? (
+              <>
+                <span aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  disabled={disabled || responseInProgress}
+                  className="cursor-pointer font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45 disabled:no-underline"
+                  onClick={() =>
+                    onRequestRestoreCheckpoint?.(workspaceRestore.protectiveCheckpointId!, {
+                      fromForkedDivider: Boolean(workspaceRestore.forkedSessionId),
+                    })
+                  }
+                >
+                  {undoLabel}
+                </button>
+              </>
+            ) : null}
+          </span>
+          <span aria-hidden="true" className="h-px min-w-8 flex-1 bg-border-strong" />
+        </div>
+      )
+    }
+
     const nativeRebuild = message.content.endsWith('native session rebuilt')
     return (
       <div

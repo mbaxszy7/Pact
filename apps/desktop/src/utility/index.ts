@@ -2028,6 +2028,20 @@ async function bootstrap(
         return
       }
 
+      case 'session-checkpoints.restore-and-fork.request': {
+        const { input, requestId } = request.data
+        runRequest(async () => {
+          parentPort.postMessage(
+            utilityResponseSchema.parse({
+              type: 'session-checkpoints.restore-and-fork.response',
+              requestId,
+              result: await conversationOwner.restoreAndForkSessionCheckpoint(input),
+            }),
+          )
+        })
+        return
+      }
+
       case 'session-diff.read.request': {
         const { input, requestId } = request.data
         runRequest(async () => {

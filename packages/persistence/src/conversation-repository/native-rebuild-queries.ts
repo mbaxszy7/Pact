@@ -48,6 +48,7 @@ import { appendAgentEvent } from '../agent-event-journal.js'
 import * as forkFacts from '../conversation-fork.js'
 import * as scheduling from '../conversation-scheduling.js'
 import {
+  agentEventJournal,
   agentRuns,
   anchoredComments,
   conversationInputBatches,
@@ -1188,6 +1189,24 @@ export function completeNativeRebuild(
         oldGeneration: row.oldGeneration,
       })
     }
+    const coveredWorkspaceSyncSeq =
+      row.throughSequence !== null && row.throughSequence >= 0
+        ? (repo.database
+            .select({ value: max(agentEventJournal.sequence) })
+            .from(agentEventJournal)
+            .where(
+              and(
+                eq(agentEventJournal.sessionId, row.sessionId),
+                sql`${agentEventJournal.runId} IN (
+                  SELECT DISTINCT run_id FROM ${conversationMessages}
+                  WHERE ${conversationMessages.sessionId} = ${row.sessionId}
+                    AND ${conversationMessages.runId} IS NOT NULL
+                    AND ${conversationMessages.sequence} <= ${row.throughSequence}
+                )`,
+              ),
+            )
+            .get()?.value ?? -1)
+        : -1
     const next = {
       nativeSessionId,
       bindingGeneration: row.oldGeneration + 1,
@@ -1204,6 +1223,7 @@ export function completeNativeRebuild(
       rebuiltThroughSequence:
         row.throughSequence !== null && row.throughSequence >= 0 ? row.throughSequence : null,
       deliveredCutoffIdsJson: null,
+      workspaceSyncJournalSeq: coveredWorkspaceSyncSeq,
       updatedAt: now,
     }
     repo.database

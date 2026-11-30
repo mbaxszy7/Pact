@@ -11,6 +11,9 @@ export const WORKSPACE_PREVIEW_BYTES = 1024 * 1024
 export const SESSION_CHECKPOINT_RETENTION = 10
 export const SESSION_CHECKPOINT_PINNED_LIMIT = 32
 export const SESSION_CHECKPOINT_PAGE_ITEMS = 64
+export const WORKSPACE_STATE_SYNC_MAX_EVENTS = 4
+export const WORKSPACE_STATE_SYNC_MAX_FILES_PER_EVENT = 32
+export const WORKSPACE_STATE_SYNC_MAX_BYTES = 4 * 1024
 export const workspaceStorageRootSchema = z.string().min(1).max(4096)
 
 /** Standard Git SHA-1 (40-hex) or SHA-256 (64-hex) object identifier. */
@@ -173,6 +176,57 @@ export type SessionCheckpointRestorePreviewFile = z.infer<
   typeof sessionCheckpointRestorePreviewFileSchema
 >
 
+export const sessionCheckpointForkEligibilitySchema = z.strictObject({
+  eligible: z.boolean(),
+  reason: z.string().min(1).max(512).nullable(),
+  targetMessageId: z.string().uuid().nullable(),
+  sourceRevision: z.string().min(1).max(128).optional(),
+  messageRevision: z.number().int().min(0).optional(),
+  settingsRevision: z.number().int().min(0).optional(),
+  fullAccessAgents: z
+    .array(z.enum(['claude', 'codex', 'agy']))
+    .max(2)
+    .optional(),
+})
+export type SessionCheckpointForkEligibility = z.infer<
+  typeof sessionCheckpointForkEligibilitySchema
+>
+
+export const sessionCheckpointTargetAnchorSchema = z.strictObject({
+  agentId: z.enum(['claude', 'codex', 'agy']),
+  createdAt: z.string().datetime(),
+  preview: z.string().max(256),
+  messageId: z.string().uuid(),
+})
+export type SessionCheckpointTargetAnchor = z.infer<typeof sessionCheckpointTargetAnchorSchema>
+
+export const workspaceStateSyncFileSchema = z.strictObject({
+  path: z.string().min(1).max(4096),
+  action: z.enum(['modify', 'restore', 'delete', 'undo']),
+})
+export type WorkspaceStateSyncFile = z.infer<typeof workspaceStateSyncFileSchema>
+
+export const workspaceStateSyncEventSchema = z.strictObject({
+  sequence: z.number().int().nonnegative(),
+  kind: z.enum(['checkpoint_restored', 'round_undone']),
+  createdAt: z.string().datetime(),
+  checkpointId: z.string().uuid().optional(),
+  changeSetId: z.string().uuid().optional(),
+  appliedFileCount: z.number().int().positive(),
+  truncatedFileCount: z.number().int().positive().optional(),
+  files: z.array(workspaceStateSyncFileSchema).max(WORKSPACE_STATE_SYNC_MAX_FILES_PER_EVENT),
+})
+export type WorkspaceStateSyncEvent = z.infer<typeof workspaceStateSyncEventSchema>
+
+export const workspaceRestoreMessageMetaSchema = z.strictObject({
+  targetCheckpointId: z.string().uuid(),
+  protectiveCheckpointId: z.string().uuid().nullable(),
+  protectiveCheckpointAvailable: z.boolean().optional(),
+  appliedFileCount: z.number().int().positive(),
+  forkedSessionId: z.string().uuid().optional(),
+})
+export type WorkspaceRestoreMessageMeta = z.infer<typeof workspaceRestoreMessageMetaSchema>
+
 export const sessionCheckpointRestorePreviewSchema = z.strictObject({
   checkpoint: sessionCheckpointSchema,
   liveTreeOid: gitOidSchema,
@@ -186,6 +240,8 @@ export const sessionCheckpointRestorePreviewSchema = z.strictObject({
   nativeContextPolicy: z.literal('workspace_files_only'),
   notice: z.string().min(1).max(1024),
   blockers: z.array(z.string().min(1).max(512)).max(16),
+  forkEligibility: sessionCheckpointForkEligibilitySchema.optional(),
+  targetAnchor: sessionCheckpointTargetAnchorSchema.nullable().optional(),
 })
 export type SessionCheckpointRestorePreview = z.infer<typeof sessionCheckpointRestorePreviewSchema>
 

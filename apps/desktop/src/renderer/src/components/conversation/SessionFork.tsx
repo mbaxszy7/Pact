@@ -36,7 +36,7 @@ export interface SessionForkOpening {
   openingId: string
 }
 
-function NativeForkStates({
+export function NativeForkStates({
   operation,
   onAction,
   busy,

@@ -20,10 +20,12 @@ import {
   type AgentRun,
   type AppError,
   type SessionCheckpointKind,
+  type SessionCheckpointForkEligibility,
   type SessionCheckpointRestoreInput,
   type SessionCheckpointRestorePreview,
   type SessionCheckpointRestorePreviewInput,
   type SessionCheckpointRestoreResult,
+  type SessionCheckpointTargetAnchor,
   type SessionCheckpointsList,
   type SessionCheckpointsListInput,
   type SessionDiffFileReadInput,
@@ -775,6 +777,7 @@ export class WorkspaceChanges {
             changeSetId,
             targetPath !== undefined ? [targetPath] : 'all',
             outcome.opId ?? undefined,
+            outcome.appliedPaths,
           )
         } catch {
           fail(
@@ -818,9 +821,18 @@ export class WorkspaceChanges {
     })
   }
 
+  findCheckpoint(sessionId: string, checkpointId: string): SessionCheckpointRecord | undefined {
+    const checkpoint = this.repository.findCheckpoint(checkpointId)
+    return checkpoint && checkpoint.sessionId === sessionId ? checkpoint : undefined
+  }
+
   async previewCheckpointRestore(
     input: SessionCheckpointRestorePreviewInput,
     projectBusy?: (projectId: string) => boolean,
+    evaluateContext?: (checkpoint: SessionCheckpointRecord) => {
+      forkEligibility?: SessionCheckpointForkEligibility | undefined
+      targetAnchor?: SessionCheckpointTargetAnchor | null | undefined
+    },
   ): Promise<SessionCheckpointRestorePreview> {
     const parsed = sessionCheckpointRestorePreviewInputSchema.parse(input)
     const { project, checkpoint } = this.requireGitCheckpoint(parsed.sessionId, parsed.checkpointId)
@@ -829,6 +841,7 @@ export class WorkspaceChanges {
       project.directoryPath,
       async ({ verifiedRoot, protectedDb, signal }) => {
         this.requireAccessibleSession(parsed.sessionId)
+        const context = evaluateContext?.(checkpoint)
         return await previewCheckpointRestore({
           canonicalRoot: verifiedRoot.topLevel,
           gitDir: verifiedRoot.gitDir,
@@ -841,6 +854,10 @@ export class WorkspaceChanges {
           projectBusy:
             Boolean(projectBusy?.(project.id)) ||
             this.hasOverlappingActiveNativeRun(project.id, verifiedRoot.topLevel),
+          ...(context?.forkEligibility !== undefined
+            ? { forkEligibility: context.forkEligibility }
+            : {}),
+          ...(context?.targetAnchor !== undefined ? { targetAnchor: context.targetAnchor } : {}),
           signal,
         })
       },
@@ -850,6 +867,23 @@ export class WorkspaceChanges {
   async restoreCheckpoint(
     input: SessionCheckpointRestoreInput,
     projectBusy?: (projectId: string) => boolean,
+    options?: {
+      onCommittedInTransaction?: (
+        transaction: Parameters<
+          NonNullable<
+            Parameters<
+              WorkspaceChangesRepository['completeCheckpointRestoreOp']
+            >[0]['onCommittedInTransaction']
+          >
+        >[0],
+        outcome: {
+          targetCheckpointId: string
+          protectiveCheckpointId: string | null
+          appliedFileCount: number
+        },
+      ) => void
+      afterCommitLocked?: (result: SessionCheckpointRestoreResult) => Promise<void> | void
+    },
   ): Promise<SessionCheckpointRestoreResult> {
     const parsed = sessionCheckpointRestoreInputSchema.parse(input)
     const { project, checkpoint } = this.requireGitCheckpoint(parsed.sessionId, parsed.checkpointId)
@@ -915,6 +949,7 @@ export class WorkspaceChanges {
             checkpointId: checkpoint.id,
             protectiveCheckpointId: outcome.protectiveCheckpoint?.id ?? null,
             appliedFileCount: outcome.appliedFileCount,
+            appliedFiles: outcome.appliedFiles,
             targetTreeOid: checkpoint.treeOid,
             liveTreeOidBefore: outcome.liveTreeOidBefore,
             resolveRootRecovery: {
@@ -923,6 +958,17 @@ export class WorkspaceChanges {
               rootInode: verifiedRoot.rootInode,
               clearOrphanedApplying: true,
             },
+            ...(options?.onCommittedInTransaction
+              ? {
+                  onCommittedInTransaction: (transaction) => {
+                    options.onCommittedInTransaction?.(transaction, {
+                      targetCheckpointId: checkpoint.id,
+                      protectiveCheckpointId: outcome.protectiveCheckpoint?.id ?? null,
+                      appliedFileCount: outcome.appliedFileCount,
+                    })
+                  },
+                }
+              : {}),
           })
         } catch {
           fail(
@@ -931,15 +977,22 @@ export class WorkspaceChanges {
           )
         }
         if (resolvedSets.length > 0) this.onChangeSetsUpdated?.(resolvedSets)
+        const result = sessionCheckpointRestoreResultSchema.parse({
+          restoredCheckpoint: toPublicSessionCheckpoint(checkpoint),
+          protectiveCheckpoint: outcome.protectiveCheckpoint,
+          appliedFileCount: outcome.appliedFileCount,
+          nativeContextPolicy: 'workspace_files_only',
+          notice: CHECKPOINT_RESTORE_NOTICE,
+        })
+        if (options?.afterCommitLocked) {
+          await options.afterCommitLocked(result)
+        }
         return {
-          value: sessionCheckpointRestoreResultSchema.parse({
-            restoredCheckpoint: toPublicSessionCheckpoint(checkpoint),
-            protectiveCheckpoint: outcome.protectiveCheckpoint,
-            appliedFileCount: outcome.appliedFileCount,
-            nativeContextPolicy: 'workspace_files_only',
-            notice: CHECKPOINT_RESTORE_NOTICE,
-          }),
+          value: result,
           shouldPrune: outcome.protectiveCheckpoint !== null,
+          ...(outcome.protectiveCheckpoint
+            ? { protectCheckpointIds: [outcome.protectiveCheckpoint.id] }
+            : {}),
         }
       },
     })

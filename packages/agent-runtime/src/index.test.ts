@@ -269,4 +269,39 @@ describe('Agent Prompt envelope', () => {
     expect(context.collaboration.actor).toBe('claude')
     expect(context.collaborationAuthorization.stageRoles).toEqual(stageRoles)
   })
+
+  it('serializes workspaceStateEvents when present and omits the field when empty', () => {
+    const events = [
+      {
+        sequence: 3,
+        kind: 'checkpoint_restored' as const,
+        createdAt: '2026-11-29T00:00:00.000Z',
+        checkpointId: '35faefab-c57c-4c44-bfcb-4f54dc566fd4',
+        appliedFileCount: 2,
+        files: [
+          { path: 'src/a.ts', action: 'modify' as const },
+          { path: 'src/b.ts', action: 'delete' as const },
+        ],
+      },
+    ]
+    const withEvents = serializeAgentPromptEnvelope({
+      version: 'pact-agent-prompt-v1',
+      sessionId: 'session-1',
+      message: { id: 'message-1', content: 'Continue after restore.' },
+      comments: [],
+      workspaceStateEvents: events,
+    })
+    const contextWith = JSON.parse(withEvents.slice(withEvents.lastIndexOf('\n') + 1))
+    expect(contextWith.workspaceStateEvents).toEqual(events)
+
+    const withoutEvents = serializeAgentPromptEnvelope({
+      version: 'pact-agent-prompt-v1',
+      sessionId: 'session-1',
+      message: { id: 'message-1', content: 'Continue normally.' },
+      comments: [],
+      workspaceStateEvents: [],
+    })
+    const contextWithout = JSON.parse(withoutEvents.slice(withoutEvents.lastIndexOf('\n') + 1))
+    expect('workspaceStateEvents' in contextWithout).toBe(false)
+  })
 })

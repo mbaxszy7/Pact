@@ -1,4 +1,4 @@
-import { ChevronDown, FileDiff, RotateCcw } from 'lucide-react'
+import { ChevronDown, FileDiff, History, RotateCcw } from 'lucide-react'
 import { useId, useState } from 'react'
 
 import type { WorkspaceChangeSet, WorkspaceFileChange } from '@pact/contracts'
@@ -56,8 +56,10 @@ export function WorkspaceChangesCard({
   disabled,
   activeFilePath,
   undoingPath,
+  showRestore = false,
   onUndo,
   onUndoFile,
+  onRestore,
   onView,
   onShowFiles,
   onOpenFile,
@@ -68,8 +70,10 @@ export function WorkspaceChangesCard({
   disabled: boolean
   activeFilePath?: string | undefined
   undoingPath?: string | undefined
+  showRestore?: boolean | undefined
   onUndo: (changeSetId: string) => void
   onUndoFile?: ((changeSetId: string, path: string) => void | Promise<boolean>) | undefined
+  onRestore?: ((checkpointId: string) => void) | undefined
   onView: (changeSetId: string) => void
   onShowFiles: (changeSetId: string) => void
   onOpenFile: (changeSetId: string, path: string) => void
@@ -188,6 +192,18 @@ export function WorkspaceChangesCard({
               </span>
             ) : null}
           </span>
+          {showRestore && changeSet.postCheckpointId && onRestore ? (
+            <button
+              className="pact-pressable inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-surface-raised px-2.5 font-medium text-primary hover:bg-row-hover focus-visible:outline-2 focus-visible:outline-focus disabled:pointer-events-none disabled:cursor-default disabled:opacity-50"
+              type="button"
+              disabled={disabled || undoing}
+              title="Restore workspace files back to the end of this reply"
+              onClick={() => onRestore(changeSet.postCheckpointId!)}
+            >
+              <History aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+              <span>Restore</span>
+            </button>
+          ) : null}
           <button
             className="pact-pressable h-7 cursor-pointer rounded-lg border border-border bg-surface-raised px-2.5 font-medium text-primary hover:bg-row-hover focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-50"
             type="button"

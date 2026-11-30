@@ -28,14 +28,38 @@ const clonePeerWorkspaceChanges = (
     })),
   }))
 
+const cloneWorkspaceStateEvents = (
+  entries: NonNullable<AgentPromptEnvelope['workspaceStateEvents']>,
+) =>
+  entries.map((entry) => ({
+    sequence: entry.sequence,
+    kind: entry.kind,
+    createdAt: entry.createdAt,
+    ...(entry.checkpointId !== undefined ? { checkpointId: entry.checkpointId } : {}),
+    ...(entry.changeSetId !== undefined ? { changeSetId: entry.changeSetId } : {}),
+    appliedFileCount: entry.appliedFileCount,
+    ...(entry.truncatedFileCount !== undefined
+      ? { truncatedFileCount: entry.truncatedFileCount }
+      : {}),
+    files: entry.files.map((file) => ({ path: file.path, action: file.action })),
+  }))
+
 /** Preserve complete business input while excluding process-local capabilities and image paths. */
 export function pathlessExecutionInput(envelope: AgentPromptEnvelope): FrozenExecutionEnvelope {
-  const { sourceGrant: _sourceGrant, peerWorkspaceChanges, ...base } = envelope
+  const {
+    sourceGrant: _sourceGrant,
+    peerWorkspaceChanges,
+    workspaceStateEvents,
+    ...base
+  } = envelope
   const basis = envelope.collaborationBasis
   return frozenExecutionEnvelopeSchema.parse({
     ...base,
     ...(peerWorkspaceChanges !== undefined
       ? { peerWorkspaceChanges: clonePeerWorkspaceChanges(peerWorkspaceChanges) }
+      : {}),
+    ...(workspaceStateEvents !== undefined
+      ? { workspaceStateEvents: cloneWorkspaceStateEvents(workspaceStateEvents) }
       : {}),
     message: { ...envelope.message, images: pathlessImages(envelope.message.images) },
     handoffContext: envelope.handoffContext?.map((entry) => ({
@@ -80,6 +104,7 @@ export function restoreExecutionInput(
     handoffContext,
     handoffImages,
     peerWorkspaceChanges,
+    workspaceStateEvents,
     rebuiltContext,
     collaborationBasis,
     requestSessionTitle,
@@ -111,6 +136,9 @@ export function restoreExecutionInput(
       : {}),
     ...(peerWorkspaceChanges !== undefined
       ? { peerWorkspaceChanges: clonePeerWorkspaceChanges(peerWorkspaceChanges) }
+      : {}),
+    ...(workspaceStateEvents !== undefined
+      ? { workspaceStateEvents: cloneWorkspaceStateEvents(workspaceStateEvents) }
       : {}),
     ...(rebuiltContext
       ? {

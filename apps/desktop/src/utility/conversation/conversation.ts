@@ -44,6 +44,8 @@ import type {
   SchedulingSettings,
   SchedulingState,
   SchedulingStateInput,
+  SessionCheckpointRestoreAndForkInput,
+  SessionCheckpointRestoreAndForkResult,
   SessionCheckpointRestoreInput,
   SessionCheckpointRestorePreview,
   SessionCheckpointRestorePreviewInput,
@@ -434,6 +436,12 @@ export class Conversation {
     input: SessionCheckpointRestoreInput,
   ): Promise<RpcResult<SessionCheckpointRestoreResult>> {
     return this.core.restoreSessionCheckpoint(input)
+  }
+
+  restoreAndForkSessionCheckpoint(
+    input: SessionCheckpointRestoreAndForkInput,
+  ): Promise<RpcResult<SessionCheckpointRestoreAndForkResult>> {
+    return this.fork.restoreAndForkCheckpoint(input)
   }
 
   readSessionDiff(input: SessionDiffReadInput): Promise<RpcResult<SessionDiffPage>> {

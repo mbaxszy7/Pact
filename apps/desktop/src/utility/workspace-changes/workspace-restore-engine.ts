@@ -23,8 +23,10 @@ import {
   sessionCheckpointRestorePreviewSchema,
   type AppError,
   type SessionCheckpoint,
+  type SessionCheckpointForkEligibility,
   type SessionCheckpointRestorePreview,
   type SessionCheckpointRestorePreviewFile,
+  type SessionCheckpointTargetAnchor,
 } from '@pact/contracts'
 import {
   matchesPhysicalRoot,
@@ -48,7 +50,7 @@ import {
 } from './git-checkpoint-store'
 
 export const CHECKPOINT_RESTORE_NOTICE =
-  'Restoring this checkpoint updates workspace files only. Native Claude, Codex, and Antigravity conversation contexts are not rolled back.'
+  'Restoring this checkpoint updates workspace files and automatically notifies agents of the restored files on your next message.'
 
 const READ_CHUNK_BYTES = 256 * 1024
 const MAX_DIR_REPLACE_SCAN_ENTRIES = WORKSPACE_CHANGE_FILES * 4
@@ -938,7 +940,7 @@ export async function executeRoundUndo(input: {
     protectiveCheckpointId: string | null,
   ) => Promise<string>
   onDiskMutated?: () => void
-}): Promise<{ appliedCount: number; opId: string | null }> {
+}): Promise<{ appliedCount: number; appliedPaths: string[]; opId: string | null }> {
   if (input.targets.length === 0) fail('VALIDATION', 'No remaining files are eligible for Undo.')
   await verifyRootIdentity(input.canonicalRoot, input.rootDevice, input.rootInode)
 
@@ -1096,7 +1098,7 @@ export async function executeRoundUndo(input: {
       input.signal.throwIfAborted()
       await verifyExpectedLive(ctx, check, { fullHash: true, signal: input.signal })
     }
-    return { appliedCount: 0, opId: null }
+    return { appliedCount: 0, appliedPaths: [] as string[], opId: null }
   }
 
   const applied = await commitAndApplyDiskPlan({
@@ -1110,7 +1112,9 @@ export async function executeRoundUndo(input: {
     onBeforeFirstWrite: input.onBeforeFirstWrite,
     ...(input.onDiskMutated ? { onDiskMutated: input.onDiskMutated } : {}),
   })
-  return { appliedCount: applied.appliedCount, opId: applied.opId }
+  const appliedPaths =
+    applied.appliedCount > 0 ? [...new Set(plan.actions.map((action) => action.path))] : []
+  return { appliedCount: applied.appliedCount, appliedPaths, opId: applied.opId }
 }
 
 async function checkCheckpointPreconditions(
@@ -1188,6 +1192,8 @@ export async function previewCheckpointRestore(
     rootDevice: string
     rootInode: string
     projectBusy: boolean
+    forkEligibility?: SessionCheckpointForkEligibility | undefined
+    targetAnchor?: SessionCheckpointTargetAnchor | null | undefined
   },
 ): Promise<SessionCheckpointRestorePreview> {
   const { refValid, blockers } = await checkCheckpointPreconditions(
@@ -1305,6 +1311,8 @@ export async function previewCheckpointRestore(
       nativeContextPolicy: 'workspace_files_only',
       notice: CHECKPOINT_RESTORE_NOTICE,
       blockers: blockers.slice(0, 16),
+      ...(input.forkEligibility !== undefined ? { forkEligibility: input.forkEligibility } : {}),
+      ...(input.targetAnchor !== undefined ? { targetAnchor: input.targetAnchor } : {}),
     })
   } finally {
     await liveSnapshot.cleanup()
@@ -1328,6 +1336,7 @@ export async function executeCheckpointRestore(
   liveTreeOidBefore: string
   protectiveCheckpoint: SessionCheckpoint | null
   appliedFileCount: number
+  appliedFiles: Array<{ path: string; action: 'modify' | 'restore' | 'delete' }>
   opId: string | null
 }> {
   await verifyRootIdentity(input.canonicalRoot, input.rootDevice, input.rootInode)
@@ -1369,6 +1378,7 @@ export async function executeCheckpointRestore(
       liveTreeOidBefore: liveSnapshot.treeOid,
       protectiveCheckpoint: null,
       appliedFileCount: 0,
+      appliedFiles: [],
       opId: null,
     }
   }
@@ -1461,12 +1471,18 @@ export async function executeCheckpointRestore(
     onBeforeFirstWrite: input.onBeforeFirstWrite,
     ...(input.onDiskMutated ? { onDiskMutated: input.onDiskMutated } : {}),
   })
+  const appliedFiles: Array<{ path: string; action: 'modify' | 'restore' | 'delete' }> =
+    delta.files.map((entry) => ({
+      path: entry.path,
+      action: entry.kind === 'deleted' ? 'delete' : entry.kind === 'added' ? 'restore' : 'modify',
+    }))
   return {
     liveTreeOidBefore: liveSnapshot.treeOid,
     protectiveCheckpoint: applied.protectiveCheckpoint
       ? toPublicSessionCheckpoint(applied.protectiveCheckpoint)
       : null,
     appliedFileCount: applied.appliedCount,
+    appliedFiles,
     opId: applied.opId,
   }
 }

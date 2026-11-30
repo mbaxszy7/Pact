@@ -19,6 +19,10 @@ import { createHash, randomUUID } from 'node:crypto'
 import {
   FROZEN_EXECUTION_INPUT_ITEMS,
   storedCommentAnchor,
+  WORKSPACE_STATE_SYNC_MAX_EVENTS,
+  WORKSPACE_STATE_SYNC_MAX_FILES_PER_EVENT,
+  workspaceStateSyncEventSchema,
+  workspaceStateSyncFileSchema,
   type AnchoredComment,
   type CommentAnchor,
   type CommentDraftRemoveInput,
@@ -30,6 +34,7 @@ import {
   type RuntimeAgentId,
   type SideChatSyncMainInput,
   type SideChatSyncMainReceipt,
+  type WorkspaceStateSyncEvent,
 } from '@pact/contracts'
 import {
   conversationImageSchema,
@@ -42,6 +47,7 @@ import type { ConversationRepositoryHost } from './context.js'
 
 import * as forkFacts from '../conversation-fork.js'
 import {
+  agentEventJournal,
   agentRuns,
   anchoredComments,
   collaborationInputs,
@@ -54,6 +60,7 @@ import {
   conversationMessageImages,
   conversationMessages,
   conversationQueueOperations,
+  nativeAgentContexts,
   nativeRebuildOperations,
   sessionForkOperations,
   sessions,
@@ -690,6 +697,182 @@ export function markCutoffsDelivered(
   )
 }
 
+export function unseenWorkspaceStateEvents(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  agentId: RuntimeAgentId,
+  expectedBindingGeneration?: number,
+  options?: { coveredHandoffMessageIds?: readonly string[] },
+): WorkspaceStateSyncEvent[] {
+  const row = repo.sourceQueries.nativeContext().get({ sessionId, agentId })
+  if (
+    row &&
+    expectedBindingGeneration !== undefined &&
+    row.bindingGeneration !== expectedBindingGeneration
+  ) {
+    return []
+  }
+  let watermark = row?.workspaceSyncJournalSeq ?? -1
+  if (!row && options?.coveredHandoffMessageIds?.length) {
+    const handoffIds = [...new Set(options.coveredHandoffMessageIds)].slice(0, 256)
+    const coveredSeq = repo.database
+      .select({ value: max(agentEventJournal.sequence) })
+      .from(agentEventJournal)
+      .where(
+        and(
+          eq(agentEventJournal.sessionId, sessionId),
+          sql`${agentEventJournal.runId} IN (
+            SELECT DISTINCT run_id FROM ${conversationMessages}
+            WHERE ${conversationMessages.sessionId} = ${sessionId}
+              AND ${conversationMessages.runId} IS NOT NULL
+              AND ${inArray(conversationMessages.id, handoffIds)}
+          )`,
+        ),
+      )
+      .get()?.value
+    if (coveredSeq !== null && coveredSeq !== undefined && coveredSeq > watermark) {
+      watermark = coveredSeq
+    }
+  }
+  const rows = repo.database
+    .select({
+      sequence: agentEventJournal.sequence,
+      eventType: agentEventJournal.eventType,
+      payload: agentEventJournal.payload,
+      createdAt: agentEventJournal.createdAt,
+    })
+    .from(agentEventJournal)
+    .where(
+      and(
+        eq(agentEventJournal.sessionId, sessionId),
+        inArray(agentEventJournal.eventType, [
+          'workspace.checkpoint_restored',
+          'workspace.round_undone',
+        ]),
+        gt(agentEventJournal.sequence, watermark),
+        sql`CAST(json_extract(${agentEventJournal.payload}, '$.appliedFileCount') AS INTEGER) > 0`,
+      ),
+    )
+    .orderBy(desc(agentEventJournal.sequence))
+    .limit(WORKSPACE_STATE_SYNC_MAX_EVENTS * 2)
+    .all()
+
+  const events: WorkspaceStateSyncEvent[] = []
+  for (const entry of rows) {
+    if (events.length >= WORKSPACE_STATE_SYNC_MAX_EVENTS) break
+    let parsedPayload: unknown
+    try {
+      parsedPayload = JSON.parse(entry.payload)
+    } catch {
+      continue
+    }
+    if (!parsedPayload || typeof parsedPayload !== 'object' || Array.isArray(parsedPayload)) {
+      continue
+    }
+    const rawAppliedCount = Reflect.get(parsedPayload, 'appliedFileCount')
+    const appliedFileCount =
+      typeof rawAppliedCount === 'number' &&
+      Number.isInteger(rawAppliedCount) &&
+      rawAppliedCount > 0
+        ? rawAppliedCount
+        : 0
+    if (appliedFileCount <= 0) continue
+
+    const rawFilesField = Reflect.get(parsedPayload, 'files')
+    const rawFiles = Array.isArray(rawFilesField) ? rawFilesField : []
+    const files: Array<{ path: string; action: 'modify' | 'restore' | 'delete' | 'undo' }> = []
+    for (const item of rawFiles) {
+      if (files.length >= WORKSPACE_STATE_SYNC_MAX_FILES_PER_EVENT) break
+      const parsedFile = workspaceStateSyncFileSchema.safeParse(item)
+      if (parsedFile.success) files.push(parsedFile.data)
+    }
+    const rawTruncated = Reflect.get(parsedPayload, 'truncatedFileCount')
+    const truncatedFileCount =
+      typeof rawTruncated === 'number' && Number.isInteger(rawTruncated) && rawTruncated > 0
+        ? rawTruncated
+        : appliedFileCount > files.length
+          ? appliedFileCount - files.length
+          : undefined
+    const rawCheckpointId = Reflect.get(parsedPayload, 'checkpointId')
+    const rawChangeSetId = Reflect.get(parsedPayload, 'changeSetId')
+
+    const candidate = workspaceStateSyncEventSchema.safeParse({
+      sequence: entry.sequence,
+      kind:
+        entry.eventType === 'workspace.checkpoint_restored'
+          ? 'checkpoint_restored'
+          : 'round_undone',
+      createdAt: entry.createdAt,
+      ...(typeof rawCheckpointId === 'string' ? { checkpointId: rawCheckpointId } : {}),
+      ...(typeof rawChangeSetId === 'string' ? { changeSetId: rawChangeSetId } : {}),
+      appliedFileCount,
+      ...(truncatedFileCount !== undefined ? { truncatedFileCount } : {}),
+      files,
+    })
+    if (candidate.success) events.push(candidate.data)
+  }
+  return events.toReversed()
+}
+
+export function advanceWorkspaceSyncWatermark(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  agentId: RuntimeAgentId,
+  bindingGeneration: number,
+  throughSequence: number,
+): boolean {
+  if (!Number.isInteger(throughSequence) || throughSequence < 0) return false
+  const updated = repo.database
+    .update(nativeAgentContexts)
+    .set({
+      workspaceSyncJournalSeq: sql`max(${nativeAgentContexts.workspaceSyncJournalSeq}, ${throughSequence})`,
+    })
+    .where(
+      and(
+        eq(nativeAgentContexts.sessionId, sessionId),
+        eq(nativeAgentContexts.agentId, agentId),
+        eq(nativeAgentContexts.bindingGeneration, bindingGeneration),
+      ),
+    )
+    .run()
+  return updated.changes === 1
+}
+
+export function latestJournalSequence(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+): number | null {
+  const row = repo.database
+    .select({ value: max(agentEventJournal.sequence) })
+    .from(agentEventJournal)
+    .where(eq(agentEventJournal.sessionId, sessionId))
+    .get()
+  return row?.value ?? null
+}
+
+export function findCheckpointRestoreJournalSequence(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  checkpointId: string,
+  afterSequence: number | null,
+): number | undefined {
+  const row = repo.database
+    .select({ sequence: agentEventJournal.sequence })
+    .from(agentEventJournal)
+    .where(
+      and(
+        eq(agentEventJournal.sessionId, sessionId),
+        eq(agentEventJournal.eventType, 'workspace.checkpoint_restored'),
+        eq(agentEventJournal.runId, `checkpoint_restore:${checkpointId}`),
+        afterSequence !== null ? gt(agentEventJournal.sequence, afterSequence) : undefined,
+      ),
+    )
+    .orderBy(desc(agentEventJournal.sequence))
+    .limit(1)
+    .get()
+  return row?.sequence
+}
+
 export function sideChatAnchorCutoff(
   repo: ConversationRepositoryHost,
   sessionId: string,
@@ -1191,6 +1374,10 @@ export function commitFork(
   selection: forkFacts.ForkSelection,
   boundaries: Partial<Record<RuntimeAgentId, import('@pact/contracts').AgentNativeForkBoundary>>,
   fullConsent: RuntimeAgentId[],
+  options?: {
+    excludeJournalSequence?: number | undefined
+    restoreReceipt?: forkFacts.ForkCommitRestoreReceipt | undefined
+  },
 ) {
   return forkFacts.commitFork(
     repo.database,
@@ -1199,7 +1386,51 @@ export function commitFork(
     boundaries,
     fullConsent,
     (runId) => repo.collaborationTurnAuthorization(runId),
+    options,
   )
+}
+
+export function forkRestoreReceipt(
+  repo: ConversationRepositoryHost,
+  childSessionId: string,
+  operationId: string,
+): forkFacts.ForkCommitRestoreReceipt | undefined {
+  const row = repo.database
+    .select({ payload: agentEventJournal.payload })
+    .from(agentEventJournal)
+    .where(
+      and(
+        eq(agentEventJournal.sessionId, childSessionId),
+        eq(agentEventJournal.runId, operationId),
+        eq(agentEventJournal.eventType, 'session.fork.committed'),
+      ),
+    )
+    .orderBy(desc(agentEventJournal.sequence))
+    .limit(1)
+    .get()
+  if (!row) return undefined
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(row.payload)
+  } catch {
+    return undefined
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+  const receipt = Reflect.get(parsed, 'restoreReceipt')
+  if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) return undefined
+  const checkpointId = Reflect.get(receipt, 'checkpointId')
+  const appliedFileCount = Reflect.get(receipt, 'appliedFileCount')
+  const protectiveCheckpointId = Reflect.get(receipt, 'protectiveCheckpointId')
+  if (
+    typeof checkpointId !== 'string' ||
+    typeof appliedFileCount !== 'number' ||
+    !Number.isInteger(appliedFileCount) ||
+    appliedFileCount < 0 ||
+    (protectiveCheckpointId !== null && typeof protectiveCheckpointId !== 'string')
+  ) {
+    return undefined
+  }
+  return { checkpointId, appliedFileCount, protectiveCheckpointId }
 }
 
 export function forkOperation(repo: ConversationRepositoryHost, sessionId: string) {

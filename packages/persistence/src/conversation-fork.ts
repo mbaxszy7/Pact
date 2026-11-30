@@ -12,6 +12,7 @@ import {
   or,
   lte,
   max,
+  ne,
   sql,
   type SQL,
 } from 'drizzle-orm'
@@ -39,6 +40,9 @@ import {
   type AgentNativeForkBoundary,
   type AgentNativeForkWitness,
   type RuntimeAgentId,
+  type SessionCheckpointForkEligibility,
+  type SessionCheckpointKind,
+  type SessionCheckpointTargetAnchor,
   type SessionForkOperation,
   type SessionForkPrepared,
   type SessionSettings,
@@ -177,6 +181,7 @@ export function selectForkSource(
   messageId: string,
   settings: SessionSettings,
   expectedSettingsRevision: number,
+  options?: { excludeJournalSequence?: number | undefined },
 ): ForkSelection {
   return database.transaction(() => {
     const pair = orderedPairMembers(resolveActiveAgentPair(settings))
@@ -227,7 +232,14 @@ export function selectForkSource(
     const journalSequence = database
       .select({ value: max(agentEventJournal.sequence) })
       .from(agentEventJournal)
-      .where(eq(agentEventJournal.sessionId, sourceSessionId))
+      .where(
+        options?.excludeJournalSequence !== undefined
+          ? and(
+              eq(agentEventJournal.sessionId, sourceSessionId),
+              ne(agentEventJournal.sequence, options.excludeJournalSequence),
+            )
+          : eq(agentEventJournal.sessionId, sourceSessionId),
+      )
       .get()?.value
     const contexts = database
       .select({
@@ -324,6 +336,148 @@ export function selectForkSource(
   })
 }
 
+export function evaluateCheckpointRestoreContext(
+  database: PactDrizzleDatabase,
+  input: {
+    sessionId: string
+    checkpoint: { kind: SessionCheckpointKind; runId: string | null }
+    settings: SessionSettings
+    settingsRevision: number
+    sessionHasNativeWork: boolean
+  },
+): {
+  forkEligibility: SessionCheckpointForkEligibility
+  targetAnchor: SessionCheckpointTargetAnchor | null
+} {
+  const { sessionId, checkpoint, settings, settingsRevision, sessionHasNativeWork } = input
+  const reply =
+    checkpoint.kind === 'turn_settled' && checkpoint.runId
+      ? database
+          .select({
+            id: conversationMessages.id,
+            agentId: conversationMessages.agentId,
+            content: conversationMessages.content,
+            state: conversationMessages.state,
+            createdAt: conversationMessages.createdAt,
+            runId: conversationMessages.runId,
+            sourceMessageId: conversationMessages.sourceMessageId,
+          })
+          .from(conversationMessages)
+          .where(
+            and(
+              eq(conversationMessages.sessionId, sessionId),
+              eq(conversationMessages.runId, checkpoint.runId),
+              eq(conversationMessages.role, 'assistant'),
+              eq(conversationMessages.isVisible, true),
+            ),
+          )
+          .orderBy(desc(conversationMessages.sequence))
+          .limit(1)
+          .get()
+      : undefined
+
+  const targetAnchor: SessionCheckpointTargetAnchor | null =
+    reply && reply.agentId
+      ? {
+          agentId: reply.agentId,
+          createdAt: reply.createdAt,
+          preview: reply.content.replaceAll(/\s+/gu, ' ').trim().slice(0, 200),
+          messageId: reply.id,
+        }
+      : null
+
+  if (checkpoint.kind === 'task_baseline') {
+    return {
+      targetAnchor: null,
+      forkEligibility: {
+        eligible: false,
+        reason: 'The session baseline has no completed reply to fork from.',
+        targetMessageId: null,
+      },
+    }
+  }
+  if (checkpoint.kind === 'protective_restore') {
+    return {
+      targetAnchor: null,
+      forkEligibility: {
+        eligible: false,
+        reason: 'Safety snapshots restore workspace files only and cannot be forked.',
+        targetMessageId: null,
+      },
+    }
+  }
+  if (!checkpoint.runId || !reply) {
+    return {
+      targetAnchor,
+      forkEligibility: {
+        eligible: false,
+        reason: 'This checkpoint is not linked to a completed Agent reply.',
+        targetMessageId: null,
+      },
+    }
+  }
+  if (
+    reply.state !== 'complete' ||
+    isConversationBackgroundReport({
+      role: 'assistant',
+      runId: reply.runId,
+      sourceMessageId: reply.sourceMessageId,
+    })
+  ) {
+    return {
+      targetAnchor,
+      forkEligibility: {
+        eligible: false,
+        reason: 'Only a completed Agent reply can be forked.',
+        targetMessageId: reply.id,
+      },
+    }
+  }
+  if (sessionHasNativeWork || forkBlocksInput(database, sessionId)) {
+    return {
+      targetAnchor,
+      forkEligibility: {
+        eligible: false,
+        reason: 'Wait for active tasks in this session to finish before forking.',
+        targetMessageId: reply.id,
+      },
+    }
+  }
+  try {
+    const selection = selectForkSource(database, sessionId, reply.id, settings, settingsRevision)
+    const pair = selection.pair ?? orderedPairMembers(resolveActiveAgentPair(settings))
+    const fullAccessAgents = pair.filter(
+      (agentId) =>
+        (settings.permissionModes?.[agentId] ?? (agentId === 'codex' ? 'native' : 'ask')) ===
+        'full',
+    )
+    return {
+      targetAnchor,
+      forkEligibility: {
+        eligible: true,
+        reason: null,
+        targetMessageId: reply.id,
+        sourceRevision: selection.prepared.sourceRevision,
+        messageRevision: selection.prepared.messageRevision,
+        settingsRevision: selection.prepared.settingsRevision,
+        fullAccessAgents,
+      },
+    }
+  } catch (error) {
+    return {
+      targetAnchor,
+      forkEligibility: {
+        eligible: false,
+        reason:
+          error instanceof Error
+            ? error.message.slice(0, 512)
+            : 'This checkpoint cannot be forked right now.',
+        targetMessageId: reply.id,
+      },
+    }
+  }
+}
+
 export function forkResponse(
   database: PactDrizzleDatabase,
   runId: string,
@@ -374,6 +528,12 @@ function forkId(sessionId: string, kind: string, sourceId: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 }
 
+export interface ForkCommitRestoreReceipt {
+  checkpointId: string
+  appliedFileCount: number
+  protectiveCheckpointId: string | null
+}
+
 /** Commit Pact identity, independent frozen facts, consent and both intents before any native write. */
 export function commitFork(
   database: PactDrizzleDatabase,
@@ -382,6 +542,10 @@ export function commitFork(
   boundaries: Partial<Record<RuntimeAgentId, AgentNativeForkBoundary>>,
   fullConsent: RuntimeAgentId[],
   authorizationForRun?: (runId: string) => CollaborationTurnAuthorization | undefined,
+  options?: {
+    excludeJournalSequence?: number | undefined
+    restoreReceipt?: ForkCommitRestoreReceipt | undefined
+  },
 ): SessionForkOperation {
   const prior = database
     .select()
@@ -445,6 +609,7 @@ export function commitFork(
         prepared.messageId,
         prepared.settings,
         prepared.settingsRevision,
+        options,
       ).prepared.sourceRevision !== prepared.sourceRevision
     )
       throw new Error('Source history changed. Review the fork confirmation again.')
@@ -1307,6 +1472,7 @@ export function commitFork(
             row.sourceMessageId && messageSet.has(row.sourceMessageId)
               ? forkId(sessionId, 'message', row.sourceMessageId)
               : null,
+          workspaceRestoreJson: null,
           routePendingAgentId: null,
         })
         .run()
@@ -1525,6 +1691,7 @@ export function commitFork(
         sourceSequence: prepared.sequence,
         sourceRevision: prepared.sourceRevision,
         fullConsent,
+        ...(options?.restoreReceipt ? { restoreReceipt: options.restoreReceipt } : {}),
       }),
       createdAt: now,
     })

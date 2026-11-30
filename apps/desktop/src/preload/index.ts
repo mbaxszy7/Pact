@@ -593,6 +593,8 @@ const bridge: DesktopBridge = {
   previewSessionCheckpointRestore: (input) =>
     invoke(IPC_CHANNELS.sessionCheckpointRestorePreview, input),
   restoreSessionCheckpoint: (input) => invoke(IPC_CHANNELS.sessionCheckpointRestore, input),
+  restoreAndForkSessionCheckpoint: (input) =>
+    invoke(IPC_CHANNELS.sessionCheckpointRestoreAndFork, input),
   readSessionDiff: (input) => invoke(IPC_CHANNELS.sessionDiffRead, input),
   readSessionDiffFile: (input) => invoke(IPC_CHANNELS.sessionDiffFileRead, input),
   onConversationChanged,

@@ -934,4 +934,86 @@ describe('complete migration compatibility through PactDatabase.open', () => {
       upgraded.close()
     }
   })
+
+  it('upgrades a populated 0108 database cleanly to 0109 with workspace_sync_journal_seq=-1, workspace_restore_json=NULL, and partial sync index', async () => {
+    const { filePath } = await fixture()
+    historical(filePath, 109)
+    const now = '2026-11-29T00:00:00.000Z'
+    const projectId = randomUUID()
+    const sessionId = randomUUID()
+    const msgId = randomUUID()
+    const raw = new Database(filePath)
+    try {
+      raw.pragma('foreign_keys = ON')
+      raw.transaction(() => {
+        raw
+          .prepare(
+            'INSERT INTO projects (id, name, directory_path, kind, created_at) VALUES (?, ?, ?, ?, ?)',
+          )
+          .run(projectId, 'Sync', '/sync-project', 'git', now)
+        raw
+          .prepare(
+            "INSERT INTO sessions (id, project_id, title, status, settings_revision, created_at, updated_at) VALUES (?, ?, 'Sync', 'idle', 1, ?, ?)",
+          )
+          .run(sessionId, projectId, now, now)
+        raw
+          .prepare(
+            "INSERT INTO conversation_messages (id, session_id, role, content, state, sequence, created_at, updated_at) VALUES (?, ?, 'user', 'hello', 'complete', 0, ?, ?)",
+          )
+          .run(msgId, sessionId, now, now)
+        raw
+          .prepare(
+            "INSERT INTO native_agent_contexts (session_id, agent_id, native_session_id, binding_generation, continuation_state, state, updated_at) VALUES (?, 'claude', 'native-claude-1', 1, 'ready', 'active', ?)",
+          )
+          .run(sessionId, now)
+        raw
+          .prepare(
+            "INSERT INTO agent_event_journal (session_id, sequence, run_id, event_type, payload, created_at) VALUES (?, 0, 'checkpoint_restore:test', 'workspace.checkpoint_restored', ?, ?)",
+          )
+          .run(
+            sessionId,
+            JSON.stringify({
+              checkpointId: randomUUID(),
+              appliedFileCount: 1,
+              files: [{ path: 'src/app.ts', action: 'modify' }],
+            }),
+            now,
+          )
+      })()
+    } finally {
+      raw.close()
+    }
+
+    const upgraded = await PactDatabase.open({ filePath, migrationsFolder: folder })
+    try {
+      const ctxRow = upgraded.drizzle.get<{ workspace_sync_journal_seq: number }>(
+        `SELECT workspace_sync_journal_seq FROM native_agent_contexts WHERE session_id = '${sessionId}' AND agent_id = 'claude'`,
+      )
+      expect(ctxRow).toEqual({ workspace_sync_journal_seq: -1 })
+
+      const msgRow = upgraded.drizzle.get<{ workspace_restore_json: string | null }>(
+        `SELECT workspace_restore_json FROM conversation_messages WHERE id = '${msgId}'`,
+      )
+      expect(msgRow).toEqual({ workspace_restore_json: null })
+
+      // Partial index exists and SQLite uses it for unseenWorkspaceStateEvents lookup.
+      const plan = upgraded.drizzle.all<{ detail: string }>(
+        `EXPLAIN QUERY PLAN SELECT sequence, event_type, payload, created_at FROM agent_event_journal WHERE session_id = '${sessionId}' AND event_type IN ('workspace.checkpoint_restored', 'workspace.round_undone') AND sequence > -1 ORDER BY sequence DESC LIMIT 16`,
+      )
+      expect(plan.map((row) => row.detail).join('\n')).toContain(
+        'agent_event_journal_workspace_sync_idx',
+      )
+
+      // Existing journal event at sequence=0 is visible with default watermark=-1.
+      const unseen = upgraded.conversationRepository.unseenWorkspaceStateEvents(
+        sessionId,
+        'claude',
+        1,
+      )
+      expect(unseen).toHaveLength(1)
+      expect(unseen[0]?.sequence).toBe(0)
+    } finally {
+      upgraded.close()
+    }
+  })
 })

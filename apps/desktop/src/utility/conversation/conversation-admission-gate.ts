@@ -155,7 +155,7 @@ export class ConversationAdmissionGate {
     return this.core.nativeQuitPreparation?.sealed === true
   }
 
-  projectHasNativeWork(projectId: string): boolean {
+  projectHasNativeWork(projectId: string, ignoredForkOwner?: object): boolean {
     if (this.core.conversations.projectHasNativeWork(projectId)) return true
     const belongs = (sessionId: string): boolean =>
       this.core.sessions.find(sessionId)?.projectId === projectId
@@ -164,6 +164,12 @@ export class ConversationAdmissionGate {
       [...this.core.preparingContinuations.values()].some((entry) => belongs(entry.sessionId)) ||
       [...this.core.activeExecutions.values()].some((entry) => belongs(entry.run.sessionId)) ||
       [...this.core.nativeRebuilds.keys()].some(belongs) ||
+      [...this.core.forkPreparations.keys()].some(belongs) ||
+      [...this.core.nativeForks.values()].some(
+        (owner) =>
+          owner !== ignoredForkOwner &&
+          (belongs(owner.sourceSessionId) || (owner.sessionId ? belongs(owner.sessionId) : false)),
+      ) ||
       [...this.core.adapters.values()].some(
         (entry) => belongs(entry.sessionId) && entry.adapter.hasActiveBackgroundWork?.(),
       )

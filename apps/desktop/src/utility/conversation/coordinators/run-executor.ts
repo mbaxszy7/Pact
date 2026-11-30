@@ -621,18 +621,37 @@ export class RunExecutor {
 
     const generation = randomUUID()
     let cutoffsMarked = false
+    let workspaceSyncMarked = false
+    let dispatchAcceptedOrEnded = false
     let injectedCutoffIds: string[] = []
-    const markInjectedCutoffs = (): void => {
-      if (cutoffsMarked || !injectedCutoffIds.length) return
+    let workspaceSyncThroughSeq = -1
+    const markInjectedCutoffs = (options?: { onlyIfAccepted?: boolean }): void => {
+      if (!options?.onlyIfAccepted) {
+        dispatchAcceptedOrEnded = true
+      } else if (!dispatchAcceptedOrEnded) {
+        const phase = this.core.conversations.findRun(run.id)?.dispatchPhase
+        if (phase !== 'accepted' && phase !== 'ended') return
+        dispatchAcceptedOrEnded = true
+      }
       const currentBindingGen =
         this.core.conversations.findRun(run.id)?.bindingGeneration ?? run.bindingGeneration ?? 1
-      const marked = this.core.conversations.markCutoffsDelivered(
-        run.sessionId,
-        run.agentId,
-        currentBindingGen,
-        injectedCutoffIds,
-      )
-      if (marked.length > 0) cutoffsMarked = true
+      if (!cutoffsMarked && injectedCutoffIds.length > 0) {
+        const marked = this.core.conversations.markCutoffsDelivered(
+          run.sessionId,
+          run.agentId,
+          currentBindingGen,
+          injectedCutoffIds,
+        )
+        if (marked.length > 0) cutoffsMarked = true
+      }
+      if (!workspaceSyncMarked && workspaceSyncThroughSeq >= 0) {
+        workspaceSyncMarked = this.core.conversations.advanceWorkspaceSyncWatermark(
+          run.sessionId,
+          run.agentId,
+          currentBindingGen,
+          workspaceSyncThroughSeq,
+        )
+      }
     }
 
     const ownsCurrentNativeRun = (): boolean =>
@@ -895,8 +914,18 @@ export class RunExecutor {
           runId: run.id,
           batchId: promptEnvelope.inputBatchRef?.id,
         })
+        this.core.contextBroker.attachWorkspaceStateEvents(
+          promptEnvelope,
+          run.sessionId,
+          run.agentId,
+          run.bindingGeneration ?? 1,
+        )
         this.core.contextBroker.attachPlanSummary(promptEnvelope, run.sessionId, run.id)
       }
+      workspaceSyncThroughSeq = Math.max(
+        -1,
+        ...(promptEnvelope.workspaceStateEvents ?? []).map((entry) => entry.sequence),
+      )
       const runSession = this.core.sessions.find(run.sessionId)
       const authorizedCutoffIds = this.core.sendAndSteer.authorizedCutoffsForEnvelope(
         run,

@@ -2,6 +2,8 @@ import {
   WORKSPACE_OPERATION_TIMEOUT_MS,
   type ConversationPatch,
   type RpcResult,
+  type SessionCheckpointRestoreAndForkInput,
+  type SessionCheckpointRestoreAndForkResult,
   type SessionCheckpointRestoreInput,
   type SessionCheckpointRestorePreview,
   type SessionCheckpointRestorePreviewInput,
@@ -23,6 +25,7 @@ import type { UtilityRequestPayload, UtilityTransportResult } from './client'
 
 const WORKSPACE_IPC_READ_TIMEOUT_MS = WORKSPACE_OPERATION_TIMEOUT_MS + 5_000
 const WORKSPACE_IPC_RESTORE_TIMEOUT_MS = WORKSPACE_OPERATION_TIMEOUT_MS + 10_000
+const WORKSPACE_IPC_RESTORE_AND_FORK_TIMEOUT_MS = WORKSPACE_OPERATION_TIMEOUT_MS + 45_000
 
 type UtilityRequester = (
   request: UtilityRequestPayload,
@@ -45,6 +48,9 @@ export interface WorkspaceChangesUtilityClientMethods {
   restoreSessionCheckpoint?(
     input: SessionCheckpointRestoreInput,
   ): Promise<RpcResult<SessionCheckpointRestoreResult>>
+  restoreAndForkSessionCheckpoint?(
+    input: SessionCheckpointRestoreAndForkInput,
+  ): Promise<RpcResult<SessionCheckpointRestoreAndForkResult>>
   readSessionDiff?(input: SessionDiffReadInput): Promise<RpcResult<SessionDiffPage>>
   readSessionDiffFile?(
     input: SessionDiffFileReadInput,
@@ -134,6 +140,31 @@ export async function forwardRestoreSessionCheckpoint(
   return result.response.type === 'session-checkpoints.restore.response'
     ? result.response.result
     : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected checkpoint restore response.' } }
+}
+
+export async function forwardRestoreAndForkSessionCheckpoint(
+  request: UtilityRequester,
+  input: SessionCheckpointRestoreAndForkInput,
+): Promise<RpcResult<SessionCheckpointRestoreAndForkResult>> {
+  const result = await request(
+    { type: 'session-checkpoints.restore-and-fork.request', input },
+    'session-checkpoints.restore-and-fork.response',
+    WORKSPACE_IPC_RESTORE_AND_FORK_TIMEOUT_MS,
+  )
+  if (result.kind === 'not-sent') return { ok: false, error: result.error }
+  if (result.kind === 'unknown-delivery') {
+    return {
+      ok: false,
+      error: {
+        code: 'UNCERTAIN',
+        message:
+          'Restore and fork timed out or disconnected before confirmation. Inspect your workspace files and sidebar before retrying.',
+      },
+    }
+  }
+  return result.response.type === 'session-checkpoints.restore-and-fork.response'
+    ? result.response.result
+    : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected restore-and-fork response.' } }
 }
 
 export async function forwardReadSessionDiff(

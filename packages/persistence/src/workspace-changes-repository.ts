@@ -8,6 +8,7 @@ import {
   WORKSPACE_CHANGE_FILES,
   WORKSPACE_CHANGE_PAGE_FILES,
   WORKSPACE_CHANGES_PAGE_BYTES,
+  WORKSPACE_STATE_SYNC_MAX_FILES_PER_EVENT,
   checkpointRefNameSchema,
   gitOidSchema,
   sessionCheckpointSchema,
@@ -925,6 +926,7 @@ export class WorkspaceChangesRepository {
     checkpointId: string
     protectiveCheckpointId: string | null
     appliedFileCount: number
+    appliedFiles?: ReadonlyArray<{ path: string; action: 'modify' | 'restore' | 'delete' }>
     targetTreeOid: string
     liveTreeOidBefore: string
     resolveRootRecovery?: {
@@ -933,6 +935,9 @@ export class WorkspaceChangesRepository {
       rootInode?: string | null
       clearOrphanedApplying?: boolean
     }
+    onCommittedInTransaction?: (
+      transaction: Parameters<Parameters<PactDrizzleDatabase['transaction']>[0]>[0],
+    ) => void
   }): WorkspaceChangeSet[] {
     if (input.opId) {
       if (input.appliedFileCount < 0) throw new Error('Invalid appliedFileCount.')
@@ -943,6 +948,12 @@ export class WorkspaceChangesRepository {
     }
     const now = new Date().toISOString()
     const updatedSetIds: string[] = []
+    const boundedFiles = (input.appliedFiles ?? [])
+      .slice(0, WORKSPACE_STATE_SYNC_MAX_FILES_PER_EVENT)
+      .map((entry) => ({ path: entry.path, action: entry.action }))
+    const totalSummaryFiles = Math.max(input.appliedFileCount, input.appliedFiles?.length ?? 0)
+    const truncatedFileCount =
+      totalSummaryFiles > boundedFiles.length ? totalSummaryFiles - boundedFiles.length : undefined
     this.database.transaction((transaction) => {
       if (input.opId) {
         const status = this.consumeApplyingRestoreOp(transaction, input.opId, {
@@ -962,6 +973,8 @@ export class WorkspaceChangesRepository {
           checkpointId: input.checkpointId,
           protectiveCheckpointId: input.protectiveCheckpointId,
           appliedFileCount: input.appliedFileCount,
+          ...(boundedFiles.length > 0 ? { files: boundedFiles } : {}),
+          ...(truncatedFileCount !== undefined ? { truncatedFileCount } : {}),
           targetTreeOid: input.targetTreeOid,
           liveTreeOidBefore: input.liveTreeOidBefore,
           nativeContextPolicy: 'workspace_files_only',
@@ -981,6 +994,9 @@ export class WorkspaceChangesRepository {
             },
           ),
         )
+      }
+      if (input.appliedFileCount > 0) {
+        input.onCommittedInTransaction?.(transaction)
       }
     })
     return updatedSetIds.map((id) => this.summary(id))
@@ -1317,6 +1333,7 @@ export class WorkspaceChangesRepository {
     changeSetId: string,
     targetPaths: string[] | 'all',
     opId?: string,
+    appliedPaths?: readonly string[],
   ): WorkspaceChangeSet {
     this.database.transaction((transaction) => {
       const current = this.require(changeSetId)
@@ -1366,6 +1383,29 @@ export class WorkspaceChangesRepository {
         undoUnavailableReason: nextState === 'undone' ? null : current.undoUnavailableReason,
         finalizedAt: current.finalizedAt ?? now,
       })
+      if (appliedPaths && appliedPaths.length > 0) {
+        const uniquePaths = [...new Set(appliedPaths)]
+        const boundedFiles = uniquePaths
+          .slice(0, WORKSPACE_STATE_SYNC_MAX_FILES_PER_EVENT)
+          .map((path) => ({ path, action: 'undo' as const }))
+        const truncatedFileCount =
+          uniquePaths.length > boundedFiles.length
+            ? uniquePaths.length - boundedFiles.length
+            : undefined
+        appendAgentEvent(transaction, {
+          sessionId: current.sessionId,
+          runId: `round_undo:${changeSetId}`,
+          eventType: 'workspace.round_undone',
+          payload: JSON.stringify({
+            ...(opId ? { opId } : {}),
+            changeSetId,
+            appliedFileCount: uniquePaths.length,
+            files: boundedFiles,
+            ...(truncatedFileCount !== undefined ? { truncatedFileCount } : {}),
+          }),
+          createdAt: now,
+        })
+      }
     })
     return this.summary(changeSetId)
   }
