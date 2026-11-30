@@ -8,9 +8,13 @@ import type {
   Project,
   RpcResult,
   SessionCatalogChange,
+  SessionCreateWorktreeInput,
   SessionSettingsEditorState,
   SessionPermissionSaveInput,
   SessionSpeedSaveInput,
+  SessionWorktreeArchiveDisposition,
+  SessionWorktreeBindInput,
+  SessionWorktreeMutationResult,
   SessionGroupPage,
   SessionGroupPageInput,
   SessionGroupDetail,
@@ -42,6 +46,7 @@ import {
   UNGROUPED,
   type SessionCatalogCache,
 } from './session-catalog-cache'
+import { formatWorktreeEnvSkipNotice } from './worktree-ui-helpers'
 
 const MAX_CATALOG_PROJECTS = 1_000
 const INITIAL_CATALOG_BATCH_ITEMS = 20
@@ -134,10 +139,24 @@ export interface SessionWorkspaceFlow {
     projectId: string,
     settings: DefaultSessionSettings,
     groupId?: string,
+    worktree?: SessionCreateWorktreeInput,
+    onWorktreeNotice?: (message: string) => void,
   ): Promise<CollaborationSession | undefined>
   rename(sessionId: string, title: string): Promise<boolean>
-  archive(sessionId: string, operationId?: string): Promise<boolean>
+  archive(
+    sessionId: string,
+    operationId?: string,
+    worktreeDisposition?: SessionWorktreeArchiveDisposition,
+  ): Promise<boolean>
   restore(sessionId: string): Promise<CollaborationSession | undefined>
+  bindWorktree(
+    input: SessionWorktreeBindInput,
+    onError?: (message: string) => void,
+  ): Promise<SessionWorktreeMutationResult | undefined>
+  recreateWorktree(
+    sessionId: string,
+    onError?: (message: string) => void,
+  ): Promise<SessionWorktreeMutationResult | undefined>
   setSidebarHidden(sessionId: string, hidden: boolean): Promise<CollaborationSession>
   loadSettings(sessionId: string): Promise<SessionSettingsEditorState | undefined>
   saveSettings(
@@ -523,6 +542,8 @@ export function useSessionWorkspace(
     projectId: string,
     settings: DefaultSessionSettings,
     groupId?: string,
+    worktree?: SessionCreateWorktreeInput,
+    onWorktreeNotice?: (message: string) => void,
   ): Promise<CollaborationSession | undefined> => {
     if (writePending.current) return undefined
     writePending.current = true
@@ -541,6 +562,7 @@ export function useSessionWorkspace(
         settings,
         groupId,
         expectedGroupRevision,
+        ...(worktree ? { worktree } : {}),
       })
       let change: SessionCatalogChange
       if (result.ok) change = result.value
@@ -568,6 +590,10 @@ export function useSessionWorkspace(
         }
       }
       acceptSessionCatalogChange(queryClient, change)
+      if (change.session.worktree && worktree?.mode === 'new' && onWorktreeNotice) {
+        const notice = formatWorktreeEnvSkipNotice(change.skippedEnvSymlinks)
+        if (notice) onWorktreeNotice(notice)
+      }
       return change.session
     } catch (error) {
       setActionError(error instanceof Error ? error.message : 'Session could not be created.')
@@ -800,17 +826,25 @@ export function useSessionWorkspace(
     }
   }
 
-  const archive = async (sessionId: string, operationId?: string): Promise<boolean> => {
+  const archive = async (
+    sessionId: string,
+    operationId?: string,
+    worktreeDisposition?: SessionWorktreeArchiveDisposition,
+  ): Promise<boolean> => {
     if (archivingSessionId) return false
     setArchivingSessionId(sessionId)
     setActionError(undefined)
     try {
-      let result = await window.pact.archiveSession(sessionId, operationId)
+      let result = await (worktreeDisposition
+        ? window.pact.archiveSession(sessionId, operationId, worktreeDisposition)
+        : window.pact.archiveSession(sessionId, operationId))
       if (!result.ok && result.error.code === 'UNCERTAIN' && operationId) {
         const receipt = await window.pact.readWorkspaceArchive({ operationId })
         // Only a durable success permits the same-nonce catalog read, never another Stop.
         if (receipt.ok && receipt.value.state === 'archived')
-          result = await window.pact.archiveSession(sessionId, operationId)
+          result = await (worktreeDisposition
+            ? window.pact.archiveSession(sessionId, operationId, worktreeDisposition)
+            : window.pact.archiveSession(sessionId, operationId))
       }
       const change = unwrapRpcResult(result)
       acceptSessionCatalogChange(queryClient, change)
@@ -821,6 +855,44 @@ export function useSessionWorkspace(
       return false
     } finally {
       setArchivingSessionId(undefined)
+    }
+  }
+
+  const bindWorktree = async (
+    input: SessionWorktreeBindInput,
+    onError?: (message: string) => void,
+  ): Promise<SessionWorktreeMutationResult | undefined> => {
+    if (typeof window.pact?.bindSessionWorktree !== 'function') return undefined
+    setActionError(undefined)
+    try {
+      const result = unwrapRpcResult(await window.pact.bindSessionWorktree(input))
+      acceptSessionCatalogChange(queryClient, result.change)
+      return result
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : 'Couldn’t update the Session workspace.'
+      setActionError(message)
+      onError?.(message)
+      return undefined
+    }
+  }
+
+  const recreateWorktree = async (
+    sessionId: string,
+    onError?: (message: string) => void,
+  ): Promise<SessionWorktreeMutationResult | undefined> => {
+    if (typeof window.pact?.recreateSessionWorktree !== 'function') return undefined
+    setActionError(undefined)
+    try {
+      const result = unwrapRpcResult(await window.pact.recreateSessionWorktree({ sessionId }))
+      acceptSessionCatalogChange(queryClient, result.change)
+      return result
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : 'Couldn’t recreate the missing worktree.'
+      setActionError(message)
+      onError?.(message)
+      return undefined
     }
   }
 
@@ -1039,6 +1111,8 @@ export function useSessionWorkspace(
     rename,
     archive,
     restore,
+    bindWorktree,
+    recreateWorktree,
     setSidebarHidden,
     loadSettings,
     saveSettings,

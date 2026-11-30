@@ -33,6 +33,7 @@ import {
 } from './runtime-preparation-repository.js'
 import { schema } from './schema/index.js'
 import { SessionRepository } from './session-repository.js'
+import { SessionWorktreeRepository } from './session-worktree-repository.js'
 import { WorkspaceChangesRepository } from './workspace-changes-repository.js'
 
 export interface PactDatabaseOpenOptions {
@@ -140,6 +141,7 @@ export class PactDatabase {
   readonly defaultSessionSettingsRepository: DefaultSessionSettingsRepository
   readonly projectCatalogRepository: ProjectCatalogRepository
   readonly sessionRepository: SessionRepository
+  readonly sessionWorktreeRepository: SessionWorktreeRepository
   readonly runtimePreparationRepository: RuntimePreparationRepository
   readonly workspaceChangesRepository: WorkspaceChangesRepository
 
@@ -160,6 +162,7 @@ export class PactDatabase {
     this.defaultSessionSettingsRepository = new DefaultSessionSettingsRepository(drizzle)
     this.projectCatalogRepository = new ProjectCatalogRepository(drizzle)
     this.sessionRepository = new SessionRepository(drizzle)
+    this.sessionWorktreeRepository = new SessionWorktreeRepository(drizzle)
     this.runtimePreparationRepository = new DrizzleRuntimePreparationRepository(drizzle)
     this.workspaceChangesRepository = new WorkspaceChangesRepository(drizzle)
   }

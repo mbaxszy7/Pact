@@ -26,6 +26,7 @@ import type {
   SessionPermissionSaveInput,
   SessionSpeedSaveInput,
   SessionCatalogChange,
+  SessionCreateWorktreeInput,
   ProjectNameChange,
   RpcResult,
   SchedulingState,
@@ -208,7 +209,13 @@ interface WorkspaceViewProps {
   onBackToApp: () => void
   onStartSession: (projectId: string, groupId?: string) => void
   onCancelSessionCreation: () => void
-  onCreateSession: (projectId: string, settings: DefaultSessionSettings) => void
+  onCreateSession: (
+    projectId: string,
+    settings: DefaultSessionSettings,
+    worktree?: SessionCreateWorktreeInput,
+  ) => void
+  onBindSessionWorktree?: (sessionId: string, target: SessionCreateWorktreeInput) => Promise<void>
+  onRecreateSessionWorktree?: (sessionId: string) => Promise<void>
   onSelectSession: (sessionId: string) => void
   onOpenSessionSettings: (sessionId: string) => void
   onSessionSettingsOpenChange: (open: boolean) => void
@@ -653,8 +660,11 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
       terminalRestoreFocusRef.current =
         document.activeElement instanceof HTMLElement ? document.activeElement : null
     }
-    void workspaceTerminals.toggleProjectTerminal(activeTerminalProjectId)
-  }, [activeTerminalProjectId, workspaceTerminals])
+    void workspaceTerminals.toggleProjectTerminal(activeTerminalProjectId, {
+      sessionId:
+        selectedSession?.projectId === activeTerminalProjectId ? selectedSession.id : undefined,
+    })
+  }, [activeTerminalProjectId, selectedSession, workspaceTerminals])
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent): void => {
@@ -1355,7 +1365,21 @@ function WorkspaceContentWithTerminals({
             onSelectTab={(terminalId) =>
               workspaceTerminals.selectTerminalTab(projectId, terminalId)
             }
-            onCreateTab={() => void workspaceTerminals.createTab(projectId)}
+            activeWorktreeBranch={
+              isCurrentProject && selectedSession?.projectId === projectId
+                ? selectedSession.worktree?.branchName
+                : undefined
+            }
+            onCreateTab={() =>
+              void workspaceTerminals.createTab(projectId, {
+                sessionId:
+                  selectedSession?.projectId === projectId ? selectedSession.id : undefined,
+                target: 'session_workspace',
+              })
+            }
+            onCreateMainTab={() =>
+              void workspaceTerminals.createTab(projectId, { target: 'main_directory' })
+            }
             onRequestCloseTab={(terminalId) =>
               void workspaceTerminals.requestCloseTab(projectId, terminalId)
             }
@@ -1431,7 +1455,13 @@ function WorkspaceContent({
         error={props.sessionError}
         onCancel={props.onCancelSessionCreation}
         onRetry={() => props.onStartSession(creatingProject.id, props.creatingGroupId)}
-        onCreate={(settings) => props.onCreateSession(creatingProject.id, settings)}
+        onCreate={(settings, worktree) =>
+          props.onCreateSession(creatingProject.id, settings, worktree)
+        }
+        onJumpToSession={(sessionId) => {
+          props.onCancelSessionCreation()
+          props.onSelectSession(sessionId)
+        }}
         onOpenAppDefaults={() => props.onOpenSettings('session-defaults')}
       />
     )
@@ -1541,6 +1571,13 @@ function WorkspaceContent({
               onOpenProjectFile={props.onOpenProjectFile}
               onOpenComment={props.onOpenComment}
               onNotice={props.onNotice}
+              projectName={
+                props.projects.find((item) => item.id === selectedSession.projectId)?.name
+              }
+              onBindWorktree={props.onBindSessionWorktree}
+              onRecreateWorktree={props.onRecreateSessionWorktree}
+              onArchiveSession={props.onArchiveSession}
+              onJumpToSession={props.onSelectSession}
               messageNavigation={props.messageNavigation}
             />
           </ConversationErrorBoundary>

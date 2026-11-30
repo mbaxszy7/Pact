@@ -15,8 +15,12 @@ import type {
 } from '@pact/contracts'
 
 import { projectContextSchema, projectNameChangeSchema } from '@pact/contracts'
-import { ProjectCatalogRepository } from '@pact/persistence'
+import { ProjectCatalogRepository, type SessionRepository } from '@pact/persistence'
 
+import {
+  defaultResolveSessionWorkspaceRoot,
+  type SessionWorkspaceRootResolver,
+} from '../session-workspace/session-workspace-root'
 import { workspaceGit } from '../workspace-changes/workspace-git'
 
 class ProjectDirectoryError extends Error {}
@@ -24,17 +28,22 @@ class ProjectDirectoryError extends Error {}
 export class ProjectCatalog {
   private contextRead:
     | {
-        projectId: string
+        key: string
         controller: AbortController
         promise: Promise<RpcResult<ProjectContext>>
       }
     | undefined
   private disposed = false
 
-  constructor(private readonly repository: ProjectCatalogRepository) {}
+  constructor(
+    private readonly repository: ProjectCatalogRepository,
+    private readonly sessions?: SessionRepository,
+    private readonly resolveSessionWorkspaceRoot: SessionWorkspaceRootResolver = defaultResolveSessionWorkspaceRoot,
+  ) {}
 
   readContext(input: ProjectContextInput): Promise<RpcResult<ProjectContext>> {
-    if (this.disposed || (this.contextRead && this.contextRead.projectId !== input.projectId))
+    const key = `${input.projectId}:${input.sessionId ?? ''}`
+    if (this.disposed || (this.contextRead && this.contextRead.key !== key))
       return Promise.resolve({
         ok: false,
         error: { code: 'RUNTIME_UNAVAILABLE', message: 'Project context is busy. Try again.' },
@@ -42,11 +51,15 @@ export class ProjectCatalog {
     if (this.contextRead) return this.contextRead.promise
     const controller = new AbortController()
     const deadline = setTimeout(() => controller.abort(), 2_000)
-    const promise = this.inspectContext(input.projectId, controller.signal).finally(() => {
+    const promise = this.inspectContext(
+      input.projectId,
+      input.sessionId,
+      controller.signal,
+    ).finally(() => {
       clearTimeout(deadline)
       this.contextRead = undefined
     })
-    this.contextRead = { projectId: input.projectId, controller, promise }
+    this.contextRead = { key, controller, promise }
     return promise
   }
 
@@ -57,6 +70,7 @@ export class ProjectCatalog {
 
   private async inspectContext(
     projectId: string,
+    sessionId: string | undefined,
     signal: AbortSignal,
   ): Promise<RpcResult<ProjectContext>> {
     try {
@@ -66,8 +80,16 @@ export class ProjectCatalog {
           ok: false,
           error: { code: 'VALIDATION', message: 'This project is no longer available.' },
         }
-      const directoryPath = await realpath(project.directoryPath)
-      if (directoryPath !== project.directoryPath || !(await stat(directoryPath)).isDirectory())
+      let targetDirectory = project.directoryPath
+      if (sessionId && this.sessions) {
+        const session = this.sessions.find(sessionId)
+        if (session && session.projectId === project.id) {
+          const resolved = this.resolveSessionWorkspaceRoot(session, project)
+          targetDirectory = resolved.effectiveCwd
+        }
+      }
+      const directoryPath = await realpath(targetDirectory)
+      if (directoryPath !== targetDirectory || !(await stat(directoryPath)).isDirectory())
         throw new Error('Project directory changed.')
       signal.throwIfAborted()
       let git: ProjectContext['git'] = { state: 'none' }

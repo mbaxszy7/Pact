@@ -304,4 +304,7 @@ export interface ConversationTerminalCoordinator {
   listBlockingProjectSummaries(projectId: string): TerminalQuitSummaryRow[]
   acquireProjectArchiveLock(projectId: string): () => void
   releaseIdleProjectTerminals(projectId: string): Promise<void>
+  listBlockingWorktreeSummaries?(worktreeId: string): TerminalQuitSummaryRow[]
+  acquireWorktreeArchiveLock?(worktreeId: string): () => void
+  closeWorktreeTerminals?(worktreeId: string): Promise<{ closedAll: boolean }>
 }

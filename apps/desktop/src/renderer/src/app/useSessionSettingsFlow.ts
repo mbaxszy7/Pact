@@ -8,6 +8,7 @@ import type {
   ProjectCatalogState,
   RuntimeAgentId,
   RuntimePreparation,
+  SessionCreateWorktreeInput,
   SessionSettingsEditorState,
 } from '@pact/contracts'
 
@@ -149,7 +150,11 @@ export interface SessionSettingsFlow {
   setSessionSettingsOpen: React.Dispatch<React.SetStateAction<boolean>>
   startSessionCreation: (projectId: string, groupId?: string) => Promise<void>
   cancelSessionCreation: () => void
-  createSession: (projectId: string, nextSettings: DefaultSessionSettings) => Promise<void>
+  createSession: (
+    projectId: string,
+    nextSettings: DefaultSessionSettings,
+    worktree?: SessionCreateWorktreeInput,
+  ) => Promise<void>
   openSessionSettings: (sessionId: string) => Promise<void>
   saveSessionSettings: (sessionId: string, nextSettings: DefaultSessionSettings) => Promise<void>
   clearCreationState: () => void
@@ -168,6 +173,7 @@ export function useSessionSettingsFlow({
   setNativeAttentionOpen,
   onPrepareCreation,
   onPrepareSessionSettings,
+  onNotice,
 }: {
   sessionWorkspace: SessionWorkspaceFlow
   userSelectionEpochRef: React.RefObject<number>
@@ -180,6 +186,7 @@ export function useSessionSettingsFlow({
   setNativeAttentionOpen: React.Dispatch<React.SetStateAction<boolean>>
   onPrepareCreation: () => void
   onPrepareSessionSettings: () => void
+  onNotice?: (message: string) => void
 }): SessionSettingsFlow {
   const queryClient = useQueryClient()
   const [creatingProjectId, setCreatingProjectId] = useState<string | undefined>()
@@ -237,10 +244,17 @@ export function useSessionSettingsFlow({
   const createSession = async (
     projectId: string,
     nextSettings: DefaultSessionSettings,
+    worktree?: SessionCreateWorktreeInput,
   ): Promise<void> => {
     const selectionEpoch = beginUserSelection()
     const openingId = crypto.randomUUID()
-    const created = await sessionWorkspace.create(projectId, nextSettings, creatingGroupId)
+    const created = await sessionWorkspace.create(
+      projectId,
+      nextSettings,
+      creatingGroupId,
+      worktree,
+      onNotice,
+    )
     if (!created || created.status === 'archived') return
     const currentProjects = queryClient.getQueryData<ProjectCatalogState>(
       projectCatalogQueryKeys.catalog,

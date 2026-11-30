@@ -14,6 +14,7 @@ import { isSessionLive } from './live-predicates.js'
 import {
   projects,
   sessions,
+  sessionWorktrees,
   collaborationInputs,
   workspaceArchiveOperations as operations,
 } from './schema/index.js'
@@ -339,11 +340,22 @@ export class WorkspaceArchiveRepository {
     if (!row) return undefined
     if (Buffer.byteLength(row.previewJson) + Buffer.byteLength(row.resultsJson) > 32 * 1024)
       throw new Error('The archive receipt exceeds its read budget.')
+    let worktreeRemoved = false
+    if (row.state === 'archived' && row.sessionId) {
+      const bound = this.database
+        .select({ status: sessionWorktrees.status })
+        .from(sessions)
+        .innerJoin(sessionWorktrees, eq(sessions.worktreeId, sessionWorktrees.id))
+        .where(eq(sessions.id, row.sessionId))
+        .get()
+      worktreeRemoved = bound?.status === 'removed'
+    }
     return workspaceArchiveReceiptSchema.parse({
       preview: JSON.parse(row.previewJson),
       state: row.state,
       tasks: JSON.parse(row.resultsJson),
       ...(row.message ? { message: row.message } : {}),
+      ...(worktreeRemoved ? { worktreeRemoved: true } : {}),
     })
   }
 

@@ -172,14 +172,7 @@ import { RelayCredentialCrypto } from '../modules/settings/relay-credential-cryp
 import { AgyStorageOperations } from './agy-storage-operations'
 import { DirectoryFileOperations } from './directory-file-operations'
 import {
-  forwardListSessionCheckpoints,
-  forwardPreviewSessionCheckpointRestore,
-  forwardReadSessionDiff,
-  forwardReadSessionDiffFile,
-  forwardReadWorkspaceChangeFile,
-  forwardReadWorkspaceChanges,
-  forwardRestoreAndForkSessionCheckpoint,
-  forwardRestoreSessionCheckpoint,
+  createWorkspaceChangesClientMethods,
   type WorkspaceChangesUtilityClientMethods,
 } from './workspace-changes-client'
 
@@ -1817,7 +1810,7 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
     const result = await this.request(
       { type: 'session.archive.request', input },
       'session-catalog.response',
-      20_000,
+      input.worktreeDisposition === 'remove' ? 45_000 : 20_000,
     )
     if (result.kind === 'unknown-delivery')
       return {
@@ -2460,46 +2453,42 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
     )
   }
 
+  private readonly workspaceMethods = createWorkspaceChangesClientMethods(
+    (r, t, ms) => this.request(r, t, ms),
+    (res) => ElectronUtilityProcessClient.toConversationPatchResult(res),
+    WORKSPACE_UNDO_TIMEOUT_MS,
+  )
   readWorkspaceChanges: WorkspaceChangesUtilityClientMethods['readWorkspaceChanges'] = (input) =>
-    forwardReadWorkspaceChanges((r, t, ms) => this.request(r, t, ms), input)
-
-  readWorkspaceChangeFile: WorkspaceChangesUtilityClientMethods['readWorkspaceChangeFile'] = (
-    input,
-  ) => forwardReadWorkspaceChangeFile((r, t, ms) => this.request(r, t, ms), input)
-
-  undoWorkspaceChanges: WorkspaceChangesUtilityClientMethods['undoWorkspaceChanges'] = async (
-    input,
-  ) =>
-    ElectronUtilityProcessClient.toConversationPatchResult(
-      await this.request(
-        { type: 'workspace-changes.undo.request', input },
-        'conversation.patch.response',
-        WORKSPACE_UNDO_TIMEOUT_MS,
-      ),
-    )
-
+    this.workspaceMethods.readWorkspaceChanges(input)
+  readWorkspaceChangeFile: WorkspaceChangesUtilityClientMethods['readWorkspaceChangeFile'] = (i) =>
+    this.workspaceMethods.readWorkspaceChangeFile(i)
+  undoWorkspaceChanges: WorkspaceChangesUtilityClientMethods['undoWorkspaceChanges'] = (input) =>
+    this.workspaceMethods.undoWorkspaceChanges(input)
   listSessionCheckpoints: NonNullable<
     WorkspaceChangesUtilityClientMethods['listSessionCheckpoints']
-  > = (input) => forwardListSessionCheckpoints((r, t, ms) => this.request(r, t, ms), input)
-
+  > = (i) => this.workspaceMethods.listSessionCheckpoints(i)
   previewSessionCheckpointRestore: NonNullable<
     WorkspaceChangesUtilityClientMethods['previewSessionCheckpointRestore']
-  > = (input) => forwardPreviewSessionCheckpointRestore((r, t, ms) => this.request(r, t, ms), input)
-
+  > = (i) => this.workspaceMethods.previewSessionCheckpointRestore(i)
   restoreSessionCheckpoint: NonNullable<
     WorkspaceChangesUtilityClientMethods['restoreSessionCheckpoint']
-  > = (input) => forwardRestoreSessionCheckpoint((r, t, ms) => this.request(r, t, ms), input)
-
+  > = (i) => this.workspaceMethods.restoreSessionCheckpoint(i)
   restoreAndForkSessionCheckpoint: NonNullable<
     WorkspaceChangesUtilityClientMethods['restoreAndForkSessionCheckpoint']
-  > = (input) => forwardRestoreAndForkSessionCheckpoint((r, t, ms) => this.request(r, t, ms), input)
-
-  readSessionDiff: NonNullable<WorkspaceChangesUtilityClientMethods['readSessionDiff']> = (input) =>
-    forwardReadSessionDiff((r, t, ms) => this.request(r, t, ms), input)
-
+  > = (i) => this.workspaceMethods.restoreAndForkSessionCheckpoint(i)
+  readSessionDiff: NonNullable<WorkspaceChangesUtilityClientMethods['readSessionDiff']> = (i) =>
+    this.workspaceMethods.readSessionDiff(i)
   readSessionDiffFile: NonNullable<WorkspaceChangesUtilityClientMethods['readSessionDiffFile']> = (
-    input,
-  ) => forwardReadSessionDiffFile((r, t, ms) => this.request(r, t, ms), input)
+    i,
+  ) => this.workspaceMethods.readSessionDiffFile(i)
+  listProjectWorktrees: NonNullable<WorkspaceChangesUtilityClientMethods['listProjectWorktrees']> =
+    (i) => this.workspaceMethods.listProjectWorktrees(i)
+  bindSessionWorktree: NonNullable<WorkspaceChangesUtilityClientMethods['bindSessionWorktree']> = (
+    i,
+  ) => this.workspaceMethods.bindSessionWorktree(i)
+  recreateSessionWorktree: NonNullable<
+    WorkspaceChangesUtilityClientMethods['recreateSessionWorktree']
+  > = (i) => this.workspaceMethods.recreateSessionWorktree(i)
 
   async listTerminals(input: TerminalListInput): Promise<RpcResult<TerminalListResult>> {
     const result = await this.request(

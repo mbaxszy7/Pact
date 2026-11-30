@@ -79,6 +79,10 @@ export interface SideChatFlow {
   resolveSideChatSession: (sideChatId: string) => CollaborationSession | undefined
   purgeSideChatCaches: (scope: { sessionId?: string; projectId?: string }) => void
   applyResolvedSideChat: (session: CollaborationSession) => void
+  syncWorktreeForParentSession: (
+    parentSessionId: string,
+    worktree: CollaborationSession['worktree'],
+  ) => void
 }
 
 export function useSideChatFlow({
@@ -214,8 +218,21 @@ export function useSideChatFlow({
       onSessionRead: (session) => {
         setSideChatSessionsById((current) => {
           const existing = current[session.id]
-          if (!existing || existing.hasUnread === session.hasUnread) return current
-          return { ...current, [session.id]: { ...existing, hasUnread: session.hasUnread } }
+          if (!existing) return current
+          const worktreeChanged =
+            existing.worktree?.id !== session.worktree?.id ||
+            existing.worktree?.status !== session.worktree?.status ||
+            existing.worktree?.canonicalPath !== session.worktree?.canonicalPath ||
+            existing.worktree?.branchName !== session.worktree?.branchName
+          if (existing.hasUnread === session.hasUnread && !worktreeChanged) return current
+          return {
+            ...current,
+            [session.id]: {
+              ...existing,
+              hasUnread: session.hasUnread,
+              worktree: session.worktree,
+            },
+          }
         })
         updateSideChatFromSessionRef.current?.(session)
       },
@@ -880,9 +897,34 @@ export function useSideChatFlow({
       createdAt: summary?.createdAt ?? selectedMainSession.createdAt,
       updatedAt: summary?.updatedAt ?? selectedMainSession.updatedAt,
       ...(summary ? { sideChatOrigin: summary.origin } : {}),
+      ...(selectedMainSession.worktree ? { worktree: selectedMainSession.worktree } : {}),
     }
     return live ? { ...fallback, ...live } : fallback
   }
+
+  const syncWorktreeForParentSession = useCallback(
+    (parentSessionId: string, worktree: CollaborationSession['worktree']): void => {
+      setSideChatSessionsById((current) => {
+        let changed = false
+        const next: Record<string, CollaborationSession> = { ...current }
+        for (const [id, entry] of Object.entries(current)) {
+          if (entry.parentSessionId !== parentSessionId) continue
+          if (
+            entry.worktree?.id === worktree?.id &&
+            entry.worktree?.status === worktree?.status &&
+            entry.worktree?.canonicalPath === worktree?.canonicalPath &&
+            entry.worktree?.branchName === worktree?.branchName
+          ) {
+            continue
+          }
+          next[id] = { ...entry, worktree }
+          changed = true
+        }
+        return changed ? next : current
+      })
+    },
+    [],
+  )
 
   const retrySideChatSettings = (_sideChatId: string): void => {
     setSideChatSettingsRetryToken((previous) => previous + 1)
@@ -914,5 +956,6 @@ export function useSideChatFlow({
     resolveSideChatSession,
     purgeSideChatCaches,
     applyResolvedSideChat,
+    syncWorktreeForParentSession,
   }
 }

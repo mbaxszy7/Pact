@@ -51,6 +51,7 @@ import {
   type FrozenSkillInvocation,
   type NativeAgentContext,
   type RuntimeAgentId,
+  type SessionWorktreeSummary,
 } from '@pact/contracts'
 
 import type { ConversationRepositoryHost } from './context.js'
@@ -80,6 +81,7 @@ import {
   nativeAgentContexts,
   sessionCheckpoints,
   sessions,
+  sessionWorktrees,
   workflowTurns,
 } from '../schema/index.js'
 import {
@@ -115,6 +117,52 @@ import {
   type BeginRunResult,
   type PatchInput,
 } from './types.js'
+
+function resolveProjectedSessionWorktree(
+  database: ConversationRepositoryHost['database'],
+  sessionId: string,
+  sessionStatus: string,
+): SessionWorktreeSummary | undefined {
+  const target = database
+    .select({ parentSessionId: sessions.parentSessionId, worktreeId: sessions.worktreeId })
+    .from(sessions)
+    .where(eq(sessions.id, sessionId))
+    .get()
+  if (!target) return undefined
+  let worktreeId = target.worktreeId
+  if (!worktreeId && target.parentSessionId) {
+    worktreeId =
+      database
+        .select({ worktreeId: sessions.worktreeId })
+        .from(sessions)
+        .where(eq(sessions.id, target.parentSessionId))
+        .get()?.worktreeId ?? null
+  }
+  if (!worktreeId) return undefined
+  const wt = database
+    .select()
+    .from(sessionWorktrees)
+    .where(eq(sessionWorktrees.id, worktreeId))
+    .get()
+  if (!wt) return undefined
+  if (wt.status === 'removed') {
+    if (sessionStatus === 'archived') return undefined
+    return {
+      id: wt.id,
+      branchName: wt.branchName,
+      baseRef: wt.baseRef,
+      canonicalPath: wt.canonicalPath,
+      status: 'missing',
+    }
+  }
+  return {
+    id: wt.id,
+    branchName: wt.branchName,
+    baseRef: wt.baseRef,
+    canonicalPath: wt.canonicalPath,
+    status: wt.status,
+  }
+}
 
 export function metadataPatch(
   repo: ConversationRepositoryHost,
@@ -222,6 +270,11 @@ export function read(repo: ConversationRepositoryHost, sessionId: string): Conve
     session.parentSessionId ? 'New side chat' : 'New session',
   )
   const liveSideChatTitles = liveOriginSideChatTitles(repo, messages)
+  const snapshotWorktree = resolveProjectedSessionWorktree(
+    repo.database,
+    session.id,
+    session.status,
+  )
   return {
     observation: currentObservation(repo, sessionId),
     sessionId,
@@ -236,6 +289,7 @@ export function read(repo: ConversationRepositoryHost, sessionId: string): Conve
         latestCompleteAssistantSequence,
       ),
       updatedAt: session.updatedAt,
+      ...(snapshotWorktree ? { worktree: snapshotWorktree } : {}),
     },
     messages: messages.map((entry) => toMessage(repo, entry, liveSideChatTitles)),
     comments: repo.database
@@ -811,6 +865,11 @@ export function readPage(
       session.parentSessionId ? 'New side chat' : 'New session',
     )
     const receivedInput = repo.receivedCollaborationInput(input.sessionId)
+    const headerWorktree = resolveProjectedSessionWorktree(
+      repo.database,
+      session.id,
+      session.status,
+    )
     const header: Extract<ConversationPage, { scope: 'messages' }>['header'] = {
       queue: repo.queueState(input.sessionId),
       ...(receivedInput ? { receivedInputIds: [receivedInput.id] } : {}),
@@ -825,6 +884,7 @@ export function readPage(
           latestCompleteAssistantSequence ?? undefined,
         ),
         updatedAt: session.updatedAt,
+        ...(headerWorktree ? { worktree: headerWorktree } : {}),
       },
       commentsRevision: session.commentsRevision,
       nativeContexts: repo.nativeContexts(input.sessionId),
@@ -1257,6 +1317,11 @@ function sessionProjection(
     session.titleSource,
     session.parentSessionId ? 'New side chat' : 'New session',
   )
+  const projectedWorktree = resolveProjectedSessionWorktree(
+    repo.database,
+    session.id,
+    session.status,
+  )
   return {
     id: session.id,
     title: title.title,
@@ -1270,6 +1335,7 @@ function sessionProjection(
       latestCompleteAssistantSequence ?? undefined,
     ),
     updatedAt: session.updatedAt,
+    ...(projectedWorktree ? { worktree: projectedWorktree } : {}),
   }
 }
 

@@ -196,4 +196,49 @@ describe('Archive result notice', () => {
     view.rerender(<ArchiveNotice {...callbacks} results={callbacks.results.slice(1)} />)
     expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Hide' }))
   })
+
+  it('disables Undo and labels Worktree removed when worktreeRemoved is true', () => {
+    const projectId = crypto.randomUUID()
+    const sessionId = crypto.randomUUID()
+    const worktreePreview: WorkspaceArchivePreview = {
+      operationId: crypto.randomUUID(),
+      scope: { kind: 'session', sessionId },
+      projectId,
+      title: 'Removed WT Session',
+      expiresAt: '2026-10-14T06:00:00.000Z',
+      tasks: [],
+      worktree: {
+        id: crypto.randomUUID(),
+        branchName: 'feat/removed',
+        baseRef: 'dev',
+        canonicalPath: '/storage/worktrees/demo/wt-1',
+        status: 'active',
+        dirtyFileCount: 0,
+        aheadCommitCount: 0,
+      },
+    }
+    const removedResult: ArchiveResult = {
+      id: crypto.randomUUID(),
+      item: { kind: 'session', id: sessionId, projectId, title: 'Removed WT Session' },
+      state: 'archived',
+      preview: worktreePreview,
+      worktreeRemoved: true,
+    }
+    const keptResult: ArchiveResult = {
+      id: crypto.randomUUID(),
+      item: { kind: 'session', id: crypto.randomUUID(), projectId, title: 'Kept WT Session' },
+      state: 'archived',
+      preview: worktreePreview,
+    }
+
+    render(<ArchiveNotice {...props([removedResult, keptResult])} />)
+    fireEvent.click(screen.getByRole('button', { name: 'View' }))
+
+    expect(screen.getByText('Archived · Worktree removed')).not.toBeNull()
+    expect(screen.getByText('Undo unavailable')).not.toBeNull()
+    expect(screen.queryByRole('button', { name: 'Undo archive of Removed WT Session' })).toBeNull()
+
+    expect(screen.getByText('Archived · Worktree kept')).not.toBeNull()
+    expect(screen.getByRole('button', { name: 'Undo archive of Kept WT Session' })).not.toBeNull()
+  })
 })

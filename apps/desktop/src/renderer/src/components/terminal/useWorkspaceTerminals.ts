@@ -33,13 +33,25 @@ export interface WorkspaceTerminalsState {
   errorByProject: Record<string, string | undefined>
   inputErrorByTerminal: Record<string, string | undefined>
   pendingClose?: PendingCloseConfirmation | undefined
-  openProjectTerminal(projectId: string): Promise<void>
-  toggleProjectTerminal(projectId: string): Promise<void>
+  openProjectTerminal(
+    projectId: string,
+    options?: { sessionId?: string | undefined },
+  ): Promise<void>
+  toggleProjectTerminal(
+    projectId: string,
+    options?: { sessionId?: string | undefined },
+  ): Promise<void>
   collapseProjectTerminal(projectId: string): void
   setProjectMaximized(projectId: string, maximized: boolean): void
   setProjectHeight(projectId: string, height: number): void
   selectTerminalTab(projectId: string, terminalId: string): void
-  createTab(projectId: string): Promise<void>
+  createTab(
+    projectId: string,
+    options?: {
+      sessionId?: string | undefined
+      target?: 'session_workspace' | 'main_directory'
+    },
+  ): Promise<void>
   requestCloseTab(projectId: string, terminalId: string): Promise<void>
   confirmPendingClose(): Promise<void>
   cancelPendingClose(): void
@@ -180,43 +192,54 @@ export function useWorkspaceTerminals(
     return () => unsub()
   }, [])
 
-  const createTab = useCallback(async (projectId: string): Promise<void> => {
-    if (typeof window.pact?.createTerminal !== 'function') return
-    if (creatingProjectsRef.current.has(projectId)) return
-    creatingProjectsRef.current.add(projectId)
-    setBusyByProject((prev) => ({ ...prev, [projectId]: true }))
-    setErrorByProject((prev) => ({ ...prev, [projectId]: undefined }))
-    try {
-      const requestId = crypto.randomUUID()
-      const result = await window.pact.createTerminal({ projectId, requestId })
-      if (!result.ok) {
-        setErrorByProject((prev) => ({ ...prev, [projectId]: result.error.message }))
-        return
-      }
-      const created = result.value
-      updateCachedTerminalSummary(created)
-      setTerminalsByProject((prev) => {
-        const list = prev[projectId] ?? []
-        const next = list.some((t) => t.id === created.id)
-          ? list.map((t) => (t.id === created.id ? created : t))
-          : [...list, created].toSorted((a, b) => a.index - b.index)
-        return { ...prev, [projectId]: next }
-      })
-      setUiByProject((prev) => {
-        const cur = prev[projectId] ?? DEFAULT_UI_STATE
-        return {
-          ...prev,
-          [projectId]: { ...cur, open: true, activeTerminalId: created.id },
+  const createTab = useCallback(
+    async (
+      projectId: string,
+      options?: { sessionId?: string | undefined; target?: 'session_workspace' | 'main_directory' },
+    ): Promise<void> => {
+      if (typeof window.pact?.createTerminal !== 'function') return
+      if (creatingProjectsRef.current.has(projectId)) return
+      creatingProjectsRef.current.add(projectId)
+      setBusyByProject((prev) => ({ ...prev, [projectId]: true }))
+      setErrorByProject((prev) => ({ ...prev, [projectId]: undefined }))
+      try {
+        const requestId = crypto.randomUUID()
+        const result = await window.pact.createTerminal({
+          projectId,
+          requestId,
+          ...(options?.sessionId ? { sessionId: options.sessionId } : {}),
+          ...(options?.target ? { target: options.target } : {}),
+        })
+        if (!result.ok) {
+          setErrorByProject((prev) => ({ ...prev, [projectId]: result.error.message }))
+          return
         }
-      })
-    } finally {
-      creatingProjectsRef.current.delete(projectId)
-      setBusyByProject((prev) => ({ ...prev, [projectId]: false }))
-    }
-  }, [])
+        const created = result.value
+        updateCachedTerminalSummary(created)
+        setTerminalsByProject((prev) => {
+          const list = prev[projectId] ?? []
+          const next = list.some((t) => t.id === created.id)
+            ? list.map((t) => (t.id === created.id ? created : t))
+            : [...list, created].toSorted((a, b) => a.index - b.index)
+          return { ...prev, [projectId]: next }
+        })
+        setUiByProject((prev) => {
+          const cur = prev[projectId] ?? DEFAULT_UI_STATE
+          return {
+            ...prev,
+            [projectId]: { ...cur, open: true, activeTerminalId: created.id },
+          }
+        })
+      } finally {
+        creatingProjectsRef.current.delete(projectId)
+        setBusyByProject((prev) => ({ ...prev, [projectId]: false }))
+      }
+    },
+    [],
+  )
 
   const openProjectTerminal = useCallback(
-    async (projectId: string): Promise<void> => {
+    async (projectId: string, options?: { sessionId?: string | undefined }): Promise<void> => {
       const currentList = loadedProjectsRef.current.has(projectId)
         ? (terminalsRef.current[projectId] ?? [])
         : await refreshProjectList(projectId)
@@ -237,7 +260,7 @@ export function useWorkspaceTerminals(
       })
 
       if (currentList.length === 0) {
-        await createTab(projectId)
+        await createTab(projectId, options)
       }
     },
     [createTab, refreshProjectList],
@@ -256,13 +279,13 @@ export function useWorkspaceTerminals(
   }, [])
 
   const toggleProjectTerminal = useCallback(
-    async (projectId: string): Promise<void> => {
+    async (projectId: string, options?: { sessionId?: string | undefined }): Promise<void> => {
       const cur = uiRef.current[projectId] ?? DEFAULT_UI_STATE
       if (cur.open) {
         collapseProjectTerminal(projectId)
         onRestoreFocusAfterClose?.(projectId)
       } else {
-        await openProjectTerminal(projectId)
+        await openProjectTerminal(projectId, options)
       }
     },
     [collapseProjectTerminal, onRestoreFocusAfterClose, openProjectTerminal],

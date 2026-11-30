@@ -74,6 +74,7 @@ import type {
   WorkspaceChangesReadInput,
   WorkspaceChangesUndoInput,
 } from '@pact/contracts'
+import type { SessionWorktreeArchiveDisposition } from '@pact/contracts'
 import type {
   ConversationImage,
   ImageReadInput,
@@ -91,6 +92,7 @@ import type { LogicalIpcWorkerTraffic } from '../../shared/logical-ipc-traffic'
 import type { ProjectFileReader } from '../project-file/project-file-reader'
 import type { RuntimePreparation } from '../runtime-preparation/runtime-preparation'
 import type { SessionWorkspaceRootResolver } from '../session-workspace/session-workspace-root'
+import type { SessionWorktreeManager } from '../session-worktree/session-worktree-manager'
 import type { WorkspaceChanges } from '../workspace-changes/workspace-changes'
 import type { ConversationImages } from './conversation-images'
 import type { ConversationTerminalCoordinator } from './conversation-types'
@@ -146,6 +148,7 @@ export class Conversation {
     }) => Promise<string | null> | string | null,
     terminalCoordinator?: ConversationTerminalCoordinator,
     resolveSessionWorkspaceRoot?: SessionWorkspaceRootResolver,
+    sessionWorktrees?: SessionWorktreeManager,
   ) {
     this.core = new ConversationRuntimeCore(
       conversations,
@@ -159,6 +162,7 @@ export class Conversation {
       loadDecisionCredential,
       terminalCoordinator,
       resolveSessionWorkspaceRoot,
+      sessionWorktrees,
     )
     this.gate = new ConversationAdmissionGate(this.core)
     this.scheduling = new SchedulingDecisionCoordinator(this.core)
@@ -255,6 +259,14 @@ export class Conversation {
     this.archiveAndQuit.sessionTitleChanged(sessionId)
   }
 
+  refreshSessionWorktreeMetadata(rootSessionId: string): void {
+    this.core.refreshSessionWorktreeMetadata(rootSessionId)
+  }
+
+  handleSessionWorkspaceSwitched(sessionId: string, previousWorktreePath?: string): void {
+    this.core.handleSessionWorkspaceSwitched(sessionId, previousWorktreePath)
+  }
+
   subscribeNativePresence(listener: (version: NativePresenceVersion) => void): () => void {
     return this.archiveAndQuit.subscribeNativePresence(listener)
   }
@@ -308,6 +320,12 @@ export class Conversation {
     return this.archiveAndQuit.prepareWorkspaceArchive(input)
   }
 
+  prepareWorkspaceArchiveWithWorktreeStatus(
+    input: WorkspaceArchivePrepareInput,
+  ): Promise<RpcResult<WorkspaceArchivePreview>> {
+    return this.archiveAndQuit.prepareWorkspaceArchiveWithWorktreeStatus(input)
+  }
+
   readWorkspaceArchive(operationId: string): RpcResult<WorkspaceArchiveReceipt> {
     return this.archiveAndQuit.readWorkspaceArchive(operationId)
   }
@@ -321,8 +339,18 @@ export class Conversation {
     operationId: string | undefined,
     commit: (operationId: string) => RpcResult<T>,
     readCommitted: () => RpcResult<T>,
+    options?: { worktreeDisposition?: SessionWorktreeArchiveDisposition | undefined },
   ): Promise<RpcResult<T>> {
-    return this.archiveAndQuit.archiveWorkspace(scope, operationId, commit, readCommitted)
+    return this.archiveAndQuit.archiveWorkspace(scope, operationId, commit, readCommitted, options)
+  }
+
+  hasActiveSessionWork(sessionId: string): boolean {
+    return (
+      this.core.gate.hasSessionOperation(sessionId, true, undefined, false, true) ||
+      this.core.activeExecutions.has(sessionId) ||
+      this.core.preparingContinuations.has(sessionId) ||
+      [...this.core.preparingSends.values()].some((entry) => entry.input.sessionId === sessionId)
+    )
   }
 
   forkSession(input: SessionForkInput): Promise<RpcResult<SessionForkResult>> {

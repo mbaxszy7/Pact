@@ -24,6 +24,7 @@ export interface ArchiveResult {
   item: ArchivedItem
   state: 'archived' | 'failed' | 'unresolved'
   sidebarRemoved?: true
+  worktreeRemoved?: true
   preview?: WorkspaceArchivePreview
   receipt?: WorkspaceArchiveReceipt
   message?: string
@@ -179,7 +180,8 @@ export function ArchiveNotice({
             const subject = result.item.kind === 'session' ? 'Session' : 'Project'
             const KindIcon = result.item.kind === 'session' ? MessageSquare : Folder
             const active = action?.id === result.id ? action.kind : undefined
-            const canUndo = result.state === 'archived' || result.sidebarRemoved
+            const canUndo =
+              (result.state === 'archived' && !result.worktreeRemoved) || result.sidebarRemoved
             const detailsOpen = detailId === result.id && result.state !== 'archived'
             const detailDomId = `${listId}-${result.id}`
             const tasks = result.preview?.tasks ?? []
@@ -226,7 +228,11 @@ export function ArchiveNotice({
                         {result.sidebarRemoved
                           ? 'Removed from sidebar'
                           : result.state === 'archived'
-                            ? 'Archived'
+                            ? result.worktreeRemoved
+                              ? 'Archived · Worktree removed'
+                              : result.preview?.worktree
+                                ? 'Archived · Worktree kept'
+                                : 'Archived'
                             : result.state === 'failed'
                               ? 'Archive failed'
                               : 'Status unconfirmed'}
@@ -238,39 +244,43 @@ export function ArchiveNotice({
                       ) : null}
                     </p>
                   </div>
-                  <button
-                    className="pact-archive-notice-button pact-archive-result-action text-caption font-medium text-primary hover:bg-surface-muted disabled:cursor-wait disabled:opacity-55"
-                    type="button"
-                    disabled={blocked}
-                    aria-label={`${result.sidebarRemoved ? 'Undo sidebar removal of' : result.state === 'archived' ? 'Undo archive of' : result.state === 'failed' ? 'View archive failure for' : 'Check archive status of'} ${result.item.title}`}
-                    {...(result.state === 'failed' && !canUndo
-                      ? { 'aria-expanded': detailsOpen, 'aria-controls': detailDomId }
-                      : {})}
-                    onClick={() => {
-                      if (canUndo) onUndo(result)
-                      else if (result.state === 'unresolved') onCheck(result)
-                      else setDetailId(detailsOpen ? undefined : result.id)
-                    }}
-                  >
-                    {active ? (
-                      <LoaderCircle
-                        aria-hidden="true"
-                        className="size-3.5 session-activity-spin"
-                        strokeWidth={1.75}
-                      />
-                    ) : null}
-                    {active === 'restoring'
-                      ? 'Restoring…'
-                      : active === 'checking'
-                        ? 'Checking…'
-                        : active === 'preparing' || active === 'archiving'
-                          ? 'Working…'
-                          : canUndo
-                            ? 'Undo'
-                            : result.state === 'failed'
-                              ? 'View reason'
-                              : 'Check status'}
-                  </button>
+                  {result.state === 'archived' && result.worktreeRemoved ? (
+                    <span className="px-2 text-caption text-tertiary">Undo unavailable</span>
+                  ) : (
+                    <button
+                      className="pact-archive-notice-button pact-archive-result-action text-caption font-medium text-primary hover:bg-surface-muted disabled:cursor-wait disabled:opacity-55"
+                      type="button"
+                      disabled={blocked}
+                      aria-label={`${result.sidebarRemoved ? 'Undo sidebar removal of' : result.state === 'archived' ? 'Undo archive of' : result.state === 'failed' ? 'View archive failure for' : 'Check archive status of'} ${result.item.title}`}
+                      {...(result.state === 'failed' && !canUndo
+                        ? { 'aria-expanded': detailsOpen, 'aria-controls': detailDomId }
+                        : {})}
+                      onClick={() => {
+                        if (canUndo) onUndo(result)
+                        else if (result.state === 'unresolved') onCheck(result)
+                        else setDetailId(detailsOpen ? undefined : result.id)
+                      }}
+                    >
+                      {active ? (
+                        <LoaderCircle
+                          aria-hidden="true"
+                          className="size-3.5 session-activity-spin"
+                          strokeWidth={1.75}
+                        />
+                      ) : null}
+                      {active === 'restoring'
+                        ? 'Restoring…'
+                        : active === 'checking'
+                          ? 'Checking…'
+                          : active === 'preparing' || active === 'archiving'
+                            ? 'Working…'
+                            : canUndo
+                              ? 'Undo'
+                              : result.state === 'failed'
+                                ? 'View reason'
+                                : 'Check status'}
+                    </button>
+                  )}
                   {result.state !== 'unresolved' ? (
                     <button
                       className="pact-archive-notice-icon text-secondary hover:bg-surface-muted hover:text-primary disabled:opacity-45"

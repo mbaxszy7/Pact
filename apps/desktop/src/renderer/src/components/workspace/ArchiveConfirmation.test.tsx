@@ -152,4 +152,37 @@ describe('Archive confirmation', () => {
     expect(callbacks.onCancel).toHaveBeenCalledOnce()
     expect(callbacks.onConfirm).not.toHaveBeenCalled()
   })
+
+  it('defaults to Keep worktree on disk and passes explicit remove disposition when selected', () => {
+    const callbacks = props()
+    const sessionId = crypto.randomUUID()
+    const worktreePreview: WorkspaceArchivePreview = {
+      operationId: crypto.randomUUID(),
+      scope: { kind: 'session', sessionId },
+      projectId: callbacks.preview.projectId,
+      title: 'Isolated Session',
+      expiresAt: '2026-10-14T06:00:00.000Z',
+      tasks: [],
+      worktree: {
+        id: crypto.randomUUID(),
+        branchName: 'feat/dirty-worktree',
+        baseRef: 'dev',
+        canonicalPath: '/storage/worktrees/demo/wt-1',
+        status: 'active',
+        dirtyFileCount: 2,
+        aheadCommitCount: 1,
+      },
+    }
+
+    render(<ArchiveConfirmation {...callbacks} preview={worktreePreview} />)
+    expect(screen.getByRole('heading', { name: 'Archive worktree session?' })).not.toBeNull()
+    expect(screen.getByText('2 uncommitted files · 1 unmerged commit ahead of dev')).not.toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Archive Session' }))
+    expect(callbacks.onConfirm).toHaveBeenLastCalledWith('keep')
+
+    fireEvent.click(screen.getByText('Archive and remove worktree'))
+    fireEvent.click(screen.getByRole('button', { name: 'Archive & delete worktree' }))
+    expect(callbacks.onConfirm).toHaveBeenLastCalledWith('remove')
+  })
 })

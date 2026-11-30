@@ -1,6 +1,9 @@
 import {
+  SESSION_WORKTREE_OPERATION_TIMEOUT_MS,
   WORKSPACE_OPERATION_TIMEOUT_MS,
   type ConversationPatch,
+  type ProjectWorktreeListInput,
+  type ProjectWorktreeOverview,
   type RpcResult,
   type SessionCheckpointRestoreAndForkInput,
   type SessionCheckpointRestoreAndForkResult,
@@ -13,6 +16,9 @@ import {
   type SessionDiffFileReadInput,
   type SessionDiffPage,
   type SessionDiffReadInput,
+  type SessionWorktreeBindInput,
+  type SessionWorktreeMutationResult,
+  type SessionWorktreeRecreateInput,
   type UtilityResponse,
   type WorkspaceChangeFilePreview,
   type WorkspaceChangeFileReadInput,
@@ -26,6 +32,7 @@ import type { UtilityRequestPayload, UtilityTransportResult } from './client'
 const WORKSPACE_IPC_READ_TIMEOUT_MS = WORKSPACE_OPERATION_TIMEOUT_MS + 5_000
 const WORKSPACE_IPC_RESTORE_TIMEOUT_MS = WORKSPACE_OPERATION_TIMEOUT_MS + 10_000
 const WORKSPACE_IPC_RESTORE_AND_FORK_TIMEOUT_MS = WORKSPACE_OPERATION_TIMEOUT_MS + 45_000
+const WORKTREE_IPC_TIMEOUT_MS = SESSION_WORKTREE_OPERATION_TIMEOUT_MS + 10_000
 
 type UtilityRequester = (
   request: UtilityRequestPayload,
@@ -55,6 +62,15 @@ export interface WorkspaceChangesUtilityClientMethods {
   readSessionDiffFile?(
     input: SessionDiffFileReadInput,
   ): Promise<RpcResult<WorkspaceChangeFilePreview>>
+  listProjectWorktrees?(
+    input: ProjectWorktreeListInput,
+  ): Promise<RpcResult<ProjectWorktreeOverview>>
+  bindSessionWorktree?(
+    input: SessionWorktreeBindInput,
+  ): Promise<RpcResult<SessionWorktreeMutationResult>>
+  recreateSessionWorktree?(
+    input: SessionWorktreeRecreateInput,
+  ): Promise<RpcResult<SessionWorktreeMutationResult>>
 }
 
 export async function forwardReadWorkspaceChanges(
@@ -195,4 +211,99 @@ export async function forwardReadSessionDiffFile(
   return result.response.type === 'workspace-changes.file-response'
     ? result.response.result
     : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected session diff file response.' } }
+}
+
+export async function forwardListProjectWorktrees(
+  request: UtilityRequester,
+  input: ProjectWorktreeListInput,
+): Promise<RpcResult<ProjectWorktreeOverview>> {
+  const result = await request(
+    { type: 'project-worktrees.list.request', input },
+    'project-worktrees.list.response',
+    WORKSPACE_IPC_READ_TIMEOUT_MS,
+  )
+  if (result.kind !== 'response') return { ok: false, error: result.error }
+  return result.response.type === 'project-worktrees.list.response'
+    ? result.response.result
+    : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected project worktrees response.' } }
+}
+
+export async function forwardBindSessionWorktree(
+  request: UtilityRequester,
+  input: SessionWorktreeBindInput,
+): Promise<RpcResult<SessionWorktreeMutationResult>> {
+  const result = await request(
+    { type: 'session-worktree.bind.request', input },
+    'session-worktree.bind.response',
+    WORKTREE_IPC_TIMEOUT_MS,
+  )
+  if (result.kind === 'not-sent') return { ok: false, error: result.error }
+  if (result.kind === 'unknown-delivery') {
+    return {
+      ok: false,
+      error: {
+        code: 'UNCERTAIN',
+        message:
+          'Worktree switch timed out before confirmation. Refresh the Session before retrying.',
+      },
+    }
+  }
+  return result.response.type === 'session-worktree.bind.response'
+    ? result.response.result
+    : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected session worktree response.' } }
+}
+
+export async function forwardRecreateSessionWorktree(
+  request: UtilityRequester,
+  input: SessionWorktreeRecreateInput,
+): Promise<RpcResult<SessionWorktreeMutationResult>> {
+  const result = await request(
+    { type: 'session-worktree.recreate.request', input },
+    'session-worktree.recreate.response',
+    WORKTREE_IPC_TIMEOUT_MS,
+  )
+  if (result.kind === 'not-sent') return { ok: false, error: result.error }
+  if (result.kind === 'unknown-delivery') {
+    return {
+      ok: false,
+      error: {
+        code: 'UNCERTAIN',
+        message:
+          'Worktree recreation timed out before confirmation. Refresh the Session before retrying.',
+      },
+    }
+  }
+  return result.response.type === 'session-worktree.recreate.response'
+    ? result.response.result
+    : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected worktree recreate response.' } }
+}
+
+export function createWorkspaceChangesClientMethods(
+  request: UtilityRequester,
+  toPatch: (result: UtilityTransportResult) => RpcResult<ConversationPatch>,
+  undoTimeoutMs: number,
+): Required<WorkspaceChangesUtilityClientMethods> {
+  return {
+    readWorkspaceChanges: (input) => forwardReadWorkspaceChanges(request, input),
+    readWorkspaceChangeFile: (input) => forwardReadWorkspaceChangeFile(request, input),
+    undoWorkspaceChanges: async (input) =>
+      toPatch(
+        await request(
+          { type: 'workspace-changes.undo.request', input },
+          'conversation.patch.response',
+          undoTimeoutMs,
+        ),
+      ),
+    listSessionCheckpoints: (input) => forwardListSessionCheckpoints(request, input),
+    previewSessionCheckpointRestore: (input) =>
+      forwardPreviewSessionCheckpointRestore(request, input),
+    restoreSessionCheckpoint: (input) => forwardRestoreSessionCheckpoint(request, input),
+    restoreAndForkSessionCheckpoint: (input) =>
+      forwardRestoreAndForkSessionCheckpoint(request, input),
+    readSessionDiff: (input) => forwardReadSessionDiff(request, input),
+    readSessionDiffFile: (input) => forwardReadSessionDiffFile(request, input),
+    listProjectWorktrees: (input) => forwardListProjectWorktrees(request, input),
+    bindSessionWorktree: (input) => forwardBindSessionWorktree(request, input),
+    recreateSessionWorktree: (input) => forwardRecreateSessionWorktree(request, input),
+  }
 }

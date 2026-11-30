@@ -1,5 +1,6 @@
 import { z } from 'zod'
 
+import { workspaceArchiveWorktreeInfoSchema } from './session-worktrees.js'
 import { MAX_TOTAL_TERMINALS, terminalQuitSummaryRowSchema } from './terminal.js'
 
 export const WORKSPACE_ARCHIVE_TASK_LIMIT = 5
@@ -36,6 +37,7 @@ export const workspaceArchivePreviewSchema = z.strictObject({
   projectId: z.string().uuid(),
   tasks: z.array(workspaceArchiveTaskSchema).max(WORKSPACE_ARCHIVE_TASK_LIMIT),
   terminals: z.array(terminalQuitSummaryRowSchema).max(MAX_TOTAL_TERMINALS).optional(),
+  worktree: workspaceArchiveWorktreeInfoSchema.optional(),
   blockedReason: z.string().max(1024).optional(),
   expiresAt: z.string().datetime(),
 })
@@ -53,5 +55,6 @@ export const workspaceArchiveReceiptSchema = z.strictObject({
     )
     .max(WORKSPACE_ARCHIVE_TASK_LIMIT),
   message: z.string().max(2048).optional(),
+  worktreeRemoved: z.boolean().optional(),
 })
 export type WorkspaceArchiveReceipt = z.infer<typeof workspaceArchiveReceiptSchema>

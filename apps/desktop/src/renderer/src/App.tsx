@@ -53,6 +53,7 @@ import { useProjectCatalog } from './components/workspace/useProjectCatalog'
 import { useSessionWorkspace } from './components/workspace/useSessionWorkspace'
 import { useActiveSessionInterest } from './components/workspace/useSideChats'
 import { WorkspaceView } from './components/workspace/WorkspaceView'
+import { formatWorktreeEnvSkipNotice } from './components/workspace/worktree-ui-helpers'
 import { projectCatalogQueryKeys, sessionWorkspaceQueryKeys } from './query-client'
 
 export {
@@ -141,6 +142,7 @@ function App(): React.JSX.Element {
     setNativeAttentionOpen: presence.setNativeAttentionOpen,
     onPrepareCreation: () => prepareCreationRef.current(),
     onPrepareSessionSettings: () => prepareSessionSettingsRef.current(),
+    onNotice: notifications.showToast,
   })
 
   const conversationVisible =
@@ -555,6 +557,31 @@ function App(): React.JSX.Element {
     return undoMainWorkspaceChanges(changeSetId, path)
   }
 
+  const { syncWorktreeForParentSession } = sideChatFlow
+  const liveSnapshotSession = conversation.snapshot?.session
+  useEffect(() => {
+    if (!liveSnapshotSession) return
+    const liveWorktree = liveSnapshotSession.worktree
+    syncWorktreeForParentSession(liveSnapshotSession.id, liveWorktree)
+    queryClient.setQueryData<SessionCatalogCache>(sessionWorkspaceQueryKeys.catalog, (cache) => {
+      if (!cache) return cache
+      const idx = cache.sessions.findIndex((item) => item.id === liveSnapshotSession.id)
+      if (idx < 0) return cache
+      const existing = cache.sessions[idx]!
+      if (
+        existing.worktree?.id === liveWorktree?.id &&
+        existing.worktree?.status === liveWorktree?.status &&
+        existing.worktree?.canonicalPath === liveWorktree?.canonicalPath &&
+        existing.worktree?.branchName === liveWorktree?.branchName
+      ) {
+        return cache
+      }
+      const nextSessions = [...cache.sessions]
+      nextSessions[idx] = { ...existing, worktree: liveWorktree }
+      return { ...cache, sessions: nextSessions }
+    })
+  }, [liveSnapshotSession, queryClient, syncWorktreeForParentSession])
+
   const toastNotice = notifications.toast ? (
     <AppToast
       key={notifications.toast.id}
@@ -681,6 +708,17 @@ function App(): React.JSX.Element {
       ? mainRequiredAgents.every((agentId) => readyAgentSet.has(agentId))
       : readyAgentSet.size >= 2),
   )
+  const handleRecreateSessionWorktree = async (sessionId: string): Promise<void> => {
+    const recreated = await sessionWorkspace.recreateWorktree(sessionId, notifications.showWarning)
+    if (!recreated?.change.session.worktree) return
+    sideChatFlow.syncWorktreeForParentSession(
+      recreated.change.session.id,
+      recreated.change.session.worktree,
+    )
+    const notice = formatWorktreeEnvSkipNotice(recreated.skippedEnvSymlinks)
+    if (notice) notifications.showToast(notice)
+  }
+
   const showRuntimeNotice = Boolean(
     preparation &&
     (relevantWorkspaceAgents
@@ -841,6 +879,7 @@ function App(): React.JSX.Element {
                     onUndoWorkspaceFile={(changeSetId, path) =>
                       undoSideChatWorkspaceChanges(changeSetId, path)
                     }
+                    onRecreateWorktree={handleRecreateSessionWorktree}
                     activeWorkspaceDiff={activeWorkspaceDiff}
                     activeWorkspaceFilePath={
                       changesTabVisible &&
@@ -910,9 +949,19 @@ function App(): React.JSX.Element {
             void sessionSettings.startSessionCreation(projectId, groupId)
           }
           onCancelSessionCreation={sessionSettings.cancelSessionCreation}
-          onCreateSession={(projectId, nextSettings) =>
-            void sessionSettings.createSession(projectId, nextSettings)
+          onCreateSession={(projectId, nextSettings, worktree) =>
+            void sessionSettings.createSession(projectId, nextSettings, worktree)
           }
+          onBindSessionWorktree={async (sessionId, target) => {
+            const bound = await sessionWorkspace.bindWorktree(
+              { sessionId, target },
+              notifications.showWarning,
+            )
+            if (!bound) return
+            const notice = formatWorktreeEnvSkipNotice(bound.skippedEnvSymlinks)
+            if (notice) notifications.showToast(notice)
+          }}
+          onRecreateSessionWorktree={handleRecreateSessionWorktree}
           onSelectSession={selectSession}
           onOpenSessionSettings={(sessionId) => void sessionSettings.openSessionSettings(sessionId)}
           onRetrySessionSettings={(sessionId) =>
@@ -999,7 +1048,9 @@ function App(): React.JSX.Element {
                       result.id === archive.archiveResultId && result.state === 'unresolved',
                   )}
                   onCancel={archive.closeArchive}
-                  onConfirm={() => void archive.confirmArchive()}
+                  onConfirm={(worktreeDisposition) =>
+                    void archive.confirmArchive(worktreeDisposition)
+                  }
                   onCheck={() => void archive.checkArchive()}
                   onReview={archive.reviewArchive}
                   {...(archive.archivePreview.scope.kind === 'session'

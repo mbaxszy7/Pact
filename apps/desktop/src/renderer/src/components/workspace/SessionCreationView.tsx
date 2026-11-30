@@ -1,5 +1,5 @@
 import { ArrowLeft, SlidersHorizontal, Sparkles } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 
 import {
   agentDisplayName,
@@ -9,8 +9,10 @@ import {
   type DefaultSessionSettings,
   type DefaultSessionSettingsEditorState,
   type Project,
+  type ProjectWorktreeOverview,
   type RuntimeAgentId,
   type RuntimePreparation,
+  type SessionCreateWorktreeInput,
 } from '@pact/contracts'
 
 import {
@@ -20,6 +22,11 @@ import {
   SessionSettingsFields,
   useActivePairCatalogs,
 } from '../settings/session/SessionSettingsFields'
+import {
+  resolveSessionCreateWorktreeInput,
+  SessionWorktreeSection,
+  type SessionWorktreeDraft,
+} from './SessionWorktreeSection'
 
 const unavailableCatalog = (agentId: RuntimeAgentId): AgentModelCatalog => ({
   agentId,
@@ -37,7 +44,8 @@ interface SessionCreationViewProps {
   error?: string | undefined
   onCancel: () => void
   onRetry: () => void
-  onCreate: (settings: DefaultSessionSettings) => void
+  onCreate: (settings: DefaultSessionSettings, worktree?: SessionCreateWorktreeInput) => void
+  onJumpToSession?: (sessionId: string) => void
   onOpenAppDefaults: () => void
 }
 
@@ -51,13 +59,64 @@ export function SessionCreationView({
   onCancel,
   onRetry,
   onCreate,
+  onJumpToSession,
   onOpenAppDefaults,
 }: SessionCreationViewProps): React.JSX.Element {
   const [scope, setScope] = useState<'defaults' | 'custom'>('defaults')
   const [settings, setSettings] = useState<DefaultSessionSettings | undefined>(
     editorState?.current?.settings,
   )
+  const [worktreeOverview, setWorktreeOverview] = useState<ProjectWorktreeOverview>()
+  const [worktreeDraft, setWorktreeDraft] = useState<SessionWorktreeDraft>({
+    mode: 'main',
+    subMode: 'new',
+    baseRef: '',
+    branchName: '',
+    reuseWorktreeId: '',
+  })
+
+  useEffect(() => {
+    let active = true
+    if (project.kind !== 'git' || typeof window.pact?.listProjectWorktrees !== 'function') {
+      return undefined
+    }
+    void window.pact
+      .listProjectWorktrees({ projectId: project.id })
+      .then((result) => {
+        if (!active || !result.ok) return undefined
+        setWorktreeOverview(result.value)
+        setWorktreeDraft((current) => ({
+          ...current,
+          baseRef: current.baseRef || result.value.currentBranch || result.value.branches[0] || '',
+          reuseWorktreeId:
+            current.reuseWorktreeId ||
+            result.value.worktrees.find(
+              (item) => item.status === 'preserved' && !item.activeSessionId,
+            )?.id ||
+            '',
+        }))
+        return undefined
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+    }
+  }, [project.id, project.kind])
+
+  const activeWorktreeOverview =
+    project.kind === 'git' && worktreeOverview?.projectId === project.id
+      ? worktreeOverview
+      : undefined
   const effectiveSettings = settings ?? editorState?.current?.settings
+  const resolvedWorktreeInput = resolveSessionCreateWorktreeInput(
+    activeWorktreeOverview,
+    worktreeDraft,
+  )
+  const worktreeSelectionValid =
+    !activeWorktreeOverview?.isGitRepo ||
+    worktreeDraft.mode === 'main' ||
+    worktreeDraft.subMode === 'new' ||
+    Boolean(resolvedWorktreeInput)
   const agentAvailability = deriveAgentAvailability(runtimePreparation)
   const activePair = effectiveSettings ? resolveActiveAgentPair(effectiveSettings) : undefined
   const bridgeLoader =
@@ -101,7 +160,13 @@ export function SessionCreationView({
         className="mx-auto flex min-h-full w-full max-w-[64rem] flex-col px-section pt-section sm:px-spacious"
         onSubmit={(event) => {
           event.preventDefault()
-          if (effectiveSettings && settingsAvailable) onCreate(effectiveSettings)
+          if (effectiveSettings && settingsAvailable && worktreeSelectionValid) {
+            if (resolvedWorktreeInput) {
+              onCreate(effectiveSettings, resolvedWorktreeInput)
+            } else {
+              onCreate(effectiveSettings)
+            }
+          }
         }}
       >
         <div className="flex-1">
@@ -146,6 +211,15 @@ export function SessionCreationView({
 
           {editorState?.current && effectiveSettings && mergedCatalogs ? (
             <>
+              <SessionWorktreeSection
+                project={project}
+                overview={activeWorktreeOverview}
+                draft={worktreeDraft}
+                disabled={creating}
+                onChange={setWorktreeDraft}
+                onJumpToSession={onJumpToSession}
+              />
+
               <section className="py-section" aria-labelledby="session-scope-title">
                 <h2
                   id="session-scope-title"
@@ -221,7 +295,18 @@ export function SessionCreationView({
           ) : null}
         </div>
 
-        <footer className="sticky bottom-0 -mx-section mt-section flex flex-wrap items-center justify-end gap-group border-t border-border bg-surface px-section py-group sm:-mx-spacious sm:px-spacious">
+        <footer className="sticky bottom-0 -mx-section mt-section flex flex-wrap items-center justify-between gap-group border-t border-border bg-surface px-section py-group sm:-mx-spacious sm:px-spacious">
+          <span className="text-caption text-tertiary">
+            {activeWorktreeOverview?.isGitRepo
+              ? !worktreeSelectionValid
+                ? 'Select an available preserved worktree or switch to Create new worktree'
+                : resolvedWorktreeInput?.mode === 'new'
+                  ? `Will create isolated worktree from ${resolvedWorktreeInput.baseRef ?? activeWorktreeOverview.currentBranch ?? 'HEAD'} + copy .env*`
+                  : resolvedWorktreeInput?.mode === 'reuse'
+                    ? `Will attach preserved worktree ${activeWorktreeOverview.worktrees.find((item) => item.id === resolvedWorktreeInput.worktreeId)?.branchName ?? ''}`
+                    : `Runs in Main directory${activeWorktreeOverview.currentBranch ? ` (${activeWorktreeOverview.currentBranch})` : ''}`
+              : null}
+          </span>
           <div className="flex items-center gap-group">
             <button
               className="h-9 rounded-control px-4 text-body font-medium text-secondary hover:bg-surface-muted hover:text-primary"
@@ -237,6 +322,7 @@ export function SessionCreationView({
               disabled={
                 !effectiveSettings ||
                 !settingsAvailable ||
+                !worktreeSelectionValid ||
                 loading ||
                 pairCatalogLoading ||
                 creating
@@ -245,7 +331,14 @@ export function SessionCreationView({
               aria-busy={creating}
             >
               {creating ? <span className="primary-action-spinner" aria-hidden="true" /> : null}
-              {creating ? 'Creating Session' : 'Create Session'}
+              {creating
+                ? resolvedWorktreeInput || worktreeDraft.mode === 'worktree'
+                  ? 'Creating Worktree'
+                  : 'Creating Session'
+                : resolvedWorktreeInput ||
+                    (activeWorktreeOverview?.isGitRepo && worktreeDraft.mode === 'worktree')
+                  ? 'Create Session in Worktree'
+                  : 'Create Session'}
             </button>
           </div>
         </footer>
