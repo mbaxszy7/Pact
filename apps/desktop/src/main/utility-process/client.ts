@@ -178,6 +178,7 @@ import {
   forwardReadSessionDiffFile,
   forwardReadWorkspaceChangeFile,
   forwardReadWorkspaceChanges,
+  forwardRestoreAndForkSessionCheckpoint,
   forwardRestoreSessionCheckpoint,
   type WorkspaceChangesUtilityClientMethods,
 } from './workspace-changes-client'
@@ -2488,6 +2489,10 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
   restoreSessionCheckpoint: NonNullable<
     WorkspaceChangesUtilityClientMethods['restoreSessionCheckpoint']
   > = (input) => forwardRestoreSessionCheckpoint((r, t, ms) => this.request(r, t, ms), input)
+
+  restoreAndForkSessionCheckpoint: NonNullable<
+    WorkspaceChangesUtilityClientMethods['restoreAndForkSessionCheckpoint']
+  > = (input) => forwardRestoreAndForkSessionCheckpoint((r, t, ms) => this.request(r, t, ms), input)
 
   readSessionDiff: NonNullable<WorkspaceChangesUtilityClientMethods['readSessionDiff']> = (input) =>
     forwardReadSessionDiff((r, t, ms) => this.request(r, t, ms), input)

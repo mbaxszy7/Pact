@@ -33,6 +33,7 @@ import {
   sessionSettingsSaveInputSchema,
   sessionPermissionSaveInputSchema,
   sessionSpeedSaveInputSchema,
+  sessionCheckpointRestoreAndForkInputSchema,
   sessionCheckpointRestoreInputSchema,
   sessionCheckpointRestorePreviewInputSchema,
   sessionCheckpointsListInputSchema,
@@ -554,6 +555,20 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
+  ipcMain.handle(IPC_CHANNELS.sessionCheckpointRestoreAndFork, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionCheckpointRestoreAndForkInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.restoreAndForkSessionCheckpoint
+      ? utilityClient.restoreAndForkSessionCheckpoint(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: {
+            code: 'VALIDATION' as const,
+            message: 'Choose a valid Session Checkpoint and fork confirmation.',
+          },
+        })
+  })
+
   ipcMain.handle(IPC_CHANNELS.sessionDiffRead, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionDiffReadInputSchema.safeParse(rawInput)
@@ -611,6 +626,7 @@ export function registerWorkspaceIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.sessionCheckpointsList)
     ipcMain.removeHandler(IPC_CHANNELS.sessionCheckpointRestorePreview)
     ipcMain.removeHandler(IPC_CHANNELS.sessionCheckpointRestore)
+    ipcMain.removeHandler(IPC_CHANNELS.sessionCheckpointRestoreAndFork)
     ipcMain.removeHandler(IPC_CHANNELS.sessionDiffRead)
     ipcMain.removeHandler(IPC_CHANNELS.sessionDiffFileRead)
   }

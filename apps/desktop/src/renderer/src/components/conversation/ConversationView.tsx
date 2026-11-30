@@ -165,6 +165,9 @@ export interface ConversationViewProps {
   onDismissPeerProposal: (proposalId: string) => Promise<boolean>
   onUndoWorkspaceChanges: (changeSetId: string) => Promise<boolean>
   onUndoWorkspaceFile?: ((changeSetId: string, path: string) => Promise<boolean>) | undefined
+  onRequestRestoreCheckpoint?:
+    | ((checkpointId: string, options?: { fromForkedDivider?: boolean }) => void)
+    | undefined
   activeWorkspaceDiff?: { sessionId: string; changeSetId: string; path: string } | undefined
   activeWorkspaceFilePath?: string | undefined
   onRespondNativeInput: (input: import('@pact/contracts').NativeInputRespond) => Promise<boolean>
@@ -257,6 +260,7 @@ export function ConversationView({
   onDismissPeerProposal,
   onUndoWorkspaceChanges,
   onUndoWorkspaceFile,
+  onRequestRestoreCheckpoint,
   activeWorkspaceDiff,
   activeWorkspaceFilePath,
   onRespondNativePermission,
@@ -882,18 +886,113 @@ export function ConversationView({
 
   const { renderWorkspaceChanges } = useConversationWorkspaceChanges({
     sessionId: session.id,
+    isSideChat,
     visible,
     snapshot,
     latestChangesRun: latestRun,
+    hasNewerHistory: Boolean(history.window?.hasNewer),
     activeRun,
     activeWorkspaceDiff,
     activeWorkspaceFilePath,
     onUndoWorkspaceChanges,
     onUndoWorkspaceFile,
+    onRequestRestoreCheckpoint,
     onPrepareWorkspaceChanges,
     onOpenWorkspaceChanges,
     onNotice,
   })
+
+  const workspaceRecoveryRequired = Boolean(
+    !isSideChat &&
+    onRequestRestoreCheckpoint &&
+    snapshot?.runs.some((run) => run.workspaceChanges?.state === 'recovery_required'),
+  )
+  const [recoveringSessionId, setRecoveringSessionId] = useState<string | undefined>()
+  const recoveringWorkspace = recoveringSessionId === session.id
+  const recoveryMountedRef = useRef(true)
+  const recoverySessionIdRef = useRef(session.id)
+  useLayoutEffect(() => {
+    recoverySessionIdRef.current = session.id
+  }, [session.id])
+  useEffect(() => {
+    recoveryMountedRef.current = true
+    return () => {
+      recoveryMountedRef.current = false
+    }
+  }, [])
+  const handleRecoverWorkspace = useCallback((): void => {
+    if (
+      !onRequestRestoreCheckpoint ||
+      recoveringWorkspace ||
+      typeof window.pact?.listSessionCheckpoints !== 'function'
+    ) {
+      return
+    }
+    const requestedSessionId = session.id
+    setRecoveringSessionId(requestedSessionId)
+    const lookupRecovery = async (): Promise<void> => {
+      try {
+        const MAX_CHECKPOINT_PAGES = 32
+        let afterSequence: number | undefined
+        let latestProtective: { id: string; sequence: number } | undefined
+        let latestFallback: { id: string; sequence: number } | undefined
+
+        for (let pageIndex = 0; pageIndex < MAX_CHECKPOINT_PAGES; pageIndex += 1) {
+          // oxlint-disable-next-line no-await-in-loop -- Cursor pagination follows ascending sequence pages to reach the newest checkpoint.
+          const result = await window.pact.listSessionCheckpoints?.({
+            sessionId: requestedSessionId,
+            ...(afterSequence !== undefined ? { afterSequence } : {}),
+          })
+          if (!recoveryMountedRef.current || recoverySessionIdRef.current !== requestedSessionId) {
+            return
+          }
+          if (!result) return
+          if (!result.ok) {
+            onNotice(result.error.message)
+            return
+          }
+          for (const item of result.value.checkpoints) {
+            if (!latestFallback || item.sequence > latestFallback.sequence) {
+              latestFallback = { id: item.id, sequence: item.sequence }
+            }
+            if (
+              item.kind === 'protective_restore' &&
+              (!latestProtective || item.sequence > latestProtective.sequence)
+            ) {
+              latestProtective = { id: item.id, sequence: item.sequence }
+            }
+          }
+          const nextSequence = result.value.nextSequence
+          if (
+            nextSequence === null ||
+            nextSequence === undefined ||
+            (afterSequence !== undefined && nextSequence <= afterSequence)
+          ) {
+            break
+          }
+          afterSequence = nextSequence
+        }
+
+        const target = latestProtective ?? latestFallback
+        if (!target) {
+          onNotice('No recovery snapshot was found for this session.')
+          return
+        }
+        onRequestRestoreCheckpoint(target.id)
+      } catch {
+        if (recoveryMountedRef.current && recoverySessionIdRef.current === requestedSessionId) {
+          onNotice('Couldn’t look up recovery snapshots right now. Try again.')
+        }
+      } finally {
+        if (recoveryMountedRef.current) {
+          setRecoveringSessionId((current) =>
+            current === requestedSessionId ? undefined : current,
+          )
+        }
+      }
+    }
+    void lookupRecovery()
+  }, [onNotice, onRequestRestoreCheckpoint, recoveringWorkspace, session.id])
 
   const {
     transcriptRef,
@@ -1832,6 +1931,7 @@ export function ConversationView({
                         onAcceptPeerProposal={onAcceptPeerProposal}
                         onDismissPeerProposal={onDismissPeerProposal}
                         onViewSavedResponse={viewSavedResponse}
+                        onRequestRestoreCheckpoint={onRequestRestoreCheckpoint}
                         renderWorkspaceChanges={renderWorkspaceChanges}
                       />
                     </li>
@@ -2054,6 +2154,9 @@ export function ConversationView({
         onSaveSessionPermission={onSaveSessionPermission}
         onSaveSessionSpeed={onSaveSessionSpeed}
         onInputHeightDelta={handleInputHeightDelta}
+        workspaceRecoveryRequired={workspaceRecoveryRequired}
+        recoveringWorkspace={recoveringWorkspace}
+        onRecoverWorkspace={workspaceRecoveryRequired ? handleRecoverWorkspace : undefined}
       />
 
       {replacement && replacementTask ? (

@@ -10,7 +10,6 @@ import {
   X,
 } from 'lucide-react'
 import {
-  Component,
   lazy,
   Suspense,
   useCallback,
@@ -19,27 +18,56 @@ import {
   useLayoutEffect,
   useRef,
   useState,
-  type ReactNode,
 } from 'react'
 
-import {
-  WORKSPACE_CHANGE_FILES,
-  WORKSPACE_CHANGE_PAGE_FILES,
-  WORKSPACE_OPERATION_TIMEOUT_MS,
-  WORKSPACE_PREVIEW_BYTES,
-  type FileCommentAnchor,
-  type ProjectFile,
-  type WorkspaceChangeFilePreview,
-  type WorkspaceChangeSet,
-  type WorkspaceChangesPage,
-  type WorkspaceFileChange,
-} from '@pact/contracts'
+import { WORKSPACE_CHANGE_FILES, type FileCommentAnchor, type ProjectFile } from '@pact/contracts'
 
-import type { RenderedViewerTarget } from './ProjectCodeViewer'
+import type {
+  DiffHunkState,
+  ProjectDiffViewerHandle,
+  RenderedViewerTarget,
+} from './ProjectCodeViewer'
 import type { FileCommentSaveOutcome } from './ProjectFilePanel'
 
 import { PlainFileViewer } from './PlainFileViewer'
 import { projectFileLanguage } from './project-file-language'
+import {
+  readError,
+  useChangedFilesList,
+  useNextSavedFile,
+  useSavedPreview,
+  type CachedPreviewEntry,
+  type WorkspaceChangesPanelState,
+} from './useWorkspaceChangesData'
+import {
+  DEFAULT_DIFF_VIEWER_PREFERENCES,
+  DiffControlsStrip,
+  isDiffPanelShortcutBlocked,
+  SavedCodeBoundary,
+  WholeSessionDiffView,
+  WorkspaceChangesScopeBar,
+  type DiffViewerPreferences,
+} from './WholeSessionDiffView'
+import {
+  FILE_KIND_BADGE,
+  isWorkspaceFileUndone,
+  MAX_COMMENT_DRAFTS,
+  putBoundedCommentDraft,
+  putBoundedPreviewCache,
+  splitFilePath,
+  unavailableMessage,
+  type PendingWorkspaceCommentSubmit,
+  type PendingWorkspaceNavigation,
+  type WorkspaceChangesCommentOptions,
+  type WorkspaceChangesNavigationTarget,
+  type WorkspaceCommentDraft,
+} from './workspace-changes-helpers'
+
+export type {
+  WorkspaceChangesCommentOptions,
+  WorkspaceChangesNavigationTarget,
+  WorkspaceChangesPanelState,
+}
 
 const ProjectCodeViewer = lazy(async () => {
   const module = await import('./ProjectCodeViewer')
@@ -54,142 +82,6 @@ const RecordedPatchViewer = lazy(async () => {
   return { default: module.RecordedPatchViewer }
 })
 
-const PREVIEW_CACHE_MAX_ENTRIES = 48
-const MAX_COMMENT_DRAFTS = 8
-
-export interface WorkspaceChangesCommentOptions {
-  commentId?: string | undefined
-  sessionId?: string | undefined
-  requestId?: string | undefined
-  mode?: 'create' | 'edit' | undefined
-}
-
-export interface WorkspaceChangesNavigationTarget {
-  sessionId: string
-  changeSetId: string
-  path: string
-  revision?: number | undefined
-  expectedGeneration?: number | undefined
-}
-
-interface PendingWorkspaceCommentSubmit {
-  requestId: string
-  body: string
-  mode: 'create' | 'edit'
-}
-
-interface WorkspaceCommentDraft {
-  draftKey: string
-  path: string
-  contentHash: string
-  draftId: string
-  commentId: string
-  persisted: boolean
-  pendingSubmit?: PendingWorkspaceCommentSubmit | undefined
-  anchor: FileCommentAnchor
-  quote: string
-  body: string
-}
-
-type PendingWorkspaceNavigation =
-  | {
-      kind: 'internal'
-      targetPath: string
-      direction: number
-      sourceDraftKey: string
-      capturedEpoch: number
-    }
-  | {
-      kind: 'external'
-      target: WorkspaceChangesNavigationTarget
-      sourceDraftKey: string
-      capturedEpoch: number
-    }
-
-function putBoundedCommentDraft(
-  drafts: ReadonlyMap<string, WorkspaceCommentDraft>,
-  draftKey: string,
-  draft: WorkspaceCommentDraft,
-): { next: Map<string, WorkspaceCommentDraft>; evictedBlocked: boolean } {
-  const next = new Map(drafts)
-  if (next.has(draftKey)) {
-    next.delete(draftKey)
-    next.set(draftKey, draft)
-    return { next, evictedBlocked: false }
-  }
-  while (next.size >= MAX_COMMENT_DRAFTS) {
-    let emptyKey: string | undefined
-    for (const [key, entry] of next) {
-      if (entry.body.trim().length === 0) {
-        emptyKey = key
-        break
-      }
-    }
-    if (emptyKey === undefined) {
-      return { next: new Map(drafts), evictedBlocked: true }
-    }
-    next.delete(emptyKey)
-  }
-  next.set(draftKey, draft)
-  return { next, evictedBlocked: false }
-}
-
-function isWorkspaceFileUndone(
-  file: Pick<WorkspaceFileChange, 'path' | 'undone' | 'undoStrategy'> | undefined,
-  changeSet: WorkspaceChangeSet | undefined,
-  locallyUndonePaths: ReadonlySet<string>,
-  revision: number,
-  path: string,
-): boolean {
-  if (file?.undone) return true
-  if (locallyUndonePaths.has(`${revision}:${path}`)) return true
-  if (changeSet?.state === 'undone' && file?.undoStrategy !== 'unavailable') return true
-  return false
-}
-
-const FILE_KIND_BADGE = {
-  added: {
-    code: 'A',
-    label: 'Added',
-    className: 'bg-diff-added text-diff-added-foreground',
-  },
-  modified: {
-    code: 'M',
-    label: 'Modified',
-    className: 'bg-status-info-muted text-status-info-foreground',
-  },
-  deleted: {
-    code: 'D',
-    label: 'Deleted',
-    className: 'bg-diff-removed text-diff-removed-foreground',
-  },
-  renamed: {
-    code: 'R',
-    label: 'Renamed',
-    className: 'bg-status-warning-muted text-status-warning-foreground',
-  },
-} as const satisfies Record<
-  WorkspaceFileChange['kind'],
-  { code: string; label: string; className: string }
->
-
-export interface WorkspaceChangesPanelState {
-  sessionId: string
-  changeSetId: string
-  path: string
-  revision?: number | undefined
-}
-
-interface PreviewReadState {
-  key: string
-  loading: boolean
-  preview?: WorkspaceChangeFilePreview
-  patches?: string[]
-  error?: { message: string; retryable: boolean }
-}
-
-type CachedPreviewEntry = Omit<PreviewReadState, 'loading'>
-
 interface SettledPreviewSnapshot {
   revision: number
   path: string
@@ -199,771 +91,6 @@ interface SettledPreviewSnapshot {
   patchFile?: ProjectFile | undefined
   patches?: string[] | undefined
   needsPatch: boolean
-}
-
-function splitFilePath(path: string): { name: string; directory: string } {
-  const normalized = path.replace(/\\/gu, '/')
-  const lastSlash = normalized.lastIndexOf('/')
-  if (lastSlash === -1) return { name: path, directory: '' }
-  return {
-    name: normalized.slice(lastSlash + 1),
-    directory: normalized.slice(0, lastSlash + 1),
-  }
-}
-
-function unavailableMessage(
-  reason: Extract<WorkspaceChangeFilePreview, { status: 'unavailable' }>['reason'],
-): string {
-  const messages = {
-    not_recorded: 'Full file versions weren’t recorded by the agent.',
-    not_final: 'This change isn’t finalized yet.',
-    blob_missing: 'The saved file version is missing.',
-    blob_corrupt: 'The saved file version failed integrity verification.',
-    too_large: 'This file version is too large to preview.',
-    unsupported_encoding: 'Only UTF-8 text files can be previewed.',
-    temporary_io: 'Couldn’t read this saved version. Try again.',
-  }
-  return messages[reason]
-}
-
-function putBoundedPreviewCache(
-  cache: ReadonlyMap<string, CachedPreviewEntry>,
-  key: string,
-  entry: CachedPreviewEntry,
-): Map<string, CachedPreviewEntry> {
-  const next = new Map(cache)
-  next.delete(key)
-  next.set(key, entry)
-  while (next.size > PREVIEW_CACHE_MAX_ENTRIES) {
-    const oldest = next.keys().next().value
-    if (oldest === undefined) break
-    next.delete(oldest)
-  }
-  return next
-}
-
-// Each side owns one bounded result and deadline. Retrying it cannot discard the other sides.
-function useSavedPreview(
-  { sessionId, changeSetId, path, revision }: WorkspaceChangesPanelState,
-  side: WorkspaceChangeFilePreview['side'],
-  previewCache: ReadonlyMap<string, CachedPreviewEntry>,
-  onCacheEntry: (key: string, entry: CachedPreviewEntry) => void,
-  onEvictEntry: (key: string) => void,
-  enabled = true,
-  patchCount = 1,
-): PreviewReadState & { retry: () => void } {
-  const [attempt, setAttempt] = useState(0)
-  const key = JSON.stringify([
-    sessionId,
-    changeSetId,
-    path,
-    revision ?? 0,
-    side,
-    patchCount,
-    attempt,
-  ])
-  const cachedForKey = enabled ? previewCache.get(key) : undefined
-  const [read, setRead] = useState<Omit<PreviewReadState, 'loading'>>({ key })
-
-  useEffect(() => {
-    if (!enabled || cachedForKey) return undefined
-    let cancelled = false
-    const fail = (message: string, retryable: boolean): void => {
-      if (!cancelled) setRead({ key, error: { message, retryable } })
-    }
-    const timeout = window.setTimeout(() => {
-      fail('Loading this preview took too long. Try again.', true)
-      cancelled = true
-    }, WORKSPACE_OPERATION_TIMEOUT_MS)
-    const load = async (): Promise<void> => {
-      let first: WorkspaceChangeFilePreview | undefined
-      const patches: string[] = []
-      let bytes = 0
-      for (let index = 0; index < (side === 'patch' ? patchCount : 1); index += 1) {
-        if (cancelled) return
-        const patchIndex = side === 'patch' ? index : undefined
-        // oxlint-disable-next-line no-await-in-loop -- Immutable patches are read sequentially under one deadline and aggregate byte budget.
-        const result = await window.pact.readWorkspaceChangeFile({
-          changeSetId,
-          path,
-          side,
-          ...(side === 'patch' ? { patchIndex } : {}),
-        })
-        if (cancelled) return undefined
-        if (!result.ok) {
-          fail(
-            result.error.message,
-            result.error.code === 'TIMEOUT' || result.error.code === 'RUNTIME_UNAVAILABLE',
-          )
-          return undefined
-        }
-        const preview = result.value
-        const identity = preview.status === 'available' ? preview.file : preview
-        if (
-          preview.changeSetId !== changeSetId ||
-          preview.side !== side ||
-          preview.patchIndex !== patchIndex ||
-          identity.sessionId !== sessionId ||
-          identity.relativePath !== path
-        ) {
-          fail('This preview doesn’t match the selected changes.', false)
-          return undefined
-        }
-        if (side === 'patch' && preview.patchCount !== patchCount) {
-          fail('These file changes were updated. Reopen this file.', true)
-          return
-        }
-        first ??= preview
-        if (preview.status === 'unavailable') {
-          const entry: CachedPreviewEntry = { key, preview }
-          if (preview.reason !== 'temporary_io' && preview.reason !== 'not_final') {
-            onCacheEntry(key, entry)
-          }
-          setRead(entry)
-          return
-        }
-        if (side === 'patch') {
-          bytes += new TextEncoder().encode(preview.file.content).byteLength
-          if (bytes > WORKSPACE_PREVIEW_BYTES) {
-            fail('This change is too large to preview.', false)
-            return
-          }
-          patches.push(preview.file.content)
-        }
-      }
-      if (first) {
-        const entry: CachedPreviewEntry = {
-          key,
-          preview: first,
-          ...(side === 'patch' ? { patches } : {}),
-        }
-        onCacheEntry(key, entry)
-        setRead(entry)
-      }
-    }
-    void load()
-      .catch(() => fail('Couldn’t load this preview. Try again.', true))
-      .finally(() => window.clearTimeout(timeout))
-    return () => {
-      cancelled = true
-      window.clearTimeout(timeout)
-    }
-  }, [sessionId, changeSetId, path, side, patchCount, key, enabled, cachedForKey, onCacheEntry])
-
-  const active = cachedForKey ?? (read.key === key ? read : { key })
-  return {
-    ...active,
-    loading: enabled && !active.preview && !active.error,
-    retry: () => {
-      onEvictEntry(key)
-      setAttempt((value) => value + 1)
-    },
-  }
-}
-
-function useNextSavedFile(
-  { sessionId, changeSetId, path, revision }: WorkspaceChangesPanelState,
-  enabled: boolean,
-): {
-  path?: string | null | undefined
-  page?: WorkspaceChangesPage | undefined
-  afterPath?: string | undefined
-  loading: boolean
-  error?: string | undefined
-  retry: () => void
-} {
-  const [attempt, setAttempt] = useState(0)
-  const [settlement, setSettlement] = useState(0)
-  const pendingRef = useRef(false)
-  const completedKey = useRef<string | undefined>(undefined)
-  const mounted = useRef(true)
-  const key = JSON.stringify([sessionId, changeSetId, path, revision ?? 0, attempt])
-  const [read, setRead] = useState<{
-    key: string
-    afterPath?: string | undefined
-    nextPath?: string | null | undefined
-    page?: WorkspaceChangesPage | undefined
-    error?: string | undefined
-  }>({
-    key: '',
-  })
-  useEffect(() => {
-    mounted.current = true
-    return () => {
-      mounted.current = false
-    }
-  }, [])
-  useEffect(() => {
-    if (!enabled || pendingRef.current || completedKey.current === key) return undefined
-    if (typeof window.pact?.readWorkspaceChanges !== 'function') return undefined
-    let retired = false
-    pendingRef.current = true
-    completedKey.current = undefined
-    const fail = (message: string): void => {
-      if (retired) return
-      completedKey.current = key
-      setRead({ key, error: message })
-    }
-    const timeout = window.setTimeout(() => {
-      fail('Loading the next file took too long. Try again.')
-      retired = true
-    }, WORKSPACE_OPERATION_TIMEOUT_MS)
-    const load = async (): Promise<void> => {
-      const result = await window.pact.readWorkspaceChanges({ changeSetId, afterPath: path })
-      if (retired) return
-      if (!result.ok) {
-        fail(result.error.message || 'Couldn’t load the next file. Try again.')
-        return
-      }
-      const page = result.value
-      if (page.changeSet.id !== changeSetId || page.changeSet.sessionId !== sessionId)
-        throw new Error('These files don’t match the selected changes.')
-      if (revision !== undefined && (page.changeSet.revision ?? 0) !== revision)
-        throw new Error('The file changes were updated. Reopen this card.')
-      const next = page.files[0]
-      if (
-        page.files.length > WORKSPACE_CHANGE_PAGE_FILES ||
-        next?.path === path ||
-        next?.hidden ||
-        (!next && page.nextPath !== null)
-      )
-        throw new Error('Couldn’t load the next file. Reopen this card.')
-      completedKey.current = key
-      setRead({ key, afterPath: path, nextPath: next?.path ?? null, page })
-    }
-    void load()
-      .catch((failure: unknown) =>
-        fail(
-          failure instanceof Error ? failure.message : 'Couldn’t load the next file. Try again.',
-        ),
-      )
-      .finally(() => {
-        window.clearTimeout(timeout)
-        pendingRef.current = false
-        if (mounted.current) {
-          setSettlement((value) => value + 1)
-        }
-      })
-    return () => {
-      retired = true
-      window.clearTimeout(timeout)
-    }
-    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Settlement retries the current key after a retired request releases pendingRef.
-  }, [sessionId, changeSetId, path, revision, key, enabled, settlement])
-  const current = read.key === key ? read : undefined
-  const bridgeAvailable = typeof window.pact?.readWorkspaceChanges === 'function'
-  return {
-    path: current?.nextPath,
-    page: current?.page,
-    afterPath: current?.afterPath,
-    error: current?.error,
-    loading:
-      enabled &&
-      bridgeAvailable &&
-      (!current || (current.nextPath === undefined && !current.error)),
-    retry: () => setAttempt((value) => value + 1),
-  }
-}
-
-interface ActiveLoadMoreRequest {
-  requestId: number
-  listKey: string
-  revision: number
-  startCursor: string
-  timeout: number
-  timedOut: boolean
-  retired: boolean
-}
-
-function useChangedFilesList({
-  sessionId,
-  changeSetId,
-  revision,
-}: Pick<WorkspaceChangesPanelState, 'sessionId' | 'changeSetId' | 'revision'>): {
-  changeSet?: WorkspaceChangeSet | undefined
-  loadedRevision?: number | undefined
-  files: WorkspaceFileChange[]
-  nextPath: string | null
-  loading: boolean
-  loadingMore: boolean
-  error?: string | undefined
-  loadMoreError?: string | undefined
-  loadMore: () => void
-  mergePage: (page: WorkspaceChangesPage, afterPath: string) => void
-  refresh: () => void
-} {
-  const [refreshCount, setRefreshCount] = useState(0)
-  const [state, setState] = useState<{
-    key: string
-    changeSet?: WorkspaceChangeSet | undefined
-    loadedRevision?: number | undefined
-    files: WorkspaceFileChange[]
-    nextPath: string | null
-    loadingMore: boolean
-    error?: string | undefined
-    loadMoreError?: string | undefined
-  }>({
-    key: '',
-    files: [],
-    nextPath: null,
-    loadingMore: false,
-  })
-  const mountedRef = useRef(true)
-  const minRevisionRef = useRef<number>(revision ?? 0)
-  const loadMoreRequestSeqRef = useRef(0)
-  const activeLoadMoreRef = useRef<ActiveLoadMoreRequest | undefined>(undefined)
-  const pendingRetryRef = useRef<string | undefined>(undefined)
-  const listKey = JSON.stringify([sessionId, changeSetId, revision ?? 0, refreshCount])
-  const listKeyRef = useRef(listKey)
-
-  useEffect(() => {
-    mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-      pendingRetryRef.current = undefined
-      if (activeLoadMoreRef.current) {
-        window.clearTimeout(activeLoadMoreRef.current.timeout)
-        activeLoadMoreRef.current.retired = true
-      }
-    }
-  }, [])
-
-  useEffect(() => {
-    listKeyRef.current = listKey
-  }, [listKey])
-
-  useEffect(() => {
-    if (revision !== undefined && revision > minRevisionRef.current) {
-      minRevisionRef.current = revision
-    }
-  }, [revision])
-
-  useEffect(() => {
-    if (typeof window.pact?.readWorkspaceChanges !== 'function') return undefined
-    let cancelled = false
-    pendingRetryRef.current = undefined
-    if (activeLoadMoreRef.current) {
-      window.clearTimeout(activeLoadMoreRef.current.timeout)
-      activeLoadMoreRef.current.retired = true
-    }
-    const expectedMinRevision = Math.max(revision ?? 0, minRevisionRef.current)
-    const timeout = window.setTimeout(() => {
-      if (cancelled || !mountedRef.current) return
-      cancelled = true
-      setState({
-        key: listKey,
-        files: [],
-        nextPath: null,
-        loadingMore: false,
-        error: 'Loading changed files took too long.',
-      })
-    }, WORKSPACE_OPERATION_TIMEOUT_MS)
-
-    const loadInitial = async (): Promise<void> => {
-      const result = await window.pact.readWorkspaceChanges({ changeSetId })
-      if (cancelled || !mountedRef.current) return
-      if (!result.ok) {
-        setState({
-          key: listKey,
-          files: [],
-          nextPath: null,
-          loadingMore: false,
-          error: result.error.message || 'Couldn’t load changed files.',
-        })
-        return
-      }
-      const page = result.value
-      if (page.changeSet.id !== changeSetId || page.changeSet.sessionId !== sessionId) {
-        setState({
-          key: listKey,
-          files: [],
-          nextPath: null,
-          loadingMore: false,
-          error: 'These files don’t match the selected changes.',
-        })
-        return
-      }
-      const pageRevision = page.changeSet.revision ?? 0
-      if (
-        (revision !== undefined && pageRevision < revision) ||
-        pageRevision < expectedMinRevision
-      ) {
-        setState({
-          key: listKey,
-          files: [],
-          nextPath: null,
-          loadingMore: false,
-          error: 'Changed files were updated while loading. Try again.',
-        })
-        return
-      }
-      if (page.files.length > WORKSPACE_CHANGE_PAGE_FILES) {
-        setState({
-          key: listKey,
-          files: [],
-          nextPath: null,
-          loadingMore: false,
-          error: 'Couldn’t load changed files.',
-        })
-        return
-      }
-      const visibleFiles = page.files.filter((f) => !f.hidden)
-      if (new Set(visibleFiles.map((f) => f.path)).size !== visibleFiles.length) {
-        setState({
-          key: listKey,
-          files: [],
-          nextPath: null,
-          loadingMore: false,
-          error: 'Changed file list contained duplicate paths.',
-        })
-        return
-      }
-      minRevisionRef.current = Math.max(minRevisionRef.current, pageRevision)
-      setState({
-        key: listKey,
-        changeSet: page.changeSet,
-        loadedRevision: pageRevision,
-        files: visibleFiles,
-        nextPath: page.nextPath,
-        loadingMore: false,
-      })
-    }
-
-    void loadInitial()
-      .catch(() => {
-        if (!cancelled && mountedRef.current) {
-          setState({
-            key: listKey,
-            files: [],
-            nextPath: null,
-            loadingMore: false,
-            error: 'Couldn’t load changed files.',
-          })
-        }
-      })
-      .finally(() => window.clearTimeout(timeout))
-
-    return () => {
-      cancelled = true
-      window.clearTimeout(timeout)
-      if (pendingRetryRef.current === listKey) {
-        pendingRetryRef.current = undefined
-      }
-      if (activeLoadMoreRef.current?.listKey === listKey) {
-        window.clearTimeout(activeLoadMoreRef.current.timeout)
-        activeLoadMoreRef.current.retired = true
-      }
-    }
-  }, [sessionId, changeSetId, listKey, revision])
-
-  const bridgeAvailable = typeof window.pact?.readWorkspaceChanges === 'function'
-  const settled = state.key === listKey
-  const active = settled
-    ? state
-    : {
-        key: listKey,
-        files: [] as WorkspaceFileChange[],
-        nextPath: null,
-        loadingMore: false,
-      }
-
-  const refresh = useCallback(() => {
-    setRefreshCount((value) => value + 1)
-  }, [])
-
-  const startLoadMoreRef = useRef<() => boolean>(() => false)
-
-  const startLoadMore = useCallback((): boolean => {
-    if (
-      !active.nextPath ||
-      active.loadedRevision === undefined ||
-      active.files.length >= WORKSPACE_CHANGE_FILES ||
-      typeof window.pact?.readWorkspaceChanges !== 'function'
-    )
-      return false
-    const expectedKey = listKey
-    if (activeLoadMoreRef.current) {
-      // Never overlap a second physical IPC while the previous request has not settled.
-      if (activeLoadMoreRef.current.timedOut || activeLoadMoreRef.current.retired) {
-        pendingRetryRef.current = expectedKey
-        setState((current) =>
-          current.key === expectedKey
-            ? { ...current, loadingMore: true, loadMoreError: undefined }
-            : current,
-        )
-        return true
-      }
-      return false
-    }
-    const startCursor = active.nextPath
-    const expectedRevision = active.loadedRevision
-    const requestId = ++loadMoreRequestSeqRef.current
-    pendingRetryRef.current = undefined
-    let localTimedOut = false
-    const timeout = window.setTimeout(() => {
-      localTimedOut = true
-      if (
-        !mountedRef.current ||
-        activeLoadMoreRef.current?.requestId !== requestId ||
-        activeLoadMoreRef.current.retired ||
-        listKeyRef.current !== expectedKey
-      ) {
-        return
-      }
-      activeLoadMoreRef.current.timedOut = true
-      setState((current) =>
-        current.key === expectedKey
-          ? { ...current, loadingMore: false, loadMoreError: 'Loading more files took too long.' }
-          : current,
-      )
-    }, WORKSPACE_OPERATION_TIMEOUT_MS)
-
-    activeLoadMoreRef.current = {
-      requestId,
-      listKey: expectedKey,
-      revision: expectedRevision,
-      startCursor,
-      timeout,
-      timedOut: false,
-      retired: false,
-    }
-    setState((current) =>
-      current.key === expectedKey
-        ? { ...current, loadingMore: true, loadMoreError: undefined }
-        : current,
-    )
-
-    const isCurrentRequest = (): boolean =>
-      mountedRef.current &&
-      !localTimedOut &&
-      activeLoadMoreRef.current?.requestId === requestId &&
-      !activeLoadMoreRef.current.retired &&
-      listKeyRef.current === expectedKey
-
-    const run = async (): Promise<void> => {
-      const result = await window.pact.readWorkspaceChanges({
-        changeSetId,
-        afterPath: startCursor,
-      })
-      if (!isCurrentRequest()) return
-      if (!result.ok) {
-        setState((current) =>
-          current.key === expectedKey
-            ? {
-                ...current,
-                loadingMore: false,
-                loadMoreError: result.error.message || 'Couldn’t load more files.',
-              }
-            : current,
-        )
-        return
-      }
-      const page = result.value
-      if (page.changeSet.id !== changeSetId || page.changeSet.sessionId !== sessionId) {
-        setState((current) =>
-          current.key === expectedKey
-            ? {
-                ...current,
-                loadingMore: false,
-                loadMoreError: 'These files don’t match the selected changes.',
-              }
-            : current,
-        )
-        return
-      }
-      const pageRevision = page.changeSet.revision ?? 0
-      if (pageRevision !== expectedRevision) {
-        // Revision changed mid-pagination: discard mixed page results and reload cleanly from page 1.
-        if (pageRevision > expectedRevision) {
-          minRevisionRef.current = Math.max(minRevisionRef.current, pageRevision)
-          setRefreshCount((value) => value + 1)
-        } else {
-          setState((current) =>
-            current.key === expectedKey
-              ? {
-                  ...current,
-                  loadingMore: false,
-                  loadMoreError: 'Changed files were updated while loading. Try again.',
-                }
-              : current,
-          )
-        }
-        return
-      }
-      if (page.files.length > WORKSPACE_CHANGE_PAGE_FILES || page.nextPath === startCursor) {
-        setState((current) =>
-          current.key === expectedKey
-            ? {
-                ...current,
-                loadingMore: false,
-                loadMoreError: 'Couldn’t load the next page of changed files.',
-              }
-            : current,
-        )
-        return
-      }
-      setState((current) => {
-        if (current.key !== expectedKey || current.loadedRevision !== expectedRevision) {
-          return current
-        }
-        if (current.nextPath !== startCursor) {
-          return current.loadingMore ? { ...current, loadingMore: false } : current
-        }
-        const seen = new Set(current.files.map((item) => item.path))
-        const merged = [...current.files]
-        for (const item of page.files) {
-          if (!item.hidden && !seen.has(item.path) && merged.length < WORKSPACE_CHANGE_FILES) {
-            seen.add(item.path)
-            merged.push(item)
-          }
-        }
-        return {
-          ...current,
-          changeSet: page.changeSet,
-          files: merged,
-          nextPath: merged.length < WORKSPACE_CHANGE_FILES ? page.nextPath : null,
-          loadingMore: false,
-          loadMoreError: undefined,
-        }
-      })
-    }
-
-    void run()
-      .catch(() => {
-        if (!isCurrentRequest()) return
-        setState((current) =>
-          current.key === expectedKey
-            ? { ...current, loadingMore: false, loadMoreError: 'Couldn’t load more files.' }
-            : current,
-        )
-      })
-      .finally(() => {
-        window.clearTimeout(timeout)
-        if (activeLoadMoreRef.current?.requestId === requestId) {
-          activeLoadMoreRef.current = undefined
-        }
-        if (mountedRef.current && pendingRetryRef.current === listKeyRef.current) {
-          pendingRetryRef.current = undefined
-          if (!startLoadMoreRef.current()) {
-            setState((current) =>
-              current.key === listKeyRef.current && current.loadingMore
-                ? { ...current, loadingMore: false }
-                : current,
-            )
-          }
-        }
-      })
-    return true
-  }, [active.files.length, active.loadedRevision, active.nextPath, changeSetId, listKey, sessionId])
-
-  useLayoutEffect(() => {
-    startLoadMoreRef.current = startLoadMore
-  }, [startLoadMore])
-
-  const loadMore = useCallback(() => {
-    startLoadMore()
-  }, [startLoadMore])
-
-  const mergePage = useCallback(
-    (page: WorkspaceChangesPage, afterPath: string) => {
-      if (
-        page.changeSet.id !== changeSetId ||
-        page.changeSet.sessionId !== sessionId ||
-        page.files.length > WORKSPACE_CHANGE_PAGE_FILES
-      ) {
-        return
-      }
-      const pageRevision = page.changeSet.revision ?? 0
-      setState((current) => {
-        if (
-          current.key !== listKeyRef.current ||
-          !current.changeSet ||
-          current.loadedRevision !== pageRevision ||
-          current.files.length === 0 ||
-          current.files[current.files.length - 1]?.path !== afterPath
-        ) {
-          return current
-        }
-        const seen = new Set(current.files.map((item) => item.path))
-        const merged = [...current.files]
-        let added = 0
-        for (const item of page.files) {
-          if (!item.hidden && !seen.has(item.path) && merged.length < WORKSPACE_CHANGE_FILES) {
-            seen.add(item.path)
-            merged.push(item)
-            added += 1
-          }
-        }
-        const nextPath = merged.length < WORKSPACE_CHANGE_FILES ? page.nextPath : null
-        const advanced = added > 0 || current.nextPath !== nextPath
-        if (!advanced && !current.loadingMore && !current.loadMoreError) return current
-        if (advanced && pendingRetryRef.current === current.key) {
-          pendingRetryRef.current = undefined
-        }
-        return {
-          ...current,
-          changeSet: page.changeSet,
-          files: merged,
-          nextPath,
-          loadingMore: false,
-          loadMoreError: undefined,
-        }
-      })
-    },
-    [changeSetId, sessionId],
-  )
-
-  return {
-    changeSet: active.changeSet,
-    loadedRevision: active.loadedRevision,
-    files: active.files,
-    nextPath: active.nextPath,
-    loading: bridgeAvailable && !settled,
-    loadingMore: active.loadingMore,
-    error: active.error,
-    loadMoreError: active.loadMoreError,
-    loadMore,
-    mergePage,
-    refresh,
-  }
-}
-
-function readError(read: PreviewReadState): { message: string; retryable: boolean } | undefined {
-  if (read.error) return read.error
-  return read.preview?.status === 'unavailable'
-    ? {
-        message: unavailableMessage(read.preview.reason),
-        retryable: read.preview.reason === 'temporary_io',
-      }
-    : undefined
-}
-
-class SavedCodeBoundary extends Component<
-  { children: ReactNode; fallback: ReactNode; resetKey: string },
-  { failed: boolean; failedKey?: string | undefined }
-> {
-  override state: { failed: boolean; failedKey?: string | undefined } = { failed: false }
-
-  static getDerivedStateFromError(): { failed: boolean } {
-    return { failed: true }
-  }
-
-  static getDerivedStateFromProps(
-    props: { resetKey: string },
-    state: { failed: boolean; failedKey?: string | undefined },
-  ): { failed: boolean; failedKey?: string | undefined } | null {
-    if (state.failed && state.failedKey === undefined) {
-      return { failed: true, failedKey: props.resetKey }
-    }
-    if (state.failed && state.failedKey !== props.resetKey) {
-      return { failed: false, failedKey: undefined }
-    }
-    return null
-  }
-
-  override render(): ReactNode {
-    return this.state.failed ? this.props.fallback : this.props.children
-  }
 }
 
 interface WorkspaceChangesPanelProps {
@@ -984,11 +111,15 @@ interface WorkspaceChangesPanelProps {
   commentingDisabled?: boolean | undefined
   filePath?: string | undefined
   navigationEpoch?: number | undefined
+  changesNavigationToken?: number | undefined
   onRegisterNavigationGuard?:
     | ((guard: ((target: WorkspaceChangesNavigationTarget) => boolean) | undefined) => void)
     | undefined
   onConfirmExternalNavigation?: ((target: WorkspaceChangesNavigationTarget) => void) | undefined
   onFocusChanges?: (() => void) | undefined
+  canShowWholeSession?: boolean | undefined
+  sessionDiffRefreshToken?: string | number | undefined
+  onRequestRevertAll?: ((baselineCheckpointId: string) => void) | undefined
 }
 
 export function WorkspaceChangesPanel(props: WorkspaceChangesPanelProps): React.JSX.Element {
@@ -1012,16 +143,87 @@ function SavedChangesPanel({
   commentingDisabled = false,
   filePath,
   navigationEpoch,
+  changesNavigationToken,
   onRegisterNavigationGuard,
   onConfirmExternalNavigation,
   onFocusChanges,
+  canShowWholeSession = !onBackToSideChat,
+  sessionDiffRefreshToken = 0,
+  onRequestRevertAll,
 }: WorkspaceChangesPanelProps): React.JSX.Element {
   const effectivePath = filePath ?? state.path
   const effectiveState: WorkspaceChangesPanelState =
     effectivePath === state.path ? state : { ...state, path: effectivePath }
   const normalizedEffectivePath = effectiveState.path.replace(/\\/gu, '/')
 
+  const showWholeSessionTab =
+    canShowWholeSession && !onBackToSideChat && typeof window.pact?.readSessionDiff === 'function'
+  const scopeIdPrefix = useId()
+  const replyTabId = `${scopeIdPrefix}-reply-tab`
+  const sessionTabId = `${scopeIdPrefix}-session-tab`
+  const replyPanelId = `${scopeIdPrefix}-reply-panel`
+  const sessionPanelId = `${scopeIdPrefix}-session-panel`
+  const replyScopeKey = `${effectiveState.path}:${changesNavigationToken ?? 0}`
+  const [scopeState, setScopeState] = useState<{ scope: 'reply' | 'session'; key: string }>(() => ({
+    scope: 'reply',
+    key: replyScopeKey,
+  }))
+  const scope: 'reply' | 'session' = scopeState.key === replyScopeKey ? scopeState.scope : 'reply'
+  const setScope = useCallback(
+    (nextScope: 'reply' | 'session'): void => {
+      setScopeState({ scope: nextScope, key: replyScopeKey })
+    },
+    [replyScopeKey],
+  )
   const [mode, setMode] = useState<'diff' | 'after'>('diff')
+  const [diffPrefs, setDiffPrefs] = useState<DiffViewerPreferences>(DEFAULT_DIFF_VIEWER_PREFERENCES)
+  const countRequestKey = `${effectiveState.sessionId}:${sessionDiffRefreshToken}:${diffPrefs.ignoreWhitespace ? 'ws1' : 'ws0'}`
+  const [wholeSessionCountState, setWholeSessionCountState] = useState<{
+    key: string
+    count: number | null
+  }>({ key: countRequestKey, count: null })
+  const wholeSessionCount =
+    wholeSessionCountState.key === countRequestKey ? wholeSessionCountState.count : null
+  const handleWholeSessionCountChange = useCallback(
+    (count: number | null): void => {
+      setWholeSessionCountState({ key: countRequestKey, count })
+    },
+    [countRequestKey],
+  )
+
+  useEffect(() => {
+    if (!showWholeSessionTab || typeof window.pact?.readSessionDiff !== 'function') return undefined
+    let cancelled = false
+    const key = countRequestKey
+    const loadCount = async (): Promise<void> => {
+      try {
+        const result = await window.pact.readSessionDiff?.({
+          sessionId: effectiveState.sessionId,
+          target: 'working_tree',
+          ignoreWhitespace: diffPrefs.ignoreWhitespace,
+        })
+        if (!result) return
+        if (cancelled) return
+        if (result.ok && !result.value.unavailableReason) {
+          setWholeSessionCountState({ key, count: result.value.fileCount })
+        } else {
+          setWholeSessionCountState({ key, count: null })
+        }
+      } catch {
+        if (!cancelled) setWholeSessionCountState({ key, count: null })
+      }
+    }
+    void loadCount()
+    return () => {
+      cancelled = true
+    }
+  }, [showWholeSessionTab, effectiveState.sessionId, countRequestKey, diffPrefs.ignoreWhitespace])
+
+  const [replyHunkState, setReplyHunkState] = useState<DiffHunkState>({
+    currentIndex: -1,
+    total: 0,
+  })
+  const replyDiffViewerRef = useRef<ProjectDiffViewerHandle | null>(null)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [undoingFile, setUndoingFile] = useState(false)
   const [locallyUndonePaths, setLocallyUndonePaths] = useState<ReadonlySet<string>>(() => new Set())
@@ -1779,6 +981,7 @@ function SavedChangesPanel({
 
   // Sliding pill position sync for Diff / After mode switcher.
   useLayoutEffect(() => {
+    if (scope !== 'reply') return undefined
     const syncIndicator = (): void => {
       const indicator = modeIndicatorRef.current
       const activeButton = modeButtonRefs.current.get(mode)
@@ -1798,7 +1001,7 @@ function SavedChangesPanel({
     const observer = new ResizeObserver(syncIndicator)
     observer.observe(group)
     return () => observer.disconnect()
-  }, [mode])
+  }, [mode, scope])
 
   // Directional ±10px silk slide when switching files without unmounting Monaco.
   useEffect(() => {
@@ -1832,34 +1035,67 @@ function SavedChangesPanel({
     return () => animation.cancel()
   }, [effectiveState.path, currentIndex])
 
-  // Alt+[ / Alt+] keyboard shortcuts for Prev / Next changed file navigation.
+  // Alt+[ / Alt+] for Prev/Next file, Alt+ArrowUp / Alt+ArrowDown / F7 / Shift+F7 for Prev/Next hunk,
+  // and Escape to close the changed-file dropdown drawer without closing the narrow-viewport Inspector.
   useEffect(() => {
-    if (!onSelectFile) return undefined
+    if (scope !== 'reply') return undefined
     const handleKeyDown = (event: KeyboardEvent): void => {
-      if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
-      const isPrev = event.code === 'BracketLeft' || event.key === '['
-      const isNext = event.code === 'BracketRight' || event.key === ']'
-      if (!isPrev && !isNext) return
-      const panel = panelRef.current
-      if (!panel || panel.closest('[hidden], [inert]')) return
-      const target = event.target
-      if (
-        target instanceof HTMLElement &&
-        (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT' || target.isContentEditable)
-      ) {
+      if (event.key === 'Escape' && drawerOpen) {
+        if (isDiffPanelShortcutBlocked(panelRef.current, event, { allowEditableTarget: true })) {
+          return
+        }
+        event.preventDefault()
+        setDrawerOpen(false)
         return
       }
-      if (isPrev && prevPath) {
+      const isAltOnly = event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey
+      const isPrev = isAltOnly && (event.code === 'BracketLeft' || event.key === '[')
+      const isNext = isAltOnly && (event.code === 'BracketRight' || event.key === ']')
+      const isPrevHunk =
+        mode === 'diff' &&
+        ((isAltOnly && event.key === 'ArrowUp') ||
+          (!event.altKey &&
+            !event.ctrlKey &&
+            !event.metaKey &&
+            event.shiftKey &&
+            event.key === 'F7'))
+      const isNextHunk =
+        mode === 'diff' &&
+        ((isAltOnly && event.key === 'ArrowDown') ||
+          (!event.altKey &&
+            !event.ctrlKey &&
+            !event.metaKey &&
+            !event.shiftKey &&
+            event.key === 'F7'))
+      if (!isPrev && !isNext && !isPrevHunk && !isNextHunk) return
+      if (isDiffPanelShortcutBlocked(panelRef.current, event)) return
+      if (isPrev && onSelectFile && prevPath) {
         event.preventDefault()
         handleStepPrev()
-      } else if (isNext && (resolvedNextPath || nextFile.error)) {
+      } else if (isNext && onSelectFile && (resolvedNextPath || nextFile.error)) {
         event.preventDefault()
         handleStepNext()
+      } else if (isPrevHunk) {
+        event.preventDefault()
+        replyDiffViewerRef.current?.goToHunk(-1)
+      } else if (isNextHunk) {
+        event.preventDefault()
+        replyDiffViewerRef.current?.goToHunk(1)
       }
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [handleStepNext, handleStepPrev, nextFile.error, onSelectFile, prevPath, resolvedNextPath])
+  }, [
+    drawerOpen,
+    handleStepNext,
+    handleStepPrev,
+    mode,
+    nextFile.error,
+    onSelectFile,
+    prevPath,
+    resolvedNextPath,
+    scope,
+  ])
 
   const currentBadge = currentFile ? FILE_KIND_BADGE[currentFile.kind] : undefined
   const indexLabel =
@@ -1889,724 +1125,800 @@ function SavedChangesPanel({
         </div>
       ) : null}
 
-      <header className="shrink-0 border-b border-border bg-surface-muted/70 px-3 py-2">
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            id="workspace-changes-title"
-            aria-expanded={canOpenDrawer ? drawerOpen : undefined}
-            aria-controls={canOpenDrawer ? drawerId : undefined}
-            disabled={!canOpenDrawer}
-            title={effectiveState.path}
-            onClick={() => setDrawerOpen((open) => !open)}
-            className="pact-pressable flex h-8 min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-lg border border-border bg-surface-raised px-2.5 text-left text-caption transition-colors hover:bg-row-hover focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:hover:bg-surface-raised"
-          >
-            {currentBadge ? (
-              <span
-                className={`inline-grid size-5 shrink-0 place-items-center rounded-md font-mono text-[10px] font-semibold ${currentBadge.className}`}
-                aria-label={currentBadge.label}
-              >
-                {currentBadge.code}
-              </span>
-            ) : (
-              <FileDiff
-                aria-hidden="true"
-                className="size-3.5 shrink-0 text-secondary"
-                strokeWidth={1.75}
-              />
-            )}
-            <span
-              className={`min-w-0 truncate font-mono font-medium text-primary ${isCurrentFileUndone ? 'line-through opacity-55' : ''}`}
-            >
-              {label}
-            </span>
-            {isCurrentFileUndone ? (
-              <span className="shrink-0 rounded-pill bg-surface-muted px-1.5 py-0.5 text-[10px] font-medium text-tertiary">
-                Undone
-              </span>
-            ) : null}
-            <span className="ml-auto flex shrink-0 items-center gap-1 font-mono text-[11px] tabular-nums text-tertiary">
-              {indexLabel ? <span>{indexLabel}</span> : null}
-              {canOpenDrawer ? (
-                <ChevronDown
-                  aria-hidden="true"
-                  className={`size-3.5 transition-transform duration-200 ease-[var(--ease-silk-out)] ${drawerOpen ? 'rotate-180' : ''}`}
-                  strokeWidth={1.8}
-                />
-              ) : null}
-            </span>
-          </button>
+      {showWholeSessionTab ? (
+        <WorkspaceChangesScopeBar
+          scope={scope}
+          wholeSessionCount={wholeSessionCount}
+          expanded={expanded}
+          replyTabId={replyTabId}
+          sessionTabId={sessionTabId}
+          replyPanelId={replyPanelId}
+          sessionPanelId={sessionPanelId}
+          onScopeChange={setScope}
+          onExpandedChange={onExpandedChange}
+          onClose={onClose}
+        />
+      ) : null}
 
-          <div className="flex shrink-0 items-center gap-1">
-            <button
-              type="button"
-              aria-label="Previous changed file"
-              title={prevPath ? `Previous: ${prevPath} (Alt+[)` : 'First changed file (Alt+[)'}
-              disabled={!onSelectFile || !prevPath}
-              onClick={handleStepPrev}
-              className="pact-pressable grid size-8 cursor-pointer place-items-center rounded-lg border border-border bg-surface-raised text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
-            >
-              <ChevronLeft aria-hidden="true" className="size-4" strokeWidth={1.75} />
-            </button>
-            <button
-              type="button"
-              aria-label="Next changed file"
-              aria-busy={nextFile.loading}
-              title={
-                nextFile.error ??
-                (nextFile.loading
-                  ? 'Loading the next file…'
-                  : resolvedNextPath
-                    ? `Next: ${resolvedNextPath} (Alt+])`
-                    : 'Last changed file (Alt+])')
-              }
-              disabled={
-                !onSelectFile ||
-                (nextFile.loading && !resolvedNextPath) ||
-                (!nextFile.error && !resolvedNextPath)
-              }
-              onClick={handleStepNext}
-              className="pact-pressable grid size-8 cursor-pointer place-items-center rounded-lg border border-border bg-surface-raised text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
-            >
-              {nextFile.loading && !resolvedNextPath ? (
-                <span className="primary-action-spinner" aria-hidden="true" />
-              ) : (
-                <ChevronRight aria-hidden="true" className="size-4" strokeWidth={1.75} />
-              )}
-            </button>
-            <button
-              className="pact-pressable grid size-8 cursor-pointer place-items-center rounded-lg text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
-              type="button"
-              aria-label={expanded ? 'Restore changes preview' : 'Expand changes preview'}
-              title={expanded ? 'Restore preview' : 'Expand preview'}
-              onClick={() => onExpandedChange(!expanded)}
-            >
-              {expanded ? (
-                <Minimize2 aria-hidden="true" className="size-4" strokeWidth={1.75} />
-              ) : (
-                <Maximize2 aria-hidden="true" className="size-4" strokeWidth={1.75} />
-              )}
-            </button>
-            <button
-              className="pact-pressable grid size-8 cursor-pointer place-items-center rounded-lg text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
-              type="button"
-              aria-label="Close changes preview"
-              title="Close preview"
-              onClick={onClose}
-            >
-              <X aria-hidden="true" className="size-4" strokeWidth={1.75} />
-            </button>
-          </div>
-        </div>
-
-        {/* Smooth CSS-grid 0fr -> 1fr changed-file dropdown drawer */}
+      {showWholeSessionTab && scope === 'session' ? (
+        <WholeSessionDiffView
+          sessionId={effectiveState.sessionId}
+          preferredPath={effectiveState.path}
+          refreshToken={sessionDiffRefreshToken}
+          titleId="workspace-changes-title"
+          panelId={sessionPanelId}
+          labelledById={sessionTabId}
+          diffPrefs={diffPrefs}
+          onChangeDiffPrefs={setDiffPrefs}
+          onFileCountChange={handleWholeSessionCountChange}
+          onRequestRevertAll={onRequestRevertAll}
+        />
+      ) : (
         <div
-          id={drawerId}
-          aria-hidden={!drawerOpen}
-          inert={!drawerOpen}
-          className={`grid transition-[grid-template-rows,opacity] duration-250 ease-[var(--ease-silk-out)] motion-reduce:transition-opacity motion-reduce:duration-100 ${
-            drawerOpen ? 'mt-2 grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'
-          }`}
+          id={showWholeSessionTab ? replyPanelId : undefined}
+          role={showWholeSessionTab ? 'tabpanel' : undefined}
+          aria-labelledby={showWholeSessionTab ? replyTabId : undefined}
+          className="flex min-h-0 flex-1 flex-col"
         >
-          <div className="min-h-0 overflow-hidden">
-            <div className="max-h-56 space-y-0.5 overflow-y-auto rounded-xl border border-border bg-surface-raised p-1 text-caption shadow-sm">
-              {changedFiles.files.map((file, index) => {
-                const badge = FILE_KIND_BADGE[file.kind]
-                const { name, directory } = splitFilePath(file.path)
-                const isSelected = file.path === effectiveState.path
-                const fileUndone = isWorkspaceFileUndone(
-                  file,
-                  changedFiles.changeSet,
-                  locallyUndonePaths,
-                  effectiveRevision,
-                  file.path,
-                )
-                return (
-                  <button
-                    key={file.path}
-                    type="button"
-                    tabIndex={drawerOpen ? 0 : -1}
-                    aria-current={isSelected ? 'true' : undefined}
-                    title={file.previousPath ? `${file.previousPath} → ${file.path}` : file.path}
-                    onClick={() => {
-                      const dir =
-                        currentIndex >= 0
-                          ? index > currentIndex
-                            ? 1
-                            : index < currentIndex
-                              ? -1
-                              : 0
-                          : 0
-                      navigateToFile(file.path, dir)
-                    }}
-                    className={`relative flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors duration-150 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus ${
-                      isSelected ? 'bg-accent-soft' : 'hover:bg-row-hover'
-                    }`}
-                  >
-                    {isSelected ? (
-                      <span
-                        aria-hidden="true"
-                        className="pointer-events-none absolute top-1.5 bottom-1.5 left-1 w-[3px] rounded-pill bg-focus"
-                      />
-                    ) : null}
-                    <span
-                      className={`inline-grid size-4 shrink-0 place-items-center rounded font-mono text-[10px] font-semibold ${badge.className}`}
-                      aria-label={badge.label}
-                    >
-                      {badge.code}
-                    </span>
-                    <span className="min-w-0 flex-1 truncate">
-                      <span
-                        className={`font-mono font-medium text-primary ${fileUndone ? 'line-through opacity-55' : ''}`}
-                      >
-                        {name}
-                      </span>
-                      {directory ? (
-                        <span className="ml-1.5 font-mono text-[11px] text-tertiary">
-                          {directory}
-                        </span>
-                      ) : null}
-                    </span>
-                    {fileUndone ? (
-                      <span className="shrink-0 rounded-pill bg-surface-muted px-1.5 py-0.5 text-[10px] text-tertiary">
-                        Undone
-                      </span>
-                    ) : null}
-                    {file.additions !== null && file.deletions !== null ? (
-                      <span className="flex shrink-0 items-center gap-1 font-mono text-[11px] tabular-nums">
-                        <span className="text-diff-added-foreground">+{file.additions}</span>
-                        <span className="text-diff-removed-foreground">−{file.deletions}</span>
-                      </span>
-                    ) : null}
-                  </button>
-                )
-              })}
-              {changedFiles.loadMoreError ? (
-                <div
-                  role="alert"
-                  className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-caption text-status-warning-foreground"
-                >
-                  <span className="min-w-0 flex-1">{changedFiles.loadMoreError}</span>
-                  <button
-                    type="button"
-                    tabIndex={drawerOpen ? 0 : -1}
-                    disabled={changedFiles.loadingMore}
-                    onClick={changedFiles.loadMore}
-                    className="pact-pressable shrink-0 cursor-pointer rounded-md px-2 py-0.5 font-medium text-primary hover:bg-row-hover focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-50"
-                  >
-                    Retry
-                  </button>
-                </div>
-              ) : changedFiles.nextPath ? (
-                <button
-                  type="button"
-                  tabIndex={drawerOpen ? 0 : -1}
-                  disabled={changedFiles.loadingMore}
-                  onClick={changedFiles.loadMore}
-                  className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-caption font-medium text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-50"
-                >
-                  {changedFiles.loadingMore ? (
-                    <>
-                      <span className="primary-action-spinner" aria-hidden="true" /> Loading more…
-                    </>
-                  ) : (
-                    'Load more files'
-                  )}
-                </button>
-              ) : null}
-            </div>
-          </div>
-        </div>
-
-        {/* Mode sliding-pill switcher + single-file Undo action */}
-        <div className="mt-2 flex items-center justify-between gap-2 text-caption">
-          <div
-            ref={modeGroupRef}
-            className="relative inline-flex items-center gap-0.5 rounded-xl bg-surface p-0.5 border border-border"
+          <header
+            className={`shrink-0 border-b border-border bg-surface-muted/70 px-3 ${showWholeSessionTab ? 'pt-0 pb-2' : 'py-2'}`}
           >
-            <span
-              ref={modeIndicatorRef}
-              aria-hidden="true"
-              className="pact-inspector-tab-indicator"
-              style={{ opacity: 0 }}
-            />
-            {(['diff', 'after'] as const).map((option) => (
-              <button
-                key={option}
-                ref={(node) => {
-                  modeButtonRefs.current.set(option, node)
-                }}
-                className={`relative z-10 h-6 cursor-pointer rounded-[10px] px-2.5 text-caption font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45 ${
-                  mode === option ? 'text-primary' : 'text-secondary hover:text-primary'
-                }`}
-                type="button"
-                aria-pressed={mode === option}
-                disabled={
-                  option === 'after' &&
-                  afterRead.preview?.status === 'unavailable' &&
-                  afterRead.preview.reason !== 'temporary_io'
-                }
-                title={
-                  option === 'after' && afterRead.preview?.status === 'unavailable'
-                    ? unavailableMessage(afterRead.preview.reason)
-                    : undefined
-                }
-                onClick={() => setMode(option)}
-              >
-                {option === 'diff' ? 'Diff' : 'After'}
-              </button>
-            ))}
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            {mode === 'diff' &&
-            previewFile &&
-            (readError(beforeRead)?.retryable || readError(afterRead)?.retryable) ? (
+            <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                aria-label="Retry reading saved versions"
-                title="Retry reading saved versions"
-                className="pact-pressable grid size-7 cursor-pointer place-items-center rounded-lg text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
-                onClick={() => {
-                  if (readError(beforeRead)?.retryable) beforeRead.retry()
-                  if (readError(afterRead)?.retryable) afterRead.retry()
-                }}
+                id="workspace-changes-title"
+                aria-expanded={canOpenDrawer ? drawerOpen : undefined}
+                aria-controls={canOpenDrawer ? drawerId : undefined}
+                disabled={!canOpenDrawer}
+                title={effectiveState.path}
+                onClick={() => setDrawerOpen((open) => !open)}
+                className="pact-pressable flex h-8 min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-lg border border-border bg-surface-raised px-2.5 text-left text-caption transition-colors hover:bg-row-hover focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:hover:bg-surface-raised"
               >
-                <RotateCcw aria-hidden="true" className="size-3.5" />
-              </button>
-            ) : null}
-
-            {canShowUndoCurrentFile ? (
-              <button
-                type="button"
-                disabled={!canExecuteUndoCurrentFile}
-                onClick={() => void handleUndoCurrentFile()}
-                className="pact-pressable inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-caption font-medium text-status-info-foreground hover:bg-accent-soft focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-50"
-              >
-                {undoingFile ? (
-                  <span className="primary-action-spinner" aria-hidden="true" />
+                {currentBadge ? (
+                  <span
+                    className={`inline-grid size-5 shrink-0 place-items-center rounded-md font-mono text-[10px] font-semibold ${currentBadge.className}`}
+                    aria-label={currentBadge.label}
+                  >
+                    {currentBadge.code}
+                  </span>
                 ) : (
-                  <RotateCcw aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                  <FileDiff
+                    aria-hidden="true"
+                    className="size-3.5 shrink-0 text-secondary"
+                    strokeWidth={1.75}
+                  />
                 )}
-                <span>{undoingFile ? 'Undoing…' : 'Undo this file'}</span>
+                <span
+                  className={`min-w-0 truncate font-mono font-medium text-primary ${isCurrentFileUndone ? 'line-through opacity-55' : ''}`}
+                >
+                  {label}
+                </span>
+                {isCurrentFileUndone ? (
+                  <span className="shrink-0 rounded-pill bg-surface-muted px-1.5 py-0.5 text-[10px] font-medium text-tertiary">
+                    Undone
+                  </span>
+                ) : null}
+                <span className="ml-auto flex shrink-0 items-center gap-1 font-mono text-[11px] tabular-nums text-tertiary">
+                  {indexLabel ? <span>{indexLabel}</span> : null}
+                  {canOpenDrawer ? (
+                    <ChevronDown
+                      aria-hidden="true"
+                      className={`size-3.5 transition-transform duration-200 ease-[var(--ease-silk-out)] ${drawerOpen ? 'rotate-180' : ''}`}
+                      strokeWidth={1.8}
+                    />
+                  ) : null}
+                </span>
               </button>
+
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  aria-label="Previous changed file"
+                  title={prevPath ? `Previous: ${prevPath} (Alt+[)` : 'First changed file (Alt+[)'}
+                  disabled={!onSelectFile || !prevPath}
+                  onClick={handleStepPrev}
+                  className="pact-pressable grid size-8 cursor-pointer place-items-center rounded-lg border border-border bg-surface-raised text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
+                >
+                  <ChevronLeft aria-hidden="true" className="size-4" strokeWidth={1.75} />
+                </button>
+                <button
+                  type="button"
+                  aria-label="Next changed file"
+                  aria-busy={nextFile.loading}
+                  title={
+                    nextFile.error ??
+                    (nextFile.loading
+                      ? 'Loading the next file…'
+                      : resolvedNextPath
+                        ? `Next: ${resolvedNextPath} (Alt+])`
+                        : 'Last changed file (Alt+])')
+                  }
+                  disabled={
+                    !onSelectFile ||
+                    (nextFile.loading && !resolvedNextPath) ||
+                    (!nextFile.error && !resolvedNextPath)
+                  }
+                  onClick={handleStepNext}
+                  className="pact-pressable grid size-8 cursor-pointer place-items-center rounded-lg border border-border bg-surface-raised text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
+                >
+                  {nextFile.loading && !resolvedNextPath ? (
+                    <span className="primary-action-spinner" aria-hidden="true" />
+                  ) : (
+                    <ChevronRight aria-hidden="true" className="size-4" strokeWidth={1.75} />
+                  )}
+                </button>
+                {!showWholeSessionTab ? (
+                  <>
+                    <button
+                      className="pact-pressable grid size-8 cursor-pointer place-items-center rounded-lg text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
+                      type="button"
+                      aria-label={expanded ? 'Restore changes preview' : 'Expand changes preview'}
+                      title={expanded ? 'Restore preview' : 'Expand preview'}
+                      onClick={() => onExpandedChange(!expanded)}
+                    >
+                      {expanded ? (
+                        <Minimize2 aria-hidden="true" className="size-4" strokeWidth={1.75} />
+                      ) : (
+                        <Maximize2 aria-hidden="true" className="size-4" strokeWidth={1.75} />
+                      )}
+                    </button>
+                    <button
+                      className="pact-pressable grid size-8 cursor-pointer place-items-center rounded-lg text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
+                      type="button"
+                      aria-label="Close changes preview"
+                      title="Close preview"
+                      onClick={onClose}
+                    >
+                      <X aria-hidden="true" className="size-4" strokeWidth={1.75} />
+                    </button>
+                  </>
+                ) : null}
+              </div>
+            </div>
+
+            {/* Smooth CSS-grid 0fr -> 1fr changed-file dropdown drawer */}
+            <div
+              id={drawerId}
+              aria-hidden={!drawerOpen}
+              inert={!drawerOpen}
+              className={`grid transition-[grid-template-rows,opacity] duration-250 ease-[var(--ease-silk-out)] motion-reduce:transition-opacity motion-reduce:duration-100 ${
+                drawerOpen ? 'mt-2 grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'
+              }`}
+            >
+              <div className="min-h-0 overflow-hidden">
+                <div className="max-h-56 space-y-0.5 overflow-y-auto rounded-xl border border-border bg-surface-raised p-1 text-caption shadow-sm">
+                  {changedFiles.files.map((file, index) => {
+                    const badge = FILE_KIND_BADGE[file.kind]
+                    const { name, directory } = splitFilePath(file.path)
+                    const isSelected = file.path === effectiveState.path
+                    const fileUndone = isWorkspaceFileUndone(
+                      file,
+                      changedFiles.changeSet,
+                      locallyUndonePaths,
+                      effectiveRevision,
+                      file.path,
+                    )
+                    return (
+                      <button
+                        key={file.path}
+                        type="button"
+                        tabIndex={drawerOpen ? 0 : -1}
+                        aria-current={isSelected ? 'true' : undefined}
+                        title={
+                          file.previousPath ? `${file.previousPath} → ${file.path}` : file.path
+                        }
+                        onClick={() => {
+                          const dir =
+                            currentIndex >= 0
+                              ? index > currentIndex
+                                ? 1
+                                : index < currentIndex
+                                  ? -1
+                                  : 0
+                              : 0
+                          navigateToFile(file.path, dir)
+                        }}
+                        className={`relative flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors duration-150 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus ${
+                          isSelected ? 'bg-accent-soft' : 'hover:bg-row-hover'
+                        }`}
+                      >
+                        {isSelected ? (
+                          <span
+                            aria-hidden="true"
+                            className="pointer-events-none absolute top-1.5 bottom-1.5 left-1 w-[3px] rounded-pill bg-focus"
+                          />
+                        ) : null}
+                        <span
+                          className={`inline-grid size-4 shrink-0 place-items-center rounded font-mono text-[10px] font-semibold ${badge.className}`}
+                          aria-label={badge.label}
+                        >
+                          {badge.code}
+                        </span>
+                        <span className="min-w-0 flex-1 truncate">
+                          <span
+                            className={`font-mono font-medium text-primary ${fileUndone ? 'line-through opacity-55' : ''}`}
+                          >
+                            {name}
+                          </span>
+                          {directory ? (
+                            <span className="ml-1.5 font-mono text-[11px] text-tertiary">
+                              {directory}
+                            </span>
+                          ) : null}
+                        </span>
+                        {fileUndone ? (
+                          <span className="shrink-0 rounded-pill bg-surface-muted px-1.5 py-0.5 text-[10px] text-tertiary">
+                            Undone
+                          </span>
+                        ) : null}
+                        {file.additions !== null && file.deletions !== null ? (
+                          <span className="flex shrink-0 items-center gap-1 font-mono text-[11px] tabular-nums">
+                            <span className="text-diff-added-foreground">+{file.additions}</span>
+                            <span className="text-diff-removed-foreground">−{file.deletions}</span>
+                          </span>
+                        ) : null}
+                      </button>
+                    )
+                  })}
+                  {changedFiles.loadMoreError ? (
+                    <div
+                      role="alert"
+                      className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-caption text-status-warning-foreground"
+                    >
+                      <span className="min-w-0 flex-1">{changedFiles.loadMoreError}</span>
+                      <button
+                        type="button"
+                        tabIndex={drawerOpen ? 0 : -1}
+                        disabled={changedFiles.loadingMore}
+                        onClick={changedFiles.loadMore}
+                        className="pact-pressable shrink-0 cursor-pointer rounded-md px-2 py-0.5 font-medium text-primary hover:bg-row-hover focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-50"
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  ) : changedFiles.nextPath ? (
+                    <button
+                      type="button"
+                      tabIndex={drawerOpen ? 0 : -1}
+                      disabled={changedFiles.loadingMore}
+                      onClick={changedFiles.loadMore}
+                      className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-caption font-medium text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-50"
+                    >
+                      {changedFiles.loadingMore ? (
+                        <>
+                          <span className="primary-action-spinner" aria-hidden="true" /> Loading
+                          more…
+                        </>
+                      ) : (
+                        'Load more files'
+                      )}
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            </div>
+
+            {/* Mode sliding-pill switcher + single-file Undo action */}
+            <div className="mt-2 flex items-center justify-between gap-2 text-caption">
+              <div
+                ref={modeGroupRef}
+                className="relative inline-flex items-center gap-0.5 rounded-xl bg-surface p-0.5 border border-border"
+              >
+                <span
+                  ref={modeIndicatorRef}
+                  aria-hidden="true"
+                  className="pact-inspector-tab-indicator"
+                  style={{ opacity: 0 }}
+                />
+                {(['diff', 'after'] as const).map((option) => (
+                  <button
+                    key={option}
+                    ref={(node) => {
+                      modeButtonRefs.current.set(option, node)
+                    }}
+                    className={`relative z-10 h-6 cursor-pointer rounded-[10px] px-2.5 text-caption font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45 ${
+                      mode === option ? 'text-primary' : 'text-secondary hover:text-primary'
+                    }`}
+                    type="button"
+                    aria-pressed={mode === option}
+                    disabled={
+                      option === 'after' &&
+                      afterRead.preview?.status === 'unavailable' &&
+                      afterRead.preview.reason !== 'temporary_io'
+                    }
+                    title={
+                      option === 'after' && afterRead.preview?.status === 'unavailable'
+                        ? unavailableMessage(afterRead.preview.reason)
+                        : undefined
+                    }
+                    onClick={() => setMode(option)}
+                  >
+                    {option === 'diff' ? 'Diff' : 'After'}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {mode === 'diff' &&
+                previewFile &&
+                (readError(beforeRead)?.retryable || readError(afterRead)?.retryable) ? (
+                  <button
+                    type="button"
+                    aria-label="Retry reading saved versions"
+                    title="Retry reading saved versions"
+                    className="pact-pressable grid size-7 cursor-pointer place-items-center rounded-lg text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
+                    onClick={() => {
+                      if (readError(beforeRead)?.retryable) beforeRead.retry()
+                      if (readError(afterRead)?.retryable) afterRead.retry()
+                    }}
+                  >
+                    <RotateCcw aria-hidden="true" className="size-3.5" />
+                  </button>
+                ) : null}
+
+                {canShowUndoCurrentFile ? (
+                  <button
+                    type="button"
+                    disabled={!canExecuteUndoCurrentFile}
+                    onClick={() => void handleUndoCurrentFile()}
+                    className="pact-pressable inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-caption font-medium text-status-info-foreground hover:bg-accent-soft focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-50"
+                  >
+                    {undoingFile ? (
+                      <span className="primary-action-spinner" aria-hidden="true" />
+                    ) : (
+                      <RotateCcw aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                    )}
+                    <span>{undoingFile ? 'Undoing…' : 'Undo this file'}</span>
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          </header>
+
+          <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-border px-3 text-[11px] text-tertiary">
+            <span className="min-w-0 truncate font-mono" title={effectiveState.path}>
+              {effectiveState.path}
+            </span>
+            {mode === 'diff' && displayBefore && displayAfter ? (
+              <DiffControlsStrip
+                prefs={diffPrefs}
+                hunkState={replyHunkState}
+                onChangePrefs={setDiffPrefs}
+                onGoToHunk={(direction) => replyDiffViewerRef.current?.goToHunk(direction)}
+              />
+            ) : canCommentOnAfter ? (
+              <span className="shrink-0">Select code to comment</span>
             ) : null}
           </div>
-        </div>
-      </header>
 
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-1.5 text-[11px] text-tertiary">
-        <span className="min-w-0 truncate font-mono" title={effectiveState.path}>
-          {effectiveState.path}
-        </span>
-        {canCommentOnAfter ? <span className="shrink-0">Select code to comment</span> : null}
-      </div>
-
-      {changedFiles.error ? (
-        <div
-          role="alert"
-          className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-panel py-2 text-caption text-status-warning-foreground"
-        >
-          <span className="min-w-0 flex-1">{changedFiles.error}</span>
-          <button
-            type="button"
-            onClick={changedFiles.refresh}
-            className="pact-pressable shrink-0 cursor-pointer rounded-md border border-border bg-surface-raised px-2 py-0.5 font-medium text-primary hover:bg-row-hover focus-visible:outline-2 focus-visible:outline-focus"
-          >
-            Retry
-          </button>
-        </div>
-      ) : null}
-
-      {nextFile.error ? (
-        <p
-          role="alert"
-          className="shrink-0 border-b border-border px-panel py-2 text-caption text-status-warning-foreground"
-        >
-          {nextFile.error}
-        </p>
-      ) : null}
-
-      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-        {previewLoading && !showRetainedWhileLoading ? (
-          <div
-            className="grid min-h-0 flex-1 place-items-center text-caption text-secondary"
-            aria-busy="true"
-          >
-            Loading saved changes…
-          </div>
-        ) : (error || unavailable) && !showRetainedWhileLoading ? (
-          <div className="flex min-h-0 flex-1 items-center justify-center p-section" role="alert">
-            <div className="w-full max-w-72 text-center">
-              <AlertTriangle
-                aria-hidden="true"
-                className="mx-auto size-5 text-status-warning-foreground"
-                strokeWidth={1.75}
-              />
-              <h3 className="mt-group text-body font-medium text-primary">
-                Saved preview unavailable
-              </h3>
-              <p className="mt-1 text-caption leading-relaxed text-secondary">
-                {error?.message ?? unavailable}
-              </p>
-              {error?.retryable ? (
-                <button
-                  className="pact-pressable mt-section inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-control border border-border px-3 text-caption font-medium text-primary hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus"
-                  type="button"
-                  onClick={selectedRead.retry}
-                >
-                  <RotateCcw aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-                  Try again
-                </button>
-              ) : null}
-            </div>
-          </div>
-        ) : displayPreviewFile ? (
-          <div
-            ref={viewportRef}
-            className="relative min-h-0 flex-1 overflow-hidden bg-surface"
-            data-pact-surface
-            aria-busy={previewLoading ? 'true' : undefined}
-          >
+          {changedFiles.error ? (
             <div
-              className="h-full min-h-0 w-full"
-              inert={switchingPreview}
-              aria-hidden={switchingPreview ? 'true' : undefined}
+              role="alert"
+              className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-panel py-2 text-caption text-status-warning-foreground"
             >
-              <SavedCodeBoundary
-                resetKey={`${effectiveState.changeSetId}:${effectiveRevision}:${displayPath}:${mode}`}
-                fallback={
-                  mode === 'after' ? (
-                    <PlainFileViewer file={displayPreviewFile} wrapLines />
-                  ) : (
-                    <div className="p-panel text-caption text-secondary" role="alert">
-                      Couldn’t display diff. Choose After to read the saved code.
-                    </div>
-                  )
-                }
+              <span className="min-w-0 flex-1">{changedFiles.error}</span>
+              <button
+                type="button"
+                onClick={changedFiles.refresh}
+                className="pact-pressable shrink-0 cursor-pointer rounded-md border border-border bg-surface-raised px-2 py-0.5 font-medium text-primary hover:bg-row-hover focus-visible:outline-2 focus-visible:outline-focus"
               >
-                <Suspense
-                  fallback={
-                    <div
-                      className="grid h-full place-items-center text-caption text-secondary"
-                      aria-busy="true"
-                    >
-                      Loading code view…
-                    </div>
-                  }
-                >
-                  {mode === 'diff' && displayBefore && displayAfter ? (
-                    <ProjectDiffViewer
-                      path={`${effectiveState.changeSetId}/${displayPath}`}
-                      before={displayBefore.content}
-                      after={displayAfter.content}
-                      beforeContentHash={displayBefore.contentHash}
-                      afterContentHash={displayAfter.contentHash}
-                      language={displayLanguage}
-                      onRenderedTargetChange={handleRenderedTargetChange}
-                      onCreateComment={
-                        canCommentOnAfter && !previewLoading ? handleOpenCommentComposer : undefined
-                      }
-                    />
-                  ) : mode === 'diff' && displayNeedsPatch ? (
-                    <RecordedPatchViewer
-                      key={`${effectiveState.changeSetId}:${effectiveRevision}:${displayPath}:${displayPatchFile?.contentHash ?? ''}`}
-                      path={displayPath}
-                      contents={displayPatches ?? [displayPreviewFile.content]}
-                    />
-                  ) : (
-                    <ProjectCodeViewer
-                      path={`${effectiveState.changeSetId}/${displayPath}`}
-                      content={displayPreviewFile.content}
-                      contentHash={displayPreviewFile.contentHash}
-                      language={
-                        displayNeedsPatch && mode === 'diff' ? 'plaintext' : displayLanguage
-                      }
-                      onRenderedTargetChange={handleRenderedTargetChange}
-                      onCreateComment={
-                        mode === 'after' && canCommentOnAfter && !previewLoading
-                          ? handleOpenCommentComposer
-                          : undefined
-                      }
-                    />
-                  )}
-                </Suspense>
-              </SavedCodeBoundary>
+                Retry
+              </button>
             </div>
+          ) : null}
 
-            {switchingPreview ? (
+          {nextFile.error ? (
+            <p
+              role="alert"
+              className="shrink-0 border-b border-border px-panel py-2 text-caption text-status-warning-foreground"
+            >
+              {nextFile.error}
+            </p>
+          ) : null}
+
+          <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+            {previewLoading && !showRetainedWhileLoading ? (
               <div
-                className="absolute inset-0 z-10 grid place-items-center bg-surface text-caption text-secondary"
+                className="grid min-h-0 flex-1 place-items-center text-caption text-secondary"
                 aria-busy="true"
               >
                 Loading saved changes…
               </div>
+            ) : (error || unavailable) && !showRetainedWhileLoading ? (
+              <div
+                className="flex min-h-0 flex-1 items-center justify-center p-section"
+                role="alert"
+              >
+                <div className="w-full max-w-72 text-center">
+                  <AlertTriangle
+                    aria-hidden="true"
+                    className="mx-auto size-5 text-status-warning-foreground"
+                    strokeWidth={1.75}
+                  />
+                  <h3 className="mt-group text-body font-medium text-primary">
+                    Saved preview unavailable
+                  </h3>
+                  <p className="mt-1 text-caption leading-relaxed text-secondary">
+                    {error?.message ?? unavailable}
+                  </p>
+                  {error?.retryable ? (
+                    <button
+                      className="pact-pressable mt-section inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-control border border-border px-3 text-caption font-medium text-primary hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus"
+                      type="button"
+                      onClick={selectedRead.retry}
+                    >
+                      <RotateCcw aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                      Try again
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            ) : displayPreviewFile ? (
+              <div
+                ref={viewportRef}
+                className="relative min-h-0 flex-1 overflow-hidden bg-surface"
+                data-pact-surface
+                aria-busy={previewLoading ? 'true' : undefined}
+              >
+                <div
+                  className="h-full min-h-0 w-full"
+                  inert={switchingPreview}
+                  aria-hidden={switchingPreview ? 'true' : undefined}
+                >
+                  <SavedCodeBoundary
+                    resetKey={`${effectiveState.changeSetId}:${effectiveRevision}:${displayPath}:${mode}`}
+                    fallback={
+                      mode === 'after' ? (
+                        <PlainFileViewer file={displayPreviewFile} wrapLines />
+                      ) : (
+                        <div className="p-panel text-caption text-secondary" role="alert">
+                          Couldn’t display diff. Choose After to read the saved code.
+                        </div>
+                      )
+                    }
+                  >
+                    <Suspense
+                      fallback={
+                        <div
+                          className="grid h-full place-items-center text-caption text-secondary"
+                          aria-busy="true"
+                        >
+                          Loading code view…
+                        </div>
+                      }
+                    >
+                      {mode === 'diff' && displayBefore && displayAfter ? (
+                        <ProjectDiffViewer
+                          path={`${effectiveState.changeSetId}/${displayPath}`}
+                          before={displayBefore.content}
+                          after={displayAfter.content}
+                          beforeContentHash={displayBefore.contentHash}
+                          afterContentHash={displayAfter.contentHash}
+                          language={displayLanguage}
+                          renderSideBySide={diffPrefs.split}
+                          wordWrap={diffPrefs.wordWrap}
+                          ignoreWhitespace={diffPrefs.ignoreWhitespace}
+                          viewerRef={replyDiffViewerRef}
+                          onHunkStateChange={setReplyHunkState}
+                          onRenderedTargetChange={handleRenderedTargetChange}
+                          onCreateComment={
+                            canCommentOnAfter && !previewLoading
+                              ? handleOpenCommentComposer
+                              : undefined
+                          }
+                        />
+                      ) : mode === 'diff' && displayNeedsPatch ? (
+                        <RecordedPatchViewer
+                          key={`${effectiveState.changeSetId}:${effectiveRevision}:${displayPath}:${displayPatchFile?.contentHash ?? ''}`}
+                          path={displayPath}
+                          contents={displayPatches ?? [displayPreviewFile.content]}
+                        />
+                      ) : (
+                        <ProjectCodeViewer
+                          path={`${effectiveState.changeSetId}/${displayPath}`}
+                          content={displayPreviewFile.content}
+                          contentHash={displayPreviewFile.contentHash}
+                          language={
+                            displayNeedsPatch && mode === 'diff' ? 'plaintext' : displayLanguage
+                          }
+                          wordWrap={diffPrefs.wordWrap}
+                          onRenderedTargetChange={handleRenderedTargetChange}
+                          onCreateComment={
+                            mode === 'after' && canCommentOnAfter && !previewLoading
+                              ? handleOpenCommentComposer
+                              : undefined
+                          }
+                        />
+                      )}
+                    </Suspense>
+                  </SavedCodeBoundary>
+                </div>
+
+                {switchingPreview ? (
+                  <div
+                    className="absolute inset-0 z-10 grid place-items-center bg-surface text-caption text-secondary"
+                    aria-busy="true"
+                  >
+                    Loading saved changes…
+                  </div>
+                ) : null}
+              </div>
             ) : null}
-          </div>
-        ) : null}
 
-        {commentDraftLimitNotice && !displayedCommentDraft ? (
-          <div
-            role="alert"
-            className="absolute inset-x-3 bottom-3 z-20 flex items-center justify-between gap-2 rounded-xl border border-border bg-surface-raised px-3 py-2.5 text-caption text-status-warning-foreground shadow-popover"
-          >
-            <span>{commentDraftLimitNotice}</span>
-            <button
-              type="button"
-              aria-label="Dismiss notice"
-              className="pact-pressable grid size-6 shrink-0 cursor-pointer place-items-center rounded-control text-secondary hover:bg-surface-muted hover:text-primary"
-              onClick={() => setCommentDraftLimitNotice(undefined)}
-            >
-              <X aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-            </button>
-          </div>
-        ) : null}
-
-        {displayedCommentDraft ? (
-          <section className="absolute inset-x-3 bottom-3 z-20 rounded-xl border border-border bg-surface-raised p-3 shadow-popover">
-            {commentDraftLimitNotice ? (
+            {commentDraftLimitNotice && !displayedCommentDraft ? (
               <div
                 role="alert"
-                className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-border bg-surface-muted px-2.5 py-2 text-caption text-status-warning-foreground"
+                className="absolute inset-x-3 bottom-3 z-20 flex items-center justify-between gap-2 rounded-xl border border-border bg-surface-raised px-3 py-2.5 text-caption text-status-warning-foreground shadow-popover"
               >
                 <span>{commentDraftLimitNotice}</span>
                 <button
                   type="button"
                   aria-label="Dismiss notice"
-                  className="pact-pressable grid size-6 shrink-0 cursor-pointer place-items-center rounded-control text-secondary hover:bg-surface-raised hover:text-primary"
+                  className="pact-pressable grid size-6 shrink-0 cursor-pointer place-items-center rounded-control text-secondary hover:bg-surface-muted hover:text-primary"
                   onClick={() => setCommentDraftLimitNotice(undefined)}
                 >
                   <X aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
                 </button>
               </div>
             ) : null}
-            {activePendingNavigation ? (
-              <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface-muted px-2.5 py-2 text-caption">
-                <span className="text-primary">
-                  Save or discard your comment before switching files?
-                </span>
-                <div className="flex flex-wrap gap-1.5">
-                  <button
-                    type="button"
-                    disabled={savingCurrentComment}
-                    className="pact-pressable h-7 cursor-pointer rounded-control px-2 text-secondary hover:bg-surface-raised hover:text-primary disabled:opacity-40"
-                    onClick={() => {
-                      pendingNavigationRef.current = undefined
-                      setPendingNavigation(undefined)
-                    }}
+
+            {displayedCommentDraft ? (
+              <section className="absolute inset-x-3 bottom-3 z-20 rounded-xl border border-border bg-surface-raised p-3 shadow-popover">
+                {commentDraftLimitNotice ? (
+                  <div
+                    role="alert"
+                    className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-border bg-surface-muted px-2.5 py-2 text-caption text-status-warning-foreground"
                   >
-                    Stay
-                  </button>
-                  <button
-                    type="button"
-                    disabled={savingCurrentComment}
-                    className="pact-pressable h-7 cursor-pointer rounded-control px-2 text-secondary hover:bg-surface-raised hover:text-primary disabled:opacity-40"
-                    onClick={() => {
-                      const next = activePendingNavigation
-                      clearDraftByKey(displayedCommentDraft.draftKey)
-                      if (next.kind === 'external') {
-                        const sameContext =
-                          next.target.sessionId === effectiveStateRef.current.sessionId &&
-                          next.target.changeSetId === effectiveStateRef.current.changeSetId
-                        if (!sameContext) {
-                          let remainingDirty: WorkspaceCommentDraft | undefined
-                          for (const draft of commentDraftsRef.current.values()) {
-                            if (draft.body.trim().length > 0) {
-                              remainingDirty = draft
-                              break
-                            }
-                          }
-                          if (remainingDirty) {
-                            const chained: PendingWorkspaceNavigation = {
-                              ...next,
-                              sourceDraftKey: remainingDirty.draftKey,
-                            }
-                            pendingNavigationRef.current = chained
-                            setPendingNavigation(chained)
-                            return
-                          }
-                        }
-                        pendingNavigationRef.current = undefined
-                        setPendingNavigation(undefined)
-                        onConfirmExternalNavigationRef.current?.(next.target)
-                      } else {
-                        performNavigateToFile(next.targetPath, next.direction)
-                      }
-                    }}
-                  >
-                    Discard & switch
-                  </button>
-                  <button
-                    type="button"
-                    disabled={savingCurrentComment || !displayedCommentDraft.body.trim()}
-                    className="pact-pressable h-7 cursor-pointer rounded-control bg-surface-inverse px-2 font-medium text-inverse disabled:opacity-40"
-                    onClick={() => {
-                      const next = activePendingNavigation
-                      const draftToSave = displayedCommentDraft
-                      void (async () => {
-                        const result = await saveCommentDraft(draftToSave, {
-                          keepPendingNavigation: true,
-                        })
-                        if (
-                          !result.cleared ||
-                          !mountedRef.current ||
-                          navigationEpochRef.current !== next.capturedEpoch ||
-                          pendingNavigationRef.current !== next
-                        ) {
-                          return
-                        }
-                        const liveDraft = commentDraftsRef.current.get(next.sourceDraftKey)
-                        if (liveDraft && liveDraft.body.trim().length > 0) {
-                          return
-                        }
-                        if (next.kind === 'external') {
-                          const sameContext =
-                            next.target.sessionId === effectiveStateRef.current.sessionId &&
-                            next.target.changeSetId === effectiveStateRef.current.changeSetId
-                          if (!sameContext) {
-                            let remainingDirty: WorkspaceCommentDraft | undefined
-                            for (const draft of commentDraftsRef.current.values()) {
-                              if (draft.body.trim().length > 0) {
-                                remainingDirty = draft
-                                break
-                              }
-                            }
-                            if (remainingDirty) {
-                              const chained: PendingWorkspaceNavigation = {
-                                ...next,
-                                sourceDraftKey: remainingDirty.draftKey,
-                              }
-                              pendingNavigationRef.current = chained
-                              setPendingNavigation(chained)
-                              return
-                            }
-                          }
+                    <span>{commentDraftLimitNotice}</span>
+                    <button
+                      type="button"
+                      aria-label="Dismiss notice"
+                      className="pact-pressable grid size-6 shrink-0 cursor-pointer place-items-center rounded-control text-secondary hover:bg-surface-raised hover:text-primary"
+                      onClick={() => setCommentDraftLimitNotice(undefined)}
+                    >
+                      <X aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                    </button>
+                  </div>
+                ) : null}
+                {activePendingNavigation ? (
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface-muted px-2.5 py-2 text-caption">
+                    <span className="text-primary">
+                      Save or discard your comment before switching files?
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        disabled={savingCurrentComment}
+                        className="pact-pressable h-7 cursor-pointer rounded-control px-2 text-secondary hover:bg-surface-raised hover:text-primary disabled:opacity-40"
+                        onClick={() => {
                           pendingNavigationRef.current = undefined
                           setPendingNavigation(undefined)
-                          onConfirmExternalNavigationRef.current?.(next.target)
-                        } else {
-                          performNavigateToFile(next.targetPath, next.direction)
-                        }
-                      })()
-                    }}
-                  >
-                    {savingCurrentComment ? 'Saving…' : 'Save & switch'}
-                  </button>
-                </div>
-              </div>
-            ) : activePendingReplacement ? (
-              <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface-muted px-2.5 py-2 text-caption">
-                <span className="text-primary">
-                  Replace your unsaved comment with the new selection?
-                </span>
-                <div className="flex gap-1.5">
-                  <button
-                    type="button"
-                    disabled={savingCurrentComment}
-                    className="pact-pressable h-7 cursor-pointer rounded-control px-2 text-secondary hover:bg-surface-raised hover:text-primary disabled:opacity-40"
-                    onClick={() => setPendingCommentReplacement(undefined)}
-                  >
-                    Keep editing
-                  </button>
-                  <button
-                    type="button"
-                    disabled={savingCurrentComment}
-                    className="pact-pressable h-7 cursor-pointer rounded-control bg-surface-inverse px-2 font-medium text-inverse disabled:opacity-40"
-                    onClick={() => {
-                      const replacement = activePendingReplacement
-                      setPendingCommentReplacement(undefined)
-                      setCommentDraftLimitNotice(undefined)
-                      commitCommentDrafts((current) => {
-                        const result = putBoundedCommentDraft(current, replacement.draftKey, {
-                          draftKey: replacement.draftKey,
-                          path: replacement.anchor.path,
-                          contentHash: replacement.anchor.contentHash,
-                          draftId: crypto.randomUUID(),
-                          commentId: crypto.randomUUID(),
-                          persisted: false,
-                          anchor: replacement.anchor,
-                          quote: replacement.quote,
-                          body: '',
-                        })
-                        return result.evictedBlocked ? current : result.next
+                        }}
+                      >
+                        Stay
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingCurrentComment}
+                        className="pact-pressable h-7 cursor-pointer rounded-control px-2 text-secondary hover:bg-surface-raised hover:text-primary disabled:opacity-40"
+                        onClick={() => {
+                          const next = activePendingNavigation
+                          clearDraftByKey(displayedCommentDraft.draftKey)
+                          if (next.kind === 'external') {
+                            const sameContext =
+                              next.target.sessionId === effectiveStateRef.current.sessionId &&
+                              next.target.changeSetId === effectiveStateRef.current.changeSetId
+                            if (!sameContext) {
+                              let remainingDirty: WorkspaceCommentDraft | undefined
+                              for (const draft of commentDraftsRef.current.values()) {
+                                if (draft.body.trim().length > 0) {
+                                  remainingDirty = draft
+                                  break
+                                }
+                              }
+                              if (remainingDirty) {
+                                const chained: PendingWorkspaceNavigation = {
+                                  ...next,
+                                  sourceDraftKey: remainingDirty.draftKey,
+                                }
+                                pendingNavigationRef.current = chained
+                                setPendingNavigation(chained)
+                                return
+                              }
+                            }
+                            pendingNavigationRef.current = undefined
+                            setPendingNavigation(undefined)
+                            onConfirmExternalNavigationRef.current?.(next.target)
+                          } else {
+                            performNavigateToFile(next.targetPath, next.direction)
+                          }
+                        }}
+                      >
+                        Discard & switch
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingCurrentComment || !displayedCommentDraft.body.trim()}
+                        className="pact-pressable h-7 cursor-pointer rounded-control bg-surface-inverse px-2 font-medium text-inverse disabled:opacity-40"
+                        onClick={() => {
+                          const next = activePendingNavigation
+                          const draftToSave = displayedCommentDraft
+                          void (async () => {
+                            const result = await saveCommentDraft(draftToSave, {
+                              keepPendingNavigation: true,
+                            })
+                            if (
+                              !result.cleared ||
+                              !mountedRef.current ||
+                              navigationEpochRef.current !== next.capturedEpoch ||
+                              pendingNavigationRef.current !== next
+                            ) {
+                              return
+                            }
+                            const liveDraft = commentDraftsRef.current.get(next.sourceDraftKey)
+                            if (liveDraft && liveDraft.body.trim().length > 0) {
+                              return
+                            }
+                            if (next.kind === 'external') {
+                              const sameContext =
+                                next.target.sessionId === effectiveStateRef.current.sessionId &&
+                                next.target.changeSetId === effectiveStateRef.current.changeSetId
+                              if (!sameContext) {
+                                let remainingDirty: WorkspaceCommentDraft | undefined
+                                for (const draft of commentDraftsRef.current.values()) {
+                                  if (draft.body.trim().length > 0) {
+                                    remainingDirty = draft
+                                    break
+                                  }
+                                }
+                                if (remainingDirty) {
+                                  const chained: PendingWorkspaceNavigation = {
+                                    ...next,
+                                    sourceDraftKey: remainingDirty.draftKey,
+                                  }
+                                  pendingNavigationRef.current = chained
+                                  setPendingNavigation(chained)
+                                  return
+                                }
+                              }
+                              pendingNavigationRef.current = undefined
+                              setPendingNavigation(undefined)
+                              onConfirmExternalNavigationRef.current?.(next.target)
+                            } else {
+                              performNavigateToFile(next.targetPath, next.direction)
+                            }
+                          })()
+                        }}
+                      >
+                        {savingCurrentComment ? 'Saving…' : 'Save & switch'}
+                      </button>
+                    </div>
+                  </div>
+                ) : activePendingReplacement ? (
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface-muted px-2.5 py-2 text-caption">
+                    <span className="text-primary">
+                      Replace your unsaved comment with the new selection?
+                    </span>
+                    <div className="flex gap-1.5">
+                      <button
+                        type="button"
+                        disabled={savingCurrentComment}
+                        className="pact-pressable h-7 cursor-pointer rounded-control px-2 text-secondary hover:bg-surface-raised hover:text-primary disabled:opacity-40"
+                        onClick={() => setPendingCommentReplacement(undefined)}
+                      >
+                        Keep editing
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingCurrentComment}
+                        className="pact-pressable h-7 cursor-pointer rounded-control bg-surface-inverse px-2 font-medium text-inverse disabled:opacity-40"
+                        onClick={() => {
+                          const replacement = activePendingReplacement
+                          setPendingCommentReplacement(undefined)
+                          setCommentDraftLimitNotice(undefined)
+                          commitCommentDrafts((current) => {
+                            const result = putBoundedCommentDraft(current, replacement.draftKey, {
+                              draftKey: replacement.draftKey,
+                              path: replacement.anchor.path,
+                              contentHash: replacement.anchor.contentHash,
+                              draftId: crypto.randomUUID(),
+                              commentId: crypto.randomUUID(),
+                              persisted: false,
+                              anchor: replacement.anchor,
+                              quote: replacement.quote,
+                              body: '',
+                            })
+                            return result.evictedBlocked ? current : result.next
+                          })
+                        }}
+                      >
+                        Discard & replace
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+                <p
+                  className="line-clamp-2 text-caption text-secondary"
+                  title={displayedCommentDraft.quote}
+                >
+                  {displayedCommentDraft.path !== normalizedEffectivePath
+                    ? `${displayedCommentDraft.path} · `
+                    : ''}
+                  Comment on “{displayedCommentDraft.quote}”
+                </p>
+                <textarea
+                  className="mt-2 min-h-16 w-full resize-y rounded-control bg-surface-muted p-2 text-caption text-primary outline-none focus:outline-2 focus:outline-focus"
+                  value={displayedCommentDraft.body}
+                  disabled={commentingDisabled}
+                  placeholder="What should the Agent notice?"
+                  onChange={(event) => {
+                    const body = event.target.value
+                    const key = displayedCommentDraft.draftKey
+                    commitCommentDrafts((current) => {
+                      const live = current.get(key)
+                      if (!live) return current
+                      const nextPendingSubmit =
+                        live.pendingSubmit && live.pendingSubmit.body === body
+                          ? live.pendingSubmit
+                          : undefined
+                      const result = putBoundedCommentDraft(current, key, {
+                        ...live,
+                        body,
+                        pendingSubmit: nextPendingSubmit,
                       })
-                    }}
-                  >
-                    Discard & replace
-                  </button>
+                      return result.evictedBlocked ? current : result.next
+                    })
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Escape') {
+                      event.preventDefault()
+                      if (!savingCurrentComment) {
+                        clearDraftByKey(displayedCommentDraft.draftKey)
+                      }
+                      return
+                    }
+                    if (
+                      event.key === 'Enter' &&
+                      !event.shiftKey &&
+                      !event.nativeEvent.isComposing
+                    ) {
+                      event.preventDefault()
+                      void saveCommentDraft(displayedCommentDraft)
+                    }
+                  }}
+                />
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-caption text-tertiary">
+                    Enter to save · Shift+Enter for a new line
+                  </p>
+                  <div className="flex gap-2">
+                    <button
+                      className="pact-pressable h-8 cursor-pointer rounded-control px-3 text-caption text-secondary hover:bg-surface-muted"
+                      type="button"
+                      disabled={commentingDisabled || savingCurrentComment}
+                      onClick={() => clearDraftByKey(displayedCommentDraft.draftKey)}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      className="pact-pressable h-8 cursor-pointer rounded-control bg-surface-inverse px-3 text-caption font-medium text-inverse disabled:opacity-40"
+                      type="button"
+                      disabled={
+                        !displayedCommentDraft.body.trim() ||
+                        commentingDisabled ||
+                        savingCurrentComment
+                      }
+                      onClick={() => void saveCommentDraft(displayedCommentDraft)}
+                    >
+                      {savingCurrentComment ? 'Saving…' : 'Save comment'}
+                    </button>
+                  </div>
                 </div>
-              </div>
+              </section>
             ) : null}
-            <p
-              className="line-clamp-2 text-caption text-secondary"
-              title={displayedCommentDraft.quote}
-            >
-              {displayedCommentDraft.path !== normalizedEffectivePath
-                ? `${displayedCommentDraft.path} · `
-                : ''}
-              Comment on “{displayedCommentDraft.quote}”
-            </p>
-            <textarea
-              className="mt-2 min-h-16 w-full resize-y rounded-control bg-surface-muted p-2 text-caption text-primary outline-none focus:outline-2 focus:outline-focus"
-              value={displayedCommentDraft.body}
-              disabled={commentingDisabled}
-              placeholder="What should the Agent notice?"
-              onChange={(event) => {
-                const body = event.target.value
-                const key = displayedCommentDraft.draftKey
-                commitCommentDrafts((current) => {
-                  const live = current.get(key)
-                  if (!live) return current
-                  const nextPendingSubmit =
-                    live.pendingSubmit && live.pendingSubmit.body === body
-                      ? live.pendingSubmit
-                      : undefined
-                  const result = putBoundedCommentDraft(current, key, {
-                    ...live,
-                    body,
-                    pendingSubmit: nextPendingSubmit,
-                  })
-                  return result.evictedBlocked ? current : result.next
-                })
-              }}
-              onKeyDown={(event) => {
-                if (event.key === 'Escape' && !savingCurrentComment) {
-                  clearDraftByKey(displayedCommentDraft.draftKey)
-                }
-                if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-                  event.preventDefault()
-                  void saveCommentDraft(displayedCommentDraft)
-                }
-              }}
-            />
-            <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
-              <p className="text-caption text-tertiary">
-                Enter to save · Shift+Enter for a new line
-              </p>
-              <div className="flex gap-2">
-                <button
-                  className="pact-pressable h-8 cursor-pointer rounded-control px-3 text-caption text-secondary hover:bg-surface-muted"
-                  type="button"
-                  disabled={commentingDisabled || savingCurrentComment}
-                  onClick={() => clearDraftByKey(displayedCommentDraft.draftKey)}
-                >
-                  Cancel
-                </button>
-                <button
-                  className="pact-pressable h-8 cursor-pointer rounded-control bg-surface-inverse px-3 text-caption font-medium text-inverse disabled:opacity-40"
-                  type="button"
-                  disabled={
-                    !displayedCommentDraft.body.trim() || commentingDisabled || savingCurrentComment
-                  }
-                  onClick={() => void saveCommentDraft(displayedCommentDraft)}
-                >
-                  {savingCurrentComment ? 'Saving…' : 'Save comment'}
-                </button>
-              </div>
-            </div>
-          </section>
-        ) : null}
-      </div>
+          </div>
+        </div>
+      )}
     </section>
   )
 }

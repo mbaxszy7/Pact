@@ -6,15 +6,23 @@ import type {
 import type {
   RpcResult,
   RuntimeAgentId,
+  SessionCheckpointRestoreAndForkInput,
+  SessionCheckpointRestoreAndForkResult,
   SessionForkInput,
   SessionForkResult,
 } from '@pact/contracts'
 
-import { resolveActiveAgentPair } from '@pact/contracts'
+import {
+  resolveActiveAgentPair,
+  sessionCheckpointRestoreAndForkInputSchema,
+  sessionCheckpointRestoreAndForkResultSchema,
+} from '@pact/contracts'
+import { toPublicSessionCheckpoint } from '@pact/persistence'
 
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 import type { PreparedSession } from '../conversation-types'
 
+import { CHECKPOINT_RESTORE_NOTICE } from '../../workspace-changes/workspace-restore-engine'
 import { MAX_AGENT_OPERATIONS } from '../conversation-types'
 import { safeNativePermissionText } from '../native-permission-wait'
 
@@ -150,47 +158,13 @@ export class ForkCoordinator {
             'The source conversation or settings changed. Review the fork confirmation again.',
           )
         const forkPair = selection.pair ?? resolveActiveAgentPair(session.settings)
-        const boundaries: Partial<Record<RuntimeAgentId, AgentNativeForkBoundary>> = {}
-        // Two independent read-only sources; neither provider may write during preparation.
-        const inspected = await Promise.allSettled(
-          forkPair.map(async (agentId) => {
-            const run = selection.runs[agentId]
-            if (!run) throw new Error('The selected Fork boundary is missing its native Agent run.')
-            const adapter = await this.core.adapterFor(
-              sourceSessionId,
-              agentId,
-              prepared.value.executablePaths[agentId],
-              owner.controller.signal,
-              prepared.value.projectDirectory,
-            )
-            const releaseAdapter = this.holdForkAdapter(owner, adapter)
-            try {
-              if (!adapter.prepareNativeFork)
-                throw new Error(`${agentId} does not support native forking.`)
-              const response = this.core.conversations.forkResponse(
-                run.id,
-                selection.prepared.sequence,
-              )
-              boundaries[agentId] = await adapter.prepareNativeFork(
-                {
-                  cwd: prepared.value.projectDirectory,
-                  nativeSessionId: run.nativeSessionId!,
-                  nativeTurnId: run.nativeTurnId!,
-                  nativeInputIds: this.core.conversations.nativeInputIdsForRun(run.id),
-                  runId: run.id,
-                  bindingGeneration: run.bindingGeneration,
-                  throughSequence: response.sequence,
-                  deliveryCursor: response.deliveryCursor,
-                  responseHash: response.responseHash,
-                },
-                owner.controller.signal,
-              )
-            } finally {
-              releaseAdapter()
-            }
-          }),
+        const boundaries = await this.prepareForkBoundaries(
+          owner,
+          sourceSessionId,
+          prepared.value,
+          selection,
+          forkPair,
         )
-        for (const result of inspected) if (result.status === 'rejected') throw result.reason
         if (this.core.disposed || owner.controller.signal.aborted)
           throw new Error('Fork preparation was cancelled.')
         if (input.action === 'prepare')
@@ -219,16 +193,7 @@ export class ForkCoordinator {
         const change = this.core.sessions.change(operation.sessionId)
         // Commit receipt goes back immediately; progress/real native interactions use bounded Patches.
         continued = true
-        owner.completion = Promise.allSettled(
-          forkPair.map((agentId) => this.runForkSide(owner, agentId, 'continue')),
-        )
-          .then(() => undefined)
-          .finally(() => {
-            if (this.core.nativeForks.get(sourceSessionId) === owner)
-              this.core.nativeForks.delete(sourceSessionId)
-            if (!this.core.disposed)
-              this.core.publish(this.core.conversations.metadataPatch(sourceSessionId))
-          })
+        this.launchForkSides(owner, sourceSessionId, forkPair)
         return { ok: true, value: { kind: 'created', change, operation } }
       }
       const operation = this.core.conversations.forkOperation(input.sessionId)
@@ -276,6 +241,420 @@ export class ForkCoordinator {
           this.core.publish(this.core.conversations.metadataPatch(sourceSessionId))
       }
     }
+  }
+
+  async restoreAndForkCheckpoint(
+    rawInput: SessionCheckpointRestoreAndForkInput,
+  ): Promise<RpcResult<SessionCheckpointRestoreAndForkResult>> {
+    if (this.core.disposed) return this.core.shuttingDown()
+    if (this.core.gate.nativeQuitSealed()) return this.core.quitPrepared()
+    const input = sessionCheckpointRestoreAndForkInputSchema.parse(rawInput)
+    if (!this.core.workspaceChanges) {
+      return {
+        ok: false,
+        error: { code: 'CONFLICT', message: 'Session Checkpoints are unavailable.' },
+      }
+    }
+    if (this.core.conversations.archives.blocksSession(input.sessionId, false)) {
+      return this.core.archiveBusy()
+    }
+    const sourceSession = this.core.sessions.find(input.sessionId)
+    if (!sourceSession || sourceSession.status === 'archived') {
+      return { ok: false, error: { code: 'VALIDATION', message: 'Session is unavailable.' } }
+    }
+    if (sourceSession.parentSessionId) {
+      return {
+        ok: false,
+        error: { code: 'CONFLICT', message: 'Side chats cannot be forked.' },
+      }
+    }
+    const existingFork = this.core.conversations.forkOperationById(input.operationId)
+    if (existingFork) {
+      if (
+        existingFork.sourceSessionId !== input.sessionId ||
+        existingFork.sourceMessageId !== input.messageId
+      ) {
+        return {
+          ok: false,
+          error: { code: 'CONFLICT', message: 'This fork operation belongs to another message.' },
+        }
+      }
+      const receipt = this.core.conversations.forkRestoreReceipt(
+        existingFork.sessionId,
+        input.operationId,
+      )
+      if (!receipt) {
+        return {
+          ok: false,
+          error: {
+            code: 'CONFLICT',
+            message: 'This fork operation was created without a checkpoint restore.',
+          },
+        }
+      }
+      if (receipt.checkpointId !== input.checkpointId) {
+        return {
+          ok: false,
+          error: {
+            code: 'CONFLICT',
+            message: 'This restore-and-fork operation belongs to another checkpoint.',
+          },
+        }
+      }
+      const checkpoint = this.core.workspaceChanges.findCheckpoint(
+        input.sessionId,
+        input.checkpointId,
+      )
+      if (!checkpoint) {
+        return {
+          ok: false,
+          error: { code: 'VALIDATION', message: 'The target Session Checkpoint does not exist.' },
+        }
+      }
+      const protectiveRecord = receipt.protectiveCheckpointId
+        ? this.core.workspaceChanges.findCheckpoint(input.sessionId, receipt.protectiveCheckpointId)
+        : undefined
+      return {
+        ok: true,
+        value: sessionCheckpointRestoreAndForkResultSchema.parse({
+          restoreResult: {
+            restoredCheckpoint: toPublicSessionCheckpoint(checkpoint),
+            protectiveCheckpoint: protectiveRecord
+              ? toPublicSessionCheckpoint(protectiveRecord)
+              : null,
+            appliedFileCount: receipt.appliedFileCount,
+            nativeContextPolicy: 'workspace_files_only',
+            notice: CHECKPOINT_RESTORE_NOTICE,
+          },
+          fork: {
+            status: 'created',
+            change: this.core.sessions.change(existingFork.sessionId),
+            operation: existingFork,
+          },
+        }),
+      }
+    }
+    if (
+      this.core.gate.operationCount() >= MAX_AGENT_OPERATIONS ||
+      this.core.gate.hasSessionOperation(input.sessionId, true)
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: 'CONFLICT',
+          message:
+            'Wait for this session and its native tasks to finish before restoring and forking.',
+        },
+      }
+    }
+    const owner: {
+      sourceSessionId: string
+      sessionId?: string
+      operationId?: string
+      controller: AbortController
+      completion?: Promise<void>
+      activeAdapters?: Set<AgentAdapter>
+    } = {
+      sourceSessionId: input.sessionId,
+      controller: new AbortController(),
+    }
+    this.core.nativeForks.set(input.sessionId, owner)
+    this.core.publish(this.core.conversations.metadataPatch(input.sessionId))
+    let continued = false
+    try {
+      // Phase 1 (strictly read-only): Verify checkpoint->reply link, sourceRevision, and native boundaries BEFORE touching disk.
+      const checkpoint = this.core.workspaceChanges.findCheckpoint(
+        input.sessionId,
+        input.checkpointId,
+      )
+      if (!checkpoint) {
+        return {
+          ok: false,
+          error: { code: 'VALIDATION', message: 'The target Session Checkpoint does not exist.' },
+        }
+      }
+      const prepared = await this.core.prepareSession(input.sessionId, owner.controller.signal)
+      if (!prepared.ok) return prepared
+      const session = prepared.value.session
+      if (
+        this.core.conversations.sessionHasNativeWork(input.sessionId) ||
+        this.core.conversations.forkOperation(input.sessionId)?.ready === false
+      ) {
+        throw new Error('Native tasks from the source session have not been confirmed finished.')
+      }
+      const context = this.core.conversations.evaluateCheckpointRestoreContext({
+        sessionId: input.sessionId,
+        checkpoint,
+        settings: session.settings,
+        settingsRevision: session.settingsRevision,
+      })
+      if (!context.forkEligibility.eligible) {
+        throw new Error(
+          context.forkEligibility.reason ?? 'This checkpoint is not eligible for forking.',
+        )
+      }
+      if (context.forkEligibility.targetMessageId !== input.messageId) {
+        throw new Error('The selected fork message does not match this checkpoint.')
+      }
+      const selection = this.core.conversations.selectForkSource(
+        input.sessionId,
+        input.messageId,
+        session.settings,
+        session.settingsRevision,
+      )
+      if (
+        selection.prepared.sourceRevision !== input.sourceRevision ||
+        selection.prepared.messageRevision !== input.messageRevision ||
+        selection.prepared.settingsRevision !== input.settingsRevision
+      ) {
+        throw new Error(
+          'The source conversation or settings changed. Review the restore confirmation again.',
+        )
+      }
+      const forkPair = selection.pair ?? resolveActiveAgentPair(session.settings)
+      for (const agentId of forkPair) {
+        const mode =
+          session.settings.permissionModes?.[agentId] ?? (agentId === 'codex' ? 'native' : 'ask')
+        if (mode === 'full' && !input.confirmedFullAccessAgents.includes(agentId)) {
+          throw new Error(
+            `Full access for the new ${agentId} session must be explicitly confirmed.`,
+          )
+        }
+      }
+      const boundaries = await this.prepareForkBoundaries(
+        owner,
+        input.sessionId,
+        prepared.value,
+        selection,
+        forkPair,
+      )
+      if (this.core.disposed || owner.controller.signal.aborted) {
+        throw new Error('Restore and fork preparation was cancelled.')
+      }
+      if (
+        this.core.gate.hasSessionOperation(input.sessionId, true, owner) ||
+        this.core.conversations.sessionHasNativeWork(input.sessionId)
+      ) {
+        throw new Error('The source session started native work. No files were changed.')
+      }
+
+      // Phase 2 + Phase 3 under ONE continuous project lock:
+      // - Phase 2 restores disk, saves protective_restore, writes Layer 1 journal, and atomically invalidates accepted code_review.
+      // - Phase 3 commits the Fork before releasing the project lock (zero lock gap, zero self-collision, never swallows restoreResult).
+      const beforeRestoreJournalSeq = this.core.conversations.latestJournalSequence(input.sessionId)
+      let invalidatedRunIds: string[] = []
+      let forkOutcome:
+        | {
+            status: 'created'
+            change: ReturnType<ConversationRuntimeCore['sessions']['change']>
+            operation: ReturnType<ConversationRuntimeCore['conversations']['commitFork']>
+          }
+        | {
+            status: 'failed'
+            error: { code: 'CONFLICT'; message: string }
+          }
+        | undefined
+      const restoreResult = await this.core.workspaceChanges.restoreCheckpoint(
+        {
+          sessionId: input.sessionId,
+          checkpointId: input.checkpointId,
+          ...(input.expectedLiveTreeOid !== undefined
+            ? { expectedLiveTreeOid: input.expectedLiveTreeOid }
+            : {}),
+        },
+        (projectId) => this.core.gate.projectHasNativeWork(projectId, owner),
+        {
+          onCommittedInTransaction: (_transaction, outcome) => {
+            if (outcome.appliedFileCount > 0) {
+              invalidatedRunIds = this.core.conversations.invalidateAcceptedCodeReviewInTx(
+                input.sessionId,
+                'restore',
+              )
+            }
+          },
+          afterCommitLocked: (committedRestore) => {
+            const restoreJournalSeq = this.core.conversations.findCheckpointRestoreJournalSequence(
+              input.sessionId,
+              input.checkpointId,
+              beforeRestoreJournalSeq,
+            )
+            try {
+              if (this.core.disposed || owner.controller.signal.aborted) {
+                throw new Error('Restore completed, but forking was cancelled.')
+              }
+              if (
+                this.core.gate.hasSessionOperation(input.sessionId, true, owner) ||
+                this.core.conversations.sessionHasNativeWork(input.sessionId)
+              ) {
+                throw new Error(
+                  'The source session started native work before the fork was created.',
+                )
+              }
+              const operation = this.core.conversations.commitFork(
+                input.operationId,
+                selection,
+                boundaries,
+                input.confirmedFullAccessAgents,
+                {
+                  ...(restoreJournalSeq !== undefined
+                    ? { excludeJournalSequence: restoreJournalSeq }
+                    : {}),
+                  restoreReceipt: {
+                    checkpointId: input.checkpointId,
+                    appliedFileCount: committedRestore.appliedFileCount,
+                    protectiveCheckpointId: committedRestore.protectiveCheckpoint?.id ?? null,
+                  },
+                },
+              )
+              owner.sessionId = operation.sessionId
+              owner.operationId = operation.id
+              const change = this.core.sessions.change(operation.sessionId)
+              forkOutcome = { status: 'created', change, operation }
+              if (committedRestore.appliedFileCount > 0 || invalidatedRunIds.length > 0) {
+                try {
+                  const patch = this.core.conversations.recordWorkspaceRestoreOutcome({
+                    sessionId: input.sessionId,
+                    targetCheckpointId: committedRestore.restoredCheckpoint.id,
+                    protectiveCheckpointId: committedRestore.protectiveCheckpoint?.id ?? null,
+                    appliedFileCount: committedRestore.appliedFileCount,
+                    forkedSessionId: operation.sessionId,
+                    extraInvalidatedRunIds: invalidatedRunIds,
+                  })
+                  if (patch) this.core.publish(patch)
+                } catch {
+                  /* Never hide a committed restore and fork behind a divider write failure. */
+                }
+              }
+            } catch (forkError) {
+              if (committedRestore.appliedFileCount > 0 || invalidatedRunIds.length > 0) {
+                try {
+                  const patch = this.core.conversations.recordWorkspaceRestoreOutcome({
+                    sessionId: input.sessionId,
+                    targetCheckpointId: committedRestore.restoredCheckpoint.id,
+                    protectiveCheckpointId: committedRestore.protectiveCheckpoint?.id ?? null,
+                    appliedFileCount: committedRestore.appliedFileCount,
+                    extraInvalidatedRunIds: invalidatedRunIds,
+                  })
+                  if (patch) this.core.publish(patch)
+                } catch {
+                  /* Never swallow restoreResult after Phase 2 already mutated workspace files. */
+                }
+              }
+              forkOutcome = {
+                status: 'failed',
+                error: {
+                  code: 'CONFLICT',
+                  message: safeNativePermissionText(
+                    forkError instanceof Error
+                      ? forkError.message
+                      : 'Files were restored, but the forked session could not be created.',
+                  ),
+                },
+              }
+            }
+          },
+        },
+      )
+
+      const resolvedFork = forkOutcome ?? {
+        status: 'failed' as const,
+        error: {
+          code: 'CONFLICT' as const,
+          message: 'Files were restored, but the forked session could not be created.',
+        },
+      }
+      if (resolvedFork.status === 'created') {
+        continued = true
+        this.launchForkSides(owner, input.sessionId, forkPair)
+      }
+      return {
+        ok: true,
+        value: sessionCheckpointRestoreAndForkResultSchema.parse({
+          restoreResult,
+          fork: resolvedFork,
+        }),
+      }
+    } catch (error) {
+      return this.core.sendFailure(error)
+    } finally {
+      if (!continued && this.core.nativeForks.get(input.sessionId) === owner) {
+        this.core.nativeForks.delete(input.sessionId)
+        if (!this.core.disposed) {
+          this.core.publish(this.core.conversations.metadataPatch(input.sessionId))
+        }
+      }
+    }
+  }
+
+  private async prepareForkBoundaries(
+    owner: { controller: AbortController; activeAdapters?: Set<AgentAdapter> },
+    sourceSessionId: string,
+    prepared: PreparedSession,
+    selection: ReturnType<ConversationRuntimeCore['conversations']['selectForkSource']>,
+    forkPair: readonly [RuntimeAgentId, RuntimeAgentId],
+  ): Promise<Partial<Record<RuntimeAgentId, AgentNativeForkBoundary>>> {
+    const boundaries: Partial<Record<RuntimeAgentId, AgentNativeForkBoundary>> = {}
+    const inspected = await Promise.allSettled(
+      forkPair.map(async (agentId) => {
+        const run = selection.runs[agentId]
+        if (!run) throw new Error('The selected Fork boundary is missing its native Agent run.')
+        const adapter = await this.core.adapterFor(
+          sourceSessionId,
+          agentId,
+          prepared.executablePaths[agentId],
+          owner.controller.signal,
+          prepared.projectDirectory,
+        )
+        const releaseAdapter = this.holdForkAdapter(owner, adapter)
+        try {
+          if (!adapter.prepareNativeFork)
+            throw new Error(`${agentId} does not support native forking.`)
+          const response = this.core.conversations.forkResponse(run.id, selection.prepared.sequence)
+          boundaries[agentId] = await adapter.prepareNativeFork(
+            {
+              cwd: prepared.projectDirectory,
+              nativeSessionId: run.nativeSessionId!,
+              nativeTurnId: run.nativeTurnId!,
+              nativeInputIds: this.core.conversations.nativeInputIdsForRun(run.id),
+              runId: run.id,
+              bindingGeneration: run.bindingGeneration,
+              throughSequence: response.sequence,
+              deliveryCursor: response.deliveryCursor,
+              responseHash: response.responseHash,
+            },
+            owner.controller.signal,
+          )
+        } finally {
+          releaseAdapter()
+        }
+      }),
+    )
+    for (const result of inspected) if (result.status === 'rejected') throw result.reason
+    return boundaries
+  }
+
+  private launchForkSides(
+    owner: {
+      sourceSessionId: string
+      sessionId?: string
+      operationId?: string
+      controller: AbortController
+      completion?: Promise<void>
+      activeAdapters?: Set<AgentAdapter>
+    },
+    sourceSessionId: string,
+    forkPair: readonly [RuntimeAgentId, RuntimeAgentId],
+  ): void {
+    owner.completion = Promise.allSettled(
+      forkPair.map((agentId) => this.runForkSide(owner, agentId, 'continue')),
+    )
+      .then(() => undefined)
+      .finally(() => {
+        if (this.core.nativeForks.get(sourceSessionId) === owner)
+          this.core.nativeForks.delete(sourceSessionId)
+        if (!this.core.disposed)
+          this.core.publish(this.core.conversations.metadataPatch(sourceSessionId))
+      })
   }
 
   private async forkAdapter(

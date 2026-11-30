@@ -118,6 +118,7 @@ export const diagnosticRequestTypeSchema = z.enum([
   'session-checkpoints.list.request',
   'session-checkpoints.preview-restore.request',
   'session-checkpoints.restore.request',
+  'session-checkpoints.restore-and-fork.request',
   'session-diff.read.request',
   'session-diff.file-read.request',
   'provider-usage.get.request',

@@ -468,6 +468,68 @@ export class ConversationRepository {
     )
   }
 
+  unseenWorkspaceStateEvents(
+    sessionId: string,
+    agentId: RuntimeAgentId,
+    expectedBindingGeneration?: number,
+    options?: { coveredHandoffMessageIds?: readonly string[] },
+  ): import('@pact/contracts').WorkspaceStateSyncEvent[] {
+    return mediaAndBodyQueries.unseenWorkspaceStateEvents(
+      this.host,
+      sessionId,
+      agentId,
+      expectedBindingGeneration,
+      options,
+    )
+  }
+
+  advanceWorkspaceSyncWatermark(
+    sessionId: string,
+    agentId: RuntimeAgentId,
+    bindingGeneration: number,
+    throughSequence: number,
+  ): boolean {
+    return mediaAndBodyQueries.advanceWorkspaceSyncWatermark(
+      this.host,
+      sessionId,
+      agentId,
+      bindingGeneration,
+      throughSequence,
+    )
+  }
+
+  latestJournalSequence(sessionId: string): number | null {
+    return mediaAndBodyQueries.latestJournalSequence(this.host, sessionId)
+  }
+
+  findCheckpointRestoreJournalSequence(
+    sessionId: string,
+    checkpointId: string,
+    afterSequence: number | null,
+  ): number | undefined {
+    return mediaAndBodyQueries.findCheckpointRestoreJournalSequence(
+      this.host,
+      sessionId,
+      checkpointId,
+      afterSequence,
+    )
+  }
+
+  evaluateCheckpointRestoreContext(input: {
+    sessionId: string
+    checkpoint: { kind: import('@pact/contracts').SessionCheckpointKind; runId: string | null }
+    settings: import('@pact/contracts').SessionSettings
+    settingsRevision: number
+  }): {
+    forkEligibility: import('@pact/contracts').SessionCheckpointForkEligibility
+    targetAnchor: import('@pact/contracts').SessionCheckpointTargetAnchor | null
+  } {
+    return forkFacts.evaluateCheckpointRestoreContext(this.host.database, {
+      ...input,
+      sessionHasNativeWork: this.sessionHasNativeWork(input.sessionId),
+    })
+  }
+
   sideChatAnchorCutoff(sessionId: string): SideChatAnchorCutoffInfo | undefined {
     return mediaAndBodyQueries.sideChatAnchorCutoff(this.host, sessionId)
   }
@@ -542,6 +604,10 @@ export class ConversationRepository {
     selection: forkFacts.ForkSelection,
     boundaries: Partial<Record<RuntimeAgentId, import('@pact/contracts').AgentNativeForkBoundary>>,
     fullConsent: RuntimeAgentId[],
+    options?: {
+      excludeJournalSequence?: number | undefined
+      restoreReceipt?: forkFacts.ForkCommitRestoreReceipt | undefined
+    },
   ) {
     return mediaAndBodyQueries.commitFork(
       this.host,
@@ -549,7 +615,12 @@ export class ConversationRepository {
       selection,
       boundaries,
       fullConsent,
+      options,
     )
+  }
+
+  forkRestoreReceipt(childSessionId: string, operationId: string) {
+    return mediaAndBodyQueries.forkRestoreReceipt(this.host, childSessionId, operationId)
   }
 
   forkOperation(sessionId: string) {
@@ -2043,6 +2114,42 @@ export class ConversationRepository {
 
   recordWorkspaceChanges(summary: WorkspaceChangeSet): ConversationPatch {
     return runLifecycleQueries.recordWorkspaceChanges(this.host, summary)
+  }
+
+  invalidateAcceptedCodeReviewInTx(sessionId: string, reasonKind: 'restore' | 'undo'): string[] {
+    return runLifecycleQueries.invalidateAcceptedCodeReviewInTx(this.host, sessionId, reasonKind)
+  }
+
+  recordWorkspaceRestoreOutcomeInTx(
+    transaction: Parameters<Parameters<PactDrizzleDatabase['transaction']>[0]>[0],
+    input: {
+      sessionId: string
+      targetCheckpointId: string
+      protectiveCheckpointId: string | null
+      appliedFileCount: number
+      forkedSessionId?: string | undefined
+      skipCollaborationInvalidation?: boolean | undefined
+    },
+  ): runLifecycleQueries.WorkspaceRestoreOutcomeRecord {
+    return runLifecycleQueries.recordWorkspaceRestoreOutcomeInTx(this.host, transaction, input)
+  }
+
+  createWorkspaceRestorePatch(
+    sessionId: string,
+    outcome: runLifecycleQueries.WorkspaceRestoreOutcomeRecord,
+  ): ConversationPatch | undefined {
+    return runLifecycleQueries.createWorkspaceRestorePatch(this.host, sessionId, outcome)
+  }
+
+  recordWorkspaceRestoreOutcome(input: {
+    sessionId: string
+    targetCheckpointId: string
+    protectiveCheckpointId: string | null
+    appliedFileCount: number
+    forkedSessionId?: string | undefined
+    extraInvalidatedRunIds?: readonly string[] | undefined
+  }): ConversationPatch | undefined {
+    return runLifecycleQueries.recordWorkspaceRestoreOutcome(this.host, input)
   }
 
   recordWorkspaceRecordingUnavailable(runId: string, reason: string): ConversationPatch {

@@ -52,6 +52,10 @@ import type { RelayDecisionPresentation } from '../scheduling/RelayDecisionCard'
 import type { NavigationIntent } from './ProjectNavigation'
 import type { SessionWorkspaceFlow } from './useSessionWorkspace'
 
+import {
+  CheckpointRestoreModal,
+  type CheckpointRestoreRequest,
+} from '../conversation/CheckpointRestoreModal'
 import { nativeRecoveryTargets } from '../conversation/conversation-window'
 import { ConversationView, type ConversationViewProps } from '../conversation/ConversationView'
 import {
@@ -308,6 +312,65 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   const [planHost, setPlanHost] = useState<HTMLDivElement | null>(null)
   const [requestedTab, setRequestedTab] = useState<ContextInspectorTab>('plan')
   const [sideChatsMountedSessionId, setSideChatsMountedSessionId] = useState<string | undefined>()
+  const [restoreRequest, setRestoreRequest] = useState<CheckpointRestoreRequest | undefined>()
+  const [sessionDiffRefreshToken, setSessionDiffRefreshToken] = useState(0)
+
+  const runsChangesSignature = useMemo(
+    () =>
+      (props.conversation?.runs ?? [])
+        .filter((run) => Boolean(run.workspaceChanges))
+        .map((run) => {
+          const cs = run.workspaceChanges!
+          return `${cs.id}:${cs.state}:${cs.revision ?? 0}:${cs.postCheckpointId ?? ''}`
+        })
+        .join('|'),
+    [props.conversation?.runs],
+  )
+  const wholeSessionRefreshKey = `${sessionDiffRefreshToken}:${runsChangesSignature}`
+
+  const { onUndoWorkspaceChanges, onUndoWorkspaceFile } = props
+  const handleUndoWorkspaceChangesWithRefresh = useCallback(
+    async (changeSetId: string): Promise<boolean> => {
+      const ok = await onUndoWorkspaceChanges(changeSetId)
+      if (ok) setSessionDiffRefreshToken((value) => value + 1)
+      return ok
+    },
+    [onUndoWorkspaceChanges],
+  )
+  const handleUndoWorkspaceFileWithRefresh = useMemo(
+    () =>
+      onUndoWorkspaceFile
+        ? async (changeSetId: string, path: string): Promise<boolean> => {
+            const ok = await onUndoWorkspaceFile(changeSetId, path)
+            if (ok) setSessionDiffRefreshToken((value) => value + 1)
+            return ok
+          }
+        : undefined,
+    [onUndoWorkspaceFile],
+  )
+
+  const handleRequestRestoreCheckpoint = useCallback(
+    (checkpointId: string, options?: { fromForkedDivider?: boolean }): void => {
+      if (!selectedSession) return
+      setRestoreRequest({
+        sessionId: selectedSession.id,
+        checkpointId,
+        fromForkedDivider: options?.fromForkedDivider,
+      })
+    },
+    [selectedSession],
+  )
+
+  const handleRequestRevertAll = useCallback(
+    (baselineCheckpointId: string): void => {
+      if (!selectedSession) return
+      setRestoreRequest({
+        sessionId: selectedSession.id,
+        checkpointId: baselineCheckpointId,
+      })
+    },
+    [selectedSession],
+  )
 
   const planRestoreFocusRef = useRef<HTMLButtonElement>(null)
   const sessionSettingsFocusRef = useRef<HTMLButtonElement>(null)
@@ -811,13 +874,17 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
             state.sessionId,
           )
         }
-        onUndoFile={props.onUndoWorkspaceFile}
+        onUndoFile={handleUndoWorkspaceFileWithRefresh}
         navigationEpoch={props.inspectorNavigationEpoch}
+        changesNavigationToken={props.changesNavigationToken}
         onRegisterNavigationGuard={props.onRegisterChangesNavigationGuard}
         onConfirmExternalNavigation={props.onConfirmExternalWorkspaceChanges}
         onFocusChanges={props.onFocusChangesTab}
         onCreateComment={props.onCreateFileComment}
         commentingDisabled={isSessionNativeRecoveryLocked(state.sessionId)}
+        canShowWholeSession={!isSideChatPreview}
+        sessionDiffRefreshToken={wholeSessionRefreshKey}
+        onRequestRevertAll={!isSideChatPreview ? handleRequestRevertAll : undefined}
       />
     )
   }
@@ -927,215 +994,236 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   )
 
   return (
-    <WorkspaceShell
-      workspaceTitle={null}
-      workspaceSubtitle={null}
-      navigationAvailable={navigationAvailable}
-      initialState={{ navigationPanel: 'open', contextPanel: 'closed' }}
-      onNavigationVisibilityChange={setNavigationVisible}
-      navigation={
-        props.settingsPage ? (
-          <SettingsNavigation
-            updateAvailable={props.updateAvailable ?? false}
-            settingsPage={props.settingsPage}
-            onBackToApp={props.onBackToApp}
-            onOpenSettings={props.onOpenSettings}
-          />
-        ) : (
-          <ProjectNavigation
-            updateAvailable={props.updateAvailable ?? false}
-            navigationVisible={
-              navigationAvailable && navigationVisible && !props.nativePresentationSuspended
-            }
-            projects={props.projects}
-            sessions={props.sessions}
-            workspace={props.sessionWorkspace}
-            navigationIntent={props.navigationIntent}
-            loading={props.loading || props.sessionsLoading}
-            error={props.sessionError}
-            adding={props.adding}
-            archivingProjectId={props.archivingProjectId}
-            renamingProjectId={props.renamingProjectId}
-            archivingSessionId={props.archivingSessionId}
-            selectedSessionId={props.selectedSessionId}
-            settingsButtonRef={props.settingsButtonRef}
-            onAddProject={props.onAddProject}
-            onArchiveProject={props.onArchiveProject}
-            onRenameProject={props.onRenameProject}
-            onOpenSettings={props.onOpenSettings}
-            onRetrySessions={props.onRetrySessions}
-            onStartSession={props.onStartSession}
-            onSelectSession={props.onSelectSession}
-            onArchiveSession={props.onArchiveSession}
-          />
-        )
-      }
-      workspaceHeader={
-        selectedSession && !props.settingsPage && !creatingProject ? (
-          <div className="flex h-full min-w-0 items-center gap-group">
-            <div className="min-w-0 flex-1">
-              <SessionHeader
-                session={selectedSession}
-                collaborationTask={props.collaborationTask}
-                projectName={selectedProject?.name}
-                saving={props.renamingSessionId === selectedSession.id}
-                onSave={(title) => props.onRenameSession(selectedSession.id, title)}
-                settingsOpen={isInspectorOpen && effectiveActiveTab === 'settings'}
-                onOpenSettings={() => {
-                  if (isInspectorOpen && effectiveActiveTab === 'settings') closeInspector()
-                  else if (props.sessionSettingsOpen) handleSelectInspectorTab('settings')
-                  else props.onOpenSessionSettings(selectedSession.id)
-                }}
-                settingsButtonRef={sessionSettingsFocusRef}
-                planAvailable={planAvailable}
-                planOpen={isPlanActive}
-                planVersion={activePlanVersion}
-                onTogglePlan={() => {
-                  if (isPlanActive) closeInspector()
-                  else if (showCurrentPlanHandlerRef.current) showCurrentPlanHandlerRef.current()
-                  else handleSelectInspectorTab('plan')
-                }}
-                planButtonRef={planRestoreFocusRef}
-                changesAvailable={Boolean(props.workspaceChangesPanel)}
-                changesOpen={isInspectorOpen && effectiveActiveTab === 'changes'}
-                onToggleChanges={() => {
-                  if (isInspectorOpen && effectiveActiveTab === 'changes') closeInspector()
-                  else handleSelectInspectorTab('changes')
-                }}
-                fileAvailable={Boolean(props.projectFilePanel || props.skillDocumentPanel)}
-                fileOpen={isInspectorOpen && effectiveActiveTab === 'file'}
-                fileLabel={props.skillDocumentPanel ? 'Skill' : 'File'}
-                onToggleFile={() => {
-                  if (isInspectorOpen && effectiveActiveTab === 'file') closeInspector()
-                  else handleSelectInspectorTab('file')
-                }}
-                sideChatsOpen={isInspectorOpen && effectiveActiveTab === 'sidechats'}
-                sideChatActiveCount={props.sideChatActiveCount}
-                sideChatAttentionCount={props.sideChatAttentionCount}
-                sideChatUnreadCount={props.sideChatUnreadCount}
-                onOpenSideChats={
-                  props.onOpenSideChats
-                    ? () => {
-                        if (isInspectorOpen && effectiveActiveTab === 'sidechats') closeInspector()
-                        else handleSelectInspectorTab('sidechats')
-                      }
-                    : undefined
-                }
-                sideChatsButtonRef={sideChatsButtonRef}
-                terminalOpen={activeTerminalOpen}
-                terminalCount={activeTerminalList.length}
-                onToggleTerminal={
-                  activeTerminalProjectId ? handleToggleActiveProjectTerminal : undefined
-                }
-                terminalButtonRef={terminalButtonRef}
-              />
+    <>
+      <WorkspaceShell
+        workspaceTitle={null}
+        workspaceSubtitle={null}
+        navigationAvailable={navigationAvailable}
+        initialState={{ navigationPanel: 'open', contextPanel: 'closed' }}
+        onNavigationVisibilityChange={setNavigationVisible}
+        navigation={
+          props.settingsPage ? (
+            <SettingsNavigation
+              updateAvailable={props.updateAvailable ?? false}
+              settingsPage={props.settingsPage}
+              onBackToApp={props.onBackToApp}
+              onOpenSettings={props.onOpenSettings}
+            />
+          ) : (
+            <ProjectNavigation
+              updateAvailable={props.updateAvailable ?? false}
+              navigationVisible={
+                navigationAvailable && navigationVisible && !props.nativePresentationSuspended
+              }
+              projects={props.projects}
+              sessions={props.sessions}
+              workspace={props.sessionWorkspace}
+              navigationIntent={props.navigationIntent}
+              loading={props.loading || props.sessionsLoading}
+              error={props.sessionError}
+              adding={props.adding}
+              archivingProjectId={props.archivingProjectId}
+              renamingProjectId={props.renamingProjectId}
+              archivingSessionId={props.archivingSessionId}
+              selectedSessionId={props.selectedSessionId}
+              settingsButtonRef={props.settingsButtonRef}
+              onAddProject={props.onAddProject}
+              onArchiveProject={props.onArchiveProject}
+              onRenameProject={props.onRenameProject}
+              onOpenSettings={props.onOpenSettings}
+              onRetrySessions={props.onRetrySessions}
+              onStartSession={props.onStartSession}
+              onSelectSession={props.onSelectSession}
+              onArchiveSession={props.onArchiveSession}
+            />
+          )
+        }
+        workspaceHeader={
+          selectedSession && !props.settingsPage && !creatingProject ? (
+            <div className="flex h-full min-w-0 items-center gap-group">
+              <div className="min-w-0 flex-1">
+                <SessionHeader
+                  session={selectedSession}
+                  collaborationTask={props.collaborationTask}
+                  projectName={selectedProject?.name}
+                  saving={props.renamingSessionId === selectedSession.id}
+                  onSave={(title) => props.onRenameSession(selectedSession.id, title)}
+                  settingsOpen={isInspectorOpen && effectiveActiveTab === 'settings'}
+                  onOpenSettings={() => {
+                    if (isInspectorOpen && effectiveActiveTab === 'settings') closeInspector()
+                    else if (props.sessionSettingsOpen) handleSelectInspectorTab('settings')
+                    else props.onOpenSessionSettings(selectedSession.id)
+                  }}
+                  settingsButtonRef={sessionSettingsFocusRef}
+                  planAvailable={planAvailable}
+                  planOpen={isPlanActive}
+                  planVersion={activePlanVersion}
+                  onTogglePlan={() => {
+                    if (isPlanActive) closeInspector()
+                    else if (showCurrentPlanHandlerRef.current) showCurrentPlanHandlerRef.current()
+                    else handleSelectInspectorTab('plan')
+                  }}
+                  planButtonRef={planRestoreFocusRef}
+                  changesAvailable={Boolean(props.workspaceChangesPanel)}
+                  changesOpen={isInspectorOpen && effectiveActiveTab === 'changes'}
+                  onToggleChanges={() => {
+                    if (isInspectorOpen && effectiveActiveTab === 'changes') closeInspector()
+                    else handleSelectInspectorTab('changes')
+                  }}
+                  fileAvailable={Boolean(props.projectFilePanel || props.skillDocumentPanel)}
+                  fileOpen={isInspectorOpen && effectiveActiveTab === 'file'}
+                  fileLabel={props.skillDocumentPanel ? 'Skill' : 'File'}
+                  onToggleFile={() => {
+                    if (isInspectorOpen && effectiveActiveTab === 'file') closeInspector()
+                    else handleSelectInspectorTab('file')
+                  }}
+                  sideChatsOpen={isInspectorOpen && effectiveActiveTab === 'sidechats'}
+                  sideChatActiveCount={props.sideChatActiveCount}
+                  sideChatAttentionCount={props.sideChatAttentionCount}
+                  sideChatUnreadCount={props.sideChatUnreadCount}
+                  onOpenSideChats={
+                    props.onOpenSideChats
+                      ? () => {
+                          if (isInspectorOpen && effectiveActiveTab === 'sidechats')
+                            closeInspector()
+                          else handleSelectInspectorTab('sidechats')
+                        }
+                      : undefined
+                  }
+                  sideChatsButtonRef={sideChatsButtonRef}
+                  terminalOpen={activeTerminalOpen}
+                  terminalCount={activeTerminalList.length}
+                  onToggleTerminal={
+                    activeTerminalProjectId ? handleToggleActiveProjectTerminal : undefined
+                  }
+                  terminalButtonRef={terminalButtonRef}
+                />
+              </div>
             </div>
-          </div>
-        ) : activeProject && !props.settingsPage && !creatingProject ? (
-          <div className="flex h-full min-w-0 items-center justify-between gap-group">
-            <div className="flex min-w-0 items-center gap-2">
-              <span className="grid size-7 shrink-0 place-items-center text-secondary">
-                <FolderClosed aria-hidden="true" className="size-4" strokeWidth={1.75} />
-              </span>
-              <span
-                className="truncate text-body font-medium text-primary"
-                title={activeProject.name}
-              >
-                {activeProject.name}
-              </span>
-            </div>
-            <button
-              ref={terminalButtonRef}
-              type="button"
-              aria-label="Terminal"
-              aria-expanded={activeTerminalOpen}
-              title="Terminal (Ctrl+`)"
-              onClick={handleToggleActiveProjectTerminal}
-              data-titlebar-interactive
-              className={`pact-pressable relative inline-flex h-8 shrink-0 items-center justify-center rounded-xl border text-caption font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus ${
-                activeTerminalOpen
-                  ? 'border-border bg-surface text-primary shadow-sheet'
-                  : 'border-transparent text-secondary hover:bg-row-hover hover:text-primary'
-              } ${activeTerminalList.length > 0 ? 'gap-1.5 px-2' : 'w-8'}`}
-            >
-              <SquareTerminal aria-hidden="true" className="size-4 shrink-0" strokeWidth={1.75} />
-              {activeTerminalList.length > 0 ? (
-                <span className="text-caption font-medium text-secondary">
-                  {activeTerminalList.length}
+          ) : activeProject && !props.settingsPage && !creatingProject ? (
+            <div className="flex h-full min-w-0 items-center justify-between gap-group">
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="grid size-7 shrink-0 place-items-center text-secondary">
+                  <FolderClosed aria-hidden="true" className="size-4" strokeWidth={1.75} />
                 </span>
-              ) : null}
-            </button>
-          </div>
-        ) : undefined
-      }
-      workspaceNotice={
-        <>
-          {props.runtimeNotice}
-          {props.archiveNotice}
-          {props.sessionReminderNotice}
-          {props.toastNotice}
-        </>
-      }
-      agentActionsEnabled={props.agentActionsEnabled}
-      isSettingsView={Boolean(props.settingsPage)}
-      nativePresentationSuspended={props.nativePresentationSuspended}
-      contextPanelOpen={isInspectorOpen}
-      contextPanelExpanded={
-        isPlanActive
-          ? planPane?.expanded
-          : effectiveActiveTab === 'file' || effectiveActiveTab === 'changes'
-            ? props.projectFilePanelExpanded
-            : false
-      }
-      contextPanelWidthLimited={!isPlanActive}
-      contextPanelRestoreFocusRef={
-        isPlanActive
-          ? planRestoreFocusRef
-          : effectiveActiveTab === 'sidechats'
-            ? sideChatsButtonRef
-            : effectiveActiveTab === 'settings'
-              ? sessionSettingsFocusRef
-              : undefined
-      }
-      onContextPanelOpenChange={(open) => {
-        if (open === isInspectorOpen) return
-        if (open) openInspector()
-        else closeInspector()
-      }}
-      showContextToggle={false}
-      centerSheetManaged
-      contextPanel={
-        canRenderInspector ? (
-          <ContextInspector
-            activeTab={effectiveActiveTab}
-            planAvailable={planAvailable}
-            onPlanHostRef={setPlanHost}
-            sideChatsMounted={sideChatsMounted}
-            sideChatsHostRef={sideChatsHostRef}
-            sideChatsPanel={embeddedSideChatsPanel}
-            changesPanel={changesPanelNode}
-            filePanel={filePanelNode}
-            settingsPanel={settingsPanelNode}
-            changesStageKey={changesStageKey}
-            fileStageKey={fileStageKey}
+                <span
+                  className="truncate text-body font-medium text-primary"
+                  title={activeProject.name}
+                >
+                  {activeProject.name}
+                </span>
+              </div>
+              <button
+                ref={terminalButtonRef}
+                type="button"
+                aria-label="Terminal"
+                aria-expanded={activeTerminalOpen}
+                title="Terminal (Ctrl+`)"
+                onClick={handleToggleActiveProjectTerminal}
+                data-titlebar-interactive
+                className={`pact-pressable relative inline-flex h-8 shrink-0 items-center justify-center rounded-xl border text-caption font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus ${
+                  activeTerminalOpen
+                    ? 'border-border bg-surface text-primary shadow-sheet'
+                    : 'border-transparent text-secondary hover:bg-row-hover hover:text-primary'
+                } ${activeTerminalList.length > 0 ? 'gap-1.5 px-2' : 'w-8'}`}
+              >
+                <SquareTerminal aria-hidden="true" className="size-4 shrink-0" strokeWidth={1.75} />
+                {activeTerminalList.length > 0 ? (
+                  <span className="text-caption font-medium text-secondary">
+                    {activeTerminalList.length}
+                  </span>
+                ) : null}
+              </button>
+            </div>
+          ) : undefined
+        }
+        workspaceNotice={
+          <>
+            {props.runtimeNotice}
+            {props.archiveNotice}
+            {props.sessionReminderNotice}
+            {props.toastNotice}
+          </>
+        }
+        agentActionsEnabled={props.agentActionsEnabled}
+        isSettingsView={Boolean(props.settingsPage)}
+        nativePresentationSuspended={props.nativePresentationSuspended}
+        contextPanelOpen={isInspectorOpen}
+        contextPanelExpanded={
+          isPlanActive
+            ? planPane?.expanded
+            : effectiveActiveTab === 'file' || effectiveActiveTab === 'changes'
+              ? props.projectFilePanelExpanded
+              : false
+        }
+        contextPanelWidthLimited={!isPlanActive}
+        contextPanelRestoreFocusRef={
+          isPlanActive
+            ? planRestoreFocusRef
+            : effectiveActiveTab === 'sidechats'
+              ? sideChatsButtonRef
+              : effectiveActiveTab === 'settings'
+                ? sessionSettingsFocusRef
+                : undefined
+        }
+        onContextPanelOpenChange={(open) => {
+          if (open === isInspectorOpen) return
+          if (open) openInspector()
+          else closeInspector()
+        }}
+        showContextToggle={false}
+        centerSheetManaged
+        contextPanel={
+          canRenderInspector ? (
+            <ContextInspector
+              activeTab={effectiveActiveTab}
+              planAvailable={planAvailable}
+              onPlanHostRef={setPlanHost}
+              sideChatsMounted={sideChatsMounted}
+              sideChatsHostRef={sideChatsHostRef}
+              sideChatsPanel={embeddedSideChatsPanel}
+              changesPanel={changesPanelNode}
+              filePanel={filePanelNode}
+              settingsPanel={settingsPanelNode}
+              changesStageKey={changesStageKey}
+              fileStageKey={fileStageKey}
+            />
+          ) : undefined
+        }
+        workspace={
+          <WorkspaceContentWithTerminals
+            props={props}
+            selectedSession={selectedSession}
+            creatingProject={creatingProject}
+            activeProject={activeProject}
+            isChangesActive={isInspectorOpen && effectiveActiveTab === 'changes'}
+            onRegisterShowCurrentPlan={registerShowCurrentPlan}
+            onRequestRestoreCheckpoint={handleRequestRestoreCheckpoint}
+            onUndoWorkspaceChanges={handleUndoWorkspaceChangesWithRefresh}
+            onUndoWorkspaceFile={handleUndoWorkspaceFileWithRefresh}
+            workspaceTerminals={workspaceTerminals}
+            terminalHostContainerRef={terminalHostContainerRef}
+            restoreFocusAfterTerminalCollapse={restoreFocusAfterTerminalCollapse}
+            planPane={planPaneValue}
           />
-        ) : undefined
-      }
-      workspace={
-        <WorkspaceContentWithTerminals
-          props={props}
-          selectedSession={selectedSession}
-          creatingProject={creatingProject}
-          activeProject={activeProject}
-          isChangesActive={isInspectorOpen && effectiveActiveTab === 'changes'}
-          onRegisterShowCurrentPlan={registerShowCurrentPlan}
-          workspaceTerminals={workspaceTerminals}
-          terminalHostContainerRef={terminalHostContainerRef}
-          restoreFocusAfterTerminalCollapse={restoreFocusAfterTerminalCollapse}
-          planPane={planPaneValue}
+        }
+      />
+      {selectedSession && restoreRequest?.sessionId === selectedSession.id ? (
+        <CheckpointRestoreModal
+          key={`${restoreRequest.sessionId}:${restoreRequest.checkpointId}`}
+          request={restoreRequest}
+          suspended={props.nativePresentationSuspended}
+          onClose={() => setRestoreRequest(undefined)}
+          onSwitchTarget={setRestoreRequest}
+          onForkStarted={props.onForkSessionStarted}
+          onForkCreated={props.onForkSessionCreated}
+          onRestored={() => {
+            setSessionDiffRefreshToken((value) => value + 1)
+            props.conversationHistory.retryRead()
+          }}
         />
-      }
-    />
+      ) : null}
+    </>
   )
 }
 
@@ -1146,6 +1234,9 @@ function WorkspaceContentWithTerminals({
   activeProject,
   isChangesActive,
   onRegisterShowCurrentPlan,
+  onRequestRestoreCheckpoint,
+  onUndoWorkspaceChanges,
+  onUndoWorkspaceFile,
   workspaceTerminals,
   terminalHostContainerRef,
   restoreFocusAfterTerminalCollapse,
@@ -1157,6 +1248,12 @@ function WorkspaceContentWithTerminals({
   activeProject: Project | undefined
   isChangesActive: boolean
   onRegisterShowCurrentPlan: (fn: (() => void) | undefined) => void
+  onRequestRestoreCheckpoint: (
+    checkpointId: string,
+    options?: { fromForkedDivider?: boolean },
+  ) => void
+  onUndoWorkspaceChanges: (changeSetId: string) => Promise<boolean>
+  onUndoWorkspaceFile?: ((changeSetId: string, path: string) => Promise<boolean>) | undefined
   workspaceTerminals: WorkspaceTerminalsState
   terminalHostContainerRef: React.RefObject<HTMLDivElement | null>
   restoreFocusAfterTerminalCollapse: () => void
@@ -1211,6 +1308,9 @@ function WorkspaceContentWithTerminals({
               activeProject={activeProject}
               isChangesActive={isChangesActive}
               onRegisterShowCurrentPlan={onRegisterShowCurrentPlan}
+              onRequestRestoreCheckpoint={onRequestRestoreCheckpoint}
+              onUndoWorkspaceChanges={onUndoWorkspaceChanges}
+              onUndoWorkspaceFile={onUndoWorkspaceFile}
               planPane={planPane}
             />
           </div>
@@ -1288,6 +1388,9 @@ function WorkspaceContent({
   activeProject,
   isChangesActive,
   onRegisterShowCurrentPlan,
+  onRequestRestoreCheckpoint,
+  onUndoWorkspaceChanges,
+  onUndoWorkspaceFile,
   planPane,
 }: {
   props: WorkspaceViewProps
@@ -1296,6 +1399,12 @@ function WorkspaceContent({
   activeProject: Project | undefined
   isChangesActive: boolean
   onRegisterShowCurrentPlan: (fn: (() => void) | undefined) => void
+  onRequestRestoreCheckpoint: (
+    checkpointId: string,
+    options?: { fromForkedDivider?: boolean },
+  ) => void
+  onUndoWorkspaceChanges: (changeSetId: string) => Promise<boolean>
+  onUndoWorkspaceFile?: ((changeSetId: string, path: string) => Promise<boolean>) | undefined
   planPane: {
     host: HTMLElement | null
     available: boolean
@@ -1411,8 +1520,9 @@ function WorkspaceContent({
               onCheckNativeContext={props.onCheckNativeContext}
               onAcceptPeerProposal={props.onAcceptPeerProposal}
               onDismissPeerProposal={props.onDismissPeerProposal}
-              onUndoWorkspaceChanges={props.onUndoWorkspaceChanges}
-              onUndoWorkspaceFile={props.onUndoWorkspaceFile}
+              onUndoWorkspaceChanges={onUndoWorkspaceChanges}
+              onUndoWorkspaceFile={onUndoWorkspaceFile}
+              onRequestRestoreCheckpoint={onRequestRestoreCheckpoint}
               activeWorkspaceDiff={resolvedActiveWorkspaceDiff}
               activeWorkspaceFilePath={
                 isChangesActive

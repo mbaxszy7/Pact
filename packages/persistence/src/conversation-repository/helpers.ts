@@ -13,6 +13,7 @@ import {
   relayCiphertextSchema,
   skillSelectionsSchema,
   storedCommentAnchor,
+  workspaceRestoreMessageMetaSchema,
   type AgentActivity,
   type AnchoredComment,
   type CollaborationDocument,
@@ -348,6 +349,25 @@ export function toOriginSideChat(
   const liveTitle = liveSideChatTitles?.get(parsed.sideChatId)
   return {
     originSideChat: liveTitle ? { ...parsed, sideChatTitle: liveTitle } : parsed,
+  }
+}
+
+export function toWorkspaceRestore(
+  row: { workspaceRestoreJson?: string | null },
+  liveProtectiveCheckpointIds?: ReadonlySet<string>,
+): Pick<ConversationMessage, 'workspaceRestore'> {
+  if (!row.workspaceRestoreJson) return {}
+  const parsed = workspaceRestoreMessageMetaSchema.safeParse(JSON.parse(row.workspaceRestoreJson))
+  if (!parsed.success) return {}
+  const available =
+    parsed.data.protectiveCheckpointId !== null && liveProtectiveCheckpointIds !== undefined
+      ? liveProtectiveCheckpointIds.has(parsed.data.protectiveCheckpointId)
+      : parsed.data.protectiveCheckpointAvailable
+  return {
+    workspaceRestore: {
+      ...parsed.data,
+      ...(available !== undefined ? { protectiveCheckpointAvailable: available } : {}),
+    },
   }
 }
 

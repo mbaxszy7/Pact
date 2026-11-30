@@ -764,6 +764,13 @@
       "when": 1795889132084,
       "tag": "0108_git_ref_session_checkpoints",
       "breakpoints": true
+    },
+    {
+      "idx": 109,
+      "version": "6",
+      "when": 1795960153129,
+      "tag": "0109_workspace_sync_watermark",
+      "breakpoints": true
     }
   ]
 }

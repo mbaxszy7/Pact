@@ -34,15 +34,20 @@ interface WorkspaceFileLoadSlot {
 
 export interface UseConversationWorkspaceChangesOptions {
   readonly sessionId: string
+  readonly isSideChat?: boolean | undefined
   readonly visible: boolean
   readonly snapshot: ConversationViewProjection | undefined
   readonly latestChangesRun: AgentRun | undefined
+  readonly hasNewerHistory?: boolean | undefined
   readonly activeRun: AgentRun | undefined
   readonly activeWorkspaceDiff: { sessionId: string; changeSetId: string; path: string } | undefined
   readonly activeWorkspaceFilePath: string | undefined
   readonly onUndoWorkspaceChanges: (changeSetId: string) => Promise<boolean>
   readonly onUndoWorkspaceFile:
     | ((changeSetId: string, path: string) => Promise<boolean>)
+    | undefined
+  readonly onRequestRestoreCheckpoint?:
+    | ((checkpointId: string, options?: { fromForkedDivider?: boolean }) => void)
     | undefined
   readonly onPrepareWorkspaceChanges: () => number
   readonly onOpenWorkspaceChanges: (
@@ -63,14 +68,17 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
 } {
   const {
     sessionId,
+    isSideChat = false,
     visible,
     snapshot,
     latestChangesRun,
+    hasNewerHistory = false,
     activeRun,
     activeWorkspaceDiff,
     activeWorkspaceFilePath,
     onUndoWorkspaceChanges,
     onUndoWorkspaceFile,
+    onRequestRestoreCheckpoint,
     onPrepareWorkspaceChanges,
     onOpenWorkspaceChanges,
     onNotice,
@@ -585,6 +593,151 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
     [onUndoWorkspaceFile],
   )
 
+  const windowLatestChangeSetId = useMemo(() => {
+    const messageSequenceById = new Map<string, number>()
+    const messageSequenceByRunId = new Map<string, number>()
+    for (const message of snapshot?.messages ?? []) {
+      messageSequenceById.set(message.id, message.sequence)
+      if (message.runId) {
+        const previous = messageSequenceByRunId.get(message.runId)
+        if (previous === undefined || message.sequence > previous) {
+          messageSequenceByRunId.set(message.runId, message.sequence)
+        }
+      }
+    }
+
+    const candidates: AgentRun[] = [...(snapshot?.runs ?? [])]
+    if (latestChangesRun && !candidates.some((run) => run.id === latestChangesRun.id)) {
+      candidates.push(latestChangesRun)
+    }
+
+    let newest: AgentRun | undefined
+    let newestOrder = -1
+    let newestTime = -1
+    for (const candidate of candidates) {
+      if (!hasVisibleChanges(candidate) || !candidate.workspaceChanges) continue
+      const order =
+        messageSequenceByRunId.get(candidate.id) ??
+        messageSequenceById.get(candidate.userMessageId) ??
+        -1
+      const timestamp = Date.parse(candidate.workspaceChanges.finalizedAt ?? candidate.createdAt)
+      const safeTime = Number.isNaN(timestamp) ? 0 : timestamp
+      if (
+        !newest ||
+        (order >= 0 && newestOrder >= 0
+          ? order > newestOrder || (order === newestOrder && safeTime >= newestTime)
+          : safeTime >= newestTime)
+      ) {
+        newest = candidate
+        newestOrder = order
+        newestTime = safeTime
+      }
+    }
+    return newest?.workspaceChanges?.id
+  }, [snapshot?.messages, snapshot?.runs, latestChangesRun])
+
+  // Cache the last confirmed tail changeSetId whenever viewing the newest page (`!hasNewerHistory`),
+  // so scrolling upward into older history pages never misclassifies an old card as the session tail.
+  const [confirmedTailState, setConfirmedTailState] = useState<{
+    sessionId: string
+    changeSetId: string | undefined
+  }>(() => ({ sessionId, changeSetId: hasNewerHistory ? undefined : windowLatestChangeSetId }))
+  if (
+    !hasNewerHistory &&
+    (confirmedTailState.sessionId !== sessionId ||
+      confirmedTailState.changeSetId !== windowLatestChangeSetId)
+  ) {
+    setConfirmedTailState({ sessionId, changeSetId: windowLatestChangeSetId })
+  }
+  const confirmedTailChangeSetId =
+    confirmedTailState.sessionId === sessionId ? confirmedTailState.changeSetId : undefined
+
+  // When viewing older paginated history (`hasNewerHistory`), query SQLite checkpoints (paginated ASC
+  // up to a bounded cap) to identify the true session-wide latest `turn_settled` checkpoint.
+  const [sessionLatestCheckpointState, setSessionLatestCheckpointState] = useState<{
+    sessionId: string
+    refreshKey: string
+    checkpointId?: string | undefined
+    runId?: string | undefined
+  }>({ sessionId, refreshKey: '' })
+  const latestRunRefreshKey = latestChangesRun?.id ?? ''
+  useEffect(() => {
+    if (
+      !hasNewerHistory ||
+      isSideChat ||
+      !onRequestRestoreCheckpoint ||
+      typeof window.pact?.listSessionCheckpoints !== 'function'
+    ) {
+      return undefined
+    }
+    let cancelled = false
+    const requestedSessionId = sessionId
+    const requestedRefreshKey = latestRunRefreshKey
+    const loadLatestSettledCheckpoint = async (): Promise<void> => {
+      try {
+        const MAX_CHECKPOINT_PAGES = 32
+        let afterSequence: number | undefined
+        let latestSettled: { id: string; runId?: string | undefined; sequence: number } | undefined
+        for (let pageIndex = 0; pageIndex < MAX_CHECKPOINT_PAGES; pageIndex += 1) {
+          // oxlint-disable-next-line no-await-in-loop -- Cursor pagination follows ascending sequence pages to reach the newest checkpoint.
+          const result = await window.pact.listSessionCheckpoints?.({
+            sessionId: requestedSessionId,
+            ...(afterSequence !== undefined ? { afterSequence } : {}),
+          })
+          if (cancelled || !result || !result.ok) return
+          for (const item of result.value.checkpoints) {
+            if (
+              item.kind === 'turn_settled' &&
+              (!latestSettled || item.sequence > latestSettled.sequence)
+            ) {
+              latestSettled = {
+                id: item.id,
+                runId: item.runId ?? undefined,
+                sequence: item.sequence,
+              }
+            }
+          }
+          const nextSequence = result.value.nextSequence
+          if (
+            nextSequence === null ||
+            nextSequence === undefined ||
+            (afterSequence !== undefined && nextSequence <= afterSequence)
+          ) {
+            break
+          }
+          afterSequence = nextSequence
+        }
+        if (cancelled) return
+        setSessionLatestCheckpointState({
+          sessionId: requestedSessionId,
+          refreshKey: requestedRefreshKey,
+          checkpointId: latestSettled?.id,
+          runId: latestSettled?.runId,
+        })
+      } catch {
+        // Keep conservative fallback when checkpoint metadata lookup fails.
+      }
+    }
+    void loadLatestSettledCheckpoint()
+    return () => {
+      cancelled = true
+    }
+  }, [hasNewerHistory, isSideChat, latestRunRefreshKey, onRequestRestoreCheckpoint, sessionId])
+
+  const sessionLatestCheckpoint =
+    sessionLatestCheckpointState.sessionId === sessionId ? sessionLatestCheckpointState : undefined
+  const latestChangesRunId =
+    latestChangesRun && hasVisibleChanges(latestChangesRun)
+      ? latestChangesRun.workspaceChanges?.id
+      : undefined
+
+  const handleRestoreCheckpoint = useCallback(
+    (checkpointId: string): void => {
+      onRequestRestoreCheckpoint?.(checkpointId)
+    },
+    [onRequestRestoreCheckpoint],
+  )
+
   const renderWorkspaceChanges = useCallback(
     (changeSet: WorkspaceChangeSet): React.JSX.Element => {
       const cached = workspaceFilesById.get(changeSet.id)
@@ -596,6 +749,27 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
           ? activeWorkspaceDiff.path
           : undefined
         : activeWorkspaceFilePath
+      let isLatestChangeCard = false
+      if (!hasNewerHistory) {
+        isLatestChangeCard = changeSet.id === windowLatestChangeSetId
+      } else if (sessionLatestCheckpoint?.checkpointId) {
+        isLatestChangeCard =
+          changeSet.postCheckpointId === sessionLatestCheckpoint.checkpointId ||
+          (Boolean(sessionLatestCheckpoint.runId) &&
+            changeSet.runId === sessionLatestCheckpoint.runId)
+      } else if (confirmedTailChangeSetId) {
+        isLatestChangeCard = changeSet.id === confirmedTailChangeSetId
+      } else if (latestChangesRunId) {
+        isLatestChangeCard = changeSet.id === latestChangesRunId
+      }
+      const showRestore = Boolean(
+        !isSideChat &&
+        onRequestRestoreCheckpoint &&
+        changeSet.postCheckpointId &&
+        !isLatestChangeCard &&
+        changeSet.state !== 'recording' &&
+        changeSet.undoUnavailableReason !== 'Inherited history is read-only.',
+      )
       return (
         <WorkspaceChangesCard
           changeSet={changeSet}
@@ -604,8 +778,10 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
           disabled={Boolean(activeRun || undoingChangeSetId || undoingFile)}
           activeFilePath={activeFilePathForCard}
           undoingPath={undoingFile?.changeSetId === changeSet.id ? undoingFile.path : undefined}
+          showRestore={showRestore}
           onUndo={undoWorkspaceChanges}
           onUndoFile={onUndoWorkspaceFile ? handleUndoWorkspaceFile : undefined}
+          onRestore={showRestore ? handleRestoreCheckpoint : undefined}
           onView={(id) => void loadWorkspaceFiles(id, false, true, onPrepareWorkspaceChanges())}
           onShowFiles={(id) => void loadWorkspaceFiles(id, true)}
           onOpenFile={(id, path) => onOpenWorkspaceChanges(id, path, undefined, changeSet.revision)}
@@ -620,6 +796,14 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
       activeWorkspaceDiff,
       activeWorkspaceFilePath,
       sessionId,
+      isSideChat,
+      hasNewerHistory,
+      windowLatestChangeSetId,
+      sessionLatestCheckpoint,
+      confirmedTailChangeSetId,
+      latestChangesRunId,
+      onRequestRestoreCheckpoint,
+      handleRestoreCheckpoint,
       undoWorkspaceChanges,
       onUndoWorkspaceFile,
       handleUndoWorkspaceFile,

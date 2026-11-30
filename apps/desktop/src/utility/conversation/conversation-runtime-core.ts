@@ -1331,6 +1331,16 @@ export class ConversationRuntimeCore {
       if (!this.workspaceChanges || this.disposed) {
         throw new Error('Protected Undo is unavailable.')
       }
+      const runSessionId = this.conversations.findRun(input.changeSetId)?.sessionId
+      if (runSessionId && this.gate.hasSessionOperation(runSessionId, true)) {
+        return {
+          ok: false,
+          error: {
+            code: 'WORKSPACE_BUSY',
+            message: 'Wait for active operations in this session to finish before undoing files.',
+          },
+        }
+      }
       const targetPathValue: unknown = Reflect.get(input, 'path')
       const targetPath = typeof targetPathValue === 'string' ? targetPathValue : undefined
       const summary = await this.workspaceChanges.undo(
@@ -1369,8 +1379,19 @@ export class ConversationRuntimeCore {
       }
       return {
         ok: true,
-        value: await this.workspaceChanges.previewCheckpointRestore(input, (projectId) =>
-          this.gate.projectHasNativeWork(projectId),
+        value: await this.workspaceChanges.previewCheckpointRestore(
+          input,
+          (projectId) => this.gate.projectHasNativeWork(projectId),
+          (checkpoint) => {
+            const session = this.sessions.find(input.sessionId)
+            if (!session) return {}
+            return this.conversations.evaluateCheckpointRestoreContext({
+              sessionId: input.sessionId,
+              checkpoint,
+              settings: session.settings,
+              settingsRevision: session.settingsRevision,
+            })
+          },
         ),
       }
     } catch (error) {
@@ -1386,12 +1407,41 @@ export class ConversationRuntimeCore {
       if (!this.workspaceChanges || this.disposed) {
         throw new Error('Session Checkpoints are unavailable.')
       }
-      return {
-        ok: true,
-        value: await this.workspaceChanges.restoreCheckpoint(input, (projectId) =>
-          this.gate.projectHasNativeWork(projectId),
-        ),
+      if (this.gate.hasSessionOperation(input.sessionId, true)) {
+        return {
+          ok: false,
+          error: {
+            code: 'WORKSPACE_BUSY',
+            message:
+              'Wait for active operations in this session to finish before restoring workspace files.',
+          },
+        }
       }
+      let recordedOutcome:
+        | { dividerId?: string | undefined; invalidatedRunIds: string[] }
+        | undefined
+      const value = await this.workspaceChanges.restoreCheckpoint(
+        input,
+        (projectId) => this.gate.projectHasNativeWork(projectId),
+        {
+          onCommittedInTransaction: (transaction, outcome) => {
+            recordedOutcome = this.conversations.recordWorkspaceRestoreOutcomeInTx(transaction, {
+              sessionId: input.sessionId,
+              targetCheckpointId: outcome.targetCheckpointId,
+              protectiveCheckpointId: outcome.protectiveCheckpointId,
+              appliedFileCount: outcome.appliedFileCount,
+            })
+          },
+        },
+      )
+      if (recordedOutcome) {
+        const patch = this.conversations.createWorkspaceRestorePatch(
+          input.sessionId,
+          recordedOutcome,
+        )
+        if (patch) this.publish(patch)
+      }
+      return { ok: true, value }
     } catch (error) {
       return this.sendFailure(error)
     }

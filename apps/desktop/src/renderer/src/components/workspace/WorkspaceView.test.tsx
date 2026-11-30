@@ -4,7 +4,7 @@ import type { ComponentProps } from 'react'
 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import type {
@@ -38,7 +38,19 @@ vi.mock('./SessionHeader', () => ({ SessionHeader: () => <header>Session</header
 // Conversation loading and backend projections are unrelated to switching settings pages.
 vi.mock('../conversation/ConversationView', () => ({ ConversationView: ConversationFixture }))
 
-function ConversationFixture() {
+const conversationHookCapture = {
+  onRequestRestoreCheckpoint: undefined as ((checkpointId: string) => void) | undefined,
+  onUndoWorkspaceChanges: undefined as ((changeSetId: string) => Promise<boolean>) | undefined,
+}
+
+function ConversationFixture(props: {
+  onRequestRestoreCheckpoint?: ((checkpointId: string) => void) | undefined
+  onUndoWorkspaceChanges?: ((changeSetId: string) => Promise<boolean>) | undefined
+}) {
+  useEffect(() => {
+    conversationHookCapture.onRequestRestoreCheckpoint = props.onRequestRestoreCheckpoint
+    conversationHookCapture.onUndoWorkspaceChanges = props.onUndoWorkspaceChanges
+  }, [props.onRequestRestoreCheckpoint, props.onUndoWorkspaceChanges])
   const [decision] = useState(() => ({
     reference: {
       taskId: crypto.randomUUID(),
@@ -569,4 +581,212 @@ it('rebases loadPage after CONFLICT on explicit older page to load five unseen s
     ),
   )
   expect(secondBatch).toHaveLength(SESSION_CATALOG_PAGE_ITEMS)
+})
+
+it('wires onForkSessionStarted into CheckpointRestoreModal and refreshes Whole session diff after Undo (Critical #1 + Medium #5)', async () => {
+  const showDescriptor = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, 'showModal')
+  const closeDescriptor = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, 'close')
+  Object.defineProperty(HTMLDialogElement.prototype, 'showModal', {
+    configurable: true,
+    value(this: HTMLDialogElement) {
+      this.open = true
+    },
+  })
+  Object.defineProperty(HTMLDialogElement.prototype, 'close', {
+    configurable: true,
+    value(this: HTMLDialogElement) {
+      this.open = false
+    },
+  })
+
+  try {
+    const props = fixture()
+    const session = props.sessions[0]!
+    const checkpointId = crypto.randomUUID()
+    const forkedSessionId = crypto.randomUUID()
+    const targetMessageId = crypto.randomUUID()
+    const changeSetId = crypto.randomUUID()
+    const timestamp = '2026-11-30T00:00:00.000Z'
+
+    const opening = { selectionEpoch: 7, openingId: 'opening-7' }
+    const onForkSessionStarted = vi.fn<() => typeof opening>(() => opening)
+    const onForkSessionCreated = vi.fn<Props['onForkSessionCreated']>()
+    const onUndoWorkspaceChanges = vi.fn<Props['onUndoWorkspaceChanges']>(async () => true)
+    const readSessionDiff = vi.fn<
+      NonNullable<import('@pact/contracts').DesktopBridge['readSessionDiff']>
+    >(async () => ({
+      ok: true as const,
+      value: {
+        sessionId: session.id,
+        baselineCheckpointId: checkpointId,
+        headCheckpointId: checkpointId,
+        target: 'working_tree' as const,
+        fileCount: 1,
+        additions: 2,
+        deletions: 1,
+        files: [],
+        nextPath: null,
+        unavailableReason: null,
+      },
+    }))
+    const forkChange = {
+      kind: 'change' as const,
+      revision: 2,
+      session: { ...session, id: forkedSessionId, title: 'Forked session' },
+    }
+    const checkpoint = {
+      id: checkpointId,
+      sessionId: session.id,
+      projectId: session.projectId,
+      runId: crypto.randomUUID(),
+      sequence: 2,
+      kind: 'turn_settled' as const,
+      refName: `refs/pact/checkpoints/${session.id}/2`,
+      commitOid: 'a'.repeat(40),
+      treeOid: 'b'.repeat(40),
+      headCommitOid: 'c'.repeat(40),
+      pinned: false,
+      sourceCheckpointId: null,
+      createdAt: timestamp,
+    }
+
+    vi.stubGlobal('pact', {
+      readSessionDiff,
+      readWorkspaceChangeFile: vi.fn<
+        import('@pact/contracts').DesktopBridge['readWorkspaceChangeFile']
+      >(async () => ({
+        ok: false as const,
+        error: { code: 'CONFLICT' as const, message: 'No preview' },
+      })),
+      readWorkspaceChanges: vi.fn<import('@pact/contracts').DesktopBridge['readWorkspaceChanges']>(
+        async () => ({
+          ok: false as const,
+          error: { code: 'CONFLICT' as const, message: 'No list' },
+        }),
+      ),
+      previewSessionCheckpointRestore: vi.fn<
+        NonNullable<import('@pact/contracts').DesktopBridge['previewSessionCheckpointRestore']>
+      >(async () => ({
+        ok: true as const,
+        value: {
+          checkpoint,
+          liveTreeOid: 'd'.repeat(40),
+          alreadyMatches: false,
+          fileCount: 1,
+          modifiedCount: 1,
+          restoredCount: 0,
+          deletedCount: 0,
+          files: [
+            {
+              path: 'src/a.ts',
+              previousPath: null,
+              action: 'modify' as const,
+              additions: 2,
+              deletions: 1,
+            },
+          ],
+          truncated: false,
+          nativeContextPolicy: 'workspace_files_only' as const,
+          notice: 'Safety snapshot saved.',
+          blockers: [],
+          targetAnchor: {
+            agentId: 'claude' as const,
+            createdAt: timestamp,
+            preview: 'Refactored lock',
+            messageId: targetMessageId,
+          },
+          forkEligibility: {
+            eligible: true,
+            reason: null,
+            targetMessageId,
+            sourceRevision: 'rev-1',
+            messageRevision: 1,
+            settingsRevision: 1,
+            fullAccessAgents: [],
+          },
+        },
+      })),
+      restoreAndForkSessionCheckpoint: vi.fn<
+        NonNullable<import('@pact/contracts').DesktopBridge['restoreAndForkSessionCheckpoint']>
+      >(async (input) => ({
+        ok: true as const,
+        value: {
+          restoreResult: {
+            restoredCheckpoint: checkpoint,
+            protectiveCheckpoint: null,
+            appliedFileCount: 1,
+            nativeContextPolicy: 'workspace_files_only' as const,
+            notice: 'Restored 1 file.',
+          },
+          fork: {
+            status: 'created' as const,
+            change: forkChange,
+            operation: {
+              id: input.operationId,
+              sourceSessionId: session.id,
+              sourceMessageId: targetMessageId,
+              sourceSequence: 2,
+              sessionId: forkedSessionId,
+              revision: 1,
+              ready: true,
+              sides: [],
+            },
+          },
+        },
+      })),
+      forkSession: vi.fn<import('@pact/contracts').DesktopBridge['forkSession']>(async () => ({
+        ok: true as const,
+        value: { kind: 'state' as const, operation: null },
+      })),
+      onConversationChanged: vi.fn<
+        import('@pact/contracts').DesktopBridge['onConversationChanged']
+      >(() => () => undefined),
+    })
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={client}>
+        <WorkspaceFixture
+          {...props}
+          onForkSessionStarted={onForkSessionStarted}
+          onForkSessionCreated={onForkSessionCreated}
+          onUndoWorkspaceChanges={onUndoWorkspaceChanges}
+          workspaceChangesPanel={{
+            sessionId: session.id,
+            changeSetId,
+            path: 'src/a.ts',
+            revision: 1,
+          }}
+        />
+      </QueryClientProvider>,
+    )
+
+    await waitFor(() => expect(readSessionDiff).toHaveBeenCalledTimes(1))
+
+    // Succeeding onUndoWorkspaceChanges must bump sessionDiffRefreshToken and refetch Whole session count.
+    await conversationHookCapture.onUndoWorkspaceChanges?.(changeSetId)
+    await waitFor(() => expect(readSessionDiff).toHaveBeenCalledTimes(2))
+
+    // Opening CheckpointRestoreModal via WorkspaceView and choosing Restore & fork must forward opening!
+    fireEvent.click(document.body)
+    await waitFor(() => expect(conversationHookCapture.onRequestRestoreCheckpoint).toBeDefined())
+    conversationHookCapture.onRequestRestoreCheckpoint?.(checkpointId)
+
+    await screen.findByText(/Refactored lock/u)
+    fireEvent.click(screen.getByRole('checkbox'))
+    fireEvent.click(screen.getByRole('button', { name: 'Restore & fork' }))
+
+    await waitFor(() =>
+      expect(onForkSessionCreated).toHaveBeenLastCalledWith(forkChange, true, opening),
+    )
+    expect(onForkSessionStarted).toHaveBeenCalledTimes(1)
+  } finally {
+    for (const [name, descriptor] of [
+      ['showModal', showDescriptor],
+      ['close', closeDescriptor],
+    ] as const) {
+      if (descriptor) Object.defineProperty(HTMLDialogElement.prototype, name, descriptor)
+      else Reflect.deleteProperty(HTMLDialogElement.prototype, name)
+    }
+  }
 })

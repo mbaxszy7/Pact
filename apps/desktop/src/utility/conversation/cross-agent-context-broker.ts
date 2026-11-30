@@ -10,6 +10,7 @@ import type {
   AnchoredComment,
   ConversationSnapshot,
   RuntimeAgentId,
+  WorkspaceStateSyncEvent,
 } from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
 import type { ConversationRepository, HandoffBundle, HandoffSourceRef } from '@pact/persistence'
@@ -19,6 +20,8 @@ import {
   CUTOFF_INLINE_TAIL_MAX_BYTES,
   FROZEN_EXECUTION_INPUT_ITEMS,
   isCollaborationOpenMode,
+  WORKSPACE_STATE_SYNC_MAX_BYTES,
+  WORKSPACE_STATE_SYNC_MAX_EVENTS,
 } from '@pact/contracts'
 import {
   HANDOFF_READ_DEADLINE_MS,
@@ -539,46 +542,82 @@ export class CrossAgentContextBroker {
   }
 
   /**
-   * L1 (<= 32 KiB): Attach bounded Plan/Review status and, in open collaboration mode,
-   * a bounded reference excerpt of the latest plan within the shared 32 KiB L1 budget.
+   * L1 (<= 4 KiB inside shared 32 KiB L1 budget): Attach bounded summaries of workspace
+   * restores and undos applied since the target Agent's last acknowledged watermark.
    */
-  attachPlanSummary(envelope: AgentPromptEnvelope, sessionId: string, runId: string): void {
-    const task = envelope.collaboration
-    if (!task) {
-      envelope.planSummary = undefined
-      return
+  attachWorkspaceStateEvents(
+    envelope: AgentPromptEnvelope,
+    sessionId: string,
+    agentId: RuntimeAgentId,
+    bindingGeneration: number,
+  ): number {
+    const coveredHandoffMessageIds = [
+      ...(envelope.handoffSpine ?? []).map((entry) => entry.messageId),
+      ...(envelope.handoffContext ?? []).map((entry) => entry.messageId),
+    ]
+    const raw = this.deps.conversations.unseenWorkspaceStateEvents(
+      sessionId,
+      agentId,
+      bindingGeneration,
+      coveredHandoffMessageIds.length > 0 ? { coveredHandoffMessageIds } : undefined,
+    )
+    if (!raw.length) {
+      envelope.workspaceStateEvents = undefined
+      return -1
     }
-    const stage = envelope.collaborationAuthorization?.stage ?? task.stage
-    const reviewVerdict = task.review?.verdict
-    if (task.planVersion <= 0 && !reviewVerdict) {
-      envelope.planSummary = undefined
-      return
+    const events: WorkspaceStateSyncEvent[] = []
+    for (const entry of raw.slice(-WORKSPACE_STATE_SYNC_MAX_EVENTS)) {
+      const filesCopy: WorkspaceStateSyncEvent['files'] = []
+      for (const file of entry.files) {
+        filesCopy.push({ path: file.path, action: file.action })
+      }
+      events.push({ ...entry, files: filesCopy })
     }
-    const summary: AgentPromptPlanSummary = {
-      version: task.planVersion,
-      stage,
-      ...(reviewVerdict ? { reviewVerdict } : {}),
+    // Enforce the 4 KiB workspace-sync budget by trimming older file lists first, then older events.
+    while (events.length > 0 && encodedJsonBytes(events) > WORKSPACE_STATE_SYNC_MAX_BYTES) {
+      const trimmable = events.find((entry) => entry.files.length > 0)
+      if (trimmable) {
+        trimmable.files.pop()
+        trimmable.truncatedFileCount = Math.max(
+          (trimmable.truncatedFileCount ?? 0) + 1,
+          trimmable.appliedFileCount - trimmable.files.length,
+        )
+        continue
+      }
+      if (events.length > 1) {
+        events.shift()
+        continue
+      }
+      break
     }
+    const bounded = encodedJsonBytes(events) <= WORKSPACE_STATE_SYNC_MAX_BYTES ? events : []
+    if (!bounded.length) {
+      envelope.workspaceStateEvents = undefined
+      return -1
+    }
+    envelope.workspaceStateEvents = bounded
+    this.trimL1HistoryToBudget(envelope, 0)
+    return bounded.at(-1)?.sequence ?? -1
+  }
+
+  private trimL1HistoryToBudget(envelope: AgentPromptEnvelope, reservedBytes: number): void {
     const l1HistoryBytes = (): number =>
       encodedJsonBytes(envelope.peerWorkspaceChanges ?? []) +
+      encodedJsonBytes(envelope.workspaceStateEvents ?? []) +
       encodedJsonBytes(envelope.handoffSpine ?? []) +
       encodedJsonBytes(envelope.handoffContext ?? [])
-    const baseSummaryBytes = Buffer.byteLength(JSON.stringify(summary), 'utf8')
     const inlineSequences = this.envelopeInlineSequences.get(envelope)
-
-    // Ensure the shared 32 KiB L1 budget accommodates the base planSummary metadata alongside
-    // peer workspace ledger, spine, and inline unseen history.
     while (
       envelope.handoffSpine &&
       envelope.handoffSpine.length > 1 &&
-      l1HistoryBytes() + baseSummaryBytes > CONTEXT_BROKER_L1_MAX_BYTES
+      l1HistoryBytes() + reservedBytes > CONTEXT_BROKER_L1_MAX_BYTES
     ) {
       envelope.handoffSpine.shift()
     }
     while (
       envelope.handoffContext &&
       envelope.handoffContext.length > 0 &&
-      l1HistoryBytes() + baseSummaryBytes > CONTEXT_BROKER_L1_MAX_BYTES
+      l1HistoryBytes() + reservedBytes > CONTEXT_BROKER_L1_MAX_BYTES
     ) {
       const folded = envelope.handoffContext.shift()
       if (!folded) break
@@ -606,18 +645,20 @@ export class CrossAgentContextBroker {
       while (
         nextSpine.length > 1 &&
         encodedJsonBytes(envelope.peerWorkspaceChanges ?? []) +
+          encodedJsonBytes(envelope.workspaceStateEvents ?? []) +
           encodedJsonBytes(nextSpine) +
           encodedJsonBytes(envelope.handoffContext) +
-          baseSummaryBytes >
+          reservedBytes >
           CONTEXT_BROKER_L1_MAX_BYTES
       ) {
         nextSpine.shift()
       }
       if (
         encodedJsonBytes(envelope.peerWorkspaceChanges ?? []) +
+          encodedJsonBytes(envelope.workspaceStateEvents ?? []) +
           encodedJsonBytes(nextSpine) +
           encodedJsonBytes(envelope.handoffContext) +
-          baseSummaryBytes <=
+          reservedBytes <=
         CONTEXT_BROKER_L1_MAX_BYTES
       ) {
         envelope.handoffSpine = nextSpine
@@ -626,6 +667,38 @@ export class CrossAgentContextBroker {
     if (envelope.handoffContext && envelope.handoffContext.length === 0) {
       delete envelope.handoffContext
     }
+  }
+
+  /**
+   * L1 (<= 32 KiB): Attach bounded Plan/Review status and, in open collaboration mode,
+   * a bounded reference excerpt of the latest plan within the shared 32 KiB L1 budget.
+   */
+  attachPlanSummary(envelope: AgentPromptEnvelope, sessionId: string, runId: string): void {
+    const task = envelope.collaboration
+    if (!task) {
+      envelope.planSummary = undefined
+      return
+    }
+    const stage = envelope.collaborationAuthorization?.stage ?? task.stage
+    const reviewVerdict = task.review?.verdict
+    if (task.planVersion <= 0 && !reviewVerdict) {
+      envelope.planSummary = undefined
+      return
+    }
+    const summary: AgentPromptPlanSummary = {
+      version: task.planVersion,
+      stage,
+      ...(reviewVerdict ? { reviewVerdict } : {}),
+    }
+    const l1HistoryBytes = (): number =>
+      encodedJsonBytes(envelope.peerWorkspaceChanges ?? []) +
+      encodedJsonBytes(envelope.workspaceStateEvents ?? []) +
+      encodedJsonBytes(envelope.handoffSpine ?? []) +
+      encodedJsonBytes(envelope.handoffContext ?? [])
+    const baseSummaryBytes = Buffer.byteLength(JSON.stringify(summary), 'utf8')
+    // Ensure the shared 32 KiB L1 budget accommodates the base planSummary metadata alongside
+    // peer workspace ledger, workspace sync events, spine, and inline unseen history.
+    this.trimL1HistoryToBudget(envelope, baseSummaryBytes)
 
     const usedBeforePlan = l1HistoryBytes()
     const remainingForPlan = CONTEXT_BROKER_L1_MAX_BYTES - usedBeforePlan

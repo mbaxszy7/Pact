@@ -9,6 +9,10 @@ import { collaborationTaskSchema, collaborationTurnAuthorizationSchema } from '.
 import { conversationImagesSchema } from './images.js'
 import { userClarificationSchema } from './prepared-input.js'
 import { frozenSkillInvocationSchema, nativeSkillSchema } from './skills.js'
+import {
+  WORKSPACE_STATE_SYNC_MAX_EVENTS,
+  workspaceStateSyncEventSchema,
+} from './workspace-changes.js'
 
 /** Capture limit closes automatic replay eligibility, never the original user content. */
 export const FROZEN_EXECUTION_INPUT_BYTES = 8 * 1024 * 1024
@@ -111,6 +115,11 @@ export const frozenExecutionEnvelopeSchema = z
         }),
       )
       .max(64)
+      .optional(),
+    /** Bounded summary of workspace restores/undos applied since the target Agent last ran. */
+    workspaceStateEvents: z
+      .array(workspaceStateSyncEventSchema)
+      .max(WORKSPACE_STATE_SYNC_MAX_EVENTS)
       .optional(),
     planSummary: z
       .strictObject({

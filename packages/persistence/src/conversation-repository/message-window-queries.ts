@@ -37,6 +37,7 @@ import {
   isConversationBackgroundReport,
   originSideChatSchema,
   workspaceChangeSetSchema,
+  workspaceRestoreMessageMetaSchema,
   type AgentRun,
   type CollaborationDocument,
   type ConversationActivityChange,
@@ -77,6 +78,7 @@ import {
   conversationMessages,
   conversationOutputSnapshots,
   nativeAgentContexts,
+  sessionCheckpoints,
   sessions,
   workflowTurns,
 } from '../schema/index.js'
@@ -94,6 +96,7 @@ import {
   toMessageSkills,
   toNativeContext,
   toOriginSideChat,
+  toWorkspaceRestore,
 } from './helpers.js'
 import {
   BODY_CHUNK_CHARS,
@@ -737,6 +740,7 @@ export function readPage(
           routePendingAgentId: conversationMessages.routePendingAgentId,
           sourceMessageId: conversationMessages.sourceMessageId,
           originSideChatJson: conversationMessages.originSideChatJson,
+          workspaceRestoreJson: conversationMessages.workspaceRestoreJson,
           skillsJson: sql<
             string | null
           >`json_extract(${conversationMessages.skillInvocationJson}, '$.selections')`,
@@ -875,6 +879,7 @@ export function readPage(
     )
     const candidateImages = repo.imagesForMessages(candidates.map((row) => row.id))
     const liveSideChatTitles = liveOriginSideChatTitles(repo, candidates)
+    const liveProtectiveIds = liveProtectiveCheckpointIds(repo, candidates)
     const runIds = new Set<string>()
     const admitted: OutputTimelineItem[] = []
     for (const item of timelineItems.slice(0, CONVERSATION_PAGE_ITEMS)) {
@@ -919,6 +924,7 @@ export function readPage(
         ...toMessageRoute(row),
         ...toMessageSkills(row),
         ...toOriginSideChat(row, liveSideChatTitles),
+        ...toWorkspaceRestore(row, liveProtectiveIds),
       }
       const pageMessage =
         row.contentBytes > INLINE_CONTENT_BYTES
@@ -1169,6 +1175,7 @@ export function message(
       routePendingAgentId: conversationMessages.routePendingAgentId,
       sourceMessageId: conversationMessages.sourceMessageId,
       originSideChatJson: conversationMessages.originSideChatJson,
+      workspaceRestoreJson: conversationMessages.workspaceRestoreJson,
       skillsJson: sql<
         string | null
       >`json_extract(${conversationMessages.skillInvocationJson}, '$.selections')`,
@@ -1288,6 +1295,7 @@ export function messageChange(
       routePendingAgentId: conversationMessages.routePendingAgentId,
       sourceMessageId: conversationMessages.sourceMessageId,
       originSideChatJson: conversationMessages.originSideChatJson,
+      workspaceRestoreJson: conversationMessages.workspaceRestoreJson,
       skillsJson: sql<
         string | null
       >`json_extract(${conversationMessages.skillInvocationJson}, '$.selections')`,
@@ -1317,6 +1325,7 @@ export function messageChange(
         : 'invalidate'
       : requestedMode
   const liveSideChatTitles = liveOriginSideChatTitles(repo, [row])
+  const liveProtectiveIds = liveProtectiveCheckpointIds(repo, [row])
   return {
     message: {
       outputSnapshot: outputSnapshotMetadata(repo.database, row.id),
@@ -1340,6 +1349,7 @@ export function messageChange(
       ...toMessageRoute(row),
       ...toMessageSkills(row),
       ...toOriginSideChat(row, liveSideChatTitles),
+      ...toWorkspaceRestore(row, liveProtectiveIds),
     },
     mode,
     ...(mode === 'replace' || mode === 'append' ? { text: replacement ?? '' } : {}),
@@ -1690,20 +1700,64 @@ function liveOriginSideChatTitles(
   return titles
 }
 
+function liveProtectiveCheckpointIds(
+  repo: ConversationRepositoryHost,
+  rows: ReadonlyArray<{ sessionId: string; workspaceRestoreJson?: string | null }>,
+): Set<string> {
+  const idsBySession = new Map<string, Set<string>>()
+  for (const row of rows) {
+    if (!row.workspaceRestoreJson) continue
+    try {
+      const parsed = workspaceRestoreMessageMetaSchema.safeParse(
+        JSON.parse(row.workspaceRestoreJson),
+      )
+      if (parsed.success && parsed.data.protectiveCheckpointId) {
+        let set = idsBySession.get(row.sessionId)
+        if (!set) {
+          set = new Set()
+          idsBySession.set(row.sessionId, set)
+        }
+        set.add(parsed.data.protectiveCheckpointId)
+      }
+    } catch {
+      /* Ignore malformed metadata rows. */
+    }
+  }
+  const existing = new Set<string>()
+  for (const [sessionId, ids] of idsBySession) {
+    const uniqueIds = [...ids]
+    for (let start = 0; start < uniqueIds.length; start += 200) {
+      const chunk = uniqueIds.slice(start, start + 200)
+      const fetched = repo.database
+        .select({ id: sessionCheckpoints.id })
+        .from(sessionCheckpoints)
+        .where(
+          and(eq(sessionCheckpoints.sessionId, sessionId), inArray(sessionCheckpoints.id, chunk)),
+        )
+        .all()
+      for (const entry of fetched) existing.add(entry.id)
+    }
+  }
+  return existing
+}
+
 function toMessage(
   repo: ConversationRepositoryHost,
   row: Omit<
     typeof conversationMessages.$inferSelect,
-    'isVisible' | 'skillInvocationJson' | 'originSideChatJson'
+    'isVisible' | 'skillInvocationJson' | 'originSideChatJson' | 'workspaceRestoreJson'
   > & {
     isVisible?: boolean
     skillInvocationJson?: string | null
     originSideChatJson?: string | null
+    workspaceRestoreJson?: string | null
     skillsJson?: string | null
   },
   liveSideChatTitles?: ReadonlyMap<string, string>,
+  liveProtectiveIds?: ReadonlySet<string>,
 ): ConversationMessage {
   const resolvedTitles = liveSideChatTitles ?? liveOriginSideChatTitles(repo, [row])
+  const resolvedProtectiveIds = liveProtectiveIds ?? liveProtectiveCheckpointIds(repo, [row])
   return {
     id: row.id,
     sessionId: row.sessionId,
@@ -1727,6 +1781,7 @@ function toMessage(
     ...toMessageRoute(row),
     ...toMessageSkills(row),
     ...toOriginSideChat(row, resolvedTitles),
+    ...toWorkspaceRestore(row, resolvedProtectiveIds),
   }
 }
 

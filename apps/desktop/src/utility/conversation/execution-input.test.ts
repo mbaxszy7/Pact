@@ -232,4 +232,45 @@ describe('immutable execution input codec', () => {
     expect(restored.skillInvocation).toBe(agySkills)
     expect(restored.handoffContext?.map((h) => h.speaker)).toEqual(['claude', 'agy'])
   })
+
+  it('freezes and restores workspaceStateEvents across confirmed-unsent retries and enforces the 4-event schema bound', () => {
+    const f = fixture()
+    const events = [
+      {
+        sequence: 0,
+        kind: 'round_undone' as const,
+        createdAt: '2026-11-29T00:00:00.000Z',
+        changeSetId: randomUUID(),
+        appliedFileCount: 1,
+        files: [{ path: 'src/undo.ts', action: 'undo' as const }],
+      },
+      {
+        sequence: 2,
+        kind: 'checkpoint_restored' as const,
+        createdAt: '2026-11-29T00:01:00.000Z',
+        checkpointId: randomUUID(),
+        appliedFileCount: 3,
+        truncatedFileCount: 1,
+        files: [
+          { path: 'src/a.ts', action: 'modify' as const },
+          { path: 'src/b.ts', action: 'delete' as const },
+        ],
+      },
+    ]
+    f.envelope.workspaceStateEvents = events
+
+    const frozen = pathlessExecutionInput(f.envelope)
+    expect(frozen.workspaceStateEvents).toEqual(events)
+    const restored = restoreExecutionInput(frozen, resolveOwnedImage, f.skills)
+    expect(restored.workspaceStateEvents).toEqual(events)
+    expect(pathlessExecutionInput(restored)).toEqual(frozen)
+
+    const tooMany = Array.from({ length: 5 }, (_, idx) => ({
+      ...events[0]!,
+      sequence: idx,
+    }))
+    expect(
+      frozenExecutionEnvelopeSchema.safeParse({ ...frozen, workspaceStateEvents: tooMany }).success,
+    ).toBe(false)
+  })
 })

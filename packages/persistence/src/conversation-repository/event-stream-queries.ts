@@ -784,6 +784,7 @@ function applyEventWithinTransaction(
         rebuildMessageCount: nativeAgentContexts.rebuildMessageCount,
         rebuiltThroughSequence: nativeAgentContexts.rebuiltThroughSequence,
         deliveredCutoffIdsJson: nativeAgentContexts.deliveredCutoffIdsJson,
+        workspaceSyncJournalSeq: nativeAgentContexts.workspaceSyncJournalSeq,
       })
       .from(nativeAgentContexts)
       .where(
@@ -815,6 +816,7 @@ function applyEventWithinTransaction(
         recoveryFailureKind: null,
         recoveryFailureMessage: null,
         deliveredCutoffIdsJson: null,
+        workspaceSyncJournalSeq: -1,
         updatedAt: now,
       })
       .onConflictDoUpdate({
@@ -831,6 +833,7 @@ function applyEventWithinTransaction(
           rebuildMessageCount: sameNativeContext ? priorContext.rebuildMessageCount : null,
           rebuiltThroughSequence: sameNativeContext ? priorContext.rebuiltThroughSequence : null,
           deliveredCutoffIdsJson: sameNativeContext ? priorContext.deliveredCutoffIdsJson : null,
+          workspaceSyncJournalSeq: sameNativeContext ? priorContext.workspaceSyncJournalSeq : -1,
           updatedAt: now,
         },
       })

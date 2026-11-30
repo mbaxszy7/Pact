@@ -20,6 +20,7 @@ import {
 
 import { PactDatabase } from './pact-database.js'
 import {
+  agentEventJournal,
   agentRuns,
   collaborationInputs,
   workflowTurns,
@@ -903,8 +904,8 @@ it('admits a 9000-message frozen prefix when its actual complete material is bel
           id: randomUUID(),
           sessionId: f.sourceId,
           role: 'user' as const,
-          // Retain the original serialized workload after adding nullable Skill and side-chat origin metadata.
-          content: 'x'.repeat(452),
+          // Retain the original serialized workload after adding nullable Skill, side-chat origin, and workspace restore metadata.
+          content: 'x'.repeat(424),
           state: 'complete' as const,
           sequence: start + index,
           createdAt: timestamp,
@@ -929,4 +930,139 @@ it('admits a 9000-message frozen prefix when its actual complete material is bel
       .get()!.count,
   ).toBe(9000)
   expect(performance.now() - start).toBeLessThan(10_000)
+})
+
+it('evaluates checkpoint restore fork eligibility, target anchor, and excludeJournalSequence commit fencing', async () => {
+  const f = await fixture()
+  const session = f.db.sessionRepository.find(f.sourceId)!
+  const eligibleContext = f.repo.evaluateCheckpointRestoreContext({
+    sessionId: f.sourceId,
+    checkpoint: { kind: 'turn_settled', runId: f.runIds[1]! },
+    settings: session.settings,
+    settingsRevision: session.settingsRevision,
+  })
+  expect(eligibleContext.forkEligibility).toMatchObject({
+    eligible: true,
+    reason: null,
+    targetMessageId: f.messageIds[3],
+    messageRevision: 0,
+    settingsRevision: session.settingsRevision,
+    fullAccessAgents: ['claude'],
+  })
+  expect(eligibleContext.forkEligibility.sourceRevision).toBeTruthy()
+  expect(eligibleContext.targetAnchor).toMatchObject({
+    agentId: 'codex',
+    messageId: f.messageIds[3],
+    preview: 'message-3',
+  })
+
+  const baselineContext = f.repo.evaluateCheckpointRestoreContext({
+    sessionId: f.sourceId,
+    checkpoint: { kind: 'task_baseline', runId: null },
+    settings: session.settings,
+    settingsRevision: session.settingsRevision,
+  })
+  expect(baselineContext.forkEligibility.eligible).toBe(false)
+  expect(baselineContext.targetAnchor).toBeNull()
+
+  const protectiveContext = f.repo.evaluateCheckpointRestoreContext({
+    sessionId: f.sourceId,
+    checkpoint: { kind: 'protective_restore', runId: null },
+    settings: session.settings,
+    settingsRevision: session.settingsRevision,
+  })
+  expect(protectiveContext.forkEligibility.eligible).toBe(false)
+  expect(protectiveContext.targetAnchor).toBeNull()
+
+  // Simulate Phase 2 appending a single workspace.checkpoint_restored row after selectForkSource.
+  const selection = f.select()
+  const beforeSeq = f.repo.latestJournalSequence(f.sourceId)
+  const checkpointId = randomUUID()
+  const restoreSeq = (beforeSeq ?? -1) + 1
+  f.db.drizzle
+    .insert(agentEventJournal)
+    .values({
+      sessionId: f.sourceId,
+      sequence: restoreSeq,
+      runId: `checkpoint_restore:${checkpointId}`,
+      eventType: 'workspace.checkpoint_restored',
+      payload: JSON.stringify({
+        checkpointId,
+        appliedFileCount: 1,
+        files: [{ path: 'src/a.ts', action: 'modify' }],
+      }),
+      createdAt: timestamp,
+    })
+    .run()
+
+  // Without excludeJournalSequence, commitFork strictly detects the journal advance.
+  expect(() => f.repo.commitFork(randomUUID(), selection, f.boundaries, ['claude'])).toThrow(
+    /Source history changed/u,
+  )
+
+  const foundRestoreSeq = f.repo.findCheckpointRestoreJournalSequence(
+    f.sourceId,
+    checkpointId,
+    beforeSeq,
+  )
+  expect(foundRestoreSeq).toBe(restoreSeq)
+
+  // If ANY OTHER concurrent journal event ALSO landed, excludeJournalSequence still rejects cleanly.
+  const rogueSelection = f.select()
+  const beforeRogue = f.repo.latestJournalSequence(f.sourceId)
+  const cp2 = randomUUID()
+  const restoreSeq2 = (beforeRogue ?? -1) + 1
+  f.db.drizzle
+    .insert(agentEventJournal)
+    .values([
+      {
+        sessionId: f.sourceId,
+        sequence: restoreSeq2,
+        runId: `checkpoint_restore:${cp2}`,
+        eventType: 'workspace.checkpoint_restored',
+        payload: JSON.stringify({ checkpointId: cp2, appliedFileCount: 1, files: [] }),
+        createdAt: timestamp,
+      },
+      {
+        sessionId: f.sourceId,
+        sequence: restoreSeq2 + 1,
+        runId: randomUUID(),
+        eventType: 'run.started',
+        payload: '{}',
+        createdAt: timestamp,
+      },
+    ])
+    .run()
+  expect(() =>
+    f.repo.commitFork(randomUUID(), rogueSelection, f.boundaries, ['claude'], {
+      excludeJournalSequence: restoreSeq2,
+    }),
+  ).toThrow(/Source history changed/u)
+
+  // On a clean post-restore selection (only ONE restore row added), excludeJournalSequence allows commitFork.
+  const cleanSelection = f.select()
+  const beforeClean = f.repo.latestJournalSequence(f.sourceId)
+  const cp3 = randomUUID()
+  const restoreSeq3 = (beforeClean ?? -1) + 1
+  f.db.drizzle
+    .insert(agentEventJournal)
+    .values({
+      sessionId: f.sourceId,
+      sequence: restoreSeq3,
+      runId: `checkpoint_restore:${cp3}`,
+      eventType: 'workspace.checkpoint_restored',
+      payload: JSON.stringify({
+        checkpointId: cp3,
+        appliedFileCount: 1,
+        files: [{ path: 'src/a.ts', action: 'modify' }],
+      }),
+      createdAt: timestamp,
+    })
+    .run()
+  const fork = f.repo.commitFork(randomUUID(), cleanSelection, f.boundaries, ['claude'], {
+    excludeJournalSequence: restoreSeq3,
+  })
+  expect(fork.sourceMessageId).toBe(f.messageIds[3])
+  expect(f.repo.unseenWorkspaceStateEvents(fork.sessionId, 'claude')).toEqual([])
+  expect(f.repo.unseenWorkspaceStateEvents(fork.sessionId, 'codex')).toEqual([])
 })

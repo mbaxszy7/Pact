@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray, isNotNull, isNull, max, ne, or, sql } from 'drizzle-orm'
 import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 
@@ -21,6 +21,7 @@ import {
   parseComposerCommandPrefix,
   resolveActiveAgentPair,
   workspaceChangeSetSchema,
+  workspaceRestoreMessageMetaSchema,
   type AgentRun,
   type ConversationMessageRoute,
   type ConversationPatch,
@@ -35,6 +36,7 @@ import { appendAgentEvent } from '../agent-event-journal.js'
 import * as scheduling from '../conversation-scheduling.js'
 import { liveSessions } from '../live-predicates.js'
 import {
+  agentEventJournal,
   agentRuns,
   anchoredComments,
   collaborationActionReceipts,
@@ -1496,6 +1498,7 @@ export function recordWorkspaceChanges(
   )
     throw new Error('Workspace changes do not belong to this Agent Run.')
   const payload = JSON.stringify(parsed)
+  const extraAffectedRunIds = new Set<string>()
   repo.database.transaction((transaction) => {
     const stored = transaction
       .select()
@@ -1523,6 +1526,36 @@ export function recordWorkspaceChanges(
       .run()
     const taskId = run.collaboration?.taskId
     let collaborationChanged = false
+    const latestMutation = latestEffectiveWorkspaceMutation(transaction, run.sessionId)
+    const activeTaskBeforeRecompute = repo.collaboration(run.sessionId)
+    if (
+      activeTaskBeforeRecompute &&
+      !activeTaskBeforeRecompute.ending &&
+      activeTaskBeforeRecompute.review?.stage === 'code_review' &&
+      activeTaskBeforeRecompute.review.verdict === 'accepted' &&
+      latestMutation
+    ) {
+      const reviewRunId = activeTaskBeforeRecompute.review.runId
+      const reviewTurn = transaction
+        .select({ createdAt: workflowTurns.createdAt })
+        .from(workflowTurns)
+        .where(eq(workflowTurns.runId, reviewRunId))
+        .get()
+      if (
+        isReviewSupersededByWorkspaceMutation(
+          transaction,
+          run.sessionId,
+          reviewRunId,
+          reviewTurn?.createdAt ?? '',
+          latestMutation,
+        )
+      ) {
+        for (const id of invalidateAcceptedCodeReviewInTx(repo, run.sessionId, 'undo')) {
+          extraAffectedRunIds.add(id)
+        }
+        collaborationChanged = true
+      }
+    }
     if (taskId) {
       const task = repo.collaboration(run.sessionId)
       if (task && task.id === taskId) {
@@ -1534,6 +1567,7 @@ export function recordWorkspaceChanges(
             verdict: workflowTurns.verdict,
             verdictConflict: workflowTurns.verdictConflict,
             reportBodyId: workflowTurns.reportBodyId,
+            createdAt: workflowTurns.createdAt,
             runStatus: agentRuns.status,
             recordingUnavailableReason: agentRuns.workspaceRecordingUnavailableReason,
             taskRevision: workflowTurns.taskRevision,
@@ -1558,7 +1592,14 @@ export function recordWorkspaceChanges(
             entry.runStatus === 'completed' &&
             !entry.verdictConflict &&
             entry.reportBodyId !== null &&
-            (entry.verdict === 'accepted' || entry.verdict === 'changes_requested'),
+            (entry.verdict === 'accepted' || entry.verdict === 'changes_requested') &&
+            !isReviewSupersededByWorkspaceMutation(
+              transaction,
+              run.sessionId,
+              entry.runId,
+              entry.createdAt,
+              latestMutation,
+            ),
         )
         let latestActiveCodeTurn: (typeof turns)[number] | undefined
         let latestActiveCodeTurnIndex = -1
@@ -1587,7 +1628,9 @@ export function recordWorkspaceChanges(
         const nextUnreviewedCodeActor =
           latestActiveCodeTurn && latestActiveCodeTurnIndex > latestSettledCodeReviewIndex
             ? latestActiveCodeTurn.actor
-            : undefined
+            : task.unreviewedCodeActor && latestMutation && latestSettledCodeReviewIndex < 0
+              ? task.unreviewedCodeActor
+              : undefined
         const nextOpenMode = isCollaborationOpenMode(task) || Boolean(nextCodeRunId)
         if (
           task.codeRunId !== nextCodeRunId ||
@@ -1601,6 +1644,7 @@ export function recordWorkspaceChanges(
           task.unreviewedCodeActor = nextUnreviewedCodeActor
           task.revision++
           repo.saveCollaboration(task)
+          extraAffectedRunIds.add(task.runId)
           collaborationChanged = true
           if (task.runId === run.id && task.status !== 'running') {
             transaction
@@ -1661,7 +1705,181 @@ export function recordWorkspaceChanges(
   })
   const updated = findRun(repo, run.id)
   if (!updated) throw new Error('Agent Run does not exist.')
-  return repo.createPatch(run.sessionId, { runs: [updated] })
+  const runs: AgentRun[] = [updated]
+  for (const affectedRunId of extraAffectedRunIds) {
+    if (affectedRunId === updated.id) continue
+    const affected = findRun(repo, affectedRunId)
+    if (affected) runs.push(affected)
+  }
+  return repo.createPatch(run.sessionId, { runs })
+}
+
+function latestEffectiveWorkspaceMutation(
+  db: Pick<ConversationRepositoryHost['database'], 'select'>,
+  sessionId: string,
+): { sequence: number; createdAt: string } | undefined {
+  return db
+    .select({
+      sequence: agentEventJournal.sequence,
+      createdAt: agentEventJournal.createdAt,
+    })
+    .from(agentEventJournal)
+    .where(
+      and(
+        eq(agentEventJournal.sessionId, sessionId),
+        inArray(agentEventJournal.eventType, [
+          'workspace.checkpoint_restored',
+          'workspace.round_undone',
+        ]),
+        sql`CAST(json_extract(${agentEventJournal.payload}, '$.appliedFileCount') AS INTEGER) > 0`,
+      ),
+    )
+    .orderBy(desc(agentEventJournal.sequence))
+    .limit(1)
+    .get()
+}
+
+function isReviewSupersededByWorkspaceMutation(
+  db: Pick<ConversationRepositoryHost['database'], 'select'>,
+  sessionId: string,
+  reviewRunId: string,
+  reviewCreatedAt: string,
+  latestMutation: { sequence: number; createdAt: string } | undefined,
+): boolean {
+  if (!latestMutation) return false
+  const reviewMaxSeq = db
+    .select({ value: max(agentEventJournal.sequence) })
+    .from(agentEventJournal)
+    .where(
+      and(eq(agentEventJournal.sessionId, sessionId), eq(agentEventJournal.runId, reviewRunId)),
+    )
+    .get()?.value
+  if (reviewMaxSeq !== null && reviewMaxSeq !== undefined) {
+    return latestMutation.sequence > reviewMaxSeq
+  }
+  return reviewCreatedAt ? latestMutation.createdAt >= reviewCreatedAt : true
+}
+
+export function invalidateAcceptedCodeReviewInTx(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  reasonKind: 'restore' | 'undo',
+): string[] {
+  const task = repo.collaboration(sessionId)
+  if (
+    !task ||
+    task.ending ||
+    task.review?.stage !== 'code_review' ||
+    task.review.verdict !== 'accepted'
+  ) {
+    return []
+  }
+  const previousReviewer = task.review.actor
+  const previousReviewRunId = task.review.runId
+  const taskPair: readonly [RuntimeAgentId, RuntimeAgentId] = [task.owner, task.reviewer]
+  task.unreviewedCodeActor = task.lastCodeActor ?? otherAgent(previousReviewer, taskPair)
+  task.review = undefined
+  task.reviewControlCoverage = undefined
+  task.openMode = true
+  if (task.status === 'complete') task.status = 'waiting'
+  task.notice =
+    reasonKind === 'undo'
+      ? 'Workspace files were undone after the last accepted code review. Review code again before treating these changes as accepted.'
+      : 'Workspace files were restored after the last accepted code review. Review code again before treating these changes as accepted.'
+  task.revision++
+  repo.saveCollaboration(task)
+  return previousReviewRunId !== task.runId ? [task.runId, previousReviewRunId] : [task.runId]
+}
+
+export interface WorkspaceRestoreOutcomeRecord {
+  dividerId?: string | undefined
+  invalidatedRunIds: string[]
+}
+
+export function recordWorkspaceRestoreOutcomeInTx(
+  repo: ConversationRepositoryHost,
+  transaction: Parameters<Parameters<ConversationRepositoryHost['database']['transaction']>[0]>[0],
+  input: {
+    sessionId: string
+    targetCheckpointId: string
+    protectiveCheckpointId: string | null
+    appliedFileCount: number
+    forkedSessionId?: string | undefined
+    skipCollaborationInvalidation?: boolean | undefined
+  },
+): WorkspaceRestoreOutcomeRecord {
+  if (input.appliedFileCount <= 0) return { invalidatedRunIds: [] }
+  const dividerId = randomUUID()
+  const now = new Date().toISOString()
+  const countLabel = `${input.appliedFileCount} ${input.appliedFileCount === 1 ? 'file' : 'files'}`
+  const content = input.forkedSessionId
+    ? `Restored ${countLabel} & forked`
+    : `Restored ${countLabel}`
+  const meta = workspaceRestoreMessageMetaSchema.parse({
+    targetCheckpointId: input.targetCheckpointId,
+    protectiveCheckpointId: input.protectiveCheckpointId,
+    appliedFileCount: input.appliedFileCount,
+    ...(input.forkedSessionId ? { forkedSessionId: input.forkedSessionId } : {}),
+  })
+  const sequence = allocateSessionMessageSequence(transaction, input.sessionId)
+  transaction
+    .insert(conversationMessages)
+    .values({
+      id: dividerId,
+      sessionId: input.sessionId,
+      role: 'system',
+      content,
+      workspaceRestoreJson: JSON.stringify(meta),
+      state: 'complete',
+      sequence,
+      createdAt: now,
+      updatedAt: now,
+    })
+    .run()
+
+  const invalidatedRunIds = input.skipCollaborationInvalidation
+    ? []
+    : invalidateAcceptedCodeReviewInTx(repo, input.sessionId, 'restore')
+  return { dividerId, invalidatedRunIds }
+}
+
+export function createWorkspaceRestorePatch(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  outcome: WorkspaceRestoreOutcomeRecord,
+): ConversationPatch | undefined {
+  if (!outcome.dividerId && outcome.invalidatedRunIds.length === 0) return undefined
+  const runs: AgentRun[] = []
+  for (const runId of new Set(outcome.invalidatedRunIds)) {
+    const run = findRun(repo, runId)
+    if (run) runs.push(run)
+  }
+  return repo.createPatch(sessionId, {
+    messages: outcome.dividerId ? [repo.messageChange(outcome.dividerId, 'replace')] : [],
+    runs,
+  })
+}
+
+export function recordWorkspaceRestoreOutcome(
+  repo: ConversationRepositoryHost,
+  input: {
+    sessionId: string
+    targetCheckpointId: string
+    protectiveCheckpointId: string | null
+    appliedFileCount: number
+    forkedSessionId?: string | undefined
+    extraInvalidatedRunIds?: readonly string[] | undefined
+  },
+): ConversationPatch | undefined {
+  if (input.appliedFileCount <= 0 && !input.extraInvalidatedRunIds?.length) return undefined
+  let outcome: WorkspaceRestoreOutcomeRecord = { invalidatedRunIds: [] }
+  repo.database.transaction((transaction) => {
+    outcome = recordWorkspaceRestoreOutcomeInTx(repo, transaction, input)
+  })
+  return createWorkspaceRestorePatch(repo, input.sessionId, {
+    dividerId: outcome.dividerId,
+    invalidatedRunIds: [...outcome.invalidatedRunIds, ...(input.extraInvalidatedRunIds ?? [])],
+  })
 }
 
 export function recordWorkspaceRecordingUnavailable(

@@ -75,6 +75,10 @@ import {
   type SessionSpeedSaveInput,
   type SessionForkInput,
   type SessionForkResult,
+  sessionCheckpointRestoreAndForkInputSchema,
+  sessionCheckpointRestoreAndForkResultSchema,
+  type SessionCheckpointRestoreAndForkInput,
+  type SessionCheckpointRestoreAndForkResult,
   type ConversationQueueActionInput,
   type ConversationQueueReturnInput,
   type ConversationQueueEnabledInput,
@@ -880,6 +884,11 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     input: sessionCheckpointRestoreInputSchema,
   }),
   z.strictObject({
+    type: z.literal('session-checkpoints.restore-and-fork.request'),
+    requestId: z.string().uuid(),
+    input: sessionCheckpointRestoreAndForkInputSchema,
+  }),
+  z.strictObject({
     type: z.literal('session-diff.read.request'),
     requestId: z.string().uuid(),
     input: sessionDiffReadInputSchema,
@@ -1277,6 +1286,11 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
     result: rpcResultSchema(sessionCheckpointRestoreResultSchema),
   }),
   z.strictObject({
+    type: z.literal('session-checkpoints.restore-and-fork.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(sessionCheckpointRestoreAndForkResultSchema),
+  }),
+  z.strictObject({
     type: z.literal('session-diff.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(sessionDiffPageSchema),
@@ -1630,6 +1644,9 @@ export interface DesktopBridge {
   restoreSessionCheckpoint?(
     input: SessionCheckpointRestoreInput,
   ): Promise<RpcResult<SessionCheckpointRestoreResult>>
+  restoreAndForkSessionCheckpoint?(
+    input: SessionCheckpointRestoreAndForkInput,
+  ): Promise<RpcResult<SessionCheckpointRestoreAndForkResult>>
   readSessionDiff?(input: SessionDiffReadInput): Promise<RpcResult<SessionDiffPage>>
   readSessionDiffFile?(
     input: SessionDiffFileReadInput,

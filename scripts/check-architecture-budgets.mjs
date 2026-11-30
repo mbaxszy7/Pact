@@ -16,7 +16,6 @@ export const MAX_PRODUCTION_FILE_LINES = 2500
 export const LEGACY_FILE_LINE_RATCHET = Object.freeze({
   'apps/desktop/src/main/utility-process/client.ts': 3264,
   'apps/desktop/src/utility/conversation/native-fork-worker.ts': 2640,
-  'apps/desktop/src/renderer/src/components/project-file/WorkspaceChangesPanel.tsx': 2612,
 })
 
 const IGNORED_DIRS = new Set([

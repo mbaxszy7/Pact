@@ -51,7 +51,7 @@ export interface RunOutputArchiverHost {
   recordWorkflowReview(review: CollaborationReviewObservation): void
   publish(patch: ConversationPatch, progress?: boolean): void
   observeNormalizedDelta(event: NormalizedAgentEvent, archived: boolean): void
-  markInjectedCutoffs(): void
+  markInjectedCutoffs(options?: { onlyIfAccepted?: boolean }): void
   reconcileCompletedCollaboration(receipt: CompletedNativeReceipt): void
   observeUncertainEffects(): void
   onCodexTitleUpdated?(): void
@@ -285,7 +285,9 @@ export class RunOutputArchiver {
       }
       const patch = this.host.applyEvent(fact, true)
       this.emitPublished(patch, false)
-      if (fact.type === 'turn.started' || fact.type === 'turn.completed') {
+      if (fact.type === 'session.started') {
+        this.host.markInjectedCutoffs({ onlyIfAccepted: true })
+      } else if (fact.type === 'turn.started' || fact.type === 'turn.completed') {
         this.host.markInjectedCutoffs()
       }
       if (
@@ -383,6 +385,9 @@ export class RunOutputArchiver {
     this.emitPublished(this.host.recordNativeEvidence(metadata), false)
 
     if (evidence.kind !== 'ended') return
+    this.host.markInjectedCutoffs(
+      evidence.outcome === 'interrupted' ? { onlyIfAccepted: true } : undefined,
+    )
 
     this.flush()
     if (this.outputFailureValue) {
@@ -605,7 +610,9 @@ export class RunOutputArchiver {
       try {
         const patch = this.host.applyEvent(appliedFact, false)
         this.emitPublished(patch, false)
-        if (appliedFact.type === 'turn.started' || appliedFact.type === 'turn.completed') {
+        if (appliedFact.type === 'session.started') {
+          this.host.markInjectedCutoffs({ onlyIfAccepted: true })
+        } else if (appliedFact.type === 'turn.started' || appliedFact.type === 'turn.completed') {
           this.host.markInjectedCutoffs()
         }
         if (appliedFact.type === 'session.title.updated' && appliedFact.origin === 'turn_result') {

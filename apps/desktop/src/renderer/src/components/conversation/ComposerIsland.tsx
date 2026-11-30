@@ -411,6 +411,9 @@ export interface ComposerIslandProps {
   onSaveSessionPermission?: ((input: SessionPermissionSaveInput) => Promise<boolean>) | undefined
   onSaveSessionSpeed?: ((input: SessionSpeedSaveInput) => Promise<boolean>) | undefined
   onInputHeightDelta?: ((delta: number) => void) | undefined
+  workspaceRecoveryRequired?: boolean | undefined
+  recoveringWorkspace?: boolean | undefined
+  onRecoverWorkspace?: (() => void) | undefined
   onRespondNativePermission?: (
     operationId: string,
     permissionId: string,
@@ -534,6 +537,9 @@ export function ComposerIsland({
   onSaveSessionPermission,
   onSaveSessionSpeed,
   onInputHeightDelta,
+  workspaceRecoveryRequired = false,
+  recoveringWorkspace = false,
+  onRecoverWorkspace,
 }: ComposerIslandProps): React.JSX.Element {
   const [imageDropActive, setImageDropActive] = useState(false)
   const [dismissedArriveKey, setDismissedArriveKey] = useState<string | number | undefined>()
@@ -621,6 +627,39 @@ export function ComposerIsland({
         className="pact-composer-dock-fade pointer-events-none absolute inset-x-0 -top-5 h-5"
       />
       <div className={`pact-input-dock-inner mx-auto flex ${CONVERSATION_WIDTH} flex-col gap-2`}>
+        {workspaceRecoveryRequired && onRecoverWorkspace ? (
+          <section
+            aria-label="Workspace recovery"
+            data-pact-workspace-recovery-banner
+            className="rounded-control bg-status-warning-muted px-group py-3 text-caption text-status-warning-foreground"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <h3 className="flex items-center gap-2 font-medium">
+                  <TriangleAlert
+                    aria-hidden="true"
+                    className="size-4 shrink-0"
+                    strokeWidth={1.75}
+                  />
+                  Workspace changes need recovery
+                </h3>
+                <p className="mt-1 leading-relaxed opacity-90">
+                  An earlier undo was interrupted mid-write. Restore the latest safety snapshot to
+                  unlock edits.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={recoveringWorkspace || responseInProgress}
+                onClick={onRecoverWorkspace}
+                className="pact-pressable shrink-0 cursor-pointer rounded-lg bg-surface-inverse px-3 py-1.5 text-caption font-medium text-inverse hover:opacity-90 focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
+              >
+                {recoveringWorkspace ? 'Checking…' : 'Restore snapshot'}
+              </button>
+            </div>
+          </section>
+        ) : null}
+
         {visibleSessionIssues && visibleSessionIssues.agents.length > 0 ? (
           <SessionWarningCard
             value={visibleSessionIssues}

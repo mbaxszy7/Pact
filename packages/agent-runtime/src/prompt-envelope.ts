@@ -7,6 +7,7 @@ import type {
   ConversationMessage,
   FrozenSkillInvocation,
   UserClarification,
+  WorkspaceStateSyncEvent,
 } from '@pact/contracts'
 
 import type { AgentSourceNavigation } from './source-capability.js'
@@ -64,6 +65,8 @@ export interface AgentPromptEnvelope {
     | undefined
   /** Read-only summary of recent unseen peer workspace edits (derived projection). */
   peerWorkspaceChanges?: PeerWorkspaceChangeLedgerEntry[] | undefined
+  /** Bounded summary of workspace restores/undos applied since this Agent last ran. */
+  workspaceStateEvents?: WorkspaceStateSyncEvent[] | undefined
   /** Deterministic summary spine for older unseen turns folded out of inline handoffContext. */
   handoffSpine?: HandoffSpineEntry[] | undefined
   /** Bounded current plan/review status and optional latest plan excerpt (derived projection). */
@@ -331,6 +334,9 @@ export function serializeAgentPromptEnvelope(
       : {}),
     ...(envelope.peerWorkspaceChanges?.length
       ? { peerWorkspaceChanges: envelope.peerWorkspaceChanges }
+      : {}),
+    ...(envelope.workspaceStateEvents?.length
+      ? { workspaceStateEvents: envelope.workspaceStateEvents }
       : {}),
     ...(envelope.collaborationBasis
       ? {
