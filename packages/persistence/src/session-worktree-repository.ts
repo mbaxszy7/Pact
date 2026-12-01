@@ -29,6 +29,27 @@ export class SessionWorktreeConflictError extends Error {
   }
 }
 
+export interface SessionWorktreeMergeReceipt {
+  preMergeBaseOid: string
+  mergedCommitOid: string
+  mergedWorktreeHeadOid: string | null
+  mergedAt: string
+}
+
+export interface SessionWorktreePendingDelivery {
+  operationId: string
+  kind: 'squash' | 'undo'
+  targetRef: string
+  baseRef: string
+  oldOid: string
+  newOid: string
+  mainRoot: string
+  mainGitDir: string
+  worktreeHeadOid: string | null
+  previousMerge: SessionWorktreeMergeReceipt | null
+  startedAt: string
+}
+
 export interface SessionWorktreeRecord {
   id: string
   projectId: string
@@ -36,6 +57,12 @@ export interface SessionWorktreeRecord {
   branchName: string
   baseRef: string
   baseCommitOid: string | null
+  preMergeBaseOid: string | null
+  mergedCommitOid: string | null
+  mergedWorktreeHeadOid: string | null
+  mergedAt: string | null
+  previousMerge: SessionWorktreeMergeReceipt | null
+  pendingDelivery: SessionWorktreePendingDelivery | null
   status: SessionWorktreeStatus
   createdAt: string
   updatedAt: string
@@ -63,6 +90,8 @@ export function toSessionWorktreeSummary(row: {
   baseRef: string
   canonicalPath: string
   status: SessionWorktreeStatus
+  mergedCommitOid?: string | null | undefined
+  mergedAt?: string | null | undefined
 }): SessionWorktreeSummary {
   return {
     id: row.id,
@@ -70,6 +99,80 @@ export function toSessionWorktreeSummary(row: {
     baseRef: row.baseRef,
     canonicalPath: row.canonicalPath,
     status: row.status,
+    ...(row.mergedCommitOid ? { mergedCommitOid: row.mergedCommitOid } : {}),
+    ...(row.mergedAt ? { mergedAt: row.mergedAt } : {}),
+  }
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function parseMergeReceipt(raw: unknown): SessionWorktreeMergeReceipt | null {
+  if (!isPlainRecord(raw)) return null
+  if (
+    typeof raw['preMergeBaseOid'] !== 'string' ||
+    typeof raw['mergedCommitOid'] !== 'string' ||
+    typeof raw['mergedAt'] !== 'string'
+  ) {
+    return null
+  }
+  const wtHead = raw['mergedWorktreeHeadOid']
+  return {
+    preMergeBaseOid: raw['preMergeBaseOid'],
+    mergedCommitOid: raw['mergedCommitOid'],
+    mergedWorktreeHeadOid: typeof wtHead === 'string' ? wtHead : null,
+    mergedAt: raw['mergedAt'],
+  }
+}
+
+function parseMergeReceiptJson(raw: string | null | undefined): SessionWorktreeMergeReceipt | null {
+  if (!raw) return null
+  try {
+    return parseMergeReceipt(JSON.parse(raw))
+  } catch {
+    return null
+  }
+}
+
+function parsePendingDeliveryJson(
+  raw: string | null | undefined,
+): SessionWorktreePendingDelivery | null {
+  if (!raw) return null
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!isPlainRecord(parsed)) return null
+    const kind = parsed['kind']
+    if (kind !== 'squash' && kind !== 'undo') return null
+    if (
+      typeof parsed['targetRef'] !== 'string' ||
+      typeof parsed['baseRef'] !== 'string' ||
+      typeof parsed['oldOid'] !== 'string' ||
+      typeof parsed['newOid'] !== 'string' ||
+      typeof parsed['mainRoot'] !== 'string' ||
+      typeof parsed['mainGitDir'] !== 'string' ||
+      typeof parsed['startedAt'] !== 'string'
+    ) {
+      return null
+    }
+    const wtHead = parsed['worktreeHeadOid']
+    const opId =
+      typeof parsed['operationId'] === 'string' ? parsed['operationId'] : parsed['startedAt']
+    return {
+      operationId: opId,
+      kind,
+      targetRef: parsed['targetRef'],
+      baseRef: parsed['baseRef'],
+      oldOid: parsed['oldOid'],
+      newOid: parsed['newOid'],
+      mainRoot: parsed['mainRoot'],
+      mainGitDir: parsed['mainGitDir'],
+      worktreeHeadOid: typeof wtHead === 'string' ? wtHead : null,
+      previousMerge: parseMergeReceipt(parsed['previousMerge']),
+      startedAt: parsed['startedAt'],
+    }
+  } catch {
+    return null
   }
 }
 
@@ -81,6 +184,12 @@ function toRecord(row: typeof sessionWorktrees.$inferSelect): SessionWorktreeRec
     branchName: row.branchName,
     baseRef: row.baseRef,
     baseCommitOid: row.baseCommitOid ?? null,
+    preMergeBaseOid: row.preMergeBaseOid ?? null,
+    mergedCommitOid: row.mergedCommitOid ?? null,
+    mergedWorktreeHeadOid: row.mergedWorktreeHeadOid ?? null,
+    mergedAt: row.mergedAt ?? null,
+    previousMerge: parseMergeReceiptJson(row.previousMergeJson),
+    pendingDelivery: parsePendingDeliveryJson(row.pendingDeliveryJson),
     status: row.status,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -291,20 +400,12 @@ export class SessionWorktreeRepository {
       .limit(PROJECT_WORKTREE_LIST_LIMIT)
       .all()
 
-    return rows.map((row) => ({
-      id: row.worktree.id,
-      projectId: row.worktree.projectId,
-      canonicalPath: row.worktree.canonicalPath,
-      branchName: row.worktree.branchName,
-      baseRef: row.worktree.baseRef,
-      baseCommitOid: row.worktree.baseCommitOid ?? null,
-      status: row.worktree.status,
-      createdAt: row.worktree.createdAt,
-      updatedAt: row.worktree.updatedAt,
-      removedAt: row.worktree.removedAt ?? null,
-      activeSessionId: row.activeSessionId ?? null,
-      activeSessionTitle: row.activeSessionTitle ?? null,
-    }))
+    return rows.map((row) =>
+      Object.assign(toRecord(row.worktree), {
+        activeSessionId: row.activeSessionId ?? null,
+        activeSessionTitle: row.activeSessionTitle ?? null,
+      }),
+    )
   }
 
   listReconcileCandidates(): SessionWorktreeRecord[] {
@@ -650,6 +751,145 @@ export class SessionWorktreeRepository {
         .where(eq(sessionWorktrees.id, worktreeId))
         .run()
       if (options?.bumpCatalog) bumpRevision(tx)
+      const updated = tx
+        .select()
+        .from(sessionWorktrees)
+        .where(eq(sessionWorktrees.id, worktreeId))
+        .get()
+      return updated ? toRecord(updated) : undefined
+    })
+  }
+
+  setPendingDelivery(
+    worktreeId: string,
+    pending: SessionWorktreePendingDelivery | null,
+    expectedOperationId?: string,
+  ): SessionWorktreeRecord | undefined {
+    const now = new Date().toISOString()
+    return this.database.transaction((tx) => {
+      const existing = tx
+        .select()
+        .from(sessionWorktrees)
+        .where(eq(sessionWorktrees.id, worktreeId))
+        .get()
+      if (!existing) return undefined
+      if (expectedOperationId !== undefined) {
+        const currentPending = parsePendingDeliveryJson(existing.pendingDeliveryJson)
+        if (!currentPending || currentPending.operationId !== expectedOperationId) {
+          return toRecord(existing)
+        }
+      }
+      tx.update(sessionWorktrees)
+        .set({
+          pendingDeliveryJson: pending ? JSON.stringify(pending) : null,
+          updatedAt: now,
+        })
+        .where(eq(sessionWorktrees.id, worktreeId))
+        .run()
+      const updated = tx
+        .select()
+        .from(sessionWorktrees)
+        .where(eq(sessionWorktrees.id, worktreeId))
+        .get()
+      return updated ? toRecord(updated) : undefined
+    })
+  }
+
+  recordMergeResult(
+    worktreeId: string,
+    merge: {
+      preMergeBaseOid: string
+      mergedCommitOid: string
+      mergedWorktreeHeadOid: string | null
+      mergedAt: string
+      previousMerge?: SessionWorktreeMergeReceipt | null
+      expectedPendingOperationId?: string
+    },
+  ): SessionWorktreeRecord | undefined {
+    return this.database.transaction((tx) => {
+      const existing = tx
+        .select()
+        .from(sessionWorktrees)
+        .where(eq(sessionWorktrees.id, worktreeId))
+        .get()
+      if (!existing) return undefined
+      if (merge.expectedPendingOperationId !== undefined) {
+        const currentPending = parsePendingDeliveryJson(existing.pendingDeliveryJson)
+        if (!currentPending || currentPending.operationId !== merge.expectedPendingOperationId) {
+          return toRecord(existing)
+        }
+      }
+      const priorReceipt: SessionWorktreeMergeReceipt | null =
+        merge.previousMerge !== undefined
+          ? merge.previousMerge
+          : existing.preMergeBaseOid && existing.mergedCommitOid && existing.mergedAt
+            ? {
+                preMergeBaseOid: existing.preMergeBaseOid,
+                mergedCommitOid: existing.mergedCommitOid,
+                mergedWorktreeHeadOid: existing.mergedWorktreeHeadOid ?? null,
+                mergedAt: existing.mergedAt,
+              }
+            : null
+      tx.update(sessionWorktrees)
+        .set({
+          preMergeBaseOid: merge.preMergeBaseOid,
+          mergedCommitOid: merge.mergedCommitOid,
+          mergedWorktreeHeadOid: merge.mergedWorktreeHeadOid,
+          mergedAt: merge.mergedAt,
+          previousMergeJson: priorReceipt ? JSON.stringify(priorReceipt) : null,
+          pendingDeliveryJson: null,
+          updatedAt: merge.mergedAt,
+        })
+        .where(eq(sessionWorktrees.id, worktreeId))
+        .run()
+      bumpRevision(tx)
+      const updated = tx
+        .select()
+        .from(sessionWorktrees)
+        .where(eq(sessionWorktrees.id, worktreeId))
+        .get()
+      return updated ? toRecord(updated) : undefined
+    })
+  }
+
+  clearMergeResult(
+    worktreeId: string,
+    options?: {
+      restorePreviousMerge?: SessionWorktreeMergeReceipt | null
+      expectedPendingOperationId?: string
+    },
+  ): SessionWorktreeRecord | undefined {
+    const now = new Date().toISOString()
+    return this.database.transaction((tx) => {
+      const existing = tx
+        .select()
+        .from(sessionWorktrees)
+        .where(eq(sessionWorktrees.id, worktreeId))
+        .get()
+      if (!existing) return undefined
+      if (options?.expectedPendingOperationId !== undefined) {
+        const currentPending = parsePendingDeliveryJson(existing.pendingDeliveryJson)
+        if (!currentPending || currentPending.operationId !== options.expectedPendingOperationId) {
+          return toRecord(existing)
+        }
+      }
+      const restored =
+        options?.restorePreviousMerge !== undefined
+          ? options.restorePreviousMerge
+          : parseMergeReceiptJson(existing.previousMergeJson)
+      tx.update(sessionWorktrees)
+        .set({
+          preMergeBaseOid: restored?.preMergeBaseOid ?? null,
+          mergedCommitOid: restored?.mergedCommitOid ?? null,
+          mergedWorktreeHeadOid: restored?.mergedWorktreeHeadOid ?? null,
+          mergedAt: restored?.mergedAt ?? null,
+          previousMergeJson: null,
+          pendingDeliveryJson: null,
+          updatedAt: now,
+        })
+        .where(eq(sessionWorktrees.id, worktreeId))
+        .run()
+      bumpRevision(tx)
       const updated = tx
         .select()
         .from(sessionWorktrees)

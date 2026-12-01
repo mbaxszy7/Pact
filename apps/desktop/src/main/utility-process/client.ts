@@ -2458,37 +2458,22 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
     (res) => ElectronUtilityProcessClient.toConversationPatchResult(res),
     WORKSPACE_UNDO_TIMEOUT_MS,
   )
-  readWorkspaceChanges: WorkspaceChangesUtilityClientMethods['readWorkspaceChanges'] = (input) =>
-    this.workspaceMethods.readWorkspaceChanges(input)
-  readWorkspaceChangeFile: WorkspaceChangesUtilityClientMethods['readWorkspaceChangeFile'] = (i) =>
-    this.workspaceMethods.readWorkspaceChangeFile(i)
-  undoWorkspaceChanges: WorkspaceChangesUtilityClientMethods['undoWorkspaceChanges'] = (input) =>
-    this.workspaceMethods.undoWorkspaceChanges(input)
-  listSessionCheckpoints: NonNullable<
-    WorkspaceChangesUtilityClientMethods['listSessionCheckpoints']
-  > = (i) => this.workspaceMethods.listSessionCheckpoints(i)
-  previewSessionCheckpointRestore: NonNullable<
-    WorkspaceChangesUtilityClientMethods['previewSessionCheckpointRestore']
-  > = (i) => this.workspaceMethods.previewSessionCheckpointRestore(i)
-  restoreSessionCheckpoint: NonNullable<
-    WorkspaceChangesUtilityClientMethods['restoreSessionCheckpoint']
-  > = (i) => this.workspaceMethods.restoreSessionCheckpoint(i)
-  restoreAndForkSessionCheckpoint: NonNullable<
-    WorkspaceChangesUtilityClientMethods['restoreAndForkSessionCheckpoint']
-  > = (i) => this.workspaceMethods.restoreAndForkSessionCheckpoint(i)
-  readSessionDiff: NonNullable<WorkspaceChangesUtilityClientMethods['readSessionDiff']> = (i) =>
-    this.workspaceMethods.readSessionDiff(i)
-  readSessionDiffFile: NonNullable<WorkspaceChangesUtilityClientMethods['readSessionDiffFile']> = (
-    i,
-  ) => this.workspaceMethods.readSessionDiffFile(i)
-  listProjectWorktrees: NonNullable<WorkspaceChangesUtilityClientMethods['listProjectWorktrees']> =
-    (i) => this.workspaceMethods.listProjectWorktrees(i)
-  bindSessionWorktree: NonNullable<WorkspaceChangesUtilityClientMethods['bindSessionWorktree']> = (
-    i,
-  ) => this.workspaceMethods.bindSessionWorktree(i)
-  recreateSessionWorktree: NonNullable<
-    WorkspaceChangesUtilityClientMethods['recreateSessionWorktree']
-  > = (i) => this.workspaceMethods.recreateSessionWorktree(i)
+  readonly readWorkspaceChanges = this.workspaceMethods.readWorkspaceChanges
+  readonly readWorkspaceChangeFile = this.workspaceMethods.readWorkspaceChangeFile
+  readonly undoWorkspaceChanges = this.workspaceMethods.undoWorkspaceChanges
+  readonly listSessionCheckpoints = this.workspaceMethods.listSessionCheckpoints
+  readonly previewSessionCheckpointRestore = this.workspaceMethods.previewSessionCheckpointRestore
+  readonly restoreSessionCheckpoint = this.workspaceMethods.restoreSessionCheckpoint
+  readonly restoreAndForkSessionCheckpoint = this.workspaceMethods.restoreAndForkSessionCheckpoint
+  readonly readSessionDiff = this.workspaceMethods.readSessionDiff
+  readonly readSessionDiffFile = this.workspaceMethods.readSessionDiffFile
+  readonly listProjectWorktrees = this.workspaceMethods.listProjectWorktrees
+  readonly bindSessionWorktree = this.workspaceMethods.bindSessionWorktree
+  readonly recreateSessionWorktree = this.workspaceMethods.recreateSessionWorktree
+  readonly inspectWorktreeDelivery = this.workspaceMethods.inspectWorktreeDelivery
+  readonly commitWorktree = this.workspaceMethods.commitWorktree
+  readonly squashMergeWorktree = this.workspaceMethods.squashMergeWorktree
+  readonly undoWorktreeMerge = this.workspaceMethods.undoWorktreeMerge
 
   async listTerminals(input: TerminalListInput): Promise<RpcResult<TerminalListResult>> {
     const result = await this.request(

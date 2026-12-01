@@ -298,6 +298,7 @@ export class ArchiveAndQuitCoordinator {
       for (const owner of this.core.nativeForks.values())
         identities.add(owner.sessionId ?? owner.sourceSessionId)
       for (const id of this.core.workspaceChanges?.pendingSessionIds() ?? []) identities.add(id)
+      for (const id of this.core.sessionWorktrees?.busySessionIds() ?? []) identities.add(id)
       for (const id of this.core.titleEnrichments.keys()) identities.add(id)
       for (const id of this.core.nativeTitleSyncs.keys()) identities.add(id)
       for (const owner of this.core.skillDiscoveries.values()) identities.add(owner.sessionId)
@@ -588,6 +589,7 @@ export class ArchiveAndQuitCoordinator {
       }) ||
       this.scopeHasUnrecordedArchiveFailure(scope) ||
       this.core.conversations.archives.hasNativeWork(scope, runs)
+    const worktreeBusy = Boolean(this.core.sessionWorktrees?.isArchiveScopeBusy(scope))
     const blockingTerminals =
       scope.kind === 'project'
         ? (this.core.terminalCoordinator?.listBlockingProjectSummaries(scope.projectId) ?? [])
@@ -596,9 +598,11 @@ export class ArchiveAndQuitCoordinator {
       ? 'More than 5 tasks are active across this Session and its side chats. Wait for tasks to finish before archiving. Nothing was stopped.'
       : unsupported
         ? 'Wait for active agent work (recovery, fork, rebuild, background tasks, or unconfirmed endings) to finish before archiving. Nothing was stopped.'
-        : blockingTerminals.length > 0
-          ? 'Close running project terminals before archiving this project. Nothing was stopped.'
-          : undefined
+        : worktreeBusy
+          ? 'Wait for active worktree Git operations to finish before archiving. Nothing was stopped.'
+          : blockingTerminals.length > 0
+            ? 'Close running project terminals before archiving this project. Nothing was stopped.'
+            : undefined
     return {
       tasks,
       ...(blockedReason ? { blockedReason } : {}),

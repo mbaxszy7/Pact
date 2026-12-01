@@ -269,11 +269,27 @@ import {
   projectWorktreeOverviewSchema,
   sessionWorktreeBindInputSchema,
   sessionWorktreeRecreateInputSchema,
+  worktreeCommitInputSchema,
+  worktreeCommitResultSchema,
+  worktreeDeliveryInspectInputSchema,
+  worktreeDeliveryStatusSchema,
+  worktreeSquashMergeInputSchema,
+  worktreeSquashMergeResultSchema,
+  worktreeUndoMergeInputSchema,
+  worktreeUndoMergeResultSchema,
   type ProjectWorktreeListInput,
   type ProjectWorktreeOverview,
   type SessionWorktreeArchiveDisposition,
   type SessionWorktreeBindInput,
   type SessionWorktreeRecreateInput,
+  type WorktreeCommitInput,
+  type WorktreeCommitResult,
+  type WorktreeDeliveryInspectInput,
+  type WorktreeDeliveryStatus,
+  type WorktreeSquashMergeInput,
+  type WorktreeSquashMergeResult,
+  type WorktreeUndoMergeInput,
+  type WorktreeUndoMergeResult,
 } from './session-worktrees.js'
 import {
   createSideChatInputSchema,
@@ -927,6 +943,26 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     input: sessionWorktreeRecreateInputSchema,
   }),
   z.strictObject({
+    type: z.literal('worktree-delivery.inspect.request'),
+    requestId: z.string().uuid(),
+    input: worktreeDeliveryInspectInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('worktree-delivery.commit.request'),
+    requestId: z.string().uuid(),
+    input: worktreeCommitInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('worktree-delivery.squash-merge.request'),
+    requestId: z.string().uuid(),
+    input: worktreeSquashMergeInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('worktree-delivery.undo-merge.request'),
+    requestId: z.string().uuid(),
+    input: worktreeUndoMergeInputSchema,
+  }),
+  z.strictObject({
     type: z.literal('side-chat.create.request'),
     requestId: z.string().uuid(),
     input: createSideChatInputSchema,
@@ -1339,6 +1375,26 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
     result: rpcResultSchema(sessionWorktreeMutationResultSchema),
   }),
   z.strictObject({
+    type: z.literal('worktree-delivery.inspect.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(worktreeDeliveryStatusSchema),
+  }),
+  z.strictObject({
+    type: z.literal('worktree-delivery.commit.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(worktreeCommitResultSchema),
+  }),
+  z.strictObject({
+    type: z.literal('worktree-delivery.squash-merge.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(worktreeSquashMergeResultSchema),
+  }),
+  z.strictObject({
+    type: z.literal('worktree-delivery.undo-merge.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(worktreeUndoMergeResultSchema),
+  }),
+  z.strictObject({
     type: z.literal('side-chat.create.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(createSideChatReceiptSchema),
@@ -1591,6 +1647,14 @@ export interface DesktopBridge {
   recreateSessionWorktree?(
     input: SessionWorktreeRecreateInput,
   ): Promise<RpcResult<SessionWorktreeMutationResult>>
+  inspectWorktreeDelivery?(
+    input: WorktreeDeliveryInspectInput,
+  ): Promise<RpcResult<WorktreeDeliveryStatus>>
+  commitWorktree?(input: WorktreeCommitInput): Promise<RpcResult<WorktreeCommitResult>>
+  squashMergeWorktree?(
+    input: WorktreeSquashMergeInput,
+  ): Promise<RpcResult<WorktreeSquashMergeResult>>
+  undoWorktreeMerge?(input: WorktreeUndoMergeInput): Promise<RpcResult<WorktreeUndoMergeResult>>
   setSessionSidebarHidden(
     input: SessionSidebarHiddenInput,
   ): Promise<RpcResult<SessionCatalogChange>>

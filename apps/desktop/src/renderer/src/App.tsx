@@ -572,7 +572,9 @@ function App(): React.JSX.Element {
         existing.worktree?.id === liveWorktree?.id &&
         existing.worktree?.status === liveWorktree?.status &&
         existing.worktree?.canonicalPath === liveWorktree?.canonicalPath &&
-        existing.worktree?.branchName === liveWorktree?.branchName
+        existing.worktree?.branchName === liveWorktree?.branchName &&
+        existing.worktree?.mergedCommitOid === liveWorktree?.mergedCommitOid &&
+        existing.worktree?.mergedAt === liveWorktree?.mergedAt
       ) {
         return cache
       }
@@ -970,8 +972,12 @@ function App(): React.JSX.Element {
           onSaveSessionSettings={(sessionId, nextSettings) =>
             void sessionSettings.saveSessionSettings(sessionId, nextSettings)
           }
-          onArchiveSession={(sessionId) =>
-            void archive.requestArchive({ kind: 'session', sessionId })
+          onArchiveSession={(sessionId, options) =>
+            void archive.requestArchive(
+              { kind: 'session', sessionId },
+              undefined,
+              options?.defaultWorktreeDisposition,
+            )
           }
           onRenameSession={(sessionId, title) => sessionWorkspace.rename(sessionId, title)}
           onSendMessage={(...args) => conversation.send(...args)}
@@ -1041,6 +1047,9 @@ function App(): React.JSX.Element {
                 <ArchiveConfirmation
                   preview={archive.archivePreview}
                   busy={archive.archiveStopping}
+                  {...(archive.archiveDefaultWorktreeDisposition
+                    ? { defaultWorktreeDisposition: archive.archiveDefaultWorktreeDisposition }
+                    : {})}
                   {...(archive.archiveReceipt ? { receipt: archive.archiveReceipt } : {})}
                   {...(archive.archiveError ? { error: archive.archiveError } : {})}
                   uncertain={archive.archiveResults.some(

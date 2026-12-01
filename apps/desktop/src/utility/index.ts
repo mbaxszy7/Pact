@@ -42,6 +42,8 @@ import {
   SessionWorktreeError,
   SessionWorktreeManager,
 } from './session-worktree/session-worktree-manager'
+import { WorktreeDeliveryService } from './session-worktree/worktree-delivery-service'
+import { handleWorktreeRpcRequest } from './session-worktree/worktree-rpc-router'
 import { TerminalManager, type TerminalDisposeSummary } from './terminal/terminal-manager'
 import { UtilityDirectoryFileClient } from './workspace-changes/directory-file-client'
 import { GitLockPool } from './workspace-changes/git-lock-pool'
@@ -76,6 +78,7 @@ let runtimePreparationOwner: RuntimePreparation | undefined
 let providerUsageOwner: ProviderUsage | undefined
 let terminalManagerOwner: TerminalManager | undefined
 let sessionWorktreesOwner: SessionWorktreeManager | undefined
+let worktreeDeliveryOwner: WorktreeDeliveryService | undefined
 let eventLoopProbe: ReturnType<typeof monitorEventLoopDelay> | undefined
 let resourceHighWater = 0
 let workerTraffic: LogicalIpcWorkerTraffic | undefined
@@ -197,7 +200,10 @@ async function bootstrap(
       }
     },
     hasActiveWorkInWorktree: (worktreeId) =>
-      Boolean(terminalManagerOwner?.hasActiveTerminalsForWorktree(worktreeId)),
+      Boolean(
+        terminalManagerOwner?.hasActiveTerminalsForWorktree(worktreeId) ||
+        worktreeDeliveryOwner?.hasActiveWriteForWorktree(worktreeId),
+      ),
     onWorktreeStatusChanged: (rootSessionId) =>
       conversation?.refreshSessionWorktreeMetadata(rootSessionId),
     onSessionWorkspaceSwitched: (sessionId, previousWorktreePath) =>
@@ -205,6 +211,25 @@ async function bootstrap(
   })
   sessionWorktreesOwner = sessionWorktrees
   await sessionWorktrees.initialize()
+  const worktreeDelivery = new WorktreeDeliveryService({
+    projects: openedDatabase.projectCatalogRepository,
+    sessions: openedDatabase.sessionRepository,
+    worktrees: openedDatabase.sessionWorktreeRepository,
+    manager: sessionWorktrees,
+    lockPool: gitLockPool,
+    isQuitSealed: () =>
+      Boolean(conversation?.isTerminalQuitSealed() || conversation?.isQuitSealed()),
+    isSessionBlockedByArchive: (sessionId) =>
+      Boolean(conversation?.isSessionBlockedByArchive(sessionId)),
+    hasActiveWorkInRoot: (projectId, canonicalRoot) =>
+      Boolean(
+        conversation?.hasActiveWorkInWorkspaceRoot(projectId, canonicalRoot) ||
+        workspaceChanges?.hasActiveOrUnsettledWorkInRoot(projectId, canonicalRoot),
+      ),
+    onWorktreeChanged: (rootSessionId) =>
+      conversation?.refreshSessionWorktreeMetadata(rootSessionId),
+  })
+  worktreeDeliveryOwner = worktreeDelivery
   const resolveSessionWorkspaceRoot: SessionWorkspaceRootResolver = (session, project) =>
     sessionWorktrees.resolveSessionWorkspaceRoot(session, project)
   workspaceChanges = new WorkspaceChanges(
@@ -217,6 +242,9 @@ async function bootstrap(
     gitLockPool,
   )
   const workspaceOwner = workspaceChanges
+  workspaceOwner.setExternalRootBusyChecker((canonicalRoot) =>
+    sessionWorktrees.hasActiveOperationOverlappingRoot(canonicalRoot),
+  )
   for (const summary of await workspaceOwner.initialize()) {
     if (summary.fileCount === 0 && summary.state === 'mixed' && summary.undoUnavailableReason) {
       openedDatabase.conversationRepository.recordWorkspaceRecordingUnavailable(
@@ -475,6 +503,18 @@ async function bootstrap(
     const request = utilityRequestSchema.safeParse(event.data)
     if (!request.success) return
     if (closing && request.data.type !== 'runtime.shutdown.request') return
+
+    if (
+      handleWorktreeRpcRequest(request.data, {
+        sessionWorktrees,
+        worktreeDelivery,
+        onNativeMetadataChanged: () => conversationOwner.nativeMetadataChanged(),
+        postResponse: (response) => parentPort.postMessage(response),
+        runRequest,
+      })
+    ) {
+      return
+    }
 
     switch (request.data.type) {
       case 'scheduling.state.get.request': {
@@ -821,6 +861,7 @@ async function bootstrap(
         }
         const currentAttempt = (shutdown ??= (async () => {
           closing = true
+          worktreeDelivery.cancelReadOperations()
           if (!shutdownBaseDone) {
             unsubscribeScheduling()
             unsubscribeNotifications()
@@ -861,6 +902,7 @@ async function bootstrap(
             }
             let workspaceError: unknown
             try {
+              worktreeDelivery.dispose()
               await sessionWorktrees.dispose()
               await workspaceOwner.dispose()
             } catch (error) {
@@ -2161,52 +2203,6 @@ async function bootstrap(
         return
       }
 
-      case 'project-worktrees.list.request': {
-        const { input, requestId } = request.data
-        runRequest(async () => {
-          parentPort.postMessage(
-            utilityResponseSchema.parse({
-              type: 'project-worktrees.list.response',
-              requestId,
-              result: await sessionWorktrees.listProjectWorktrees(input.projectId),
-            }),
-          )
-        })
-        return
-      }
-
-      case 'session-worktree.bind.request': {
-        const { input, requestId } = request.data
-        runRequest(async () => {
-          const result = await sessionWorktrees.bindSessionWorktree(input)
-          if (result.ok) conversationOwner.nativeMetadataChanged()
-          parentPort.postMessage(
-            utilityResponseSchema.parse({
-              type: 'session-worktree.bind.response',
-              requestId,
-              result,
-            }),
-          )
-        })
-        return
-      }
-
-      case 'session-worktree.recreate.request': {
-        const { input, requestId } = request.data
-        runRequest(async () => {
-          const result = await sessionWorktrees.recreateMissingWorktree(input)
-          if (result.ok) conversationOwner.nativeMetadataChanged()
-          parentPort.postMessage(
-            utilityResponseSchema.parse({
-              type: 'session-worktree.recreate.response',
-              requestId,
-              result,
-            }),
-          )
-        })
-        return
-      }
-
       case 'side-chat.create.request': {
         const { input, requestId } = request.data
         runRequest(async () => {
@@ -2402,6 +2398,7 @@ process.on('uncaughtExceptionMonitor', (_error, origin) => {
 
 process.once('exit', () => {
   eventLoopProbe?.disable()
+  worktreeDeliveryOwner?.dispose()
   void sessionWorktreesOwner?.dispose().catch(() => undefined)
   void terminalManagerOwner?.dispose().catch(() => undefined)
   void conversation?.dispose()

@@ -196,6 +196,16 @@ export interface ConversationViewProps {
   onRecreateWorktree?: ((sessionId: string) => Promise<void>) | undefined
   onArchiveSession?: ((sessionId: string) => void) | undefined
   onJumpToSession?: ((sessionId: string) => void) | undefined
+  worktreeDelivery?:
+    | {
+        status?: import('@pact/contracts').WorktreeDeliveryStatus | undefined
+        onRefresh?: (() => Promise<unknown>) | undefined
+        onOpenModal: (
+          mode: import('../project-file/WorktreeDeliveryBar').WorktreeDeliveryModalMode,
+        ) => void
+        onArchiveAndClean: () => void
+      }
+    | undefined
   messageNavigation?: ConversationMessageNavigation | undefined
 }
 
@@ -285,6 +295,7 @@ export function ConversationView({
   onRecreateWorktree,
   onArchiveSession,
   onJumpToSession,
+  worktreeDelivery,
   messageNavigation,
 }: ConversationViewProps): React.JSX.Element {
   const [forkPoint, setForkPoint] = useState<{
@@ -2175,6 +2186,7 @@ export function ConversationView({
         onRecreateWorktree={onRecreateWorktree}
         onArchiveSession={onArchiveSession}
         onJumpToSession={onJumpToSession}
+        worktreeDelivery={worktreeDelivery}
       />
 
       {replacement && replacementTask ? (

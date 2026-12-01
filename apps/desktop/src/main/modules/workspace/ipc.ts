@@ -14,6 +14,10 @@ import {
   projectWorktreeListInputSchema,
   sessionWorktreeBindInputSchema,
   sessionWorktreeRecreateInputSchema,
+  worktreeCommitInputSchema,
+  worktreeDeliveryInspectInputSchema,
+  worktreeSquashMergeInputSchema,
+  worktreeUndoMergeInputSchema,
   sessionArchiveInputSchema,
   sessionSidebarHiddenInputSchema,
   sessionCatalogPageInputSchema,
@@ -634,6 +638,60 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
+  ipcMain.handle(IPC_CHANNELS.worktreeDeliveryInspect, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = worktreeDeliveryInspectInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.inspectWorktreeDelivery
+      ? utilityClient.inspectWorktreeDelivery(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Session.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.worktreeDeliveryCommit, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = worktreeCommitInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.commitWorktree
+      ? utilityClient.commitWorktree(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: {
+            code: 'VALIDATION' as const,
+            message: input.success
+              ? 'Worktree commit is unavailable.'
+              : 'Enter a valid commit message.',
+          },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.worktreeDeliverySquashMerge, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = worktreeSquashMergeInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.squashMergeWorktree
+      ? utilityClient.squashMergeWorktree(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: {
+            code: 'VALIDATION' as const,
+            message: input.success
+              ? 'Worktree squash merge is unavailable.'
+              : 'Enter a valid squash commit message.',
+          },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.worktreeDeliveryUndoMerge, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = worktreeUndoMergeInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.undoWorktreeMerge
+      ? utilityClient.undoWorktreeMerge(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Session.' },
+        })
+  })
+
   return () => {
     ipcMain.removeHandler(IPC_CHANNELS.workspaceArchivePrepare)
     ipcMain.removeHandler(IPC_CHANNELS.workspaceArchiveRead)
@@ -644,6 +702,10 @@ export function registerWorkspaceIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.projectWorktreesList)
     ipcMain.removeHandler(IPC_CHANNELS.sessionWorktreeBind)
     ipcMain.removeHandler(IPC_CHANNELS.sessionWorktreeRecreate)
+    ipcMain.removeHandler(IPC_CHANNELS.worktreeDeliveryInspect)
+    ipcMain.removeHandler(IPC_CHANNELS.worktreeDeliveryCommit)
+    ipcMain.removeHandler(IPC_CHANNELS.worktreeDeliverySquashMerge)
+    ipcMain.removeHandler(IPC_CHANNELS.worktreeDeliveryUndoMerge)
     ipcMain.removeHandler(IPC_CHANNELS.nativeInputRead)
     ipcMain.removeHandler(IPC_CHANNELS.nativeInputRespond)
     ipcMain.removeHandler(IPC_CHANNELS.nativeInputOpen)

@@ -422,6 +422,16 @@ export interface ComposerIslandProps {
   onRecreateWorktree?: ((sessionId: string) => Promise<void>) | undefined
   onArchiveSession?: ((sessionId: string) => void) | undefined
   onJumpToSession?: ((sessionId: string) => void) | undefined
+  worktreeDelivery?:
+    | {
+        status?: import('@pact/contracts').WorktreeDeliveryStatus | undefined
+        onRefresh?: (() => Promise<unknown>) | undefined
+        onOpenModal: (
+          mode: import('../project-file/WorktreeDeliveryBar').WorktreeDeliveryModalMode,
+        ) => void
+        onArchiveAndClean: () => void
+      }
+    | undefined
   onRespondNativePermission?: (
     operationId: string,
     permissionId: string,
@@ -553,6 +563,7 @@ export function ComposerIsland({
   onRecreateWorktree,
   onArchiveSession,
   onJumpToSession,
+  worktreeDelivery,
 }: ComposerIslandProps): React.JSX.Element {
   const [imageDropActive, setImageDropActive] = useState(false)
   const [switchingWorkspace, setSwitchingWorkspace] = useState(false)
@@ -1658,6 +1669,7 @@ export function ComposerIsland({
                     switchingWorkspace={switchingWorkspace}
                     onBindWorktree={onBindWorktree ? handleBindWorktree : undefined}
                     onJumpToSession={onJumpToSession}
+                    worktreeDelivery={worktreeDelivery}
                     platform={platform}
                     visible={visible && !inputTakeover}
                     refreshKey={`${latestRun?.id ?? ''}:${latestRun?.status ?? ''}:${effectiveWorktree?.id ?? 'main'}:${effectiveWorktree?.status ?? ''}`}

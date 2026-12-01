@@ -146,6 +146,12 @@ export const sessionWorktrees = sqliteTable(
     branchName: text('branch_name').notNull(),
     baseRef: text('base_ref').notNull(),
     baseCommitOid: text('base_commit_oid'),
+    preMergeBaseOid: text('pre_merge_base_oid'),
+    mergedCommitOid: text('merged_commit_oid'),
+    mergedWorktreeHeadOid: text('merged_worktree_head_oid'),
+    mergedAt: text('merged_at'),
+    previousMergeJson: text('previous_merge_json'),
+    pendingDeliveryJson: text('pending_delivery_json'),
     status: text('status', {
       enum: ['creating', 'active', 'preserved', 'missing', 'removing', 'removed'],
     })

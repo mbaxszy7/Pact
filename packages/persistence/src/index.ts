@@ -79,6 +79,8 @@ export {
   toSessionWorktreeSummary,
   type CreateSessionWorktreeRecordInput,
   type ProjectWorktreeOwnershipRecord,
+  type SessionWorktreeMergeReceipt,
+  type SessionWorktreePendingDelivery,
   type SessionWorktreeRecord,
 } from './session-worktree-repository.js'
 

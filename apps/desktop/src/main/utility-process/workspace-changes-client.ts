@@ -20,6 +20,14 @@ import {
   type SessionWorktreeMutationResult,
   type SessionWorktreeRecreateInput,
   type UtilityResponse,
+  type WorktreeCommitInput,
+  type WorktreeCommitResult,
+  type WorktreeDeliveryInspectInput,
+  type WorktreeDeliveryStatus,
+  type WorktreeSquashMergeInput,
+  type WorktreeSquashMergeResult,
+  type WorktreeUndoMergeInput,
+  type WorktreeUndoMergeResult,
   type WorkspaceChangeFilePreview,
   type WorkspaceChangeFileReadInput,
   type WorkspaceChangesPage,
@@ -71,6 +79,14 @@ export interface WorkspaceChangesUtilityClientMethods {
   recreateSessionWorktree?(
     input: SessionWorktreeRecreateInput,
   ): Promise<RpcResult<SessionWorktreeMutationResult>>
+  inspectWorktreeDelivery?(
+    input: WorktreeDeliveryInspectInput,
+  ): Promise<RpcResult<WorktreeDeliveryStatus>>
+  commitWorktree?(input: WorktreeCommitInput): Promise<RpcResult<WorktreeCommitResult>>
+  squashMergeWorktree?(
+    input: WorktreeSquashMergeInput,
+  ): Promise<RpcResult<WorktreeSquashMergeResult>>
+  undoWorktreeMerge?(input: WorktreeUndoMergeInput): Promise<RpcResult<WorktreeUndoMergeResult>>
 }
 
 export async function forwardReadWorkspaceChanges(
@@ -278,6 +294,93 @@ export async function forwardRecreateSessionWorktree(
     : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected worktree recreate response.' } }
 }
 
+export async function forwardInspectWorktreeDelivery(
+  request: UtilityRequester,
+  input: WorktreeDeliveryInspectInput,
+): Promise<RpcResult<WorktreeDeliveryStatus>> {
+  const result = await request(
+    { type: 'worktree-delivery.inspect.request', input },
+    'worktree-delivery.inspect.response',
+    WORKTREE_IPC_TIMEOUT_MS,
+  )
+  if (result.kind !== 'response') return { ok: false, error: result.error }
+  return result.response.type === 'worktree-delivery.inspect.response'
+    ? result.response.result
+    : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected worktree delivery response.' } }
+}
+
+export async function forwardCommitWorktree(
+  request: UtilityRequester,
+  input: WorktreeCommitInput,
+): Promise<RpcResult<WorktreeCommitResult>> {
+  const result = await request(
+    { type: 'worktree-delivery.commit.request', input },
+    'worktree-delivery.commit.response',
+    WORKTREE_IPC_TIMEOUT_MS,
+  )
+  if (result.kind === 'not-sent') return { ok: false, error: result.error }
+  if (result.kind === 'unknown-delivery') {
+    return {
+      ok: false,
+      error: {
+        code: 'UNCERTAIN',
+        message: 'Commit timed out before confirmation. Recheck status before retrying.',
+      },
+    }
+  }
+  return result.response.type === 'worktree-delivery.commit.response'
+    ? result.response.result
+    : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected worktree commit response.' } }
+}
+
+export async function forwardSquashMergeWorktree(
+  request: UtilityRequester,
+  input: WorktreeSquashMergeInput,
+): Promise<RpcResult<WorktreeSquashMergeResult>> {
+  const result = await request(
+    { type: 'worktree-delivery.squash-merge.request', input },
+    'worktree-delivery.squash-merge.response',
+    WORKTREE_IPC_TIMEOUT_MS,
+  )
+  if (result.kind === 'not-sent') return { ok: false, error: result.error }
+  if (result.kind === 'unknown-delivery') {
+    return {
+      ok: false,
+      error: {
+        code: 'UNCERTAIN',
+        message: 'Squash merge timed out before confirmation. Recheck status before retrying.',
+      },
+    }
+  }
+  return result.response.type === 'worktree-delivery.squash-merge.response'
+    ? result.response.result
+    : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected squash merge response.' } }
+}
+
+export async function forwardUndoWorktreeMerge(
+  request: UtilityRequester,
+  input: WorktreeUndoMergeInput,
+): Promise<RpcResult<WorktreeUndoMergeResult>> {
+  const result = await request(
+    { type: 'worktree-delivery.undo-merge.request', input },
+    'worktree-delivery.undo-merge.response',
+    WORKTREE_IPC_TIMEOUT_MS,
+  )
+  if (result.kind === 'not-sent') return { ok: false, error: result.error }
+  if (result.kind === 'unknown-delivery') {
+    return {
+      ok: false,
+      error: {
+        code: 'UNCERTAIN',
+        message: 'Undo merge timed out before confirmation. Recheck status before retrying.',
+      },
+    }
+  }
+  return result.response.type === 'worktree-delivery.undo-merge.response'
+    ? result.response.result
+    : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected undo merge response.' } }
+}
+
 export function createWorkspaceChangesClientMethods(
   request: UtilityRequester,
   toPatch: (result: UtilityTransportResult) => RpcResult<ConversationPatch>,
@@ -305,5 +408,9 @@ export function createWorkspaceChangesClientMethods(
     listProjectWorktrees: (input) => forwardListProjectWorktrees(request, input),
     bindSessionWorktree: (input) => forwardBindSessionWorktree(request, input),
     recreateSessionWorktree: (input) => forwardRecreateSessionWorktree(request, input),
+    inspectWorktreeDelivery: (input) => forwardInspectWorktreeDelivery(request, input),
+    commitWorktree: (input) => forwardCommitWorktree(request, input),
+    squashMergeWorktree: (input) => forwardSquashMergeWorktree(request, input),
+    undoWorktreeMerge: (input) => forwardUndoWorktreeMerge(request, input),
   }
 }
