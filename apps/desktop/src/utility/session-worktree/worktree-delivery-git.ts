@@ -15,6 +15,7 @@ import {
   stat,
   symlink,
   unlink,
+  utimes,
   writeFile,
 } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
@@ -108,10 +109,11 @@ interface RawTreeDiffEntry {
 
 interface IndexStatSnapshot {
   exists: boolean
-  dev: number
-  ino: number
-  size: number
-  mtimeMs: number
+  dev: bigint
+  ino: bigint
+  size: bigint
+  atimeNs: bigint
+  mtimeNs: bigint
 }
 
 export function isValidOid(value: string): boolean {
@@ -1529,11 +1531,18 @@ export async function applySafeMainCheckoutTransition(input: {
 
 async function readIndexStatSnapshot(gitDir: string): Promise<IndexStatSnapshot> {
   try {
-    const st = await stat(join(gitDir, 'index'))
-    return { exists: true, dev: st.dev, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs }
+    const st = await stat(join(gitDir, 'index'), { bigint: true })
+    return {
+      exists: true,
+      dev: st.dev,
+      ino: st.ino,
+      size: st.size,
+      atimeNs: st.atimeNs,
+      mtimeNs: st.mtimeNs,
+    }
   } catch (err) {
     if (readErrnoCode(err) === 'ENOENT') {
-      return { exists: false, dev: 0, ino: 0, size: 0, mtimeMs: 0 }
+      return { exists: false, dev: 0n, ino: 0n, size: 0n, atimeNs: 0n, mtimeNs: 0n }
     }
     throw err
   }
@@ -1542,7 +1551,7 @@ async function readIndexStatSnapshot(gitDir: string): Promise<IndexStatSnapshot>
 function indexSnapshotsMatch(a: IndexStatSnapshot, b: IndexStatSnapshot): boolean {
   if (a.exists !== b.exists) return false
   if (!a.exists) return true
-  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs
 }
 
 /**
@@ -1587,6 +1596,11 @@ export async function publishIsolatedWorktreeCommit(input: {
   try {
     if (indexBefore.exists) {
       await copyFile(realIndexPath, tempIndexPath)
+      // Preserve real index's floored second timestamp so Git's racy-git smudge check still
+      // hashes same-second, same-byte-length edits even when copyFile crosses a second boundary.
+      const atimeSec = Math.max(0, Number(indexBefore.atimeNs / 1_000_000_000n))
+      const mtimeSec = Math.max(0, Number(indexBefore.mtimeNs / 1_000_000_000n))
+      await utimes(tempIndexPath, atimeSec, mtimeSec)
     }
 
     await workspaceGitBuffer(

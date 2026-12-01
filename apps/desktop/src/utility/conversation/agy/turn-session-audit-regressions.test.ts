@@ -8,7 +8,7 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import type {
   NativeBackgroundReport,
@@ -23,6 +23,8 @@ import { agentRuns, conversationMessages } from '@pact/persistence/schema'
 import { NativeInputWithheldError } from '../agent-execution-error.js'
 import { AgyAcpConnectionPool } from '../agy-acp-connection.js'
 import { AgyAgentAdapter } from '../agy-agent-adapter.js'
+import { configureAgyStorageChildScriptForTesting } from '../agy-storage-runner.js'
+import { nativeWorkerFixture } from '../native-workers-fixture.test-support.js'
 import {
   NATIVE_APP_WORKING_BYTES,
   NATIVE_OWNER_WORKING_BYTES,
@@ -35,6 +37,16 @@ const migrationsFolder = resolve(
   import.meta.dirname,
   '../../../../../../packages/persistence/drizzle',
 )
+
+let workerFixture: Awaited<ReturnType<typeof nativeWorkerFixture>> | undefined
+beforeAll(async () => {
+  workerFixture = await nativeWorkerFixture(['agy-storage-child'])
+  configureAgyStorageChildScriptForTesting(workerFixture.paths['agy-storage-child'])
+}, 30_000)
+afterAll(async () => {
+  configureAgyStorageChildScriptForTesting(undefined)
+  await workerFixture?.dispose()
+})
 
 const tempDirs: string[] = []
 afterEach(async () => {

@@ -292,8 +292,13 @@ function continuousFixture(text: string, aroundOffset = 0) {
     root,
     comment,
     peakReads: () => peak,
-    ready: () =>
-      waitFor(() => expect(projectionSpans(root)).toHaveLength(Math.min(3, fixture.pages.length))),
+    ready: async () => {
+      await waitFor(() =>
+        expect(projectionSpans(root)).toHaveLength(Math.min(3, fixture.pages.length)),
+      )
+      // Wait for React passive useEffect hooks (e.g. pointerdown listener attachment) to flush after MutationObserver sees DOM spans.
+      await act(async () => {})
+    },
     down: (value: number, y: number) => {
       offset = value
       pointer(screen.getByRole('textbox', { name: 'Plan text' }), 'pointerdown', y)
@@ -305,6 +310,7 @@ function continuousFixture(text: string, aroundOffset = 0) {
     up: () => pointer(document, 'pointerup', 300),
     frame: async () => {
       await act(async () => {
+        await Promise.resolve()
         const pending = [...frames.values()]
         frames.clear()
         pending.forEach((callback) => callback(0))

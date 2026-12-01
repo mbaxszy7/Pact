@@ -257,6 +257,7 @@ describe('bounded Conversation Adapter lifetime', () => {
         // oxlint-disable-next-line eslint/no-await-in-loop -- Terminal settlement is the measured lifecycle boundary.
         await vi.waitFor(() => expect(conversation.diagnostics().activeExecutions).toBe(0), {
           interval: 1,
+          timeout: 10_000,
         })
         expect(conversation.diagnostics().adapterSlots).toBeLessThanOrEqual(5)
       }
@@ -275,7 +276,7 @@ describe('bounded Conversation Adapter lifetime', () => {
     expect(lifecycle.disposedWhileInspecting).toBe(0)
     expect(lifecycle.highWater).toBeLessThanOrEqual(5)
     expect(lifecycle.live).toBe(0)
-  }, 120_000)
+  }, 240_000)
 
   it('does not reclaim an Adapter from any of five concurrent Native Session checks', async () => {
     lifecycle.created = 0

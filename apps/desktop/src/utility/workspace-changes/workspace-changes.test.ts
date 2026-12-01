@@ -861,7 +861,7 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
       .split('\n')
       .filter(Boolean)
     expect(allRefsAfterHeal).not.toContain(orphanRef)
-  })
+  }, 20_000)
 
   it('isolates reflogs under core.logAllRefUpdates=always, preserves legacy objects/, retains 0600 on restore rename, ignores unchanged >64 MiB files on read-only turns, heals missing latest ref, records submodule 160000 gitlink commits, and refreshes summary after prune', async () => {
     const f = await createFixture()

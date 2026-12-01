@@ -765,10 +765,10 @@ describe('useSideChats', () => {
     act(() => {
       result.current.settleRemovedSideChat(parentSessionId, doomed.id, true)
     })
-    await waitFor(() =>
-      expect(bridge.listSideChats.mock.calls.length).toBeGreaterThan(callsBeforeSettle),
-    )
-    expect(result.current.items).toHaveLength(SIDE_CHAT_LIST_PAGE_ITEMS)
-    expect(result.current.items.some((item) => item.id === doomed.id)).toBe(false)
+    await waitFor(() => {
+      expect(bridge.listSideChats.mock.calls.length).toBeGreaterThan(callsBeforeSettle)
+      expect(result.current.items).toHaveLength(SIDE_CHAT_LIST_PAGE_ITEMS)
+      expect(result.current.items.some((item) => item.id === doomed.id)).toBe(false)
+    })
   })
 })

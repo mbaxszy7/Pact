@@ -882,4 +882,39 @@ describe('WorktreeDeliveryService — admission guards, crash reconciliation, an
     )
     expect(existsSync(join(f.gitRepo, 'src/long-branch.ts'))).toBe(false)
   })
+
+  it('commits same-second same-byte-length edits reliably across second boundaries (racy-git protection)', async () => {
+    // Align at the start of a whole second so checkout + same-size edit land in the same second `S`.
+    const phaseMs = Date.now() % 1000
+    if (phaseMs > 300) {
+      await new Promise<void>((resolveWait) => setTimeout(resolveWait, 1020 - phaseMs))
+    }
+    const f = await createDeliveryFixture({ branchName: 'feat/racy-same-size' })
+    const wtPath = f.worktree.canonicalPath
+    writeFileSync(join(wtPath, 'src/app.ts'), 'export const version = 2\n', 'utf8')
+    const editSec = Math.floor(Date.now() / 1000)
+
+    // Cross into `editSec + 1` before copyFile(realIndexPath -> tempIndexPath) runs inside commitWorktree.
+    const toNextSecondMs = (editSec + 1) * 1000 + 30 - Date.now()
+    if (toNextSecondMs > 0) {
+      await new Promise<void>((resolveWait) => setTimeout(resolveWait, toNextSecondMs))
+    }
+
+    const committed = unwrapOk(
+      await f.service.commitWorktree({
+        sessionId: f.sessionId,
+        message: 'Commit same-size racy edit',
+        expectedWorktreeId: f.worktree.id,
+      }),
+    )
+    expect(committed.status.dirtyFileCount).toBe(0)
+    unwrapOk(
+      await f.service.squashMergeWorktree({
+        sessionId: f.sessionId,
+        message: 'Merge racy edit',
+        expectedWorktreeId: f.worktree.id,
+      }),
+    )
+    expect(readFileSync(join(f.gitRepo, 'src/app.ts'), 'utf8')).toBe('export const version = 2\n')
+  }, 15_000)
 })
