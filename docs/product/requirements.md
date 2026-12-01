@@ -51,6 +51,7 @@ Use these terms consistently in code, UI and documentation.
 | Rebuild                    | User-confirmed verified initialization from durable visible history into a new native binding. It is not native resume, Fork or replay of the prior task.                                |
 | Returned input             | A durable receipt for a provably unsent/refused latest input excluded from a successful Rebuild seed, offered back for explicit user Send without overwriting newer drafts.              |
 | Fork                       | A new Pact Session and genuine native branch for the active two-Agent pair at one completed-answer boundary, sharing current Project files. Not historical code restoration.             |
+| Session worktree           | Linked Git worktree (<= 1 active root Session; Side chats/terminals inherit CWD) with offline Commit/Squash Merge/Undo/Archive.                                                          |
 | Side chat                  | Child Session anchored to a main-chat cutoff (`selection`, `/btw` or blank `+`) with locked inherited two-Agent settings and `@Main` sync-back.                                          |
 | Conversation cutoff        | Immutable frozen durable-history prefix (`maxMessageSequence`, active pinned streaming message, pre-cutoff mutations) read on demand.                                                    |
 | Managed image              | Immutable locally saved PNG/JPEG/WebP content referenced by messages/receipts/branches; a thumbnail is a disposable view.                                                                |
@@ -75,9 +76,9 @@ Avoid using `completed`, `accepted`, `ready`, `responded` and `resolved` interch
 
 ## Current capability boundary
 
-The code includes runtime preparation, first-use defaults, Project/Session management, streaming conversations, explicit routing and ordered `@all`, native Skills, static images, anchored Comments, native permission/input interactions, explicit Native Session recovery/Rebuild, recorded Changes and guarded Undo, genuine two-Agent Native Fork, anchored side chats with `/btw` and `@Main` sync-back, `/plan`/`/build`/`/review` collaboration, and bounded local diagnostics.
+The code includes runtime preparation, defaults, Project/Session management, optional Git worktrees & offline delivery, streaming, `@all`, Skills, images, Comments, native interactions, recovery/Rebuild, Changes/Undo, two-Agent Fork, side chats (`/btw`, `@Main`), `/plan`/`/build`/`/review`, terminals, and bounded diagnostics.
 
-It does not implement a global hard Project Writer Lease, arbitrary full-workspace snapshots, Session Checkpoints, automatic model-driven discussion, full audit export, complete capability/plugin management or unlimited-history Handoff/Rebuild/Fork. Current authorization and native permissions govern forward editing; incomplete recording limits Pact review/Undo, not native execution.
+It excludes global Writer Lease, cross-worktree Fork, `node_modules` selectors, remote `git push`/PR automation, model-driven discussion, full audit export, capability/plugin management and unlimited-history Handoff/Rebuild/Fork. Current authorization and native permissions govern forward editing; incomplete recording limits Pact review/Undo, not native execution.
 
 ## Runtime preparation and first use
 
@@ -548,6 +549,10 @@ Forward native tools follow real user tasks/permissions without an edit switch, 
 
 After Run/file-work settlement on Git Projects, attach durable Changes to that Agent answer for Claude, Codex, and Antigravity edits (including `apply_patch`, `write_file`/`edit_file`, shell edits, failed/stopped work, retired Agents, or side chats), excluding pre-existing state and dropping clean zero-file turns. Concurrent overlapping Sessions in one Git Project mark affected rounds non-undoable (restore via Session Checkpoints instead). Cards show totals, bounded rows, View changes (saved Before/After Git previews; binary/symlink/submodule/>64 MiB/aged-out blobs disable Undo visibly), single-file or whole-card Undo (Git inverse three-way merge; no Redo), and Session Checkpoint Restore (workspace files only—never rolling back transcript, Comments, settings, native conversation histories, or Git `HEAD`/index/branch): full zero-write preflight (paths/conflicts/ignored-file guard), `protective_restore` checkpoint and durable `workspace_restore_ops` intent before first write (stopping cleanly on I/O/crash without overwriting external edits), and reference-aware FIFO pruning (10 unpinned ordinary checkpoints/Session, protecting baseline, latest non-protective/protective, ≤32 pinned/Session, active recordings/restores, and fork tree anchors).
 
+## Isolated Git worktrees and local delivery
+
+Git Projects let empty root Sessions bind a managed worktree (new/reuse/pre-Send switch; <= 1 active Session/worktree; Side chats/terminals inherit CWD; `.env*` regular-file copy skips symlinks/`node_modules`; missing dirs fail closed; Archive keeps or removes cleanly after verified squash). Active worktrees offer offline delivery (no hooks/GPG/push): isolated-index **Commit**, zero-write **Squash Merge** to `<baseRef>` (no-overwrite apply preserving ignored files/modes, `working-tree-encoding`/LFS/submodule guards, `pendingDelivery` recovery), and **Undo Merge**; worktrees forbid Fork and defer conflicts/push to Terminal.
+
 ## Genuine conversation Fork
 
 Fork branches a main Session through one completed Agent Message and earlier visible conversation/sent Comments/images (including `@Main` synced messages and `cutoff_message` anchors), sharing current Project files and preserving the source Session/drafts; side chats forbid Fork, and User/draft/streaming messages are not targets.
@@ -694,7 +699,7 @@ Distributable release must confirm OS/CPU matrix, signing/notarization/update ch
 
 ### Deferred alternatives
 
-Independent Worktrees, phase-specific Model/Effort, remote/team service, fuller plugins and stricter independent curation require evidence/explicit scope. Do not revive hard Writer Lease/front-door snapshot/gateway/semantic novelty/multilayer Gate/arbitrary Agent count/cross-provider credential sharing from old proposals. A seam must own actual variation/trust boundary.
+Cross-worktree Fork, remote push/PR, auto conflict resolution, phase Model/Effort, team service, fuller plugins and independent curation require explicit scope. Do not revive Writer Lease/front-door snapshot/gateway/semantic novelty/multilayer Gate/arbitrary Agent count/cross-provider credential sharing from old proposals. A seam must own actual variation/trust boundary.
 
 Further first-task goal/phase/interview metadata can be supplied within an already authorized root Turn. A separate Primary title/metadata request when the user explicitly selected Secondary is not currently authorized behavior: it adds a model Turn/cost and requires its own confirmed scope. Future convergence cues may report new information, repeating views and blocking questions with user decision exits; they must not impose unapproved automatic peer work, semantic scoring or a complex Curator/Gate hierarchy.
 
