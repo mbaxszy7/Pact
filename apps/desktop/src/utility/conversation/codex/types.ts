@@ -26,6 +26,7 @@ import type {
 } from '@pact/contracts'
 
 import {
+  containsPactPromptEnvelopeMarker,
   NATIVE_TERMINAL_FAILURE_MAX_CHARS,
   sanitizeNativeTerminalFailure,
 } from '@pact/agent-runtime'
@@ -1308,10 +1309,15 @@ export function threadTitle(thread: unknown): string | undefined {
 export function cleanTitle(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined
   const plain = value.trim()
-  // Derived Native names are a display label, not another Agent-generated
-  // Pact title. Check before the 120-character logical-title projection.
-  if (plain.startsWith('[Pact] ')) return undefined
-  const title = plain.slice(0, 120)
+  // Derived Native names and raw Pact prompt envelopes are not Agent-generated
+  // Pact titles. Check before the 120-character logical-title projection.
+  if (plain.startsWith('[Pact] ') || containsPactPromptEnvelopeMarker(plain)) return undefined
+  let end = Math.min(plain.length, 120)
+  if (end > 0 && end < plain.length) {
+    const last = plain.charCodeAt(end - 1)
+    if (last >= 0xd800 && last <= 0xdbff) end -= 1
+  }
+  const title = plain.slice(0, end).trim()
   return title || undefined
 }
 

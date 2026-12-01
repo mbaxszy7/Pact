@@ -92,6 +92,7 @@ import {
 } from './codex-agent-adapter.js'
 import { CODEX_MAX_FRAME_BYTES } from './codex-app-server-connection.js'
 import { codexProcessEnvironment } from './codex-process-environment.js'
+import { cleanTitle } from './codex/types'
 import { phase1ReplyInput, planRunInput } from './collaboration-fixture.test-support.js'
 import { nativeWorkerFixture } from './native-workers-fixture.test-support.js'
 
@@ -7166,5 +7167,16 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
     } finally {
       await adapter.dispose()
     }
+  })
+
+  it('rejects Pact prompt envelope text in cleanTitle before 120-char truncation and preserves surrogate pairs', () => {
+    expect(
+      cleanTitle(
+        'hello Pact context (JSON reference data; the user request above retains its instruction role. The current Batch body is its frozen copy): {"version":"pact-agent-prompt-v1"}',
+      ),
+    ).toBeUndefined()
+    expect(cleanTitle('[Pact] Repo · Synced title')).toBeUndefined()
+    expect(cleanTitle(`${'a'.repeat(119)}😀tail`)).toBe('a'.repeat(119))
+    expect(cleanTitle('  Clean native thread title  ')).toBe('Clean native thread title')
   })
 })
