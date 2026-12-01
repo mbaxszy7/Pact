@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  containsPactPromptEnvelopeMarker,
   createUnavailableAgentAdapter,
   serializeAgentPromptEnvelope,
   type AgentNativeContextRebuildResult,
@@ -303,5 +304,19 @@ describe('Agent Prompt envelope', () => {
     })
     const contextWithout = JSON.parse(withoutEvents.slice(withoutEvents.lastIndexOf('\n') + 1))
     expect('workspaceStateEvents' in contextWithout).toBe(false)
+  })
+
+  it('detects serialized Pact prompt envelope markers even after newline collapsing or early truncation', () => {
+    const serialized = serializeAgentPromptEnvelope({
+      version: 'pact-agent-prompt-v1',
+      sessionId: 'session-1',
+      message: { id: 'message-1', content: 'hello' },
+      comments: [],
+    })
+    const collapsed = serialized.replace(/\s+/gu, ' ')
+    expect(containsPactPromptEnvelopeMarker(serialized)).toBe(true)
+    expect(containsPactPromptEnvelopeMarker(collapsed)).toBe(true)
+    expect(containsPactPromptEnvelopeMarker(collapsed.slice(0, 120))).toBe(true)
+    expect(containsPactPromptEnvelopeMarker('Investigate worktree session title')).toBe(false)
   })
 })

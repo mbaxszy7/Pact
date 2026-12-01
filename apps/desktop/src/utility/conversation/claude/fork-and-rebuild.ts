@@ -24,6 +24,8 @@ import type {
   SkillBinding,
 } from '@pact/contracts'
 
+import { containsPactPromptEnvelopeMarker } from '@pact/agent-runtime'
+
 import {
   AgentExecutionError,
   classifyAgentError,
@@ -1336,8 +1338,24 @@ export class ClaudeLifecycleCoordinator {
   async sessionTitle(sessionId: string, cwd: string): Promise<string | undefined> {
     try {
       const session = await this.runtime.dependencies.getSessionInfo(sessionId, { dir: cwd })
-      const title = session?.summary.trim().slice(0, 120)
-      return title && !title.includes('"version":"pact-agent-prompt-v1"') ? title : undefined
+      if (!session) return undefined
+      const customTitle = session.customTitle?.trim() || undefined
+      const candidate = customTitle ?? session.summary.trim()
+      if (!candidate) return undefined
+      const firstPrompt = session.firstPrompt?.trim()
+      // Claude SDK falls back `summary` to `firstPrompt` / `lastPrompt` when no real title exists.
+      // Reject first-prompt echoes and check Pact envelope markers BEFORE slicing at 120 chars.
+      if (!customTitle && firstPrompt && candidate === firstPrompt) return undefined
+      if (candidate.startsWith('[Pact] ') || containsPactPromptEnvelopeMarker(candidate)) {
+        return undefined
+      }
+      let end = Math.min(candidate.length, 120)
+      if (end > 0 && end < candidate.length) {
+        const last = candidate.charCodeAt(end - 1)
+        if (last >= 0xd800 && last <= 0xdbff) end -= 1
+      }
+      const title = candidate.slice(0, end).trim()
+      return title || undefined
     } catch {
       return undefined
     }
