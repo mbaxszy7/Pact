@@ -335,7 +335,7 @@ export interface RelayWorkflowTurnSource {
   scopeId: string
 }
 
-export interface RelayWorkflowAlternativeBase {
+interface RelayWorkflowAlternativeBase {
   taskId: string
   afterRunId: string
   actor: RuntimeAgentId

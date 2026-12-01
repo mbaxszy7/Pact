@@ -66,7 +66,7 @@ import {
   preserveMessagesBeforeCutoffMutation,
 } from '../side-chat-persistence.js'
 import { assertSessionAvailable } from '../workspace-archive-repository.js'
-import { toMessageRoute } from './helpers.js'
+import { toMessageRoute, truncateUtf16Safe } from './helpers.js'
 import {
   bindingHasUnsettledWork,
   latestAgentRun,
@@ -1473,9 +1473,9 @@ export function markNativeContextsMissing(
           state: 'missing',
           continuationState: 'recovery_required',
           recoveryAction: 'rebuild',
-          recoveryReason: message.slice(0, 240),
+          recoveryReason: truncateUtf16Safe(message, 240),
           recoveryFailureKind: 'context_resume_failed',
-          recoveryFailureMessage: message,
+          recoveryFailureMessage: truncateUtf16Safe(message, 2048),
           updatedAt: now,
         })
         .where(

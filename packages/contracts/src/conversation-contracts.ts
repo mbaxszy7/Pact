@@ -775,7 +775,7 @@ export const rebuildInputRecoverySchema = z.strictObject({
   bindingGeneration: z.number().int().positive(),
   state: z.enum(['pending', 'installed']),
   route: conversationMessageRouteSchema,
-  commentIds: z.array(z.string().uuid()).default([]),
+  commentIds: z.array(z.string().uuid()).max(MAX_COMMENTS_PER_MESSAGE).default([]),
   draftEligibility: z
     .strictObject({
       commentsRevision: z.number().int().nonnegative(),

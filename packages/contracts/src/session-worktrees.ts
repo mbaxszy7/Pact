@@ -10,6 +10,7 @@ export const SESSION_WORKTREE_ENV_TOTAL_MAX_BYTES = 4 * 1024 * 1024
 export const SESSION_WORKTREE_OPERATION_TIMEOUT_MS = 30_000
 export const WORKTREE_DELIVERY_COMMIT_MESSAGE_LIMIT = 4096
 export const WORKTREE_DELIVERY_CONFLICT_PATH_LIMIT = 64
+export const WORKTREE_DELIVERY_STATUS_BYTES = 64 * 1024
 
 const gitHexOidSchema = z.string().regex(/^[a-f0-9]{40,64}$/u)
 
@@ -173,46 +174,52 @@ export const worktreeDeliveryInspectInputSchema = z.strictObject({
 })
 export type WorktreeDeliveryInspectInput = z.infer<typeof worktreeDeliveryInspectInputSchema>
 
-export const worktreeDeliveryStatusSchema = z.strictObject({
-  sessionId: z.string().uuid(),
-  worktreeId: z.string().uuid(),
-  branchName: z.string().min(1).max(SESSION_WORKTREE_BRANCH_LIMIT),
-  baseRef: z.string().min(1).max(SESSION_WORKTREE_BRANCH_LIMIT),
-  worktreePath: z.string().min(1).max(SESSION_WORKTREE_PATH_LIMIT),
-  worktreeStatus: sessionWorktreeStatusSchema,
-  dirtyFileCount: z.number().int().nonnegative(),
-  modifiedCount: z.number().int().nonnegative(),
-  addedCount: z.number().int().nonnegative(),
-  deletedCount: z.number().int().nonnegative(),
-  aheadCommitCount: z.number().int().nonnegative(),
-  behindCommitCount: z.number().int().nonnegative(),
-  worktreeHeadOid: gitHexOidSchema.nullable(),
-  baseHeadOid: gitHexOidSchema.nullable(),
-  mainCurrentBranch: z.string().min(1).max(SESSION_WORKTREE_BRANCH_LIMIT).nullable(),
-  mainDetachedCommit: z
-    .string()
-    .regex(/^[a-f0-9]{4,64}$/u)
-    .nullable(),
-  mainDirtyFileCount: z.number().int().nonnegative(),
-  authorConfigured: z.boolean(),
-  authorName: z.string().max(256).nullable(),
-  authorEmail: z.string().max(256).nullable(),
-  mergeState: worktreeDeliveryMergeStateSchema,
-  preMergeBaseOid: gitHexOidSchema.nullable(),
-  mergedCommitOid: gitHexOidSchema.nullable(),
-  mergedAt: z.string().datetime().nullable(),
-  canCommit: z.boolean(),
-  commitBlockReason: z.string().max(512).nullable(),
-  canSquashMerge: z.boolean(),
-  mergeBlockCode: worktreeDeliveryMergeBlockCodeSchema.nullable(),
-  mergeBlockReason: z.string().max(1024).nullable(),
-  conflictPaths: z
-    .array(z.string().min(1).max(SESSION_WORKTREE_PATH_LIMIT))
-    .max(WORKTREE_DELIVERY_CONFLICT_PATH_LIMIT),
-  canUndoMerge: z.boolean(),
-  undoBlockReason: z.string().max(512).nullable(),
-  defaultCommitMessage: z.string().max(512),
-})
+export const worktreeDeliveryStatusSchema = z
+  .strictObject({
+    sessionId: z.string().uuid(),
+    worktreeId: z.string().uuid(),
+    branchName: z.string().min(1).max(SESSION_WORKTREE_BRANCH_LIMIT),
+    baseRef: z.string().min(1).max(SESSION_WORKTREE_BRANCH_LIMIT),
+    worktreePath: z.string().min(1).max(SESSION_WORKTREE_PATH_LIMIT),
+    worktreeStatus: sessionWorktreeStatusSchema,
+    dirtyFileCount: z.number().int().nonnegative(),
+    modifiedCount: z.number().int().nonnegative(),
+    addedCount: z.number().int().nonnegative(),
+    deletedCount: z.number().int().nonnegative(),
+    aheadCommitCount: z.number().int().nonnegative(),
+    behindCommitCount: z.number().int().nonnegative(),
+    worktreeHeadOid: gitHexOidSchema.nullable(),
+    baseHeadOid: gitHexOidSchema.nullable(),
+    mainCurrentBranch: z.string().min(1).max(SESSION_WORKTREE_BRANCH_LIMIT).nullable(),
+    mainDetachedCommit: z
+      .string()
+      .regex(/^[a-f0-9]{4,64}$/u)
+      .nullable(),
+    mainDirtyFileCount: z.number().int().nonnegative(),
+    authorConfigured: z.boolean(),
+    authorName: z.string().max(256).nullable(),
+    authorEmail: z.string().max(256).nullable(),
+    mergeState: worktreeDeliveryMergeStateSchema,
+    preMergeBaseOid: gitHexOidSchema.nullable(),
+    mergedCommitOid: gitHexOidSchema.nullable(),
+    mergedAt: z.string().datetime().nullable(),
+    canCommit: z.boolean(),
+    commitBlockReason: z.string().max(512).nullable(),
+    canSquashMerge: z.boolean(),
+    mergeBlockCode: worktreeDeliveryMergeBlockCodeSchema.nullable(),
+    mergeBlockReason: z.string().max(1024).nullable(),
+    conflictPaths: z
+      .array(z.string().min(1).max(SESSION_WORKTREE_PATH_LIMIT))
+      .max(WORKTREE_DELIVERY_CONFLICT_PATH_LIMIT),
+    canUndoMerge: z.boolean(),
+    undoBlockReason: z.string().max(512).nullable(),
+    defaultCommitMessage: z.string().max(512),
+  })
+  .refine(
+    (status) =>
+      new TextEncoder().encode(JSON.stringify(status)).byteLength <= WORKTREE_DELIVERY_STATUS_BYTES,
+    'Worktree delivery status exceeds the byte limit.',
+  )
 export type WorktreeDeliveryStatus = z.infer<typeof worktreeDeliveryStatusSchema>
 
 export const worktreeCommitInputSchema = z.strictObject({

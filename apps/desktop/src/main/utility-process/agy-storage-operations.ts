@@ -294,6 +294,10 @@ export class AgyStorageOperations {
     }
   }
 
+  reopen(): void {
+    this.disposed = false
+  }
+
   async dispose(): Promise<void> {
     this.disposed = true
     const current = [...this.jobs.values()]

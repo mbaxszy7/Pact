@@ -592,8 +592,7 @@ export function collaborationReplacementProjection(
   }
 }
 
-export const LEGACY_0107_RECORDING_UNAVAILABLE_REASON =
-  'Recorded before upgrading to Git Checkpoints.'
+const LEGACY_0107_RECORDING_UNAVAILABLE_REASON = 'Recorded before upgrading to Git Checkpoints.'
 
 export const NON_GIT_RECORDING_UNAVAILABLE_REASON =
   'Checkpoints, Diff, and Undo require a Git repository. Initialize Git in this Project (and re-add it if needed) to enable them.'

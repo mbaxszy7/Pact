@@ -580,11 +580,125 @@ describe('SessionWorkspace 2-of-3 active pair settings', () => {
       reconcileSpy.mockRestore()
       saveSpy.mockRestore()
 
+      // Case C: stale permission expectedRevision responds synchronously before emit returns without reconciling,
+      // while a successful permission save waits for deferred reconciliation before responding.
+      const permReconcileCalls: string[] = []
+      let resolvePermReconcile: (() => void) | undefined
+      const permReconcileSpy = vi
+        .spyOn(Conversation.prototype, 'reconcileSessionSettingsChanged')
+        .mockImplementation(async (sessionId: string) => {
+          permReconcileCalls.push(sessionId)
+          await new Promise<void>((done) => {
+            resolvePermReconcile = done
+          })
+        })
+      const permSaveSpy = vi.spyOn(FreshSessionWorkspace.prototype, 'savePermission')
+
+      permSaveSpy.mockReturnValueOnce({
+        ok: false,
+        error: { code: 'CONFLICT', message: 'Stale revision.' },
+      })
+      const conflictPermReqId = randomUUID()
+      fakePort.emit('message', {
+        data: {
+          type: 'session-permission.save.request',
+          requestId: conflictPermReqId,
+          input: {
+            sessionId: targetSessionId,
+            agentId: 'claude',
+            mode: 'full',
+            expectedRevision: 1,
+            confirmedFullAccess: true,
+          },
+        },
+      })
+      const syncConflictReplies = posted.filter(
+        (m) => m.type === 'session-catalog.response' && m.requestId === conflictPermReqId,
+      )
+      expect(syncConflictReplies).toHaveLength(1)
+      expect(syncConflictReplies[0]).toMatchObject({
+        result: { ok: false, error: { code: 'CONFLICT' } },
+      })
+      expect(permReconcileCalls).toEqual([])
+
+      permSaveSpy.mockReturnValueOnce({
+        ok: true,
+        value: {
+          kind: 'change' as const,
+          revision: 3,
+          session: {
+            id: targetSessionId,
+            projectId: randomUUID(),
+            title: 'Saved Session',
+            titleSource: 'placeholder',
+            status: 'idle',
+            activity: { state: 'idle' },
+            hasUnread: false,
+            settingsRevision: 3,
+            settings: dummySettings,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          },
+        },
+      })
+      const okPermReqId = randomUUID()
+      fakePort.emit('message', {
+        data: {
+          type: 'session-permission.save.request',
+          requestId: okPermReqId,
+          input: {
+            sessionId: targetSessionId,
+            agentId: 'claude',
+            mode: 'full',
+            expectedRevision: 2,
+            confirmedFullAccess: true,
+          },
+        },
+      })
+      expect(
+        posted.find((m) => m.type === 'session-catalog.response' && m.requestId === okPermReqId),
+      ).toBeUndefined()
+      expect(permReconcileCalls).toEqual([targetSessionId])
+      resolvePermReconcile?.()
+      await vi.waitFor(() => {
+        expect(
+          posted.find((m) => m.type === 'session-catalog.response' && m.requestId === okPermReqId),
+        ).toMatchObject({
+          result: { ok: true },
+        })
+      })
+      permReconcileSpy.mockRestore()
+      permSaveSpy.mockRestore()
+
+      // Case D: terminal dispose rejection + retryable conversation unconfirmed_process converges
+      // before closing SQLite once, then still returns INTERNAL.
+      const { TerminalManager } = await import('../terminal/terminal-manager')
+      const { PactDatabase: FreshPactDatabase } = await import('@pact/persistence')
+      const closeSpy = vi.spyOn(FreshPactDatabase.prototype, 'close')
+      const termDisposeSpy = vi
+        .spyOn(TerminalManager.prototype, 'dispose')
+        .mockRejectedValueOnce(new Error('terminal dispose failed'))
+      let convAttempts = 0
+      const closedDuringConvDispose: number[] = []
+      const convDisposeSpy = vi
+        .spyOn(Conversation.prototype, 'dispose')
+        .mockImplementation(async () => {
+          convAttempts += 1
+          closedDuringConvDispose.push(closeSpy.mock.calls.length)
+          if (convAttempts === 1) {
+            throw Object.assign(new Error('child still exiting'), {
+              code: 'unconfirmed_process',
+              retryable: true,
+            })
+          }
+        })
+
       const shutdownReqId = randomUUID()
       fakePort.emit('message', {
         data: {
           type: 'runtime.shutdown.request',
           requestId: shutdownReqId,
+          flushDeadlineAt: Date.now() + 1_000,
         },
       })
       await vi.waitFor(() => {
@@ -592,8 +706,16 @@ describe('SessionWorkspace 2-of-3 active pair settings', () => {
           posted.find(
             (m) => m.type === 'runtime.shutdown.response' && m.requestId === shutdownReqId,
           ),
-        ).toBeDefined()
+        ).toMatchObject({
+          result: { ok: false, error: { code: 'INTERNAL' } },
+        })
       })
+      expect(convAttempts).toBe(2)
+      expect(closedDuringConvDispose).toEqual([0, 0])
+      expect(closeSpy).toHaveBeenCalledTimes(1)
+      convDisposeSpy.mockRestore()
+      termDisposeSpy.mockRestore()
+      closeSpy.mockRestore()
     } finally {
       process.argv = prevArgv
       Reflect.set(process, 'parentPort', prevParentPort)

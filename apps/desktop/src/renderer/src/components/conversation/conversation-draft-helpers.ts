@@ -17,7 +17,7 @@ import {
 
 import type { DraftImage } from './image-client'
 
-import { unwrapRpcResult } from '../../query-client'
+import { unwrapRpcResult } from '../../rpc-result'
 import {
   nativeInputRequests,
   type ActivityBodySource,
@@ -168,6 +168,7 @@ export const MAX_PENDING_SYNC_MAIN_SESSIONS = 32
 
 export interface PendingSyncMain {
   operationId: string
+  phase: 'preparing' | 'dispatched'
   content: string
   imageIds: string[]
   commentIds: string[]
@@ -175,6 +176,7 @@ export interface PendingSyncMain {
   userInformation?: import('@pact/contracts').UserInformationDeclaration | undefined
   expectedRevision: number
   expectedCommentsRevision: number
+  sourceDocument?: ConversationComposerDraft | undefined
   inputId?: string | undefined
   contentSha256?: string | undefined
   inputPreparation?: AbortController | undefined
@@ -182,11 +184,13 @@ export interface PendingSyncMain {
 
 export function sameSyncMainPayload(
   left: PendingSyncMain,
-  right: Omit<PendingSyncMain, 'operationId' | 'inputPreparation' | 'inputId' | 'contentSha256'>,
+  right: Omit<
+    PendingSyncMain,
+    'operationId' | 'phase' | 'inputPreparation' | 'inputId' | 'contentSha256' | 'sourceDocument'
+  >,
 ): boolean {
   return (
     left.content === right.content &&
-    left.expectedRevision === right.expectedRevision &&
     left.expectedCommentsRevision === right.expectedCommentsRevision &&
     left.imageIds.length === right.imageIds.length &&
     left.imageIds.every((id, index) => id === right.imageIds[index]) &&
@@ -203,13 +207,20 @@ export async function sha256Hex(value: string): Promise<string> {
 }
 
 export function releasePreparedInput(targetSessionId: string, targetInputId: string): void {
-  void window.pact
-    .writeConversationInput({
-      type: 'release',
-      sessionId: targetSessionId,
-      inputId: targetInputId,
-    })
-    .catch(() => undefined)
+  if (typeof window === 'undefined' || typeof window.pact?.writeConversationInput !== 'function') {
+    return
+  }
+  try {
+    void window.pact
+      .writeConversationInput({
+        type: 'release',
+        sessionId: targetSessionId,
+        inputId: targetInputId,
+      })
+      .catch(() => undefined)
+  } catch {
+    // Ignore teardown errors when the preload bridge is unavailable.
+  }
 }
 
 /** Uploads oversized conversation text via bounded UTF-16 chunks before submit/sync-back. */
@@ -239,18 +250,19 @@ export async function uploadLargeConversationInput(params: {
           abort()
           return
         }
+        if (
+          typeof window === 'undefined' ||
+          typeof window.pact?.writeConversationInput !== 'function'
+        ) {
+          controller.signal.removeEventListener('abort', abort)
+          reject(new Error(params.cancelErrorMessage))
+          return
+        }
         void window.pact.writeConversationInput(input).then(
           (reply) => {
             controller.signal.removeEventListener('abort', abort)
             if (controller.signal.aborted) {
-              if (reply.ok)
-                void window.pact
-                  .writeConversationInput({
-                    type: 'release',
-                    sessionId,
-                    inputId: reply.value.inputId,
-                  })
-                  .catch(() => undefined)
+              if (reply.ok) releasePreparedInput(sessionId, reply.value.inputId)
               return undefined
             }
             resolve(reply)
@@ -312,9 +324,7 @@ export async function uploadLargeConversationInput(params: {
   } catch (error) {
     if (preparedInputId) {
       params.onInputId?.(undefined)
-      void window.pact
-        .writeConversationInput({ type: 'release', sessionId, inputId: preparedInputId })
-        .catch(() => undefined)
+      releasePreparedInput(sessionId, preparedInputId)
     }
     throw error
   } finally {
@@ -326,6 +336,12 @@ export async function readActivityBody(
   sessionId: string,
   source: ActivityBodySource,
   isCurrent: () => boolean,
+  getConversation: (
+    input: import('@pact/contracts').ConversationGetInput,
+  ) => Promise<import('@pact/contracts').RpcResult<import('@pact/contracts').ConversationPage>> = (
+    input,
+  ) => window.pact.getConversation(input),
+  now: () => number = () => Date.now(),
 ): Promise<string> {
   if (source.bodyBytes > CONVERSATION_EXPAND_BYTES) {
     throw new Error('This work log entry is too large to expand here.')
@@ -333,13 +349,13 @@ export async function readActivityBody(
   const chunks = [source.preview]
   let offset = source.previewChars
   let loadedBytes = bodyTextEncoder.encode(source.preview).byteLength
-  const deadline = Date.now() + 30_000
+  const deadline = now() + 30_000
   for (let pageCount = 0; pageCount < 256; pageCount += 1) {
     if (!isCurrent()) throw new Error('Loading was cancelled.')
-    if (Date.now() > deadline) throw new Error('Loading took too long. Try again.')
+    if (now() > deadline) throw new Error('Loading took too long. Try again.')
     const page = unwrapRpcResult(
       // oxlint-disable-next-line eslint/no-await-in-loop -- The next offset comes from this bounded page.
-      await window.pact.getConversation({
+      await getConversation({
         scope: 'activity-body',
         sessionId,
         activityId: source.activityId,
@@ -376,19 +392,25 @@ export async function readSentComments(
   sessionId: string,
   messageIds: string[],
   isCurrent: () => boolean,
-): Promise<{ comments: AnchoredComment[]; hasMore: boolean }> {
+  getConversation: (
+    input: import('@pact/contracts').ConversationGetInput,
+  ) => Promise<import('@pact/contracts').RpcResult<import('@pact/contracts').ConversationPage>> = (
+    input,
+  ) => window.pact.getConversation(input),
+  now: () => number = () => Date.now(),
+): Promise<{ comments: AnchoredComment[]; hasMore: boolean; cancelled: boolean }> {
   const requested = new Set(messageIds)
   const comments: AnchoredComment[] = []
   const encoder = new TextEncoder()
-  const deadline = Date.now() + 10_000
+  const deadline = now() + 10_000
   let afterPosition: number | undefined
   let bytes = 0
   for (let pageCount = 0; pageCount <= MAX_SENT_COMMENT_PAGES; pageCount += 1) {
-    if (!isCurrent()) return { comments: [], hasMore: false }
-    if (Date.now() > deadline) throw new Error('Loading comments took too long. Try again.')
+    if (!isCurrent()) return { comments: [], hasMore: false, cancelled: true }
+    if (now() > deadline) throw new Error('Loading comments took too long. Try again.')
     const page = unwrapRpcResult(
       // oxlint-disable-next-line eslint/no-await-in-loop -- Every bounded page supplies the next cursor.
-      await window.pact.getConversation({
+      await getConversation({
         scope: 'comments',
         sessionId,
         messageIds,
@@ -398,7 +420,7 @@ export async function readSentComments(
     if (page.scope !== 'comments' || page.sessionId !== sessionId) {
       throw new Error('Couldn’t load comments for this session.')
     }
-    if (!isCurrent()) return { comments: [], hasMore: false }
+    if (!isCurrent()) return { comments: [], hasMore: false, cancelled: true }
     for (const comment of page.comments) {
       if (!comment.sentWithMessageId || !requested.has(comment.sentWithMessageId)) {
         throw new Error('Couldn’t match loaded comments to these messages.')
@@ -408,12 +430,13 @@ export async function readSentComments(
       }
       bytes += encoder.encode(JSON.stringify(comment)).byteLength
       if (comments.length >= MAX_SENT_COMMENTS || bytes > MAX_SENT_COMMENT_BYTES)
-        return { comments, hasMore: true }
+        return { comments, hasMore: true, cancelled: false }
       comments.push(comment)
       afterPosition = comment.position
     }
-    if (!page.hasMore) return { comments, hasMore: false }
-    if (pageCount === MAX_SENT_COMMENT_PAGES - 1) return { comments, hasMore: true }
+    if (!page.hasMore) return { comments, hasMore: false, cancelled: false }
+    if (pageCount === MAX_SENT_COMMENT_PAGES - 1)
+      return { comments, hasMore: true, cancelled: false }
     if (page.comments.length === 0) throw new Error('Couldn’t load the next page of comments.')
   }
   throw new Error('Too many comments to display at once.')
@@ -508,6 +531,7 @@ export interface NativeInputDraft {
 export function liveNativeDraft(
   interaction: ReturnType<typeof nativeInputRequests>[number],
   draft: NativeInputDraft,
+  now: number = Date.now(),
 ): boolean {
   return (
     interaction.request.operationId === draft.operationId &&
@@ -515,7 +539,7 @@ export function liveNativeDraft(
     interaction.bindingGeneration === draft.bindingGeneration &&
     interaction.executorId === draft.executorId &&
     Date.parse(interaction.request.createdAt) + NATIVE_PERMISSION_TIMEOUT_MS === draft.expiresAt &&
-    draft.expiresAt > Date.now()
+    draft.expiresAt > now
   )
 }
 
@@ -526,7 +550,7 @@ export interface ConversationComposerDraft {
   decisionAnswers?: DecisionAnswerDraft | undefined
   text: string
   images?: DraftImage[] | undefined
-  revision?: number
+  revision?: number | undefined
   returnedInputOperationId?: string | undefined
   queueReturnOperationId?: string | undefined
   skills?: SkillSelection[] | undefined

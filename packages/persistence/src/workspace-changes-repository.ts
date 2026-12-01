@@ -82,14 +82,14 @@ export interface WorkspaceRestoreOpRecord {
 
 type WorkspaceChangesQueryDb = Pick<PactDrizzleDatabase, 'select'>
 
-export interface WorkspaceFileSummaryStats {
+interface WorkspaceFileSummaryStats {
   visibleCount: number
   undoableCount: number
   notUndoneVisibleCount: number
   incompleteCounts: boolean
 }
 
-export function aggregateWorkspaceFileStats(
+function aggregateWorkspaceFileStats(
   database: WorkspaceChangesQueryDb,
   changeSetId: string,
 ): WorkspaceFileSummaryStats {
@@ -111,7 +111,7 @@ export function aggregateWorkspaceFileStats(
   }
 }
 
-export function firstUnavailableFileReason(
+function firstUnavailableFileReason(
   database: WorkspaceChangesQueryDb,
   changeSetId: string,
 ): string | null {
@@ -213,7 +213,7 @@ export function matchesPhysicalRoot(
   return storedDevice === expectedDevice && storedInode === expectedInode
 }
 
-export function sliceWorkspaceFilePage(
+function sliceWorkspaceFilePage(
   candidates: readonly WorkspaceFileChange[],
   hasRowsBeyond: boolean,
   buildEnvelope: (files: WorkspaceFileChange[], nextPath: string | null) => unknown,

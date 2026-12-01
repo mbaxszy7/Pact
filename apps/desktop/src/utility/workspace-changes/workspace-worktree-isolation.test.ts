@@ -9,7 +9,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { DefaultSessionSettings as DefaultSessionSettingsValue } from '@pact/contracts'
 
-import { PactDatabase, sessions } from '@pact/persistence'
+import { PactDatabase } from '@pact/persistence'
+import { sessions } from '@pact/persistence/schema'
 
 import type { DefaultSessionSettings } from '../default-session-settings/default-session-settings'
 

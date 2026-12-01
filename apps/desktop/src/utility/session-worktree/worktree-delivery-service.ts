@@ -2,7 +2,11 @@ import { randomUUID } from 'node:crypto'
 import { realpath } from 'node:fs/promises'
 
 import {
+  SESSION_WORKTREE_BRANCH_LIMIT,
   SESSION_WORKTREE_OPERATION_TIMEOUT_MS,
+  SESSION_WORKTREE_PATH_LIMIT,
+  WORKTREE_DELIVERY_CONFLICT_PATH_LIMIT,
+  WORKTREE_DELIVERY_STATUS_BYTES,
   worktreeCommitInputSchema,
   worktreeCommitResultSchema,
   worktreeDeliveryInspectInputSchema,
@@ -33,7 +37,7 @@ import {
 
 import { clearRawBlobCache, verifyGitWorktreeRoot } from '../workspace-changes/git-checkpoint-store'
 import { GitLockPool } from '../workspace-changes/git-lock-pool'
-import { workspaceGitBuffer } from '../workspace-changes/workspace-git'
+import { workspaceGitBuffer, WorkspaceGitTimeoutError } from '../workspace-changes/workspace-git'
 import { SessionWorktreeError, type SessionWorktreeManager } from './session-worktree-manager'
 import {
   applySafeMainCheckoutTransition,
@@ -62,6 +66,7 @@ import {
   supportsMergeTreeMergeBase,
   supportsModernMergeTree,
   toAppError,
+  truncateContractText,
   type GitVersionInfo,
   type ResolvedGitAuthor,
 } from './worktree-delivery-git'
@@ -93,6 +98,8 @@ interface LockedTargetIdentity {
 
 interface InspectedDeliveryContext {
   status: WorktreeDeliveryStatus
+  rawWorktreeBranch: string
+  rawBaseRef: string
   mainRoot: string
   mainGitDir: string
   worktreeRoot: string
@@ -377,7 +384,7 @@ export class WorktreeDeliveryService {
 
     const wtExists = wt.status === 'active' && (await isDirectory(wt.canonicalPath))
     if (!wtExists) {
-      const status = worktreeDeliveryStatusSchema.parse({
+      const status = buildBoundedWorktreeDeliveryStatus({
         sessionId: ctx.rootSessionId,
         worktreeId: wt.id,
         branchName: wt.branchName,
@@ -414,6 +421,8 @@ export class WorktreeDeliveryService {
       })
       return {
         status,
+        rawWorktreeBranch: wt.branchName,
+        rawBaseRef: wt.baseRef,
         mainRoot,
         mainGitDir: mainVerified.gitDir,
         worktreeRoot: wt.canonicalPath,
@@ -635,7 +644,7 @@ export class WorktreeDeliveryService {
         'Submodule contains uncommitted changes. Commit or discard them inside the submodule in Terminal first.'
     } else if (requiredFilterName) {
       canCommit = false
-      commitBlockReason = `Changed files require Git filter “${requiredFilterName}” (such as Git LFS or git-crypt). Commit them in Terminal so configured filters can run.`
+      commitBlockReason = `Changed files require Git filter “${truncateContractText(requiredFilterName, 128)}” (such as Git LFS or git-crypt). Commit them in Terminal so configured filters can run.`
     } else if (!commitAuthor) {
       canCommit = false
       commitBlockReason = 'Configure Git user.name and user.email before committing.'
@@ -771,11 +780,13 @@ export class WorktreeDeliveryService {
     }
 
     const effectiveAuthor = wtStatus.total > 0 ? commitAuthor : (mergeAuthor ?? commitAuthor)
-    const status = worktreeDeliveryStatusSchema.parse({
+    const rawWorktreeBranch = wtHeadInfo.branch ?? wt.branchName
+    const rawBaseRef = wt.baseRef
+    const status = buildBoundedWorktreeDeliveryStatus({
       sessionId: ctx.rootSessionId,
       worktreeId: wt.id,
-      branchName: wtHeadInfo.branch ?? wt.branchName,
-      baseRef: wt.baseRef,
+      branchName: rawWorktreeBranch,
+      baseRef: rawBaseRef,
       worktreePath: worktreeRoot,
       worktreeStatus: wt.status,
       dirtyFileCount: wtStatus.total,
@@ -809,6 +820,8 @@ export class WorktreeDeliveryService {
 
     return {
       status,
+      rawWorktreeBranch,
+      rawBaseRef,
       mainRoot,
       mainGitDir: mainVerified.gitDir,
       worktreeRoot,
@@ -858,7 +871,10 @@ export class WorktreeDeliveryService {
       const input = worktreeDeliveryInspectInputSchema.parse(rawInput)
       const controller = new AbortController()
       this.readControllers.add(controller)
-      const timer = setTimeout(() => controller.abort(), SESSION_WORKTREE_OPERATION_TIMEOUT_MS)
+      const timer = setTimeout(
+        () => controller.abort(new WorkspaceGitTimeoutError()),
+        SESSION_WORKTREE_OPERATION_TIMEOUT_MS,
+      )
       try {
         const inspected = await this.inspectDeliveryUnlocked(input.sessionId, controller.signal)
         return { ok: true, value: inspected.status }
@@ -879,7 +895,10 @@ export class WorktreeDeliveryService {
       this.assertWriteAdmitted(ctx.rootSessionId)
 
       const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), SESSION_WORKTREE_OPERATION_TIMEOUT_MS)
+      const timer = setTimeout(
+        () => controller.abort(new WorkspaceGitTimeoutError()),
+        SESSION_WORKTREE_OPERATION_TIMEOUT_MS,
+      )
       const writeHandle = this.beginWriteRegistration({
         rootSessionId: ctx.rootSessionId,
         projectId: ctx.projectId,
@@ -929,7 +948,7 @@ export class WorktreeDeliveryService {
               worktreeRoot: inspected.worktreeRoot,
               worktreeGitDir: inspected.worktreeGitDir,
               gitCommonDir: inspected.gitCommonDir,
-              branchName: inspected.status.branchName,
+              branchName: inspected.rawWorktreeBranch,
               headOid: inspected.status.worktreeHeadOid,
               message: input.message,
               author: inspected.commitAuthor,
@@ -987,7 +1006,10 @@ export class WorktreeDeliveryService {
       this.assertWriteAdmitted(ctx.rootSessionId)
 
       const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), SESSION_WORKTREE_OPERATION_TIMEOUT_MS)
+      const timer = setTimeout(
+        () => controller.abort(new WorkspaceGitTimeoutError()),
+        SESSION_WORKTREE_OPERATION_TIMEOUT_MS,
+      )
       const writeHandle = this.beginWriteRegistration({
         rootSessionId: ctx.rootSessionId,
         projectId: ctx.projectId,
@@ -1143,7 +1165,7 @@ export class WorktreeDeliveryService {
                 const previousMerge = buildMergeReceipt(inspected.worktreeRecord)
                 await applySafeMainCheckoutTransition({
                   mainRoot: inspected.mainRoot,
-                  baseRef: inspected.status.baseRef,
+                  baseRef: inspected.rawBaseRef,
                   oldOid: preMergeBaseOid,
                   newOid: mergedCommitOid,
                   driverDisableArgs: inspected.mainDriverDisableArgs,
@@ -1152,8 +1174,8 @@ export class WorktreeDeliveryService {
                     this.options.worktrees.setPendingDelivery(inspected.worktreeRecord.id, {
                       operationId,
                       kind: 'squash',
-                      targetRef: `refs/heads/${inspected.status.baseRef}`,
-                      baseRef: inspected.status.baseRef,
+                      targetRef: `refs/heads/${inspected.rawBaseRef}`,
+                      baseRef: inspected.rawBaseRef,
                       oldOid: preMergeBaseOid,
                       newOid: mergedCommitOid,
                       mainRoot: inspected.mainRoot,
@@ -1234,7 +1256,10 @@ export class WorktreeDeliveryService {
       this.assertWriteAdmitted(ctx.rootSessionId)
 
       const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), SESSION_WORKTREE_OPERATION_TIMEOUT_MS)
+      const timer = setTimeout(
+        () => controller.abort(new WorkspaceGitTimeoutError()),
+        SESSION_WORKTREE_OPERATION_TIMEOUT_MS,
+      )
       const writeHandle = this.beginWriteRegistration({
         rootSessionId: ctx.rootSessionId,
         projectId: ctx.projectId,
@@ -1294,7 +1319,7 @@ export class WorktreeDeliveryService {
                 const priorDeliveredReceipt = inspected.worktreeRecord.previousMerge
                 await applySafeMainCheckoutTransition({
                   mainRoot: inspected.mainRoot,
-                  baseRef: inspected.status.baseRef,
+                  baseRef: inspected.rawBaseRef,
                   oldOid: mergedCommitOid,
                   newOid: preMergeBaseOid,
                   driverDisableArgs: inspected.mainDriverDisableArgs,
@@ -1303,8 +1328,8 @@ export class WorktreeDeliveryService {
                     this.options.worktrees.setPendingDelivery(inspected.worktreeRecord.id, {
                       operationId,
                       kind: 'undo',
-                      targetRef: `refs/heads/${inspected.status.baseRef}`,
-                      baseRef: inspected.status.baseRef,
+                      targetRef: `refs/heads/${inspected.rawBaseRef}`,
+                      baseRef: inspected.rawBaseRef,
                       oldOid: mergedCommitOid,
                       newOid: preMergeBaseOid,
                       mainRoot: inspected.mainRoot,
@@ -1366,4 +1391,40 @@ export class WorktreeDeliveryService {
       return { ok: false, error: toAppError(error, 'Could not undo squash merge.') }
     }
   }
+}
+
+export function buildBoundedWorktreeDeliveryStatus(
+  input: WorktreeDeliveryStatus,
+): WorktreeDeliveryStatus {
+  const clampedMainBranch =
+    input.mainCurrentBranch === null
+      ? null
+      : truncateContractText(input.mainCurrentBranch, SESSION_WORKTREE_BRANCH_LIMIT) || null
+  const candidate: WorktreeDeliveryStatus = {
+    ...input,
+    branchName: truncateContractText(input.branchName, SESSION_WORKTREE_BRANCH_LIMIT) || 'HEAD',
+    baseRef: truncateContractText(input.baseRef, SESSION_WORKTREE_BRANCH_LIMIT) || 'HEAD',
+    worktreePath: truncateContractText(input.worktreePath, SESSION_WORKTREE_PATH_LIMIT) || '/',
+    mainCurrentBranch: clampedMainBranch,
+    authorName: input.authorName === null ? null : truncateContractText(input.authorName, 256),
+    authorEmail: input.authorEmail === null ? null : truncateContractText(input.authorEmail, 256),
+    commitBlockReason:
+      input.commitBlockReason === null ? null : truncateContractText(input.commitBlockReason, 512),
+    mergeBlockReason:
+      input.mergeBlockReason === null ? null : truncateContractText(input.mergeBlockReason, 1024),
+    undoBlockReason:
+      input.undoBlockReason === null ? null : truncateContractText(input.undoBlockReason, 512),
+    defaultCommitMessage: truncateContractText(input.defaultCommitMessage, 512),
+    conflictPaths: input.conflictPaths
+      .slice(0, WORKTREE_DELIVERY_CONFLICT_PATH_LIMIT)
+      .map((item) => truncateContractText(item, SESSION_WORKTREE_PATH_LIMIT))
+      .filter((item) => item.length > 0),
+  }
+  while (
+    candidate.conflictPaths.length > 0 &&
+    Buffer.byteLength(JSON.stringify(candidate), 'utf8') > WORKTREE_DELIVERY_STATUS_BYTES
+  ) {
+    candidate.conflictPaths.pop()
+  }
+  return worktreeDeliveryStatusSchema.parse(candidate)
 }

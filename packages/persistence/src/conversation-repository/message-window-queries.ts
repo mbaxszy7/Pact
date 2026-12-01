@@ -1515,19 +1515,30 @@ export function createPatch(
     return conversationPatchSchema.parse(patch)
   }
 
-  return conversationPatchSchema.parse({
+  let receivedInputIds = patch.receivedInputIds
+  if (!receivedInputIds?.length) {
+    for (let i = patch.messages.length - 1; i >= 0; i -= 1) {
+      const change = patch.messages[i]
+      if (change?.message.role === 'user') {
+        receivedInputIds = [change.message.id]
+        break
+      }
+    }
+  }
+
+  const bounded: ConversationPatch = {
     version: 'conversation-patch-v1',
     ...(patch.runContexts ? { runContexts: patch.runContexts } : {}),
     sessionId,
     observation,
     session: patch.session,
     queue: patch.queue,
-    ...(patch.receivedInputIds ? { receivedInputIds: patch.receivedInputIds } : {}),
+    ...(receivedInputIds ? { receivedInputIds } : {}),
     ...(patch.queuedInputIds ? { queuedInputIds: patch.queuedInputIds } : {}),
     messages: [],
     runs: patch.runs.slice(0, 4).map((run) => {
-      const { failureMessage: _failureMessage, ...bounded } = run
-      return bounded
+      const { failureMessage: _failureMessage, speedDetail: _speedDetail, ...rest } = run
+      return rest
     }),
     ...(patch.latestRunId ? { latestRunId: patch.latestRunId } : {}),
     activities: [],
@@ -1543,6 +1554,7 @@ export function createPatch(
             revision: patch.comments.revision,
             upserts: [],
             removedIds: [],
+            ...(patch.comments.sent ? { sent: patch.comments.sent } : {}),
           },
         }
       : {}),
@@ -1557,7 +1569,58 @@ export function createPatch(
         ]),
       ].slice(0, 4),
     },
-  })
+  }
+
+  const fits = (): boolean =>
+    Buffer.byteLength(JSON.stringify(bounded), 'utf8') <= CONVERSATION_PATCH_BYTES
+
+  if (!fits() && bounded.runs.length > 0) {
+    bounded.runs = bounded.runs.map((run) => {
+      const { workspaceChanges: _workspaceChanges, ...rest } = run
+      return rest
+    })
+    bounded.resync!.messages = true
+  }
+  if (!fits() && bounded.runs.length > 0) {
+    const trimmedRuns: ConversationPatch['runs'] = []
+    for (const run of bounded.runs) {
+      const next = { ...run }
+      if (next.nativeSessionId && next.nativeSessionId.length > 256) delete next.nativeSessionId
+      if (next.nativeTurnId && next.nativeTurnId.length > 256) delete next.nativeTurnId
+      trimmedRuns.push(next)
+    }
+    bounded.runs = trimmedRuns
+    bounded.resync!.messages = true
+  }
+
+  const sheddableKeys = [
+    'runContexts',
+    'comments',
+    'queue',
+    'rebuildInputRecovery',
+    'forkOperation',
+    'rebuildOperations',
+    'nativeContexts',
+  ] as const
+  for (const key of sheddableKeys) {
+    if (fits()) break
+    const value = bounded[key]
+    if (value === undefined || value === null || (Array.isArray(value) && value.length === 0)) {
+      continue
+    }
+    delete bounded[key]
+    bounded.resync!.messages = true
+    if (key === 'comments') bounded.resync!.drafts = true
+  }
+  if (!fits() && bounded.runs.length > 1) {
+    bounded.runs = bounded.runs.slice(-1)
+    bounded.resync!.messages = true
+  }
+  if (!fits() && bounded.runs.length > 0) {
+    bounded.runs = []
+    bounded.resync!.messages = true
+  }
+  return conversationPatchSchema.parse(bounded)
 }
 
 export function diagnostics(repo: ConversationRepositoryHost): {

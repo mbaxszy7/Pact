@@ -58,6 +58,7 @@ export interface SideChatFlow {
   sideChats: ReturnType<typeof useSideChats>
   conversation: ConversationFlow
   sideChatVisible: boolean
+  subscribedSideChatId: string | undefined
   sideChatNavigationToken: number
   collaborationTask: CollaborationTask | null | undefined
   mainTargetAgentId: RuntimeAgentId | undefined
@@ -94,7 +95,7 @@ export function useSideChatFlow({
   sideChatsListVisible,
   mainConversation,
   sessionSettingsOpen,
-  waitForInterest,
+  ensureSessionInterest,
   sideChatsOpen,
   setSideChatsOpen,
   activeSideChatId,
@@ -119,7 +120,7 @@ export function useSideChatFlow({
   sideChatsListVisible: boolean
   mainConversation: ConversationFlow
   sessionSettingsOpen: boolean
-  waitForInterest: () => Promise<boolean>
+  ensureSessionInterest: (sessionId?: string) => Promise<boolean>
   sideChatsOpen: boolean
   setSideChatsOpen: React.Dispatch<React.SetStateAction<boolean>>
   activeSideChatId: string | undefined
@@ -188,10 +189,14 @@ export function useSideChatFlow({
     listOpen: sideChatsListVisible,
   })
 
-  const sideChatConversationId =
-    activeSideChatId ?? (previewActive ? previewBackToSideChatId : undefined)
+  const sideChatConversationId = sideChatVisible
+    ? activeSideChatId
+    : previewActive
+      ? previewBackToSideChatId
+      : activeSideChatId
   const cachedSideChatForConversation = sideChatConversationId
-    ? sideChatSessionsById[sideChatConversationId]
+    ? (sideChatSessionsById[sideChatConversationId] ??
+      sideChats.items.find((item) => item.id === sideChatConversationId))
     : undefined
   const sideChatParentMismatch = Boolean(
     cachedSideChatForConversation &&
@@ -213,7 +218,7 @@ export function useSideChatFlow({
     showToast,
     {
       disableAutoInterest: true,
-      waitForInterest,
+      ensureSessionInterest,
       projectionActive: effectivePreviewActive,
       onSessionRead: (session) => {
         setSideChatSessionsById((current) => {
@@ -446,7 +451,8 @@ export function useSideChatFlow({
 
   const maybeDiscardEmptySideChat = (sideChatId: string): boolean => {
     if (!isUntouchedEmptySideChat(sideChatId)) return false
-    latestStateRef.current.sideChats.removeSideChat(sideChatId)
+    const parentId = mainParentSessionId
+    latestStateRef.current.sideChats.removeSideChat(sideChatId, { deferRefill: true })
     setSideChatSessionsById((current) => {
       if (!(sideChatId in current)) return current
       const next = { ...current }
@@ -456,13 +462,15 @@ export function useSideChatFlow({
     void window.pact
       .discardEmptySideChat({ sideChatId })
       .then((result) => {
-        if (!result.ok || !result.value.discarded) {
-          latestStateRef.current.sideChats.refresh()
-        }
+        latestStateRef.current.sideChats.settleRemovedSideChat(
+          parentId,
+          sideChatId,
+          result.ok && result.value.discarded,
+        )
         return undefined
       })
       .catch(() => {
-        latestStateRef.current.sideChats.refresh()
+        latestStateRef.current.sideChats.settleRemovedSideChat(parentId, sideChatId, false)
       })
     return true
   }
@@ -935,6 +943,8 @@ export function useSideChatFlow({
     sideChats,
     conversation: sideChatConversation,
     sideChatVisible: effectiveSideChatVisible,
+    subscribedSideChatId:
+      effectiveSideChatVisible || effectivePreviewActive ? sideChatConversationId : undefined,
     sideChatNavigationToken,
     collaborationTask: mainCollaborationQuery.data,
     mainTargetAgentId,

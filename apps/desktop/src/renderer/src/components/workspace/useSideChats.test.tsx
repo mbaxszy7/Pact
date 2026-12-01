@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
+import { StrictMode, createElement, type ReactNode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type {
@@ -8,16 +9,21 @@ import type {
   DesktopBridge,
   ListSideChatsInput,
   ListSideChatsPage,
+  RpcResult,
   SideChatSummary,
 } from '@pact/contracts'
 
 import { SIDE_CHAT_LIST_PAGE_ITEMS, SIDE_CHAT_LIST_RESIDENT_ITEMS } from '@pact/contracts'
 
-import { useSideChats } from './useSideChats'
+import { useActiveSessionInterest, useSideChats } from './useSideChats'
 
 const parentSessionId = '10000000-0000-4000-8000-000000000001'
 const projectId = '20000000-0000-4000-8000-000000000001'
 const baseMs = Date.parse('2026-11-19T05:00:00.000Z')
+
+function strictModeWrapper({ children }: { children: ReactNode }) {
+  return createElement(StrictMode, null, children)
+}
 
 function makeSummary(index: number, overrides: Partial<SideChatSummary> = {}): SideChatSummary {
   const iso = new Date(baseMs + index * 1_000).toISOString()
@@ -449,5 +455,320 @@ describe('useSideChats', () => {
     })
     expect(result.current.items[0]?.previewText).toBe(`${'b'.repeat(238)}😀`)
     expect(result.current.items[0]?.previewText?.length).toBe(240)
+  })
+
+  it('preserves queued pagination when background refresh_counts arrives and never wedges loadingMoreOlder', async () => {
+    const allItems = Array.from({ length: 12 }, (_, idx) => makeSummary(idx + 1))
+    const sorted = sortSideChats(allItems)
+    const gates: Array<ReturnType<typeof Promise.withResolvers<ListSideChatsPage>>> = []
+    let presenceListener: (() => void) | undefined
+
+    const listSideChats = vi.fn<DesktopBridge['listSideChats']>(
+      async (input: ListSideChatsInput) => {
+        if (!input.cursor && gates.length >= 1) {
+          const gate = Promise.withResolvers<ListSideChatsPage>()
+          gates.push(gate)
+          return { ok: true as const, value: await gate.promise }
+        }
+        const startIndex = input.cursor
+          ? sorted.findIndex((item) => item.id === input.cursor?.id) + 1
+          : 0
+        const pageItems = sorted.slice(startIndex, startIndex + SIDE_CHAT_LIST_PAGE_ITEMS)
+        const hasMoreOlder = startIndex + pageItems.length < sorted.length
+        const page: ListSideChatsPage = {
+          parentSessionId,
+          items: pageItems,
+          nextCursor: hasMoreOlder
+            ? { createdAt: pageItems.at(-1)!.createdAt, id: pageItems.at(-1)!.id }
+            : null,
+          prevCursor:
+            startIndex > 0 ? { createdAt: pageItems[0]!.createdAt, id: pageItems[0]!.id } : null,
+          hasMoreOlder,
+          hasMoreNewer: startIndex > 0,
+          activeCount: 1,
+          attentionCount: 0,
+          unreadCount: 0,
+        }
+        if (!input.cursor && gates.length === 0) {
+          // Initial load resolves synchronously; mark first gate slot used so refresh_counts pauses.
+          gates.push(Promise.withResolvers<ListSideChatsPage>())
+        }
+        return { ok: true as const, value: page }
+      },
+    )
+
+    const mockPact = {
+      listSideChats,
+      onConversationChanged: () => () => undefined,
+      onNativePresenceChanged: (listener: () => void) => {
+        presenceListener = listener
+        return () => {
+          presenceListener = undefined
+        }
+      },
+    }
+    Object.defineProperty(window, 'pact', {
+      value: mockPact,
+      configurable: true,
+    })
+
+    const { result } = renderHook(() => useSideChats({ parentSessionId, listOpen: true }))
+    await waitFor(() => expect(result.current.initialized).toBe(true))
+    expect(result.current.items).toHaveLength(SIDE_CHAT_LIST_PAGE_ITEMS)
+    expect(result.current.hasMoreOlder).toBe(true)
+
+    // 1) Start an in-flight background refresh_counts.
+    act(() => {
+      result.current.refresh()
+    })
+    await waitFor(() => expect(gates.length).toBe(2))
+
+    // 2) While refresh_counts is in flight, user scrolls to trigger loadOlder() -> queued!
+    act(() => {
+      result.current.loadOlder()
+    })
+    expect(result.current.loadingMoreOlder).toBe(true)
+
+    // 3) Another background refresh_counts arrives immediately -> must NOT overwrite queued 'older'!
+    act(() => {
+      result.current.refresh()
+      presenceListener?.()
+    })
+
+    // 4) Resolve the in-flight refresh_counts -> queued 'older' runs next and loads items 6..10.
+    const firstPageItems = sorted.slice(0, SIDE_CHAT_LIST_PAGE_ITEMS)
+    act(() => {
+      gates[1]!.resolve({
+        parentSessionId,
+        items: firstPageItems,
+        nextCursor: { createdAt: firstPageItems.at(-1)!.createdAt, id: firstPageItems.at(-1)!.id },
+        prevCursor: null,
+        hasMoreOlder: true,
+        hasMoreNewer: false,
+        activeCount: 2,
+        attentionCount: 0,
+        unreadCount: 0,
+      })
+    })
+
+    await waitFor(() => expect(result.current.items).toHaveLength(SIDE_CHAT_LIST_PAGE_ITEMS * 2))
+    expect(result.current.loadingMoreOlder).toBe(false)
+    expect(result.current.activeCount).toBe(1)
+  })
+
+  it('does not emit spurious null conversation interest under React StrictMode double-mount', async () => {
+    const setConversationInterest = vi.fn<DesktopBridge['setConversationInterest']>(async () => ({
+      ok: true as const,
+      value: { ready: true as const },
+    }))
+    Object.defineProperty(window, 'pact', {
+      value: {
+        setConversationInterest,
+      },
+      configurable: true,
+    })
+
+    const { unmount } = renderHook(() => useActiveSessionInterest([parentSessionId], true, 0), {
+      wrapper: strictModeWrapper,
+    })
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    // StrictMode mount -> simulated unmount -> remount must NOT publish null interest.
+    expect(setConversationInterest).not.toHaveBeenCalledWith(null, expect.any(Number))
+    expect(setConversationInterest).toHaveBeenCalledTimes(1)
+    expect(setConversationInterest).toHaveBeenCalledWith(parentSessionId, 1)
+
+    // Real unmount clears interest via microtask.
+    unmount()
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(setConversationInterest).toHaveBeenCalledWith(null, expect.any(Number))
+  })
+
+  it('recomputes fresh edge cursor when refresh_counts shifts window ahead of queued loadOlder and resets loading flags on retryInitial', async () => {
+    const items11 = Array.from({ length: 11 }, (_, idx) => makeSummary(idx + 1))
+    const initialDataset = sortSideChats(items11.slice(0, 10)) // items 10..1
+    const shiftedDataset = sortSideChats(items11) // items 11..1
+    let currentDataset = initialDataset
+    const refreshGate = Promise.withResolvers<ListSideChatsPage>()
+    let refreshPaused = false
+    const seenCursors: Array<string | undefined> = []
+
+    const listSideChats = vi.fn<DesktopBridge['listSideChats']>(
+      async (input: ListSideChatsInput) => {
+        seenCursors.push(input.cursor?.id)
+        if (!input.cursor && refreshPaused) {
+          refreshPaused = false
+          return { ok: true as const, value: await refreshGate.promise }
+        }
+        const startIndex = input.cursor
+          ? currentDataset.findIndex((item) => item.id === input.cursor?.id) + 1
+          : 0
+        const pageItems = currentDataset.slice(startIndex, startIndex + SIDE_CHAT_LIST_PAGE_ITEMS)
+        const hasMoreOlder = startIndex + pageItems.length < currentDataset.length
+        return {
+          ok: true as const,
+          value: {
+            parentSessionId,
+            items: pageItems,
+            nextCursor: hasMoreOlder
+              ? { createdAt: pageItems.at(-1)!.createdAt, id: pageItems.at(-1)!.id }
+              : null,
+            prevCursor:
+              startIndex > 0 ? { createdAt: pageItems[0]!.createdAt, id: pageItems[0]!.id } : null,
+            hasMoreOlder,
+            hasMoreNewer: startIndex > 0,
+            activeCount: currentDataset.length,
+            attentionCount: 0,
+            unreadCount: 0,
+          },
+        }
+      },
+    )
+
+    Object.defineProperty(window, 'pact', {
+      value: {
+        listSideChats,
+        onConversationChanged: () => () => undefined,
+        onNativePresenceChanged: () => () => undefined,
+      },
+      configurable: true,
+    })
+
+    const { result } = renderHook(() => useSideChats({ parentSessionId, listOpen: true }))
+    await waitFor(() => expect(result.current.initialized).toBe(true))
+    // Initial window is items 10..6.
+    expect(result.current.items.map((item) => item.title)).toEqual([
+      'Side chat 10',
+      'Side chat 9',
+      'Side chat 8',
+      'Side chat 7',
+      'Side chat 6',
+    ])
+
+    // Start in-flight refresh_counts, then queue loadOlder() while item 11 arrives on server.
+    refreshPaused = true
+    currentDataset = shiftedDataset
+    act(() => {
+      result.current.refresh()
+    })
+    act(() => {
+      result.current.loadOlder()
+    })
+    expect(result.current.loadingMoreOlder).toBe(true)
+
+    const shiftedHead = shiftedDataset.slice(0, SIDE_CHAT_LIST_PAGE_ITEMS) // 11..7
+    act(() => {
+      refreshGate.resolve({
+        parentSessionId,
+        items: shiftedHead,
+        nextCursor: { createdAt: shiftedHead.at(-1)!.createdAt, id: shiftedHead.at(-1)!.id },
+        prevCursor: null,
+        hasMoreOlder: true,
+        hasMoreNewer: false,
+        activeCount: shiftedDataset.length,
+        attentionCount: 0,
+        unreadCount: 0,
+      })
+    })
+
+    // Queued loadOlder must use fresh cursor(item 7) so item 6 is NEVER skipped.
+    await waitFor(() => expect(result.current.items).toHaveLength(SIDE_CHAT_LIST_PAGE_ITEMS * 2))
+    expect(result.current.items.map((item) => item.title)).toEqual([
+      'Side chat 11',
+      'Side chat 10',
+      'Side chat 9',
+      'Side chat 8',
+      'Side chat 7',
+      'Side chat 6',
+      'Side chat 5',
+      'Side chat 4',
+      'Side chat 3',
+      'Side chat 2',
+    ])
+    expect(seenCursors.at(-1)).toBe(shiftedHead.at(-1)!.id)
+
+    // retryInitial clears any stale loadingMoreOlder / loadingMoreNewer flag immediately.
+    act(() => {
+      result.current.retryInitial()
+    })
+    expect(result.current.loadingMoreOlder).toBe(false)
+    expect(result.current.loadingMoreNewer).toBe(false)
+    await waitFor(() => expect(result.current.loadingInitial).toBe(false))
+  })
+
+  it('does not resurrect subscription when useActiveSessionInterest unmounts while ensureSessionInterest awaits IPC', async () => {
+    const firstGate = Promise.withResolvers<RpcResult<{ ready: true }>>()
+    const calls: Array<{ target: string | readonly string[] | null; generation: number }> = []
+    const setConversationInterest = vi.fn<DesktopBridge['setConversationInterest']>(
+      async (target, generation) => {
+        calls.push({ target, generation: generation ?? 0 })
+        if (calls.length === 1) return firstGate.promise
+        return { ok: true as const, value: { ready: true as const } }
+      },
+    )
+    Object.defineProperty(window, 'pact', {
+      value: { setConversationInterest },
+      configurable: true,
+    })
+
+    const { result, unmount } = renderHook(() =>
+      useActiveSessionInterest([parentSessionId], true, 0),
+    )
+    const pendingEnsure = result.current.ensureSessionInterest(parentSessionId)
+
+    // Unmount and let unmount microtask publish null interest before first IPC resolves.
+    unmount()
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(calls.at(-1)?.target).toBeNull()
+
+    // Resolving the first IPC with failure must NOT trigger a retry publish after unmount.
+    firstGate.resolve({ ok: false, error: { code: 'TIMEOUT', message: 'Timed out' } })
+    expect(await pendingEnsure).toBe(false)
+    expect(calls.at(-1)?.target).toBeNull()
+    expect(calls.filter((call) => call.target !== null)).toHaveLength(1)
+  })
+
+  it('suppresses optimistically discarded side chat across in-flight reads until settleRemovedSideChat commits', async () => {
+    const allItems = Array.from({ length: 7 }, (_, idx) => makeSummary(idx + 1))
+    const bridge = makeDatasetBridge(allItems)
+    const { result } = renderHook(() => useSideChats({ parentSessionId, listOpen: true }))
+    await waitFor(() => expect(result.current.initialized).toBe(true))
+
+    const doomed = result.current.items[0]!
+    const callsBeforeRemove = bridge.listSideChats.mock.calls.length
+
+    // Defer refill: removes immediately without issuing a premature refresh before SQLite commits.
+    act(() => {
+      result.current.removeSideChat(doomed.id, { deferRefill: true })
+    })
+    expect(result.current.items.some((item) => item.id === doomed.id)).toBe(false)
+    expect(bridge.listSideChats.mock.calls.length).toBe(callsBeforeRemove)
+
+    // Even if a background refresh reads pre-discard SQLite rows containing `doomed`, it is suppressed.
+    act(() => {
+      result.current.refresh()
+    })
+    await waitFor(() =>
+      expect(bridge.listSideChats.mock.calls.length).toBeGreaterThan(callsBeforeRemove),
+    )
+    expect(result.current.items.some((item) => item.id === doomed.id)).toBe(false)
+
+    // Once SQLite discard commits, settleRemovedSideChat(parent, id, true) refills cleanly.
+    bridge.setDataset(allItems.filter((item) => item.id !== doomed.id))
+    const callsBeforeSettle = bridge.listSideChats.mock.calls.length
+    act(() => {
+      result.current.settleRemovedSideChat(parentSessionId, doomed.id, true)
+    })
+    await waitFor(() =>
+      expect(bridge.listSideChats.mock.calls.length).toBeGreaterThan(callsBeforeSettle),
+    )
+    expect(result.current.items).toHaveLength(SIDE_CHAT_LIST_PAGE_ITEMS)
+    expect(result.current.items.some((item) => item.id === doomed.id)).toBe(false)
   })
 })

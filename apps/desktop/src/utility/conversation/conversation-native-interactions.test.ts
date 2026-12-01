@@ -14,13 +14,13 @@ import type {
 } from '@pact/contracts'
 
 import { NATIVE_PERMISSION_TIMEOUT_MS } from '@pact/contracts'
+import { PactDatabase } from '@pact/persistence'
 import {
   agentEventJournal,
   agentRuns,
   conversationMessages,
   nativeAgentContexts,
-  PactDatabase,
-} from '@pact/persistence'
+} from '@pact/persistence/schema'
 
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation.js'

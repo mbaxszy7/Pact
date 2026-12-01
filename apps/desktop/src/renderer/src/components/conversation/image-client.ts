@@ -7,7 +7,7 @@ import {
   type ImageWriteInput,
 } from '@pact/contracts/images'
 
-import { unwrapRpcResult } from '../../query-client'
+import { unwrapRpcResult } from '../../rpc-result'
 
 const IMAGE_TIMEOUT_MS = 10_000
 const PREVIEW_APP_BYTES = 768 * 1024 * 1024
@@ -67,6 +67,9 @@ function bytesToBase64(bytes: Uint8Array): string {
 }
 
 export function releaseDraftImage(sessionId: string, imageId: string): void {
+  if (typeof window === 'undefined' || typeof window.pact?.writeConversationImage !== 'function') {
+    return
+  }
   void window.pact
     .writeConversationImage({ type: 'release', sessionId, imageId })
     .catch(() => undefined)

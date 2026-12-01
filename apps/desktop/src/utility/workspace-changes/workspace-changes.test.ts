@@ -22,7 +22,8 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import type { DefaultSessionSettings } from '@pact/contracts'
 
-import { agentEventJournal, PactDatabase, sessions } from '@pact/persistence'
+import { PactDatabase } from '@pact/persistence'
+import { agentEventJournal, sessions } from '@pact/persistence/schema'
 
 import { captureTreeSnapshot } from './git-checkpoint-store'
 import {
