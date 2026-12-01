@@ -62,14 +62,15 @@ accounts, model access, usage limits and provider fees still apply.
 
 ## A shared workspace
 
-| From intent to result     | What you can do                                                                                                        |
-| ------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| **Two perspectives**      | Route to Claude, Codex or `@all`. Bring relevant conversation history across when changing agents.                     |
-| **Plan, build, review**   | Use `/plan`, `/build` and `/review` with one versioned plan, natural review reports and explicit writing decisions.    |
-| **Point to what matters** | Send images and comments anchored to messages, plans or file selections alongside your prompt.                         |
-| **See what changed**      | Inspect recorded file changes and undo an eligible Changes card after conflict checks.                                 |
-| **Continue with context** | Continue native agent histories, fork a conversation at a completed answer, or explicitly recover a disrupted session. |
-| **Make room for focus**   | Switch between light and dark themes, close the contextual pane, and choose optional platform-dependent translucency.  |
+| From intent to result     | What you can do                                                                                                                |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| **Two perspectives**      | Route to Claude, Codex or `@all`. Bring relevant conversation history across when changing agents.                             |
+| **Plan, build, review**   | Use `/plan`, `/build` and `/review` with one versioned plan, natural review reports and explicit writing decisions.            |
+| **Point to what matters** | Send images and comments anchored to messages, plans or file selections alongside your prompt.                                 |
+| **See what changed**      | Inspect recorded file changes and undo an eligible Changes card after conflict checks.                                         |
+| **Isolate & deliver**     | Run parallel Sessions in optional Git worktrees, then Commit, zero-write Squash Merge, Undo Merge, or Archive & clean locally. |
+| **Continue with context** | Continue native agent histories, fork a conversation at a completed answer, or explicitly recover a disrupted session.         |
+| **Make room for focus**   | Switch between light and dark themes, close the contextual pane, and choose optional platform-dependent translucency.          |
 
 `@all` asks Primary, then Secondary; Secondary does not see Primary's answer from that round.
 Both agents still work against the same project files. A conversation fork branches native histories,
