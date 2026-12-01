@@ -19,6 +19,7 @@ import type {
 interface ArchiveConfirmationProps {
   preview: WorkspaceArchivePreview
   busy: boolean
+  defaultWorktreeDisposition?: SessionWorktreeArchiveDisposition | undefined
   receipt?: WorkspaceArchiveReceipt
   error?: string
   uncertain?: boolean
@@ -33,6 +34,7 @@ interface ArchiveConfirmationProps {
 export function ArchiveConfirmation({
   preview,
   busy,
+  defaultWorktreeDisposition = 'keep',
   receipt,
   error,
   uncertain = false,
@@ -45,13 +47,6 @@ export function ArchiveConfirmation({
 }: ArchiveConfirmationProps): React.JSX.Element {
   const dialogRef = useRef<HTMLDialogElement>(null)
   const cancelRef = useRef<HTMLButtonElement>(null)
-  const [worktreeDisposition, setWorktreeDisposition] =
-    useState<SessionWorktreeArchiveDisposition>('keep')
-  const [prevOperationId, setPrevOperationId] = useState(preview.operationId)
-  if (preview.operationId !== prevOperationId) {
-    setPrevOperationId(preview.operationId)
-    setWorktreeDisposition('keep')
-  }
   const headingId = useId()
   const descriptionId = useId()
   const dispositionGroupName = useId()
@@ -63,7 +58,23 @@ export function ArchiveConfirmation({
   const hasTasks = preview.tasks.length > 0
   const dirtyCount = worktree?.dirtyFileCount ?? 0
   const aheadCount = worktree?.aheadCommitCount ?? 0
-  const hasWorktreeChanges = dirtyCount > 0 || aheadCount > 0
+  const mergedCleanly = Boolean(worktree?.mergedCommitOid) && dirtyCount === 0
+  const hasWorktreeChanges = dirtyCount > 0 || (aheadCount > 0 && !worktree?.mergedCommitOid)
+  const effectiveDefaultDisposition: SessionWorktreeArchiveDisposition =
+    defaultWorktreeDisposition === 'remove' &&
+    mergedCleanly &&
+    !worktree?.statusUnavailableReason &&
+    worktree?.status !== 'missing'
+      ? 'remove'
+      : 'keep'
+  const [worktreeDisposition, setWorktreeDisposition] = useState<SessionWorktreeArchiveDisposition>(
+    effectiveDefaultDisposition,
+  )
+  const [prevOperationId, setPrevOperationId] = useState(preview.operationId)
+  if (preview.operationId !== prevOperationId) {
+    setPrevOperationId(preview.operationId)
+    setWorktreeDisposition(effectiveDefaultDisposition)
+  }
   useEffect(() => {
     const trigger = document.activeElement
     const dialog = dialogRef.current
@@ -172,7 +183,7 @@ export function ArchiveConfirmation({
                     dirtyCount > 0
                       ? `${dirtyCount} uncommitted ${dirtyCount === 1 ? 'file' : 'files'}`
                       : undefined,
-                    aheadCount > 0
+                    aheadCount > 0 && !worktree.mergedCommitOid
                       ? `${aheadCount} unmerged ${aheadCount === 1 ? 'commit' : 'commits'} ahead of ${worktree.baseRef}`
                       : undefined,
                   ]
@@ -193,8 +204,21 @@ export function ArchiveConfirmation({
                 strokeWidth={2}
               />
               <span>
-                Worktree is clean and has no unmerged commits ahead of{' '}
-                <span className="font-mono text-primary">{worktree.baseRef}</span>.
+                {mergedCleanly && worktree.mergedCommitOid ? (
+                  <>
+                    Squash-merged into{' '}
+                    <span className="font-mono text-primary">{worktree.baseRef}</span> (
+                    <span className="font-mono text-primary">
+                      {worktree.mergedCommitOid.slice(0, 7)}
+                    </span>
+                    ) with no uncommitted changes.
+                  </>
+                ) : (
+                  <>
+                    Worktree is clean and has no unmerged commits ahead of{' '}
+                    <span className="font-mono text-primary">{worktree.baseRef}</span>.
+                  </>
+                )}
               </span>
             </div>
           )
@@ -295,9 +319,11 @@ export function ArchiveConfirmation({
               />
               <div className="flex items-center justify-between gap-2">
                 <span className="text-body font-medium text-primary">Keep worktree on disk</span>
-                <span className="rounded-pill bg-surface-muted px-2 py-0.5 text-[11px] font-medium text-secondary">
-                  Recommended
-                </span>
+                {!mergedCleanly ? (
+                  <span className="rounded-pill bg-surface-muted px-2 py-0.5 text-[11px] font-medium text-secondary">
+                    Recommended
+                  </span>
+                ) : null}
               </div>
               <p className="mt-1 text-caption leading-relaxed text-secondary">
                 Preserves the directory and branch so you can inspect it later or reuse it in a new

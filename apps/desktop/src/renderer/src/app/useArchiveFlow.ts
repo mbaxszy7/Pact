@@ -29,10 +29,15 @@ export interface ArchiveFlow {
   archiveAction: ArchiveAction | undefined
   archiveResultId: string | undefined
   archivePreview: WorkspaceArchivePreview | undefined
+  archiveDefaultWorktreeDisposition: SessionWorktreeArchiveDisposition | undefined
   archiveReceipt: WorkspaceArchiveReceipt | undefined
   archiveError: string | undefined
   archiveStopping: boolean
-  requestArchive: (scope: WorkspaceArchiveScope, resultId?: string) => Promise<void>
+  requestArchive: (
+    scope: WorkspaceArchiveScope,
+    resultId?: string,
+    defaultWorktreeDisposition?: SessionWorktreeArchiveDisposition,
+  ) => Promise<void>
   confirmArchive: (worktreeDisposition?: SessionWorktreeArchiveDisposition) => Promise<void>
   closeArchive: () => void
   checkArchive: () => Promise<void>
@@ -75,6 +80,8 @@ export function useArchiveFlow({
   const [archiveAction, setArchiveAction] = useState<ArchiveAction>()
   const [archiveResultId, setArchiveResultId] = useState<string>()
   const [archivePreview, setArchivePreview] = useState<WorkspaceArchivePreview>()
+  const [archiveDefaultWorktreeDisposition, setArchiveDefaultWorktreeDisposition] =
+    useState<SessionWorktreeArchiveDisposition>()
   const [archiveReceipt, setArchiveReceipt] = useState<WorkspaceArchiveReceipt>()
   const [archiveError, setArchiveError] = useState<string>()
   const [archiveStopping, setArchiveStopping] = useState(false)
@@ -283,6 +290,7 @@ export function useArchiveFlow({
         .cancelWorkspaceArchive({ operationId: archivePreview.operationId })
         .catch(() => undefined)
     setArchivePreview(undefined)
+    setArchiveDefaultWorktreeDisposition(undefined)
     setArchiveReceipt(undefined)
     setArchiveError(undefined)
     setArchiveResultId(undefined)
@@ -315,7 +323,11 @@ export function useArchiveFlow({
     }
   }
 
-  const requestArchive = async (scope: WorkspaceArchiveScope, resultId?: string): Promise<void> => {
+  const requestArchive = async (
+    scope: WorkspaceArchiveScope,
+    resultId?: string,
+    defaultWorktreeDisposition?: SessionWorktreeArchiveDisposition,
+  ): Promise<void> => {
     if (archiveBusyRef.current) return
     const targetId = scope.kind === 'session' ? scope.sessionId : scope.projectId
     const existing = archiveResultsRef.current.find(
@@ -368,6 +380,7 @@ export function useArchiveFlow({
     const selectionEpoch = userSelectionEpochRef.current
     archiveBusyRef.current = true
     setArchiveResultId(id)
+    setArchiveDefaultWorktreeDisposition(defaultWorktreeDisposition)
     setArchiveAction({ id, kind: 'preparing' })
     setArchiveReceipt(undefined)
     setArchiveError(undefined)
@@ -422,8 +435,9 @@ export function useArchiveFlow({
     if (!archivePreview || archiveStoppingRef.current) return
     const scope = archivePreview.scope
     const id = archiveResultId
+    const defaultDisposition = archiveDefaultWorktreeDisposition
     closeArchive()
-    void requestArchive(scope, id)
+    void requestArchive(scope, id, defaultDisposition)
   }
 
   const removeFromSidebar = async (): Promise<void> => {
@@ -533,6 +547,7 @@ export function useArchiveFlow({
     archiveAction,
     archiveResultId,
     archivePreview,
+    archiveDefaultWorktreeDisposition,
     archiveReceipt,
     archiveError,
     archiveStopping,

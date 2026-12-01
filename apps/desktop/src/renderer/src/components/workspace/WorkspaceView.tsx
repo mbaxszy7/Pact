@@ -68,6 +68,11 @@ import {
   WorkspaceChangesPanel,
   type WorkspaceChangesPanelState,
 } from '../project-file/WorkspaceChangesPanel'
+import {
+  useWorktreeDelivery,
+  WorktreeDeliveryModal,
+  type WorktreeDeliveryController,
+} from '../project-file/WorktreeDeliveryModals'
 import { SessionSettingsPanel } from '../settings/session/SessionSettingsPanel'
 import { TerminalPanel } from '../terminal/TerminalPanel'
 import {
@@ -221,7 +226,12 @@ interface WorkspaceViewProps {
   onSessionSettingsOpenChange: (open: boolean) => void
   onRetrySessionSettings: (sessionId: string) => void
   onSaveSessionSettings: (sessionId: string, settings: DefaultSessionSettings) => void
-  onArchiveSession: (sessionId: string) => void
+  onArchiveSession: (
+    sessionId: string,
+    options?: {
+      defaultWorktreeDisposition?: import('@pact/contracts').SessionWorktreeArchiveDisposition
+    },
+  ) => void
   onRenameSession: (sessionId: string, title: string) => Promise<boolean>
   onSendMessage: ConversationFlow['send']
   onSaveCommentDraft: ConversationFlow['saveCommentDraft']
@@ -334,6 +344,21 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     [props.conversation?.runs],
   )
   const wholeSessionRefreshKey = `${sessionDiffRefreshToken}:${runsChangesSignature}`
+  const activeWorktreeSession =
+    selectedSession &&
+    !selectedSession.parentSessionId &&
+    selectedSession.worktree?.status === 'active'
+      ? selectedSession
+      : undefined
+  const worktreeDelivery = useWorktreeDelivery({
+    sessionId: activeWorktreeSession?.id,
+    enabled: Boolean(activeWorktreeSession && !props.settingsPage),
+    refreshKey: `${wholeSessionRefreshKey}:${activeWorktreeSession?.worktree?.id ?? ''}:${activeWorktreeSession?.worktree?.mergedCommitOid ?? ''}:${Boolean(props.workspaceChangesPanel)}`,
+  })
+  const handleArchiveAndCleanWorktree = useCallback((): void => {
+    if (!activeWorktreeSession) return
+    props.onArchiveSession(activeWorktreeSession.id, { defaultWorktreeDisposition: 'remove' })
+  }, [activeWorktreeSession, props])
 
   const { onUndoWorkspaceChanges, onUndoWorkspaceFile } = props
   const handleUndoWorkspaceChangesWithRefresh = useCallback(
@@ -895,6 +920,16 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
         canShowWholeSession={!isSideChatPreview}
         sessionDiffRefreshToken={wholeSessionRefreshKey}
         onRequestRevertAll={!isSideChatPreview ? handleRequestRevertAll : undefined}
+        worktreeDelivery={
+          !isSideChatPreview && activeWorktreeSession
+            ? {
+                status: worktreeDelivery.status,
+                loading: worktreeDelivery.loading,
+                onOpenModal: worktreeDelivery.openModal,
+                onArchiveAndClean: handleArchiveAndCleanWorktree,
+              }
+            : undefined
+        }
       />
     )
   }
@@ -1215,6 +1250,8 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
             terminalHostContainerRef={terminalHostContainerRef}
             restoreFocusAfterTerminalCollapse={restoreFocusAfterTerminalCollapse}
             planPane={planPaneValue}
+            worktreeDelivery={activeWorktreeSession ? worktreeDelivery : undefined}
+            onArchiveAndCleanWorktree={handleArchiveAndCleanWorktree}
           />
         }
       />
@@ -1230,6 +1267,35 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
           onRestored={() => {
             setSessionDiffRefreshToken((value) => value + 1)
             props.conversationHistory.retryRead()
+          }}
+        />
+      ) : null}
+      {activeWorktreeSession && worktreeDelivery.modalMode ? (
+        <WorktreeDeliveryModal
+          key={`${activeWorktreeSession.id}:${worktreeDelivery.modalMode}`}
+          sessionId={activeWorktreeSession.id}
+          mode={worktreeDelivery.modalMode}
+          status={worktreeDelivery.status}
+          loading={worktreeDelivery.loading}
+          suspended={props.nativePresentationSuspended}
+          onClose={worktreeDelivery.closeModal}
+          onRefresh={worktreeDelivery.refresh}
+          onCompleted={(nextStatus) => {
+            worktreeDelivery.acceptStatus(nextStatus)
+            setSessionDiffRefreshToken((value) => value + 1)
+            props.sessionWorkspace.retry()
+          }}
+          onOpenTerminal={() => {
+            const targetMain =
+              worktreeDelivery.status?.mergeBlockCode === 'main_dirty' ||
+              worktreeDelivery.status?.mergeBlockCode === 'main_wrong_branch'
+            if (targetMain) {
+              void workspaceTerminals.openProjectTerminal(activeWorktreeSession.projectId)
+            } else {
+              void workspaceTerminals.openProjectTerminal(activeWorktreeSession.projectId, {
+                sessionId: activeWorktreeSession.id,
+              })
+            }
           }}
         />
       ) : null}
@@ -1251,6 +1317,8 @@ function WorkspaceContentWithTerminals({
   terminalHostContainerRef,
   restoreFocusAfterTerminalCollapse,
   planPane,
+  worktreeDelivery,
+  onArchiveAndCleanWorktree,
 }: {
   props: WorkspaceViewProps
   selectedSession: CollaborationSession | undefined
@@ -1278,6 +1346,8 @@ function WorkspaceContentWithTerminals({
     onClose: () => void
     restoreFocusRef: React.RefObject<HTMLButtonElement | null>
   }
+  worktreeDelivery?: WorktreeDeliveryController | undefined
+  onArchiveAndCleanWorktree: () => void
 }): ReactNode {
   const activeProjectId = activeProject?.id
   const activeUi = activeProjectId ? workspaceTerminals.uiByProject[activeProjectId] : undefined
@@ -1322,6 +1392,8 @@ function WorkspaceContentWithTerminals({
               onUndoWorkspaceChanges={onUndoWorkspaceChanges}
               onUndoWorkspaceFile={onUndoWorkspaceFile}
               planPane={planPane}
+              worktreeDelivery={worktreeDelivery}
+              onArchiveAndCleanWorktree={onArchiveAndCleanWorktree}
             />
           </div>
         </div>
@@ -1416,6 +1488,8 @@ function WorkspaceContent({
   onUndoWorkspaceChanges,
   onUndoWorkspaceFile,
   planPane,
+  worktreeDelivery,
+  onArchiveAndCleanWorktree,
 }: {
   props: WorkspaceViewProps
   selectedSession: CollaborationSession | undefined
@@ -1440,6 +1514,8 @@ function WorkspaceContent({
     onClose: () => void
     restoreFocusRef: React.RefObject<HTMLButtonElement | null>
   }
+  worktreeDelivery?: WorktreeDeliveryController | undefined
+  onArchiveAndCleanWorktree: () => void
 }): ReactNode {
   if (props.settingsPage && props.settingsView && (!selectedSession || creatingProject))
     return props.settingsView
@@ -1578,6 +1654,16 @@ function WorkspaceContent({
               onRecreateWorktree={props.onRecreateSessionWorktree}
               onArchiveSession={props.onArchiveSession}
               onJumpToSession={props.onSelectSession}
+              worktreeDelivery={
+                worktreeDelivery
+                  ? {
+                      status: worktreeDelivery.status,
+                      onRefresh: worktreeDelivery.refresh,
+                      onOpenModal: worktreeDelivery.openModal,
+                      onArchiveAndClean: onArchiveAndCleanWorktree,
+                    }
+                  : undefined
+              }
               messageNavigation={props.messageNavigation}
             />
           </ConversationErrorBoundary>

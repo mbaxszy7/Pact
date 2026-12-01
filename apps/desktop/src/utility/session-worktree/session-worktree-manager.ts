@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, realpath, rm, stat } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, stat } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 
 import {
@@ -12,6 +13,7 @@ import {
   type SessionWorktreeBindInput,
   type SessionWorktreeMutationResult,
   type SessionWorktreeRecreateInput,
+  type WorkspaceArchiveScope,
   type WorkspaceArchiveWorktreeInfo,
 } from '@pact/contracts'
 import {
@@ -23,6 +25,8 @@ import {
 } from '@pact/persistence'
 
 import {
+  canonicalizePathSync,
+  pathsOverlap,
   type ResolvedSessionWorkspace,
   type SessionWorkspaceProjectRef,
   type SessionWorkspaceSessionRef,
@@ -139,26 +143,142 @@ async function pathMissing(targetPath: string): Promise<boolean> {
  * `WorkspaceChanges`, runs two-phase `--no-checkout --lock` + `reset --hard`, copies gitignored
  * root `.env*` regular files synchronously, and handles archive inspection/removal/recovery.
  */
+interface ActiveExternalWorktreeOp {
+  readonly rootSessionId: string
+  readonly projectId: string
+  readonly worktreeId: string
+  readonly roots: readonly string[]
+}
+
 export class SessionWorktreeManager {
   private managedRoot: string | undefined
   private readonly inflightControllers = new Set<AbortController>()
   private readonly switchingSessions = new Set<string>()
   private readonly activeWorktreeOps = new Set<string>()
+  private readonly activeExternalOps = new Map<symbol, ActiveExternalWorktreeOp>()
   private disposed = false
 
   constructor(private readonly options: SessionWorktreeManagerOptions) {}
 
-  isSessionWorkspaceBusy(sessionId: string): boolean {
+  /**
+   * Registers an active external write operation (e.g. `WorktreeDeliveryService` commit/merge/undo)
+   * with its session, project, worktree, and canonical affected roots so Archive (Keep/Remove/Project),
+   * Native Quit, WorkspaceChanges, and overlapping Agent Runs stay symmetrically mutually exclusive.
+   */
+  beginExternalOperation(input: {
+    rootSessionId: string
+    projectId: string
+    worktreeId: string
+    affectedRoots: readonly string[]
+  }): { token: symbol; release: () => void } {
+    const token = Symbol('worktree-delivery-op')
+    const normalizedRoots = [
+      ...new Set(
+        input.affectedRoots
+          .filter((root) => root.length > 0)
+          .map((root) => canonicalizePathSync(root)),
+      ),
+    ]
+    this.activeExternalOps.set(token, {
+      rootSessionId: input.rootSessionId,
+      projectId: input.projectId,
+      worktreeId: input.worktreeId,
+      roots: normalizedRoots,
+    })
+    let released = false
+    return {
+      token,
+      release: () => {
+        if (released) return
+        released = true
+        this.activeExternalOps.delete(token)
+      },
+    }
+  }
+
+  hasActiveOperationOverlappingRoot(canonicalRoot: string, excludeToken?: symbol): boolean {
+    const target = canonicalizePathSync(canonicalRoot)
+    for (const [token, op] of this.activeExternalOps) {
+      if (excludeToken && token === excludeToken) continue
+      if (op.roots.some((root) => pathsOverlap(root, target))) return true
+    }
+    return false
+  }
+
+  isSessionWorkspaceBusy(sessionId: string, excludeToken?: symbol): boolean {
     if (this.switchingSessions.has(sessionId)) return true
     const session = this.options.sessions.find(sessionId)
     const rootSessionId = session?.parentSessionId ?? sessionId
     if (this.switchingSessions.has(rootSessionId)) return true
     const worktree = this.options.worktrees.findForSession(rootSessionId, { includeRemoved: true })
-    return Boolean(worktree && this.activeWorktreeOps.has(worktree.id))
+    if (worktree) {
+      if (this.isWorktreeBusy(worktree.id, excludeToken)) return true
+      if (this.hasActiveOperationOverlappingRoot(worktree.canonicalPath, excludeToken)) return true
+    }
+    if (session) {
+      const project = this.options.projects.find(session.projectId)
+      if (
+        project &&
+        !worktree &&
+        this.hasActiveOperationOverlappingRoot(project.directoryPath, excludeToken)
+      ) {
+        return true
+      }
+    }
+    return false
   }
 
-  isWorktreeBusy(worktreeId: string): boolean {
-    return this.activeWorktreeOps.has(worktreeId)
+  isWorktreeBusy(worktreeId: string, excludeToken?: symbol): boolean {
+    if (this.activeWorktreeOps.has(worktreeId)) return true
+    for (const [token, op] of this.activeExternalOps) {
+      if (excludeToken && token === excludeToken) continue
+      if (op.worktreeId === worktreeId) return true
+    }
+    return false
+  }
+
+  /** Checks only internal manager lifecycle operations (switch/recreate/remove), excluding external delivery ops. */
+  hasInternalWorktreeBusy(sessionId: string, worktreeId: string): boolean {
+    return this.switchingSessions.has(sessionId) || this.activeWorktreeOps.has(worktreeId)
+  }
+
+  /**
+   * Returns true if any worktree lifecycle or delivery write operation is active within the
+   * archive scope (Session or Project), directly matching active operations by projectId and
+   * overlapping canonical root so UI list pagination never blinds Project archiving.
+   */
+  isArchiveScopeBusy(scope: WorkspaceArchiveScope): boolean {
+    if (scope.kind === 'session') {
+      return this.isSessionWorkspaceBusy(scope.sessionId)
+    }
+    for (const sessionId of this.switchingSessions) {
+      if (this.options.sessions.find(sessionId)?.projectId === scope.projectId) return true
+    }
+    for (const worktreeId of this.activeWorktreeOps) {
+      if (this.options.worktrees.findById(worktreeId)?.projectId === scope.projectId) return true
+    }
+    const project = this.options.projects.find(scope.projectId)
+    const projectCanonical = project ? canonicalizePathSync(project.directoryPath) : undefined
+    for (const op of this.activeExternalOps.values()) {
+      if (op.projectId === scope.projectId) return true
+      if (projectCanonical && op.roots.some((root) => pathsOverlap(root, projectCanonical))) {
+        return true
+      }
+    }
+    return false
+  }
+
+  /** Lists active root Session IDs currently executing worktree lifecycle or delivery mutations. */
+  busySessionIds(): string[] {
+    const ids = new Set<string>(this.switchingSessions)
+    for (const worktreeId of this.activeWorktreeOps) {
+      const owner = this.options.worktrees.findActiveOwnerSession(worktreeId)
+      if (owner) ids.add(owner.sessionId)
+    }
+    for (const op of this.activeExternalOps.values()) {
+      ids.add(op.rootSessionId)
+    }
+    return [...ids]
   }
 
   listWorktreePathsForProject(projectId: string): string[] {
@@ -603,17 +723,17 @@ export class SessionWorktreeManager {
         error: { code: 'RUNTIME_UNAVAILABLE', message: 'Pact is shutting down.' },
       }
     }
-    if (this.switchingSessions.has(input.sessionId)) {
+    if (this.isSessionWorkspaceBusy(input.sessionId)) {
       return {
         ok: false,
         error: {
           code: 'WORKSPACE_BUSY',
-          message: 'A workspace update is already in progress for this Session.',
+          message: 'A workspace operation is already in progress for this Session.',
         },
       }
     }
     const targetWorktreeId = input.target.mode === 'reuse' ? input.target.worktreeId : undefined
-    if (targetWorktreeId && this.activeWorktreeOps.has(targetWorktreeId)) {
+    if (targetWorktreeId && this.isWorktreeBusy(targetWorktreeId)) {
       return {
         ok: false,
         error: {
@@ -780,7 +900,7 @@ export class SessionWorktreeManager {
         },
       }
     }
-    if (this.switchingSessions.has(rootSessionId) || this.activeWorktreeOps.has(record.id)) {
+    if (this.isSessionWorkspaceBusy(rootSessionId) || this.isWorktreeBusy(record.id)) {
       return {
         ok: false,
         error: {
@@ -1041,13 +1161,24 @@ export class SessionWorktreeManager {
     const timer = setTimeout(() => controller.abort(), ARCHIVE_INSPECT_TIMEOUT_MS)
     this.inflightControllers.add(controller)
     try {
-      const [head, statusRes, aheadCount] = await Promise.all([
+      const driverDisableArgs = await readRepoDriverDisableArgs(
+        record.canonicalPath,
+        controller.signal,
+      )
+      const [head, statusRes, aheadCount, confirmedMergedOid] = await Promise.all([
         this.readHeadInfo(record.canonicalPath, controller.signal),
         workspaceGitBuffer(
-          ['status', '--porcelain=v1', '-z'],
+          [
+            ...driverDisableArgs,
+            'status',
+            '--porcelain=v1',
+            '-z',
+            '--untracked-files=all',
+            '--ignore-submodules=none',
+          ],
           record.canonicalPath,
           controller.signal,
-          { maxOutputBytes: 512 * 1024, timeoutMs: ARCHIVE_INSPECT_TIMEOUT_MS },
+          { maxOutputBytes: 1024 * 1024, timeoutMs: ARCHIVE_INSPECT_TIMEOUT_MS },
         ),
         this.readAheadCount(
           record.canonicalPath,
@@ -1055,6 +1186,15 @@ export class SessionWorktreeManager {
           record.baseCommitOid,
           controller.signal,
         ),
+        record.mergedCommitOid
+          ? this.verifySquashMergedIntoBase(
+              record.canonicalPath,
+              record.baseRef,
+              record.mergedCommitOid,
+              record.mergedWorktreeHeadOid,
+              controller.signal,
+            )
+          : Promise.resolve(null),
       ])
       const liveBranch = head.branch ?? record.branchName
       if (liveBranch !== record.branchName) {
@@ -1068,6 +1208,7 @@ export class SessionWorktreeManager {
         status: record.status,
         dirtyFileCount: parsePorcelainV1ZCount(statusRes.stdout),
         aheadCommitCount: aheadCount,
+        ...(confirmedMergedOid ? { mergedCommitOid: confirmedMergedOid } : {}),
       }
     } catch {
       return {
@@ -1466,17 +1607,103 @@ export class SessionWorktreeManager {
     signal: AbortSignal,
   ): Promise<number | null> {
     try {
+      const driverDisableArgs = await readRepoDriverDisableArgs(canonicalPath, signal)
       const res = await workspaceGitBuffer(
-        ['status', '--porcelain=v1', '-z'],
+        [
+          ...driverDisableArgs,
+          'status',
+          '--porcelain=v1',
+          '-z',
+          '--untracked-files=all',
+          '--ignore-submodules=none',
+        ],
         canonicalPath,
         signal,
         {
-          maxOutputBytes: 256 * 1024,
+          maxOutputBytes: 512 * 1024,
           timeoutMs: 1_500,
           priority: 'background',
         },
       )
       return parsePorcelainV1ZCount(res.stdout)
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Confirms that a previously recorded squash merge commit is still an ancestor of `baseRef`
+   * AND that `HEAD` introduces zero net changes beyond the merged worktree snapshot.
+   */
+  private async verifySquashMergedIntoBase(
+    canonicalPath: string,
+    baseRef: string,
+    mergedCommitOid: string,
+    mergedWorktreeHeadOid: string | null,
+    signal: AbortSignal,
+  ): Promise<string | null> {
+    try {
+      const baseFullRef = `refs/heads/${baseRef}`
+      const [ancestorRes, headTreeRes, targetTreeRes] = await Promise.all([
+        workspaceGitBuffer(
+          ['merge-base', '--is-ancestor', '--end-of-options', mergedCommitOid, baseFullRef],
+          canonicalPath,
+          signal,
+          { allowedExitCodes: [0, 1, 128], timeoutMs: 1_500 },
+        ),
+        workspaceGitBuffer(['rev-parse', '--verify', 'HEAD^{tree}'], canonicalPath, signal, {
+          allowedExitCodes: [0, 128],
+          timeoutMs: 1_500,
+        }),
+        workspaceGitBuffer(
+          ['rev-parse', '--verify', `${mergedWorktreeHeadOid ?? mergedCommitOid}^{tree}`],
+          canonicalPath,
+          signal,
+          { allowedExitCodes: [0, 128], timeoutMs: 1_500 },
+        ),
+      ])
+      if (ancestorRes.code !== 0 || headTreeRes.code !== 0 || targetTreeRes.code !== 0) return null
+      const headTreeOid = headTreeRes.stdout.toString('utf8').trim()
+      const targetTreeOid = targetTreeRes.stdout.toString('utf8').trim()
+      if (!headTreeOid || !targetTreeOid) return null
+      if (mergedWorktreeHeadOid) {
+        return headTreeOid === targetTreeOid ? mergedCommitOid : null
+      }
+      if (headTreeOid === targetTreeOid) {
+        return mergedCommitOid
+      }
+      const [driverDisableArgs, verified] = await Promise.all([
+        readRepoDriverDisableArgs(canonicalPath, signal),
+        verifyGitWorktreeRoot(canonicalPath, signal),
+      ])
+      const tmpObjDir = await mkdtemp(join(tmpdir(), 'pact-archive-merge-preview-'))
+      try {
+        const mergeTreeRes = await workspaceGitBuffer(
+          [
+            ...driverDisableArgs,
+            'merge-tree',
+            '--write-tree',
+            '--no-messages',
+            mergedCommitOid,
+            'HEAD',
+          ],
+          canonicalPath,
+          signal,
+          {
+            allowedExitCodes: [0, 1, 128, 129],
+            timeoutMs: 2_000,
+            env: {
+              GIT_OBJECT_DIRECTORY: tmpObjDir,
+              GIT_ALTERNATE_OBJECT_DIRECTORIES: join(verified.gitCommonDir, 'objects'),
+            },
+          },
+        )
+        if (mergeTreeRes.code !== 0) return null
+        const mergedResultTree = mergeTreeRes.stdout.toString('utf8').trim().split(/\s+/u)[0] ?? ''
+        return mergedResultTree && mergedResultTree === targetTreeOid ? mergedCommitOid : null
+      } finally {
+        await rm(tmpObjDir, { recursive: true, force: true }).catch(() => undefined)
+      }
     } catch {
       return null
     }

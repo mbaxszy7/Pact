@@ -62,6 +62,7 @@ import {
   type WorkspaceChangesNavigationTarget,
   type WorkspaceCommentDraft,
 } from './workspace-changes-helpers'
+import { WorktreeDeliveryBar, type WorktreeDeliveryBarProps } from './WorktreeDeliveryBar'
 
 export type {
   WorkspaceChangesCommentOptions,
@@ -120,6 +121,7 @@ interface WorkspaceChangesPanelProps {
   canShowWholeSession?: boolean | undefined
   sessionDiffRefreshToken?: string | number | undefined
   onRequestRevertAll?: ((baselineCheckpointId: string) => void) | undefined
+  worktreeDelivery?: WorktreeDeliveryBarProps | undefined
 }
 
 export function WorkspaceChangesPanel(props: WorkspaceChangesPanelProps): React.JSX.Element {
@@ -150,6 +152,7 @@ function SavedChangesPanel({
   canShowWholeSession = !onBackToSideChat,
   sessionDiffRefreshToken = 0,
   onRequestRevertAll,
+  worktreeDelivery,
 }: WorkspaceChangesPanelProps): React.JSX.Element {
   const effectivePath = filePath ?? state.path
   const effectiveState: WorkspaceChangesPanelState =
@@ -1139,6 +1142,8 @@ function SavedChangesPanel({
           onClose={onClose}
         />
       ) : null}
+
+      {worktreeDelivery ? <WorktreeDeliveryBar {...worktreeDelivery} /> : null}
 
       {showWholeSessionTab && scope === 'session' ? (
         <WholeSessionDiffView

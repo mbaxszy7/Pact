@@ -353,6 +353,14 @@ export class Conversation {
     )
   }
 
+  hasActiveWorkInWorkspaceRoot(projectId: string, canonicalRoot: string): boolean {
+    return this.core.gate.workspaceRootHasNativeWork(projectId, canonicalRoot)
+  }
+
+  isSessionBlockedByArchive(sessionId: string): boolean {
+    return this.core.conversations.archives.blocksSession(sessionId)
+  }
+
   forkSession(input: SessionForkInput): Promise<RpcResult<SessionForkResult>> {
     return this.fork.forkSession(input)
   }

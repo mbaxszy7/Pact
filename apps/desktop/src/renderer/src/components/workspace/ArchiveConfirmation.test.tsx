@@ -185,4 +185,78 @@ describe('Archive confirmation', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Archive & delete worktree' }))
     expect(callbacks.onConfirm).toHaveBeenLastCalledWith('remove')
   })
+
+  it('pre-selects Remove worktree for cleanly squash-merged sessions and falls back to Keep if dirty or status unavailable', () => {
+    const callbacks = props()
+    const sessionId = crypto.randomUUID()
+    const cleanMergedPreview: WorkspaceArchivePreview = {
+      operationId: crypto.randomUUID(),
+      scope: { kind: 'session', sessionId },
+      projectId: callbacks.preview.projectId,
+      title: 'Merged Session',
+      expiresAt: '2026-10-14T06:00:00.000Z',
+      tasks: [],
+      worktree: {
+        id: crypto.randomUUID(),
+        branchName: 'feat/squash-done',
+        baseRef: 'dev',
+        canonicalPath: '/storage/worktrees/demo/wt-merged',
+        status: 'active',
+        dirtyFileCount: 0,
+        aheadCommitCount: 1,
+        mergedCommitOid: 'abc1234'.padEnd(40, '0'),
+      },
+    }
+
+    const view = render(
+      <ArchiveConfirmation
+        {...callbacks}
+        preview={cleanMergedPreview}
+        defaultWorktreeDisposition="remove"
+      />,
+    )
+    expect(screen.getByText(/Squash-merged into/)).not.toBeNull()
+    expect(screen.getByText('abc1234')).not.toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Archive & delete worktree' }))
+    expect(callbacks.onConfirm).toHaveBeenLastCalledWith('remove')
+
+    // Dirty session with defaultWorktreeDisposition="remove" must fall back safely to 'keep'
+    const dirtyMergedPreview: WorkspaceArchivePreview = {
+      ...cleanMergedPreview,
+      operationId: crypto.randomUUID(),
+      worktree: {
+        ...cleanMergedPreview.worktree!,
+        dirtyFileCount: 1,
+      },
+    }
+    view.rerender(
+      <ArchiveConfirmation
+        {...callbacks}
+        preview={dirtyMergedPreview}
+        defaultWorktreeDisposition="remove"
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Archive Session' }))
+    expect(callbacks.onConfirm).toHaveBeenLastCalledWith('keep')
+
+    // Status unavailable with defaultWorktreeDisposition="remove" must also fall back safely to 'keep'
+    const unavailablePreview: WorkspaceArchivePreview = {
+      ...cleanMergedPreview,
+      operationId: crypto.randomUUID(),
+      worktree: {
+        ...cleanMergedPreview.worktree!,
+        dirtyFileCount: 0,
+        statusUnavailableReason: 'Could not inspect Git status.',
+      },
+    }
+    view.rerender(
+      <ArchiveConfirmation
+        {...callbacks}
+        preview={unavailablePreview}
+        defaultWorktreeDisposition="remove"
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Archive Session' }))
+    expect(callbacks.onConfirm).toHaveBeenLastCalledWith('keep')
+  })
 })

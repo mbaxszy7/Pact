@@ -153,6 +153,8 @@ function resolveProjectedSessionWorktree(
       baseRef: wt.baseRef,
       canonicalPath: wt.canonicalPath,
       status: 'missing',
+      ...(wt.mergedCommitOid ? { mergedCommitOid: wt.mergedCommitOid } : {}),
+      ...(wt.mergedAt ? { mergedAt: wt.mergedAt } : {}),
     }
   }
   return {
@@ -161,6 +163,8 @@ function resolveProjectedSessionWorktree(
     baseRef: wt.baseRef,
     canonicalPath: wt.canonicalPath,
     status: wt.status,
+    ...(wt.mergedCommitOid ? { mergedCommitOid: wt.mergedCommitOid } : {}),
+    ...(wt.mergedAt ? { mergedAt: wt.mergedAt } : {}),
   }
 }
 

@@ -172,6 +172,7 @@ export class WorkspaceChanges {
   private protectedLiveDbScope: ProtectedLiveDbScope | undefined
   private onChangeSetsUpdated: ((summaries: WorkspaceChangeSet[]) => void) | undefined
   private isSessionArchiveBlocked: ((sessionId: string) => boolean) | undefined
+  private isExternalRootBusy: ((canonicalRoot: string) => boolean) | undefined
   private disposed = false
 
   constructor(
@@ -193,6 +194,37 @@ export class WorkspaceChanges {
 
   setArchiveBlockChecker(checker: (sessionId: string) => boolean): void {
     this.isSessionArchiveBlocked = checker
+  }
+
+  setExternalRootBusyChecker(checker: (canonicalRoot: string) => boolean): void {
+    this.isExternalRootBusy = checker
+  }
+
+  hasActiveOrUnsettledWorkInRoot(_projectId: string, canonicalRoot: string): boolean {
+    const targetRoot = canonicalizePathSync(canonicalRoot)
+    for (const op of this.activeWriteOps) {
+      if (pathsOverlap(op.canonicalRoot, targetRoot)) return true
+    }
+    for (const run of this.activeNativeRuns.values()) {
+      if (pathsOverlap(run.canonicalRoot, targetRoot)) return true
+    }
+    for (const run of this.runs.values()) {
+      if (pathsOverlap(run.root, targetRoot)) return true
+    }
+    for (const pending of this.preparingRuns.values()) {
+      if (pending.canonicalRoot && pathsOverlap(pending.canonicalRoot, targetRoot)) {
+        return true
+      }
+    }
+    for (const pending of this.finishingRuns.values()) {
+      if (pending.canonicalRoot && pathsOverlap(pending.canonicalRoot, targetRoot)) {
+        return true
+      }
+    }
+    return (
+      this.repository.hasRecoveryForRoot(targetRoot) ||
+      (targetRoot !== canonicalRoot && this.repository.hasRecoveryForRoot(canonicalRoot))
+    )
   }
 
   async initialize(): Promise<WorkspaceChangeSet[]> {
@@ -1756,10 +1788,13 @@ export class WorkspaceChanges {
         'Wait for the active Agent Run in this Project to finish before modifying workspace files.',
       )
     }
-    if (this.hasOverlappingWriteOp(excludeWriteOp ?? null, canonicalRoot)) {
+    if (
+      this.hasOverlappingWriteOp(excludeWriteOp ?? null, canonicalRoot) ||
+      this.isExternalRootBusy?.(canonicalRoot)
+    ) {
       fail(
         'WORKSPACE_BUSY',
-        'Another Undo or Checkpoint Restore is already modifying files in an overlapping directory.',
+        'Another Undo, Checkpoint Restore, or worktree Git operation is already modifying files in an overlapping directory.',
       )
     }
   }

@@ -18,7 +18,13 @@ import type {
   ProjectWorktreeOverview,
   SessionCreateWorktreeInput,
   SessionWorktreeSummary,
+  WorktreeDeliveryStatus,
 } from '@pact/contracts'
+
+import {
+  summarizeWorktreeDeliveryAction,
+  type WorktreeDeliveryModalMode,
+} from '../project-file/WorktreeDeliveryBar'
 
 function focusMenu(menu: HTMLDivElement | null): void {
   if (!menu || menu.contains(document.activeElement)) return
@@ -36,6 +42,7 @@ export function ProjectContextMenu({
   switchingWorkspace = false,
   onBindWorktree,
   onJumpToSession,
+  worktreeDelivery,
   visible,
   refreshKey,
   onNotice,
@@ -49,6 +56,14 @@ export function ProjectContextMenu({
   switchingWorkspace?: boolean | undefined
   onBindWorktree?: ((target: SessionCreateWorktreeInput) => Promise<void>) | undefined
   onJumpToSession?: ((sessionId: string) => void) | undefined
+  worktreeDelivery?:
+    | {
+        status?: WorktreeDeliveryStatus | undefined
+        onRefresh?: (() => Promise<unknown>) | undefined
+        onOpenModal: (mode: WorktreeDeliveryModalMode) => void
+        onArchiveAndClean: () => void
+      }
+    | undefined
   visible: boolean
   refreshKey: string
   onNotice: (message: string) => void
@@ -427,22 +442,60 @@ export function ProjectContextMenu({
             setOpen('folder')
             void refresh()
             if (canSwitchWorkspace) void refreshWorktrees()
+            if (worktree && !canSwitchWorkspace) void worktreeDelivery?.onRefresh?.()
           } else setOpen((current) => (current === 'folder' ? undefined : current))
         }}
       >
         {worktree && !canSwitchWorkspace ? (
-          <div className="mx-1.5 mb-1.5 rounded-control bg-surface-muted px-2.5 py-2">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-caption font-medium text-primary">Isolated worktree</span>
-              <span className="rounded-pill border border-border px-1.5 py-0.5 text-[10px] text-secondary">
-                Locked
-              </span>
+          <>
+            <div className="mx-1.5 mb-1.5 rounded-control bg-surface-muted px-2.5 py-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-caption font-medium text-primary">Isolated worktree</span>
+                <span className="rounded-pill border border-border px-1.5 py-0.5 text-[10px] text-secondary">
+                  Locked
+                </span>
+              </div>
+              <p className="mt-1 truncate font-mono text-[11px] text-secondary">
+                Branch: {branchLabel}
+              </p>
+              <p className="truncate font-mono text-[11px] text-tertiary">
+                Base: {worktree.baseRef}
+              </p>
             </div>
-            <p className="mt-1 truncate font-mono text-[11px] text-secondary">
-              Branch: {branchLabel}
-            </p>
-            <p className="truncate font-mono text-[11px] text-tertiary">Base: {worktree.baseRef}</p>
-          </div>
+            {worktreeDelivery?.status && worktree.status === 'active'
+              ? (() => {
+                  const summary = summarizeWorktreeDeliveryAction(worktreeDelivery.status)
+                  const disabled = summary.popoverAction === null
+                  return (
+                    <>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={disabled}
+                        data-worktree-popover-delivery={summary.kind}
+                        onClick={() => {
+                          folderMenu.current?.hidePopover()
+                          if (summary.popoverAction === 'archive') {
+                            worktreeDelivery.onArchiveAndClean()
+                          } else if (summary.popoverAction) {
+                            worktreeDelivery.onOpenModal(summary.popoverAction)
+                          }
+                        }}
+                        className="mx-1.5 mb-1.5 flex w-[calc(100%-0.75rem)] cursor-pointer items-center justify-between gap-2 rounded-control bg-accent-soft px-2.5 py-1.5 text-left text-caption font-medium text-focus transition-opacity hover:opacity-90 disabled:cursor-default disabled:bg-surface-muted disabled:text-secondary disabled:opacity-70"
+                      >
+                        <span className="truncate">{summary.popoverLabel}</span>
+                        {summary.popoverBadge ? (
+                          <span className="shrink-0 text-[11px] opacity-85">
+                            {summary.popoverBadge}
+                          </span>
+                        ) : null}
+                      </button>
+                      <div className="mb-1 border-t border-border" />
+                    </>
+                  )
+                })()
+              : null}
+          </>
         ) : showWorktreeSwitcher ? (
           <div className="space-y-1.5 px-1.5 pb-1.5">
             <div className="flex items-center justify-between px-1.5 pt-1 text-[11px] text-tertiary">

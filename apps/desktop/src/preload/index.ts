@@ -23,6 +23,10 @@ import {
   projectDirectoryOpenResultSchema,
   projectWorktreeOverviewSchema,
   sessionWorktreeMutationResultSchema,
+  worktreeCommitResultSchema,
+  worktreeDeliveryStatusSchema,
+  worktreeSquashMergeResultSchema,
+  worktreeUndoMergeResultSchema,
   workspaceArchivePreviewSchema,
   workspaceArchiveReceiptSchema,
   nativeSessionResolveInputSchema,
@@ -526,6 +530,38 @@ const bridge: DesktopBridge = {
     return result.success
       ? result.data
       : { ok: false, error: { code: 'INTERNAL', message: 'Invalid worktree recreate response.' } }
+  },
+  inspectWorktreeDelivery: async (input) => {
+    const result = rpcResultSchema(worktreeDeliveryStatusSchema).safeParse(
+      await invoke(IPC_CHANNELS.worktreeDeliveryInspect, input),
+    )
+    return result.success
+      ? result.data
+      : { ok: false, error: { code: 'INTERNAL', message: 'Invalid worktree delivery response.' } }
+  },
+  commitWorktree: async (input) => {
+    const result = rpcResultSchema(worktreeCommitResultSchema).safeParse(
+      await invoke(IPC_CHANNELS.worktreeDeliveryCommit, input),
+    )
+    return result.success
+      ? result.data
+      : { ok: false, error: { code: 'INTERNAL', message: 'Invalid worktree commit response.' } }
+  },
+  squashMergeWorktree: async (input) => {
+    const result = rpcResultSchema(worktreeSquashMergeResultSchema).safeParse(
+      await invoke(IPC_CHANNELS.worktreeDeliverySquashMerge, input),
+    )
+    return result.success
+      ? result.data
+      : { ok: false, error: { code: 'INTERNAL', message: 'Invalid squash merge response.' } }
+  },
+  undoWorktreeMerge: async (input) => {
+    const result = rpcResultSchema(worktreeUndoMergeResultSchema).safeParse(
+      await invoke(IPC_CHANNELS.worktreeDeliveryUndoMerge, input),
+    )
+    return result.success
+      ? result.data
+      : { ok: false, error: { code: 'INTERNAL', message: 'Invalid undo merge response.' } }
   },
   setSessionSidebarHidden: (input) => invoke(IPC_CHANNELS.sessionSidebarHiddenSet, input),
   getSessionSettings: (sessionId, activePair) =>
