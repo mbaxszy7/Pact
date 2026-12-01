@@ -427,17 +427,32 @@ async function openExternalSqliteProcess(
       pending.set(id, { resolve, reject })
       try {
         child.stdin.write(`${JSON.stringify({ id, ...payload })}\n`, (writeErr) => {
-          if (writeErr) {
+          if (!writeErr) return
+          const settleWriteError = (): void => {
             const entry = pending.get(id)
             if (entry) {
               pending.delete(id)
-              entry.reject(writeErr)
+              entry.reject(exitError ?? writeErr)
             }
           }
+          if (exited) {
+            settleWriteError()
+            return
+          }
+          let timer: ReturnType<typeof setTimeout> | undefined
+          void Promise.race([
+            exitPromise,
+            new Promise<void>((resolveWait) => {
+              timer = setTimeout(resolveWait, 500)
+            }),
+          ]).finally(() => {
+            if (timer !== undefined) clearTimeout(timer)
+            settleWriteError()
+          })
         })
       } catch (err) {
         pending.delete(id)
-        reject(err instanceof Error ? err : new Error(String(err)))
+        reject(exitError ?? (err instanceof Error ? err : new Error(String(err))))
       }
     })
   }

@@ -423,22 +423,52 @@ describe('Phase 0 Git worktree decoupling, locks, and driver hardening', () => {
 
     git(base, ['init', '--quiet'])
     await writeFile(join(base, '.gitattributes'), '*.txt merge=evil\n')
+    await writeFile(join(base, 'clean.txt'), 'top\nmiddle\nbottom\n')
     await writeFile(join(base, 'conflict.txt'), 'base\n')
-    git(base, ['add', '.gitattributes', 'conflict.txt'])
+    git(base, ['add', '.gitattributes', 'clean.txt', 'conflict.txt'])
     git(base, ['commit', '--quiet', '-m', 'base'])
 
     const markerPath = join(base, 'PWNED_MARKER')
     git(base, ['config', 'merge.evil.driver', `touch "${markerPath}"`])
-    git(base, ['checkout', '--quiet', '-b', 'side-a'])
+    git(base, ['config', 'merge.evil.recursive', 'evil'])
+    git(base, ['checkout', '--quiet', '-b', 'clean-a'])
+    await writeFile(join(base, 'clean.txt'), 'top-a\nmiddle\nbottom\n')
+    git(base, ['commit', '--quiet', '-am', 'clean-a'])
+    git(base, ['checkout', '--quiet', 'HEAD~1', '-b', 'clean-b'])
+    await writeFile(join(base, 'clean.txt'), 'top\nmiddle\nbottom-b\n')
+    git(base, ['commit', '--quiet', '-am', 'clean-b'])
+
+    git(base, ['checkout', '--quiet', 'clean-a', '-b', 'side-a'])
     await writeFile(join(base, 'conflict.txt'), 'side-a\n')
     git(base, ['commit', '--quiet', '-am', 'side-a'])
-    git(base, ['checkout', '--quiet', 'HEAD~1', '-b', 'side-b'])
+    git(base, ['checkout', '--quiet', 'clean-b', '-b', 'side-b'])
     await writeFile(join(base, 'conflict.txt'), 'side-b\n')
     git(base, ['commit', '--quiet', '-am', 'side-b'])
 
     const signal = new AbortController().signal
     const disableArgs = await readRepoDriverDisableArgs(base, signal)
-    expect(disableArgs).toEqual(['-c', 'merge.evil.driver='])
+    expect(disableArgs).toEqual([
+      '-c',
+      'merge.evil.driver=git-merge-file --marker-size=%L %A %O %B',
+      '-c',
+      'merge.evil.recursive=text',
+    ])
+
+    const cleanResult = await workspaceGitBuffer(
+      [...disableArgs, 'merge-tree', '--write-tree', 'clean-a', 'clean-b'],
+      base,
+      signal,
+    )
+    expect(cleanResult.code).toBe(0)
+    const cleanTree = cleanResult.stdout.toString('utf8').split('\n')[0]?.trim()
+    expect(cleanTree).toMatch(/^[0-9a-f]{40,}$/u)
+    const mergedClean = await workspaceGitBuffer(
+      ['cat-file', 'blob', `${cleanTree}:clean.txt`],
+      base,
+      signal,
+    )
+    expect(mergedClean.stdout.toString('utf8')).toBe('top-a\nmiddle\nbottom-b\n')
+    expect(existsSync(markerPath)).toBe(false)
 
     const mergeResult = await workspaceGitBuffer(
       [...disableArgs, 'merge-tree', '--write-tree', 'side-a', 'side-b'],

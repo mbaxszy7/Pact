@@ -270,7 +270,14 @@ export async function readRepoDriverDisableArgs(
     overrides.push('-c', `diff.${name}.textconv=`, '-c', `diff.${name}.command=`)
   }
   for (const name of mergeDrivers) {
-    overrides.push('-c', `merge.${name}.driver=`)
+    // Empty merge.*.driver crashes or fails Git's run_command(""); rebind to built-in
+    // git-merge-file without repo-controlled %P/%S/%X/%Y placeholders and reset recursive.
+    overrides.push(
+      '-c',
+      `merge.${name}.driver=git-merge-file --marker-size=%L %A %O %B`,
+      '-c',
+      `merge.${name}.recursive=text`,
+    )
   }
   return overrides
 }
@@ -520,12 +527,13 @@ export function isPathInsideRoot(candidate: string, root: string): boolean {
 async function findGit(cwd: string, signal: AbortSignal): Promise<string> {
   const paths = (process.env['PATH'] ?? process.env['Path'] ?? '').split(delimiter).slice(0, 128)
   const canonicalCwd = cwd ? await realpath(cwd).catch(() => resolvePath(cwd)) : null
-  const candidates = [
-    ...(process.platform === 'win32' ? [] : ['/usr/bin/git', '/opt/homebrew/bin/git']),
-    ...paths
-      .filter(isAbsolute)
-      .map((path) => join(path, process.platform === 'win32' ? 'git.exe' : 'git')),
-  ]
+  const pathCandidates = paths
+    .filter(isAbsolute)
+    .map((path) => join(path, process.platform === 'win32' ? 'git.exe' : 'git'))
+  const candidates =
+    process.platform === 'win32'
+      ? pathCandidates
+      : ['/opt/homebrew/bin/git', '/usr/local/bin/git', ...pathCandidates, '/usr/bin/git']
   for (const candidate of candidates) {
     signal.throwIfAborted()
     try {

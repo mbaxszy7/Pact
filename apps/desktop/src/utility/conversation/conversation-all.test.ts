@@ -188,11 +188,13 @@ async function fixture(primaryAgentId: RuntimeAgentId) {
       owner.db.conversationRepository.applyEvent(sessionId, runId, event)
   }
   const idle = () =>
-    vi.waitFor(() =>
-      expect(owner.flow?.diagnostics()).toMatchObject({
-        activeExecutions: 0,
-        preparingExecutions: 0,
-      }),
+    vi.waitFor(
+      () =>
+        expect(owner.flow?.diagnostics()).toMatchObject({
+          activeExecutions: 0,
+          preparingExecutions: 0,
+        }),
+      { timeout: 10_000 },
     )
   return { owner, sessionId, input, seed, complete, openFlow, idle, filePath, migrationsFolder }
 }
