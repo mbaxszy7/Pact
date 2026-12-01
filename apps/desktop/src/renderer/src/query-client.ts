@@ -1,6 +1,6 @@
 import { QueryClient } from '@tanstack/react-query'
 
-import type { AppError, RpcResult } from '@pact/contracts'
+export { RpcError, unwrapRpcResult } from './rpc-result'
 
 export const foundationQueryKeys = {
   appInfo: ['foundation', 'app-info'] as const,
@@ -44,18 +44,4 @@ export function createRendererQueryClient(): QueryClient {
       },
     },
   })
-}
-
-export class RpcError extends Error {
-  readonly code: AppError['code']
-
-  constructor(error: AppError) {
-    super(error.message)
-    this.code = error.code
-  }
-}
-
-export function unwrapRpcResult<T>(result: RpcResult<T>): T {
-  if (!result.ok) throw new RpcError(result.error)
-  return result.value
 }

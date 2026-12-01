@@ -211,6 +211,10 @@ export class DirectoryFileOperations {
     return pending.promise
   }
 
+  reopen(): void {
+    this.disposed = false
+  }
+
   async dispose(): Promise<void> {
     this.disposed = true
     const current = [...this.workers.values()]
@@ -221,7 +225,8 @@ export class DirectoryFileOperations {
         message: 'The protected directory owner is closing.',
       })
     await Promise.all(current.map((worker) => worker.promise))
-    if (this.workers.size) throw new Error('A protected directory worker did not confirm exit.')
+    if (current.some((worker) => this.workers.has(worker.child)))
+      throw new Error('A protected directory worker did not confirm exit.')
   }
 
   async settlement(): Promise<void> {

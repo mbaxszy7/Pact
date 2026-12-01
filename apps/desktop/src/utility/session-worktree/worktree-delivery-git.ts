@@ -26,7 +26,11 @@ import {
   type AppError,
 } from '@pact/contracts'
 
-import { readRepoDriverDisableArgs, workspaceGitBuffer } from '../workspace-changes/workspace-git'
+import {
+  readRepoDriverDisableArgs,
+  workspaceGitBuffer,
+  WorkspaceGitTimeoutError,
+} from '../workspace-changes/workspace-git'
 import {
   validateSafeRelativePath,
   WorkspaceChangeError,
@@ -120,7 +124,7 @@ export function shortOid(oid: string): string {
 
 export function sanitizeCommitDefault(raw: string): string {
   const collapsed = raw.replace(/\s+/gu, ' ').trim()
-  return collapsed.slice(0, 200)
+  return truncateContractText(collapsed, 200)
 }
 
 export function parseGitVersion(text: string): GitVersionInfo | null {
@@ -210,7 +214,7 @@ export function sanitizeGitIdentField(raw: string | null): string | null {
   if (!raw) return null
   const stripped = raw.replace(/[<>\r\n]/gu, '').trim()
   if (!stripped || /^[\s.,:;"']+$/u.test(stripped)) return null
-  return stripped.slice(0, 256)
+  return truncateContractText(stripped, 256)
 }
 
 export function readErrnoCode(error: unknown): string | undefined {
@@ -219,12 +223,37 @@ export function readErrnoCode(error: unknown): string | undefined {
   return typeof code === 'string' ? code : undefined
 }
 
+/** Surrogate-safe UTF-16 truncation matching Zod `.max(maxChars)` string limits. */
+export function truncateContractText(value: string, maxChars: number): string {
+  if (value.length <= maxChars) return value
+  if (maxChars <= 0) return ''
+  let end = maxChars
+  const last = value.charCodeAt(end - 1)
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1
+  return value.slice(0, end)
+}
+
+function isZodValidationError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    error.name === 'ZodError' &&
+    'issues' in error &&
+    Array.isArray((error as { issues?: unknown }).issues)
+  )
+}
+
 export function toAppError(error: unknown, fallbackMessage: string): AppError {
   if (error instanceof SessionWorktreeError || error instanceof WorkspaceChangeError) {
     return { code: error.code, message: error.message }
   }
-  if (error instanceof Error) {
-    return { code: 'CONFLICT', message: error.message || fallbackMessage }
+  if (error instanceof WorkspaceGitTimeoutError) {
+    return {
+      code: 'TIMEOUT',
+      message: 'Git timed out while accessing the repository. Try again.',
+    }
+  }
+  if (isZodValidationError(error)) {
+    return { code: 'INTERNAL', message: fallbackMessage }
   }
   return { code: 'INTERNAL', message: fallbackMessage }
 }

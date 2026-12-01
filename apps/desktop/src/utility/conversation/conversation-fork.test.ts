@@ -12,7 +12,8 @@ import type {
   RuntimeAgentId,
 } from '@pact/contracts'
 
-import { PactDatabase, agentRuns, conversationMessages } from '@pact/persistence'
+import { PactDatabase } from '@pact/persistence'
+import { agentRuns, conversationMessages } from '@pact/persistence/schema'
 
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation.js'

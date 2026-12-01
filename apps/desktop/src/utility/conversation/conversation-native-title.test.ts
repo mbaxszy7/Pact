@@ -17,7 +17,8 @@ import type {
   NativeProbeResult,
 } from '@pact/contracts'
 
-import { agentRuns, PactDatabase } from '@pact/persistence'
+import { PactDatabase } from '@pact/persistence'
+import { agentRuns } from '@pact/persistence/schema'
 
 import { DefaultSessionSettings } from '../default-session-settings/default-session-settings.js'
 import { ProjectFileReader } from '../project-file/project-file-reader.js'

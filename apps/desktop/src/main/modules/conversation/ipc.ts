@@ -593,6 +593,8 @@ export function registerConversationIpcHandlers(
             sessionId: payload.sessionId,
             observation: payload.observation,
             session: payload.session,
+            ...(payload.receivedInputIds ? { receivedInputIds: payload.receivedInputIds } : {}),
+            ...(payload.queuedInputIds ? { queuedInputIds: payload.queuedInputIds } : {}),
             // Message identity is a durable send ACK even when its document is
             // reading another Session. Retain it without transmitting the body.
             messages: payload.messages

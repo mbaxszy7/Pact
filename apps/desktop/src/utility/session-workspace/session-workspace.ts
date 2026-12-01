@@ -49,6 +49,7 @@ import {
   StaleSessionGroupError,
 } from '@pact/persistence'
 
+import { recordDiagnostic } from '../../diagnostics/utility-log'
 import { DefaultSessionSettings } from '../default-session-settings/default-session-settings'
 import {
   SessionWorktreeError,
@@ -642,17 +643,69 @@ export class SessionWorkspace {
     })
   }
 
-  savePermission(input: SessionPermissionSaveInput): RpcResult<SessionCatalogChange> {
-    if (this.sessions.find(input.sessionId)?.parentSessionId) {
-      return {
-        ok: false,
-        error: {
-          code: 'CONFLICT',
-          message: 'Side chat permissions are read-only and inherit from the main chat.',
-        },
+  async saveSettingsAndReconcile(
+    input: SessionSettingsSaveInput,
+    reconcile: (sessionId: string) => Promise<void>,
+    onResult: (result: RpcResult<SessionSettingsSaveResult>) => void,
+  ): Promise<void> {
+    let result = await this.saveSettings(input)
+    if (result.ok || result.error.code === 'UNCERTAIN') {
+      try {
+        await reconcile(input.sessionId)
+      } catch {
+        recordDiagnostic({ operation: 'utility', phase: 'failed', level: 'warn' })
+        if (result.ok) {
+          result = {
+            ok: false,
+            error: {
+              code: 'UNCERTAIN',
+              message:
+                'Session settings were saved, but retiring the previous Full access agent process could not be confirmed.',
+            },
+          }
+        }
       }
     }
+    onResult(result)
+  }
+
+  async savePermissionAndReconcile(
+    input: SessionPermissionSaveInput,
+    reconcile: (sessionId: string) => Promise<void>,
+    onResult: (result: RpcResult<SessionCatalogChange>) => void,
+  ): Promise<void> {
+    let result = this.savePermission(input)
+    if (result.ok || result.error.code === 'UNCERTAIN') {
+      try {
+        await reconcile(input.sessionId)
+      } catch {
+        recordDiagnostic({ operation: 'utility', phase: 'failed', level: 'warn' })
+        if (result.ok) {
+          result = {
+            ok: false,
+            error: {
+              code: 'UNCERTAIN',
+              message:
+                'Session permission was saved, but retiring the previous Full access agent process could not be confirmed.',
+            },
+          }
+        }
+      }
+    }
+    onResult(result)
+  }
+
+  savePermission(input: SessionPermissionSaveInput): RpcResult<SessionCatalogChange> {
     try {
+      if (this.sessions.find(input.sessionId)?.parentSessionId) {
+        return {
+          ok: false,
+          error: {
+            code: 'CONFLICT',
+            message: 'Side chat permissions are read-only and inherit from the main chat.',
+          },
+        }
+      }
       return { ok: true, value: this.sessions.savePermission(input) }
     } catch (error) {
       if (error instanceof OversizedCatalogSessionError) {
@@ -669,16 +722,16 @@ export class SessionWorkspace {
   }
 
   saveSpeed(input: SessionSpeedSaveInput): RpcResult<SessionCatalogChange> {
-    if (this.sessions.find(input.sessionId)?.parentSessionId) {
-      return {
-        ok: false,
-        error: {
-          code: 'CONFLICT',
-          message: 'Side chat speed is read-only and inherit from the main chat.',
-        },
-      }
-    }
     try {
+      if (this.sessions.find(input.sessionId)?.parentSessionId) {
+        return {
+          ok: false,
+          error: {
+            code: 'CONFLICT',
+            message: 'Side chat speed is read-only and inherit from the main chat.',
+          },
+        }
+      }
       return { ok: true, value: this.sessions.saveSpeed(input) }
     } catch (error) {
       return {

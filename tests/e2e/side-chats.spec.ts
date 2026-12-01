@@ -2,11 +2,8 @@ import { expect, type ElectronApplication, type Page } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 
-import {
-  PactDatabase,
-  conversationCutoffs,
-  sessions,
-} from '../../packages/persistence/src/index.js'
+import { PactDatabase } from '../../packages/persistence/src/index.js'
+import { conversationCutoffs, sessions } from '../../packages/persistence/src/schema/index.js'
 import { quitPact } from './native-quit.js'
 import { ReadonlyFixtureDatabase } from './readonly-fixture-database.js'
 import { createRuntimeFixture, test, type RuntimeFixture } from './runtime-fixture.js'

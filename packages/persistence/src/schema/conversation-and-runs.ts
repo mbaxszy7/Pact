@@ -1,0 +1,792 @@
+import { sql } from 'drizzle-orm'
+import {
+  check,
+  index,
+  integer,
+  primaryKey,
+  sqliteTable,
+  text,
+  uniqueIndex,
+} from 'drizzle-orm/sqlite-core'
+
+import { conversationImageAssets } from './foundation.js'
+import { sessions } from './projects-and-sessions.js'
+
+export const conversationMessages = sqliteTable(
+  'conversation_messages',
+  {
+    id: text('id').primaryKey(),
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    runId: text('run_id'),
+    replyToMessageId: text('reply_to_message_id'),
+    isVisible: integer('is_visible', { mode: 'boolean' }).notNull().default(true),
+    role: text('role', { enum: ['user', 'assistant', 'system'] }).notNull(),
+    agentId: text('agent_id', { enum: ['claude', 'codex', 'agy'] }),
+    routeKind: text('route_kind', { enum: ['primary', 'agent', 'all'] }),
+    routeAgentsJson: text('route_agents_json'),
+    skillInvocationJson: text('skill_invocation_json'),
+    routePendingAgentId: text('route_pending_agent_id', { enum: ['claude', 'codex', 'agy'] }),
+    sourceMessageId: text('source_message_id'),
+    originSideChatJson: text('origin_side_chat_json'),
+    workspaceRestoreJson: text('workspace_restore_json'),
+    content: text('content').notNull(),
+    contentRevision: integer('content_revision').notNull().default(0),
+    state: text('state', { enum: ['complete', 'streaming', 'incomplete'] }).notNull(),
+    sequence: integer('sequence').notNull(),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('conversation_messages_session_sequence_unique').on(
+      table.sessionId,
+      table.sequence,
+    ),
+    index('conversation_messages_session_role_state_sequence_idx').on(
+      table.sessionId,
+      table.role,
+      table.state,
+      table.sequence,
+    ),
+    index('conversation_messages_run_role_idx').on(table.runId, table.role),
+    index('conversation_messages_native_complete_idx')
+      .on(table.runId, table.id)
+      .where(
+        sql`${table.role} = 'assistant' AND ${table.isVisible} = 1 AND ${table.state} = 'complete' AND length(${table.content}) > 0`,
+      ),
+    index('conversation_messages_session_visible_sequence_idx').on(
+      table.sessionId,
+      table.isVisible,
+      table.sequence,
+    ),
+    index('conversation_messages_archived_background_idx')
+      .on(table.sessionId, table.sequence)
+      .where(
+        sql`${table.isVisible} = 0 AND ${table.role} = 'assistant' AND ${table.runId} IS NULL AND ${table.sourceMessageId} IS NOT NULL`,
+      ),
+    uniqueIndex('conversation_messages_visible_reply_unique')
+      .on(table.replyToMessageId, table.agentId)
+      .where(
+        sql`${table.role} = 'assistant' AND ${table.isVisible} = 1 AND ${table.replyToMessageId} IS NOT NULL`,
+      ),
+    index('conversation_messages_pending_route_idx')
+      .on(table.routePendingAgentId, table.sessionId)
+      .where(sql`${table.routePendingAgentId} IS NOT NULL`),
+  ],
+)
+
+export const agentRuns = sqliteTable(
+  'agent_runs',
+  {
+    collaborationTaskId: text('collaboration_task_id'),
+    answerFormat: text('answer_format', {
+      enum: ['collaboration_envelope_v5'],
+    }),
+    collaborationKind: text('collaboration_kind', { enum: ['plan', 'build', 'review'] }),
+    collaborationStage: text('collaboration_stage', {
+      enum: [
+        'plan',
+        'plan_review',
+        'implement',
+        'code_review',
+        'collaborate',
+        'respond',
+        'repair',
+        'reply',
+      ],
+    }),
+    id: text('id').primaryKey(),
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    userMessageId: text('user_message_id').notNull(),
+    agentId: text('agent_id', { enum: ['claude', 'codex', 'agy'] }).notNull(),
+    status: text('status', {
+      enum: ['starting', 'running', 'recovering', 'completed', 'failed', 'interrupted'],
+    }).notNull(),
+    attemptCount: integer('attempt_count').notNull(),
+    settingsRevision: integer('settings_revision').notNull(),
+    model: text('model'),
+    permissionMode: text('permission_mode', { enum: ['native', 'ask', 'auto', 'full'] })
+      .notNull()
+      .default('native'),
+    effort: text('effort'),
+    speed: text('speed', { enum: ['native', 'standard', 'fast'] })
+      .notNull()
+      .default('native'),
+    observedSpeed: text('observed_speed', { enum: ['standard', 'fast'] }),
+    speedDetail: text('speed_detail'),
+    nativeSessionId: text('native_session_id'),
+    nativeTurnId: text('native_turn_id'),
+    nativeInputIdsJson: text('native_input_ids_json').notNull().default('[]'),
+    forkSourceRunId: text('fork_source_run_id'),
+    bindingGeneration: integer('binding_generation').notNull().default(1),
+    executorId: text('executor_id'),
+    controlDisposition: text('control_disposition', { enum: ['retained', 'abandoned'] })
+      .notNull()
+      .default('retained'),
+    dispatchPhase: text('dispatch_phase', {
+      enum: ['not_sent', 'possibly_sent', 'accepted', 'ended', 'rejected'],
+    })
+      .notNull()
+      .default('not_sent'),
+    nativeOutcome: text('native_outcome', { enum: ['completed', 'failed', 'interrupted'] }),
+    nativeEffectsState: text('native_effects_state', {
+      enum: ['not_dispatched', 'pending', 'settled', 'unknown'],
+    })
+      .notNull()
+      .default('unknown'),
+    nativeEffectsReason: text('native_effects_reason'),
+    workspaceRecordingUnavailableReason: text('workspace_recording_unavailable_reason'),
+    reexecutedFromRunId: text('reexecuted_from_run_id'),
+    reexecutionOperationId: text('reexecution_operation_id'),
+    automaticRecoveryRevoked: integer('automatic_recovery_revoked', { mode: 'boolean' })
+      .notNull()
+      .default(false),
+    failureKind: text('failure_kind', {
+      enum: [
+        'transient_transport',
+        'agent_process_crash',
+        'authentication_required',
+        'quota_or_rate_limit',
+        'runtime_incompatible',
+        'native_session_occupied',
+        'protocol_error',
+        'response_too_large',
+        'permission_blocked',
+        'unknown_delivery',
+        'context_resume_failed',
+        'context_limit',
+        'user_stopped',
+      ],
+    }),
+    failureMessage: text('failure_message'),
+    handoffSourceIds: text('handoff_source_ids').notNull().default('[]'),
+    handoffMessageCount: integer('handoff_message_count').notNull().default(0),
+    peerProposalId: text('peer_proposal_id'),
+    peerProposalTargetAgentId: text('peer_proposal_target_agent_id', {
+      enum: ['claude', 'codex', 'agy'],
+    }),
+    peerProposalKind: text('peer_proposal_kind', {
+      enum: ['supplement', 'fact_check', 'challenge', 'review'],
+    }),
+    peerProposalReason: text('peer_proposal_reason'),
+    peerProposalState: text('peer_proposal_state', {
+      enum: ['pending', 'accepted', 'dismissed', 'superseded'],
+    }),
+    peerProposalAcceptedMessageId: text('peer_proposal_accepted_message_id'),
+    workspaceChangesJson: text('workspace_changes_json'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('agent_runs_one_active_per_session')
+      .on(table.sessionId)
+      .where(
+        sql`${table.status} IN ('starting', 'running', 'recovering') AND ${table.controlDisposition} <> 'abandoned'`,
+      ),
+    index('agent_runs_session_created_idx').on(table.sessionId, table.createdAt),
+    index('agent_runs_session_unsettled_work_idx')
+      .on(table.sessionId)
+      .where(
+        sql`(${table.status} IN ('starting', 'running', 'recovering') AND ${table.controlDisposition} <> 'abandoned') OR ${table.nativeEffectsState} IN ('pending', 'unknown')`,
+      ),
+    index('agent_runs_native_quit_unsettled_idx')
+      .on(table.sessionId)
+      .where(
+        sql`${table.forkSourceRunId} IS NULL AND ((${table.status} IN ('starting', 'running', 'recovering') AND ${table.controlDisposition} <> 'abandoned') OR ${table.nativeEffectsState} IN ('pending', 'unknown') OR (${table.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${table.nativeOutcome} IS NULL))`,
+      ),
+    index('agent_runs_session_agent_generation_idx').on(
+      table.sessionId,
+      table.agentId,
+      table.bindingGeneration,
+    ),
+    index('agent_runs_native_latest_idx').on(table.sessionId, table.agentId, table.createdAt),
+    index('agent_runs_native_generation_latest_idx').on(
+      table.sessionId,
+      table.agentId,
+      table.bindingGeneration,
+      table.createdAt,
+    ),
+    index('agent_runs_native_unacknowledged_idx')
+      .on(table.sessionId, table.agentId, table.createdAt)
+      .where(
+        sql`${table.forkSourceRunId} IS NULL AND ${table.controlDisposition} <> 'abandoned' AND ${table.dispatchPhase} IN ('possibly_sent', 'accepted') AND ${table.status} IN ('failed', 'interrupted', 'recovering') AND ${table.nativeOutcome} IS NULL`,
+      ),
+    index('agent_runs_user_created_idx').on(table.userMessageId, table.createdAt, table.id),
+    index('agent_runs_user_artifacts_idx')
+      .on(table.userMessageId, table.agentId, table.createdAt, table.id)
+      .where(
+        sql`${table.workspaceChangesJson} IS NOT NULL OR ${table.controlDisposition} = 'abandoned'`,
+      ),
+    uniqueIndex('agent_runs_reexecution_operation_idx')
+      .on(table.reexecutionOperationId)
+      .where(sql`${table.reexecutionOperationId} IS NOT NULL`),
+    index('agent_runs_session_agent_accepted_idx')
+      .on(table.sessionId, table.agentId, table.createdAt)
+      .where(sql`${table.nativeTurnId} IS NOT NULL`),
+    index('agent_runs_user_agent_accepted_idx')
+      .on(table.userMessageId, table.agentId)
+      .where(sql`${table.nativeTurnId} IS NOT NULL`),
+    uniqueIndex('agent_runs_peer_proposal_unique')
+      .on(table.peerProposalId)
+      .where(sql`${table.peerProposalId} IS NOT NULL`),
+  ],
+)
+
+/** Presentation cut points; bodies and Comment identity remain ordinary Message sources. */
+export const conversationOutputSnapshots = sqliteTable(
+  'conversation_output_snapshots',
+  {
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    runId: text('run_id')
+      .notNull()
+      .references(() => agentRuns.id, { onDelete: 'cascade' }),
+    ordinal: integer('ordinal').notNull(),
+    afterMessageId: text('after_message_id')
+      .notNull()
+      .references(() => conversationMessages.id),
+    sourceMessageId: text('source_message_id').references(() => conversationMessages.id),
+    sourceSequence: integer('source_sequence'),
+    afterSequence: integer('after_sequence').notNull().default(0),
+    hasBody: integer('has_body', { mode: 'boolean' }).notNull().default(false),
+    frozen: integer('frozen', { mode: 'boolean' }).notNull().default(false),
+    contextSequence: integer('context_sequence').notNull(),
+    contextRank: integer('context_rank').notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.runId, table.ordinal] }),
+    uniqueIndex('conversation_output_snapshots_source_unique').on(table.sourceMessageId),
+    index('conversation_output_snapshots_session_idx').on(table.sessionId, table.runId),
+    index('conversation_output_snapshots_source_order_idx').on(
+      table.sessionId,
+      table.sourceSequence,
+      table.sourceMessageId,
+    ),
+    index('conversation_output_snapshots_input_order_idx').on(
+      table.sessionId,
+      table.afterSequence,
+      table.runId,
+    ),
+    index('conversation_output_snapshots_context_order_idx')
+      .on(table.sessionId, table.contextSequence, table.runId)
+      .where(sql`${table.ordinal}=0`),
+  ],
+)
+
+export const conversationMessageImages = sqliteTable(
+  'conversation_message_images',
+  {
+    messageId: text('message_id')
+      .notNull()
+      .references(() => conversationMessages.id, { onDelete: 'cascade' }),
+    ordinal: integer('ordinal').notNull(),
+    imageId: text('image_id')
+      .notNull()
+      .references(() => conversationImageAssets.id),
+  },
+  (t) => [
+    primaryKey({ columns: [t.messageId, t.ordinal] }),
+    uniqueIndex('conversation_message_images_unique_idx').on(t.messageId, t.imageId),
+    index('conversation_message_images_asset_idx').on(t.imageId),
+  ],
+)
+
+/** Ordered temporary inputs and sealed answer versions; referenced versions survive cleanup. */
+
+export const conversationBodyInputs = sqliteTable(
+  'conversation_body_inputs',
+  {
+    projectionBasis: text('projection_basis', {
+      enum: ['markdown-visible-v2', 'plain-visible-v1'],
+    }),
+    projectionPages: integer('projection_pages'),
+    sourceRunId: text('source_run_id').references(() => agentRuns.id, { onDelete: 'cascade' }),
+    pendingReceiptId: text('pending_receipt_id'),
+    id: text('id').primaryKey(),
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    clientMessageId: text('client_message_id').notNull(),
+    ownerKey: text('owner_key').notNull(),
+    purpose: text('purpose', { enum: ['input', 'answer', 'collaboration', 'cutoff'] }).notNull(),
+    bytes: integer('bytes').notNull().default(0),
+    chars: integer('chars').notNull().default(0),
+    parts: integer('parts').notNull().default(0),
+    sealed: integer('sealed', { mode: 'boolean' }).notNull().default(false),
+    hash: text('hash'),
+    committedMessageId: text('committed_message_id').references(() => conversationMessages.id, {
+      onDelete: 'cascade',
+    }),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('conversation_body_inputs_owner_nonce_idx')
+      .on(table.ownerKey, table.sessionId, table.clientMessageId, table.purpose)
+      .where(sql`${table.committedMessageId} IS NULL`),
+    index('conversation_body_inputs_owner_capacity_idx')
+      .on(table.ownerKey, table.bytes, table.parts)
+      .where(
+        sql`${table.committedMessageId} IS NULL AND ${table.pendingReceiptId} IS NULL AND ${table.sourceRunId} IS NULL AND ${table.purpose} <> 'cutoff'`,
+      ),
+    index('conversation_body_inputs_bytes_idx')
+      .on(table.bytes, table.parts)
+      .where(
+        sql`${table.committedMessageId} IS NULL AND ${table.pendingReceiptId} IS NULL AND ${table.sourceRunId} IS NULL AND ${table.purpose} <> 'cutoff'`,
+      ),
+    index('conversation_body_inputs_unreferenced_expiry_idx')
+      .on(table.updatedAt)
+      .where(
+        sql`${table.committedMessageId} IS NULL AND ${table.pendingReceiptId} IS NULL AND ${table.sourceRunId} IS NULL AND ${table.purpose} <> 'cutoff'`,
+      ),
+  ],
+)
+
+export const conversationBodyParts = sqliteTable(
+  'conversation_body_parts',
+  {
+    inputId: text('input_id')
+      .notNull()
+      .references(() => conversationBodyInputs.id, { onDelete: 'cascade' }),
+    offset: integer('offset').notNull(),
+    text: text('text').notNull(),
+    endBytes: integer('end_bytes').notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.inputId, table.offset] }),
+    index('conversation_body_parts_input_end_bytes_idx').on(table.inputId, table.endBytes),
+  ],
+)
+
+export const anchoredComments = sqliteTable(
+  'anchored_comments',
+  {
+    pendingReceiptId: text('pending_receipt_id'),
+    draftRevision: integer('draft_revision').notNull().default(1),
+    answerKey: text('answer_key'),
+    returnOperationId: text('return_operation_id'),
+    id: text('id').primaryKey(),
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    body: text('body').notNull(),
+    anchorJson: text('anchor_json').notNull(),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+    sentWithMessageId: text('sent_with_message_id').references(() => conversationMessages.id, {
+      onDelete: 'restrict',
+    }),
+    position: integer('position').notNull(),
+  },
+  (table) => [
+    uniqueIndex('anchored_comments_session_position_unique').on(table.sessionId, table.position),
+    index('anchored_comments_sent_message_position_idx').on(
+      table.sentWithMessageId,
+      table.position,
+    ),
+    index('anchored_comments_message_source_idx')
+      .on(table.sessionId, sql`json_extract(${table.anchorJson}, '$.messageId')`)
+      .where(sql`json_extract(${table.anchorJson}, '$.type') = 'message'`),
+    index('anchored_comments_session_draft_position_idx')
+      .on(table.sessionId, table.position)
+      .where(sql`${table.sentWithMessageId} IS NULL`),
+    index('anchored_comments_active_return_owner_idx')
+      .on(table.sessionId, table.returnOperationId)
+      .where(sql`${table.sentWithMessageId} IS NULL AND ${table.pendingReceiptId} IS NULL`),
+    uniqueIndex('anchored_comments_unsent_answer_unique')
+      .on(table.sessionId, table.answerKey)
+      .where(
+        sql`${table.sentWithMessageId} IS NULL AND ${table.pendingReceiptId} IS NULL AND ${table.answerKey} IS NOT NULL`,
+      ),
+  ],
+)
+
+export const commentDraftReceipts = sqliteTable(
+  'comment_draft_receipts',
+  {
+    requestId: text('request_id').primaryKey(),
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    commentId: text('comment_id').notNull(),
+    payloadHash: text('payload_hash').notNull(),
+    commentsRevision: integer('comments_revision').notNull(),
+    createdAt: text('created_at').notNull(),
+  },
+  (t) => [index('comment_draft_receipts_session_idx').on(t.sessionId, t.createdAt)],
+)
+
+export const agentRunActivities = sqliteTable(
+  'agent_run_activities',
+  {
+    id: text('id').primaryKey(),
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    runId: text('run_id')
+      .notNull()
+      .references(() => agentRuns.id, { onDelete: 'cascade' }),
+    agentId: text('agent_id', { enum: ['claude', 'codex', 'agy'] }).notNull(),
+    nativeId: text('native_id').notNull(),
+    kind: text('kind', { enum: ['reasoning', 'tool'] }).notNull(),
+    toolName: text('tool_name'),
+    title: text('title').notNull(),
+    detail: text('detail'),
+    detailRevision: integer('detail_revision').notNull().default(0),
+    status: text('status', { enum: ['running', 'completed', 'failed', 'interrupted'] }).notNull(),
+    sequence: integer('sequence').notNull(),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('agent_run_activities_run_kind_native_unique').on(
+      table.runId,
+      table.kind,
+      table.nativeId,
+    ),
+    uniqueIndex('agent_run_activities_session_sequence_unique').on(table.sessionId, table.sequence),
+    index('agent_run_activities_run_sequence_idx').on(table.runId, table.sequence),
+    index('agent_run_activities_run_status_idx').on(table.runId, table.status),
+  ],
+)
+
+export const nativeAgentContexts = sqliteTable(
+  'native_agent_contexts',
+  {
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    agentId: text('agent_id', { enum: ['claude', 'codex', 'agy'] }).notNull(),
+    nativeSessionId: text('native_session_id').notNull(),
+    bindingGeneration: integer('binding_generation').notNull().default(1),
+    executorId: text('executor_id'),
+    continuationState: text('continuation_state', {
+      enum: ['ready', 'responding', 'waiting_user', 'checking', 'recovery_required', 'rebuilding'],
+    })
+      .notNull()
+      .default('recovery_required'),
+    recoveryReason: text('recovery_reason'),
+    recoveryAction: text('recovery_action', { enum: ['retry', 'rebuild', 'none'] }),
+    permissionRequestsJson: text('permission_requests_json'),
+    state: text('state', {
+      enum: [
+        'active',
+        'interrupted',
+        'missing',
+        'rebuilding',
+        'unavailable',
+        'uncertain',
+        'superseded',
+      ],
+    }).notNull(),
+    lastRunId: text('last_run_id'),
+    recoveryFailureKind: text('recovery_failure_kind', {
+      enum: [
+        'transient_transport',
+        'agent_process_crash',
+        'authentication_required',
+        'quota_or_rate_limit',
+        'runtime_incompatible',
+        'native_session_occupied',
+        'protocol_error',
+        'response_too_large',
+        'permission_blocked',
+        'unknown_delivery',
+        'context_resume_failed',
+        'context_limit',
+        'user_stopped',
+      ],
+    }),
+    recoveryFailureMessage: text('recovery_failure_message'),
+    rebuildMessageCount: integer('rebuild_message_count'),
+    rebuiltThroughSequence: integer('rebuilt_through_sequence'),
+    forkThroughSequence: integer('fork_through_sequence'),
+    deliveredCutoffIdsJson: text('delivered_cutoff_ids_json'),
+    workspaceSyncJournalSeq: integer('workspace_sync_journal_seq').notNull().default(-1),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.sessionId, table.agentId] }),
+    index('native_contexts_pending_permission_idx')
+      .on(table.sessionId, table.agentId)
+      .where(sql`${table.permissionRequestsJson} IS NOT NULL`),
+    index('native_contexts_quit_unsettled_idx')
+      .on(table.sessionId)
+      .where(sql`${table.continuationState} IN ('responding', 'waiting_user')`),
+    index('native_contexts_recovery_idx')
+      .on(table.sessionId)
+      .where(
+        sql`${table.continuationState} IN ('responding','waiting_user','checking','rebuilding')`,
+      ),
+  ],
+)
+
+export const agentEventJournal = sqliteTable(
+  'agent_event_journal',
+  {
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    sequence: integer('sequence').notNull(),
+    runId: text('run_id').notNull(),
+    eventType: text('event_type').notNull(),
+    payload: text('payload').notNull(),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.sessionId, table.sequence] }),
+    index('agent_event_journal_run_type_sequence').on(table.runId, table.eventType, table.sequence),
+    index('agent_event_journal_reported_title')
+      .on(table.sessionId)
+      .where(
+        sql`${table.eventType} = 'session.title.updated' AND json_extract(${table.payload}, '$.titleAdopted') = 1`,
+      ),
+    index('agent_event_journal_workspace_sync_idx')
+      .on(table.sessionId, table.sequence)
+      .where(
+        sql`${table.eventType} IN ('workspace.checkpoint_restored', 'workspace.round_undone')`,
+      ),
+  ],
+)
+
+export const nativeRebuildOperations = sqliteTable(
+  'native_rebuild_operations',
+  {
+    id: text('id').primaryKey(),
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    agentId: text('agent_id', { enum: ['claude', 'codex', 'agy'] }).notNull(),
+    oldGeneration: integer('old_generation').notNull(),
+    oldNativeSessionId: text('old_native_session_id'),
+    oldRunId: text('old_run_id').references(() => agentRuns.id, { onDelete: 'set null' }),
+    abandon: integer('abandon', { mode: 'boolean' }).notNull(),
+    stage: text('stage', {
+      enum: [
+        'preparing',
+        'creating',
+        'seeding',
+        'unconfirmed',
+        'completed',
+        'failed',
+        'superseded',
+      ],
+    }).notNull(),
+    provisionalNativeSessionId: text('provisional_native_session_id'),
+    sourceHash: text('source_hash'),
+    sourceChunksJson: text('source_chunks_json'),
+    initializationWitnessJson: text('initialization_witness_json'),
+    returnedInputJson: text('returned_input_json'),
+    messageCount: integer('message_count').notNull().default(0),
+    throughSequence: integer('through_sequence').notNull().default(-1),
+    failureReason: text('failure_reason'),
+    checkAction: text('check_action', { enum: ['inspect', 'rebuild'] })
+      .notNull()
+      .default('inspect'),
+    nativeWorkState: text('native_work_state', {
+      enum: ['not_dispatched', 'pending', 'unknown', 'settled'],
+    })
+      .notNull()
+      .default('not_dispatched'),
+    creationExecutorId: text('creation_executor_id'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('native_rebuild_operations_returned_input_idx')
+      .on(table.sessionId)
+      .where(sql`json_extract(${table.returnedInputJson}, '$.state') IN ('pending', 'installed')`),
+    index('native_rebuild_operations_unsettled_work_idx')
+      .on(table.sessionId)
+      .where(sql`${table.nativeWorkState} IN ('pending', 'unknown')`),
+    index('native_rebuild_operations_binding_idx').on(
+      table.sessionId,
+      table.agentId,
+      table.createdAt,
+      table.id,
+    ),
+    uniqueIndex('native_rebuild_operations_one_pending_idx')
+      .on(table.sessionId, table.agentId)
+      .where(sql`${table.stage} IN ('preparing', 'creating', 'seeding', 'unconfirmed')`),
+  ],
+)
+
+export const sessionForkOperations = sqliteTable(
+  'session_fork_operations',
+  {
+    id: text('id').primaryKey(),
+    sessionId: text('session_id')
+      .notNull()
+      .unique()
+      .references(() => sessions.id, { onDelete: 'restrict' }),
+    sourceSessionId: text('source_session_id').notNull(),
+    sourceMessageId: text('source_message_id').notNull(),
+    sourceSequence: integer('source_sequence').notNull(),
+    sourceRevision: text('source_revision').notNull(),
+    settingsRevision: integer('settings_revision').notNull(),
+    fullConsentJson: text('full_consent_json').notNull(),
+    revision: integer('revision').notNull().default(1),
+    ready: integer('ready', { mode: 'boolean' }).notNull().default(false),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [index('session_forks_source_pending_idx').on(table.sourceSessionId, table.ready)],
+)
+
+export const nativeForkIntents = sqliteTable(
+  'native_fork_intents',
+  {
+    operationId: text('operation_id')
+      .notNull()
+      .references(() => sessionForkOperations.id, { onDelete: 'restrict' }),
+    agentId: text('agent_id', { enum: ['claude', 'codex', 'agy'] }).notNull(),
+    sourceJson: text('source_json').notNull(),
+    state: text('state', {
+      enum: ['prepared', 'forking', 'unconfirmed', 'initializing', 'ready', 'error'],
+    }).notNull(),
+    dispatched: integer('dispatched', { mode: 'boolean' }).notNull().default(false),
+    candidateMissing: integer('candidate_missing', { mode: 'boolean' }).notNull().default(false),
+    candidateVerified: integer('candidate_verified', { mode: 'boolean' }).notNull().default(false),
+    phase: text('phase', { enum: ['fork', 'initialize'] })
+      .notNull()
+      .default('fork'),
+    settingsRevision: integer('settings_revision').notNull().default(1),
+    nativeSessionId: text('native_session_id'),
+    witnessJson: text('witness_json'),
+    executorId: text('executor_id'),
+    nativeWorkState: text('native_work_state', {
+      enum: ['not_dispatched', 'pending', 'unknown', 'settled'],
+    })
+      .notNull()
+      .default('not_dispatched'),
+    reason: text('reason'),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.operationId, table.agentId] }),
+    index('native_fork_intents_work_idx').on(table.nativeWorkState, table.operationId),
+    index('native_fork_intents_recovery_idx')
+      .on(table.operationId)
+      .where(
+        sql`${table.nativeWorkState} = 'pending' OR ${table.state} IN ('forking','initializing') OR (${table.state} = 'prepared' AND ${table.dispatched} = 0)`,
+      ),
+  ],
+)
+
+export const nativeForkCandidateReceipts = sqliteTable(
+  'native_fork_candidate_receipts',
+  {
+    operationId: text('operation_id')
+      .notNull()
+      .references(() => sessionForkOperations.id, { onDelete: 'restrict' }),
+    agentId: text('agent_id', { enum: ['claude', 'codex', 'agy'] }).notNull(),
+    nativeSessionId: text('native_session_id').notNull(),
+    witnessJson: text('witness_json').notNull(),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.operationId, table.agentId, table.nativeSessionId] })],
+)
+
+/** Exact pathless root input and native-effective receipts; never an executable queue. */
+export const runExecutionInputs = sqliteTable('run_execution_inputs', {
+  runId: text('run_id')
+    .primaryKey()
+    .references(() => agentRuns.id, { onDelete: 'cascade' }),
+  documentJson: text('document_json').notNull(),
+  requestedJson: text('requested_json').notNull(),
+  effectiveJson: text('effective_json'),
+  executorId: text('executor_id'),
+  nativeSessionId: text('native_session_id'),
+  proofJson: text('proof_json'),
+  nativeGeneration: text('native_generation').notNull(),
+  configurationGeneration: integer('configuration_generation').notNull(),
+  utilityEpoch: text('utility_epoch').notNull(),
+  createdAt: text('created_at').notNull(),
+})
+
+export const conversationCutoffs = sqliteTable(
+  'conversation_cutoffs',
+  {
+    id: text('id').primaryKey(),
+    sourceSessionId: text('source_session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    ownerKind: text('owner_kind', { enum: ['side_chat', 'sync_main'] }).notNull(),
+    ownerOperationId: text('owner_operation_id').notNull(),
+    maxMessageSequence: integer('max_message_sequence').notNull(),
+    sessionMutationSeq: integer('session_mutation_seq').notNull(),
+    streamingMessageId: text('streaming_message_id'),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('conversation_cutoffs_owner_unique_idx').on(
+      table.ownerKind,
+      table.ownerOperationId,
+    ),
+    index('conversation_cutoffs_source_seq_idx').on(
+      table.sourceSessionId,
+      table.sessionMutationSeq,
+    ),
+    index('conversation_cutoffs_source_max_msg_idx').on(
+      table.sourceSessionId,
+      table.maxMessageSequence,
+      table.sessionMutationSeq,
+    ),
+    check(
+      'conversation_cutoffs_bounds_check',
+      sql.raw('max_message_sequence >= -1 AND session_mutation_seq >= 1'),
+    ),
+  ],
+)
+
+export const conversationCutoffRevisions = sqliteTable(
+  'conversation_cutoff_revisions',
+  {
+    id: text('id').primaryKey(),
+    sourceSessionId: text('source_session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    messageId: text('message_id').references(() => conversationMessages.id, {
+      onDelete: 'set null',
+    }),
+    preservedMessageId: text('preserved_message_id').notNull(),
+    messageSequence: integer('message_sequence').notNull(),
+    role: text('role', { enum: ['user', 'assistant', 'system'] }).notNull(),
+    agentId: text('agent_id', { enum: ['claude', 'codex', 'agy'] }),
+    messageCreatedAt: text('message_created_at').notNull(),
+    validUpToMutationSeq: integer('valid_up_to_mutation_seq').notNull(),
+    state: text('state', { enum: ['complete', 'streaming', 'incomplete'] }).notNull(),
+    isVisible: integer('is_visible', { mode: 'boolean' }).notNull(),
+    contentInline: text('content_inline'),
+    bodyInputId: text('body_input_id').references(() => conversationBodyInputs.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('conversation_cutoff_revisions_msg_seq_unique_idx').on(
+      table.preservedMessageId,
+      table.validUpToMutationSeq,
+    ),
+    index('conversation_cutoff_revisions_source_msg_idx').on(
+      table.sourceSessionId,
+      table.preservedMessageId,
+      table.validUpToMutationSeq,
+    ),
+    index('conversation_cutoff_revisions_source_seq_idx').on(
+      table.sourceSessionId,
+      table.messageSequence,
+      table.validUpToMutationSeq,
+    ),
+    index('conversation_cutoff_revisions_body_input_idx').on(table.bodyInputId),
+    check(
+      'conversation_cutoff_revisions_body_check',
+      sql.raw(
+        '(content_inline IS NOT NULL AND body_input_id IS NULL) OR (content_inline IS NULL AND body_input_id IS NOT NULL)',
+      ),
+    ),
+  ],
+)

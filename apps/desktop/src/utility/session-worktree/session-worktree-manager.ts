@@ -5,6 +5,7 @@ import { basename, join, resolve } from 'node:path'
 
 import {
   PROJECT_BRANCH_LIST_LIMIT,
+  SESSION_WORKTREE_BRANCH_LIMIT,
   SESSION_WORKTREE_OPERATION_TIMEOUT_MS,
   type AppError,
   type ProjectWorktreeListItem,
@@ -482,7 +483,10 @@ export class SessionWorktreeManager {
           value: {
             projectId,
             isGitRepo: true,
-            currentBranch: headInfo.branch,
+            currentBranch:
+              headInfo.branch && headInfo.branch.length <= SESSION_WORKTREE_BRANCH_LIMIT
+                ? headInfo.branch
+                : null,
             detachedCommit: headInfo.detachedCommit,
             branches,
             worktrees: items,
@@ -1598,7 +1602,7 @@ export class SessionWorktreeManager {
       .toString('utf8')
       .split(/\r?\n/u)
       .map((line) => line.trim())
-      .filter((line) => line.length > 0)
+      .filter((line) => line.length > 0 && line.length <= SESSION_WORKTREE_BRANCH_LIMIT)
       .slice(0, PROJECT_BRANCH_LIST_LIMIT)
   }
 
@@ -1750,6 +1754,12 @@ export class SessionWorktreeManager {
     if (chosenRef.startsWith('-')) {
       throw new SessionWorktreeError('VALIDATION', `“${chosenRef}” is not a valid Git base ref.`)
     }
+    if (chosenRef.length > SESSION_WORKTREE_BRANCH_LIMIT) {
+      throw new SessionWorktreeError(
+        'VALIDATION',
+        `Base branch name exceeds the ${SESSION_WORKTREE_BRANCH_LIMIT}-character limit. Choose a shorter branch or switch branches first.`,
+      )
+    }
     const verifyRes = await workspaceGitBuffer(
       ['rev-parse', '--verify', '--end-of-options', `${chosenRef}^{commit}`],
       topLevel,
@@ -1783,6 +1793,12 @@ export class SessionWorktreeManager {
       throw new SessionWorktreeError(
         'VALIDATION',
         `“${branchName}” is not a valid Git branch name.`,
+      )
+    }
+    if (branchName.length > SESSION_WORKTREE_BRANCH_LIMIT) {
+      throw new SessionWorktreeError(
+        'VALIDATION',
+        `Branch name exceeds the ${SESSION_WORKTREE_BRANCH_LIMIT}-character limit.`,
       )
     }
     const formatCheck = await workspaceGitBuffer(

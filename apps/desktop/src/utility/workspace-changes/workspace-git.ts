@@ -275,6 +275,13 @@ export async function readRepoDriverDisableArgs(
   return overrides
 }
 
+export class WorkspaceGitTimeoutError extends Error {
+  constructor(message = 'Git exceeded its workspace deadline.') {
+    super(message)
+    this.name = 'WorkspaceGitTimeoutError'
+  }
+}
+
 /** Hardened, bounded Git subprocess returning raw bytes (safe for binary blobs and `-z` output). */
 export async function workspaceGitBuffer(
   args: string[],
@@ -290,10 +297,7 @@ export async function workspaceGitBuffer(
     WORKSPACE_OPERATION_TIMEOUT_MS,
     Math.max(1_000, options.timeoutMs ?? WORKSPACE_OPERATION_TIMEOUT_MS),
   )
-  const deadline = setTimeout(
-    () => controller.abort(new Error('Git exceeded its workspace deadline.')),
-    timeoutMs,
-  )
+  const deadline = setTimeout(() => controller.abort(new WorkspaceGitTimeoutError()), timeoutMs)
   let releaseSlot: (() => void) | undefined
   let spawned = false
   try {

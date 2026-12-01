@@ -17,6 +17,7 @@ import {
 import { basename, dirname, join, sep } from 'node:path'
 
 import {
+  CHECKPOINT_RESTORE_PREVIEW_BYTES,
   WORKSPACE_CHANGE_FILES,
   WORKSPACE_FILE_BYTES,
   WORKSPACE_ROUND_BYTES,
@@ -1300,7 +1301,7 @@ export async function previewCheckpointRestore(
       )
     }
 
-    return sessionCheckpointRestorePreviewSchema.parse({
+    return buildBoundedRestorePreview({
       checkpoint: toPublicSessionCheckpoint(input.checkpoint),
       liveTreeOid: liveSnapshot.treeOid,
       alreadyMatches: liveSnapshot.treeOid === input.checkpoint.treeOid && files.length === 0,
@@ -1319,6 +1320,84 @@ export async function previewCheckpointRestore(
   } finally {
     await liveSnapshot.cleanup()
   }
+}
+
+function truncatePreviewText(value: string, maxChars: number): string {
+  if (value.length <= maxChars) return value
+  if (maxChars <= 0) return ''
+  let end = maxChars
+  if (end > 1) {
+    const last = value.charCodeAt(end - 1)
+    if (last >= 0xd800 && last <= 0xdbff) end -= 1
+  }
+  return value.slice(0, end)
+}
+
+export function buildBoundedRestorePreview(
+  input: SessionCheckpointRestorePreview,
+): SessionCheckpointRestorePreview {
+  const candidate: SessionCheckpointRestorePreview = {
+    ...input,
+    files: input.files.slice(0, WORKSPACE_CHANGE_FILES).map((file) => ({
+      path: truncatePreviewText(file.path, 4096) || '/',
+      previousPath:
+        file.previousPath === null ? null : truncatePreviewText(file.previousPath, 4096) || null,
+      action: file.action,
+      additions: file.additions,
+      deletions: file.deletions,
+    })),
+    notice: truncatePreviewText(input.notice, 1024) || CHECKPOINT_RESTORE_NOTICE,
+    blockers: input.blockers
+      .slice(0, 16)
+      .map((item) => truncatePreviewText(item, 512))
+      .filter((item) => item.length > 0),
+    ...(input.forkEligibility !== undefined
+      ? {
+          forkEligibility: {
+            ...input.forkEligibility,
+            reason:
+              input.forkEligibility.reason === null
+                ? null
+                : truncatePreviewText(input.forkEligibility.reason, 512) || null,
+          },
+        }
+      : {}),
+    ...(input.targetAnchor !== undefined
+      ? {
+          targetAnchor:
+            input.targetAnchor === null
+              ? null
+              : {
+                  ...input.targetAnchor,
+                  preview: truncatePreviewText(input.targetAnchor.preview, 256),
+                },
+        }
+      : {}),
+  }
+  if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') > CHECKPOINT_RESTORE_PREVIEW_BYTES) {
+    const baseBytes = Buffer.byteLength(
+      JSON.stringify({ ...candidate, files: [], truncated: true }),
+      'utf8',
+    )
+    const keptFiles: SessionCheckpointRestorePreview['files'] = []
+    let usedBytes = baseBytes
+    for (const item of candidate.files) {
+      const itemBytes =
+        Buffer.byteLength(JSON.stringify(item), 'utf8') + (keptFiles.length > 0 ? 1 : 0)
+      if (usedBytes + itemBytes > CHECKPOINT_RESTORE_PREVIEW_BYTES) break
+      keptFiles.push(item)
+      usedBytes += itemBytes
+    }
+    candidate.files = keptFiles
+    candidate.truncated = true
+  }
+  while (
+    candidate.blockers.length > 1 &&
+    Buffer.byteLength(JSON.stringify(candidate), 'utf8') > CHECKPOINT_RESTORE_PREVIEW_BYTES
+  ) {
+    candidate.blockers.pop()
+  }
+  return sessionCheckpointRestorePreviewSchema.parse(candidate)
 }
 
 export async function executeCheckpointRestore(

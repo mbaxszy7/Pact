@@ -3,6 +3,7 @@ import { z } from 'zod'
 export const WORKSPACE_CHANGE_FILES = 256
 export const WORKSPACE_CHANGE_PAGE_FILES = 20
 export const WORKSPACE_CHANGES_PAGE_BYTES = 256 * 1024
+export const CHECKPOINT_RESTORE_PREVIEW_BYTES = WORKSPACE_CHANGES_PAGE_BYTES
 export const WORKSPACE_EVIDENCE_BYTES = 64 * 1024 * 1024
 export const WORKSPACE_FILE_BYTES = 64 * 1024 * 1024
 export const WORKSPACE_ROUND_BYTES = 1024 * 1024 * 1024
@@ -227,22 +228,29 @@ export const workspaceRestoreMessageMetaSchema = z.strictObject({
 })
 export type WorkspaceRestoreMessageMeta = z.infer<typeof workspaceRestoreMessageMetaSchema>
 
-export const sessionCheckpointRestorePreviewSchema = z.strictObject({
-  checkpoint: sessionCheckpointSchema,
-  liveTreeOid: gitOidSchema,
-  alreadyMatches: z.boolean(),
-  fileCount: z.number().int().nonnegative(),
-  modifiedCount: z.number().int().nonnegative(),
-  restoredCount: z.number().int().nonnegative(),
-  deletedCount: z.number().int().nonnegative(),
-  files: z.array(sessionCheckpointRestorePreviewFileSchema).max(WORKSPACE_CHANGE_FILES),
-  truncated: z.boolean(),
-  nativeContextPolicy: z.literal('workspace_files_only'),
-  notice: z.string().min(1).max(1024),
-  blockers: z.array(z.string().min(1).max(512)).max(16),
-  forkEligibility: sessionCheckpointForkEligibilitySchema.optional(),
-  targetAnchor: sessionCheckpointTargetAnchorSchema.nullable().optional(),
-})
+export const sessionCheckpointRestorePreviewSchema = z
+  .strictObject({
+    checkpoint: sessionCheckpointSchema,
+    liveTreeOid: gitOidSchema,
+    alreadyMatches: z.boolean(),
+    fileCount: z.number().int().nonnegative(),
+    modifiedCount: z.number().int().nonnegative(),
+    restoredCount: z.number().int().nonnegative(),
+    deletedCount: z.number().int().nonnegative(),
+    files: z.array(sessionCheckpointRestorePreviewFileSchema).max(WORKSPACE_CHANGE_FILES),
+    truncated: z.boolean(),
+    nativeContextPolicy: z.literal('workspace_files_only'),
+    notice: z.string().min(1).max(1024),
+    blockers: z.array(z.string().min(1).max(512)).max(16),
+    forkEligibility: sessionCheckpointForkEligibilitySchema.optional(),
+    targetAnchor: sessionCheckpointTargetAnchorSchema.nullable().optional(),
+  })
+  .refine(
+    (preview) =>
+      new TextEncoder().encode(JSON.stringify(preview)).byteLength <=
+      CHECKPOINT_RESTORE_PREVIEW_BYTES,
+    'Checkpoint restore preview exceeds the byte limit.',
+  )
 export type SessionCheckpointRestorePreview = z.infer<typeof sessionCheckpointRestorePreviewSchema>
 
 export const sessionCheckpointRestoreInputSchema = z.strictObject({

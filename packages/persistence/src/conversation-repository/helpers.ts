@@ -124,7 +124,7 @@ export function storedDocuments(
 }
 
 /** A fixed template belongs to one connection; rows and parameters are never cached. */
-export function lazyStatement<T>(build: () => { toSQL(): { sql: string }; prepare(): T }): () => T {
+function lazyStatement<T>(build: () => { toSQL(): { sql: string }; prepare(): T }): () => T {
   let statement: T | undefined
   return () => {
     if (statement === undefined) {
@@ -438,6 +438,15 @@ export function toMessageRoute(
   return { route: { type: row.routeKind, agentId } }
 }
 
+export function truncateUtf16Safe(value: string, maxChars: number): string {
+  if (value.length <= maxChars) return value
+  if (maxChars <= 0) return ''
+  let end = maxChars
+  const last = value.charCodeAt(end - 1)
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1
+  return value.slice(0, end)
+}
+
 export function toNativeContext(row: typeof nativeAgentContexts.$inferSelect): NativeAgentContext {
   return {
     ...(row.permissionRequestsJson
@@ -454,13 +463,15 @@ export function toNativeContext(row: typeof nativeAgentContexts.$inferSelect): N
     bindingGeneration: row.bindingGeneration,
     continuationState: row.continuationState,
     ...(row.executorId ? { executorId: row.executorId } : {}),
-    ...(row.recoveryReason ? { recoveryReason: row.recoveryReason.slice(0, 240) } : {}),
+    ...(row.recoveryReason ? { recoveryReason: truncateUtf16Safe(row.recoveryReason, 240) } : {}),
     ...(row.recoveryAction ? { recoveryAction: row.recoveryAction } : {}),
     state: row.state,
     updatedAt: row.updatedAt,
     ...(row.lastRunId ? { lastRunId: row.lastRunId } : {}),
     ...(row.recoveryFailureKind ? { recoveryFailureKind: row.recoveryFailureKind } : {}),
-    ...(row.recoveryFailureMessage ? { recoveryFailureMessage: row.recoveryFailureMessage } : {}),
+    ...(row.recoveryFailureMessage
+      ? { recoveryFailureMessage: truncateUtf16Safe(row.recoveryFailureMessage, 2048) }
+      : {}),
     ...(row.rebuildMessageCount !== null ? { rebuildMessageCount: row.rebuildMessageCount } : {}),
     ...(row.rebuiltThroughSequence !== null
       ? { rebuiltThroughSequence: row.rebuiltThroughSequence }

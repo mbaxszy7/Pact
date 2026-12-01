@@ -121,6 +121,27 @@ function mergeOrderedUnique(
   return [...byId.values()].toSorted(compareSideChatOrder)
 }
 
+function filterSuppressedSideChats(
+  suppressedByParent: Map<string, Set<string>>,
+  targetParentId: string,
+  items: readonly SideChatSummary[],
+): SideChatSummary[] {
+  const suppressed = suppressedByParent.get(targetParentId)
+  if (!suppressed || suppressed.size === 0) return [...items]
+  return items.filter((item) => !suppressed.has(item.id))
+}
+
+function commitSideChatState(
+  stateRef: { current: SideChatWindowState },
+  setState: (next: SideChatWindowState) => void,
+  updater: (current: SideChatWindowState) => SideChatWindowState,
+): SideChatWindowState {
+  const next = updater(stateRef.current)
+  stateRef.current = next
+  setState(next)
+  return next
+}
+
 async function readSideChatsWithTimeout(
   input: Parameters<Window['pact']['listSideChats']>[0],
   onStart?: (underlying: Promise<unknown>) => void,
@@ -157,11 +178,23 @@ export function useActiveSessionInterest(
   resetGeneration = 0,
 ): {
   waitForReady: () => Promise<boolean>
+  ensureSessionInterest: (requestedSessionId?: string) => Promise<boolean>
   error: string | undefined
 } {
   const generationRef = useRef(0)
-  const publishedKeyRef = useRef<string | undefined>(undefined)
-  const pendingRef = useRef<{ key: string; promise: Promise<boolean> } | undefined>(undefined)
+  const publishedRef = useRef<
+    { key: string; ids: readonly string[]; resetGeneration: number } | undefined
+  >(undefined)
+  const pendingRef = useRef<
+    | {
+        generation: number
+        key: string
+        ids: readonly string[]
+        resetGeneration: number
+        promise: Promise<boolean>
+      }
+    | undefined
+  >(undefined)
   const [error, setError] = useState<string | undefined>(undefined)
 
   const unique: string[] = []
@@ -174,32 +207,79 @@ export function useActiveSessionInterest(
   }
   const key = visible ? unique.join(',') : ''
   const effectiveKey = `${key}#${resetGeneration}`
-  const desiredTarget: string | string[] | null =
-    unique.length === 0 ? null : unique.length === 1 ? unique[0]! : unique
-  const targetRef = useRef<string | string[] | null>(desiredTarget)
+  const desiredRef = useRef<{
+    visible: boolean
+    unique: readonly string[]
+    resetGeneration: number
+    effectiveKey: string
+  }>({
+    visible,
+    unique,
+    resetGeneration,
+    effectiveKey,
+  })
   useLayoutEffect(() => {
-    targetRef.current = desiredTarget
-  }, [desiredTarget])
+    const activeIds = visible && key ? key.split(',') : []
+    desiredRef.current = {
+      visible,
+      unique: activeIds,
+      resetGeneration,
+      effectiveKey,
+    }
+  }, [visible, key, resetGeneration, effectiveKey])
+
+  const pendingUnmountClearRef = useRef(false)
+  const unmountedRef = useRef(false)
 
   const dispatchInterest = useCallback(
-    (targetKey: string, target: string | string[] | null): Promise<boolean> => {
+    (
+      ids: readonly string[],
+      targetResetGeneration: number,
+    ): {
+      generation: number
+      key: string
+      ids: readonly string[]
+      resetGeneration: number
+      promise: Promise<boolean>
+    } => {
+      const normalized = [...ids]
+      const targetKey = `${normalized.join(',')}#${targetResetGeneration}`
+      if (
+        unmountedRef.current ||
+        typeof window === 'undefined' ||
+        typeof window.pact?.setConversationInterest !== 'function'
+      ) {
+        return {
+          generation: generationRef.current,
+          key: targetKey,
+          ids: normalized,
+          resetGeneration: targetResetGeneration,
+          promise: Promise.resolve(false),
+        }
+      }
       const generation = ++generationRef.current
+      const target: string | string[] | null =
+        normalized.length === 0 ? null : normalized.length === 1 ? normalized[0]! : normalized
       const promise = window.pact
         .setConversationInterest(target, generation)
         .then((result) => {
-          if (generationRef.current !== generation) return false
+          if (unmountedRef.current || generationRef.current !== generation) return false
           if (result.ok) {
-            publishedKeyRef.current = targetKey
+            publishedRef.current = {
+              key: targetKey,
+              ids: normalized,
+              resetGeneration: targetResetGeneration,
+            }
             setError(undefined)
             return true
           }
-          publishedKeyRef.current = undefined
+          publishedRef.current = undefined
           setError(result.error.message)
           return false
         })
         .catch((caught: unknown) => {
-          if (generationRef.current !== generation) return false
-          publishedKeyRef.current = undefined
+          if (unmountedRef.current || generationRef.current !== generation) return false
+          publishedRef.current = undefined
           setError(
             caught instanceof Error ? caught.message : 'Could not subscribe to active sessions.',
           )
@@ -210,38 +290,120 @@ export function useActiveSessionInterest(
             pendingRef.current = undefined
           }
         })
-      pendingRef.current = { key: targetKey, promise }
-      return promise
+      const entry = {
+        generation,
+        key: targetKey,
+        ids: normalized,
+        resetGeneration: targetResetGeneration,
+        promise,
+      }
+      pendingRef.current = entry
+      return entry
     },
     [],
   )
 
   useLayoutEffect(() => {
-    if (publishedKeyRef.current === effectiveKey) return
-    publishedKeyRef.current = undefined
+    pendingUnmountClearRef.current = false
+    unmountedRef.current = false
+    const activeIds = visible && key ? key.split(',') : []
+    if (publishedRef.current?.key === effectiveKey && !pendingRef.current) return
     if (pendingRef.current?.key === effectiveKey) return
-    void dispatchInterest(effectiveKey, targetRef.current)
-  }, [dispatchInterest, effectiveKey])
+    publishedRef.current = undefined
+    void dispatchInterest(activeIds, resetGeneration)
+  }, [dispatchInterest, effectiveKey, key, resetGeneration, visible])
 
   useEffect(
     () => () => {
-      publishedKeyRef.current = undefined
-      pendingRef.current = undefined
-      void window.pact.setConversationInterest(null, ++generationRef.current).catch(() => undefined)
+      // Defer interest teardown to a microtask so React <StrictMode> / keep-alive synchronous
+      // remounts cancel it without emitting a spurious `null` IPC round-trip.
+      pendingUnmountClearRef.current = true
+      queueMicrotask(() => {
+        if (!pendingUnmountClearRef.current) return
+        pendingUnmountClearRef.current = false
+        unmountedRef.current = true
+        publishedRef.current = undefined
+        pendingRef.current = undefined
+        if (
+          typeof window !== 'undefined' &&
+          typeof window.pact?.setConversationInterest === 'function'
+        ) {
+          void window.pact
+            .setConversationInterest(null, ++generationRef.current)
+            .catch(() => undefined)
+        }
+      })
     },
     [],
   )
 
-  const waitForReady = useCallback(async (): Promise<boolean> => {
-    if (!visible) return true
-    if (publishedKeyRef.current === effectiveKey && !pendingRef.current) return true
-    if (pendingRef.current && pendingRef.current.key === effectiveKey) {
-      return pendingRef.current.promise
-    }
-    return dispatchInterest(effectiveKey, targetRef.current)
-  }, [dispatchInterest, effectiveKey, visible])
+  const ensureSessionInterest = useCallback(
+    async (requestedSessionId?: string): Promise<boolean> => {
+      const deadline = Date.now() + 15_000
+      let lastFailedKey: string | undefined
+      for (let hop = 0; hop < 16; hop += 1) {
+        if (unmountedRef.current) return false
+        const current = desiredRef.current
+        if (!current.visible) return true
+        if (requestedSessionId && !current.unique.includes(requestedSessionId)) {
+          // A navigated-away or closed side chat must never rewrite the interest set or evict Main.
+          return false
+        }
+        const targetIds = current.unique
+        const targetResetGen = current.resetGeneration
+        const targetKey = current.effectiveKey
 
-  return { waitForReady, error }
+        if (
+          publishedRef.current &&
+          !pendingRef.current &&
+          publishedRef.current.key === targetKey &&
+          publishedRef.current.resetGeneration === targetResetGen
+        ) {
+          return true
+        }
+        if (Date.now() >= deadline) return false
+
+        let awaiting =
+          pendingRef.current &&
+          pendingRef.current.key === targetKey &&
+          pendingRef.current.resetGeneration === targetResetGen
+            ? pendingRef.current
+            : undefined
+        if (!awaiting) {
+          if (lastFailedKey === targetKey) return false
+          awaiting = dispatchInterest(targetIds, targetResetGen)
+        }
+        // oxlint-disable-next-line no-await-in-loop -- Follow superseding publishes or recovery generations while this session remains selected.
+        const ok = await awaiting.promise
+        if (unmountedRef.current) return false
+        const latest = desiredRef.current
+        if (!latest.visible) return true
+        if (requestedSessionId && !latest.unique.includes(requestedSessionId)) {
+          return false
+        }
+        if (
+          ok &&
+          awaiting.resetGeneration === latest.resetGeneration &&
+          awaiting.key === latest.effectiveKey
+        ) {
+          return true
+        }
+        if (!ok && awaiting.key === latest.effectiveKey && !pendingRef.current) {
+          lastFailedKey = awaiting.key
+          return false
+        }
+      }
+      return false
+    },
+    [dispatchInterest],
+  )
+
+  const waitForReady = useCallback(
+    (): Promise<boolean> => ensureSessionInterest(),
+    [ensureSessionInterest],
+  )
+
+  return { waitForReady, ensureSessionInterest, error }
 }
 
 /** Continuous, bidirectional keyset-cursor side chat list bounded to 100 items / 256 KiB. */
@@ -284,6 +446,7 @@ export function useSideChats({
       }
     | undefined
   >(undefined)
+  const suppressedIdsRef = useRef<Map<string, Set<string>>>(new Map())
   const headDeltaRowsRef = useRef(0)
   const previousOpenRef = useRef(listOpen)
   const runReadRef = useRef<
@@ -302,6 +465,17 @@ export function useSideChats({
       cursor?: SideChatCursor,
     ): Promise<void> => {
       if (inFlightRef.current) {
+        const existing = queuedReadRef.current
+        // Never let a background count refresh evict a queued initial/older/newer pagination read
+        // for the same parent session (those reads already return fresh global counts).
+        if (
+          mode === 'refresh_counts' &&
+          existing &&
+          existing.targetParentId === targetParentId &&
+          existing.mode !== 'refresh_counts'
+        ) {
+          return
+        }
         queuedReadRef.current = { targetParentId, mode, cursor }
         return
       }
@@ -313,21 +487,24 @@ export function useSideChats({
       try {
         // Coalesce pending refreshes iteratively so only one underlying IPC request chain is in flight.
         while (true) {
+          const reqParentId = nextParentId
+          const reqMode = nextMode
+          const reqCursor = nextCursor
           const generation = generationRef.current
 
           try {
             // oxlint-disable-next-line no-await-in-loop -- Bounded single-flight reader with coalesced refresh loop.
             const page = await readSideChatsWithTimeout({
-              parentSessionId: nextParentId,
+              parentSessionId: reqParentId,
               limit: SIDE_CHAT_LIST_PAGE_ITEMS,
-              ...(nextCursor ? { cursor: nextCursor } : {}),
-              direction: nextMode === 'newer' ? 'newer' : 'older',
+              ...(reqCursor ? { cursor: reqCursor } : {}),
+              direction: reqMode === 'newer' ? 'newer' : 'older',
             })
 
             let refreshCollected = page.items
             let refreshLastPage = page
             if (
-              nextMode === 'refresh_counts' &&
+              reqMode === 'refresh_counts' &&
               !stateRef.current.hasMoreNewer &&
               stateRef.current.items.length > SIDE_CHAT_LIST_PAGE_ITEMS
             ) {
@@ -343,11 +520,10 @@ export function useSideChats({
                 refreshLastPage.nextCursor;
                 bridge += 1
               ) {
-                if (parentRef.current !== nextParentId || generation !== generationRef.current)
-                  break
+                if (parentRef.current !== reqParentId || generation !== generationRef.current) break
                 // oxlint-disable-next-line no-await-in-loop -- At most two bounded bridge pages to close a refresh gap.
                 const nextBridge = await readSideChatsWithTimeout({
-                  parentSessionId: nextParentId,
+                  parentSessionId: reqParentId,
                   limit: SIDE_CHAT_LIST_PAGE_ITEMS,
                   cursor: refreshLastPage.nextCursor,
                   direction: 'older',
@@ -360,34 +536,52 @@ export function useSideChats({
               }
             }
 
-            if (parentRef.current === nextParentId && generation === generationRef.current) {
-              setState((current) => {
-                if (current.parentSessionId !== nextParentId) return current
+            if (parentRef.current === reqParentId && generation === generationRef.current) {
+              const queuedForParent =
+                queuedReadRef.current?.targetParentId === reqParentId
+                  ? queuedReadRef.current.mode
+                  : undefined
+              const filteredCollected = filterSuppressedSideChats(
+                suppressedIdsRef.current,
+                reqParentId,
+                refreshCollected,
+              )
+              const filteredPageItems = filterSuppressedSideChats(
+                suppressedIdsRef.current,
+                reqParentId,
+                page.items,
+              )
+              commitSideChatState(stateRef, setState, (current) => {
+                if (current.parentSessionId !== reqParentId) return current
 
-                if (nextMode === 'initial' || nextMode === 'refresh_counts') {
-                  if (nextMode === 'refresh_counts' && current.hasMoreNewer) {
+                if (reqMode === 'initial' || reqMode === 'refresh_counts') {
+                  if (reqMode === 'refresh_counts' && current.hasMoreNewer) {
                     return {
                       ...current,
                       activeCount: page.activeCount,
                       attentionCount: page.attentionCount,
                       unreadCount: page.unreadCount,
+                      loadingMoreOlder:
+                        queuedForParent === 'older' ? current.loadingMoreOlder : false,
+                      loadingMoreNewer:
+                        queuedForParent === 'newer' ? current.loadingMoreNewer : false,
                     }
                   }
                   const currentIds = new Set(current.items.map((item) => item.id))
                   const overlapsCurrent =
                     !refreshLastPage.hasMoreOlder ||
-                    refreshCollected.some((item) => currentIds.has(item.id))
+                    filteredCollected.some((item) => currentIds.has(item.id))
                   const preservedTail =
-                    nextMode === 'refresh_counts' &&
+                    reqMode === 'refresh_counts' &&
                     current.items.length > SIDE_CHAT_LIST_PAGE_ITEMS &&
                     overlapsCurrent
                   const merged = preservedTail
-                    ? mergeOrderedUnique(current.items, refreshCollected)
-                    : [...refreshCollected].toSorted(compareSideChatOrder)
+                    ? mergeOrderedUnique(current.items, filteredCollected)
+                    : [...filteredCollected].toSorted(compareSideChatOrder)
                   const trimmed = trimResidentWindow(merged, 'tail')
                   const didTrimTail = trimmed.trimmedCount > 0
                   return {
-                    parentSessionId: nextParentId,
+                    parentSessionId: reqParentId,
                     items: trimmed.items,
                     bytes: trimmed.bytes,
                     nextCursor: didTrimTail
@@ -400,26 +594,30 @@ export function useSideChats({
                       didTrimTail ||
                       (preservedTail ? current.hasMoreOlder : refreshLastPage.hasMoreOlder),
                     hasMoreNewer:
-                      nextMode === 'refresh_counts' ? current.hasMoreNewer : page.hasMoreNewer,
+                      reqMode === 'refresh_counts' ? current.hasMoreNewer : page.hasMoreNewer,
                     activeCount: refreshLastPage.activeCount,
                     attentionCount: refreshLastPage.attentionCount,
                     unreadCount: refreshLastPage.unreadCount,
                     initialized: true,
                     loadingInitial: false,
-                    loadingMoreOlder: false,
-                    loadingMoreNewer: false,
+                    loadingMoreOlder:
+                      queuedForParent === 'older' ? current.loadingMoreOlder : false,
+                    loadingMoreNewer:
+                      queuedForParent === 'newer' ? current.loadingMoreNewer : false,
                   }
                 }
 
-                if (nextMode === 'older') {
+                if (reqMode === 'older') {
                   const previousIds = new Set(current.items.map((item) => item.id))
-                  const merged = mergeOrderedUnique(current.items, page.items)
+                  const merged = mergeOrderedUnique(current.items, filteredPageItems)
                   const trimmed = trimResidentWindow(merged, 'head')
                   if (trimmed.trimmedCount > 0) {
                     headDeltaRowsRef.current -= trimmed.trimmedCount
                   }
                   const evictedHead = trimmed.trimmedCount > 0 || current.hasMoreNewer
-                  const noNewItems = page.items.every((item) => previousIds.has(item.id))
+                  const noNewItems =
+                    filteredPageItems.length === page.items.length &&
+                    filteredPageItems.every((item) => previousIds.has(item.id))
                   return {
                     ...current,
                     items: trimmed.items,
@@ -437,14 +635,18 @@ export function useSideChats({
                 }
 
                 const previousIds = new Set(current.items.map((item) => item.id))
-                const insertedCount = page.items.filter((item) => !previousIds.has(item.id)).length
-                const merged = mergeOrderedUnique(current.items, page.items)
+                const insertedCount = filteredPageItems.filter(
+                  (item) => !previousIds.has(item.id),
+                ).length
+                const merged = mergeOrderedUnique(current.items, filteredPageItems)
                 const trimmed = trimResidentWindow(merged, 'tail')
                 if (insertedCount > 0) {
                   headDeltaRowsRef.current += insertedCount
                 }
                 const evictedTail = trimmed.trimmedCount > 0 || current.hasMoreOlder
-                const reachedTop = !page.hasMoreNewer || insertedCount === 0
+                const reachedTop =
+                  !page.hasMoreNewer ||
+                  (insertedCount === 0 && filteredPageItems.length === page.items.length)
                 return {
                   ...current,
                   items: trimmed.items,
@@ -464,23 +666,31 @@ export function useSideChats({
               })
             }
           } catch (error) {
-            if (parentRef.current === nextParentId && generation === generationRef.current) {
+            if (parentRef.current === reqParentId && generation === generationRef.current) {
               const message =
                 error instanceof Error
                   ? error.message
                   : 'Side chats could not be loaded. Try again.'
-              setState((current) => {
-                if (current.parentSessionId !== nextParentId) return current
-                if (nextMode === 'initial') {
+              const queuedForParent =
+                queuedReadRef.current?.targetParentId === reqParentId
+                  ? queuedReadRef.current.mode
+                  : undefined
+              commitSideChatState(stateRef, setState, (current) => {
+                if (current.parentSessionId !== reqParentId) return current
+                if (reqMode === 'initial') {
                   return { ...current, loadingInitial: false, initialError: message }
                 }
-                if (nextMode === 'older') {
+                if (reqMode === 'older') {
                   return { ...current, loadingMoreOlder: false, olderError: message }
                 }
-                if (nextMode === 'newer') {
+                if (reqMode === 'newer') {
                   return { ...current, loadingMoreNewer: false, newerError: message }
                 }
-                return current
+                return {
+                  ...current,
+                  loadingMoreOlder: queuedForParent === 'older' ? current.loadingMoreOlder : false,
+                  loadingMoreNewer: queuedForParent === 'newer' ? current.loadingMoreNewer : false,
+                }
               })
             }
           }
@@ -488,11 +698,37 @@ export function useSideChats({
           if (queued && queued.targetParentId === parentRef.current) {
             queuedReadRef.current = undefined
             nextParentId = queued.targetParentId
-            nextMode =
-              queued.mode === 'refresh_counts' && !stateRef.current.initialized
-                ? 'initial'
-                : queued.mode
-            nextCursor = queued.cursor
+            if (queued.mode === 'refresh_counts' && !stateRef.current.initialized) {
+              nextMode = 'initial'
+              nextCursor = undefined
+            } else if (queued.mode === 'older') {
+              const latestCursor = stateRef.current.nextCursor
+              if (!stateRef.current.hasMoreOlder || !latestCursor) {
+                commitSideChatState(stateRef, setState, (current) =>
+                  current.parentSessionId === nextParentId
+                    ? { ...current, loadingMoreOlder: false }
+                    : current,
+                )
+                break
+              }
+              nextMode = 'older'
+              nextCursor = latestCursor
+            } else if (queued.mode === 'newer') {
+              const latestCursor = stateRef.current.prevCursor
+              if (!stateRef.current.hasMoreNewer || !latestCursor) {
+                commitSideChatState(stateRef, setState, (current) =>
+                  current.parentSessionId === nextParentId
+                    ? { ...current, loadingMoreNewer: false }
+                    : current,
+                )
+                break
+              }
+              nextMode = 'newer'
+              nextCursor = latestCursor
+            } else {
+              nextMode = queued.mode
+              nextCursor = queued.cursor
+            }
             continue
           }
           break
@@ -542,7 +778,7 @@ export function useSideChats({
     ) {
       return
     }
-    setState((prev) =>
+    commitSideChatState(stateRef, setState, (prev) =>
       prev.parentSessionId === current.parentSessionId
         ? { ...prev, loadingMoreOlder: true, olderError: undefined }
         : prev,
@@ -562,7 +798,7 @@ export function useSideChats({
     ) {
       return
     }
-    setState((prev) =>
+    commitSideChatState(stateRef, setState, (prev) =>
       prev.parentSessionId === current.parentSessionId
         ? { ...prev, loadingMoreNewer: true, newerError: undefined }
         : prev,
@@ -575,11 +811,13 @@ export function useSideChats({
     if (!target) return
     generationRef.current += 1
     queuedReadRef.current = undefined
-    setState((prev) =>
+    commitSideChatState(stateRef, setState, (prev) =>
       prev.parentSessionId === target
         ? {
             ...prev,
             loadingInitial: true,
+            loadingMoreOlder: false,
+            loadingMoreNewer: false,
             initialError: undefined,
             olderError: undefined,
             newerError: undefined,
@@ -599,7 +837,7 @@ export function useSideChats({
   }, [runRead])
 
   const applyCreatedSideChat = useCallback((summary: SideChatSummary): void => {
-    setState((current) => {
+    commitSideChatState(stateRef, setState, (current) => {
       if (current.parentSessionId !== summary.parentSessionId) return current
       const existing = current.items.find((item) => item.id === summary.id)
       const activeDelta =
@@ -634,34 +872,81 @@ export function useSideChats({
     })
   }, [])
 
-  const removeSideChat = useCallback((sideChatId: string): void => {
-    setState((current) => {
-      const removed = current.items.find((item) => item.id === sideChatId)
-      if (!removed) return current
-      const nextItems = current.items.filter((item) => item.id !== sideChatId)
-      return {
-        ...current,
-        items: nextItems,
-        bytes: totalSummaryBytes(nextItems),
-        nextCursor: current.hasMoreOlder ? cursorFromSummary(nextItems.at(-1)) : null,
-        prevCursor: current.hasMoreNewer ? cursorFromSummary(nextItems[0]) : null,
-        activeCount: Math.max(
-          0,
-          current.activeCount - (removed.isRunning || removed.needsAttention ? 1 : 0),
-        ),
-        attentionCount: Math.max(0, current.attentionCount - (removed.needsAttention ? 1 : 0)),
-        unreadCount: Math.max(0, current.unreadCount - (removed.hasUnread ? 1 : 0)),
+  const removeSideChat = useCallback(
+    (sideChatId: string, options?: { deferRefill?: boolean }): void => {
+      const before = stateRef.current
+      const targetParentId = before.parentSessionId ?? parentRef.current
+      const willEmptyPagedWindow =
+        before.items.length === 1 &&
+        before.items[0]?.id === sideChatId &&
+        (before.hasMoreOlder || before.hasMoreNewer)
+      if (options?.deferRefill && targetParentId) {
+        let suppressed = suppressedIdsRef.current.get(targetParentId)
+        if (!suppressed) {
+          suppressed = new Set()
+          suppressedIdsRef.current.set(targetParentId, suppressed)
+        }
+        suppressed.add(sideChatId)
       }
-    })
-    const currentParentId = parentRef.current
-    if (
-      currentParentId &&
-      stateRef.current.parentSessionId === currentParentId &&
-      stateRef.current.hasMoreOlder
-    ) {
-      void runReadRef.current?.(currentParentId, 'refresh_counts')
-    }
-  }, [])
+      commitSideChatState(stateRef, setState, (current) => {
+        const removed = current.items.find((item) => item.id === sideChatId)
+        if (!removed) return current
+        const nextItems = current.items.filter((item) => item.id !== sideChatId)
+        return {
+          ...current,
+          items: nextItems,
+          bytes: totalSummaryBytes(nextItems),
+          nextCursor: current.hasMoreOlder ? cursorFromSummary(nextItems.at(-1)) : null,
+          prevCursor: current.hasMoreNewer ? cursorFromSummary(nextItems[0]) : null,
+          activeCount: Math.max(
+            0,
+            current.activeCount - (removed.isRunning || removed.needsAttention ? 1 : 0),
+          ),
+          attentionCount: Math.max(0, current.attentionCount - (removed.needsAttention ? 1 : 0)),
+          unreadCount: Math.max(0, current.unreadCount - (removed.hasUnread ? 1 : 0)),
+        }
+      })
+      if (options?.deferRefill) return
+      const currentParentId = parentRef.current
+      if (currentParentId && before.parentSessionId === currentParentId) {
+        if (willEmptyPagedWindow) {
+          void runReadRef.current?.(currentParentId, 'initial')
+        } else if (before.hasMoreOlder) {
+          void runReadRef.current?.(currentParentId, 'refresh_counts')
+        }
+      }
+    },
+    [],
+  )
+
+  const settleRemovedSideChat = useCallback(
+    (targetParentId: string | undefined, sideChatId: string, discarded: boolean): void => {
+      if (targetParentId) {
+        const suppressed = suppressedIdsRef.current.get(targetParentId)
+        if (suppressed) {
+          suppressed.delete(sideChatId)
+          if (suppressed.size === 0) suppressedIdsRef.current.delete(targetParentId)
+        }
+      }
+      const currentParentId = parentRef.current
+      if (!currentParentId || (targetParentId && targetParentId !== currentParentId)) return
+      const current = stateRef.current
+      if (current.parentSessionId !== currentParentId) return
+      if (!discarded) {
+        void runReadRef.current?.(
+          currentParentId,
+          current.initialized && !current.initialError ? 'refresh_counts' : 'initial',
+        )
+        return
+      }
+      if (current.items.length === 0 && (current.hasMoreOlder || current.hasMoreNewer)) {
+        void runReadRef.current?.(currentParentId, 'initial')
+      } else if (current.hasMoreOlder) {
+        void runReadRef.current?.(currentParentId, 'refresh_counts')
+      }
+    },
+    [],
+  )
 
   const updateSideChatFromSession = useCallback(
     (
@@ -672,8 +957,14 @@ export function useSideChats({
     ): void => {
       const explicitParentId = 'parentSessionId' in session ? session.parentSessionId : undefined
       if (explicitParentId === null) return
-      setState((current) => {
+      commitSideChatState(stateRef, setState, (current) => {
         if (explicitParentId && current.parentSessionId !== explicitParentId) return current
+        if (
+          current.parentSessionId &&
+          suppressedIdsRef.current.get(current.parentSessionId)?.has(session.id)
+        ) {
+          return current
+        }
         const nextRunning = isRunningStatus(session)
         const nextAttention = isAttentionSession(session)
         const index = current.items.findIndex((item) => item.id === session.id)
@@ -805,6 +1096,7 @@ export function useSideChats({
     refresh,
     applyCreatedSideChat,
     removeSideChat,
+    settleRemovedSideChat,
     updateSideChatFromSession,
     consumeHeadDelta,
   }

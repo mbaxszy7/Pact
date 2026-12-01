@@ -47,10 +47,8 @@ import {
 } from '../schema/index.js'
 import { assertProjectAvailable } from '../workspace-archive-repository.js'
 
-export type SessionDrizzleTransaction = Parameters<
-  Parameters<PactDrizzleDatabase['transaction']>[0]
->[0]
-export type SessionNavigationAnchor = {
+type SessionDrizzleTransaction = Parameters<Parameters<PactDrizzleDatabase['transaction']>[0]>[0]
+type SessionNavigationAnchor = {
   id: string
   createdAt: string
   groupPosition?: number | undefined
@@ -100,7 +98,7 @@ export function navigationCursor(
   }
 }
 
-export function toSessionGroup(row: SessionGroupRow): SessionGroup {
+function toSessionGroup(row: SessionGroupRow): SessionGroup {
   return {
     id: row.id,
     projectId: row.projectId,
@@ -120,7 +118,7 @@ export function sameScope(left: SessionPageScope, right: SessionPageScope): bool
   return right.kind === 'group' && left.groupId === right.groupId
 }
 
-export function scopeOf(groupId: string | null): SessionPageScope {
+function scopeOf(groupId: string | null): SessionPageScope {
   return groupId ? { kind: 'group', groupId } : { kind: 'ungrouped' }
 }
 
@@ -887,7 +885,7 @@ export function dissolveIfSidebarEmpty(
   return groupId
 }
 
-export function deleteGroupAndCompact(
+function deleteGroupAndCompact(
   transaction: DrizzleTransaction,
   projectId: string,
   groupId: string,
@@ -946,7 +944,7 @@ export function readGroupRevision(
   return row
 }
 
-export function readMembership(
+function readMembership(
   transaction: DrizzleTransaction,
   input: SessionMembershipInput,
   revision: number,

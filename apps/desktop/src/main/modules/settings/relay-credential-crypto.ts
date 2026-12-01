@@ -340,6 +340,10 @@ export class RelayCredentialCrypto {
     slot.cancel()
   }
 
+  reopen(): void {
+    this.disposed = false
+  }
+
   dispose(): void {
     this.disposed = true
     this.pending?.cancel()

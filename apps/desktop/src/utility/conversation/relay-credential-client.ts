@@ -1,11 +1,17 @@
 import { randomUUID } from 'node:crypto'
 
+import type { PactDatabase } from '@pact/persistence'
+
 import {
   relayCiphertextSchema,
+  relayCredentialStoredSchema,
   relayCryptoMessageSchema,
   RELAY_CIPHERTEXT_BYTES,
   RELAY_CREDENTIAL_TIMEOUT_MS,
   RELAY_CRYPTO_PACKET_BYTES,
+  type RelayCredentialReceipt,
+  type RelayCredentialStored,
+  type RpcResult,
 } from '@pact/contracts'
 
 type Opened = { key: string; replacementCiphertext?: string }
@@ -24,6 +30,81 @@ export class UtilityRelayCredentialClient {
   private pending: Pending | undefined
   private disposed = false
   constructor(private readonly parent: { postMessage(message: unknown): void }) {}
+
+  readReceipt(
+    conversations: PactDatabase['conversationRepository'],
+    nonce: string,
+  ): RpcResult<RelayCredentialReceipt | null> {
+    try {
+      return {
+        ok: true,
+        value: conversations.readRelayCredentialReceipt(nonce) ?? null,
+      }
+    } catch {
+      return {
+        ok: false,
+        error: { code: 'INTERNAL', message: 'The credential receipt could not be read.' },
+      }
+    }
+  }
+
+  readStored(
+    conversations: PactDatabase['conversationRepository'],
+    input: { readonly expectedRevision: number; readonly deadlineAt: number },
+  ): RpcResult<RelayCredentialStored> {
+    try {
+      if (Date.now() >= input.deadlineAt) {
+        return {
+          ok: false,
+          error: { code: 'CONFLICT', message: 'The credential read is no longer current.' },
+        }
+      }
+      const stored = conversations.readRelayCredential()
+      return stored.revision !== input.expectedRevision
+        ? {
+            ok: false,
+            error: { code: 'CONFLICT', message: 'The saved credential changed.' },
+          }
+        : { ok: true, value: relayCredentialStoredSchema.parse(stored) }
+    } catch {
+      return {
+        ok: false,
+        error: { code: 'INTERNAL', message: 'The stored credential could not be read.' },
+      }
+    }
+  }
+
+  async openActiveKey(
+    conversations: PactDatabase['conversationRepository'],
+    context: { signal: AbortSignal; deadlineAt: number },
+  ): Promise<string | null> {
+    const stored = conversations.readRelayCredential()
+    const generation = conversations.schedulingConfigurationGeneration()
+    if (!stored.ciphertext || context.signal.aborted || Date.now() >= context.deadlineAt)
+      return null
+    const opened = await this.decrypt(stored.ciphertext, context)
+    if (!opened || context.signal.aborted || Date.now() >= context.deadlineAt) return null
+    const after = conversations.readRelayCredential()
+    // Any credential, revision or configuration-generation change while decrypting
+    // means this key is not current.
+    if (
+      after.ciphertext !== stored.ciphertext ||
+      after.revision !== stored.revision ||
+      conversations.schedulingConfigurationGeneration() !== generation
+    )
+      return null
+    // Rotation is authority-neutral but must land on the exact prior ciphertext.
+    if (
+      opened.replacementCiphertext &&
+      !conversations.rotateRelayCredentialCiphertext(
+        stored.revision,
+        stored.ciphertext,
+        opened.replacementCiphertext,
+      )
+    )
+      return null
+    return opened.key
+  }
 
   decrypt(
     ciphertext: string,

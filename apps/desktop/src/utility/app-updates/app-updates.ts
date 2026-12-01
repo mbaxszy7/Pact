@@ -4,6 +4,7 @@ import {
   githubLatestReleaseSchema,
   UPDATE_CHECK_TIMEOUT_MS,
   type RpcResult,
+  type UpdatePreferencesInput,
   type UpdateStoredState,
 } from '@pact/contracts'
 
@@ -16,7 +17,54 @@ export class AppUpdates {
   private checking: Promise<RpcResult<UpdateStoredState>> | undefined
   private closed = false
 
-  constructor(private readonly repository: PactDatabase['appUpdatesRepository']) {}
+  constructor(
+    private readonly repository: Pick<
+      PactDatabase['appUpdatesRepository'],
+      'read' | 'update' | 'claimNotice' | 'deferUntil' | 'saveRelease'
+    >,
+  ) {}
+
+  readState(): RpcResult<UpdateStoredState> {
+    try {
+      return { ok: true, value: this.repository.read() }
+    } catch {
+      return {
+        ok: false,
+        error: { code: 'INTERNAL', message: 'Update settings are unavailable. Try again.' },
+      }
+    }
+  }
+
+  updatePreferences(input: UpdatePreferencesInput): RpcResult<UpdateStoredState> {
+    try {
+      if (!this.repository.update(input)) {
+        return {
+          ok: false,
+          error: { code: 'CONFLICT', message: 'Settings changed. Try again.' },
+        }
+      }
+      return { ok: true, value: this.repository.read() }
+    } catch {
+      return {
+        ok: false,
+        error: { code: 'INTERNAL', message: 'Update settings are unavailable. Try again.' },
+      }
+    }
+  }
+
+  claimNotice(version: string, canPresent: () => boolean): RpcResult<{ claimed: boolean }> {
+    try {
+      const current = this.repository.read()
+      const claimed =
+        current.latest?.version === version && canPresent() && this.repository.claimNotice(version)
+      return { ok: true, value: { claimed } }
+    } catch {
+      return {
+        ok: false,
+        error: { code: 'INTERNAL', message: 'Update settings are unavailable. Try again.' },
+      }
+    }
+  }
 
   check(): Promise<RpcResult<UpdateStoredState>> {
     if (this.closed) return Promise.resolve(this.failure('Update checks are unavailable.'))

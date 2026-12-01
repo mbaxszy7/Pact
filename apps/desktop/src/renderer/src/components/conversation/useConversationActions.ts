@@ -1,23 +1,13 @@
 import type { QueryClient } from '@tanstack/react-query'
 
-import {
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  type Dispatch,
-  type MutableRefObject,
-  type SetStateAction,
-} from 'react'
+import { useCallback, useEffect, useRef } from 'react'
 
 import type {
   ConversationPage,
-  ConversationPatch,
   ConversationQueueActionInput,
   ConversationSendInput,
   RuntimeAgentId,
   SkillSelection,
-  UserInformationDeclaration,
   NativeContextRebuildInput,
 } from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
@@ -28,13 +18,15 @@ import {
   userInformationDeclarationSchema,
 } from '@pact/contracts'
 
-import type { ConversationWindow } from './conversation-window'
+import type { ComposerResidencyStore } from './composer-residency-store'
+import type { ConversationProjectionController } from './conversation-projection-controller'
 
 import { conversationQueryKeys, RpcError, unwrapRpcResult } from '../../query-client'
 import { assertComposerEditLengths, composerEncodedTextBytes } from './composer-capacity'
 import { composerRouteIntent } from './composer-document'
 import {
   bodyTextEncoder,
+  EMPTY_COMPOSER_IMAGES,
   formatDecisionAnswers,
   hasDecisionAnswers,
   INFORMATION_CANCELLATION_ITEMS,
@@ -54,9 +46,7 @@ import {
   type PendingSubmission,
   type PendingSyncMain,
   type ReturnedInputRead,
-  type SessionOperationState,
 } from './conversation-draft-helpers'
-import { releaseDraftImage, type DraftImage } from './image-client'
 
 export interface ConversationActionsHost {
   readonly sessionId: string | undefined
@@ -65,61 +55,11 @@ export interface ConversationActionsHost {
   readonly onErrorNotice: (message: string) => void
   readonly onInfoNotice: (message: string) => void
   readonly queryClient: QueryClient
-  readonly operationsBySessionRef: MutableRefObject<Record<string, SessionOperationState>>
-  readonly clearOtherCancelledInformation: (exceptSessionId: string) => void
-  readonly composerDraftsBySession: Record<string, ConversationComposerDraft>
-  readonly latestComposerDraft: MutableRefObject<
-    { sessionId: string; draft: ConversationComposerDraft } | undefined
-  >
-  readonly composerDraftsRef: MutableRefObject<Record<string, ConversationComposerDraft>>
-  readonly imageUploads: MutableRefObject<
-    Map<string, { sessionId: string; controller: AbortController; bytes: number }>
-  >
-  readonly imageChoosers: MutableRefObject<Map<string, AbortController>>
-  readonly getReturnOperation: () => ReturnedInputRead | undefined
-  readonly setReturnOperation: (value: ReturnedInputRead | undefined) => void
-  readonly pendingBySessionRef: MutableRefObject<Map<string, PendingSubmission>>
-  readonly activeSessionIdRef: MutableRefObject<string | undefined>
-  readonly admitComposerResidency: (
-    drafts: Record<string, ConversationComposerDraft>,
-    pendingCandidate?: { sessionId: string; value: PendingSubmission },
-    textCandidate?: { sessionId: string; chars: number },
-  ) => boolean
-  readonly putComposerDraft: (ownerSessionId: string, next: ConversationComposerDraft) => boolean
-  readonly windowState: ConversationWindow | undefined
-  readonly windowRef: MutableRefObject<ConversationWindow | undefined>
-  readonly projectionActiveRef: MutableRefObject<boolean>
-  readonly draftHasMore: boolean
-  readonly draftHasEarlier: boolean
-  readonly draftsReadyRevision: number | undefined
-  readonly setDraftsReadyRevision: Dispatch<SetStateAction<number | undefined>>
-  readonly bumpDraftReloadToken: () => void
+  readonly composerStore: ComposerResidencyStore
+  readonly projection: ConversationProjectionController
   readonly refetchConversation: (options?: {
     cancelRefetch?: boolean
   }) => Promise<{ isError: boolean }>
-  readonly sending: boolean
-  readonly stopping: boolean
-  readonly checkingNativeTargetId: string | undefined
-  readonly composerDraft: ConversationComposerDraft | undefined
-  readonly composer: string
-  readonly clearCancelledInformation: (
-    ownerSessionId: string,
-    expected: UserInformationDeclaration,
-  ) => boolean
-  readonly composerImages: readonly DraftImage[]
-  readonly composerMention: ConversationComposerMention | undefined
-  readonly clearSubmittedComposerDraft: (
-    targetSessionId: string,
-    expectedRevision: number,
-    consumedImageIds?: readonly string[],
-  ) => void
-  readonly updateSessionOperations: (
-    ownerSessionId: string,
-    update: (current: SessionOperationState) => SessionOperationState,
-  ) => void
-  readonly settleSubmission: (ownerSessionId: string, clientMessageId: string) => void
-  readonly releaseSupersededQueueReturn: (next: ConversationWindow | undefined) => void
-  readonly cachePatch: (patch: ConversationPatch) => void
 }
 
 /**
@@ -134,54 +74,38 @@ export function useConversationActions(host: ConversationActionsHost) {
     onErrorNotice,
     onInfoNotice,
     queryClient,
-    operationsBySessionRef,
-    clearOtherCancelledInformation,
-    composerDraftsBySession,
-    latestComposerDraft,
-    composerDraftsRef,
-    imageUploads,
-    imageChoosers,
-    getReturnOperation,
-    setReturnOperation,
-    pendingBySessionRef,
-    activeSessionIdRef,
-    admitComposerResidency,
-    putComposerDraft,
-    windowState,
-    windowRef,
-    projectionActiveRef,
-    draftHasMore,
-    draftHasEarlier,
-    draftsReadyRevision,
-    setDraftsReadyRevision,
-    bumpDraftReloadToken,
+    composerStore,
+    projection,
     refetchConversation,
-    sending,
-    stopping,
-    checkingNativeTargetId,
-    composerDraft,
-    composer,
-    clearCancelledInformation,
-    composerImages,
-    composerMention,
-    clearSubmittedComposerDraft,
-    updateSessionOperations,
-    settleSubmission,
-    releaseSupersededQueueReturn,
-    cachePatch,
   } = host
+
+  const composerState = composerStore.getSnapshot()
+  const projectionState = projection.getSnapshot()
+  const currentOperations = sessionId ? composerState.operationsBySession[sessionId] : undefined
+  const sending = Boolean(currentOperations?.sendingOperationId)
+  const stopping = Boolean(currentOperations?.stoppingOperationId)
+  const checkingNativeTargetId = currentOperations?.nativeCheck?.runId
+  const composerDraft = sessionId ? composerState.draftsBySession[sessionId] : undefined
+  const composer = composerDraft?.text ?? ''
+  const composerImages = composerDraft?.images ?? EMPTY_COMPOSER_IMAGES
+  const composerMention = composerDraft?.mention
+  const restoringInput = composerState.restoringInput
+  const windowState = projectionState.window
+  const { draftHasMore, draftHasEarlier, draftsReadyRevision } = projectionState
 
   const queueOperation = useRef<
     { sessionId: string; operationId: string; controller: AbortController } | undefined
   >(undefined)
-  const [restoringInput, setRestoringInput] = useState(false)
   const returnAttempt = useRef<string | undefined>(undefined)
   const pendingSyncMainRef = useRef(new Map<string, PendingSyncMain>())
   const pendingSyncInFlightRef = useRef(new Set<string>())
+  const disposedRef = useRef(false)
   useEffect(() => {
+    disposedRef.current = false
     const pendingSync = pendingSyncMainRef.current
     const inFlight = pendingSyncInFlightRef.current
     return () => {
+      disposedRef.current = true
       queueOperation.current?.controller.abort()
       queueOperation.current = undefined
       for (const entry of pendingSync.values()) entry.inputPreparation?.abort()
@@ -191,7 +115,7 @@ export function useConversationActions(host: ConversationActionsHost) {
   }, [])
 
   const currentInformationCancellation = (owner: InformationCancellation) =>
-    operationsBySessionRef.current[owner.request.sessionId]?.informationCancellation?.input
+    composerStore.getAllOperations()[owner.request.sessionId]?.informationCancellation?.input
       .clientOperationId === owner.input.clientOperationId
 
   const observeInformationCancellation = async (
@@ -217,7 +141,7 @@ export function useConversationActions(host: ConversationActionsHost) {
     if (!currentInformationCancellation(owner)) return false
     // This endpoint returns CONFLICT only before mutation; committed Cancel has its positive receipt.
     if (!result.ok && phase === 'cancel' && result.error.code === 'CONFLICT') {
-      updateSessionOperations(owner.request.sessionId, (state) => ({
+      composerStore.updateSessionOperations(owner.request.sessionId, (state) => ({
         ...state,
         informationCancellation: undefined,
       }))
@@ -237,19 +161,20 @@ export function useConversationActions(host: ConversationActionsHost) {
       result.value.runId === null &&
       result.value.rebuildId === null
     ) {
-      if (owner.declaration) clearCancelledInformation(owner.request.sessionId, owner.declaration)
+      if (owner.declaration)
+        composerStore.clearCancelledInformation(owner.request.sessionId, owner.declaration)
       const consumer = owner.request.request
-      const pending = pendingBySessionRef.current.get(owner.request.sessionId)
+      const pending = composerStore.getPendingSubmission(owner.request.sessionId)
       const cancelledSubmission =
         consumer.category === 'necessary_information' &&
         pending?.clientMessageId === consumer.consumer.clientMessageId
           ? pending
           : undefined
       if (cancelledSubmission) {
-        pendingBySessionRef.current.delete(owner.request.sessionId)
+        composerStore.deletePendingSubmission(owner.request.sessionId)
         cancelledSubmission.inputPreparation?.abort()
       }
-      updateSessionOperations(owner.request.sessionId, (state) => ({
+      composerStore.updateSessionOperations(owner.request.sessionId, (state) => ({
         ...state,
         ...(cancelledSubmission
           ? {
@@ -270,7 +195,7 @@ export function useConversationActions(host: ConversationActionsHost) {
       })
       return true
     }
-    updateSessionOperations(owner.request.sessionId, (state) => ({
+    composerStore.updateSessionOperations(owner.request.sessionId, (state) => ({
       ...state,
       informationCancellation: {
         ...owner,
@@ -286,10 +211,10 @@ export function useConversationActions(host: ConversationActionsHost) {
 
   const checkInformationCancellation = async (ownerSessionId = sessionId): Promise<boolean> => {
     const owner = ownerSessionId
-      ? operationsBySessionRef.current[ownerSessionId]?.informationCancellation
+      ? composerStore.getAllOperations()[ownerSessionId]?.informationCancellation
       : undefined
     if (!owner || owner.busy) return false
-    updateSessionOperations(owner.request.sessionId, (state) => ({
+    composerStore.updateSessionOperations(owner.request.sessionId, (state) => ({
       ...state,
       informationCancellation: {
         ...owner,
@@ -318,7 +243,7 @@ export function useConversationActions(host: ConversationActionsHost) {
     const request = parsed.data
     if (request.sessionId !== sessionId || request.request.category !== 'necessary_information')
       return false
-    const current = operationsBySessionRef.current[request.sessionId]
+    const current = composerStore.getAllOperations()[request.sessionId]
     if (
       current?.informationCancellation ||
       current?.cancelledInformationDecisionId === request.decisionId
@@ -326,13 +251,14 @@ export function useConversationActions(host: ConversationActionsHost) {
       return false
     // At most 32 pending operations: one 4 KiB card, one 4 KiB declaration and fixed metadata each.
     if (
-      Object.values(operationsBySessionRef.current).filter((state) => state.informationCancellation)
-        .length >= INFORMATION_CANCELLATION_ITEMS
+      Object.values(composerStore.getAllOperations()).filter(
+        (state) => state.informationCancellation,
+      ).length >= INFORMATION_CANCELLATION_ITEMS
     ) {
       onNotice('Resolve a pending cancellation before cancelling another request.')
       return false
     }
-    const declaration = composerDraftsRef.current[request.sessionId]?.userInformation,
+    const declaration = composerStore.getDraftsBySession()[request.sessionId]?.userInformation,
       field = request.request.field,
       expected =
         declaration?.state.status === 'unanswered' &&
@@ -359,8 +285,8 @@ export function useConversationActions(host: ConversationActionsHost) {
         },
       }
     // Completed markers protect only mounted stale projections; other Session Views unmount.
-    clearOtherCancelledInformation(request.sessionId)
-    updateSessionOperations(request.sessionId, (state) => ({
+    composerStore.clearOtherCancelledInformation(request.sessionId)
+    composerStore.updateSessionOperations(request.sessionId, (state) => ({
       ...state,
       informationCancellation: owner,
     }))
@@ -385,12 +311,12 @@ export function useConversationActions(host: ConversationActionsHost) {
     if (
       !sessionId ||
       sending ||
-      getReturnOperation()?.sessionId === sessionId ||
-      (!decision && operationsBySessionRef.current[sessionId]?.informationCancellation)
+      composerStore.getReturnOperation()?.sessionId === sessionId ||
+      (!decision && composerStore.getAllOperations()[sessionId]?.informationCancellation)
     )
       return false
     const original = composerSnapshot.trim()
-    const draftAnswers = composerDraftsRef.current[sessionId]?.decisionAnswers
+    const draftAnswers = composerStore.getDraftsBySession()[sessionId]?.decisionAnswers
     if (
       decision &&
       hasDecisionAnswers(draftAnswers) &&
@@ -411,7 +337,7 @@ export function useConversationActions(host: ConversationActionsHost) {
     const selectedRoute = decision ? undefined : route
     const userInformation = decision
       ? undefined
-      : composerDraftsRef.current[sessionId]?.userInformation
+      : composerStore.getDraftsBySession()[sessionId]?.userInformation
     if (userInformation) {
       const validation = userInformationDeclarationSchema.safeParse(userInformation)
       const prefix = parseComposerCommandPrefix(content, submissionSkills)
@@ -424,30 +350,30 @@ export function useConversationActions(host: ConversationActionsHost) {
             prefix.pact ||
             prefix.skills.length ||
             prefix.error ||
-            composerDraftsRef.current[sessionId]?.returnedInputOperationId ||
-            composerDraftsRef.current[sessionId]?.queueReturnOperationId ||
-            composerDraftsRef.current[sessionId]?.images?.length))
+            composerStore.getDraftsBySession()[sessionId]?.returnedInputOperationId ||
+            composerStore.getDraftsBySession()[sessionId]?.queueReturnOperationId ||
+            composerStore.getDraftsBySession()[sessionId]?.images?.length))
       ) {
         onNotice('This saved input cannot be sent in this context. Your draft was kept.')
         return false
       }
     }
-    const images = decision ? [] : (composerDraftsRef.current[sessionId]?.images ?? [])
+    const images = decision ? [] : (composerStore.getDraftsBySession()[sessionId]?.images ?? [])
     if (images.some((image) => image.status !== 'ready' || !image.image)) {
       onNotice('Wait for images to finish preparing, or remove an image that could not be added.')
       return false
     }
     const imageIds = images.map((entry) => entry.image!.id)
-    const currentRevision = windowRef.current?.view.commentsRevision
+    const currentRevision = projection.getWindow()?.view.commentsRevision
     if (currentRevision === undefined) return false
     if (!decision && draftsReadyRevision !== currentRevision) {
-      updateSessionOperations(sessionId, (current) => ({
+      composerStore.updateSessionOperations(sessionId, (current) => ({
         ...current,
         error: 'Comment drafts are still loading. Try again in a moment.',
       }))
       return false
     }
-    const pending = pendingBySessionRef.current.get(sessionId)
+    const pending = composerStore.getPendingSubmission(sessionId)
     if (
       pending &&
       (JSON.stringify(pending.imageIds) !== JSON.stringify(imageIds) ||
@@ -461,7 +387,7 @@ export function useConversationActions(host: ConversationActionsHost) {
     ) {
       pending.acknowledgementError =
         'Confirm the previous message before sending different content.'
-      updateSessionOperations(sessionId, (current) => ({
+      composerStore.updateSessionOperations(sessionId, (current) => ({
         ...current,
         error: 'Confirm the previous message before sending different content.',
       }))
@@ -473,10 +399,7 @@ export function useConversationActions(host: ConversationActionsHost) {
     const submissionRoute = preserved ? preserved.route : selectedRoute
     const clientMessageId = preserved?.clientMessageId ?? crypto.randomUUID()
     const operationId = crypto.randomUUID()
-    const currentDocument =
-      latestComposerDraft.current?.sessionId === sessionId
-        ? latestComposerDraft.current.draft
-        : composerDraftsRef.current[sessionId]
+    const currentDocument = composerStore.getLatestDraft(sessionId)
     const sourceDocument = preserved?.sourceDocument ??
       currentDocument ?? { text: composerSnapshot }
     const returnedInputOperationId = decision
@@ -525,10 +448,15 @@ export function useConversationActions(host: ConversationActionsHost) {
       replyToDecision: preserved?.replyToDecision ?? decision?.reference,
       replaceTask: preserved?.replaceTask ?? replaceTask,
     }
-    if (!admitComposerResidency(composerDraftsRef.current, { sessionId, value: frozen }))
+    if (
+      !composerStore.admitResidency(composerStore.getDraftsBySession(), {
+        sessionId,
+        value: frozen,
+      })
+    )
       return false
-    pendingBySessionRef.current.set(sessionId, frozen)
-    updateSessionOperations(sessionId, (current) => ({
+    composerStore.setPendingSubmission(sessionId, frozen)
+    composerStore.updateSessionOperations(sessionId, (current) => ({
       ...current,
       sendingOperationId: operationId,
       error: undefined,
@@ -578,7 +506,7 @@ export function useConversationActions(host: ConversationActionsHost) {
             onInputId: (id) => {
               frozen.inputId = id
             },
-            isCurrent: () => pendingBySessionRef.current.get(sessionId) === frozen,
+            isCurrent: () => composerStore.getPendingSubmission(sessionId) === frozen,
           })
         } finally {
           frozen.inputPreparation = undefined
@@ -591,19 +519,19 @@ export function useConversationActions(host: ConversationActionsHost) {
         ...(frozen.inputId ? { inputId: frozen.inputId } : {}),
       })
       if (!result.ok) {
-        const outstanding = pendingBySessionRef.current.get(sessionId)
+        const outstanding = composerStore.getPendingSubmission(sessionId)
         if (outstanding?.operationId !== operationId) return true
         if (result.error.code === 'AGENT_CAPACITY') {
-          pendingBySessionRef.current.delete(sessionId)
+          composerStore.deletePendingSubmission(sessionId)
           onNotice(result.error.message)
           return false
         }
         if (result.error.code === 'NATIVE_CONTEXT_RECOVERY_REQUIRED') {
-          pendingBySessionRef.current.delete(sessionId)
+          composerStore.deletePendingSubmission(sessionId)
           return false
         }
         if (result.error.code === 'NATIVE_CONTEXT_CHECK_FAILED') {
-          pendingBySessionRef.current.delete(sessionId)
+          composerStore.deletePendingSubmission(sessionId)
           onErrorNotice("Pact couldn't check the Agent's Native Session. Your draft is still here.")
           return false
         }
@@ -611,7 +539,7 @@ export function useConversationActions(host: ConversationActionsHost) {
           result.error.code === 'CONTEXT_TOO_LARGE' ||
           result.error.code === 'CONTEXT_UNAVAILABLE'
         ) {
-          pendingBySessionRef.current.delete(sessionId)
+          composerStore.deletePendingSubmission(sessionId)
           onErrorNotice(
             result.error.code === 'CONTEXT_TOO_LARGE'
               ? 'The full context is too large to send. Your draft is still here.'
@@ -620,10 +548,10 @@ export function useConversationActions(host: ConversationActionsHost) {
           return false
         }
         if (result.error.code !== 'TIMEOUT' && result.error.code !== 'UNCERTAIN') {
-          pendingBySessionRef.current.delete(sessionId)
+          composerStore.deletePendingSubmission(sessionId)
         }
         outstanding.acknowledgementError = result.error.message
-        updateSessionOperations(sessionId, (current) => ({
+        composerStore.updateSessionOperations(sessionId, (current) => ({
           ...current,
           error: result.error.message,
         }))
@@ -639,38 +567,31 @@ export function useConversationActions(host: ConversationActionsHost) {
         onInfoNotice("Your message is queued until the current Agent's work finishes.")
       if (result.value.sessionId === sessionId) {
         if (result.value.sendDisposition === 'held_for_information') {
-          if (pendingBySessionRef.current.get(sessionId)?.operationId === operationId)
-            pendingBySessionRef.current.delete(sessionId)
-        } else settleSubmission(sessionId, clientMessageId)
+          if (composerStore.getPendingSubmission(sessionId)?.operationId === operationId)
+            composerStore.deletePendingSubmission(sessionId)
+        } else composerStore.settleSubmission(sessionId, clientMessageId)
       }
-      cachePatch(result.value)
+      projection.cachePatch(result.value)
       return true
     } catch (error) {
-      const outstanding = pendingBySessionRef.current.get(sessionId)
+      const outstanding = composerStore.getPendingSubmission(sessionId)
       if (outstanding?.operationId !== operationId) return true
-      if (!didSubmit) pendingBySessionRef.current.delete(sessionId)
+      if (!didSubmit) composerStore.deletePendingSubmission(sessionId)
       outstanding.acknowledgementError =
         error instanceof Error ? error.message : 'The message could not be sent.'
-      updateSessionOperations(sessionId, (current) => ({
+      composerStore.updateSessionOperations(sessionId, (current) => ({
         ...current,
         error: error instanceof Error ? error.message : 'The message could not be sent.',
       }))
       return false
     } finally {
-      if (pendingBySessionRef.current.get(sessionId)?.clientMessageId !== clientMessageId)
-        for (const id of frozen.imageIds)
-          if (
-            !composerDraftsRef.current[sessionId]?.images?.some((entry) => entry.image?.id === id)
-          )
-            releaseDraftImage(sessionId, id)
       if (
         frozen.inputId &&
-        pendingBySessionRef.current.get(sessionId)?.clientMessageId !== clientMessageId
-      )
-        void window.pact
-          .writeConversationInput({ type: 'release', sessionId, inputId: frozen.inputId })
-          .catch(() => undefined)
-      updateSessionOperations(sessionId, (current) =>
+        composerStore.getPendingSubmission(sessionId)?.clientMessageId !== clientMessageId
+      ) {
+        releasePreparedInput(sessionId, frozen.inputId)
+      }
+      composerStore.updateSessionOperations(sessionId, (current) =>
         current.sendingOperationId === operationId
           ? { ...current, sendingOperationId: undefined }
           : current,
@@ -683,18 +604,15 @@ export function useConversationActions(host: ConversationActionsHost) {
     draftRevision: number,
     consumedImageIds: readonly string[],
     consumedCommentCount: number,
+    options?: {
+      operationId?: string | undefined
+      expectedDocument?: ConversationComposerDraft | undefined
+    },
   ): void => {
-    clearSubmittedComposerDraft(ownerSessionId, draftRevision, consumedImageIds)
-    for (const id of consumedImageIds) {
-      if (
-        !composerDraftsRef.current[ownerSessionId]?.images?.some((entry) => entry.image?.id === id)
-      ) {
-        releaseDraftImage(ownerSessionId, id)
-      }
-    }
-    if (consumedCommentCount > 0 && activeSessionIdRef.current === ownerSessionId) {
+    composerStore.clearSubmittedDraft(ownerSessionId, draftRevision, consumedImageIds, options)
+    if (consumedCommentCount > 0 && composerStore.getActiveSessionId() === ownerSessionId) {
       void refetchConversation({ cancelRefetch: false })
-      bumpDraftReloadToken()
+      projection.bumpDraftReloadToken()
     }
   }
 
@@ -704,17 +622,16 @@ export function useConversationActions(host: ConversationActionsHost) {
     skills?: SkillSelection[],
   ): Promise<import('@pact/contracts').SideChatSyncMainReceipt | undefined> => {
     if (
+      disposedRef.current ||
+      composerStore.isDisposed() ||
       !sessionId ||
       sending ||
-      getReturnOperation()?.sessionId === sessionId ||
+      composerStore.getReturnOperation()?.sessionId === sessionId ||
       pendingSyncInFlightRef.current.has(sessionId)
     )
       return undefined
     const ownerSessionId = sessionId
-    const draft =
-      latestComposerDraft.current?.sessionId === ownerSessionId
-        ? latestComposerDraft.current.draft
-        : composerDraftsRef.current[ownerSessionId]
+    const draft = composerStore.getLatestDraft(ownerSessionId)
     const expectedRevision = draft?.revision ?? 0
     const images = draft?.images ?? []
     if (images.some((image) => image.status !== 'ready' || !image.image)) {
@@ -728,10 +645,10 @@ export function useConversationActions(host: ConversationActionsHost) {
       onNotice('Write a message before sending to the main chat.')
       return undefined
     }
-    const currentRevision = windowRef.current?.view.commentsRevision
+    const currentRevision = projection.getWindow()?.view.commentsRevision
     if (currentRevision === undefined) return undefined
     if (draftsReadyRevision !== currentRevision) {
-      updateSessionOperations(ownerSessionId, (current) => ({
+      composerStore.updateSessionOperations(ownerSessionId, (current) => ({
         ...current,
         error: 'Comment drafts are still loading. Try again in a moment.',
       }))
@@ -740,7 +657,7 @@ export function useConversationActions(host: ConversationActionsHost) {
     const normalizedSkills = [...(skills ?? [])]
     const currentPayload: Omit<
       PendingSyncMain,
-      'operationId' | 'inputPreparation' | 'inputId' | 'contentSha256'
+      'operationId' | 'phase' | 'inputPreparation' | 'inputId' | 'contentSha256' | 'sourceDocument'
     > = {
       content,
       imageIds: [...imageIds],
@@ -750,14 +667,21 @@ export function useConversationActions(host: ConversationActionsHost) {
       expectedRevision,
       expectedCommentsRevision: currentRevision,
     }
-    const preserved = pendingSyncMainRef.current.get(ownerSessionId)
+    let preserved = pendingSyncMainRef.current.get(ownerSessionId)
+    if (preserved && preserved.phase === 'preparing') {
+      pendingSyncMainRef.current.delete(ownerSessionId)
+      composerStore.releaseSubmittedDraft(preserved.operationId)
+      if (preserved.inputId) releasePreparedInput(ownerSessionId, preserved.inputId)
+      preserved = undefined
+    }
     let activeOperationId = preserved?.operationId ?? crypto.randomUUID()
+    let reusedEntry: PendingSyncMain | undefined
     let pendingEntry: PendingSyncMain | undefined
     let preparedInputId: string | undefined
     let preparedContentSha256: string | undefined
     let keepRemoteInput = false
     pendingSyncInFlightRef.current.add(ownerSessionId)
-    updateSessionOperations(ownerSessionId, (current) => ({
+    composerStore.updateSessionOperations(ownerSessionId, (current) => ({
       ...current,
       sendingOperationId: activeOperationId,
       error: undefined,
@@ -767,21 +691,8 @@ export function useConversationActions(host: ConversationActionsHost) {
         const verifiedPrevious = await window.pact
           .readSyncSideChatReceipt({ operationId: preserved.operationId })
           .catch(() => undefined)
-        if (!verifiedPrevious?.ok) {
-          const probeError =
-            verifiedPrevious?.error?.message ??
-            'Could not verify whether your previous message finished sending. Try again.'
-          if (!sameSyncMainPayload(preserved, currentPayload)) {
-            onErrorNotice(probeError)
-            updateSessionOperations(ownerSessionId, (current) => ({
-              ...current,
-              error: probeError,
-            }))
-            return undefined
-          }
-          preparedInputId = preserved.inputId
-          preparedContentSha256 = preserved.contentSha256
-        } else if (verifiedPrevious.value) {
+        if (disposedRef.current || composerStore.isDisposed()) return undefined
+        if (verifiedPrevious?.ok && verifiedPrevious.value) {
           if (pendingSyncMainRef.current.get(ownerSessionId) === preserved) {
             pendingSyncMainRef.current.delete(ownerSessionId)
           }
@@ -791,89 +702,147 @@ export function useConversationActions(host: ConversationActionsHost) {
             preserved.expectedRevision,
             preserved.imageIds,
             Math.max(1, preserved.commentIds.length),
+            {
+              operationId: preserved.operationId,
+              expectedDocument: preserved.sourceDocument,
+            },
           )
-          if (sameSyncMainPayload(preserved, currentPayload)) {
+          if (
+            sameSyncMainPayload(preserved, currentPayload) &&
+            expectedRevision === preserved.expectedRevision &&
+            (!preserved.sourceDocument || draft === preserved.sourceDocument)
+          ) {
             return verifiedPrevious.value
           }
           onNotice(
             'Your previous message was already sent to the main chat. Send again if you also want to send your edits.',
           )
           return undefined
-        } else if (!sameSyncMainPayload(preserved, currentPayload)) {
-          if (pendingSyncMainRef.current.get(ownerSessionId) === preserved) {
-            pendingSyncMainRef.current.delete(ownerSessionId)
-          }
-          if (preserved.inputId) releasePreparedInput(ownerSessionId, preserved.inputId)
-          activeOperationId = crypto.randomUUID()
-          updateSessionOperations(ownerSessionId, (current) => ({
-            ...current,
-            sendingOperationId: activeOperationId,
-          }))
-        } else {
-          preparedInputId = preserved.inputId
-          preparedContentSha256 = preserved.contentSha256
         }
+        // Once dispatched, both a transport error and ok(null) leave the prior operation
+        // unconfirmed (receiptJson stays null during server-side preparation). Never drop
+        // it or mint a second operationId while its outcome is still unknown.
+        if (!sameSyncMainPayload(preserved, currentPayload)) {
+          const unresolvedMessage = !verifiedPrevious?.ok
+            ? (verifiedPrevious?.error?.message ??
+              'Could not verify whether your previous message finished sending. Try again.')
+            : 'Your previous message to the main chat has not finished confirming yet. Wait a moment or retry sending it before sending a different message.'
+          onErrorNotice(unresolvedMessage)
+          composerStore.updateSessionOperations(ownerSessionId, (current) => ({
+            ...current,
+            error: unresolvedMessage,
+          }))
+          return undefined
+        }
+        reusedEntry = preserved
+        activeOperationId = preserved.operationId
+        preparedInputId = preserved.inputId
+        preparedContentSha256 = preserved.contentSha256
       }
       if (
+        !reusedEntry &&
         !pendingSyncMainRef.current.has(ownerSessionId) &&
         pendingSyncMainRef.current.size >= MAX_PENDING_SYNC_MAIN_SESSIONS
       ) {
         for (const [candidateSessionId, candidateEntry] of pendingSyncMainRef.current.entries()) {
-          // oxlint-disable-next-line no-await-in-loop -- Settle or discard one confirmed completed pending sync-back before admitting another.
+          // oxlint-disable-next-line no-await-in-loop -- Settle one confirmed completed pending sync-back before admitting another.
           const candidateStatus = await window.pact
             .readSyncSideChatReceipt({ operationId: candidateEntry.operationId })
             .catch(() => undefined)
+          if (disposedRef.current || composerStore.isDisposed()) return undefined
           if (!candidateStatus?.ok) continue
-          if (pendingSyncMainRef.current.get(candidateSessionId) === candidateEntry) {
-            pendingSyncMainRef.current.delete(candidateSessionId)
-          }
-          if (candidateEntry.inputId) {
-            releasePreparedInput(candidateSessionId, candidateEntry.inputId)
-          }
           if (candidateStatus.value) {
+            if (pendingSyncMainRef.current.get(candidateSessionId) === candidateEntry) {
+              pendingSyncMainRef.current.delete(candidateSessionId)
+            }
+            if (candidateEntry.inputId) {
+              releasePreparedInput(candidateSessionId, candidateEntry.inputId)
+            }
             finalizeSyncedSideChatDraft(
               candidateSessionId,
               candidateEntry.expectedRevision,
               candidateEntry.imageIds,
               Math.max(1, candidateEntry.commentIds.length),
+              {
+                operationId: candidateEntry.operationId,
+                expectedDocument: candidateEntry.sourceDocument,
+              },
             )
+            break
           }
-          break
+          if (candidateEntry.phase !== 'dispatched') {
+            if (pendingSyncMainRef.current.get(candidateSessionId) === candidateEntry) {
+              pendingSyncMainRef.current.delete(candidateSessionId)
+            }
+            if (candidateEntry.inputId) {
+              releasePreparedInput(candidateSessionId, candidateEntry.inputId)
+            }
+            composerStore.releaseSubmittedDraft(candidateEntry.operationId)
+            break
+          }
         }
         if (pendingSyncMainRef.current.size >= MAX_PENDING_SYNC_MAIN_SESSIONS) {
           const capacityMessage =
             'Too many side chats have unconfirmed messages waiting for verification. Retry or wait for one to finish.'
           onErrorNotice(capacityMessage)
-          updateSessionOperations(ownerSessionId, (current) => ({
+          composerStore.updateSessionOperations(ownerSessionId, (current) => ({
             ...current,
             error: capacityMessage,
           }))
           return undefined
         }
       }
-      pendingEntry = {
-        ...currentPayload,
-        operationId: activeOperationId,
-        ...(preparedInputId ? { inputId: preparedInputId } : {}),
-        ...(preparedContentSha256 ? { contentSha256: preparedContentSha256 } : {}),
+      if (disposedRef.current || composerStore.isDisposed()) return undefined
+      if (reusedEntry) {
+        pendingEntry = reusedEntry
+      } else {
+        const sourceDocument = draft ?? { text: composerSnapshot }
+        if (
+          !composerStore.pinSubmittedDraft(
+            ownerSessionId,
+            activeOperationId,
+            sourceDocument,
+            currentPayload.imageIds,
+            {
+              content: currentPayload.content,
+              commentIds: currentPayload.commentIds,
+              skills: currentPayload.skills,
+              ...(currentPayload.userInformation
+                ? { userInformation: currentPayload.userInformation }
+                : {}),
+              expectedRevision: currentPayload.expectedRevision,
+              expectedCommentsRevision: currentPayload.expectedCommentsRevision,
+            },
+          )
+        ) {
+          return undefined
+        }
+        pendingEntry = {
+          ...currentPayload,
+          operationId: activeOperationId,
+          phase: 'preparing',
+          sourceDocument,
+          ...(preparedInputId ? { inputId: preparedInputId } : {}),
+          ...(preparedContentSha256 ? { contentSha256: preparedContentSha256 } : {}),
+        }
+        pendingSyncMainRef.current.set(ownerSessionId, pendingEntry)
       }
-      pendingSyncMainRef.current.set(ownerSessionId, pendingEntry)
 
       const syncMetadata = {
-        operationId: activeOperationId,
+        operationId: pendingEntry.operationId,
         sideChatId: ownerSessionId,
-        imageIds,
-        commentIds,
-        skills: normalizedSkills,
-        ...(draft?.userInformation ? { userInformation: draft.userInformation } : {}),
-        expectedCommentsRevision: currentRevision,
+        imageIds: pendingEntry.imageIds,
+        commentIds: pendingEntry.commentIds,
+        skills: pendingEntry.skills,
+        ...(pendingEntry.userInformation ? { userInformation: pendingEntry.userInformation } : {}),
+        expectedCommentsRevision: pendingEntry.expectedCommentsRevision,
       }
-      const encodedContentBytes = bodyTextEncoder.encode(content).byteLength
+      const encodedContentBytes = bodyTextEncoder.encode(pendingEntry.content).byteLength
       const inlineBytes =
         bodyTextEncoder.encode(JSON.stringify({ ...syncMetadata, content: '' })).byteLength +
         encodedContentBytes
       const needsSealedInput =
-        content.length > 0 &&
+        pendingEntry.content.length > 0 &&
         (encodedContentBytes > INLINE_INPUT_BYTES || inlineBytes > INLINE_INPUT_BYTES)
       if (needsSealedInput && (!preparedInputId || !preparedContentSha256)) {
         const controller = new AbortController()
@@ -881,8 +850,8 @@ export function useConversationActions(host: ConversationActionsHost) {
         try {
           preparedInputId = await uploadLargeConversationInput({
             sessionId: ownerSessionId,
-            clientMessageId: activeOperationId,
-            content,
+            clientMessageId: pendingEntry.operationId,
+            content: pendingEntry.content,
             controller,
             cancelErrorMessage: 'Sending was cancelled or timed out. Your draft was kept.',
             startErrorMessage: 'Couldn’t start sending this message. Your draft was kept.',
@@ -893,14 +862,19 @@ export function useConversationActions(host: ConversationActionsHost) {
               preparedInputId = id
               if (pendingEntry) pendingEntry.inputId = id
             },
-            isCurrent: () => pendingSyncMainRef.current.get(ownerSessionId) === pendingEntry,
+            isCurrent: () =>
+              !disposedRef.current &&
+              !composerStore.isDisposed() &&
+              pendingSyncMainRef.current.get(ownerSessionId) === pendingEntry,
           })
         } finally {
           pendingEntry.inputPreparation = undefined
         }
-        preparedContentSha256 = await sha256Hex(content)
+        preparedContentSha256 = await sha256Hex(pendingEntry.content)
         pendingEntry.contentSha256 = preparedContentSha256
         if (
+          disposedRef.current ||
+          composerStore.isDisposed() ||
           controller.signal.aborted ||
           pendingSyncMainRef.current.get(ownerSessionId) !== pendingEntry
         ) {
@@ -908,12 +882,20 @@ export function useConversationActions(host: ConversationActionsHost) {
         }
       }
 
+      if (
+        disposedRef.current ||
+        composerStore.isDisposed() ||
+        pendingSyncMainRef.current.get(ownerSessionId) !== pendingEntry
+      ) {
+        return undefined
+      }
+      pendingEntry.phase = 'dispatched'
       keepRemoteInput = Boolean(preparedInputId)
       const result = await window.pact.syncSideChatToMain({
         ...syncMetadata,
         ...(preparedInputId && preparedContentSha256
           ? { content: '', inputId: preparedInputId, contentSha256: preparedContentSha256 }
-          : { content }),
+          : { content: pendingEntry.content }),
       })
       let receipt: import('@pact/contracts').SideChatSyncMainReceipt | undefined
       let uncertainOutcome = false
@@ -921,7 +903,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         receipt = result.value
       } else if (result.error.code === 'TIMEOUT' || result.error.code === 'UNCERTAIN') {
         const verified = await window.pact
-          .readSyncSideChatReceipt({ operationId: activeOperationId })
+          .readSyncSideChatReceipt({ operationId: pendingEntry.operationId })
           .catch(() => undefined)
         if (verified?.ok && verified.value) {
           receipt = verified.value
@@ -932,13 +914,14 @@ export function useConversationActions(host: ConversationActionsHost) {
       if (!receipt) {
         if (!uncertainOutcome && pendingSyncMainRef.current.get(ownerSessionId) === pendingEntry) {
           pendingSyncMainRef.current.delete(ownerSessionId)
+          composerStore.releaseSubmittedDraft(pendingEntry.operationId)
           keepRemoteInput = false
         }
         const message = result.ok
           ? 'The message could not be sent to the main chat.'
           : result.error.message
         onErrorNotice(message)
-        updateSessionOperations(ownerSessionId, (current) => ({
+        composerStore.updateSessionOperations(ownerSessionId, (current) => ({
           ...current,
           error: message,
         }))
@@ -950,24 +933,31 @@ export function useConversationActions(host: ConversationActionsHost) {
       keepRemoteInput = false
       finalizeSyncedSideChatDraft(
         ownerSessionId,
-        expectedRevision,
-        imageIds,
-        hasDraftComments ? Math.max(1, commentIds.length) : 0,
+        pendingEntry.expectedRevision,
+        pendingEntry.imageIds,
+        hasDraftComments ? Math.max(1, pendingEntry.commentIds.length) : 0,
+        {
+          operationId: pendingEntry.operationId,
+          expectedDocument: pendingEntry.sourceDocument,
+        },
       )
       return receipt
     } catch (error) {
       const uncertainError =
-        error instanceof RpcError && (error.code === 'TIMEOUT' || error.code === 'UNCERTAIN')
+        pendingEntry?.phase === 'dispatched' &&
+        error instanceof RpcError &&
+        (error.code === 'TIMEOUT' || error.code === 'UNCERTAIN')
       if (!uncertainError) {
         if (pendingEntry && pendingSyncMainRef.current.get(ownerSessionId) === pendingEntry) {
           pendingSyncMainRef.current.delete(ownerSessionId)
+          composerStore.releaseSubmittedDraft(pendingEntry.operationId)
         }
         keepRemoteInput = false
       }
       const message =
         error instanceof Error ? error.message : 'The message could not be sent to the main chat.'
       onErrorNotice(message)
-      updateSessionOperations(ownerSessionId, (current) => ({
+      composerStore.updateSessionOperations(ownerSessionId, (current) => ({
         ...current,
         error: message,
       }))
@@ -983,7 +973,7 @@ export function useConversationActions(host: ConversationActionsHost) {
           })
           .catch(() => undefined)
       }
-      updateSessionOperations(ownerSessionId, (current) =>
+      composerStore.updateSessionOperations(ownerSessionId, (current) =>
         current.sendingOperationId === activeOperationId
           ? { ...current, sendingOperationId: undefined }
           : current,
@@ -992,13 +982,15 @@ export function useConversationActions(host: ConversationActionsHost) {
   }
 
   const refreshConflictedDrafts = async (ownerSessionId: string): Promise<void> => {
-    if (activeSessionIdRef.current !== ownerSessionId || !projectionActiveRef.current) return
-    setDraftsReadyRevision(undefined)
+    if (composerStore.getActiveSessionId() !== ownerSessionId || !projection.isProjectionActive())
+      return
+    projection.setDraftsReadyRevision(undefined)
     // A read started before the rejected save may itself contain the stale revision.
     // Cancel that observation and obtain a new authoritative page after the conflict.
     const result = await refetchConversation({ cancelRefetch: true })
-    if (activeSessionIdRef.current !== ownerSessionId || !projectionActiveRef.current) return
-    bumpDraftReloadToken()
+    if (composerStore.getActiveSessionId() !== ownerSessionId || !projection.isProjectionActive())
+      return
+    projection.bumpDraftReloadToken()
     if (result.isError)
       throw new Error('Comment drafts could not be refreshed. Your input is kept.')
   }
@@ -1007,14 +999,17 @@ export function useConversationActions(host: ConversationActionsHost) {
     input: CommentDraftInputWithoutRevision,
   ): Promise<CommentDraftSaveOutcome> => {
     if (!sessionId || input.sessionId !== sessionId || sending) return false
-    const expectedCommentsRevision = windowRef.current?.view.commentsRevision
+    const expectedCommentsRevision = projection.getWindow()?.view.commentsRevision
     if (expectedCommentsRevision === undefined) return false
-    updateSessionOperations(sessionId, (current) => ({ ...current, error: undefined }))
+    composerStore.updateSessionOperations(sessionId, (current) => ({
+      ...current,
+      error: undefined,
+    }))
     try {
       const patch = unwrapRpcResult(
         await window.pact.saveCommentDraft({ ...input, expectedCommentsRevision }),
       )
-      cachePatch(patch)
+      projection.cachePatch(patch)
       return patch.commentDraftReceipt?.commentId ?? false
     } catch (error) {
       if (error instanceof RpcError && error.code === 'CONFLICT') {
@@ -1024,10 +1019,13 @@ export function useConversationActions(host: ConversationActionsHost) {
         } catch (refreshError) {
           message = refreshError instanceof Error ? refreshError.message : 'Comment refresh failed.'
         }
-        updateSessionOperations(input.sessionId, (current) => ({ ...current, error: message }))
+        composerStore.updateSessionOperations(input.sessionId, (current) => ({
+          ...current,
+          error: message,
+        }))
         return { conflict: true }
       }
-      updateSessionOperations(sessionId, (current) => ({
+      composerStore.updateSessionOperations(sessionId, (current) => ({
         ...current,
         error: error instanceof Error ? error.message : 'The Comment draft could not be saved.',
       }))
@@ -1037,14 +1035,17 @@ export function useConversationActions(host: ConversationActionsHost) {
 
   const removeCommentDraft = async (commentId: string): Promise<boolean> => {
     if (!sessionId || sending) return false
-    const expectedCommentsRevision = windowRef.current?.view.commentsRevision
+    const expectedCommentsRevision = projection.getWindow()?.view.commentsRevision
     if (expectedCommentsRevision === undefined) return false
-    updateSessionOperations(sessionId, (current) => ({ ...current, error: undefined }))
+    composerStore.updateSessionOperations(sessionId, (current) => ({
+      ...current,
+      error: undefined,
+    }))
     try {
       const patch = unwrapRpcResult(
         await window.pact.removeCommentDraft({ sessionId, commentId, expectedCommentsRevision }),
       )
-      cachePatch(patch)
+      projection.cachePatch(patch)
       return true
     } catch (error) {
       if (error instanceof RpcError && error.code === 'CONFLICT') {
@@ -1054,10 +1055,13 @@ export function useConversationActions(host: ConversationActionsHost) {
         } catch (refreshError) {
           message = refreshError instanceof Error ? refreshError.message : 'Comment refresh failed.'
         }
-        updateSessionOperations(sessionId, (current) => ({ ...current, error: message }))
+        composerStore.updateSessionOperations(sessionId, (current) => ({
+          ...current,
+          error: message,
+        }))
         return false
       }
-      updateSessionOperations(sessionId, (current) => ({
+      composerStore.updateSessionOperations(sessionId, (current) => ({
         ...current,
         error: error instanceof Error ? error.message : 'The Comment draft could not be removed.',
       }))
@@ -1068,12 +1072,12 @@ export function useConversationActions(host: ConversationActionsHost) {
   const inspectNativeContext = async (runId: string, agentId: RuntimeAgentId): Promise<boolean> => {
     if (!sessionId || checkingNativeTargetId) return false
     const operationId = crypto.randomUUID()
-    updateSessionOperations(sessionId, (current) => ({
+    composerStore.updateSessionOperations(sessionId, (current) => ({
       ...current,
       nativeCheck: { operationId, runId },
     }))
     try {
-      cachePatch(
+      projection.cachePatch(
         unwrapRpcResult(
           await window.pact.retryConversationRun(runId, { intent: 'inspect', sessionId, agentId }),
         ),
@@ -1084,7 +1088,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         return false
       throw error
     } finally {
-      updateSessionOperations(sessionId, (current) =>
+      composerStore.updateSessionOperations(sessionId, (current) =>
         current.nativeCheck?.operationId === operationId
           ? { ...current, nativeCheck: undefined }
           : current,
@@ -1103,7 +1107,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         onNotice(result.error.message)
         return false
       }
-      cachePatch(result.value)
+      projection.cachePatch(result.value)
       return true
     } catch (error) {
       onNotice(error instanceof Error ? error.message : 'Undo could not finish.')
@@ -1126,7 +1130,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         onNotice(result.error.message)
         return false
       }
-      cachePatch(result.value)
+      projection.cachePatch(result.value)
       return true
     } catch {
       onNotice('The permission decision could not be delivered. Nothing was approved.')
@@ -1143,7 +1147,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         onNotice(result.error.message)
         return false
       }
-      cachePatch(result.value)
+      projection.cachePatch(result.value)
       return true
     } catch {
       onNotice('The native response could not be delivered.')
@@ -1154,7 +1158,7 @@ export function useConversationActions(host: ConversationActionsHost) {
   const checkNativeContext = (agentId: RuntimeAgentId, runId?: string): Promise<boolean> => {
     if (!sessionId) return Promise.resolve(false)
     if (runId) return inspectNativeContext(runId, agentId)
-    const current = windowRef.current
+    const current = projection.getWindow()
     const context = current?.view.nativeContexts.find((item) => item.agentId === agentId)
     const matching = context
       ? current?.view.runs.filter(
@@ -1170,11 +1174,11 @@ export function useConversationActions(host: ConversationActionsHost) {
   }
 
   const checkQueuedDelivery = async (): Promise<boolean> => {
-    const entry = windowRef.current?.view.queue?.input
+    const entry = projection.getWindow()?.view.queue?.input
     if (!entry?.delivery || entry.recipient === 'all') return false
     try {
       const checked = await inspectNativeContext(entry.delivery.runId, entry.recipient)
-      if (!checked || windowRef.current?.view.queue?.input?.id === entry.id) {
+      if (!checked || projection.getWindow()?.view.queue?.input?.id === entry.id) {
         onNotice('The original delivery is still unconfirmed. Nothing was resent.')
         return false
       }
@@ -1196,7 +1200,7 @@ export function useConversationActions(host: ConversationActionsHost) {
       const result = await window.pact.rebuildNativeContext({ sessionId, agentId, ...options })
       if (!result.ok && result.error.code === 'NATIVE_CONTEXT_RECOVERY_REQUIRED') return false
       const patch = unwrapRpcResult(result)
-      cachePatch(patch)
+      projection.cachePatch(patch)
       return true
     } catch (error) {
       throw error instanceof Error
@@ -1211,19 +1215,22 @@ export function useConversationActions(host: ConversationActionsHost) {
     action: 'steer' | 'remove' | 'resume' | 'enabled',
     enabled?: boolean,
   ): Promise<boolean> => {
-    const queue = windowRef.current?.view.queue
+    const queue = projection.getWindow()?.view.queue
     if (
       !sessionId ||
       !queue ||
       queueOperation.current ||
-      getReturnOperation() ||
+      composerStore.getReturnOperation() ||
       (action !== 'enabled' && !queue.input)
     )
       return false
     const operationId = crypto.randomUUID()
     const owner = { sessionId, operationId, controller: new AbortController() }
     queueOperation.current = owner
-    updateSessionOperations(sessionId, (current) => ({ ...current, queueOperationId: operationId }))
+    composerStore.updateSessionOperations(sessionId, (current) => ({
+      ...current,
+      queueOperationId: operationId,
+    }))
     const timer = window.setTimeout(() => owner.controller.abort(), 10_000)
     try {
       const input: ConversationQueueActionInput = {
@@ -1259,10 +1266,10 @@ export function useConversationActions(host: ConversationActionsHost) {
           .finally(() => owner.controller.signal.removeEventListener('abort', abort))
       })
       if (owner.controller.signal.aborted) return false
-      cachePatch(unwrapRpcResult(result))
+      projection.cachePatch(unwrapRpcResult(result))
       return true
     } catch (error) {
-      if (activeSessionIdRef.current === sessionId) {
+      if (composerStore.getActiveSessionId() === sessionId) {
         onNotice(
           error instanceof Error ? error.message : 'The queue action could not be confirmed.',
         )
@@ -1272,7 +1279,7 @@ export function useConversationActions(host: ConversationActionsHost) {
     } finally {
       window.clearTimeout(timer)
       if (queueOperation.current === owner) queueOperation.current = undefined
-      updateSessionOperations(sessionId, (current) =>
+      composerStore.updateSessionOperations(sessionId, (current) =>
         current.queueOperationId === operationId
           ? { ...current, queueOperationId: undefined }
           : current,
@@ -1281,20 +1288,20 @@ export function useConversationActions(host: ConversationActionsHost) {
   }
 
   const returnQueuedInputToComposer = async (fromQueue: boolean): Promise<boolean> => {
-    const current = windowRef.current
+    const current = projection.getWindow()
     const queue = current?.view.queue
     if (
       !sessionId ||
       current?.view.sessionId !== sessionId ||
       !queue ||
-      getReturnOperation() ||
+      composerStore.getReturnOperation() ||
       queueOperation.current ||
-      pendingBySessionRef.current.has(sessionId) ||
+      composerStore.hasPendingSubmission(sessionId) ||
       (fromQueue && (!queue.input || ['dispatching', 'unknown'].includes(queue.input.state))) ||
       (!fromQueue && !queue.returnedInput)
     )
       return false
-    const draft = composerDraftsRef.current[sessionId] ?? { text: '' }
+    const draft = composerStore.getDraftsBySession()[sessionId] ?? { text: '' }
     const operationId = fromQueue ? crypto.randomUUID() : queue.returnedInput!.operationId
     const inputId = fromQueue ? queue.input!.id : queue.returnedInput!.inputId
     const expectedRevision = fromQueue ? queue.revision : queue.returnedInput!.expectedRevision
@@ -1314,8 +1321,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         ? operationId
         : crypto.randomUUID()
     const owner: ReturnedInputRead = { sessionId, controller: new AbortController() }
-    setReturnOperation(owner)
-    setRestoringInput(true)
+    composerStore.setReturnOperation(owner)
     const timeout = window.setTimeout(() => owner.controller.abort(), 10_000)
     const bounded = async <T>(task: Promise<T>): Promise<T> =>
       new Promise((resolve, reject) => {
@@ -1349,7 +1355,7 @@ export function useConversationActions(host: ConversationActionsHost) {
           throw new Error(
             'The returned message could not be confirmed. Refresh its status before restoring it.',
           )
-        cachePatch(patch)
+        projection.cachePatch(patch)
       }
       let chars = 0,
         offset = 0,
@@ -1413,14 +1419,13 @@ export function useConversationActions(host: ConversationActionsHost) {
       }
       if (
         owner.controller.signal.aborted ||
-        getReturnOperation() !== owner ||
-        activeSessionIdRef.current !== sessionId ||
-        (composerDraftsRef.current[sessionId]?.revision ?? 0) !== (draft.revision ?? 0)
+        composerStore.getReturnOperation() !== owner ||
+        composerStore.getActiveSessionId() !== sessionId ||
+        (composerStore.getDraftsBySession()[sessionId]?.revision ?? 0) !== (draft.revision ?? 0)
       )
         return false
-      const restoredDraft: ConversationComposerDraft = {
+      const preparedDraft = composerStore.prepareReturnDraft(owner, {
         text: chunks.join(''),
-        revision: (draft.revision ?? 0) + 1,
         queueReturnOperationId: operationId,
         skills: restoredSkills,
         route: restoredRoute,
@@ -1430,11 +1435,9 @@ export function useConversationActions(host: ConversationActionsHost) {
           status: 'ready',
           image,
         })),
-      }
-      owner.draft = restoredDraft
-      if (!admitComposerResidency({ ...composerDraftsRef.current, [sessionId]: restoredDraft }))
-        return false
-      const fresh = windowRef.current
+      })
+      if (!preparedDraft) return false
+      const fresh = projection.getWindow()
       if (
         fresh?.view.sessionId !== sessionId ||
         fresh.view.queue?.returnedInput?.operationId !== operationId ||
@@ -1462,32 +1465,26 @@ export function useConversationActions(host: ConversationActionsHost) {
         receipt.installedCommentsRevision === undefined
       )
         throw new Error('The original restoration could not be confirmed. Your draft was kept.')
-      cachePatch(patch)
+      projection.cachePatch(patch)
       if (
         owner.controller.signal.aborted ||
-        getReturnOperation() !== owner ||
-        activeSessionIdRef.current !== sessionId ||
-        windowRef.current?.view.commentsRevision !== receipt.installedCommentsRevision ||
-        (composerDraftsRef.current[sessionId]?.revision ?? 0) !== (draft.revision ?? 0)
+        composerStore.getReturnOperation() !== owner ||
+        composerStore.getActiveSessionId() !== sessionId ||
+        projection.getWindow()?.view.commentsRevision !== receipt.installedCommentsRevision ||
+        (composerStore.getDraftsBySession()[sessionId]?.revision ?? 0) !== (draft.revision ?? 0)
       )
         return false
-      installed = putComposerDraft(sessionId, restoredDraft)
+      installed = composerStore.commitPreparedReturn(owner, draft.revision ?? 0)
       if (!installed) return false
-      for (const [id, upload] of imageUploads.current) {
-        if (upload.sessionId !== sessionId) continue
-        upload.controller.abort()
-        imageUploads.current.delete(id)
-      }
-      imageChoosers.current.get(sessionId)?.abort()
-      imageChoosers.current.delete(sessionId)
-      updateSessionOperations(sessionId, (value) => ({ ...value, choosingImages: false }))
+      composerStore.abortSessionImagePreparation(sessionId)
       const restoredImageIds = new Set(restoredImages.map((image) => image.id))
-      for (const image of draft.images ?? [])
-        if (image.image && !restoredImageIds.has(image.image.id))
-          releaseDraftImage(sessionId, image.image.id)
+      const replacedImageIds = (draft.images ?? [])
+        .map((image) => image.image?.id)
+        .filter((id): id is string => Boolean(id && !restoredImageIds.has(id)))
+      composerStore.releaseUnheldImages(sessionId, replacedImageIds)
       return installed
     } catch (error) {
-      if (activeSessionIdRef.current === sessionId) {
+      if (composerStore.getActiveSessionId() === sessionId) {
         onNotice(
           error instanceof Error
             ? error.message
@@ -1498,46 +1495,31 @@ export function useConversationActions(host: ConversationActionsHost) {
       return false
     } finally {
       window.clearTimeout(timeout)
-      if (getReturnOperation() === owner) {
-        setReturnOperation(undefined)
-        releaseSupersededQueueReturn(windowRef.current)
-        setRestoringInput(false)
+      if (composerStore.getReturnOperation() === owner) {
+        composerStore.setReturnOperation(undefined)
+        composerStore.releaseSupersededQueueReturn(projection.getWindow())
         if (!installed) {
-          const value = composerDraftsRef.current[sessionId]
-          const failed = value?.images?.some(
-            (image) => image.status === 'preparing' && !imageUploads.current.has(image.id),
-          )
-          if (failed)
-            putComposerDraft(sessionId, {
-              ...value!,
-              revision: (value?.revision ?? 0) + 1,
-              images: value!.images?.map((image) =>
-                image.status === 'preparing' && !imageUploads.current.has(image.id)
-                  ? Object.assign({}, image, {
-                      status: 'failed',
-                      error: 'Image upload was cancelled. Remove it and try again.',
-                    })
-                  : image,
-              ),
-            })
+          composerStore.markCancelledPreparingImagesFailed(sessionId)
         }
+      } else if (installed) {
+        composerStore.releaseSupersededQueueReturn(projection.getWindow())
       }
     }
   }
 
   const restoreReturnedInput = useCallback(
     async (automatic = false): Promise<boolean> => {
-      const current = windowRef.current,
+      const current = projection.getWindow(),
         recovery = current?.view.rebuildInputRecovery
       if (
         !sessionId ||
         current?.view.sessionId !== sessionId ||
         !recovery ||
-        getReturnOperation() ||
-        pendingBySessionRef.current.has(sessionId)
+        composerStore.getReturnOperation() ||
+        composerStore.hasPendingSubmission(sessionId)
       )
         return false
-      const draft = composerDraftsBySession[sessionId]
+      const draft = composerState.draftsBySession[sessionId]
       if (draft?.queueReturnOperationId) return false
       const attempt = `${sessionId}:${recovery.operationId}`
       if (
@@ -1567,8 +1549,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         sessionId,
         controller: new AbortController(),
       }
-      setReturnOperation(owner)
-      setRestoringInput(true)
+      composerStore.setReturnOperation(owner)
       const timeout = setTimeout(() => owner.controller.abort(), 10_000)
       const bounded = async <T>(task: Promise<T>): Promise<T> =>
         new Promise((resolve, reject) => {
@@ -1626,11 +1607,11 @@ export function useConversationActions(host: ConversationActionsHost) {
         const text = chunks.join('')
         if (
           owner.controller.signal.aborted ||
-          getReturnOperation() !== owner ||
-          activeSessionIdRef.current !== sessionId
+          composerStore.getReturnOperation() !== owner ||
+          composerStore.getActiveSessionId() !== sessionId
         )
           return false
-        const latest = composerDraftsRef.current[sessionId]
+        const latest = composerStore.getDraftsBySession()[sessionId]
         if (
           (latest?.revision ?? 0) !== (draft?.revision ?? 0) ||
           latest?.text ||
@@ -1669,9 +1650,8 @@ export function useConversationActions(host: ConversationActionsHost) {
             }
           }
         }
-        const restoredDraft: ConversationComposerDraft = {
+        const preparedDraft = composerStore.prepareReturnDraft(owner, {
           text,
-          revision: (latest?.revision ?? 0) + 1,
           returnedInputOperationId: recovery.operationId,
           skills: restoredSkills,
           images: restoredImages.map((image) => ({
@@ -1682,10 +1662,8 @@ export function useConversationActions(host: ConversationActionsHost) {
           })),
           route: restoredRoute,
           mention: restoredMention,
-        }
-        if (!admitComposerResidency({ ...composerDraftsRef.current, [sessionId]: restoredDraft }))
-          return false
-        owner.draft = restoredDraft
+        })
+        if (!preparedDraft) return false
         const patch = unwrapRpcResult(
           await bounded(
             window.pact.rebuildNativeContext({
@@ -1700,12 +1678,12 @@ export function useConversationActions(host: ConversationActionsHost) {
         )
         if (
           owner.controller.signal.aborted ||
-          getReturnOperation() !== owner ||
-          activeSessionIdRef.current !== sessionId
+          composerStore.getReturnOperation() !== owner ||
+          composerStore.getActiveSessionId() !== sessionId
         )
           return false
-        cachePatch(patch)
-        const value = composerDraftsRef.current[sessionId]
+        projection.cachePatch(patch)
+        const value = composerStore.getDraftsBySession()[sessionId]
         if (
           (value?.revision ?? 0) !== (draft?.revision ?? 0) ||
           value?.text ||
@@ -1714,7 +1692,8 @@ export function useConversationActions(host: ConversationActionsHost) {
           hasDecisionAnswers(value?.decisionAnswers)
         )
           return false
-        return putComposerDraft(sessionId, restoredDraft)
+        const installed = composerStore.commitPreparedReturn(owner, draft?.revision ?? 0)
+        return installed
       } catch (error) {
         if (!owner.controller.signal.aborted)
           onNotice(
@@ -1725,26 +1704,19 @@ export function useConversationActions(host: ConversationActionsHost) {
         return false
       } finally {
         clearTimeout(timeout)
-        if (getReturnOperation() === owner) {
-          setReturnOperation(undefined)
-          setRestoringInput(false)
+        if (composerStore.getReturnOperation() === owner) {
+          composerStore.setReturnOperation(undefined)
+          composerStore.markCancelledPreparingImagesFailed(sessionId)
         }
       }
     },
     [
       sessionId,
-      composerDraftsBySession,
+      composerState.draftsBySession,
       draftsReadyRevision,
-      cachePatch,
       onNotice,
-      admitComposerResidency,
-      putComposerDraft,
-      windowRef,
-      getReturnOperation,
-      setReturnOperation,
-      pendingBySessionRef,
-      activeSessionIdRef,
-      composerDraftsRef,
+      composerStore,
+      projection,
     ],
   )
 
@@ -1777,11 +1749,10 @@ export function useConversationActions(host: ConversationActionsHost) {
   useEffect(() => {
     const ownerSession = sessionId
     return () => {
-      const current = getReturnOperation()
+      const current = composerStore.getReturnOperation()
       if (current && current.sessionId === ownerSession) {
         current.controller.abort()
-        setReturnOperation(undefined)
-        setRestoringInput(false)
+        composerStore.setReturnOperation(undefined)
       }
       const queueOwner = queueOperation.current
       if (queueOwner && queueOwner.sessionId === ownerSession) {
@@ -1789,12 +1760,12 @@ export function useConversationActions(host: ConversationActionsHost) {
         queueOperation.current = undefined
       }
     }
-  }, [sessionId, getReturnOperation, setReturnOperation])
+  }, [sessionId, composerStore])
 
   const discardReturnedInput = async (): Promise<boolean> => {
-    if (!sessionId || !recovery || getReturnOperation()) return false
+    if (!sessionId || !recovery || composerStore.getReturnOperation()) return false
     try {
-      cachePatch(
+      projection.cachePatch(
         unwrapRpcResult(
           await window.pact.rebuildNativeContext({
             sessionId,
@@ -1816,14 +1787,14 @@ export function useConversationActions(host: ConversationActionsHost) {
   ): Promise<boolean> => {
     if (!sessionId || stopping) return false
     const preparing =
-      pendingBySessionRef.current.get(sessionId)?.inputPreparation ??
+      composerStore.getPendingSubmission(sessionId)?.inputPreparation ??
       pendingSyncMainRef.current.get(sessionId)?.inputPreparation
     if (preparing && !background) {
       preparing.abort()
       return true
     }
     const operationId = crypto.randomUUID()
-    updateSessionOperations(sessionId, (current) => ({
+    composerStore.updateSessionOperations(sessionId, (current) => ({
       ...current,
       stoppingOperationId: operationId,
       error: undefined,
@@ -1834,21 +1805,21 @@ export function useConversationActions(host: ConversationActionsHost) {
         ...(background ? { background } : {}),
       })
       if (!result.ok) {
-        updateSessionOperations(sessionId, (current) => ({
+        composerStore.updateSessionOperations(sessionId, (current) => ({
           ...current,
           stoppingOperationId: undefined,
           error: result.error.message,
         }))
         return false
       }
-      cachePatch(result.value)
-      updateSessionOperations(sessionId, (current) => ({
+      projection.cachePatch(result.value)
+      composerStore.updateSessionOperations(sessionId, (current) => ({
         ...current,
         stoppingOperationId: undefined,
       }))
       return true
     } catch (error) {
-      updateSessionOperations(sessionId, (current) => ({
+      composerStore.updateSessionOperations(sessionId, (current) => ({
         ...current,
         stoppingOperationId: undefined,
         error: error instanceof Error ? error.message : 'The Run could not be stopped.',
@@ -1871,7 +1842,7 @@ export function useConversationActions(host: ConversationActionsHost) {
           onErrorNotice(result.error.message)
         return false
       }
-      cachePatch(result.value)
+      projection.cachePatch(result.value)
       return true
     } catch (error) {
       onErrorNotice(error instanceof Error ? error.message : 'The peer request could not start.')
@@ -1888,7 +1859,7 @@ export function useConversationActions(host: ConversationActionsHost) {
           onErrorNotice(result.error.message)
         return false
       }
-      cachePatch(result.value)
+      projection.cachePatch(result.value)
       return true
     } catch (error) {
       onErrorNotice(error instanceof Error ? error.message : 'The peer request could not dismiss.')

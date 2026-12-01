@@ -18,7 +18,8 @@ import type {
 } from '@pact/contracts'
 
 import { WORKSPACE_STATE_SYNC_MAX_BYTES, WORKSPACE_STATE_SYNC_MAX_EVENTS } from '@pact/contracts'
-import { PactDatabase, agentEventJournal, agentRuns, conversationMessages } from '@pact/persistence'
+import { PactDatabase } from '@pact/persistence'
+import { agentEventJournal, agentRuns, conversationMessages } from '@pact/persistence/schema'
 
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation.js'
@@ -953,5 +954,43 @@ describe('Checkpoint Restore + Layer 1 Sync + Layer 2 Restore & Fork end-to-end'
     }
     expect(broker.attachWorkspaceStateEvents(envelope, sessionId, 'claude', 1)).toBe(-1)
     expect(envelope.workspaceStateEvents).toBeUndefined()
+  })
+
+  it('returns schema-valid forkEligibility with targetMessageId: null when previewing checkpoint restore on an isolated worktree session', async () => {
+    const f = await createEndToEndFixture()
+    const projectId = f.db.sessionRepository.find(f.sessionId)!.projectId
+    const wtId = randomUUID()
+    const now = '2026-11-29T00:00:00.000Z'
+    f.db.sessionWorktreeRepository.beginCreate({
+      id: wtId,
+      projectId,
+      branchName: 'feat/isolated-preview',
+      baseRef: 'main',
+      baseCommitOid: 'a'.repeat(40),
+      canonicalPath: f.projectRoot,
+      createdAt: now,
+    })
+    f.db.sessionWorktreeRepository.activateAndBindToSession({
+      worktreeId: wtId,
+      sessionId: f.sessionId,
+      canonicalPath: f.projectRoot,
+      branchName: 'feat/isolated-preview',
+      baseCommitOid: 'a'.repeat(40),
+      requireEmptySession: false,
+    })
+
+    const preview = await f.flow.previewSessionCheckpointRestore({
+      sessionId: f.sessionId,
+      checkpointId: f.postCheckpointIds[1]!,
+    })
+    expect(preview.ok).toBe(true)
+    if (!preview.ok) return
+    expect(preview.value.forkEligibility).toEqual({
+      eligible: false,
+      targetMessageId: null,
+      reason:
+        'Restore and fork is not supported for isolated worktree Sessions yet. Use Restore without forking instead.',
+    })
+    expect(preview.value.targetAnchor?.messageId).toBe(f.turns[1]!.assistantMsgId)
   })
 })

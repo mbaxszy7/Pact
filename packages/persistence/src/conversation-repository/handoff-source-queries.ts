@@ -494,7 +494,7 @@ export function inputBatchForRun(
   return run ? inputBatchForMessage(repo, run.sessionId, run.userMessageId) : undefined
 }
 
-export function inputBatchReference(
+function inputBatchReference(
   repo: ConversationRepositoryHost,
   row: typeof conversationInputBatches.$inferSelect,
 ): InputBatchReference {
@@ -1006,11 +1006,7 @@ export function messageDocument(
   return repo.saveCollaborationDocument(runId, row.content)
 }
 
-export function runChangeEvidence(
-  repo: ConversationRepositoryHost,
-  sessionId: string,
-  runId: string,
-) {
+function runChangeEvidence(repo: ConversationRepositoryHost, sessionId: string, runId: string) {
   return (
     repo.database
       .select({
@@ -1252,11 +1248,11 @@ export function hasRunSources(repo: ConversationRepositoryHost, runId: string): 
   )
 }
 
-export const RUN_SOURCES_INDEX_ITEM_MAX_BYTES = COLLABORATION_INDEX_BYTES - 1984
+const RUN_SOURCES_INDEX_ITEM_MAX_BYTES = COLLABORATION_INDEX_BYTES - 1984
 
-export type RunSourceSpeaker = 'user' | 'system' | 'assistant' | RuntimeAgentId
+type RunSourceSpeaker = 'user' | 'system' | 'assistant' | RuntimeAgentId
 
-export interface RunSourceIndexItem {
+interface RunSourceIndexItem {
   messageId: string
   sequence: number
   speaker: RunSourceSpeaker
@@ -1269,7 +1265,7 @@ export interface RunSourcesIndexPage extends RunSourcesPage {
   items: RunSourceIndexItem[]
 }
 
-export function resolveRunSourceSpeaker(
+function resolveRunSourceSpeaker(
   role: 'user' | 'assistant' | 'system',
   handledBy: RuntimeAgentId | null,
 ): RunSourceSpeaker {

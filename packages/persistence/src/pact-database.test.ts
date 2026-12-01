@@ -14,9 +14,9 @@ import {
   CONVERSATION_PATCH_TEXT_BYTES,
 } from '@pact/contracts'
 
-import { DEFAULT_APPEARANCE_SETTINGS, PactDatabase, pactSchemaMeta } from './index.js'
+import { DEFAULT_APPEARANCE_SETTINGS, PactDatabase } from './index.js'
 import { seedHistoricalAnswerAttempt } from './legacy-database.test-support.js'
-import { conversationMessages } from './schema/index.js'
+import { conversationMessages, pactSchemaMeta } from './schema/index.js'
 
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
 const temporaryDirectories: string[] = []

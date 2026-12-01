@@ -13,10 +13,7 @@ export const MAX_PRODUCTION_FILE_LINES = 2500
  * - Once an allowlisted file drops to <= MAX_PRODUCTION_FILE_LINES (or is deleted),
  *   its entry MUST be removed from this ratchet immediately.
  */
-export const LEGACY_FILE_LINE_RATCHET = Object.freeze({
-  'apps/desktop/src/main/utility-process/client.ts': 3264,
-  'apps/desktop/src/utility/conversation/native-fork-worker.ts': 2640,
-})
+export const LEGACY_FILE_LINE_RATCHET = Object.freeze({})
 
 const IGNORED_DIRS = new Set([
   'node_modules',

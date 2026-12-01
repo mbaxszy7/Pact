@@ -82,8 +82,17 @@ function App(): React.JSX.Element {
     inspectorNavigationEpochRef.current += 1
     setInspectorNavigationEpoch(inspectorNavigationEpochRef.current)
   }, [])
-  const waitForInterestRef = useRef<() => Promise<boolean>>(async () => true)
-  const waitForInterest = useCallback((): Promise<boolean> => waitForInterestRef.current(), [])
+  const ensureSessionInterestRef = useRef<(sessionId?: string) => Promise<boolean>>(
+    async () => true,
+  )
+  const ensureSessionInterest = useCallback(
+    (sessionId?: string): Promise<boolean> => ensureSessionInterestRef.current(sessionId),
+    [],
+  )
+  const waitForInterest = useCallback(
+    (): Promise<boolean> => ensureSessionInterestRef.current(),
+    [],
+  )
 
   const handleInspectorStateChange = useCallback(
     (next: { open: boolean; activeTab: ContextInspectorTab }): void => {
@@ -190,9 +199,11 @@ function App(): React.JSX.Element {
   const fileTabVisible = inspectorState
     ? inspectorState.open && inspectorState.activeTab === 'file'
     : Boolean(projectFileSessionId)
-  const rawSideChatPreviewVisible = Boolean(
+  const sideChatPreviewVisible = Boolean(
     previewBackToSideChatId &&
-    ((changesTabVisible && workspaceChangesPanel?.sessionId === previewBackToSideChatId) ||
+    ((changesTabVisible &&
+      activeSideChatId === previewBackToSideChatId &&
+      workspaceChangesPanel?.sessionId === previewBackToSideChatId) ||
       (fileTabVisible && projectFileSessionId === previewBackToSideChatId)),
   )
 
@@ -202,7 +213,7 @@ function App(): React.JSX.Element {
     conversationVisible,
     notifications.showError,
     notifications.showToast,
-    { disableAutoInterest: true, waitForInterest },
+    { disableAutoInterest: true, ensureSessionInterest },
   )
 
   const sideChatFlow = useSideChatFlow({
@@ -212,11 +223,11 @@ function App(): React.JSX.Element {
     sideChatVisible: Boolean(
       conversationVisible && sideChatsOpen && sideChatsTabVisible && activeSideChatId,
     ),
-    previewActive: conversationVisible && rawSideChatPreviewVisible,
+    previewActive: conversationVisible && sideChatPreviewVisible,
     sideChatsListVisible: sideChatsOpen && sideChatsTabVisible && !activeSideChatId,
     mainConversation: conversation,
     sessionSettingsOpen: sessionSettings.sessionSettingsOpen,
-    waitForInterest,
+    ensureSessionInterest,
     sideChatsOpen,
     setSideChatsOpen,
     activeSideChatId,
@@ -263,43 +274,8 @@ function App(): React.JSX.Element {
   const activeSideChatSession = activeSideChatId
     ? sideChatFlow.resolveSideChatSession(activeSideChatId)
     : undefined
-  const previewSideChatSession = previewBackToSideChatId
-    ? sideChatFlow.resolveSideChatSession(previewBackToSideChatId)
-    : undefined
-  const activeSideChatDetailVisibleId =
-    conversationVisible &&
-    sideChatsOpen &&
-    sideChatsTabVisible &&
-    activeSideChatId &&
-    activeSideChatSession &&
-    activeSideChatSession.parentSessionId === mainParentSessionId
-      ? activeSideChatId
-      : undefined
-  const sideChatPreviewVisible = inspectorState
-    ? inspectorState.open &&
-      ((inspectorState.activeTab === 'changes' &&
-        Boolean(
-          previewBackToSideChatId &&
-          panels.visibleWorkspaceChangesPanel?.sessionId === previewBackToSideChatId,
-        )) ||
-        (inspectorState.activeTab === 'file' &&
-          Boolean(
-            previewBackToSideChatId && panels.projectFileSessionId === previewBackToSideChatId,
-          )))
-    : Boolean(
-        previewBackToSideChatId &&
-        (panels.visibleWorkspaceChangesPanel?.sessionId === previewBackToSideChatId ||
-          panels.projectFileSessionId === previewBackToSideChatId),
-      )
-  const sideChatPreviewSubscriptionId =
-    conversationVisible &&
-    sideChatPreviewVisible &&
-    previewBackToSideChatId &&
-    previewSideChatSession &&
-    previewSideChatSession.parentSessionId === mainParentSessionId
-      ? previewBackToSideChatId
-      : undefined
-  const subscribedSideChatId = activeSideChatDetailVisibleId ?? sideChatPreviewSubscriptionId
+  const activeSideChatDetailVisibleId = sideChatFlow.sideChatVisible ? activeSideChatId : undefined
+  const subscribedSideChatId = sideChatFlow.subscribedSideChatId
 
   const mainInterest = useActiveSessionInterest(
     [selectedSessionId, subscribedSideChatId],
@@ -307,8 +283,8 @@ function App(): React.JSX.Element {
     utilityRecovery,
   )
   useLayoutEffect(() => {
-    waitForInterestRef.current = mainInterest.waitForReady
-  }, [mainInterest.waitForReady])
+    ensureSessionInterestRef.current = mainInterest.ensureSessionInterest
+  }, [mainInterest.ensureSessionInterest])
 
   const refreshAfterUtilityRecovery = useEffectEvent(() => {
     void runtime.refetchRuntimePreparation()

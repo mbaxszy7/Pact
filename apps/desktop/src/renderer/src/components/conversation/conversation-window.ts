@@ -1226,9 +1226,15 @@ export function mergeConversationPatch(
 
   const runs = new Map(current.view.runs.map((run) => [run.id, run]))
   for (const run of patch.runs) {
-    if (runs.get(run.id)?.outputSnapshots?.settled && run.outputSnapshots?.settled === false)
+    const existingRun = runs.get(run.id)
+    if (existingRun?.outputSnapshots?.settled && run.outputSnapshots?.settled === false)
       resyncMessages = true
-    runs.set(run.id, run)
+    runs.set(
+      run.id,
+      patch.resync?.messages && run.workspaceChanges === undefined && existingRun?.workspaceChanges
+        ? { ...run, workspaceChanges: existingRun.workspaceChanges }
+        : run,
+    )
   }
   const artifactGroups = new Map(
     (current.runArtifacts ?? []).map((group) => [`${group.userMessageId}:${group.agentId}`, group]),

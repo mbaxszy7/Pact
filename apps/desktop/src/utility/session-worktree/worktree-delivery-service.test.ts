@@ -829,4 +829,57 @@ describe('WorktreeDeliveryService — admission guards, crash reconciliation, an
     expect(readdirSync(join(f.gitRepo, 'src'))).not.toContain('camelcase.ts')
     expect(git(f.gitRepo, ['status', '--porcelain'])).toBe('')
   })
+
+  it('uses unclamped raw branch refs for Git CAS writes while clamping DTO fields <= 255 chars and filtering oversized branches', async () => {
+    const f = await createDeliveryFixture({ branchName: 'feat/short-initial' })
+    const wtPath = f.worktree.canonicalPath
+    const longBranch = `feat/${'a'.repeat(120)}/${'b'.repeat(140)}`
+    expect(longBranch.length).toBeGreaterThan(255)
+
+    // Switch the isolated worktree to a >255-char multi-segment branch directly in Git.
+    git(wtPath, ['checkout', '-b', longBranch])
+    writeFileSync(join(wtPath, 'src/long-branch.ts'), 'export const longBranch = true\n', 'utf8')
+
+    // 1. listProjectWorktrees must filter >255-char branches so overview schema stays valid.
+    const overview = unwrapOk(await f.manager.listProjectWorktrees(f.projectId))
+    expect(overview.branches).not.toContain(longBranch)
+
+    // 2. inspectDelivery clamps DTO branchName <= 255 chars cleanly.
+    const inspected = unwrapOk(await f.service.inspectDelivery({ sessionId: f.sessionId }))
+    expect(inspected.branchName.length).toBeLessThanOrEqual(255)
+    expect(inspected.canCommit).toBe(true)
+
+    // 3. commitWorktree must update the real full >255-char branch via CAS (no false CONFLICT!).
+    const committed = unwrapOk(
+      await f.service.commitWorktree({
+        sessionId: f.sessionId,
+        message: 'Commit on >255-char branch',
+        expectedWorktreeId: f.worktree.id,
+        expectedWorktreeHeadOid: inspected.worktreeHeadOid ?? undefined,
+      }),
+    )
+    expect(git(wtPath, ['rev-parse', `refs/heads/${longBranch}`])).toBe(committed.commitOid)
+    expect(committed.branchName.length).toBeLessThanOrEqual(255)
+
+    // 4. squashMergeWorktree and undoWorktreeMerge also succeed cleanly against baseRef.
+    const merged = unwrapOk(
+      await f.service.squashMergeWorktree({
+        sessionId: f.sessionId,
+        message: 'Squash >255-char branch',
+        expectedWorktreeId: f.worktree.id,
+      }),
+    )
+    expect(readFileSync(join(f.gitRepo, 'src/long-branch.ts'), 'utf8')).toContain(
+      'longBranch = true',
+    )
+    expect(merged.branchName.length).toBeLessThanOrEqual(255)
+
+    unwrapOk(
+      await f.service.undoWorktreeMerge({
+        sessionId: f.sessionId,
+        expectedWorktreeId: f.worktree.id,
+      }),
+    )
+    expect(existsSync(join(f.gitRepo, 'src/long-branch.ts'))).toBe(false)
+  })
 })

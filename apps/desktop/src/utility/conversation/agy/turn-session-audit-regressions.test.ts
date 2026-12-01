@@ -17,7 +17,8 @@ import type {
 } from '@pact/contracts'
 
 import { createRunStopAbortReason, type AgentRunInput } from '@pact/agent-runtime'
-import { agentRuns, conversationMessages, PactDatabase } from '@pact/persistence'
+import { PactDatabase } from '@pact/persistence'
+import { agentRuns, conversationMessages } from '@pact/persistence/schema'
 
 import { NativeInputWithheldError } from '../agent-execution-error.js'
 import { AgyAcpConnectionPool } from '../agy-acp-connection.js'

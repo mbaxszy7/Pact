@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
-import { PactDatabase, agentRuns, agentRunActivities } from './index.js'
+import { PactDatabase } from './index.js'
+import { agentRunActivities, agentRuns } from './schema/index.js'
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
 describe('Indexed streaming history isolation', () => {
   it.each([1_000, 10_000])(
