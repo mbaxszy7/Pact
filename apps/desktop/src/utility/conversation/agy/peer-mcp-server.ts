@@ -22,7 +22,8 @@ import {
   collaborationPlanRetentionAllowed,
   collaborationPlanRetentionInputSchema,
   collaborationPublishPlanInputSchema,
-  collaborationReviewInputSchema,
+  collaborationReviewWireInputSchema,
+  admitCollaborationReviewInput,
   collaborationSourceAnyReadSchema,
   collaborationSourceNativeReadSchema,
   collaborationSourceWireReadSchema,
@@ -374,7 +375,7 @@ export class AgyRunMcpServer {
     }
     if (this.allowedToolNames.has('submit_review')) {
       contracts.push(
-        `${prefix}submit_review({ verdict: "accepted"|"changes_requested"|"needs_user"|"incomplete", questions?: [{ prompt: string, selection: "single"|"multiple", options?: [{ label: string, description?: string }] }] })`,
+        `${prefix}submit_review({ verdict: "accepted"|"changes_requested"|"needs_user"|"incomplete", questions?: [{ prompt: string, selection: "single"|"multiple", options?: [{ label: string, description?: string }] }], findings?: [{ severity: "critical"|"high"|"medium"|"low", blocking: boolean, title: string, body: string, recommendation?: string, confidence?: number, location?: { file: string, startLine: integer, endLine?: integer } }] })`,
       )
     }
     if (this.allowedToolNames.has('submit_input_result')) {
@@ -715,8 +716,8 @@ export class AgyRunMcpServer {
       tools.push({
         name: 'submit_review',
         description:
-          'Submit the current independent review conclusion after writing its natural-language report. needs_user requires 1 to 3 explicit questions with selection ("single"|"multiple") and optional options ([{ label, description? }]); other verdicts must omit questions. Only the current root reviewer can submit; this never starts another turn or permits project edits.',
-        inputSchema: collaborationReviewInputSchema.toJSONSchema(),
+          'Submit the current independent review conclusion after writing its natural-language report. needs_user requires 1 to 3 explicit questions with selection ("single"|"multiple") and optional options ([{ label, description? }]); other verdicts must omit questions. Optionally include up to 24 concise prioritized structured findings (omit location for plan/architecture findings; keep total payload well under 64 KiB). Only the current root reviewer can submit; this never starts another turn or permits project edits.',
+        inputSchema: collaborationReviewWireInputSchema.toJSONSchema(),
       })
     }
     if (this.allowedToolNames.has('submit_input_result')) {
@@ -1070,9 +1071,9 @@ export class AgyRunMcpServer {
       ) {
         return rejectClaimedTool('This turn is not authorized to submit a review verdict.')
       }
-      const parsed = collaborationReviewInputSchema.safeParse(rawArgs)
-      if (!parsed.success) {
-        return rejectClaimedTool('Invalid review verdict payload.')
+      const parsed = admitCollaborationReviewInput(rawArgs)
+      if (!parsed.ok) {
+        return rejectClaimedTool(parsed.error)
       }
       const staged = this.correlator.stageOutcome(
         auth,

@@ -40,7 +40,10 @@ import {
   conversationInputBatches,
   conversationRebuildSourceRefs,
   nativeAgentContexts,
+  sessionWorktrees,
+  sessions,
   workspaceChangeSets,
+  workspaceFileChanges,
 } from '../../../../../packages/persistence/src/schema/index.js'
 import { markdownVisibleProjection } from '../../shared/message-anchor-text.js'
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
@@ -121,6 +124,16 @@ const native = vi.hoisted(() => ({
   guidanceBodies: [] as string[],
   noCodeChanges: false,
   recordCodeChange: undefined as ((input: AgentRunInput) => void) | undefined,
+  holdPerRun: undefined as ((input: AgentRunInput) => Promise<void> | undefined) | undefined,
+  deferEffectsForRun: undefined as
+    | ((input: AgentRunInput) =>
+        | {
+            holdDrain: Promise<void>
+            backgroundWork?: 'working' | 'stoppable'
+          }
+        | undefined)
+    | undefined,
+  deferredRuns: new Map<string, { executorId: string; backgroundWork?: 'working' | 'stoppable' }>(),
 }))
 vi.mock('./openai-decision-runtime.js', () => ({
   OpenAIDecisionRuntime: class {
@@ -220,6 +233,14 @@ vi.mock('./openai-decision-runtime.js', () => ({
 function adapter(agentId: RuntimeAgentId) {
   return class {
     readonly id = agentId
+    readonly executorId = randomUUID()
+    hasActiveBackgroundWork(runId?: string): boolean {
+      return runId ? native.deferredRuns.has(runId) : native.deferredRuns.size > 0
+    }
+    backgroundWork(runId: string, executorId: string): 'working' | 'stoppable' | undefined {
+      const entry = native.deferredRuns.get(runId)
+      return entry && entry.executorId === executorId ? entry.backgroundWork : undefined
+    }
     async *run(input: AgentRunInput, signal: AbortSignal): AsyncGenerator<NormalizedAgentEvent> {
       if (native.inputs.length >= 32) throw Error('Fixture Turn bound exceeded')
       native.inputs.push(input)
@@ -244,16 +265,20 @@ function adapter(agentId: RuntimeAgentId) {
         })
         throw Error('Fixture observed rejection with unresolved native effects.')
       }
-      const executor = report?.nativeQuestion || report?.nativeExecutor ? randomUUID() : undefined
+      const executor =
+        report?.nativeQuestion || report?.nativeExecutor || native.deferEffectsForRun
+          ? this.executorId
+          : undefined
       if (executor) input.host?.lifecycle?.recordExecutor?.(executor)
       const nativeSessionId = input.nativeSessionId ?? randomUUID()
       input.host?.lifecycle?.recordDispatch?.('possibly_sent', nativeSessionId, executor)
       yield { agentId, type: 'session.started', nativeSessionId }
       input.host?.lifecycle?.recordDispatch?.('accepted', nativeSessionId, executor)
       yield { agentId, type: 'turn.started', turnId: input.runId }
-      if (native.hold)
+      const perRunHold = native.holdPerRun?.(input)
+      if (native.hold || perRunHold)
         await Promise.race([
-          native.hold,
+          perRunHold ?? native.hold!,
           new Promise<void>((done) => {
             signal.addEventListener('abort', () => done(), { once: true })
             if (signal.aborted) done()
@@ -302,6 +327,24 @@ function adapter(agentId: RuntimeAgentId) {
           turnId: input.runId,
           outputId: input.runId,
           text: `${agentId} ordinary response.`,
+        }
+        const deferred = native.deferEffectsForRun?.(input)
+        if (deferred) {
+          native.deferredRuns.set(input.runId, {
+            executorId: this.executorId,
+            ...(deferred.backgroundWork ? { backgroundWork: deferred.backgroundWork } : {}),
+          })
+          yield { agentId, type: 'turn.completed', turnId: input.runId, outcome: 'completed' }
+          void (async () => {
+            await deferred.holdDrain
+            native.deferredRuns.delete(input.runId)
+            input.host?.effects?.reportNativeEffects?.({
+              runId: input.runId,
+              generation: input.nativeGeneration!,
+              state: 'settled',
+            })
+          })()
+          return
         }
         yield { agentId, type: 'turn.completed', turnId: input.runId, outcome: 'completed' }
         input.host?.effects?.reportNativeEffects?.({
@@ -396,6 +439,24 @@ function adapter(agentId: RuntimeAgentId) {
         outputId: input.runId,
         text: report?.answer ?? `${phase.stage} complete.`,
       }
+      const deferred = native.deferEffectsForRun?.(input)
+      if (deferred) {
+        native.deferredRuns.set(input.runId, {
+          executorId: this.executorId,
+          ...(deferred.backgroundWork ? { backgroundWork: deferred.backgroundWork } : {}),
+        })
+        yield { agentId, type: 'turn.completed', turnId: input.runId, outcome: 'completed' }
+        void (async () => {
+          await deferred.holdDrain
+          native.deferredRuns.delete(input.runId)
+          input.host?.effects?.reportNativeEffects?.({
+            runId: input.runId,
+            generation: input.nativeGeneration!,
+            state: 'settled',
+          })
+        })()
+        return
+      }
       yield { agentId, type: 'turn.completed', turnId: input.runId, outcome: 'completed' }
       input.host?.effects?.reportNativeEffects?.({
         runId: input.runId,
@@ -434,6 +495,9 @@ afterEach(async () => {
   native.guidanceBodies = []
   native.noCodeChanges = false
   native.recordCodeChange = undefined
+  native.holdPerRun = undefined
+  native.deferEffectsForRun = undefined
+  native.deferredRuns.clear()
   vi.restoreAllMocks()
 })
 
@@ -4745,5 +4809,453 @@ it('waits for terminal workspace finalization before serving collaboration repor
     await workspace.dispose()
     db.close()
     await rm(directory, { recursive: true, force: true })
+  }
+})
+
+it('drains post-result native observations and async workspace finalizations for collaboration-findings without blocking on @all leg 2, detached background work, or isolated worktrees', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'pact-findings-drain-'))
+  const isolatedWtDir = await mkdtemp(join(tmpdir(), 'pact-findings-isolated-wt-'))
+  const db = await PactDatabase.open({
+    filePath: ':memory:',
+    migrationsFolder: resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle'),
+  })
+  const projectId = randomUUID()
+  const sessionId = randomUUID()
+  const sideChatId = randomUUID()
+  const isolatedSessionId = randomUUID()
+  const isolatedWorktreeId = randomUUID()
+  const createdAt = new Date().toISOString()
+  db.projectCatalogRepository.add({
+    id: projectId,
+    name: 'Findings Drain',
+    directoryPath: directory,
+    kind: 'directory',
+    createdAt,
+  })
+  const baseSettings = {
+    primaryAgentId: 'codex' as const,
+    secondaryAgentId: 'claude' as const,
+    agents: {
+      codex: { model: null, effort: null },
+      claude: { model: null, effort: null },
+      agy: { model: null, effort: null },
+    },
+    maxDiscussionRounds: 6,
+    maxReviewCycles: 3,
+    maxRepairAttempts: 3,
+  }
+  db.sessionRepository.create(
+    { id: sessionId, projectId, title: 'Main Checkout Session', createdAt },
+    baseSettings,
+  )
+  db.sessionRepository.create(
+    { id: sideChatId, projectId, title: 'Shared Side Chat', createdAt },
+    baseSettings,
+  )
+  db.drizzle
+    .update(sessions)
+    .set({
+      parentSessionId: sessionId,
+      sideChatOrigin: 'btw',
+      anchorCutoffId: randomUUID(),
+    })
+    .where(eq(sessions.id, sideChatId))
+    .run()
+  db.drizzle
+    .insert(sessionWorktrees)
+    .values({
+      id: isolatedWorktreeId,
+      projectId,
+      canonicalPath: isolatedWtDir,
+      branchName: 'pact/isolated-drain',
+      baseRef: 'main',
+      status: 'active',
+      createdAt,
+      updatedAt: createdAt,
+    })
+    .run()
+  db.sessionRepository.create(
+    { id: isolatedSessionId, projectId, title: 'Isolated Worktree Session', createdAt },
+    baseSettings,
+  )
+  db.drizzle
+    .update(sessions)
+    .set({ worktreeId: isolatedWorktreeId })
+    .where(eq(sessions.id, isolatedSessionId))
+    .run()
+
+  const preparation = new RuntimePreparation(db.runtimePreparationRepository)
+  vi.spyOn(preparation, 'findRecoveryExecutable').mockResolvedValue(process.execPath)
+  vi.spyOn(preparation, 'inspectReadiness').mockResolvedValue({
+    ok: true,
+    value: {
+      firstUse: false,
+      agents: [
+        {
+          agentId: 'codex',
+          executablePath: process.execPath,
+          state: 'ready',
+          checkedAt: createdAt,
+        },
+        {
+          agentId: 'claude',
+          executablePath: process.execPath,
+          state: 'ready',
+          checkedAt: createdAt,
+        },
+      ],
+    },
+  })
+  const workspace = new WorkspaceChanges(
+    db.workspaceChangesRepository,
+    db.sessionRepository,
+    db.projectCatalogRepository,
+    join(directory, 'storage'),
+  )
+  await workspace.initialize()
+  const flow = new Conversation(
+    db.conversationRepository,
+    db.sessionRepository,
+    db.projectCatalogRepository,
+    preparation,
+    new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository, runDirectoryWorker),
+    workspace,
+  )
+
+  const recordEditedFile = (
+    runId: string,
+    targetSessionId: string,
+    root: string,
+    filePath: string,
+  ): void => {
+    const run = db.conversationRepository.findRun(runId)
+    if (!run) return
+    const finalizedAt = new Date(Date.now() + 2_000).toISOString()
+    db.drizzle
+      .insert(workspaceChangeSets)
+      .values({
+        id: runId,
+        runId,
+        sessionId: targetSessionId,
+        projectId,
+        agentId: run.agentId,
+        root,
+        state: 'ready',
+        fileCount: 1,
+        additions: 3,
+        deletions: 1,
+        createdAt: finalizedAt,
+        finalizedAt,
+        projectionPending: false,
+        revision: 1,
+      })
+      .run()
+    db.drizzle
+      .insert(workspaceFileChanges)
+      .values({
+        changeSetId: runId,
+        path: filePath,
+        kind: 'modified',
+        beforeBytes: 10,
+        beforeMode: 0o100644,
+        afterBytes: 24,
+        afterMode: 0o100644,
+      })
+      .run()
+  }
+
+  const finishHooks = new Map<
+    string,
+    { entered: PromiseWithResolvers<void>; gate: PromiseWithResolvers<void>; onFinish?: () => void }
+  >()
+  const originalFinish = workspace.finish.bind(workspace)
+  vi.spyOn(workspace, 'finish').mockImplementation(async (runId) => {
+    const hook = finishHooks.get(runId)
+    if (hook) {
+      hook.entered.resolve()
+      await hook.gate.promise
+      hook.onFinish?.()
+      return db.workspaceChangesRepository.summary(runId)
+    }
+    return originalFinish(runId)
+  })
+
+  const drainReleases: Array<() => void> = []
+  try {
+    // Seed a settled code_review with two findings: src/shared.ts and src/leg1.ts.
+    native.nextReview = {
+      verdict: 'changes_requested',
+      findings: [
+        {
+          id: 'f1',
+          severity: 'high',
+          blocking: true,
+          title: 'Shared checkout defect',
+          body: 'Fix src/shared.ts.',
+          location: { file: 'src/shared.ts', startLine: 5, endLine: 8 },
+        },
+        {
+          id: 'f2',
+          severity: 'medium',
+          blocking: false,
+          title: 'Leg 1 defect',
+          body: 'Fix src/leg1.ts.',
+          location: { file: 'src/leg1.ts', startLine: 10, endLine: 12 },
+        },
+      ],
+    }
+    const drafts = db.conversationRepository.readPage({ scope: 'drafts', sessionId })
+    if (drafts.scope !== 'drafts') throw Error('Missing draft page')
+    expect(
+      (
+        await flow.send({
+          sessionId,
+          clientMessageId: randomUUID(),
+          content: '/review Review current checkout changes.',
+          commentIds: [],
+          expectedCommentsRevision: drafts.commentsRevision,
+        })
+      ).ok,
+    ).toBe(true)
+    await vi.waitFor(() => {
+      expect(flow.diagnostics().activeExecutions).toBe(0)
+      expect(db.conversationRepository.collaboration(sessionId)?.review?.verdict).toBe(
+        'changes_requested',
+      )
+    })
+    const reviewRunId = db.conversationRepository.collaboration(sessionId)!.review!.runId
+
+    // 1. Shared-checkout Side chat Claude turn exits foreground (`activeExecutions === 0`),
+    //    stays in `nativeObservations` EOF drain (`backgroundWork === undefined`), then triggers
+    //    fire-and-forget `finalizeWorkspaceChanges` -> `load('collaboration-findings')` waits for BOTH.
+    const sideDrain = Promise.withResolvers<void>()
+    drainReleases.push(() => sideDrain.resolve())
+    const sideFinishEntered = Promise.withResolvers<void>()
+    const sideFinishGate = Promise.withResolvers<void>()
+    drainReleases.push(() => sideFinishGate.resolve())
+    let sideEditRunId = ''
+    native.deferEffectsForRun = (runInput) => {
+      if (runInput.sessionId !== sideChatId) return undefined
+      sideEditRunId = runInput.runId
+      finishHooks.set(runInput.runId, {
+        entered: sideFinishEntered,
+        gate: sideFinishGate,
+        onFinish: () => recordEditedFile(runInput.runId, sideChatId, directory, 'src/shared.ts'),
+      })
+      return { holdDrain: sideDrain.promise }
+    }
+    const sideDrafts = db.conversationRepository.readPage({
+      scope: 'drafts',
+      sessionId: sideChatId,
+    })
+    if (sideDrafts.scope !== 'drafts') throw Error('Missing side draft page')
+    expect(
+      (
+        await flow.send({
+          sessionId: sideChatId,
+          clientMessageId: randomUUID(),
+          content: '@claude Edit src/shared.ts from side chat.',
+          commentIds: [],
+          expectedCommentsRevision: sideDrafts.commentsRevision,
+        })
+      ).ok,
+    ).toBe(true)
+    await vi.waitFor(() => {
+      expect(sideEditRunId).toBeTruthy()
+      expect(db.conversationRepository.findRun(sideEditRunId)?.status).toBe('completed')
+      expect(flow.diagnostics().activeExecutions).toBe(0)
+    })
+
+    let sideLoadSettled = false
+    const sideLoadPromise = flow
+      .load({ scope: 'collaboration-findings', sessionId, runId: reviewRunId })
+      .then((res) => {
+        sideLoadSettled = true
+        return res
+      })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(sideLoadSettled).toBe(false)
+
+    // Releasing EOF drain hands off to async finalizeWorkspaceChanges -> load must STILL wait!
+    sideDrain.resolve()
+    await sideFinishEntered.promise
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(sideLoadSettled).toBe(false)
+
+    // Releasing workspace.finish commits src/shared.ts -> load resolves with superseded + changedAfterReview!
+    sideFinishGate.resolve()
+    const afterSideEdit = await sideLoadPromise
+    expect(afterSideEdit.ok).toBe(true)
+    if (!afterSideEdit.ok || afterSideEdit.value.scope !== 'collaboration-findings') {
+      throw Error('Expected collaboration-findings')
+    }
+    expect(afterSideEdit.value.currency).toBe('superseded_by_changes')
+    expect(afterSideEdit.value.findings.find((f) => f.id === 'f1')?.changedAfterReview).toBe(true)
+    expect(
+      afterSideEdit.value.findings.find((f) => f.id === 'f2')?.changedAfterReview,
+    ).toBeUndefined()
+
+    // 2. Independent worktree settling + same-checkout detached `backgroundWork: 'stoppable'`
+    //    MUST NOT block `load({ scope: 'collaboration-findings' })`!
+    const isoDrain = Promise.withResolvers<void>()
+    const bgDrain = Promise.withResolvers<void>()
+    drainReleases.push(
+      () => isoDrain.resolve(),
+      () => bgDrain.resolve(),
+    )
+    let isoRunId = ''
+    let bgRunId = ''
+    native.deferEffectsForRun = (runInput) => {
+      if (runInput.sessionId === isolatedSessionId) {
+        isoRunId = runInput.runId
+        return { holdDrain: isoDrain.promise }
+      }
+      if (runInput.sessionId === sideChatId) {
+        bgRunId = runInput.runId
+        return { holdDrain: bgDrain.promise, backgroundWork: 'stoppable' }
+      }
+      return undefined
+    }
+    const isoDrafts = db.conversationRepository.readPage({
+      scope: 'drafts',
+      sessionId: isolatedSessionId,
+    })
+    if (isoDrafts.scope !== 'drafts') throw Error('Missing iso draft page')
+    expect(
+      (
+        await flow.send({
+          sessionId: isolatedSessionId,
+          clientMessageId: randomUUID(),
+          content: '@claude Edit inside isolated worktree.',
+          commentIds: [],
+          expectedCommentsRevision: isoDrafts.commentsRevision,
+        })
+      ).ok,
+    ).toBe(true)
+    const sideDrafts2 = db.conversationRepository.readPage({
+      scope: 'drafts',
+      sessionId: sideChatId,
+    })
+    if (sideDrafts2.scope !== 'drafts') throw Error('Missing side draft page 2')
+    expect(
+      (
+        await flow.send({
+          sessionId: sideChatId,
+          clientMessageId: randomUUID(),
+          content: '@claude Run detached background command.',
+          commentIds: [],
+          expectedCommentsRevision: sideDrafts2.commentsRevision,
+        })
+      ).ok,
+    ).toBe(true)
+    await vi.waitFor(() => {
+      expect(isoRunId).toBeTruthy()
+      expect(bgRunId).toBeTruthy()
+      expect(db.conversationRepository.findRun(isoRunId)?.status).toBe('completed')
+      expect(db.conversationRepository.findRun(bgRunId)?.status).toBe('completed')
+      expect(flow.diagnostics().activeExecutions).toBe(0)
+    })
+
+    // Neither isolated worktree drain nor detached backgroundWork may stall load().
+    const nonBlocked = await flow.load({
+      scope: 'collaboration-findings',
+      sessionId,
+      runId: reviewRunId,
+    })
+    expect(nonBlocked.ok).toBe(true)
+    isoDrain.resolve()
+    bgDrain.resolve()
+    await vi.waitFor(() => expect(native.deferredRuns.size).toBe(0))
+
+    // 3. `@all` two-leg run on a same-checkout session: Leg 1 edits src/leg1.ts and completes
+    //    while Leg 2 stays actively `running` -> concurrent `load('collaboration-findings')`
+    //    must NOT block on Leg 2, yet must already include Leg 1's settled change to src/leg1.ts.
+    native.deferEffectsForRun = undefined
+    const siblingMainSessionId = randomUUID()
+    db.sessionRepository.create(
+      { id: siblingMainSessionId, projectId, title: 'Sibling Main Checkout Session', createdAt },
+      baseSettings,
+    )
+    const leg1FinishEntered = Promise.withResolvers<void>()
+    const leg1FinishGate = Promise.withResolvers<void>()
+    const leg2Started = Promise.withResolvers<void>()
+    const leg2Gate = Promise.withResolvers<void>()
+    drainReleases.push(
+      () => leg1FinishGate.resolve(),
+      () => leg2Gate.resolve(),
+    )
+    let leg1RunId = ''
+    let leg2RunId = ''
+    native.holdPerRun = (runInput) => {
+      if (runInput.sessionId !== siblingMainSessionId) return undefined
+      if (!leg1RunId) {
+        leg1RunId = runInput.runId
+        finishHooks.set(runInput.runId, {
+          entered: leg1FinishEntered,
+          gate: leg1FinishGate,
+          onFinish: () =>
+            recordEditedFile(runInput.runId, siblingMainSessionId, directory, 'src/leg1.ts'),
+        })
+        return undefined
+      }
+      leg2RunId = runInput.runId
+      leg2Started.resolve()
+      return leg2Gate.promise
+    }
+    const allDrafts = db.conversationRepository.readPage({
+      scope: 'drafts',
+      sessionId: siblingMainSessionId,
+    })
+    if (allDrafts.scope !== 'drafts') throw Error('Missing sibling main draft page')
+    expect(
+      (
+        await flow.send({
+          sessionId: siblingMainSessionId,
+          clientMessageId: randomUUID(),
+          content: '@all Update src/leg1.ts and follow up.',
+          commentIds: [],
+          expectedCommentsRevision: allDrafts.commentsRevision,
+        })
+      ).ok,
+    ).toBe(true)
+
+    // Wait until Leg 1 is in finalizeWorkspaceChanges -> load waits ONLY for Leg 1, NOT Leg 2.
+    await leg1FinishEntered.promise
+    let allLoadSettled = false
+    const allLoadPromise = flow
+      .load({ scope: 'collaboration-findings', sessionId, runId: reviewRunId })
+      .then((res) => {
+        allLoadSettled = true
+        return res
+      })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(allLoadSettled).toBe(false)
+
+    // Release Leg 1 finalization -> Leg 2 starts and stays running -> load MUST resolve now!
+    leg1FinishGate.resolve()
+    await leg2Started.promise
+    expect(db.conversationRepository.findRun(leg2RunId)?.status).toBe('running')
+    const duringLeg2 = await allLoadPromise
+    expect(duringLeg2.ok).toBe(true)
+    if (!duringLeg2.ok || duringLeg2.value.scope !== 'collaboration-findings') {
+      throw Error('Expected collaboration-findings during @all leg 2')
+    }
+    expect(duringLeg2.value.currency).toBe('superseded_by_changes')
+    expect(duringLeg2.value.findings.find((f) => f.id === 'f2')?.changedAfterReview).toBe(true)
+    // Verify Leg 2 is still running (proving load did NOT wait on Leg 2).
+    expect(db.conversationRepository.findRun(leg2RunId)?.status).toBe('running')
+
+    leg2Gate.resolve()
+    await vi.waitFor(() => expect(flow.diagnostics().activeExecutions).toBe(0))
+  } finally {
+    for (const release of drainReleases) release()
+    await flow.dispose()
+    await workspace.dispose()
+    db.close()
+    await rm(directory, { recursive: true, force: true })
+    await rm(isolatedWtDir, { recursive: true, force: true })
   }
 })

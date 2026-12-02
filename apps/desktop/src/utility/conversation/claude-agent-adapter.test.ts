@@ -5837,3 +5837,662 @@ describe('Claude Clean User Stop settlement (L1 & PID lock release)', () => {
     }
   })
 })
+
+describe('Claude structured review findings settlement', () => {
+  it('settles 11x2000-char findings through Claude tool_use/tool_result and enforces the 64 KiB raw payload ceiling', async () => {
+    const base = planRunInput('claude')
+    const nativeSessionId = 'claude-review-session'
+    const authorization = {
+      ...base.promptEnvelope.collaborationAuthorization!,
+      stage: 'code_review' as const,
+      actor: 'claude' as const,
+    }
+    const collaboration = {
+      ...base.promptEnvelope.collaboration!,
+      owner: 'codex' as const,
+      reviewer: 'claude' as const,
+      stage: 'code_review' as const,
+      actor: 'claude' as const,
+      authorization,
+    }
+    const recordReview =
+      vi.fn<
+        NonNullable<NonNullable<NonNullable<AgentRunInput['host']>['workflow']>['recordReview']>
+      >()
+    const input: AgentRunInput = {
+      ...base,
+      nativeSessionId,
+      host: {
+        ...base.host,
+        workflow: {
+          ...base.host?.workflow,
+          recordReview,
+        },
+      },
+      promptEnvelope: {
+        ...base.promptEnvelope,
+        collaboration,
+        collaborationAuthorization: authorization,
+      },
+    }
+
+    const elevenFindings = Array.from({ length: 11 }, (_, idx) => ({
+      severity: 'high' as const,
+      blocking: true,
+      title: `Finding ${idx + 1}`,
+      body: 'a'.repeat(2000),
+    }))
+    const oversizedRaw = {
+      verdict: 'changes_requested',
+      findings: [
+        { severity: 'high', blocking: true, title: 'Oversized', body: 'b'.repeat(70_000) },
+      ],
+    }
+
+    let listedToolsReply: Record<string, unknown> | undefined
+    let tolerantReply: Record<string, unknown> | undefined
+    let paddedNeedsUserReply: Record<string, unknown> | undefined
+    let unknownTopKeyReply: Record<string, unknown> | undefined
+    let protoOversizedReply: Record<string, unknown> | undefined
+    let acceptedWithBlockerReply: Record<string, unknown> | undefined
+    let oversizedReply: Record<string, unknown> | undefined
+    const tolerantRaw = {
+      verdict: 'changes_requested',
+      findings: [
+        null,
+        {
+          severity: 'high',
+          blocking: true,
+          title: 'Mixed valid finding',
+          body: 'Valid body with array recommendation, object confidence, and ambiguous dot-slash path',
+          recommendation: ['Step 1', 'Step 2'],
+          confidence: { score: 0.9 },
+          location: {
+            file: './ file.ts',
+            startLine: '42',
+          },
+        },
+        {
+          severity: 'medium',
+          blocking: false,
+          title: 'Valid sibling finding',
+          body: 'Remains intact alongside malformed fields.',
+          location: {
+            file: './src/ok.ts',
+            startLine: 10,
+          },
+        },
+      ],
+    }
+    const paddedNeedsUserRaw = {
+      verdict: 'needs_user',
+      questions: [
+        {
+          prompt: `${' '.repeat(70_000)}Choose?`,
+          selection: 'single',
+        },
+      ],
+    }
+    const unknownTopKeyRaw = {
+      verdict: 'accepted',
+      unexpected: true,
+    }
+    const query: typeof sdkQuery = ((params: Parameters<typeof sdkQuery>[0]) => {
+      const peerServerName = Object.keys(params.options?.mcpServers ?? {})[0] ?? ''
+      const candidate = params.options?.mcpServers?.[peerServerName]
+      const sdkServer =
+        candidate && 'type' in candidate && candidate.type === 'sdk'
+          ? (candidate as unknown as {
+              type: 'sdk'
+              instance: {
+                connect: (transport: {
+                  start: () => Promise<void>
+                  close: () => Promise<void>
+                  send: (message: object) => Promise<void>
+                  onmessage?: (message: object) => void
+                }) => Promise<void>
+                close: () => Promise<void>
+              }
+            })
+          : undefined
+      const reviewToolName = `mcp__${peerServerName}__submit_review`
+      const messages: SDKMessage[] = [
+        {
+          type: 'user',
+          uuid: input.runId,
+          user_message_uuid: input.runId,
+          session_id: nativeSessionId,
+          parent_tool_use_id: null,
+          message: { role: 'user', content: 'accepted' },
+        } as SDKMessage,
+        {
+          type: 'assistant',
+          uuid: 'msg-oversized',
+          session_id: nativeSessionId,
+          parent_tool_use_id: null,
+          message: {
+            id: 'a-oversized',
+            model: 'fixture',
+            content: [
+              {
+                type: 'tool_use',
+                id: 'call-oversized',
+                name: reviewToolName,
+                input: oversizedRaw,
+              },
+            ],
+          },
+        } as unknown as SDKMessage,
+        {
+          type: 'user',
+          uuid: 'res-oversized',
+          session_id: nativeSessionId,
+          parent_tool_use_id: null,
+          message: {
+            role: 'user',
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: 'call-oversized',
+                is_error: false,
+                content: 'ignored if raw > 64 KiB',
+              },
+            ],
+          },
+        } as unknown as SDKMessage,
+        {
+          type: 'assistant',
+          uuid: 'msg-review-call',
+          session_id: nativeSessionId,
+          parent_tool_use_id: null,
+          message: {
+            id: 'a-1',
+            model: 'fixture',
+            content: [
+              {
+                type: 'tool_use',
+                id: 'call-valid-11',
+                name: reviewToolName,
+                input: {
+                  verdict: 'changes_requested',
+                  findings: elevenFindings,
+                },
+              },
+            ],
+          },
+        } as unknown as SDKMessage,
+        {
+          type: 'user',
+          uuid: 'res-review-call',
+          session_id: nativeSessionId,
+          parent_tool_use_id: null,
+          message: {
+            role: 'user',
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: 'call-valid-11',
+                is_error: false,
+                content: 'Verdict validated.',
+              },
+            ],
+          },
+        } as unknown as SDKMessage,
+        {
+          type: 'assistant',
+          uuid: 'msg-report',
+          session_id: nativeSessionId,
+          parent_tool_use_id: null,
+          message: {
+            id: 'a-2',
+            model: 'fixture',
+            content: [{ type: 'text', text: 'Full natural-language review report.' }],
+          },
+        } as unknown as SDKMessage,
+        {
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          user_message_uuid: input.runId,
+          session_id: nativeSessionId,
+          result: 'Full natural-language review report.',
+        } as SDKMessage,
+      ]
+      return {
+        async *[Symbol.asyncIterator]() {
+          if (typeof params.prompt === 'string') {
+            throw new Error('Fixture requires streaming input.')
+          }
+          await params.prompt[Symbol.asyncIterator]().next()
+          if (sdkServer) {
+            const replies: object[] = []
+            const transport: {
+              start: () => Promise<void>
+              close: () => Promise<void>
+              send: (message: object) => Promise<void>
+              onmessage?: (message: object) => void
+            } = {
+              start: async () => undefined,
+              close: async () => undefined,
+              send: async (message) => {
+                replies.push(message)
+              },
+            }
+            await sdkServer.instance.connect(transport)
+            try {
+              let requestId = 0
+              const exchange = async (method: string, reqParams: Record<string, unknown>) => {
+                const id = ++requestId
+                transport.onmessage?.({ jsonrpc: '2.0', id, method, params: reqParams })
+                await vi.waitFor(() =>
+                  expect(replies.some((reply) => Reflect.get(reply, 'id') === id)).toBe(true),
+                )
+                return replies.find((reply) => Reflect.get(reply, 'id') === id) as Record<
+                  string,
+                  unknown
+                >
+              }
+              await exchange('initialize', {
+                protocolVersion: '2025-06-18',
+                capabilities: {},
+                clientInfo: { name: 'review-findings-boundary', version: '1' },
+              })
+              transport.onmessage?.({ jsonrpc: '2.0', method: 'notifications/initialized' })
+              listedToolsReply = await exchange('tools/list', {})
+              tolerantReply = await exchange('tools/call', {
+                name: 'submit_review',
+                arguments: tolerantRaw,
+              })
+              paddedNeedsUserReply = await exchange('tools/call', {
+                name: 'submit_review',
+                arguments: paddedNeedsUserRaw,
+              })
+              unknownTopKeyReply = await exchange('tools/call', {
+                name: 'submit_review',
+                arguments: unknownTopKeyRaw,
+              })
+              protoOversizedReply = await exchange('tools/call', {
+                name: 'submit_review',
+                arguments: JSON.parse(
+                  `{"verdict":"changes_requested","findings":[{"severity":"high","blocking":true,"title":"Proto","body":"ok","__proto__":"${'p'.repeat(70_000)}"}]}`,
+                ) as unknown,
+              })
+              acceptedWithBlockerReply = await exchange('tools/call', {
+                name: 'submit_review',
+                arguments: {
+                  verdict: 'accepted',
+                  findings: [
+                    {
+                      severity: 'high',
+                      blocking: true,
+                      title: 'Contradictory blocker',
+                      body: 'Accepted verdict cannot contain blocking findings.',
+                    },
+                  ],
+                },
+              })
+              oversizedReply = await exchange('tools/call', {
+                name: 'submit_review',
+                arguments: oversizedRaw,
+              })
+            } finally {
+              await sdkServer.instance.close()
+            }
+          }
+          yield* messages
+        },
+        initializationResult: vi.fn(async () => ({
+          current_permission_mode: params.options?.permissionMode ?? 'default',
+        })),
+        setPermissionMode: vi.fn(async () => undefined),
+        close: vi.fn(),
+        return: vi.fn(async () => ({ done: true, value: undefined })),
+      }
+    }) as unknown as typeof sdkQuery
+
+    const adapter = new ClaudeAgentAdapter('/fake/claude', {
+      query,
+      getSessionInfo: vi.fn() as never,
+    })
+    const events: import('@pact/contracts').NormalizedAgentEvent[] = []
+    try {
+      for await (const event of adapter.run(input, new AbortController().signal)) {
+        events.push(event)
+      }
+    } finally {
+      await adapter.dispose()
+    }
+
+    const listedTools = (
+      listedToolsReply?.['result'] as { tools?: Array<{ name: string; inputSchema?: unknown }> }
+    )?.tools
+    const submitReviewTool = listedTools?.find((toolDef) => toolDef.name === 'submit_review')
+    expect(submitReviewTool).toBeDefined()
+    expect(JSON.stringify(submitReviewTool)).toContain('anthropic/alwaysLoad')
+
+    expect(tolerantReply).toMatchObject({
+      result: {
+        structuredContent: {
+          pactReview: {
+            verdict: 'changes_requested',
+            findings: [
+              expect.objectContaining({
+                id: 'f1',
+                title: 'Mixed valid finding',
+                locationIssue: 'invalid_location',
+              }),
+              expect.objectContaining({
+                id: 'f2',
+                title: 'Valid sibling finding',
+                location: { file: 'src/ok.ts', startLine: 10, endLine: 10 },
+              }),
+            ],
+            findingsMeta: {
+              truncated: false,
+              droppedCount: 1,
+            },
+          },
+        },
+      },
+    })
+    expect(
+      (tolerantReply?.['result'] as Record<string, unknown> | undefined)?.['isError'],
+    ).not.toBe(true)
+    expect(paddedNeedsUserReply).toMatchObject({
+      result: { isError: true },
+    })
+    expect(unknownTopKeyReply).toMatchObject({
+      result: { isError: true },
+    })
+    expect(protoOversizedReply).toMatchObject({
+      result: { isError: true },
+    })
+    expect(acceptedWithBlockerReply).toMatchObject({
+      result: { isError: true },
+    })
+    expect(oversizedReply).toMatchObject({
+      result: { isError: true },
+    })
+    expect(JSON.stringify(submitReviewTool?.inputSchema)).toContain('severity')
+
+    const reviewEvents = events.filter((e) => e.type === 'collaboration.review')
+    expect(reviewEvents).toHaveLength(1)
+    expect(reviewEvents[0]).toMatchObject({
+      type: 'collaboration.review',
+      verdict: 'changes_requested',
+      findings: expect.arrayContaining([
+        expect.objectContaining({ id: 'f1', title: 'Finding 1' }),
+        expect.objectContaining({ id: 'f11', title: 'Finding 11' }),
+      ]),
+    })
+    expect(recordReview).toHaveBeenCalledTimes(1)
+    expect(recordReview.mock.calls[0]?.[0]?.findings).toHaveLength(11)
+  })
+
+  it('never records failed incomplete tool calls, honors PostToolUse confirmed pactReview, and bounds pending Buffer memory', async () => {
+    const base = planRunInput('claude')
+    const nativeSessionId = 'claude-review-fail-retry-session'
+    const authorization = {
+      ...base.promptEnvelope.collaborationAuthorization!,
+      stage: 'code_review' as const,
+      actor: 'claude' as const,
+    }
+    const collaboration = {
+      ...base.promptEnvelope.collaboration!,
+      owner: 'codex' as const,
+      reviewer: 'claude' as const,
+      stage: 'code_review' as const,
+      actor: 'claude' as const,
+      authorization,
+    }
+    const recordReview =
+      vi.fn<
+        NonNullable<NonNullable<NonNullable<AgentRunInput['host']>['workflow']>['recordReview']>
+      >()
+    const input: AgentRunInput = {
+      ...base,
+      nativeSessionId,
+      host: {
+        ...base.host,
+        workflow: {
+          ...base.host?.workflow,
+          recordReview,
+        },
+      },
+      promptEnvelope: {
+        ...base.promptEnvelope,
+        collaboration,
+        collaborationAuthorization: authorization,
+      },
+    }
+
+    // Two ~20 KiB pending review payloads with mixed non-Latin-1 characters (~40 KiB UTF-8 total,
+    // which fits inside the 64 KiB UTF-8 Buffer budget without 2x UTF-16 over-allocation).
+    const mixedNonLatinFindings = Array.from({ length: 10 }, (_, idx) => ({
+      severity: 'high' as const,
+      blocking: true,
+      title: `中文缺陷 ${idx + 1}`,
+      body: `${'a'.repeat(1900)}边界`,
+    }))
+
+    const query: typeof sdkQuery = ((params: Parameters<typeof sdkQuery>[0]) => {
+      const peerServerName = Object.keys(params.options?.mcpServers ?? {})[0] ?? ''
+      const reviewToolName = `mcp__${peerServerName}__submit_review`
+      const postToolUseHook = params.options?.hooks?.PostToolUse?.[0]?.hooks?.[0]
+      return {
+        async *[Symbol.asyncIterator]() {
+          if (typeof params.prompt === 'string') {
+            throw new Error('Fixture requires streaming input.')
+          }
+          await params.prompt[Symbol.asyncIterator]().next()
+          yield {
+            type: 'user',
+            uuid: input.runId,
+            user_message_uuid: input.runId,
+            session_id: nativeSessionId,
+            parent_tool_use_id: null,
+            message: { role: 'user', content: 'accepted' },
+          } as SDKMessage
+          // Simulate PostToolUse arriving BEFORE queued assistant tool_use for call-post-first
+          // (e.g. PreToolUse.updatedInput updated A -> B and control_request ran ahead of stream).
+          await postToolUseHook?.(
+            {
+              hook_event_name: 'PostToolUse',
+              session_id: nativeSessionId,
+              transcript_path: '/tmp/transcript.jsonl',
+              cwd: input.cwd,
+              tool_use_id: 'call-confirmed-retry',
+              tool_name: reviewToolName,
+              tool_input: {
+                verdict: 'changes_requested',
+                findings: [
+                  {
+                    severity: 'critical',
+                    blocking: true,
+                    title: 'Confirmed updated finding',
+                    body: 'Confirmed by MCP handler.',
+                  },
+                ],
+              },
+              tool_response: {
+                structuredContent: {
+                  pactReview: {
+                    verdict: 'changes_requested',
+                    findings: [
+                      {
+                        id: 'f1',
+                        severity: 'critical',
+                        blocking: true,
+                        title: 'Confirmed updated finding',
+                        body: 'Confirmed by MCP handler.',
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+            'call-confirmed-retry',
+            { signal: new AbortController().signal },
+          )
+          // PostToolUse with isError: true must NEVER fall back to reading hook.tool_input.
+          await postToolUseHook?.(
+            {
+              hook_event_name: 'PostToolUse',
+              session_id: nativeSessionId,
+              transcript_path: '/tmp/transcript.jsonl',
+              cwd: input.cwd,
+              tool_use_id: 'call-error-response',
+              tool_name: reviewToolName,
+              tool_input: {
+                verdict: 'changes_requested',
+                findings: [
+                  {
+                    severity: 'high',
+                    blocking: true,
+                    title: 'Must not leak from error PostToolUse',
+                    body: 'isError tool_response must suppress fallback parsing.',
+                  },
+                ],
+              },
+              tool_response: {
+                isError: true,
+                content: [{ type: 'text', text: 'Validation rejected.' }],
+              },
+            },
+            'call-error-response',
+            { signal: new AbortController().signal },
+          )
+          // 1. Two concurrent ~20 KiB non-Latin-1 calls staged simultaneously:
+          //    first is explicit verdict='incomplete' with findings that FAILS (is_error: true),
+          //    second arrives AFTER its PostToolUse confirmation with pre-update input A and must
+          //    NOT overwrite or falsely conflict with the handler-confirmed receipt B.
+          yield {
+            type: 'assistant',
+            uuid: 'msg-two-pending',
+            session_id: nativeSessionId,
+            parent_tool_use_id: null,
+            message: {
+              id: 'a-two-pending',
+              model: 'fixture',
+              content: [
+                {
+                  type: 'tool_use',
+                  id: 'call-failed-incomplete',
+                  name: reviewToolName,
+                  input: {
+                    verdict: 'incomplete',
+                    findings: mixedNonLatinFindings,
+                  },
+                },
+                {
+                  type: 'tool_use',
+                  id: 'call-confirmed-retry',
+                  name: reviewToolName,
+                  input: {
+                    verdict: 'changes_requested',
+                    findings: mixedNonLatinFindings,
+                  },
+                },
+              ],
+            },
+          } as unknown as SDKMessage
+          // Failed incomplete tool_result MUST NOT leak findings or poison the subsequent confirmed retry.
+          yield {
+            type: 'user',
+            uuid: 'res-two-pending',
+            session_id: nativeSessionId,
+            parent_tool_use_id: null,
+            message: {
+              role: 'user',
+              content: [
+                {
+                  type: 'tool_result',
+                  tool_use_id: 'call-failed-incomplete',
+                  is_error: true,
+                  content: 'Rejected by hook.',
+                },
+                {
+                  type: 'tool_result',
+                  tool_use_id: 'call-error-response',
+                  is_error: false,
+                  content: 'Unexpected non-error transcript block.',
+                },
+                {
+                  type: 'tool_result',
+                  tool_use_id: 'call-confirmed-retry',
+                  is_error: false,
+                  content: 'Verdict validated.',
+                },
+              ],
+            },
+          } as unknown as SDKMessage
+          yield {
+            type: 'assistant',
+            uuid: 'msg-final-report',
+            session_id: nativeSessionId,
+            parent_tool_use_id: null,
+            message: {
+              id: 'a-final',
+              model: 'fixture',
+              content: [{ type: 'text', text: 'Confirmed review report.' }],
+            },
+          } as unknown as SDKMessage
+          yield {
+            type: 'result',
+            subtype: 'success',
+            is_error: false,
+            user_message_uuid: input.runId,
+            session_id: nativeSessionId,
+            result: 'Confirmed review report.',
+          } as SDKMessage
+        },
+        initializationResult: vi.fn(async () => ({
+          current_permission_mode: params.options?.permissionMode ?? 'default',
+        })),
+        setPermissionMode: vi.fn(async () => undefined),
+        close: vi.fn(),
+        return: vi.fn(async () => ({ done: true, value: undefined })),
+      }
+    }) as unknown as typeof sdkQuery
+
+    const adapter = new ClaudeAgentAdapter('/fake/claude', {
+      query,
+      getSessionInfo: vi.fn() as never,
+    })
+    const events: import('@pact/contracts').NormalizedAgentEvent[] = []
+    try {
+      for await (const event of adapter.run(input, new AbortController().signal)) {
+        events.push(event)
+      }
+    } finally {
+      await adapter.dispose()
+    }
+
+    const reviewEvents = events.filter((e) => e.type === 'collaboration.review')
+    expect(reviewEvents).toHaveLength(1)
+    expect(reviewEvents[0]).toMatchObject({
+      type: 'collaboration.review',
+      verdict: 'changes_requested',
+      findings: [
+        expect.objectContaining({
+          id: 'f1',
+          severity: 'critical',
+          title: 'Confirmed updated finding',
+        }),
+      ],
+    })
+    expect(recordReview).toHaveBeenCalledTimes(1)
+    expect(recordReview.mock.calls[0]?.[0]).toEqual({
+      verdict: 'changes_requested',
+      findings: [
+        {
+          id: 'f1',
+          severity: 'critical',
+          blocking: true,
+          title: 'Confirmed updated finding',
+          body: 'Confirmed by MCP handler.',
+        },
+      ],
+    })
+  })
+})

@@ -10,6 +10,7 @@ import {
   type CollaborationTask,
 } from '@pact/contracts'
 
+import { applyCodexWorkflowMcpToolCall } from './codex/types.js'
 import { planRunInput } from './collaboration-fixture.test-support.js'
 import { PactPeerToolServer } from './pact-peer-tool-server.js'
 
@@ -1364,6 +1365,185 @@ describe('workflow tool root capabilities', () => {
         )
       ).result.isError,
     ).toBe(true)
+    server.endTurn(receipt)
+  })
+
+  it('sanitizes submit_review findings deterministically and enforces Codex pactReview findings equality', async () => {
+    const server = new PactPeerToolServer()
+    servers.push(server)
+    const url = await server.start()
+    const receipt = server.beginTurn(
+      'codex',
+      false,
+      workflowTask({ stage: 'code_review', actor: 'codex', reviewer: 'codex', owner: 'claude' }),
+    )
+
+    const rawArgs = {
+      verdict: 'changes_requested',
+      findings: [
+        {
+          severity: 'low',
+          blocking: false,
+          title: 'Minor note',
+          body: 'Non-blocking suggestion.',
+        },
+        {
+          severity: 'critical',
+          blocking: true,
+          title: 'Root escape',
+          body: 'Symlink escapes effectiveCwd.',
+          confidence: 0.91234,
+          location: { file: './src/reader.ts', startLine: 10 },
+          extraModelKey: 'ignored',
+        },
+        {
+          severity: 'high',
+          blocking: true,
+          title: 'Missing body dropped',
+        },
+      ],
+    }
+
+    const callResult = await workflowCall(url, 'submit_review', rawArgs)
+    expect(callResult.isError).toBe(false)
+    expect(callResult.structuredContent && typeof callResult.structuredContent === 'object').toBe(
+      true,
+    )
+    const pactReview: unknown =
+      callResult.structuredContent && typeof callResult.structuredContent === 'object'
+        ? Reflect.get(callResult.structuredContent, 'pactReview')
+        : undefined
+    expect(pactReview && typeof pactReview === 'object').toBe(true)
+    if (!pactReview || typeof pactReview !== 'object') return
+    expect(pactReview).toMatchObject({
+      verdict: 'changes_requested',
+      receipt: server.capabilityReceipt,
+      findingsMeta: { truncated: false, droppedCount: 1 },
+      findings: [
+        {
+          id: 'f1',
+          severity: 'critical',
+          blocking: true,
+          title: 'Root escape',
+          confidence: 0.912,
+          location: { file: 'src/reader.ts', startLine: 10, endLine: 10 },
+        },
+        {
+          id: 'f2',
+          severity: 'low',
+          blocking: false,
+          title: 'Minor note',
+        },
+      ],
+    })
+
+    // Reordered nested object keys in pactReview MUST still be accepted (key order is non-semantic).
+    const reorderedReceipt = {
+      receipt: server.capabilityReceipt,
+      findingsMeta: { droppedCount: 1, truncated: false },
+      findings: [
+        {
+          location: { endLine: 10, startLine: 10, file: 'src/reader.ts' },
+          confidence: 0.912,
+          body: 'Symlink escapes effectiveCwd.',
+          title: 'Root escape',
+          blocking: true,
+          severity: 'critical',
+          id: 'f1',
+        },
+        {
+          body: 'Non-blocking suggestion.',
+          title: 'Minor note',
+          blocking: false,
+          severity: 'low',
+          id: 'f2',
+        },
+      ],
+      verdict: 'changes_requested',
+    }
+    const captured: unknown[] = []
+    applyCodexWorkflowMcpToolCall({
+      item: {
+        type: 'mcpToolCall',
+        server: 'pact_peer',
+        tool: 'submit_review',
+        status: 'completed',
+        error: null,
+        arguments: rawArgs,
+        result: { isError: false, structuredContent: { pactReview: reorderedReceipt } },
+      },
+      peerServerName: 'pact_peer',
+      peerToolServer: server,
+      peerReceipt: receipt,
+      runId: 'run-1',
+      capturePlan: () => undefined,
+      captureRetainedPlan: () => undefined,
+      captureInputResult: () => undefined,
+      captureReview: (verdict) => captured.push(verdict),
+    })
+    expect(captured).toHaveLength(1)
+
+    // Tampered findings, swapped array order, altered droppedCount, or isError: true MUST be rejected!
+    const tamperedCases: unknown[] = [
+      { isError: false, structuredContent: { pactReview: { ...pactReview, findings: undefined } } },
+      {
+        isError: false,
+        structuredContent: {
+          pactReview: {
+            ...reorderedReceipt,
+            findings: [...reorderedReceipt.findings].toReversed(),
+          },
+        },
+      },
+      {
+        isError: false,
+        structuredContent: {
+          pactReview: {
+            ...reorderedReceipt,
+            findingsMeta: { droppedCount: 2, truncated: false },
+          },
+        },
+      },
+      {
+        isError: false,
+        structuredContent: {
+          pactReview: {
+            ...reorderedReceipt,
+            spoofedExtraKey: true,
+          },
+        },
+      },
+      { isError: true, structuredContent: { pactReview: reorderedReceipt } },
+    ]
+    for (const badResult of tamperedCases) {
+      const tamperedCaptured: unknown[] = []
+      applyCodexWorkflowMcpToolCall({
+        item: {
+          type: 'mcpToolCall',
+          server: 'pact_peer',
+          tool: 'submit_review',
+          status: 'completed',
+          error: null,
+          arguments: rawArgs,
+          result: badResult,
+        },
+        peerServerName: 'pact_peer',
+        peerToolServer: server,
+        peerReceipt: receipt,
+        runId: 'run-1',
+        capturePlan: () => undefined,
+        captureRetainedPlan: () => undefined,
+        captureInputResult: () => undefined,
+        captureReview: (verdict) => tamperedCaptured.push(verdict),
+      })
+      expect(tamperedCaptured).toHaveLength(0)
+    }
+
+    // Unknown top-level keys remain strictly rejected.
+    expect(
+      (await workflowCall(url, 'submit_review', { ...rawArgs, actor: 'claude' })).isError,
+    ).toBe(true)
+
     server.endTurn(receipt)
   })
 })

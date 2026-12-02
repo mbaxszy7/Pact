@@ -1,9 +1,10 @@
-import { and, desc, eq, inArray, isNotNull, isNull, ne, or } from 'drizzle-orm'
+import { and, desc, eq, inArray, isNotNull, isNull, max, ne, or } from 'drizzle-orm'
 import { isDeepStrictEqual } from 'node:util'
 
 import {
   agentDisplayName,
   bindCollaborationQuestions,
+  buildInitialSettledReviewFindings,
   collaborationActor,
   collaborationInputGate,
   collaborationInputProcessing,
@@ -33,6 +34,7 @@ import {
   runReexecutionOperations,
   sessions,
   sessionSettingsRevisions,
+  workflowReviewFindings,
   workflowTurns,
 } from '../schema/index.js'
 import { assertSessionAvailable } from '../workspace-archive-repository.js'
@@ -863,8 +865,11 @@ export function finishCollaboration(
         }),
       )
     } else if (auth.stage === 'plan_review' || auth.stage === 'code_review') {
-      const verdict =
-        !turn.verdictConflict && turn.verdict && report?.chars ? turn.verdict : 'incomplete'
+      const hasAuthenticatedReview = Boolean(!turn.verdictConflict && turn.verdict && report?.chars)
+      const verdict = hasAuthenticatedReview && turn.verdict ? turn.verdict : 'incomplete'
+      const rawObservation = hasAuthenticatedReview ? repo.workflowReviewResult(runId) : undefined
+      const observation =
+        rawObservation && rawObservation.verdict === verdict ? rawObservation : undefined
       const needsDecision = verdict === 'needs_user'
       Object.assign(
         task,
@@ -881,15 +886,37 @@ export function finishCollaboration(
                   runId,
                   inputSequence: auth.inputSequence,
                   ...(messageId ? { messageId } : {}),
-                  questions: bindCollaborationQuestions(
-                    repo.workflowReviewResult(runId)?.questions,
-                  ),
+                  questions: bindCollaborationQuestions(observation?.questions),
                   actor: auth.actor,
                 },
               }
             : {}),
         }),
       )
+      if (observation && (observation.findings?.length || observation.findingsMeta)) {
+        const settledFindings = buildInitialSettledReviewFindings(observation.findings ?? [])
+        const blockingCount = settledFindings.filter((finding) => finding.blocking).length
+        const settledJournalSeq =
+          repo.database
+            .select({ value: max(agentEventJournal.sequence) })
+            .from(agentEventJournal)
+            .where(eq(agentEventJournal.sessionId, run.sessionId))
+            .get()?.value ?? null
+        repo.database
+          .insert(workflowReviewFindings)
+          .values({
+            runId,
+            findingsJson: JSON.stringify(settledFindings),
+            totalCount: settledFindings.length,
+            blockingCount,
+            truncated: observation.findingsMeta?.truncated ?? false,
+            droppedCount: observation.findingsMeta?.droppedCount ?? 0,
+            settledJournalSeq,
+            createdAt: new Date().toISOString(),
+          })
+          .onConflictDoNothing()
+          .run()
+      }
     } else if (auth.stage === 'collaborate') {
       const isBoundCodeFix =
         isNonGitRecordingUnavailableReason(run.workspaceRecordingUnavailableReason) &&

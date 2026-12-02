@@ -7,6 +7,7 @@ import {
   MAX_COMMENTS_PER_MESSAGE,
 } from './anchored-comments.js'
 import {
+  COLLABORATION_BYTES,
   collaborationViewSchema,
   collaborationDocumentSchema,
   collaborationMarkdownNodeSchema,
@@ -21,7 +22,12 @@ import {
   collaborationReplyIntentBasisSchema,
   collaborationAskRefSchema,
   collaborationReplacementSchema,
+  MAX_REVIEW_FINDINGS,
+  MAX_REVIEW_FINDINGS_SCAN,
   pactSkillSchema,
+  reviewFindingsCurrencySchema,
+  reviewFindingsWorkspaceStateSchema,
+  settledReviewFindingSchema,
 } from './collaboration.js'
 import { agentSpeedSchema, sessionPermissionModeSchema } from './execution-settings.js'
 import { conversationImageSchema, conversationImagesSchema } from './images.js'
@@ -1042,6 +1048,10 @@ export const conversationGetInputSchema = z.discriminatedUnion('scope', [
     projection: z.enum(['current', 'report', 'plan']).optional(),
   }),
   conversationPageBaseInputSchema.extend({
+    scope: z.literal('collaboration-findings'),
+    runId: z.string().uuid(),
+  }),
+  conversationPageBaseInputSchema.extend({
     scope: z.literal('prepared-input'),
     batchId: z.string().uuid(),
     revision: z.number().int().nonnegative(),
@@ -1237,6 +1247,25 @@ export const conversationPageSchema = z
       sessionId: z.string().uuid(),
       view: collaborationViewSchema,
     }),
+    z
+      .strictObject({
+        scope: z.literal('collaboration-findings'),
+        sessionId: z.string().uuid(),
+        runId: z.string().uuid(),
+        stage: z.enum(['plan_review', 'code_review']).optional(),
+        verdict: collaborationReviewVerdictSchema.optional(),
+        currency: reviewFindingsCurrencySchema,
+        workspaceState: reviewFindingsWorkspaceStateSchema,
+        totalCount: z.number().int().nonnegative().max(MAX_REVIEW_FINDINGS),
+        blockingCount: z.number().int().nonnegative().max(MAX_REVIEW_FINDINGS),
+        truncated: z.boolean(),
+        droppedCount: z.number().int().nonnegative().max(MAX_REVIEW_FINDINGS_SCAN),
+        findings: z.array(settledReviewFindingSchema).max(MAX_REVIEW_FINDINGS),
+      })
+      .refine(
+        (v) => new TextEncoder().encode(JSON.stringify(v)).byteLength <= COLLABORATION_BYTES,
+        'Collaboration findings page exceeds its byte budget.',
+      ),
     z
       .strictObject({
         scope: z.literal('prepared-input'),

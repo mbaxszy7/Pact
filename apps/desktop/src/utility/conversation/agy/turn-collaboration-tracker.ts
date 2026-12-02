@@ -330,6 +330,8 @@ export class AgyTurnCollaborationTracker {
         turnId: input.runId,
         verdict: this.reviewResult.verdict,
         ...(this.reviewResult.questions ? { questions: this.reviewResult.questions } : {}),
+        ...(this.reviewResult.findings ? { findings: this.reviewResult.findings } : {}),
+        ...(this.reviewResult.findingsMeta ? { findingsMeta: this.reviewResult.findingsMeta } : {}),
       })
     }
     return events

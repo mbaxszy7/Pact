@@ -1632,6 +1632,8 @@ export function workflowReviewResult(
     : collaborationReviewObservationSchema.parse({
         verdict: value.verdict,
         ...(value.questions ? { questions: value.questions } : {}),
+        ...(value.findings ? { findings: value.findings } : {}),
+        ...(value.findingsMeta ? { findingsMeta: value.findingsMeta } : {}),
       })
 }
 

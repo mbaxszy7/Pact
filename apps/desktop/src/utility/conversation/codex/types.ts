@@ -1704,10 +1704,13 @@ export function applyCodexWorkflowMcpToolCall(params: {
     const verdict = peerToolServer.acceptReview(Reflect.get(item, 'arguments'), peerReceipt)
     if (
       verdict &&
-      Reflect.get(receipt, 'verdict') === verdict.verdict &&
-      JSON.stringify(Reflect.get(receipt, 'questions')) === JSON.stringify(verdict.questions)
+      result &&
+      typeof result === 'object' &&
+      Reflect.get(result, 'isError') !== true
     ) {
-      captureReview(verdict)
+      if (isDeepStrictEqual(receipt, { ...verdict, receipt: peerToolServer.capabilityReceipt })) {
+        captureReview(verdict)
+      }
     }
   }
 }

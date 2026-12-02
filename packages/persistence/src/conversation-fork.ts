@@ -54,6 +54,7 @@ import { appendAgentEvent } from './agent-event-journal.js'
 import { refreshNativeSessionMetadata } from './native-presence-metadata.js'
 import {
   collaborationTasks,
+  workflowReviewFindings,
   workflowTurns,
   conversationInputBatches,
   conversationInputBatchMembers,
@@ -716,6 +717,21 @@ export function commitFork(
             .all(),
         )
       : []
+    const reviewFindingsPredicate = inArray(workflowReviewFindings.runId, runIds)
+    if (runIds.length) preflight(workflowReviewFindings, reviewFindingsPredicate)
+    const reviewFindingsByRunId = new Map(
+      (runIds.length
+        ? bound(
+            database
+              .select()
+              .from(workflowReviewFindings)
+              .where(reviewFindingsPredicate)
+              .limit(MAX_ENTITIES + 1)
+              .all(),
+          )
+        : []
+      ).map((row) => [row.runId, row]),
+    )
     const commentPredicate = and(
       eq(anchoredComments.sessionId, source.id),
       sql`${anchoredComments.sentWithMessageId} IN (SELECT id FROM ${conversationMessages} WHERE session_id=${source.id} AND sequence<=${prepared.sequence})`,
@@ -1455,6 +1471,17 @@ export function commitFork(
           reportBodyId,
         })
         .run()
+      const findingsRow = reviewFindingsByRunId.get(row.runId)
+      if (findingsRow) {
+        database
+          .insert(workflowReviewFindings)
+          .values({
+            ...findingsRow,
+            runId: identity('run', row.runId),
+            settledJournalSeq: null,
+          })
+          .run()
+      }
     }
     for (const row of messages)
       database

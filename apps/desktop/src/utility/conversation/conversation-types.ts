@@ -58,6 +58,7 @@ export interface ActiveExecution {
   streamBuffer?: AgentStreamBuffer | undefined
   lastArchiver?: RunOutputArchiver | undefined
   completion?: Promise<void> | undefined
+  currentRunSettled?: { runId: string; promise: Promise<void> } | undefined
   promptEnvelope?: AgentPromptEnvelope | undefined
   steering?:
     | {
@@ -197,10 +198,13 @@ export interface NativeObservation {
   sourceReader?: FrozenSourceReader | undefined
   streamTrace?: OwnedStreamTrace | undefined
   generation: string
+  sessionId: string
   adapter: AgentAdapter
   archiver: RunOutputArchiver
   foregroundExited: boolean
   observationController: AbortController
+  released: Promise<void>
+  markReleased: () => void
   backgroundReportTasks?: Set<Promise<void>> | undefined
   backgroundReportRecordingError?: unknown
   release?: (() => void) | undefined

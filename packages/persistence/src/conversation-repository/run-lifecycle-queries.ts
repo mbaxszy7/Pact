@@ -1714,7 +1714,7 @@ export function recordWorkspaceChanges(
   return repo.createPatch(run.sessionId, { runs })
 }
 
-function latestEffectiveWorkspaceMutation(
+export function latestEffectiveWorkspaceMutation(
   db: Pick<ConversationRepositoryHost['database'], 'select'>,
   sessionId: string,
 ): { sequence: number; createdAt: string } | undefined {
@@ -1727,10 +1727,7 @@ function latestEffectiveWorkspaceMutation(
     .where(
       and(
         eq(agentEventJournal.sessionId, sessionId),
-        inArray(agentEventJournal.eventType, [
-          'workspace.checkpoint_restored',
-          'workspace.round_undone',
-        ]),
+        sql`${agentEventJournal.eventType} IN ('workspace.checkpoint_restored', 'workspace.round_undone')`,
         sql`CAST(json_extract(${agentEventJournal.payload}, '$.appliedFileCount') AS INTEGER) > 0`,
       ),
     )

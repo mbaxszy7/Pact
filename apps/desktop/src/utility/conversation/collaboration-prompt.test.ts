@@ -84,6 +84,8 @@ describe('adversarial review instructions', () => {
       expect(prompt).toContain('never manufacture a defect to look rigorous')
       expect(prompt).toContain('accepted only after you actively tried to break the work')
       expect(prompt).toContain('Submit exactly one submit_review verdict')
+      expect(prompt).toContain('submit_review.findings')
+      expect(prompt).not.toContain('or produce a separate structured report')
     },
   )
 

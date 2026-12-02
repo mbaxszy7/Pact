@@ -6,6 +6,7 @@ import type { NormalizedAgentEvent } from '@pact/contracts'
 import {
   collaborationInputResultSchema,
   collaborationPlanRetentionInputSchema,
+  collaborationReviewObservationSchema,
   nativeBackgroundReportIdentitySchema,
   sessionTitleInputSchema,
 } from '@pact/contracts'
@@ -18,11 +19,7 @@ import type { ClaudeAdapterRuntime, ClaudeNativeWork, ClaudeSteeringInput } from
 
 import { recordDiagnostic } from '../../../diagnostics/utility-log'
 import { AgentExecutionError, classifyAgentError } from '../agent-execution-error'
-import {
-  mergeWorkflowInput,
-  mergeWorkflowReview,
-  readWorkflowReview,
-} from '../collaboration-answer'
+import { mergeWorkflowInput, readWorkflowReview } from '../collaboration-answer'
 import { nativeEffectsUncertain } from '../native-file-changes'
 import { freezeNativeJsonFrame } from '../native-json-encoder'
 import {
@@ -691,12 +688,24 @@ export class ClaudeMessageProjector {
         }
         if (verdict) {
           const prior = planCapture.workflowCalls.get(block.id)
-          const merged =
-            prior?.kind === 'input'
-              ? { verdict: 'incomplete' as const }
-              : mergeWorkflowReview(prior?.value, verdict)
-          if (merged.verdict === 'incomplete') planCapture.captureReview(merged)
-          planCapture.rememberWorkflowCall(block.id, { kind: 'review', value: merged })
+          if (prior?.kind === 'review' && prior.confirmed) {
+            // PostToolUse already registered the MCP-handler-confirmed receipt (e.g. after
+            // PreToolUse.updatedInput); a late queued assistant tool_use candidate must not
+            // overwrite or falsely conflict with the confirmed receipt.
+            continue
+          }
+          const nextBytes = Buffer.from(JSON.stringify(verdict), 'utf8')
+          const conflict =
+            prior !== undefined &&
+            (prior.kind !== 'review' || prior.conflict || !prior.bytes.equals(nextBytes))
+          planCapture.rememberWorkflowCall(block.id, {
+            kind: 'review',
+            bytes: conflict
+              ? Buffer.from(JSON.stringify({ verdict: 'incomplete' }), 'utf8')
+              : nextBytes,
+            confirmed: false,
+            conflict,
+          })
         }
         continue
       }
@@ -838,10 +847,24 @@ export class ClaudeMessageProjector {
       const submission = planCapture.workflowCalls.get(block.tool_use_id)
       if (submission) {
         planCapture.workflowCalls.delete(block.tool_use_id)
-        if (!block.is_error) {
-          if (submission.kind === 'review') planCapture.captureReview(submission.value)
-          else if (this.host.isCurrentRequestMatched() && !this.host.isTerminalKnown())
+        if (
+          !block.is_error &&
+          this.host.isCurrentRequestMatched() &&
+          !this.host.isTerminalKnown()
+        ) {
+          if (submission.kind === 'review') {
+            if (submission.conflict) {
+              planCapture.captureReviewConflict()
+            } else {
+              planCapture.captureReview(
+                collaborationReviewObservationSchema.parse(
+                  JSON.parse(submission.bytes.toString('utf8')),
+                ),
+              )
+            }
+          } else {
             planCapture.captureInputResult(submission.value)
+          }
         }
         continue
       }

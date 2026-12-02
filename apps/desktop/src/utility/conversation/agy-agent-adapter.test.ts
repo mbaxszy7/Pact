@@ -13191,7 +13191,7 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
 
       for (const surface of [initInstructions, promptSystemAppend]) {
         expect(surface).toContain(
-          `mcp_${mcpName}_submit_review({ verdict: "accepted"|"changes_requested"|"needs_user"|"incomplete", questions?: [{ prompt: string, selection: "single"|"multiple", options?: [{ label: string, description?: string }] }] })`,
+          `mcp_${mcpName}_submit_review({ verdict: "accepted"|"changes_requested"|"needs_user"|"incomplete", questions?: [{ prompt: string, selection: "single"|"multiple", options?: [{ label: string, description?: string }] }], findings?: [{ severity: "critical"|"high"|"medium"|"low", blocking: boolean, title: string, body: string, recommendation?: string, confidence?: number, location?: { file: string, startLine: integer, endLine?: integer } }] })`,
         )
         expect(surface).toContain(
           `mcp_${mcpName}_read_collaboration_source({ runId: uuid, grant: uuid, source: "document"|"batch"|"inputs"|"handoff_sources"|"cutoff", offset: integer`,

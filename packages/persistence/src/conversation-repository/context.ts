@@ -33,6 +33,7 @@ import type {
   RebuildInputRecovery,
   RebuildReturnedInputRecord,
   RelayDecisionReceipt,
+  ReviewFindingsSummary,
   RunFailureKind,
   RuntimeAgentId,
   SchedulingHandoff,
@@ -1129,6 +1130,11 @@ export interface ConversationRepositoryHost {
   ): boolean
   workflowReviewResult(runId: string): CollaborationReviewObservation | undefined
   recordWorkflowReview(runId: string, result: CollaborationReviewObservation): void
+  reviewFindingsSummary(runId: string): ReviewFindingsSummary | undefined
+  readCollaborationFindingsPage(input: {
+    sessionId: string
+    runId: string
+  }): Extract<ConversationPage, { scope: 'collaboration-findings' }>
   registerWorkflowInput(sessionId: string, messageId: string, askOnly?: boolean): void
   isInTaskReviewCommand(
     task: CollaborationTask | undefined,

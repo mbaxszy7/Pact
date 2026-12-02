@@ -11,7 +11,12 @@ export const sessionTitleInputShape = {
 }
 export const sessionTitleInputSchema = z.strictObject(sessionTitleInputShape)
 
-import { collaborationReviewVerdictSchema, collaborationQuestionsSchema } from './collaboration.js'
+import {
+  collaborationReviewFindingsListSchema,
+  collaborationReviewFindingsMetaSchema,
+  collaborationReviewVerdictSchema,
+  collaborationQuestionsSchema,
+} from './collaboration.js'
 
 const agentId = z.enum(['claude', 'codex', 'agy'])
 const opaqueId = z.string().min(1)
@@ -58,6 +63,8 @@ export const normalizedAgentEventSchema = z.discriminatedUnion('type', [
     type: z.literal('collaboration.review'),
     verdict: collaborationReviewVerdictSchema,
     questions: collaborationQuestionsSchema.optional(),
+    findings: collaborationReviewFindingsListSchema.optional(),
+    findingsMeta: collaborationReviewFindingsMetaSchema.optional(),
   }),
   z.strictObject({ ...agentEvent, type: z.literal('session.started'), nativeSessionId: opaqueId }),
   z.strictObject({

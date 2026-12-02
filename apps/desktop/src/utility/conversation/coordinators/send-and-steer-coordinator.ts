@@ -822,6 +822,92 @@ export class SendAndSteerCoordinator {
     await activeExecution.completion.catch(() => undefined)
   }
 
+  /**
+   * Awaits any settling (post-terminal-status) executions, draining non-background native
+   * observations, and in-flight workspace-change finalizations sharing the same physical checkout
+   * (including Side chats inheriting the parent worktree or main repo) without blocking on
+   * actively running turns, detached background tasks, or independent worktrees.
+   */
+  async awaitSettlingCheckoutExecutions(sessionId: string): Promise<void> {
+    const SETTLING_OBSERVATION_DRAIN_TIMEOUT_MS = 2_000
+    const resolveCheckoutKey = (id: string): string | undefined => {
+      const session = this.core.sessions.find(id)
+      if (!session) return undefined
+      const worktreeId =
+        session.worktree?.id ??
+        (session.parentSessionId
+          ? this.core.sessions.find(session.parentSessionId)?.worktree?.id
+          : undefined)
+      return worktreeId ? `wt:${worktreeId}` : `proj:${session.projectId}`
+    }
+    const targetKey = resolveCheckoutKey(sessionId)
+    const matchesCheckout = (otherSessionId: string): boolean =>
+      otherSessionId === sessionId ||
+      (targetKey !== undefined && resolveCheckoutKey(otherSessionId) === targetKey)
+    const raceWithTimeout = async (promise: Promise<void>): Promise<void> => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          promise.catch(() => undefined),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, SETTLING_OBSERVATION_DRAIN_TIMEOUT_MS)
+          }),
+        ])
+      } finally {
+        if (timer !== undefined) clearTimeout(timer)
+      }
+    }
+    const waitedExecutionKeys = new Set<string>()
+    const waitedObservationRunIds = new Set<string>()
+    for (let pass = 0; pass < 3; pass += 1) {
+      if (this.core.disposed) return
+      const pending: Array<Promise<void>> = []
+      for (const [otherSessionId, execution] of this.core.activeExecutions) {
+        if (!matchesCheckout(otherSessionId)) continue
+        const otherRun = this.core.conversations.findRun(execution.run.id)
+        if (!otherRun || ['starting', 'running', 'recovering'].includes(otherRun.status)) continue
+        const waitKey = `${otherSessionId}:${execution.run.id}`
+        if (waitedExecutionKeys.has(waitKey)) continue
+        const barrier =
+          execution.currentRunSettled?.runId === execution.run.id
+            ? execution.currentRunSettled.promise
+            : execution.completion
+        if (!barrier) continue
+        waitedExecutionKeys.add(waitKey)
+        pending.push(
+          barrier.then(
+            () => undefined,
+            () => undefined,
+          ),
+        )
+      }
+      for (const [runId, owner] of this.core.nativeObservations) {
+        if (waitedObservationRunIds.has(runId) || !matchesCheckout(owner.sessionId)) continue
+        const savedRun = this.core.conversations.findRun(runId)
+        if (!savedRun || ['starting', 'running', 'recovering'].includes(savedRun.status)) continue
+        const executorId = savedRun.executorId ?? owner.adapter.executorId
+        if (executorId && owner.adapter.backgroundWork?.(runId, executorId)) continue
+        if (
+          savedRun.nativeEffectsState === 'unknown' &&
+          owner.adapter.hasActiveBackgroundWork?.(runId)
+        ) {
+          continue
+        }
+        waitedObservationRunIds.add(runId)
+        pending.push(raceWithTimeout(owner.released))
+      }
+      pending.push(...this.core.executor.finalizingPromisesForCheckout(matchesCheckout))
+      const finishingPromise = this.core.workspaceChanges?.awaitFinishingForSession(sessionId)
+      if (pending.length === 0 && !finishingPromise) break
+      // oxlint-disable-next-line no-await-in-loop -- Bounded 3-pass fixed-point drain catches finalizations launched by release().
+      const [, waitedFinishing] = await Promise.all([
+        pending.length > 0 ? Promise.all(pending) : Promise.resolve(),
+        finishingPromise ? finishingPromise.catch(() => false) : Promise.resolve(false),
+      ])
+      if (pending.length === 0 && !waitedFinishing) break
+    }
+  }
+
   private async sendWithInputRouting(
     input: ConversationSendInput,
     controller: AbortController,

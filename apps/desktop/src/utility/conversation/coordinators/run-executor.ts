@@ -52,7 +52,29 @@ import { pendingContinuationFailureCopy } from './collaboration-and-handoff-coor
  * and grouped `RunExecutionHost` port construction.
  */
 export class RunExecutor {
+  private readonly finalizingWorkspaceChanges = new Map<
+    string,
+    { sessionId: string; promise: Promise<void> }
+  >()
+
   constructor(private readonly core: ConversationRuntimeCore) {}
+
+  finalizingPromisesForCheckout(
+    matchesSession: (sessionId: string) => boolean,
+  ): Array<Promise<void>> {
+    const pending: Array<Promise<void>> = []
+    for (const entry of this.finalizingWorkspaceChanges.values()) {
+      if (matchesSession(entry.sessionId)) {
+        pending.push(
+          entry.promise.then(
+            () => undefined,
+            () => undefined,
+          ),
+        )
+      }
+    }
+    return pending
+  }
 
   execute(
     run: AgentRun,
@@ -62,7 +84,29 @@ export class RunExecutor {
     executablePaths: Record<RuntimeAgentId, string>,
   ): Promise<void> {
     return this.trackExecution(run, async (execution) => {
-      await this.executeAttempts(execution, run, initialPrompt, cwd, settings, executablePaths)
+      const mayContinue =
+        this.core.conversations.internalMessage(run.userMessageId, run.sessionId)?.route?.type ===
+        'all'
+      let markPrimarySettled: (() => void) | undefined
+      if (mayContinue) {
+        execution.currentRunSettled = {
+          runId: run.id,
+          promise: new Promise<void>((resolve) => {
+            markPrimarySettled = resolve
+          }),
+        }
+      }
+      try {
+        await this.executeAttempts(execution, run, initialPrompt, cwd, settings, executablePaths)
+        if (mayContinue) {
+          const primaryStatus = this.core.conversations.findRun(run.id)?.status
+          if (primaryStatus && !['starting', 'running', 'recovering'].includes(primaryStatus)) {
+            await this.finalizeWorkspaceChanges(run.id)
+          }
+        }
+      } finally {
+        markPrimarySettled?.()
+      }
       if (this.core.conversations.findRun(run.id)?.status !== 'completed') return
       const primaryRunId = run.id
       try {
@@ -185,6 +229,8 @@ export class RunExecutor {
                 owner.sourceReader?.retire()
                 this.core.recovery.clearBackgroundStop(owner)
                 this.core.nativeObservations.delete(execution.run.id)
+                void this.finalizeWorkspaceChanges(execution.run.id).catch(() => undefined)
+                owner.markReleased()
               }
             }
           }
@@ -295,10 +341,14 @@ export class RunExecutor {
     )
   }
 
-  async finalizeWorkspaceChanges(runId: string): Promise<void> {
-    if (this.core.disposed) return
+  finalizeWorkspaceChanges(runId: string): Promise<void> {
+    const existing = this.finalizingWorkspaceChanges.get(runId)
+    if (existing) return existing.promise
+    if (this.core.disposed) return Promise.resolve()
     const run = this.core.conversations.findRun(runId)
-    if (!run || ['starting', 'running', 'recovering'].includes(run.status)) return
+    if (!run || ['starting', 'running', 'recovering'].includes(run.status)) {
+      return Promise.resolve()
+    }
     const activeAdapter =
       this.core.nativeObservations.get(runId)?.adapter ??
       this.core.adapters.get(`${run.sessionId}:${run.agentId}`)?.adapter
@@ -307,29 +357,38 @@ export class RunExecutor {
       if (run.dispatchPhase === 'ended' && recorded && recorded.fileCount > 0) {
         this.core.publish(this.core.conversations.recordWorkspaceChanges(recorded))
       }
-      return
+      return Promise.resolve()
     }
-    const summary = await this.core.workspaceChanges?.finish(runId)
-    if (
-      summary &&
-      (summary.fileCount > 0 ||
-        summary.state === 'recovery_required' ||
-        run.workspaceChanges !== undefined)
-    ) {
-      this.core.publish(this.core.conversations.recordWorkspaceChanges(summary))
-    } else if (
-      summary &&
-      summary.fileCount === 0 &&
-      summary.state === 'mixed' &&
-      summary.undoUnavailableReason
-    ) {
-      this.core.publish(
-        this.core.conversations.recordWorkspaceRecordingUnavailable(
-          runId,
-          summary.undoUnavailableReason,
-        ),
-      )
-    }
+    const task = (async () => {
+      const summary = await this.core.workspaceChanges?.finish(runId)
+      if (this.core.disposed) return
+      if (
+        summary &&
+        (summary.fileCount > 0 ||
+          summary.state === 'recovery_required' ||
+          run.workspaceChanges !== undefined)
+      ) {
+        this.core.publish(this.core.conversations.recordWorkspaceChanges(summary))
+      } else if (
+        summary &&
+        summary.fileCount === 0 &&
+        summary.state === 'mixed' &&
+        summary.undoUnavailableReason
+      ) {
+        this.core.publish(
+          this.core.conversations.recordWorkspaceRecordingUnavailable(
+            runId,
+            summary.undoUnavailableReason,
+          ),
+        )
+      }
+    })().finally(() => {
+      if (this.finalizingWorkspaceChanges.get(runId)?.promise === task) {
+        this.finalizingWorkspaceChanges.delete(runId)
+      }
+    })
+    this.finalizingWorkspaceChanges.set(runId, { sessionId: run.sessionId, promise: task })
+    return task
   }
 
   launchConfirmedUnsentReexecution(faultId: string, node: SchedulingHandoff): void {
@@ -744,12 +803,19 @@ export class RunExecutor {
       },
     })
 
+    let markReleased!: () => void
+    const released = new Promise<void>((resolve) => {
+      markReleased = resolve
+    })
     const owner: NativeObservation = {
       generation,
+      sessionId: run.sessionId,
       adapter,
       archiver,
       foregroundExited: false,
       observationController: new AbortController(),
+      released,
+      markReleased,
       backgroundReportTasks: new Set(),
     }
     ownerRef = owner
@@ -873,6 +939,7 @@ export class RunExecutor {
       this.core.recovery.clearBackgroundStop(owner)
       this.core.nativeObservations.delete(run.id)
       void this.finalizeWorkspaceChanges(run.id).catch(() => undefined)
+      owner.markReleased()
     }
     owner.release = release
 

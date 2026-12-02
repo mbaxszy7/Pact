@@ -81,7 +81,15 @@ export const workspaceChangeSets = sqliteTable(
   },
   (table) => [
     index('workspace_change_sets_root_state_idx').on(table.root, table.state),
+    index('workspace_change_sets_root_finalized_idx')
+      .on(table.root, table.finalizedAt)
+      .where(
+        sql`${table.state} != 'undone' AND ${table.fileCount} > 0 AND ${table.finalizedAt} IS NOT NULL`,
+      ),
     index('workspace_change_sets_session_created_idx').on(table.sessionId, table.createdAt),
+    index('workspace_change_sets_session_active_created_idx')
+      .on(table.sessionId, table.createdAt)
+      .where(sql`${table.state} != 'undone' AND ${table.fileCount} > 0`),
     index('workspace_change_sets_project_pre_tree_idx').on(table.projectId, table.preTreeOid),
     index('workspace_change_sets_project_post_tree_idx').on(table.projectId, table.postTreeOid),
     index('workspace_change_sets_reconcile_id_idx')
@@ -115,7 +123,12 @@ export const workspaceFileChanges = sqliteTable(
     undone: integer('undone', { mode: 'boolean' }).notNull().default(false),
     reason: text('reason'),
   },
-  (table) => [primaryKey({ columns: [table.changeSetId, table.path] })],
+  (table) => [
+    primaryKey({ columns: [table.changeSetId, table.path] }),
+    index('workspace_file_changes_changeset_previous_path_idx')
+      .on(table.changeSetId, table.previousPath)
+      .where(sql`${table.previousPath} IS NOT NULL`),
+  ],
 )
 
 export const workspaceRestoreOps = sqliteTable(
@@ -152,6 +165,9 @@ export const workspaceRestoreOps = sqliteTable(
   },
   (table) => [
     index('workspace_restore_ops_root_status_idx').on(table.root, table.status),
+    index('workspace_restore_ops_root_completed_idx')
+      .on(table.root, table.updatedAt)
+      .where(sql`${table.status} = 'completed'`),
     index('workspace_restore_ops_status_idx').on(table.status),
   ],
 )

@@ -11,6 +11,7 @@ import type { DiagnosticEvent } from '@pact/contracts/diagnostics'
 import {
   collaborationInputOutcomeAllowed,
   collaborationPlanRetentionInputSchema,
+  collaborationReviewObservationSchema,
 } from '@pact/contracts'
 
 import type { NativePermissionWait } from '../native-permission-wait'
@@ -34,7 +35,7 @@ import {
   claudePlanInputFingerprint,
   claudePlanSubmissionFingerprint,
 } from '../claude-native-plan'
-import { mergeWorkflowInput, mergeWorkflowReview } from '../collaboration-answer'
+import { mergeWorkflowInput, readWorkflowReview } from '../collaboration-answer'
 import { collaborationToolAllowed } from '../collaboration-prompt'
 import { isRequestUuid } from './permissions-and-settings'
 
@@ -77,8 +78,17 @@ export interface ClaudeRetentionCallState {
 }
 
 export type ClaudeWorkflowCallEntry =
-  | { kind: 'review'; value: import('@pact/contracts').CollaborationReviewObservation }
+  | { kind: 'review'; bytes: Buffer; confirmed: boolean; conflict: boolean }
   | { kind: 'input'; value: import('@pact/contracts').CollaborationInputObservation }
+
+function workflowCallEntryBytes(key: string, value: ClaudeWorkflowCallEntry): number {
+  const keyBytes = Math.max(Buffer.byteLength(key, 'utf8'), key.length * 2)
+  if (value.kind === 'review') {
+    return value.bytes.byteLength + keyBytes
+  }
+  const encoded = JSON.stringify(value)
+  return Buffer.byteLength(encoded) + encoded.length * 2 + keyBytes
+}
 
 /**
  * Deep module owning Claude native plan capture, plan retention authentication,
@@ -118,6 +128,7 @@ export class ClaudePlanCaptureCoordinator {
     | undefined
   planCaptureFailure: PlanCaptureFailure | undefined
   reviewResult: import('@pact/contracts').CollaborationReviewObservation | undefined
+  reviewConflict = false
   inputResult: import('@pact/contracts').CollaborationInputObservation | undefined
 
   constructor(private readonly host: ClaudePlanCaptureHost) {
@@ -243,11 +254,9 @@ export class ClaudePlanCaptureCoordinator {
     let bytes = 0
     for (const [key, value] of this.workflowCalls) {
       if (key === id) continue
-      const encoded = JSON.stringify(value)
-      bytes += Buffer.byteLength(encoded) + encoded.length * 2 + key.length * 2
+      bytes += workflowCallEntryBytes(key, value)
     }
-    const encoded = JSON.stringify(entry)
-    bytes += Buffer.byteLength(encoded) + encoded.length * 2 + id.length * 2
+    bytes += workflowCallEntryBytes(id, entry)
     if (bytes > 64 * 1024) {
       this.workflowProjectionFailed = true
       throw new AgentExecutionError(
@@ -318,10 +327,94 @@ export class ClaudePlanCaptureCoordinator {
 
   captureReview(verdict: import('@pact/contracts').CollaborationReviewObservation): void {
     try {
-      this.reviewResult = mergeWorkflowReview(this.reviewResult, verdict)
+      if (this.reviewConflict) {
+        this.reviewResult = { verdict: 'incomplete' }
+        this.host.input.host?.workflow?.recordReview?.(this.reviewResult)
+        return
+      }
+      if (
+        this.reviewResult !== undefined &&
+        JSON.stringify(this.reviewResult) !== JSON.stringify(verdict)
+      ) {
+        this.reviewConflict = true
+        this.reviewResult = { verdict: 'incomplete' }
+        this.host.input.host?.workflow?.recordReview?.(this.reviewResult)
+        return
+      }
+      this.reviewResult = verdict
       this.host.input.host?.workflow?.recordReview?.(this.reviewResult)
     } catch (error) {
       this.workflowProjectionFailed = true
+      this.host.failProjection(error)
+    }
+  }
+
+  captureReviewConflict(): void {
+    try {
+      this.reviewConflict = true
+      this.reviewResult = { verdict: 'incomplete' }
+      this.host.input.host?.workflow?.recordReview?.(this.reviewResult)
+    } catch (error) {
+      this.workflowProjectionFailed = true
+      this.host.failProjection(error)
+    }
+  }
+
+  /**
+   * Aligns staged `submit_review` call state with the MCP handler's confirmed `pactReview`
+   * observation on `PostToolUse` (protecting against `PreToolUse.updatedInput` mutations).
+   */
+  confirmReviewToolReceipt(hook: {
+    tool_use_id: string
+    tool_input: unknown
+    tool_response?: unknown
+  }): void {
+    const id = hook.tool_use_id
+    if (!id || id.length > 1024) return
+    const response = hook.tool_response
+    const isErrorResponse =
+      response !== null &&
+      response !== undefined &&
+      typeof response === 'object' &&
+      (Reflect.get(response, 'isError') === true || Reflect.get(response, 'is_error') === true)
+    const structured: unknown =
+      response && typeof response === 'object' ? Reflect.get(response, 'structuredContent') : null
+    const rawReceipt: unknown =
+      structured && typeof structured === 'object' ? Reflect.get(structured, 'pactReview') : null
+    const parsedReceipt =
+      !isErrorResponse && rawReceipt !== null && rawReceipt !== undefined
+        ? collaborationReviewObservationSchema.safeParse(rawReceipt)
+        : undefined
+    const confirmed = isErrorResponse
+      ? undefined
+      : parsedReceipt?.success
+        ? parsedReceipt.data
+        : readWorkflowReview(hook.tool_input)
+    if (!confirmed) {
+      this.workflowCalls.delete(id)
+      return
+    }
+    const prior = this.workflowCalls.get(id)
+    if (!prior && this.workflowCalls.size >= 64) {
+      this.workflowProjectionFailed = true
+      this.host.failProjection(
+        new AgentExecutionError(
+          'response_too_large',
+          'Native review submission activity exceeded its bounded owner.',
+          false,
+        ),
+      )
+      return
+    }
+    const nextEntry: ClaudeWorkflowCallEntry = {
+      kind: 'review',
+      bytes: Buffer.from(JSON.stringify(confirmed), 'utf8'),
+      confirmed: true,
+      conflict: prior?.kind === 'review' ? prior.conflict : prior !== undefined,
+    }
+    try {
+      this.rememberWorkflowCall(id, nextEntry)
+    } catch (error) {
       this.host.failProjection(error)
     }
   }
@@ -717,6 +810,15 @@ export class ClaudePlanCaptureCoordinator {
           hooks: [
             async (hook) => {
               if (hook.hook_event_name !== 'PostToolUse') return {}
+              if (
+                hook.tool_name === this.host.reviewToolName &&
+                this.host.nativeReview &&
+                !hook.agent_id &&
+                hook.session_id === resolvedSessionId
+              ) {
+                this.confirmReviewToolReceipt(hook)
+                return {}
+              }
               if (hook.tool_name === retentionToolName && nativeRetention) {
                 this.authenticateRetention(hook)
                 return {}
@@ -734,6 +836,16 @@ export class ClaudePlanCaptureCoordinator {
         {
           hooks: [
             async (hook) => {
+              if (
+                hook.hook_event_name === 'PostToolUseFailure' &&
+                hook.tool_name === this.host.reviewToolName &&
+                this.host.nativeReview &&
+                !hook.agent_id &&
+                hook.session_id === resolvedSessionId
+              ) {
+                this.workflowCalls.delete(hook.tool_use_id)
+                return {}
+              }
               if (
                 hook.hook_event_name === 'PostToolUseFailure' &&
                 hook.tool_name === retentionToolName &&

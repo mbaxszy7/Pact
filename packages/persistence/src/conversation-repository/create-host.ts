@@ -16,6 +16,7 @@ import * as preparedInputQueries from './prepared-input-queries.js'
 import * as queueAndSteerQueries from './queue-and-steer-queries.js'
 import * as relayDecisionQueries from './relay-decision-queries.js'
 import * as relayWorkflowSnapshotQueries from './relay-workflow-snapshot-queries.js'
+import * as reviewFindingsQueries from './review-findings-queries.js'
 import * as runLifecycleQueries from './run-lifecycle-queries.js'
 import * as schedulingQueries from './scheduling-queries.js'
 import * as workflowPlanQueries from './workflow-plan-queries.js'
@@ -147,6 +148,9 @@ export function createConversationRepositoryHost(
     settleWorkflowInput: (...args) => workflowPlanQueries.settleWorkflowInput(host, ...args),
     workflowReviewResult: (...args) => workflowPlanQueries.workflowReviewResult(host, ...args),
     recordWorkflowReview: (...args) => workflowPlanQueries.recordWorkflowReview(host, ...args),
+    reviewFindingsSummary: (...args) => reviewFindingsQueries.reviewFindingsSummary(host, ...args),
+    readCollaborationFindingsPage: (...args) =>
+      reviewFindingsQueries.readCollaborationFindingsPage(host, ...args),
     registerWorkflowInput: (...args) => workflowPlanQueries.registerWorkflowInput(host, ...args),
     isInTaskReviewCommand: (...args) => workflowPlanQueries.isInTaskReviewCommand(host, ...args),
     collaborationTurnAuthorization: (...args) =>

@@ -461,6 +461,34 @@ export class WorkspaceChanges {
     return attempt
   }
 
+  /**
+   * Awaits any in-flight `finish(runId)` workspace change finalizations on the same physical
+   * checkout as `sessionId` (including Side chats sharing that checkout), returning `true`
+   * if at least one in-flight finalization was awaited.
+   */
+  async awaitFinishingForSession(sessionId: string): Promise<boolean> {
+    const session = this.sessions.find(sessionId)
+    const project = session ? this.projects.find(session.projectId) : undefined
+    const targetRoot =
+      session && project
+        ? canonicalizePathSync(this.resolveSessionWorkspaceRoot(session, project).effectiveCwd)
+        : undefined
+    const pending: Array<Promise<unknown>> = []
+    for (const entry of this.finishingRuns.values()) {
+      const sameSession = entry.sessionId === sessionId
+      const sameRoot =
+        targetRoot !== undefined &&
+        entry.canonicalRoot !== undefined &&
+        pathsOverlap(canonicalizePathSync(entry.canonicalRoot), targetRoot)
+      if (sameSession || sameRoot) {
+        pending.push(entry.attempt.catch(() => undefined))
+      }
+    }
+    if (pending.length === 0) return false
+    await Promise.all(pending)
+    return true
+  }
+
   private async finishInternal(runId: string): Promise<WorkspaceChangeSet | undefined> {
     const preparing = this.preparingRuns.get(runId)
     if (preparing) await preparing.attempt.catch(() => undefined)

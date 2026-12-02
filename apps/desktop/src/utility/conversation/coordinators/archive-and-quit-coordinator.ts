@@ -1364,6 +1364,7 @@ export class ArchiveAndQuitCoordinator {
       ) {
         flushed = false
       }
+      owner.markReleased()
     }
     if (shutdownOwners.some((owner) => owner.shutdown?.failed)) flushed = false
     for (const owner of shutdownOwners) delete owner.shutdown

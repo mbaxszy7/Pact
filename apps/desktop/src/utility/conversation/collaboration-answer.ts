@@ -1,5 +1,5 @@
 import {
-  collaborationReviewInputSchema,
+  admitCollaborationReviewInput,
   type CollaborationReviewObservation,
   type CollaborationInputObservation,
 } from '@pact/contracts'
@@ -32,6 +32,6 @@ export function mergeWorkflowInput(
     : { outcome: 'incomplete' }
 }
 export function readWorkflowReview(value: unknown): CollaborationReviewObservation | undefined {
-  const result = collaborationReviewInputSchema.safeParse(value)
-  return result.success ? result.data : undefined
+  const result = admitCollaborationReviewInput(value)
+  return result.ok ? result.data : undefined
 }

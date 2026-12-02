@@ -497,6 +497,8 @@ export function readPage(
       })
     const planRecovery = Boolean(task && current && repo.needsWorkflowPlanRecovery(task.runId))
     const stage = task && !planRecovery ? collaborationNextStage(task) : undefined
+    const summaryRunId = input.runId ?? task?.review?.runId ?? task?.runId
+    const reviewFindings = summaryRunId ? repo.reviewFindingsSummary(summaryRunId) : undefined
     return {
       scope: 'collaboration',
       sessionId: input.sessionId,
@@ -557,9 +559,11 @@ export function readPage(
               },
             }
           : {}),
+        ...(reviewFindings ? { reviewFindings } : {}),
       }),
     }
   }
+  if (input.scope === 'collaboration-findings') return repo.readCollaborationFindingsPage(input)
   if (input.scope === 'prepared-input') return repo.readPreparedInput(input)
   if (input.scope === 'queued-input') return repo.readQueuedInputSource(input)
   if (input.scope === 'rebuild-input')

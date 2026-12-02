@@ -1355,8 +1355,12 @@ export class ConversationRuntimeCore {
       return { ok: false, error: { code: 'VALIDATION', message: 'Session is unavailable.' } }
     }
     try {
-      if (input.scope === 'collaboration') {
-        await this.sendAndSteer.awaitSettlingExecution(input.sessionId, input.runId)
+      if (input.scope === 'collaboration' || input.scope === 'collaboration-findings') {
+        if (input.scope === 'collaboration') {
+          await this.sendAndSteer.awaitSettlingExecution(input.sessionId, input.runId)
+        } else {
+          await this.sendAndSteer.awaitSettlingCheckoutExecutions(input.sessionId)
+        }
         if (this.disposed) return this.shuttingDown()
         const currentSession = this.sessions.find(input.sessionId)
         if (!currentSession || currentSession.status === 'archived') {

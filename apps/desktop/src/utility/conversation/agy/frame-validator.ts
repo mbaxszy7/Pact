@@ -265,6 +265,7 @@ export function parseRootProgressToken(raw: unknown): StructuredProgressToken | 
 export const PACT_SEMANTIC_ARG_KEYS = new Set([
   'verdict',
   'questions',
+  'findings',
   'outcome',
   'title',
   'target',
@@ -1420,8 +1421,10 @@ export function estimateStagedOutcomePayloadBytes(kind: StagedMcpOutcomeKind): n
         48
       )
     case 'review':
-    case 'input_result':
-      return Buffer.byteLength(JSON.stringify(kind.observation), 'utf8') + 32
+    case 'input_result': {
+      const encoded = JSON.stringify(kind.observation)
+      return Buffer.byteLength(encoded, 'utf8') + encoded.length * 2 + 64
+    }
     case 'retain_plan':
     case 'publish_plan_chunk':
       return 48

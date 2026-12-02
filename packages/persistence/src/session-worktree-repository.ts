@@ -61,6 +61,7 @@ export interface SessionWorktreeRecord {
   mergedCommitOid: string | null
   mergedWorktreeHeadOid: string | null
   mergedAt: string | null
+  lastMainDeliveryAt: string | null
   previousMerge: SessionWorktreeMergeReceipt | null
   pendingDelivery: SessionWorktreePendingDelivery | null
   status: SessionWorktreeStatus
@@ -106,6 +107,15 @@ export function toSessionWorktreeSummary(row: {
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function maxIsoTimestamp(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): string | null {
+  if (!a) return b ?? null
+  if (!b) return a
+  return a >= b ? a : b
 }
 
 function parseMergeReceipt(raw: unknown): SessionWorktreeMergeReceipt | null {
@@ -188,6 +198,7 @@ function toRecord(row: typeof sessionWorktrees.$inferSelect): SessionWorktreeRec
     mergedCommitOid: row.mergedCommitOid ?? null,
     mergedWorktreeHeadOid: row.mergedWorktreeHeadOid ?? null,
     mergedAt: row.mergedAt ?? null,
+    lastMainDeliveryAt: row.lastMainDeliveryAt ?? null,
     previousMerge: parseMergeReceiptJson(row.previousMergeJson),
     pendingDelivery: parsePendingDeliveryJson(row.pendingDeliveryJson),
     status: row.status,
@@ -830,12 +841,17 @@ export class SessionWorktreeRepository {
                 mergedAt: existing.mergedAt,
               }
             : null
+      const lastMainDeliveryAt = maxIsoTimestamp(
+        maxIsoTimestamp(existing.lastMainDeliveryAt, existing.mergedAt),
+        merge.mergedAt,
+      )
       tx.update(sessionWorktrees)
         .set({
           preMergeBaseOid: merge.preMergeBaseOid,
           mergedCommitOid: merge.mergedCommitOid,
           mergedWorktreeHeadOid: merge.mergedWorktreeHeadOid,
           mergedAt: merge.mergedAt,
+          lastMainDeliveryAt,
           previousMergeJson: priorReceipt ? JSON.stringify(priorReceipt) : null,
           pendingDeliveryJson: null,
           updatedAt: merge.mergedAt,
@@ -857,6 +873,7 @@ export class SessionWorktreeRepository {
     options?: {
       restorePreviousMerge?: SessionWorktreeMergeReceipt | null
       expectedPendingOperationId?: string
+      deliveredAt?: string
     },
   ): SessionWorktreeRecord | undefined {
     const now = new Date().toISOString()
@@ -877,12 +894,17 @@ export class SessionWorktreeRepository {
         options?.restorePreviousMerge !== undefined
           ? options.restorePreviousMerge
           : parseMergeReceiptJson(existing.previousMergeJson)
+      const lastMainDeliveryAt = maxIsoTimestamp(
+        maxIsoTimestamp(existing.lastMainDeliveryAt, existing.mergedAt),
+        options?.deliveredAt ?? now,
+      )
       tx.update(sessionWorktrees)
         .set({
           preMergeBaseOid: restored?.preMergeBaseOid ?? null,
           mergedCommitOid: restored?.mergedCommitOid ?? null,
           mergedWorktreeHeadOid: restored?.mergedWorktreeHeadOid ?? null,
           mergedAt: restored?.mergedAt ?? null,
+          lastMainDeliveryAt,
           previousMergeJson: null,
           pendingDeliveryJson: null,
           updatedAt: now,
