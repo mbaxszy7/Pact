@@ -1424,6 +1424,12 @@ export async function readBlobPreview(input: {
       reason,
     )
   const buildAvailable = (text: string, rawBytes: Buffer): WorkspaceChangeFilePreview => {
+    const anchorPath =
+      input.relativePath.length > 0 &&
+      input.relativePath.length <= 4096 &&
+      !input.relativePath.includes('\\')
+        ? input.relativePath
+        : undefined
     const candidate: WorkspaceChangeFilePreview = {
       status: 'available',
       changeSetId: input.changeSetId,
@@ -1431,6 +1437,7 @@ export async function readBlobPreview(input: {
       file: {
         sessionId: input.sessionId,
         relativePath: input.relativePath,
+        ...(anchorPath ? { anchorPath } : {}),
         absolutePath: join(input.cwd, input.relativePath),
         content: text,
         contentHash: createHash('sha256').update(rawBytes).digest('hex'),

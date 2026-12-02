@@ -26,11 +26,13 @@ export * from './directory-file-operations.js'
 export {
   anchoredCommentSchema,
   anchoredCommentSummarySchema,
+  buildFileLineRangeCommentAnchor,
   commentAnchorSchema,
   commentDraftRemoveInputSchema,
   commentDraftSaveInputSchema,
   commentSourceResolutionSchema,
   cutoffMessageCommentAnchorSchema,
+  extractFileCommentQuote,
   fileCommentAnchorSchema,
   MAX_COMMENTS_PER_MESSAGE,
   MAX_COMMENT_QUOTE_LENGTH,
@@ -45,6 +47,7 @@ export {
   type CommentSourceResolution,
   type CutoffMessageCommentAnchor,
   type FileCommentAnchor,
+  type FileLineRangeAnchorResult,
   type MessageCommentAnchor,
 } from './anchored-comments.js'
 export {

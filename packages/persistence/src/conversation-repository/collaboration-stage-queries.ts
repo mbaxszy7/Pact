@@ -38,7 +38,10 @@ import {
   workflowTurns,
 } from '../schema/index.js'
 import { assertSessionAvailable } from '../workspace-archive-repository.js'
-import { settleCollaborationAction } from './collaboration-action-queries.js'
+import {
+  resolveCheckpointBusinessRunId,
+  settleCollaborationAction,
+} from './collaboration-action-queries.js'
 import {
   receivedCollaborationInput,
   decodedCollaboration,
@@ -633,7 +636,52 @@ export function isBoundNonGitCodeFixRun(
         .where(eq(runReexecutionOperations.replacementRunId, currentRunId))
         .limit(1)
         .get()
-      currentRunId = replacement?.originalRunId
+      if (replacement) {
+        currentRunId = replacement.originalRunId
+        continue
+      }
+      // A Retry after Ask-only points handoff.freshnessGuard.runId to the settled Ask Run;
+      // follow the verified Ask checkpoint back to the underlying failed business Run.
+      const askTurn = repo.database
+        .select({
+          taskId: workflowTurns.taskId,
+          authorizationJson: workflowTurns.authorizationJson,
+        })
+        .from(workflowTurns)
+        .where(eq(workflowTurns.runId, currentRunId))
+        .get()
+      const askRun = askTurn ? repo.findRun(currentRunId) : undefined
+      if (askTurn && askRun) {
+        let resolvedFromAsk: string | undefined
+        try {
+          const parsedAsk = collaborationTurnAuthorizationSchema.safeParse(
+            JSON.parse(askTurn.authorizationJson),
+          )
+          if (
+            parsedAsk.success &&
+            parsedAsk.data.stage === 'reply' &&
+            parsedAsk.data.replyIntentBasis?.kind === 'ask_only'
+          ) {
+            resolvedFromAsk = resolveCheckpointBusinessRunId(
+              repo,
+              {
+                id: askTurn.taskId,
+                sessionId: askRun.sessionId,
+                runId: currentRunId,
+                status: 'failed',
+              },
+              true,
+            )
+          }
+        } catch {
+          resolvedFromAsk = undefined
+        }
+        if (resolvedFromAsk && resolvedFromAsk !== currentRunId) {
+          currentRunId = resolvedFromAsk
+          continue
+        }
+      }
+      currentRunId = undefined
       continue
     }
     if (receipt.action === 'fix') {

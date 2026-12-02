@@ -49,7 +49,10 @@ import {
   recoverIncompleteSyncMainOperations,
 } from '../side-chat-persistence.js'
 import { assertSessionAvailable } from '../workspace-archive-repository.js'
-import { reconcileCollaborationActionReceipts } from './collaboration-action-queries.js'
+import {
+  reconcileCollaborationActionReceipts,
+  resolveCheckpointBusinessRunId,
+} from './collaboration-action-queries.js'
 import {
   receivedCollaborationInput,
   receivedInputReceipt,
@@ -264,6 +267,7 @@ function freezeReplyCheckpoint(
     const document = collaborationDocumentRow(repo, task.sessionId, task.planReference.document)
     if (document.sourceRunId !== task.planReference.sourceRunId) return undefined
   }
+  const checkpointRunId = resolveCheckpointBusinessRunId(repo, task, false)
   return {
     kind: mode,
     askBinding: {
@@ -271,6 +275,7 @@ function freezeReplyCheckpoint(
       generation: binding.bindingGeneration,
     },
     askCheckpoint: {
+      ...(checkpointRunId ? { runId: checkpointRunId } : {}),
       stage: task.stage,
       actor: task.actor,
       status,

@@ -695,6 +695,10 @@ export function freezeCollaborationAuthorization(
   userAuthority?: CollaborationTurnAuthorization['userAuthority'],
   relayWorkRef?: CollaborationDocument,
   previousTask?: CollaborationTask,
+  targetedRepair?: {
+    selectedFindingIds: string[]
+    targetedRepairRef: CollaborationDocument
+  },
 ): void {
   const row = repo.database
     .select()
@@ -807,6 +811,12 @@ export function freezeCollaborationAuthorization(
     ...(planRevisionContextRef ? { planRevisionContextRef } : {}),
     ...(sourceManifestRef ? { sourceManifestRef } : {}),
     ...(relayWorkRef ? { relayWorkRef } : {}),
+    ...(targetedRepair
+      ? {
+          selectedFindingIds: targetedRepair.selectedFindingIds,
+          targetedRepairRef: targetedRepair.targetedRepairRef,
+        }
+      : {}),
     ...(userAuthority ? { userAuthority } : {}),
   }
   task.authorization = authorization
@@ -1373,6 +1383,7 @@ function frozenSourceDocuments(
   const task = frozen ? repo.decodedCollaboration(frozen.state) : undefined
   const refs = [
     auth.relayWorkRef,
+    auth.targetedRepairRef,
     auth.planRevisionContextRef,
     auth.planReference?.document,
     auth.reviewScopeRef,

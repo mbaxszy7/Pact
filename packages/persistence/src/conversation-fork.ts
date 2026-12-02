@@ -891,6 +891,7 @@ export function commitFork(
       registerDocument(auth.reviewScopeRef, true)
       registerDocument(auth.sourceManifestRef, true)
       registerDocument(auth.relayWorkRef, true)
+      registerDocument(auth.targetedRepairRef, true)
       registerDocument(auth.planRevisionContextRef, true)
       if (auth.sourceManifestRef) guidanceDocuments.add(auth.sourceManifestRef.id)
     }
@@ -1126,6 +1127,7 @@ export function commitFork(
         else if (
           [
             'runId',
+            'reviewRunId',
             'sourceRunId',
             'responseRunId',
             'codeRunId',

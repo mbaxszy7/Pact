@@ -61,6 +61,225 @@ export const fileCommentAnchorSchema = z
   )
 export type FileCommentAnchor = z.infer<typeof fileCommentAnchorSchema>
 
+const FILE_CONTENT_HASH_PATTERN = /^[a-f\d]{64}$/iu
+
+/**
+ * Extracts the exact quoted slice for a `FileCommentAnchor` range using normalized LF line
+ * indexing (`1`-based inclusive lines, `1`-based column offsets). Shared by anchor builders
+ * and `ProjectFileReader.validateCommentAnchor` so built anchors always match validation.
+ */
+export function extractFileCommentQuote(
+  content: string,
+  range: Pick<FileCommentAnchor, 'startLine' | 'startColumn' | 'endLine' | 'endColumn'>,
+): string | undefined {
+  if (
+    !Number.isSafeInteger(range.startLine) ||
+    !Number.isSafeInteger(range.startColumn) ||
+    !Number.isSafeInteger(range.endLine) ||
+    !Number.isSafeInteger(range.endColumn)
+  ) {
+    return undefined
+  }
+  const lines = content.replace(/\r\n?/gu, '\n').split('\n')
+  if (
+    range.startLine < 1 ||
+    range.endLine < range.startLine ||
+    range.startLine > lines.length ||
+    range.endLine > lines.length
+  ) {
+    return undefined
+  }
+  const start = lines[range.startLine - 1]
+  const end = lines[range.endLine - 1]
+  if (
+    start === undefined ||
+    end === undefined ||
+    range.startColumn < 1 ||
+    range.endColumn < 1 ||
+    range.startColumn > start.length + 1 ||
+    range.endColumn > end.length + 1
+  ) {
+    return undefined
+  }
+  if (range.startLine === range.endLine) {
+    if (range.endColumn <= range.startColumn) return undefined
+    return start.slice(range.startColumn - 1, range.endColumn - 1)
+  }
+  return [
+    start.slice(range.startColumn - 1),
+    ...lines.slice(range.startLine, range.endLine - 1),
+    end.slice(0, range.endColumn - 1),
+  ].join('\n')
+}
+
+export type FileLineRangeAnchorResult =
+  | { ok: true; anchor: FileCommentAnchor; quoteTruncated: boolean }
+  | {
+      ok: false
+      reason: 'external_file' | 'empty_file' | 'line_out_of_range' | 'invalid_path'
+      message: string
+    }
+
+/**
+ * Builds a schema-valid `FileCommentAnchor` from a live project file snapshot and 1-based
+ * inclusive line range (`startLine..endLine`). Handles single empty lines (expanding across
+ * an adjacent newline so the quote is non-empty), rejects 0-byte or external files honestly,
+ * and narrows ranges exceeding `MAX_COMMENT_QUOTE_LENGTH` deterministically on surrogate-safe
+ * boundaries so the anchor always passes `ProjectFileReader.validateCommentAnchor`.
+ */
+export function buildFileLineRangeCommentAnchor(
+  file: {
+    relativePath: string
+    anchorPath?: string | undefined
+    content: string
+    contentHash: string
+    isExternal?: boolean | undefined
+  },
+  startLine: number,
+  endLine?: number,
+  options?: { pathSeparator?: '/' | '\\' | undefined },
+): FileLineRangeAnchorResult {
+  if (file.isExternal) {
+    return {
+      ok: false,
+      reason: 'external_file',
+      message: 'File Comments must refer to a file inside this Project.',
+    }
+  }
+  const path =
+    file.anchorPath !== undefined
+      ? file.anchorPath
+      : options?.pathSeparator === '\\'
+        ? file.relativePath.replace(/\\/gu, '/')
+        : undefined
+  if (
+    !path ||
+    path.length > 4096 ||
+    path.includes('\\') ||
+    !FILE_CONTENT_HASH_PATTERN.test(file.contentHash)
+  ) {
+    return {
+      ok: false,
+      reason: 'invalid_path',
+      message: 'This file path or content hash cannot be anchored for a comment.',
+    }
+  }
+  if (file.content.length === 0) {
+    return {
+      ok: false,
+      reason: 'empty_file',
+      message: 'Cannot create a file comment on an empty file.',
+    }
+  }
+  const lines = file.content.replace(/\r\n?/gu, '\n').split('\n')
+  const resolvedEnd = endLine ?? startLine
+  if (
+    !Number.isSafeInteger(startLine) ||
+    !Number.isSafeInteger(resolvedEnd) ||
+    startLine < 1 ||
+    resolvedEnd < startLine ||
+    resolvedEnd > lines.length
+  ) {
+    return {
+      ok: false,
+      reason: 'line_out_of_range',
+      message: `The requested line range is outside this ${lines.length}-line file.`,
+    }
+  }
+
+  let sLine = startLine
+  let sCol = 1
+  let eLine = resolvedEnd
+  let eCol = lines[eLine - 1]!.length + 1
+
+  // Single empty line: expand across an adjacent newline so quote is non-empty and valid.
+  if (sLine === eLine && eCol === 1) {
+    if (eLine < lines.length) {
+      eLine = sLine + 1
+      eCol = 1
+    } else if (sLine > 1) {
+      sLine = eLine - 1
+      sCol = lines[sLine - 1]!.length + 1
+      eCol = 1
+    }
+  }
+
+  let quote = extractFileCommentQuote(file.content, {
+    startLine: sLine,
+    startColumn: sCol,
+    endLine: eLine,
+    endColumn: eCol,
+  })
+  let quoteTruncated = false
+
+  if (quote && quote.length > MAX_COMMENT_QUOTE_LENGTH) {
+    quoteTruncated = true
+    let curLine = sLine
+    let curStartIdx = sCol - 1
+    let remaining = MAX_COMMENT_QUOTE_LENGTH
+    while (curLine <= eLine) {
+      const lineText = lines[curLine - 1]!
+      const available = lineText.length - curStartIdx
+      if (available >= remaining) {
+        let cut = curStartIdx + remaining
+        if (
+          cut > curStartIdx &&
+          cut < lineText.length &&
+          lineText.charCodeAt(cut - 1) >= 0xd800 &&
+          lineText.charCodeAt(cut - 1) <= 0xdbff &&
+          lineText.charCodeAt(cut) >= 0xdc00 &&
+          lineText.charCodeAt(cut) <= 0xdfff
+        ) {
+          cut -= 1
+        }
+        eLine = curLine
+        eCol = cut + 1
+        break
+      }
+      remaining -= available
+      if (curLine === eLine || remaining === 0) {
+        eLine = curLine
+        eCol = lineText.length + 1
+        break
+      }
+      // Consume the '\n' joining curLine and curLine + 1.
+      remaining -= 1
+      curLine += 1
+      curStartIdx = 0
+      if (remaining === 0) {
+        eLine = curLine
+        eCol = 1
+        break
+      }
+    }
+    quote = extractFileCommentQuote(file.content, {
+      startLine: sLine,
+      startColumn: sCol,
+      endLine: eLine,
+      endColumn: eCol,
+    })
+  }
+
+  const parsed = fileCommentAnchorSchema.safeParse({
+    type: 'file',
+    path,
+    contentHash: file.contentHash,
+    startLine: sLine,
+    startColumn: sCol,
+    endLine: eLine,
+    endColumn: eCol,
+    quote: quote ?? '',
+  })
+  if (!parsed.success) {
+    return {
+      ok: false,
+      reason: 'line_out_of_range',
+      message: 'Could not construct a valid comment anchor for this line range.',
+    }
+  }
+  return { ok: true, anchor: parsed.data, quoteTruncated }
+}
+
 const creatableCommentAnchorSchema = z.discriminatedUnion('type', [
   messageCommentAnchorSchema,
   fileCommentAnchorSchema,

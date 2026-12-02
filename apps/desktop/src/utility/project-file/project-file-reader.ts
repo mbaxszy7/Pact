@@ -13,7 +13,7 @@ import type {
   RpcResult,
 } from '@pact/contracts'
 
-import { PROJECT_FILE_PREVIEW_TIMEOUT_MS } from '@pact/contracts'
+import { extractFileCommentQuote, PROJECT_FILE_PREVIEW_TIMEOUT_MS } from '@pact/contracts'
 import { ProjectCatalogRepository, SessionRepository } from '@pact/persistence'
 
 import {
@@ -42,6 +42,13 @@ export class ProjectFileReader {
   ) {}
 
   read(input: ProjectFileReadInput): Promise<RpcResult<ProjectFile>> {
+    return this.readWithOptions(input, true)
+  }
+
+  private readWithOptions(
+    input: ProjectFileReadInput,
+    allowFileUrl: boolean,
+  ): Promise<RpcResult<ProjectFile>> {
     if (this.disposed || this.active)
       return Promise.resolve({
         ok: false,
@@ -53,10 +60,12 @@ export class ProjectFileReader {
     const controller = new AbortController()
     const deadlineAt = Date.now() + PROJECT_FILE_PREVIEW_TIMEOUT_MS
     const timer = setTimeout(() => controller.abort(), PROJECT_FILE_PREVIEW_TIMEOUT_MS)
-    const promise = this.readFile(input, controller.signal, deadlineAt).finally(() => {
-      clearTimeout(timer)
-      this.active = undefined
-    })
+    const promise = this.readFile(input, controller.signal, deadlineAt, allowFileUrl).finally(
+      () => {
+        clearTimeout(timer)
+        this.active = undefined
+      },
+    )
     this.active = { controller, promise }
     return promise
   }
@@ -72,6 +81,7 @@ export class ProjectFileReader {
     input: ProjectFileReadInput,
     signal: AbortSignal,
     deadlineAt: number,
+    allowFileUrl = true,
   ): Promise<RpcResult<ProjectFile>> {
     try {
       const session = this.sessions.find(input.sessionId)
@@ -86,16 +96,30 @@ export class ProjectFileReader {
       const effectiveCwd = this.resolveSessionWorkspaceRoot(session, project).effectiveCwd
       const projectRoot = await realpath(effectiveCwd)
       signal.throwIfAborted()
-      let localPath = /^file:/iu.test(input.path) ? fileURLToPath(input.path) : input.path
+      if (!allowFileUrl) {
+        if (/^file:\/\//iu.test(input.path) || isAbsolute(input.path)) {
+          throw new ProjectFileError('File Comments must refer to a file inside this Project.')
+        }
+      }
+      let localPath =
+        allowFileUrl && /^file:\/\//iu.test(input.path) ? fileURLToPath(input.path) : input.path
       if (process.platform === 'win32') localPath = localPath.replace(/^\/(?=[a-z]:[\\/])/iu, '')
+      if (!allowFileUrl && isAbsolute(localPath)) {
+        throw new ProjectFileError('File Comments must refer to a file inside this Project.')
+      }
       const requestedPath = isAbsolute(localPath) ? localPath : resolve(projectRoot, localPath)
       const canonicalPath = await realpath(requestedPath)
       signal.throwIfAborted()
       const relativePath = relative(projectRoot, canonicalPath)
       const isExternal =
         relativePath === '..' || relativePath.startsWith(`..${sep}`) || isAbsolute(relativePath)
-      if (isExternal && !isAbsolute(localPath)) {
-        throw new ProjectFileError('Use an absolute path to preview a file outside this Project.')
+      if (isExternal) {
+        if (!allowFileUrl) {
+          throw new ProjectFileError('File Comments must refer to a file inside this Project.')
+        }
+        if (!isAbsolute(localPath)) {
+          throw new ProjectFileError('Use an absolute path to preview a file outside this Project.')
+        }
       }
 
       const rootPath = parse(canonicalPath).root
@@ -133,11 +157,21 @@ export class ProjectFileReader {
         throw new ProjectFileError('The linked line range is outside this file.')
       }
 
+      const candidateAnchorPath = sep === '\\' ? relativePath.split('\\').join('/') : relativePath
+      const anchorPath =
+        !isExternal &&
+        candidateAnchorPath.length > 0 &&
+        candidateAnchorPath.length <= 4096 &&
+        !candidateAnchorPath.includes('\\')
+          ? candidateAnchorPath
+          : undefined
+
       const result: RpcResult<ProjectFile> = {
         ok: true,
         value: {
           sessionId: input.sessionId,
           relativePath,
+          ...(anchorPath ? { anchorPath } : {}),
           absolutePath: canonicalPath,
           ...(isExternal ? { isExternal: true } : {}),
           content,
@@ -175,7 +209,7 @@ export class ProjectFileReader {
   }
 
   async validateCommentAnchor(sessionId: string, anchor: FileCommentAnchor): Promise<void> {
-    const source = await this.read({ sessionId, path: anchor.path })
+    const source = await this.readWithOptions({ sessionId, path: anchor.path }, false)
     if (!source.ok) throw new ProjectFileError(source.error.message)
     if (source.value.isExternal) {
       throw new ProjectFileError('File Comments must refer to a file inside this Project.')
@@ -198,7 +232,7 @@ export class ProjectFileReader {
         error: { code: 'VALIDATION', message: 'Comment is not attached to a file.' },
       }
     }
-    const source = await this.read({ sessionId, path: comment.anchor.path })
+    const source = await this.readWithOptions({ sessionId, path: comment.anchor.path }, false)
     if (!source.ok || source.value.isExternal) {
       return {
         ok: true,
@@ -233,25 +267,6 @@ export class ProjectFileReader {
   }
 
   private static quoteForRange(content: string, anchor: FileCommentAnchor): string | undefined {
-    const lines = content.replace(/\r\n?/gu, '\n').split('\n')
-    if (anchor.startLine > lines.length || anchor.endLine > lines.length) return undefined
-    const start = lines[anchor.startLine - 1]
-    const end = lines[anchor.endLine - 1]
-    if (
-      start === undefined ||
-      end === undefined ||
-      anchor.startColumn > start.length + 1 ||
-      anchor.endColumn > end.length + 1
-    ) {
-      return undefined
-    }
-    if (anchor.startLine === anchor.endLine) {
-      return start.slice(anchor.startColumn - 1, anchor.endColumn - 1)
-    }
-    return [
-      start.slice(anchor.startColumn - 1),
-      ...lines.slice(anchor.startLine, anchor.endLine - 1),
-      end.slice(0, anchor.endColumn - 1),
-    ].join('\n')
+    return extractFileCommentQuote(content, anchor)
   }
 }

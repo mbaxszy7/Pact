@@ -675,6 +675,34 @@ describe('native workflow authorization and progression', () => {
       repairAttempts: 0,
       openMode: true,
     })
+
+    // Phase 1 initial /plan with plan_review changes_requested stays read-only: fix must be rejected.
+    const phase1PlanReview = task({
+      kind: 'plan',
+      openMode: false,
+      stage: 'plan_review',
+      automation: 'paused',
+      planVersion: 1,
+      planReference: { ...plan(), version: 1 },
+      review: {
+        runId: randomUUID(),
+        actor: 'claude',
+        stage: 'plan_review',
+        verdict: 'changes_requested',
+        inputSequence: 0,
+        document: document(),
+      },
+    })
+    phase1PlanReview.runId = phase1PlanReview.review!.runId
+    expect(collaborationAvailableActions(phase1PlanReview)).not.toContain('fix')
+    expect(() => advanceCollaboration(phase1PlanReview, 'fix', limits)).toThrow(
+      /open collaboration/,
+    )
+
+    // Failed Open Mode turns only allow retry, never fix.
+    expect(() => advanceCollaboration({ ...codeReview, status: 'failed' }, 'fix', limits)).toThrow(
+      /open collaboration/,
+    )
   })
   it('allows Phase 1 execute when discussionRounds reaches limit and rejects complete tasks', () => {
     const ready = accepted()

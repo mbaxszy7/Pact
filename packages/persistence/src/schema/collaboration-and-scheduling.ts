@@ -122,6 +122,7 @@ export const collaborationActionReceipts = sqliteTable(
     decisionId: text('decision_id').references(() => relayDecisions.id),
     rootReceiptId: text('root_receipt_id').notNull(),
     basisJson: text('basis_json').notNull(),
+    selectedFindingIdsJson: text('selected_finding_ids_json'),
     state: text('state', {
       enum: ['available', 'bound', 'settled', 'unknown', 'not_sent', 'cancelled'],
     }).notNull(),
