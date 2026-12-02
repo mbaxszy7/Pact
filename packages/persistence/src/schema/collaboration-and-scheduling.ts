@@ -541,6 +541,20 @@ export const workflowTurns = sqliteTable(
   ],
 )
 
+/** Settled structured findings bound 1-to-1 to a completed independent review Turn. */
+export const workflowReviewFindings = sqliteTable('workflow_review_findings', {
+  runId: text('run_id')
+    .primaryKey()
+    .references(() => workflowTurns.runId, { onDelete: 'cascade' }),
+  findingsJson: text('findings_json').notNull(),
+  totalCount: integer('total_count').notNull(),
+  blockingCount: integer('blocking_count').notNull(),
+  truncated: integer('truncated', { mode: 'boolean' }).notNull().default(false),
+  droppedCount: integer('dropped_count').notNull().default(0),
+  settledJournalSeq: integer('settled_journal_seq'),
+  createdAt: text('created_at').notNull(),
+})
+
 export const collaborationTurns = sqliteTable(
   'collaboration_turns',
   {

@@ -1346,6 +1346,7 @@ export class CollaborationAndHandoffCoordinator {
     if (!prepared || execution.cancelledByUser || continuationAbort.signal.aborted) return
     const { started, prompt } = prepared
     execution.run = started.run
+    execution.currentRunSettled = undefined
     execution.protectedAgentId = started.run.agentId
     this.core.publish(started.patch)
     await this.core.executor.executeAttempts(

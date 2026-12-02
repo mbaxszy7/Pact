@@ -328,6 +328,7 @@ export class WorktreeDeliveryService {
           : this.options.worktrees.clearMergeResult(wt.id, {
               restorePreviousMerge: pending.previousMerge,
               expectedPendingOperationId: pending.operationId,
+              deliveredAt: pending.startedAt,
             })
       return { record: updated ?? wt, recoveryRequiredReason: null }
     }

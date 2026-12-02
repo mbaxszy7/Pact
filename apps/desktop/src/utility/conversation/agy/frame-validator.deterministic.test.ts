@@ -233,4 +233,49 @@ describe('agy/frame-validator (zero-I/O deterministic suite)', () => {
     expect(duplicateBytes).toBe(singleBytes)
     expect(distinctBytes).toBe(singleBytes + Buffer.byteLength(idB, 'utf8') * 2 + 16)
   })
+
+  it('treats findings as a semantic argument key so stripped or altered submit_review findings never pass as subset', () => {
+    const withFindings = buildCompactArgsFingerprint(
+      {
+        verdict: 'changes_requested',
+        findings: [
+          {
+            severity: 'high',
+            blocking: true,
+            title: 'Missing containment check',
+            body: 'Trigger and consequence',
+          },
+        ],
+      },
+      false,
+    )
+    const strippedFindings = buildCompactArgsFingerprint(
+      {
+        verdict: 'changes_requested',
+      },
+      false,
+    )
+    const alteredFindings = buildCompactArgsFingerprint(
+      {
+        verdict: 'changes_requested',
+        findings: [
+          {
+            severity: 'low',
+            blocking: false,
+            title: 'Different finding',
+            body: 'Altered body',
+          },
+        ],
+      },
+      false,
+    )
+
+    expect(withFindings).toBeDefined()
+    expect(strippedFindings).toBeDefined()
+    expect(alteredFindings).toBeDefined()
+    expect(compareArgsFingerprints(withFindings, strippedFindings!)).toBe('mismatch')
+    expect(compareArgsFingerprints(strippedFindings, withFindings!)).toBe('mismatch')
+    expect(compareArgsFingerprints(withFindings, alteredFindings!)).toBe('mismatch')
+    expect(compareArgsFingerprints(withFindings, withFindings!)).toBe('exact')
+  })
 })

@@ -40,6 +40,7 @@ export const sessionWorktrees = sqliteTable(
     mergedCommitOid: text('merged_commit_oid'),
     mergedWorktreeHeadOid: text('merged_worktree_head_oid'),
     mergedAt: text('merged_at'),
+    lastMainDeliveryAt: text('last_main_delivery_at'),
     previousMergeJson: text('previous_merge_json'),
     pendingDeliveryJson: text('pending_delivery_json'),
     status: text('status', {

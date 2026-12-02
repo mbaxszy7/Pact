@@ -262,6 +262,8 @@ export class RunOutputArchiver {
         this.host.recordWorkflowReview({
           verdict: fact.verdict,
           ...(fact.questions ? { questions: fact.questions } : {}),
+          ...(fact.findings ? { findings: fact.findings } : {}),
+          ...(fact.findingsMeta ? { findingsMeta: fact.findingsMeta } : {}),
         })
         return
       }
@@ -340,10 +342,22 @@ export class RunOutputArchiver {
       return
     }
     const text = 'text' in fact ? fact.text : ''
+    const extraPayload =
+      fact.type === 'collaboration.review' && (fact.findings || fact.questions)
+        ? JSON.stringify({
+            ...(fact.questions ? { questions: fact.questions } : {}),
+            ...(fact.findings ? { findings: fact.findings } : {}),
+            ...(fact.findingsMeta ? { findingsMeta: fact.findingsMeta } : {}),
+          })
+        : ''
     let reservation: NativeMemoryReservation
     try {
       reservation = this.archiveMemory.reserve(
-        4096 + text.length * 10 + Buffer.byteLength(text, 'utf8') * 2,
+        4096 +
+          text.length * 10 +
+          Buffer.byteLength(text, 'utf8') * 2 +
+          extraPayload.length * 4 +
+          Buffer.byteLength(extraPayload, 'utf8') * 2,
       )
     } catch (error: unknown) {
       this.markAborted(error)
@@ -563,6 +577,8 @@ export class RunOutputArchiver {
       this.host.recordWorkflowReview({
         verdict: fact.verdict,
         ...(fact.questions ? { questions: fact.questions } : {}),
+        ...(fact.findings ? { findings: fact.findings } : {}),
+        ...(fact.findingsMeta ? { findingsMeta: fact.findingsMeta } : {}),
       })
       return
     }

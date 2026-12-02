@@ -15,7 +15,8 @@ import {
   COLLABORATION_PUBLISHED_PLAN_MAX_BYTES,
   collaborationPublishPlanInputSchema,
   collaborationOpenPlanPublishAllowed,
-  collaborationReviewInputSchema,
+  collaborationReviewWireInputSchema,
+  admitCollaborationReviewInput,
   collaborationActor,
   collaborationInputResultSchema,
   collaborationInputOutcomeAllowed,
@@ -350,8 +351,8 @@ export class PactPeerToolServer {
       !['plan_review', 'code_review'].includes(this.collaboration.stage)
     )
       return undefined
-    const parsed = collaborationReviewInputSchema.safeParse(input)
-    return parsed.success ? parsed.data : undefined
+    const parsed = admitCollaborationReviewInput(input)
+    return parsed.ok ? parsed.data : undefined
   }
 
   private validateInputResult(
@@ -773,8 +774,8 @@ export class PactPeerToolServer {
               this.collaborationAuthorization,
             ),
             description:
-              'Submit the current independent review conclusion after writing its natural-language report. needs_user requires up to three explicit questions with optional choices; other verdicts must omit questions. Only the current root reviewer can submit; this never starts another turn or permits project edits.',
-            inputSchema: collaborationReviewInputSchema.toJSONSchema(),
+              'Submit the current independent review conclusion after writing its natural-language report. needs_user requires up to three explicit questions with optional choices; other verdicts must omit questions. Optionally include up to 24 concise prioritized structured findings (omit location for plan/architecture findings; keep total payload well under 64 KiB). Only the current root reviewer can submit; this never starts another turn or permits project edits.',
+            inputSchema: collaborationReviewWireInputSchema.toJSONSchema(),
             annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
           },
           {

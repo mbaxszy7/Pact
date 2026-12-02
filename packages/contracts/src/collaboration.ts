@@ -6,9 +6,17 @@ import {
   type CollaborationDocument,
   collaborationInputBatchReferenceSchema,
 } from './collaboration-documents.js'
+import {
+  collaborationDecisionQuestionsSchema,
+  collaborationQuestionsSchema,
+  collaborationReviewVerdictSchema,
+  reviewFindingsSummarySchema,
+  type CollaborationReviewVerdict,
+} from './review-findings.js'
 import { schedulingHandoffSchema } from './scheduling.js'
 
 export * from './collaboration-documents.js'
+export * from './review-findings.js'
 export * from './scheduling.js'
 
 export const AGENTS = ['claude', 'codex', 'agy'] as const
@@ -397,88 +405,6 @@ export function initialTaskRoleCandidates(
 export function collaborationInitialStage(kind: PactSkill): CollaborationStage {
   return kind === 'plan' ? 'plan' : kind === 'build' ? 'implement' : 'code_review'
 }
-
-export const collaborationReviewVerdictSchema = z.enum([
-  'accepted',
-  'changes_requested',
-  'needs_user',
-  'incomplete',
-])
-export type CollaborationReviewVerdict = z.infer<typeof collaborationReviewVerdictSchema>
-const questionOptionSchema = z.strictObject({
-  label: z.string().trim().min(1).max(160),
-  description: z.string().trim().max(512).optional(),
-})
-const questionShape = {
-  prompt: z.string().trim().min(1).max(2048),
-  selection: z.enum(['single', 'multiple']),
-  options: z.array(questionOptionSchema).min(2).max(6).optional(),
-}
-export const collaborationQuestionsSchema = z
-  .array(z.strictObject(questionShape))
-  .min(1)
-  .max(3)
-  .refine(
-    (value) => new TextEncoder().encode(JSON.stringify(value)).byteLength <= 8 * 1024,
-    'Questions exceed 8 KiB. Ask fewer or shorter questions without truncating the report.',
-  )
-export type CollaborationQuestions = z.infer<typeof collaborationQuestionsSchema>
-export const collaborationDecisionQuestionsSchema = z
-  .array(
-    z.strictObject({
-      ...questionShape,
-      id: z.string().regex(/^q[1-3]$/u),
-      options: z
-        .array(questionOptionSchema.extend({ id: z.string().regex(/^o[1-6]$/u) }))
-        .min(2)
-        .max(6)
-        .optional(),
-    }),
-  )
-  .min(1)
-  .max(3)
-  .refine(
-    (questions) =>
-      questions.every(
-        (question, index) =>
-          question.id === `q${index + 1}` &&
-          (!question.options ||
-            question.options.every((option, optionIndex) => option.id === `o${optionIndex + 1}`)),
-      ) &&
-      collaborationQuestionsSchema.safeParse(
-        questions.map(({ id: _id, options, ...question }) => ({
-          ...question,
-          ...(options ? { options: options.map(({ id: _optionId, ...option }) => option) } : {}),
-        })),
-      ).success,
-    'Decision questions must preserve their bounded source order.',
-  )
-export type CollaborationDecisionQuestions = z.infer<typeof collaborationDecisionQuestionsSchema>
-export function bindCollaborationQuestions(
-  questions: CollaborationQuestions | undefined,
-): CollaborationDecisionQuestions | undefined {
-  return questions?.map(({ options, ...question }, index) => ({
-    ...question,
-    id: `q${index + 1}`,
-    ...(options
-      ? {
-          options: options.map((option, optionIndex) => ({ ...option, id: `o${optionIndex + 1}` })),
-        }
-      : {}),
-  }))
-}
-
-/** Stored observations may predate question forms; new tool submissions must include them. */
-export const collaborationReviewObservationSchema = z.strictObject({
-  verdict: collaborationReviewVerdictSchema,
-  questions: collaborationQuestionsSchema.optional(),
-})
-export type CollaborationReviewObservation = z.infer<typeof collaborationReviewObservationSchema>
-/** The model supplies the result and questions; the host binds its basis and actor. */
-export const collaborationReviewInputSchema = collaborationReviewObservationSchema.refine(
-  (value) => (value.verdict === 'needs_user') === Boolean(value.questions),
-  'Provide questions exactly when the verdict is needs_user.',
-)
 
 /** Native current-root submission intent to retain the frozen plan; no model-chosen reference. */
 export const collaborationRetainedPlanSchema = z.strictObject({
@@ -2361,6 +2287,7 @@ export const collaborationViewSchema = z
         preview: z.string().max(512),
       })
       .optional(),
+    reviewFindings: reviewFindingsSummarySchema.optional(),
   })
   .refine(
     (value) => new TextEncoder().encode(JSON.stringify(value)).byteLength <= COLLABORATION_BYTES,

@@ -12,12 +12,13 @@ import type {
 import {
   COLLABORATION_PLAN_CHUNK_BYTES,
   COLLABORATION_PUBLISHED_PLAN_MAX_BYTES,
+  admitCollaborationReviewInput,
   collaborationInputOutcomeAllowed,
   collaborationInputResultSchema,
   collaborationPlanRetentionInputSchema,
   collaborationPublishPlanInputSchema,
   collaborationPublishPlanInputShape,
-  collaborationReviewInputSchema,
+  collaborationReviewClaudeInputSchema,
   collaborationSourceAnyReadSchema,
   peerRequestToolInputShapeFor,
   sessionTitleInputSchema,
@@ -129,37 +130,6 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                       text: collaborationInputResultReceiptText,
                     },
                   ],
-                }
-              },
-              {
-                alwaysLoad: true,
-                annotations: {
-                  readOnlyHint: true,
-                  destructiveHint: false,
-                  idempotentHint: true,
-                  openWorldHint: false,
-                },
-              },
-            ),
-          ]
-        : []),
-      ...(nativeReview
-        ? [
-            tool(
-              'submit_review',
-              'Submit this root independent review conclusion after its complete natural-language report. needs_user requires up to three questions with optional choices; omit questions for other verdicts. Pact binds the reviewed sources and actor; this does not start another turn.',
-              collaborationReviewInputSchema.shape,
-              async (raw) => {
-                if (isRetired()) throw new Error('This review belongs to a retired root turn.')
-                const parsed = collaborationReviewInputSchema.parse(raw)
-                return {
-                  content: [
-                    {
-                      type: 'text' as const,
-                      text: 'Verdict validated. Include a non-empty natural-language review report in your assistant response before ending this root turn; Pact will bind it after normal completion.',
-                    },
-                  ],
-                  structuredContent: { pactReview: parsed },
                 }
               },
               {
@@ -363,6 +333,38 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
         : []),
     ],
   })
+
+  if (nativeReview) {
+    peerServer.instance.registerTool(
+      'submit_review',
+      {
+        description:
+          'Submit this root independent review conclusion after its complete natural-language report. needs_user requires up to three questions with optional choices; omit questions for other verdicts. Optionally include up to 24 concise prioritized structured findings (omit location for plan/architecture findings; keep total payload well under 64 KiB). Pact binds the reviewed sources and actor; this does not start another turn.',
+        inputSchema: collaborationReviewClaudeInputSchema,
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+        _meta: { 'anthropic/alwaysLoad': true },
+      },
+      async (raw: unknown) => {
+        if (isRetired()) throw new Error('This review belongs to a retired root turn.')
+        const parsed = admitCollaborationReviewInput(raw)
+        if (!parsed.ok) throw new Error(parsed.error)
+        return {
+          content: [
+            {
+              type: 'text' as const,
+              text: 'Verdict validated. Include a non-empty natural-language review report in your assistant response before ending this root turn; Pact will bind it after normal completion.',
+            },
+          ],
+          structuredContent: { pactReview: parsed.data },
+        }
+      },
+    )
+  }
 
   if (nativeRetention) {
     peerServer.instance.registerTool(

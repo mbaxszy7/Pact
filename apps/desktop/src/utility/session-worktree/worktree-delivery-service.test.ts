@@ -917,4 +917,86 @@ describe('WorktreeDeliveryService — admission guards, crash reconciliation, an
     )
     expect(readFileSync(join(f.gitRepo, 'src/app.ts'), 'utf8')).toBe('export const version = 2\n')
   }, 15_000)
+
+  it('advances session_worktrees.lastMainDeliveryAt monotonically across squash merge, undo merge, and crash recovery', async () => {
+    const f = await createDeliveryFixture({ branchName: 'feat/monotonic-delivery-watermark' })
+    const wtPath = f.worktree.canonicalPath
+
+    // 1. First merge sets mergedAt and lastMainDeliveryAt equally.
+    writeFileSync(join(wtPath, 'src/first.ts'), 'export const first = 1\n', 'utf8')
+    unwrapOk(
+      await f.service.commitWorktree({
+        sessionId: f.sessionId,
+        message: 'First commit',
+        expectedWorktreeId: f.worktree.id,
+      }),
+    )
+    unwrapOk(
+      await f.service.squashMergeWorktree({
+        sessionId: f.sessionId,
+        message: 'First squash',
+        expectedWorktreeId: f.worktree.id,
+      }),
+    )
+    const afterFirstMerge = f.db.sessionWorktreeRepository.findById(f.worktree.id)!
+    expect(afterFirstMerge.mergedAt).toBeTruthy()
+    expect(afterFirstMerge.lastMainDeliveryAt).toBe(afterFirstMerge.mergedAt)
+
+    // 2. Second merge advances both mergedAt and lastMainDeliveryAt.
+    await new Promise<void>((r) => setTimeout(r, 15))
+    writeFileSync(join(wtPath, 'src/second.ts'), 'export const second = 2\n', 'utf8')
+    unwrapOk(
+      await f.service.commitWorktree({
+        sessionId: f.sessionId,
+        message: 'Second commit',
+        expectedWorktreeId: f.worktree.id,
+      }),
+    )
+    unwrapOk(
+      await f.service.squashMergeWorktree({
+        sessionId: f.sessionId,
+        message: 'Second squash',
+        expectedWorktreeId: f.worktree.id,
+      }),
+    )
+    const afterSecondMerge = f.db.sessionWorktreeRepository.findById(f.worktree.id)!
+    expect(afterSecondMerge.lastMainDeliveryAt).toBe(afterSecondMerge.mergedAt)
+    expect(afterSecondMerge.lastMainDeliveryAt! > afterFirstMerge.lastMainDeliveryAt!).toBe(true)
+
+    // 3. Undo Merge rewinds mergedAt back to first merge, while lastMainDeliveryAt advances monotonically.
+    await new Promise<void>((r) => setTimeout(r, 15))
+    unwrapOk(
+      await f.service.undoWorktreeMerge({
+        sessionId: f.sessionId,
+        expectedWorktreeId: f.worktree.id,
+      }),
+    )
+    const afterUndo = f.db.sessionWorktreeRepository.findById(f.worktree.id)!
+    expect(afterUndo.mergedAt).toBe(afterFirstMerge.mergedAt)
+    expect(afterUndo.lastMainDeliveryAt).toBeTruthy()
+    expect(afterUndo.lastMainDeliveryAt! > afterSecondMerge.lastMainDeliveryAt!).toBe(true)
+
+    // 4. Crash-recovery reconciliation of a completed pending undo preserves pending.startedAt monotonically.
+    const crashUndoAt = new Date(Date.now() + 60_000).toISOString()
+    const currentMainHead = git(f.gitRepo, ['rev-parse', 'HEAD'])
+    const currentMainGitDir = git(f.gitRepo, ['rev-parse', '--absolute-git-dir'])
+    const currentBaseRef = git(f.gitRepo, ['rev-parse', '--abbrev-ref', 'HEAD'])
+    f.db.sessionWorktreeRepository.setPendingDelivery(f.worktree.id, {
+      operationId: 'recover-undo-op',
+      kind: 'undo',
+      targetRef: `refs/heads/${currentBaseRef}`,
+      baseRef: currentBaseRef,
+      oldOid: '0'.repeat(40),
+      newOid: currentMainHead,
+      mainRoot: f.gitRepo,
+      mainGitDir: currentMainGitDir,
+      worktreeHeadOid: git(wtPath, ['rev-parse', 'HEAD']),
+      previousMerge: null,
+      startedAt: crashUndoAt,
+    })
+    unwrapOk(await f.service.inspectDelivery({ sessionId: f.sessionId }))
+    const afterRecoveredUndo = f.db.sessionWorktreeRepository.findById(f.worktree.id)!
+    expect(afterRecoveredUndo.mergedAt).toBeNull()
+    expect(afterRecoveredUndo.lastMainDeliveryAt).toBe(crashUndoAt)
+  })
 })
