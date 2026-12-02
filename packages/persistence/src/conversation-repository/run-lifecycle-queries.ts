@@ -918,6 +918,12 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           userAuthority,
           admittedAction?.relayWorkRef,
           currentTask,
+          admittedAction?.selectedFindingIds && admittedAction.targetedRepairRef
+            ? {
+                selectedFindingIds: admittedAction.selectedFindingIds,
+                targetedRepairRef: admittedAction.targetedRepairRef,
+              }
+            : undefined,
         )
       if (admittedAction?.relayWorkRef && approvedRelayScope) {
         for (const source of approvedRelayScope.sources)

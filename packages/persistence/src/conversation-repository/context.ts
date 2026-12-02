@@ -1056,6 +1056,10 @@ export interface ConversationRepositoryHost {
     userAuthority?: CollaborationTurnAuthorization['userAuthority'],
     relayWorkRef?: CollaborationDocument,
     previousTask?: CollaborationTask,
+    targetedRepair?: {
+      selectedFindingIds: string[]
+      targetedRepairRef: CollaborationDocument
+    },
   ): void
   sealInputBatchSources(batchId: string, runId: string): void
   latestSteerGrant(runId: string): typeof conversationQueueOperations.$inferSelect | undefined
@@ -1340,6 +1344,7 @@ export interface ConversationRepositoryHost {
                   | undefined
                 askCheckpoint?:
                   | {
+                      runId?: string | undefined
                       stage:
                         | 'code_review'
                         | 'collaborate'
@@ -1661,6 +1666,7 @@ export interface ConversationRepositoryHost {
         decisionId: string | null
         rootReceiptId: string
         basisJson: string
+        selectedFindingIdsJson: string | null
         state: 'available' | 'bound' | 'cancelled' | 'not_sent' | 'settled' | 'unknown'
         boundRunId: string | null
         budgetReservationId: string | null
@@ -1703,6 +1709,8 @@ export interface ConversationRepositoryHost {
     | {
         userAuthority: NonNullable<CollaborationTurnAuthorization['userAuthority']>
         relayWorkRef?: CollaborationDocument
+        selectedFindingIds?: string[]
+        targetedRepairRef?: CollaborationDocument
       }
     | undefined
   settleCollaborationAction(run: AgentRun): void

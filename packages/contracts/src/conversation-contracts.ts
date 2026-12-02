@@ -1811,6 +1811,14 @@ export type ProjectFileReadInput = z.infer<typeof projectFileReadInputSchema>
 export const projectFileSchema = z.strictObject({
   sessionId: z.string().uuid(),
   relativePath: z.string().min(1),
+  anchorPath: z
+    .string()
+    .min(1)
+    .max(4096)
+    .refine((path) => !path.includes('\\'), {
+      message: 'File comment paths must use project-relative forward slashes.',
+    })
+    .optional(),
   absolutePath: z.string().min(1),
   isExternal: z.boolean().optional(),
   content: z.string(),

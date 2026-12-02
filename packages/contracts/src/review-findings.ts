@@ -11,6 +11,9 @@ export const MAX_REVIEW_FINDING_BODY_BYTES = 6 * 1024
 export const MAX_REVIEW_FINDING_RECOMMENDATION_CHARS = 1200
 export const MAX_REVIEW_FINDING_RECOMMENDATION_BYTES = 3600
 export const MAX_REVIEW_FINDING_FILE_PATH_CHARS = 1024
+export const TARGETED_REPAIR_DOC_BYTES = 32 * 1024
+export const TARGETED_REPAIR_PROTOCOL = 'targeted-review-repair-v1' as const
+export const TARGETED_REPAIR_PROMPT_BYTES = 1024
 
 const utf8Encoder = new TextEncoder()
 const utf8Bytes = (value: string): number => utf8Encoder.encode(value).byteLength
@@ -27,6 +30,12 @@ const SEVERITY_RANK: Record<ReviewFindingSeverity, number> = {
 }
 
 const FINDING_ID_PATTERN = /^f(?:[1-9]|1[0-9]|2[0-4])$/u
+export const reviewFindingIdSchema = z.string().regex(FINDING_ID_PATTERN)
+export const selectedReviewFindingIdsSchema = z
+  .array(reviewFindingIdSchema)
+  .min(1)
+  .max(MAX_REVIEW_FINDINGS)
+  .refine((ids) => new Set(ids).size === ids.length, 'Selected finding IDs must be unique.')
 const CONTROL_CHAR_PATTERN = /\p{Cc}/u
 const WINDOWS_DRIVE_PATTERN = /^[a-zA-Z]:/u
 const FILE_URI_SCHEME_PATTERN = /^file:/iu
@@ -233,6 +242,17 @@ export const reviewFindingsSummarySchema = z.strictObject({
   droppedCount: z.number().int().nonnegative().max(MAX_REVIEW_FINDINGS_SCAN),
 })
 export type ReviewFindingsSummary = z.infer<typeof reviewFindingsSummarySchema>
+
+/** Frozen host document recording the exact selected/unselected scope of a targeted repair turn. */
+export const targetedReviewRepairDocumentSchema = z.strictObject({
+  version: z.literal(TARGETED_REPAIR_PROTOCOL),
+  reviewRunId: z.string().uuid(),
+  reviewStage: z.enum(['plan_review', 'code_review']),
+  selectedFindingIds: selectedReviewFindingIdsSchema,
+  unselectedFindingIds: z.array(reviewFindingIdSchema).max(MAX_REVIEW_FINDINGS),
+  selectedFindings: z.array(settledReviewFindingSchema).min(1).max(MAX_REVIEW_FINDINGS),
+})
+export type TargetedReviewRepairDocument = z.infer<typeof targetedReviewRepairDocumentSchema>
 
 /**
  * Pure declarative Gemini/Codex-compatible wire schema for structured findings.

@@ -10,6 +10,7 @@ import {
   frozenExecutionEnvelopeSchema,
   frozenExecutionInputSchema,
   PLAN_REVISION_GUIDANCE_BYTES,
+  TARGETED_REPAIR_DOC_BYTES,
   reexecutionDispatchGuardSchema,
   runEffectiveExecutionSettingsSchema,
   runRequestedExecutionSettingsSchema,
@@ -41,6 +42,7 @@ import {
   workflowTurns,
 } from '../schema/index.js'
 import { assertSessionAvailable } from '../workspace-archive-repository.js'
+import { assertTargetedReceiptMatchesAuthorization } from './collaboration-action-queries.js'
 import { activeRunStatuses, BODY_PART_UNITS, RunOperationConflictError } from './types.js'
 
 /** Optional eligibility capture. Overflow closes recovery only; the original Send remains intact. */
@@ -554,12 +556,14 @@ export function beginConfirmedUnsentReexecution(
       })
       .run()
     if (auth && next) {
-      for (const field of ['relayWorkRef', 'sourceManifestRef'] as const) {
+      for (const field of ['relayWorkRef', 'sourceManifestRef', 'targetedRepairRef'] as const) {
         const document = auth[field]
         if (!document) continue
         const owner = repo.collaborationDocumentRow(run.sessionId, document)
         if (owner.sourceRunId !== run.id) continue
-        if (document.bytes > PLAN_REVISION_GUIDANCE_BYTES)
+        const maxBytes =
+          field === 'targetedRepairRef' ? TARGETED_REPAIR_DOC_BYTES : PLAN_REVISION_GUIDANCE_BYTES
+        if (document.bytes > maxBytes)
           throw new RunOperationConflictError(
             'The exact frozen host instruction exceeds its metadata bound.',
           )
@@ -609,6 +613,7 @@ export function beginConfirmedUnsentReexecution(
           receipt.rootReceiptId !== auth.userAuthority.rootReceiptId
         )
           throw new RunOperationConflictError('The original concrete action cannot be rebound.')
+        assertTargetedReceiptMatchesAuthorization(receipt, auth, run.sessionId)
         const budgetReservationId = receipt.budgetReservationId
           ? scheduling.reacquireUnsentExtraTurnBudget(
               repo.database,

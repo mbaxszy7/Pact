@@ -272,6 +272,7 @@ export function serializeAgentPromptEnvelope(
           envelope.requiredInputScopeRef,
           envelope.collaboration?.taskDocument,
           envelope.collaborationAuthorization?.planRevisionContextRef,
+          envelope.collaborationAuthorization?.targetedRepairRef,
           envelope.collaboration?.planReference?.document,
           ...(envelope.handoffSourceRefs ?? []),
           ...Object.values(envelope.collaborationBasis ?? {}).map((entry) => entry.document),

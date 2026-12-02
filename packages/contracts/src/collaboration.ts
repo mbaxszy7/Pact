@@ -11,6 +11,7 @@ import {
   collaborationQuestionsSchema,
   collaborationReviewVerdictSchema,
   reviewFindingsSummarySchema,
+  selectedReviewFindingIdsSchema,
   type CollaborationReviewVerdict,
 } from './review-findings.js'
 import { schedulingHandoffSchema } from './scheduling.js'
@@ -512,6 +513,7 @@ export const collaborationReplyIntentBasisSchema = z
     /** Settled task state frozen before the Ask's pending input; restored when it finishes. */
     askCheckpoint: z
       .strictObject({
+        runId: z.string().uuid().optional(),
         stage: collaborationStageSchema,
         actor: agent,
         status: z.enum(['waiting', 'questions', 'ready', 'failed']),
@@ -660,6 +662,8 @@ export const collaborationTurnAuthorizationSchema = z.strictObject({
   historicalInputKind: z.literal('ask_only').optional(),
   sourceManifestRef: collaborationDocumentSchema.optional(),
   relayWorkRef: collaborationDocumentSchema.optional(),
+  selectedFindingIds: selectedReviewFindingIdsSchema.optional(),
+  targetedRepairRef: collaborationDocumentSchema.optional(),
   /** A host-verified user receipt; inherited workflow stage is never write authority. */
   userAuthority: z
     .strictObject({
@@ -935,13 +939,19 @@ export const collaborationActionSchema = z.enum([
   'recover_plan',
 ])
 export type CollaborationAction = z.infer<typeof collaborationActionSchema>
-export const collaborationActionInputSchema = z.strictObject({
-  sessionId: z.string().uuid(),
-  taskId: z.string().uuid(),
-  revision: z.number().int().nonnegative(),
-  action: collaborationActionSchema,
-  clientMessageId: z.string().uuid(),
-})
+export const collaborationActionInputSchema = z
+  .strictObject({
+    sessionId: z.string().uuid(),
+    taskId: z.string().uuid(),
+    revision: z.number().int().nonnegative(),
+    action: collaborationActionSchema,
+    clientMessageId: z.string().uuid(),
+    selectedFindingIds: selectedReviewFindingIdsSchema.optional(),
+  })
+  .refine(
+    (value) => value.selectedFindingIds === undefined || value.action === 'fix',
+    'selectedFindingIds is only permitted when action is "fix".',
+  )
 export type CollaborationActionInput = z.infer<typeof collaborationActionInputSchema>
 
 export const collaborationActionBasisSchema = z.strictObject({
@@ -1390,6 +1400,7 @@ export function collaborationStageLabel(stage: CollaborationStage, kind?: PactSk
 export function collaborationActionPrompt(
   task: Pick<CollaborationTask, 'stage' | 'kind' | 'planVersion' | 'review'>,
   action?: CollaborationAction,
+  selectedFindingIds?: readonly string[],
 ): string {
   if (task.stage === 'plan_review')
     return task.planVersion > 0 ? `Review Plan v${task.planVersion}.` : 'Review the current plan.'
@@ -1401,6 +1412,22 @@ export function collaborationActionPrompt(
     return task.planVersion > 0 ? `Implement Plan v${task.planVersion}.` : 'Implement the task.'
   if (task.stage === 'code_review') return 'Review the latest code changes.'
   if (task.stage === 'collaborate') {
+    if (
+      (action === 'fix' || action === 'retry') &&
+      selectedFindingIds &&
+      selectedFindingIds.length > 0
+    ) {
+      const normalizedIds = selectedReviewFindingIdsSchema.parse(selectedFindingIds)
+      const count = normalizedIds.length
+      const noun = count === 1 ? 'finding' : 'findings'
+      const ids = normalizedIds.join(', ')
+      if (task.review?.stage === 'plan_review') {
+        return task.planVersion > 0
+          ? `Update Plan v${task.planVersion} for ${count} selected review ${noun} (${ids}).`
+          : `Update the plan for ${count} selected review ${noun} (${ids}).`
+      }
+      return `Fix ${count} selected review ${noun} (${ids}).`
+    }
     if (action === 'fix')
       return task.review?.stage === 'plan_review' && task.planVersion > 0
         ? `Update Plan v${task.planVersion} based on the review.`
@@ -1755,8 +1782,18 @@ export function advanceCollaboration(
     next.automation = 'active'
     next.pauseReason = undefined
   } else if (action === 'fix') {
+    if (!open || task.status === 'failed')
+      throw new CollaborationTransitionError(
+        { kind: 'unavailable_action' },
+        'Fix is only available after a review requests changes in open collaboration.',
+      )
     const latestReview = next.review?.runId === next.runId ? next.review : undefined
-    if (!latestReview || latestReview.verdict !== 'changes_requested')
+    if (
+      !latestReview ||
+      (latestReview.stage !== 'code_review' && latestReview.stage !== 'plan_review') ||
+      latestReview.verdict !== 'changes_requested' ||
+      !decision.availableActions.includes('fix')
+    )
       throw new CollaborationTransitionError(
         { kind: 'review_not_current' },
         'There is no review requesting changes.',

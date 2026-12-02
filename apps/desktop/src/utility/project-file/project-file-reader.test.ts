@@ -5,7 +5,13 @@ import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { projectFileSchema, type AnchoredComment, type FileCommentAnchor } from '@pact/contracts'
+import {
+  buildFileLineRangeCommentAnchor,
+  MAX_COMMENT_QUOTE_LENGTH,
+  projectFileSchema,
+  type AnchoredComment,
+  type FileCommentAnchor,
+} from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 
 import { runDirectoryWorker } from '../workspace-changes/directory-worker.test-support.js'
@@ -296,13 +302,37 @@ describe('Session-bound local file preview', () => {
   })
 
   it.skipIf(process.platform === 'win32')(
-    'reads a POSIX backslash file name through the anchored worker',
+    'reads a POSIX backslash file name through the anchored worker without letting anchor building bind it to a same-content nested file',
     async () => {
       await fs.writeFile(join(project, 'a\\b.md'), text)
-      expect(await reader.read({ sessionId, path: 'a\\b.md' })).toMatchObject({
+      await fs.mkdir(join(project, 'a'), { recursive: true })
+      await fs.writeFile(join(project, 'a', 'b.md'), text)
+
+      const backslashRead = await reader.read({ sessionId, path: 'a\\b.md' })
+      expect(backslashRead).toMatchObject({
         ok: true,
         value: { relativePath: 'a\\b.md', content: text },
       })
+      if (!backslashRead.ok) return
+      expect(backslashRead.value.anchorPath).toBeUndefined()
+      expect(buildFileLineRangeCommentAnchor(backslashRead.value, 1, 2)).toMatchObject({
+        ok: false,
+        reason: 'invalid_path',
+      })
+
+      const nestedRead = await reader.read({ sessionId, path: 'a/b.md' })
+      expect(nestedRead).toMatchObject({
+        ok: true,
+        value: { relativePath: 'a/b.md', anchorPath: 'a/b.md', content: text },
+      })
+      if (!nestedRead.ok) return
+      const nestedAnchor = buildFileLineRangeCommentAnchor(nestedRead.value, 1, 2)
+      expect(nestedAnchor.ok).toBe(true)
+      if (!nestedAnchor.ok) return
+      expect(nestedAnchor.anchor.path).toBe('a/b.md')
+      await expect(
+        reader.validateCommentAnchor(sessionId, nestedAnchor.anchor),
+      ).resolves.toBeUndefined()
     },
   )
 
@@ -539,4 +569,89 @@ describe('Session-bound local file preview', () => {
     expect(JSON.stringify(result)).not.toContain('external marker')
     expect(await fs.readFile(evidence, 'utf8')).toContain('swapped')
   })
+
+  it('mutually validates buildFileLineRangeCommentAnchor outputs (empty lines, CRLF, and >20k truncation) through validateCommentAnchor', async () => {
+    const sample = `first line\r\n\r\nthird line\r\n${'z'.repeat(MAX_COMMENT_QUOTE_LENGTH + 500)}\r\n`
+    await fs.writeFile(join(project, 'anchor-mutual.ts'), sample, 'utf8')
+    const loaded = await reader.read({ sessionId, path: 'anchor-mutual.ts' })
+    expect(loaded.ok).toBe(true)
+    if (!loaded.ok) return
+
+    const cases: Array<[number, number | undefined]> = [
+      [1, 1],
+      [2, 2], // middle empty line
+      [5, 5], // trailing empty line
+      [4, 4], // > 20,000-char line
+      [1, 5], // full file exceeding 20,000 chars
+    ]
+    for (const [startLine, endLine] of cases) {
+      const built = buildFileLineRangeCommentAnchor(loaded.value, startLine, endLine)
+      expect(built.ok).toBe(true)
+      if (!built.ok) continue
+      // oxlint-disable-next-line eslint/no-await-in-loop -- ProjectFileReader enforces single-flight read validation.
+      await expect(reader.validateCommentAnchor(sessionId, built.anchor)).resolves.toBeUndefined()
+    }
+  })
+
+  it.skipIf(process.platform === 'win32')(
+    'validates and resolves a POSIX file named file:notes.ts without misparsing anchorPath as a file URL',
+    async () => {
+      await fs.writeFile(join(project, 'file:notes.ts'), text, 'utf8')
+      const loaded = await reader.read({ sessionId, path: './file:notes.ts' })
+      expect(loaded.ok).toBe(true)
+      if (!loaded.ok) return
+      expect(loaded.value.relativePath).toBe('file:notes.ts')
+      expect(loaded.value.anchorPath).toBe('file:notes.ts')
+
+      const built = buildFileLineRangeCommentAnchor(loaded.value, 1, 2)
+      expect(built.ok).toBe(true)
+      if (!built.ok) return
+      expect(built.anchor.path).toBe('file:notes.ts')
+      await expect(reader.validateCommentAnchor(sessionId, built.anchor)).resolves.toBeUndefined()
+
+      const now = new Date().toISOString()
+      expect(
+        await reader.resolveCommentSource(sessionId, {
+          id: randomUUID(),
+          sessionId,
+          anchor: built.anchor,
+          body: 'Check colon filename',
+          status: 'draft',
+          position: 0,
+          createdAt: now,
+          updatedAt: now,
+        }),
+      ).toMatchObject({ ok: true, value: { status: 'resolved', anchor: built.anchor } })
+
+      // Reopening the saved anchor path through ordinary read() must resolve the same project file.
+      expect(await reader.read({ sessionId, path: built.anchor.path })).toMatchObject({
+        ok: true,
+        value: {
+          relativePath: 'file:notes.ts',
+          anchorPath: 'file:notes.ts',
+          contentHash: loaded.value.contentHash,
+        },
+      })
+
+      // Absolute paths and file:// URLs must be rejected by Comment validation BEFORE directoryOperation runs.
+      const spyOp = vi.fn<typeof runDirectoryWorker>(runDirectoryWorker)
+      const spyReader = new ProjectFileReader(
+        database.sessionRepository,
+        database.projectCatalogRepository,
+        spyOp,
+      )
+      for (const badPath of [
+        join(project, 'file:notes.ts'),
+        external,
+        pathToFileURL(external).href,
+        pathToFileURL(join(project, 'file:notes.ts')).href,
+      ]) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- ProjectFileReader enforces single-flight read validation.
+        await expect(
+          spyReader.validateCommentAnchor(sessionId, { ...built.anchor, path: badPath }),
+        ).rejects.toThrow('File Comments must refer to a file inside this Project.')
+      }
+      expect(spyOp).not.toHaveBeenCalled()
+    },
+  )
 })

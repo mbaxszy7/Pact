@@ -201,6 +201,7 @@ export class CollaborationAndHandoffCoordinator {
       revision: input.revision,
       action: input.action,
       clientMessageId: input.clientMessageId,
+      ...(input.selectedFindingIds ? { selectedFindingIds: input.selectedFindingIds } : {}),
     })
     const existing = this.core.collaborationActions.get(input.sessionId)
     if (existing) {
@@ -241,6 +242,7 @@ export class CollaborationAndHandoffCoordinator {
     collaborationActionReceiptId?: string,
     schedulingHandoff?: SchedulingHandoff,
     action?: CollaborationActionInput['action'],
+    selectedFindingIds?: readonly string[],
   ): Promise<RpcResult<ConversationPatch>> {
     const options: SendOptions = {
       preserveDraftComments: true,
@@ -258,7 +260,7 @@ export class CollaborationAndHandoffCoordinator {
       if (drafts.scope !== 'drafts') {
         return this.core.sendFailure(new Error('Comment drafts are unavailable.'))
       }
-      const content = `@${next.actor} ${collaborationActionPrompt(next, action)}`
+      const content = `@${next.actor} ${collaborationActionPrompt(next, action, selectedFindingIds)}`
       return await this.core.sendAndSteer.enqueueSend(
         {
           sessionId: task.sessionId,
@@ -515,7 +517,6 @@ export class CollaborationAndHandoffCoordinator {
       if (task.status === 'complete') {
         throw new RunOperationConflictError('This collaboration is already complete.')
       }
-      this.core.conversations.discardUnansweredRelaySchedulingDecision(input.sessionId, false)
       if (this.core.conversations.receivedCollaborationInput(input.sessionId)) {
         throw new RunOperationConflictError(
           'Your queued message will be answered before collaboration continues.',
@@ -530,6 +531,8 @@ export class CollaborationAndHandoffCoordinator {
         ) {
           throw new RunOperationConflictError('There is no paused native plan source to restore.')
         }
+        this.core.conversations.assertRelayDecisionResolved(input.sessionId, undefined, true)
+        this.core.conversations.discardUnansweredRelaySchedulingDecision(input.sessionId, false)
         const settled = this.core.conversations.reconcileCompletedCollaboration(task.runId)
         if (settled) this.core.publish(settled)
         if (!this.core.conversations.workflowPlanSettled(task.runId)) {
@@ -595,6 +598,7 @@ export class CollaborationAndHandoffCoordinator {
           prepared.receipt.id,
           prepared.handoff,
           input.action,
+          prepared.selectedFindingIds,
         )
         this.core.scheduling.releaseDecisionHandoff(consultation)
         return await dispatched
