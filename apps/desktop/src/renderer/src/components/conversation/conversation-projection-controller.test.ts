@@ -1,0 +1,1536 @@
+import { describe, expect, it, vi } from 'vitest'
+
+import type {
+  AgentRun,
+  ConversationGetInput,
+  ConversationPage,
+  ConversationPatch,
+  RpcResult,
+} from '@pact/contracts'
+
+import { uploadLargeConversationInput } from './conversation-draft-helpers'
+import {
+  ConversationProjectionController,
+  type ConversationReadTransport,
+} from './conversation-projection-controller'
+
+const timestamp = new Date().toISOString()
+
+function createSession(sessionId: string) {
+  return {
+    id: sessionId,
+    title: 'Session',
+    titleSource: 'local' as const,
+    status: 'idle' as const,
+    activity: { state: 'idle' as const },
+    hasUnread: false,
+    updatedAt: timestamp,
+  }
+}
+
+function createRun(
+  sessionId: string,
+  runId: string,
+  userMessageId: string,
+  status: AgentRun['status'],
+): AgentRun {
+  return {
+    id: runId,
+    sessionId,
+    userMessageId,
+    agentId: 'codex',
+    status,
+    attemptCount: 1,
+    settingsRevision: 1,
+    model: null,
+    effort: null,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  }
+}
+
+function createMessagePage(
+  sessionId: string,
+  incarnation: string,
+  sequence: number,
+  options?: {
+    messages?: Extract<ConversationPage, { scope: 'messages' }>['messages']
+    runs?: AgentRun[]
+    latestRun?: AgentRun
+  },
+): Extract<ConversationPage, { scope: 'messages' }> {
+  return {
+    scope: 'messages',
+    sessionId,
+    observation: { incarnation, sequence },
+    header: {
+      session: createSession(sessionId),
+      commentsRevision: 0,
+      ...(options?.latestRun ? { latestRun: options.latestRun } : {}),
+    },
+    messages: options?.messages ?? [],
+    runs: options?.runs ?? [],
+    hasOlder: false,
+    hasNewer: false,
+  }
+}
+
+function createHarness() {
+  const listeners = new Set<(patch: ConversationPatch) => void>()
+  const getConversation = vi.fn<ConversationReadTransport['getConversation']>()
+  const setConversationInterest = vi
+    .fn<ConversationReadTransport['setConversationInterest']>()
+    .mockResolvedValue({ ok: true, value: { ready: true } })
+  const transport: ConversationReadTransport = {
+    getConversation,
+    setConversationInterest,
+    onConversationChanged: (listener) => {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+  }
+  const onNotice = vi.fn<(message: string) => void>()
+  const onErrorNotice = vi.fn<(message: string) => void>()
+  const emit = (patch: ConversationPatch): void => {
+    for (const listener of listeners) listener(patch)
+  }
+  return { transport, getConversation, setConversationInterest, onNotice, onErrorNotice, emit }
+}
+
+describe('ConversationProjectionController (pure TS state machine)', () => {
+  it('replays early patches received during initial read and flags gap recovery on buffer overflow', async () => {
+    const h = createHarness()
+    const sessionId = crypto.randomUUID()
+    const incarnation = crypto.randomUUID()
+    const msgId = crypto.randomUUID()
+    const deferred = Promise.withResolvers<RpcResult<ConversationPage>>()
+
+    h.getConversation.mockImplementation(async (input: ConversationGetInput) => {
+      if (input.scope === 'messages') return deferred.promise
+      return {
+        ok: true,
+        value: {
+          scope: 'drafts',
+          sessionId,
+          observation: { incarnation, sequence: 1 },
+          commentsRevision: 0,
+          comments: [],
+          hasMore: false,
+        },
+      }
+    })
+
+    const controller = new ConversationProjectionController({
+      sessionId,
+      visible: true,
+      projectionActive: true,
+      disableAutoInterest: false,
+      onNotice: h.onNotice,
+      onErrorNotice: h.onErrorNotice,
+      transport: h.transport,
+    })
+    controller.startListening()
+
+    const loading = controller.loadInitial()
+    await vi.waitFor(() => expect(h.getConversation).toHaveBeenCalledTimes(1))
+
+    // Patch seq=2 arrives BEFORE initial page seq=1 resolves.
+    h.emit({
+      version: 'conversation-patch-v1',
+      sessionId,
+      observation: { incarnation, sequence: 2 },
+      session: createSession(sessionId),
+      messages: [
+        {
+          mode: 'replace',
+          text: 'Early patch final body',
+          hasActivities: false,
+          hasComments: false,
+          message: {
+            id: msgId,
+            sessionId,
+            role: 'assistant',
+            agentId: 'codex',
+            contentRevision: 0,
+            state: 'complete',
+            sequence: 1,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          },
+        },
+      ],
+      runs: [],
+      activities: [],
+      activityStates: [],
+    })
+
+    deferred.resolve({ ok: true, value: createMessagePage(sessionId, incarnation, 1) })
+    await loading
+
+    expect(controller.getSnapshot().window?.view.messages[0]?.content).toBe(
+      'Early patch final body',
+    )
+    expect(controller.getSnapshot().gapRecoveryPending).toBe(false)
+    controller.dispose()
+  })
+
+  it('applies authoritative Run headers immediately on sequence gap while marking bodies for resync', async () => {
+    const h = createHarness()
+    const sessionId = crypto.randomUUID()
+    const incarnation = crypto.randomUUID()
+    const userMsgId = crypto.randomUUID()
+    const assistantMsgId = crypto.randomUUID()
+    const runId = crypto.randomUUID()
+    const runningRun = createRun(sessionId, runId, userMsgId, 'running')
+    const completedRun = createRun(sessionId, runId, userMsgId, 'completed')
+
+    h.getConversation.mockImplementation(async (input: ConversationGetInput) => {
+      if (input.scope === 'messages') {
+        return {
+          ok: true,
+          value: createMessagePage(sessionId, incarnation, 1, {
+            latestRun: runningRun,
+            runs: [runningRun],
+            messages: [
+              {
+                kind: 'complete',
+                message: {
+                  id: assistantMsgId,
+                  sessionId,
+                  runId,
+                  role: 'assistant',
+                  agentId: 'codex',
+                  content: 'Partial stream',
+                  contentRevision: 0,
+                  state: 'streaming',
+                  sequence: 1,
+                  createdAt: timestamp,
+                  updatedAt: timestamp,
+                },
+                hasActivities: false,
+                hasComments: false,
+              },
+            ],
+          }),
+        }
+      }
+      if (input.scope === 'activities') {
+        return {
+          ok: true,
+          value: {
+            scope: 'activities',
+            sessionId,
+            runId,
+            observation: { incarnation, sequence: 1 },
+            activities: [],
+            truncated: false,
+          },
+        }
+      }
+      return {
+        ok: true,
+        value: {
+          scope: 'drafts',
+          sessionId,
+          observation: { incarnation, sequence: 1 },
+          commentsRevision: 0,
+          comments: [],
+          hasMore: false,
+        },
+      }
+    })
+
+    const controller = new ConversationProjectionController({
+      sessionId,
+      visible: true,
+      projectionActive: true,
+      disableAutoInterest: false,
+      onNotice: h.onNotice,
+      onErrorNotice: h.onErrorNotice,
+      transport: h.transport,
+    })
+    controller.startListening()
+    await controller.loadInitial()
+    expect(controller.getSnapshot().window?.view.runs[0]?.status).toBe('running')
+
+    // Sequence gap (1 -> 5): Run completed header MUST apply immediately instead of staying stuck in Working.
+    h.emit({
+      version: 'conversation-patch-v1',
+      sessionId,
+      observation: { incarnation, sequence: 5 },
+      session: createSession(sessionId),
+      latestRunId: runId,
+      runs: [completedRun],
+      messages: [
+        {
+          mode: 'append',
+          previousRevision: 0,
+          text: ' missed chunk',
+          hasActivities: false,
+          hasComments: false,
+          message: {
+            id: assistantMsgId,
+            sessionId,
+            runId,
+            role: 'assistant',
+            agentId: 'codex',
+            contentRevision: 2,
+            state: 'complete',
+            sequence: 1,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          },
+        },
+      ],
+      activities: [],
+      activityStates: [],
+    })
+
+    const snap = controller.getSnapshot()
+    expect(snap.window?.view.runs.find((r) => r.id === runId)?.status).toBe('completed')
+    expect(snap.window?.bodyResyncObservation).toBe(5)
+    expect(snap.window?.messageMeta[assistantMsgId]?.bodyResync).toBe(true)
+    expect(snap.window?.view.messages[0]?.content).toBe('Partial stream')
+    expect(snap.gapRecoveryPending).toBe(true)
+    expect(snap.historyResyncToken).toBe(1)
+    controller.dispose()
+  })
+
+  it('distinguishes ordinary reading anchor fallback from historicalSource Comment jump and enforces 3-attempt CONFLICT cap', async () => {
+    const h = createHarness()
+    const sessionId = crypto.randomUUID()
+    const incarnation = crypto.randomUUID()
+    const msgId = crypto.randomUUID()
+    const missingCommentTarget = crypto.randomUUID()
+
+    let mode: 'initial' | 'missing_ordinary' | 'missing_comment' | 'conflict_loop' = 'initial'
+    const messageCalls: Extract<ConversationGetInput, { scope: 'messages' }>[] = []
+
+    h.getConversation.mockImplementation(async (input: ConversationGetInput) => {
+      if (input.scope === 'drafts') {
+        return {
+          ok: true,
+          value: {
+            scope: 'drafts',
+            sessionId,
+            observation: { incarnation, sequence: 1 },
+            commentsRevision: 0,
+            comments: [],
+            hasMore: false,
+          },
+        }
+      }
+      if (input.scope !== 'messages') {
+        return { ok: false, error: { code: 'VALIDATION', message: 'Unused' } }
+      }
+      messageCalls.push(input)
+      if (mode === 'initial') {
+        return {
+          ok: true,
+          value: createMessagePage(sessionId, incarnation, 1, {
+            messages: [
+              {
+                kind: 'complete',
+                message: {
+                  id: msgId,
+                  sessionId,
+                  role: 'user',
+                  content: 'Anchor',
+                  contentRevision: 0,
+                  state: 'complete',
+                  sequence: 1,
+                  createdAt: timestamp,
+                  updatedAt: timestamp,
+                },
+                hasActivities: false,
+                hasComments: false,
+              },
+            ],
+          }),
+        }
+      }
+      if (mode === 'missing_comment') {
+        return { ok: false, error: { code: 'VALIDATION', message: 'Comment source unavailable' } }
+      }
+      if (mode === 'missing_ordinary') {
+        if (input.aroundMessageId) {
+          return { ok: false, error: { code: 'VALIDATION', message: 'Anchor removed' } }
+        }
+        return { ok: true, value: createMessagePage(sessionId, incarnation, 2) }
+      }
+      // conflict_loop: every unfenced around page still carries a concurrent resync trigger.
+      if (input.incarnation) {
+        return { ok: false, error: { code: 'CONFLICT', message: 'Incarnation changed' } }
+      }
+      h.emit({
+        version: 'conversation-patch-v1',
+        sessionId,
+        observation: { incarnation, sequence: 10 + messageCalls.length },
+        session: createSession(sessionId),
+        messages: [],
+        runs: [],
+        activities: [],
+        activityStates: [],
+        resync: { messages: true, drafts: false, activityRunIds: [] },
+      })
+      return { ok: true, value: createMessagePage(sessionId, incarnation, 3) }
+    })
+
+    const controller = new ConversationProjectionController({
+      sessionId,
+      visible: true,
+      projectionActive: true,
+      disableAutoInterest: false,
+      onNotice: h.onNotice,
+      onErrorNotice: h.onErrorNotice,
+      transport: h.transport,
+    })
+    controller.startListening()
+    await controller.loadInitial()
+
+    // 1) Comment jump (historicalSource = true) MUST NOT silently fall back to latest.
+    mode = 'missing_comment'
+    messageCalls.length = 0
+    await controller.ensureMessage(missingCommentTarget)
+    expect(messageCalls).toHaveLength(1)
+    expect(messageCalls[0]?.aroundMessageId).toBe(missingCommentTarget)
+    expect(messageCalls[0]?.includeHistoricalSource).toBe(true)
+    expect(controller.getSnapshot().pageError).toBe('Comment source unavailable')
+    expect(controller.getSnapshot().readingPositionLost).toBe(false)
+
+    // 2) Ordinary reading recovery (historicalSource = false) falls back once to latest.
+    mode = 'missing_ordinary'
+    messageCalls.length = 0
+    await controller.loadHistory('around', missingCommentTarget, false)
+    expect(messageCalls.map((call) => call.aroundMessageId)).toEqual([
+      missingCommentTarget,
+      undefined,
+    ])
+    expect(controller.getSnapshot().readingPositionLost).toBe(true)
+    expect(controller.getSnapshot().pageError).toBeUndefined()
+
+    // 3) Continuous invalidation under CONFLICT terminates after exactly 3 attempts.
+    mode = 'conflict_loop'
+    messageCalls.length = 0
+    await controller.loadHistory('latest')
+    // Each of the 3 attempts issues 1 fenced (CONFLICT) + 1 unfenced recovery read = 6 calls max.
+    expect(messageCalls).toHaveLength(6)
+    expect(controller.getSnapshot().pageError).toBe('Conversation is changing. Try again.')
+    controller.dispose()
+  })
+
+  it('passes explicit sessionId to ensureSessionInterest before reading and resets cleanly on session switch', async () => {
+    const h = createHarness()
+    const mainId = crypto.randomUUID()
+    const sideChatId = crypto.randomUUID()
+    const incarnation = crypto.randomUUID()
+    const interestCalls: string[] = []
+    const callOrder: string[] = []
+
+    const ensureSessionInterest = vi.fn<(id: string) => Promise<boolean>>(async (id) => {
+      interestCalls.push(id)
+      callOrder.push(`interest:${id}`)
+      return true
+    })
+    h.getConversation.mockImplementation(async (input: ConversationGetInput) => {
+      if (input.scope === 'messages') {
+        callOrder.push(`read:${input.sessionId}`)
+        return { ok: true, value: createMessagePage(input.sessionId, incarnation, 1) }
+      }
+      return {
+        ok: true,
+        value: {
+          scope: 'drafts',
+          sessionId: input.sessionId,
+          observation: { incarnation, sequence: 1 },
+          commentsRevision: 0,
+          comments: [],
+          hasMore: false,
+        },
+      }
+    })
+
+    const controller = new ConversationProjectionController({
+      sessionId: mainId,
+      visible: true,
+      projectionActive: true,
+      disableAutoInterest: true,
+      ensureSessionInterest,
+      onNotice: h.onNotice,
+      onErrorNotice: h.onErrorNotice,
+      transport: h.transport,
+    })
+    controller.startListening()
+    await controller.loadInitial()
+
+    controller.selectSession(sideChatId)
+    expect(controller.getSnapshot().window).toBeUndefined()
+    await controller.loadInitial()
+
+    expect(interestCalls).toEqual([mainId, sideChatId])
+    expect(callOrder).toEqual([
+      `interest:${mainId}`,
+      `read:${mainId}`,
+      `interest:${sideChatId}`,
+      `read:${sideChatId}`,
+    ])
+    expect(h.setConversationInterest).not.toHaveBeenCalled()
+    controller.dispose()
+  })
+
+  it('rejects a stale incarnation A initial page after CONFLICT recovery installs incarnation B', async () => {
+    const h = createHarness()
+    const sessionId = crypto.randomUUID()
+    const incA = crypto.randomUUID()
+    const incB = crypto.randomUUID()
+    const msgA = crypto.randomUUID()
+    const msgB = crypto.randomUUID()
+    const onWindowCommitted = vi.fn<() => void>()
+
+    let phase: 'boot' | 'stale_refresh' | 'conflict_recovery' = 'boot'
+    const staleDeferred = Promise.withResolvers<RpcResult<ConversationPage>>()
+
+    h.getConversation.mockImplementation(async (input: ConversationGetInput) => {
+      if (input.scope === 'drafts') {
+        return {
+          ok: true,
+          value: {
+            scope: 'drafts',
+            sessionId,
+            observation: { incarnation: phase === 'conflict_recovery' ? incB : incA, sequence: 1 },
+            commentsRevision: 0,
+            comments: [],
+            hasMore: false,
+          },
+        }
+      }
+      if (phase === 'boot') {
+        return {
+          ok: true,
+          value: createMessagePage(sessionId, incA, 1, {
+            messages: [
+              {
+                kind: 'complete',
+                message: {
+                  id: msgA,
+                  sessionId,
+                  role: 'assistant',
+                  agentId: 'codex',
+                  content: 'Incarnation A body',
+                  contentRevision: 0,
+                  state: 'complete',
+                  sequence: 1,
+                  createdAt: timestamp,
+                  updatedAt: timestamp,
+                },
+                hasActivities: false,
+                hasComments: false,
+              },
+            ],
+          }),
+        }
+      }
+      if (phase === 'stale_refresh') return staleDeferred.promise
+      if (input.scope === 'messages' && input.incarnation) {
+        return { ok: false, error: { code: 'CONFLICT', message: 'Incarnation changed' } }
+      }
+      return {
+        ok: true,
+        value: createMessagePage(sessionId, incB, 1, {
+          messages: [
+            {
+              kind: 'complete',
+              message: {
+                id: msgB,
+                sessionId,
+                role: 'assistant',
+                agentId: 'codex',
+                content: 'Incarnation B body',
+                contentRevision: 0,
+                state: 'complete',
+                sequence: 1,
+                createdAt: timestamp,
+                updatedAt: timestamp,
+              },
+              hasActivities: false,
+              hasComments: false,
+            },
+          ],
+        }),
+      }
+    })
+
+    const controller = new ConversationProjectionController({
+      sessionId,
+      visible: true,
+      projectionActive: true,
+      disableAutoInterest: false,
+      onNotice: h.onNotice,
+      onErrorNotice: h.onErrorNotice,
+      onWindowCommitted,
+      transport: h.transport,
+    })
+    await controller.loadInitial()
+    expect(controller.getSnapshot().window?.view.observation.incarnation).toBe(incA)
+
+    // Start an initial refresh while on incA, resolve it with incA, then recover to incB BEFORE applying the stale page.
+    phase = 'stale_refresh'
+    const refreshPromise = controller.executeInitialRead()
+    staleDeferred.resolve({ ok: true, value: createMessagePage(sessionId, incA, 2) })
+    const stalePageA = await refreshPromise
+
+    phase = 'conflict_recovery'
+    await controller.loadHistory('latest')
+    expect(controller.getSnapshot().window?.view.observation.incarnation).toBe(incB)
+    const commitsAfterB = onWindowCommitted.mock.calls.length
+
+    // Late installation of incA page MUST be dropped without rolling back incB or firing onWindowCommitted.
+    controller.applyInitialPage(stalePageA, Date.now() + 10)
+    expect(controller.getSnapshot().window?.view.observation.incarnation).toBe(incB)
+    expect(controller.getSnapshot().window?.view.messages[0]?.content).toBe('Incarnation B body')
+    expect(onWindowCommitted).toHaveBeenCalledTimes(commitsAfterB)
+    controller.dispose()
+  })
+
+  it('keeps pinned historicalSource Comment targets during initial resume failure without falling back to latest', async () => {
+    const h = createHarness()
+    const sessionId = crypto.randomUUID()
+    const incarnation = crypto.randomUUID()
+    const sourceMsgId = crypto.randomUUID()
+    let failResume = false
+    const messageCalls: Extract<ConversationGetInput, { scope: 'messages' }>[] = []
+
+    h.getConversation.mockImplementation(async (input: ConversationGetInput) => {
+      if (input.scope === 'drafts') {
+        return {
+          ok: true,
+          value: {
+            scope: 'drafts',
+            sessionId,
+            observation: { incarnation, sequence: 1 },
+            commentsRevision: 0,
+            comments: [],
+            hasMore: false,
+          },
+        }
+      }
+      if (input.scope !== 'messages') {
+        return { ok: false, error: { code: 'VALIDATION', message: 'Unused' } }
+      }
+      messageCalls.push(input)
+      if (failResume) {
+        return { ok: false, error: { code: 'TIMEOUT', message: 'Temporary read timeout' } }
+      }
+      return {
+        ok: true,
+        value: {
+          ...createMessagePage(sessionId, incarnation, 1, {
+            messages: [
+              {
+                kind: 'complete',
+                message: {
+                  id: sourceMsgId,
+                  sessionId,
+                  role: 'assistant',
+                  agentId: 'codex',
+                  content: 'Pinned Comment source',
+                  contentRevision: 0,
+                  state: 'complete',
+                  sequence: 1,
+                  createdAt: timestamp,
+                  updatedAt: timestamp,
+                },
+                hasActivities: false,
+                hasComments: false,
+              },
+            ],
+          }),
+          sourceMessageId: sourceMsgId,
+        },
+      }
+    })
+
+    const controller = new ConversationProjectionController({
+      sessionId,
+      visible: true,
+      projectionActive: true,
+      disableAutoInterest: false,
+      onNotice: h.onNotice,
+      onErrorNotice: h.onErrorNotice,
+      transport: h.transport,
+    })
+    await controller.loadInitial()
+    await controller.ensureMessage(sourceMsgId)
+    controller.protectReading(sourceMsgId)
+
+    failResume = true
+    messageCalls.length = 0
+    await expect(controller.executeInitialRead()).rejects.toThrow('Temporary read timeout')
+    // Must NOT fall back to latest without aroundMessageId.
+    expect(messageCalls).toHaveLength(1)
+    expect(messageCalls[0]?.aroundMessageId).toBe(sourceMsgId)
+    expect(messageCalls[0]?.includeHistoricalSource).toBe(true)
+    expect(controller.getSnapshot().readingPositionLost).toBe(false)
+    controller.dispose()
+  })
+
+  it('reloads sent comments after around window replacement, handles draft deadline errors, caps early patches at 1 MiB, does not reset gap budget, marks read on preview->detail, and settles timers on dispose', async () => {
+    const h = createHarness()
+    const sessionId = crypto.randomUUID()
+    const incarnation = crypto.randomUUID()
+    const msgId = crypto.randomUUID()
+    const commentId = crypto.randomUUID()
+
+    let nowMs = 1_000_000
+    let commentReads = 0
+    let draftShouldTimeout = false
+    const markSessionRead = vi
+      .fn<NonNullable<ConversationReadTransport['markSessionRead']>>()
+      .mockResolvedValue({
+        ok: true,
+        value: {
+          kind: 'change',
+          revision: 1,
+          session: {
+            ...createSession(sessionId),
+            projectId: crypto.randomUUID(),
+            settingsRevision: 1,
+            createdAt: timestamp,
+            settings: {
+              primaryAgentId: 'codex',
+              secondaryAgentId: 'claude',
+              agents: {
+                codex: { model: null, effort: null },
+                claude: { model: null, effort: null },
+                agy: { model: null, effort: null },
+              },
+              maxDiscussionRounds: 6,
+              maxReviewCycles: 3,
+              maxRepairAttempts: 3,
+            },
+          },
+        },
+      })
+
+    const transport: ConversationReadTransport = {
+      ...h.transport,
+      markSessionRead,
+    }
+
+    h.getConversation.mockImplementation(async (input: ConversationGetInput) => {
+      if (input.scope === 'drafts') {
+        if (draftShouldTimeout) nowMs += 15_000
+        return {
+          ok: true,
+          value: {
+            scope: 'drafts',
+            sessionId,
+            observation: { incarnation, sequence: 1 },
+            commentsRevision: 0,
+            comments: [],
+            hasMore: false,
+          },
+        }
+      }
+      if (input.scope === 'comments') {
+        commentReads += 1
+        return {
+          ok: true,
+          value: {
+            scope: 'comments',
+            sessionId,
+            observation: { incarnation, sequence: 1 },
+            comments: [
+              {
+                id: commentId,
+                sessionId,
+                status: 'sent',
+                sentWithMessageId: msgId,
+                position: 1,
+                body: 'Anchored note',
+                anchor: {
+                  type: 'message' as const,
+                  messageId: msgId,
+                  contentHash: 'a'.repeat(64),
+                  textBasis: 'markdown-visible-v1' as const,
+                  quote: 'Anchor',
+                  startOffset: 0,
+                  endOffset: 6,
+                },
+                createdAt: timestamp,
+                updatedAt: timestamp,
+              },
+            ],
+            hasMore: false,
+          },
+        }
+      }
+      return {
+        ok: true,
+        value: createMessagePage(sessionId, incarnation, 1, {
+          messages: [
+            {
+              kind: 'complete',
+              message: {
+                id: msgId,
+                sessionId,
+                role: 'assistant',
+                agentId: 'codex',
+                content: 'Anchor reply',
+                contentRevision: 0,
+                state: 'complete',
+                sequence: 7,
+                createdAt: timestamp,
+                updatedAt: timestamp,
+              },
+              hasActivities: false,
+              hasComments: true,
+            },
+          ],
+        }),
+      }
+    })
+
+    // 1) Start in preview mode (visible: false, projectionActive: true) -> zero markSessionRead.
+    const controller = new ConversationProjectionController({
+      sessionId,
+      visible: false,
+      projectionActive: true,
+      disableAutoInterest: false,
+      onNotice: h.onNotice,
+      onErrorNotice: h.onErrorNotice,
+      transport,
+      now: () => nowMs,
+    })
+    controller.startListening()
+
+    // Early-patch 1 MiB cumulative budget: 2 x ~40 KiB (~80 KiB) stays buffered without overflow,
+    // while 28 x ~40 KiB (~1.1 MiB) crosses the 1 MiB cap and triggers overflow resync.
+    const delayed = Promise.withResolvers<RpcResult<ConversationPage>>()
+    h.getConversation.mockImplementationOnce(() => delayed.promise)
+    const initial = controller.loadInitial()
+    await vi.waitFor(() => expect(h.getConversation).toHaveBeenCalledTimes(1))
+    const makeBigPatch = (seq: number): ConversationPatch => ({
+      version: 'conversation-patch-v1',
+      sessionId,
+      observation: { incarnation, sequence: seq },
+      session: createSession(sessionId),
+      messages: [
+        {
+          mode: 'replace',
+          text: 'a'.repeat(16_000),
+          hasActivities: false,
+          hasComments: false,
+          message: {
+            id: crypto.randomUUID(),
+            sessionId,
+            role: 'assistant',
+            agentId: 'codex',
+            contentRevision: 0,
+            state: 'streaming',
+            sequence: seq,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          },
+        },
+        {
+          mode: 'replace',
+          text: 'b'.repeat(16_000),
+          hasActivities: false,
+          hasComments: false,
+          message: {
+            id: crypto.randomUUID(),
+            sessionId,
+            role: 'assistant',
+            agentId: 'codex',
+            contentRevision: 0,
+            state: 'streaming',
+            sequence: seq + 10,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          },
+        },
+        {
+          mode: 'replace',
+          text: 'c'.repeat(8_000),
+          hasActivities: false,
+          hasComments: false,
+          message: {
+            id: crypto.randomUUID(),
+            sessionId,
+            role: 'assistant',
+            agentId: 'codex',
+            contentRevision: 0,
+            state: 'streaming',
+            sequence: seq + 20,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          },
+        },
+      ],
+      runs: [],
+      activities: [],
+      activityStates: [],
+    })
+    for (let seq = 2; seq <= 29; seq += 1) {
+      h.emit(makeBigPatch(seq))
+    }
+    delayed.resolve({
+      ok: true,
+      value: createMessagePage(sessionId, incarnation, 1, {
+        messages: [
+          {
+            kind: 'complete',
+            message: {
+              id: msgId,
+              sessionId,
+              role: 'assistant',
+              agentId: 'codex',
+              content: 'Anchor reply',
+              contentRevision: 0,
+              state: 'complete',
+              sequence: 7,
+              createdAt: timestamp,
+              updatedAt: timestamp,
+            },
+            hasActivities: false,
+            hasComments: true,
+          },
+        ],
+      }),
+    })
+    await initial
+    expect(controller.getSnapshot().gapRecoveryPending).toBe(true)
+    expect(markSessionRead).not.toHaveBeenCalled()
+
+    // 2) Entering visible detail marks sequence 7 read ONCE and loads sent comments.
+    controller.setVisibility(true, true)
+    await vi.waitFor(() => expect(markSessionRead).toHaveBeenCalledTimes(1))
+    expect(markSessionRead).toHaveBeenCalledWith({ sessionId, throughSequence: 7 })
+    await vi.waitFor(() => expect(commentReads).toBe(1))
+    expect(controller.getSnapshot().window?.loadedCommentMessageIds[msgId]).toBe(true)
+
+    // 3) Window replacement via recoverLatest clears loaded comments and MUST reload them cleanly.
+    await controller.recoverLatest()
+    await vi.waitFor(() => expect(commentReads).toBe(2))
+    expect(controller.getSnapshot().window?.loadedCommentMessageIds[msgId]).toBe(true)
+    expect(controller.getSnapshot().loadingCommentsFor).toBeUndefined()
+
+    // 4) Draft read crossing 10s deadline surfaces actionable draftError instead of hanging silently.
+    draftShouldTimeout = true
+    controller.retryDrafts()
+    await vi.waitFor(() => expect(controller.getSnapshot().draftError).toBe(true))
+    draftShouldTimeout = false
+
+    // 5) Gap recovery exhaustion does NOT bump historyResyncToken during active or exhausted recovery.
+    h.emit({
+      version: 'conversation-patch-v1',
+      sessionId,
+      observation: { incarnation, sequence: 10 },
+      session: createSession(sessionId),
+      messages: [],
+      runs: [],
+      activities: [],
+      activityStates: [],
+      resync: { messages: true, drafts: false, activityRunIds: [] },
+    })
+    const tokenBeforeExhaust = controller.getSnapshot().historyResyncToken
+    let resyncSeq = 11
+    h.getConversation.mockImplementation(async (input: ConversationGetInput) => {
+      if (input.scope === 'messages') {
+        h.emit({
+          version: 'conversation-patch-v1',
+          sessionId,
+          observation: { incarnation, sequence: resyncSeq++ },
+          session: createSession(sessionId),
+          messages: [],
+          runs: [],
+          activities: [],
+          activityStates: [],
+          resync: { messages: true, drafts: false, activityRunIds: [] },
+        })
+        return { ok: true, value: createMessagePage(sessionId, incarnation, 1) }
+      }
+      return {
+        ok: true,
+        value: {
+          scope: 'drafts',
+          sessionId,
+          observation: { incarnation, sequence: 1 },
+          commentsRevision: 0,
+          comments: [],
+          hasMore: false,
+        },
+      }
+    })
+    await controller.recoverFromGap(msgId)
+    expect(controller.getSnapshot().pageError).toBe('Conversation is changing. Try again.')
+    expect(controller.getSnapshot().historyResyncToken).toBe(tokenBeforeExhaust)
+
+    // 6) dispose() cancels an in-flight initial read without external AbortSignal and clears snapshot.
+    const stuckAck = Promise.withResolvers<RpcResult<{ ready: true }>>()
+    h.setConversationInterest.mockReturnValueOnce(stuckAck.promise)
+    const pendingInitial = controller.loadInitial()
+    controller.dispose()
+    await expect(pendingInitial).rejects.toThrow('Conversation read cancelled.')
+    expect(controller.getSnapshot().window).toBeUndefined()
+    expect(controller.getWindow()).toBeUndefined()
+  })
+
+  it('keeps draftsReadyRevision uncertified on single upsert before baseline loads and displays comments on retryComments', async () => {
+    const sessionId = crypto.randomUUID()
+    const incarnation = crypto.randomUUID()
+    const msgId = crypto.randomUUID()
+    const h = createHarness()
+    const draftsGate = Promise.withResolvers<RpcResult<ConversationPage>>()
+    let commentAttempts = 0
+    const sentCommentId = crypto.randomUUID()
+    h.getConversation.mockImplementation(async (input: ConversationGetInput) => {
+      if (input.scope === 'messages') {
+        const base = createMessagePage(sessionId, incarnation, 2, {
+          messages: [
+            {
+              kind: 'complete',
+              message: {
+                id: msgId,
+                sessionId,
+                role: 'user',
+                content: 'with comment',
+                contentRevision: 1,
+                state: 'complete',
+                sequence: 1,
+                createdAt: timestamp,
+                updatedAt: timestamp,
+              },
+              hasActivities: false,
+              hasComments: true,
+            },
+          ],
+        })
+        return {
+          ok: true,
+          value: {
+            ...base,
+            header: {
+              ...base.header,
+              commentsRevision: 1,
+            },
+          },
+        }
+      }
+      if (input.scope === 'drafts') {
+        if (input.expectedRevision === 1) return await draftsGate.promise
+        return {
+          ok: true,
+          value: {
+            scope: 'drafts',
+            sessionId,
+            observation: { incarnation, sequence: 3 },
+            commentsRevision: 2,
+            comments: [],
+            hasMore: false,
+          },
+        }
+      }
+      if (input.scope === 'comments') {
+        commentAttempts += 1
+        if (commentAttempts === 1) {
+          return { ok: false, error: { code: 'TIMEOUT', message: 'Comments timed out' } }
+        }
+        return {
+          ok: true,
+          value: {
+            scope: 'comments',
+            sessionId,
+            observation: { incarnation, sequence: 3 },
+            comments: [
+              {
+                id: sentCommentId,
+                sessionId,
+                body: 'Recovered comment',
+                position: 1,
+                status: 'sent',
+                sentWithMessageId: msgId,
+                anchor: {
+                  type: 'message',
+                  messageId: msgId,
+                  contentHash: 'a'.repeat(64),
+                  textBasis: 'markdown-visible-v1',
+                  quote: 'with',
+                  startOffset: 0,
+                  endOffset: 4,
+                },
+                createdAt: timestamp,
+                updatedAt: timestamp,
+              },
+            ],
+            hasMore: false,
+          },
+        }
+      }
+      return { ok: false, error: { code: 'VALIDATION', message: 'unexpected scope' } }
+    })
+
+    const controller = new ConversationProjectionController({
+      sessionId,
+      visible: true,
+      projectionActive: true,
+      disableAutoInterest: false,
+      onNotice: h.onNotice,
+      onErrorNotice: h.onErrorNotice,
+      transport: h.transport,
+    })
+    controller.startListening()
+    await controller.loadInitial()
+    expect(controller.getSnapshot().draftsReadyRevision).toBeUndefined()
+
+    // Single upsert patch bumps commentsRevision to 2 BEFORE baseline revision 1 finished loading.
+    h.emit({
+      version: 'conversation-patch-v1',
+      sessionId,
+      observation: { incarnation, sequence: 3 },
+      session: createSession(sessionId),
+      messages: [],
+      runs: [],
+      activities: [],
+      activityStates: [],
+      comments: {
+        revision: 2,
+        upserts: [
+          {
+            id: crypto.randomUUID(),
+            sessionId,
+            body: 'B only',
+            position: 2,
+            status: 'draft',
+            anchor: {
+              type: 'message',
+              messageId: msgId,
+              contentHash: 'a'.repeat(64),
+              textBasis: 'markdown-visible-v1',
+              quote: 'with',
+              startOffset: 0,
+              endOffset: 4,
+            },
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          },
+        ],
+        removedIds: [],
+      },
+    })
+    // Baseline was never loaded, so draftsReadyRevision MUST NOT jump to 2 immediately;
+    // it only certifies once the authoritative drafts fetch for revision 2 completes.
+    await vi.waitFor(() => expect(controller.getSnapshot().draftsReadyRevision).toBe(2))
+    draftsGate.resolve({ ok: false, error: { code: 'TIMEOUT', message: 'cancelled rev 1' } })
+
+    // First sent-comment batch failed; clicking retryComments MUST increment token BEFORE reading
+    // so the retried read is not self-cancelled and displays the returned comment in one read.
+    await vi.waitFor(() =>
+      expect(controller.getSnapshot().window?.commentError).toBe('Comments timed out'),
+    )
+    controller.retryComments()
+    await vi.waitFor(() =>
+      expect(controller.getSnapshot().window?.sentCommentsByMessage[msgId]).toHaveLength(1),
+    )
+    expect(commentAttempts).toBe(2)
+    expect(controller.getSnapshot().window?.commentError).toBeUndefined()
+    controller.dispose()
+  })
+
+  it('expires early-patch buffer after 15s on applyInitialPage, prevents 4th gap attempt across Steer view cut, avoids duplicate catalog replay, and auto-selects latest merged run', async () => {
+    const sessionId = crypto.randomUUID()
+    const incarnation = crypto.randomUUID()
+    const runAId = crypto.randomUUID()
+    const runBId = crypto.randomUUID()
+    const triggerMsgId = crypto.randomUUID()
+    let clock = 10_000
+    const h = createHarness()
+    const catalogPatches = vi.fn<(session: ConversationPatch['session']) => void>()
+    const markSessionRead = vi.fn<NonNullable<ConversationReadTransport['markSessionRead']>>(
+      async () => ({
+        ok: true,
+        value: {
+          kind: 'change',
+          revision: 1,
+          session: {
+            ...createSession(sessionId),
+            hasUnread: false,
+            projectId: crypto.randomUUID(),
+            settingsRevision: 1,
+            createdAt: timestamp,
+            settings: {
+              primaryAgentId: 'codex',
+              secondaryAgentId: 'claude',
+              agents: {
+                codex: { model: null, effort: null },
+                claude: { model: null, effort: null },
+                agy: { model: null, effort: null },
+              },
+              maxDiscussionRounds: 6,
+              maxReviewCycles: 3,
+              maxRepairAttempts: 3,
+            },
+          },
+        },
+      }),
+    )
+    const activityLoads: string[] = []
+    h.transport.markSessionRead = markSessionRead
+
+    // Part A: early complete patch + markSessionRead settles BEFORE applyInitialPage;
+    // buffered patch also advances latestRun from Run A to Run B.
+    const initialGate = Promise.withResolvers<RpcResult<ConversationPage>>()
+    h.getConversation.mockImplementation(async (input: ConversationGetInput) => {
+      if (input.scope === 'messages') return await initialGate.promise
+      if (input.scope === 'activities') {
+        activityLoads.push(input.runId)
+        return {
+          ok: true,
+          value: {
+            scope: 'activities',
+            sessionId,
+            runId: input.runId,
+            observation: { incarnation, sequence: 3 },
+            activities: [],
+            truncated: false,
+          },
+        }
+      }
+      return {
+        ok: true,
+        value: {
+          scope: 'drafts',
+          sessionId,
+          observation: { incarnation, sequence: 3 },
+          commentsRevision: 0,
+          comments: [],
+          hasMore: false,
+        },
+      }
+    })
+
+    const controller = new ConversationProjectionController({
+      sessionId,
+      visible: true,
+      projectionActive: true,
+      disableAutoInterest: false,
+      onNotice: h.onNotice,
+      onErrorNotice: h.onErrorNotice,
+      onCatalogSessionPatch: catalogPatches,
+      transport: h.transport,
+      now: () => clock,
+    })
+    controller.startListening()
+
+    const initialPromise = controller.executeInitialRead()
+    await vi.waitFor(() => expect(h.getConversation).toHaveBeenCalledTimes(1))
+
+    // Early patch arrives while initial page is in flight: complete assistant seq 3 + new running Run B.
+    h.emit({
+      version: 'conversation-patch-v1',
+      sessionId,
+      observation: { incarnation, sequence: 3 },
+      session: { ...createSession(sessionId), hasUnread: true },
+      messages: [
+        {
+          mode: 'replace',
+          text: 'done',
+          message: {
+            id: crypto.randomUUID(),
+            sessionId,
+            role: 'assistant',
+            agentId: 'codex',
+            runId: runBId,
+            contentRevision: 1,
+            state: 'complete',
+            sequence: 3,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          },
+          hasActivities: false,
+          hasComments: false,
+        },
+      ],
+      runs: [createRun(sessionId, runBId, triggerMsgId, 'running')],
+      latestRunId: runBId,
+      activities: [],
+      activityStates: [],
+    })
+    // Wait for markSessionRead from the early patch to confirm hasUnread=false.
+    await vi.waitFor(() => expect(markSessionRead).toHaveBeenCalledTimes(1))
+    expect(catalogPatches).toHaveBeenCalledTimes(1)
+
+    // Initial page header still pointed to older Run A; applyInitialPage replays buffered patch
+    // without re-firing catalogPatches and auto-selects Run B from the final merged window.
+    const basePageA = createMessagePage(sessionId, incarnation, 2, {
+      latestRun: createRun(sessionId, runAId, triggerMsgId, 'running'),
+    })
+    const pageA: Extract<ConversationPage, { scope: 'messages' }> = {
+      ...basePageA,
+      header: {
+        ...basePageA.header,
+        latestCompleteAssistantSequence: 2,
+      },
+    }
+    initialGate.resolve({ ok: true, value: pageA })
+    const resolvedPage = await initialPromise
+    controller.applyInitialPage(resolvedPage, clock)
+
+    // External catalog patch was NOT replayed a second time, and window reconciled hasUnread=false.
+    expect(catalogPatches).toHaveBeenCalledTimes(1)
+    expect(controller.getSnapshot().window?.view.session.hasUnread).toBe(false)
+    await vi.waitFor(() => expect(activityLoads).toEqual([runBId]))
+
+    // Part B: 3rd gap-recovery attempt interrupted by first Steer cut MUST NOT launch a 4th attempt.
+    h.emit({
+      version: 'conversation-patch-v1',
+      sessionId,
+      observation: { incarnation, sequence: 10 },
+      session: createSession(sessionId),
+      messages: [],
+      runs: [],
+      activities: [],
+      activityStates: [],
+      resync: { messages: true, drafts: false, activityRunIds: [] },
+    })
+    let messageReads = 0
+    let seq = 11
+    h.getConversation.mockImplementation(async (input: ConversationGetInput) => {
+      if (input.scope === 'messages') {
+        messageReads += 1
+        if (messageReads < 3) {
+          h.emit({
+            version: 'conversation-patch-v1',
+            sessionId,
+            observation: { incarnation, sequence: seq++ },
+            session: createSession(sessionId),
+            messages: [],
+            runs: [],
+            activities: [],
+            activityStates: [],
+            resync: { messages: true, drafts: false, activityRunIds: [] },
+          })
+        } else {
+          // On attempt 3, inject a live unsettled Steer cut that bumps snapshotViewGeneration.
+          h.emit({
+            version: 'conversation-patch-v1',
+            sessionId,
+            observation: { incarnation, sequence: seq++ },
+            session: createSession(sessionId),
+            messages: [],
+            runs: [
+              {
+                ...createRun(sessionId, crypto.randomUUID(), triggerMsgId, 'running'),
+                outputSnapshots: {
+                  settled: false,
+                  count: 1,
+                  lastInputMessageId: crypto.randomUUID(),
+                  lastInputSequence: 12,
+                },
+              },
+            ],
+            activities: [],
+            activityStates: [],
+          })
+        }
+        return { ok: true, value: createMessagePage(sessionId, incarnation, 1) }
+      }
+      return {
+        ok: true,
+        value: {
+          scope: 'drafts',
+          sessionId,
+          observation: { incarnation, sequence: 1 },
+          commentsRevision: 0,
+          comments: [],
+          hasMore: false,
+        },
+      }
+    })
+    await controller.recoverFromGap(crypto.randomUUID())
+    await vi.waitFor(() =>
+      expect(controller.getSnapshot().pageError).toBe('Conversation is changing. Try again.'),
+    )
+    expect(messageReads).toBe(3)
+
+    // Part C: delaying applyInitialPage beyond 15s discards expired early buffer and triggers resync.
+    const session2 = crypto.randomUUID()
+    const inc2 = crypto.randomUUID()
+    controller.selectSession(session2)
+    h.getConversation.mockResolvedValueOnce({
+      ok: true,
+      value: createMessagePage(session2, inc2, 1),
+    })
+    const latePage = await controller.executeInitialRead()
+    const bufferedMsgId = crypto.randomUUID()
+    h.emit({
+      version: 'conversation-patch-v1',
+      sessionId: session2,
+      observation: { incarnation: inc2, sequence: 2 },
+      session: createSession(session2),
+      messages: [
+        {
+          mode: 'replace',
+          text: 'expired early patch',
+          message: {
+            id: bufferedMsgId,
+            sessionId: session2,
+            role: 'assistant',
+            contentRevision: 1,
+            state: 'complete',
+            sequence: 2,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          },
+          hasActivities: false,
+          hasComments: false,
+        },
+      ],
+      runs: [],
+      activities: [],
+      activityStates: [],
+    })
+    clock += 16_000
+    controller.applyInitialPage(latePage, clock)
+    expect(controller.getSnapshot().gapRecoveryPending).toBe(true)
+    expect(controller.getSnapshot().window?.view.messages.some((m) => m.id === bufferedMsgId)).toBe(
+      false,
+    )
+    controller.dispose()
+  })
+
+  it('preserves existing run workspaceChanges when a resync patch omits workspaceChanges and handles aborted large upload teardown safely', async () => {
+    const h = createHarness()
+    const sessionId = crypto.randomUUID()
+    const incarnation = crypto.randomUUID()
+    const userMsgId = crypto.randomUUID()
+    const runId = crypto.randomUUID()
+    const projectId = crypto.randomUUID()
+    const workspaceChanges = {
+      id: crypto.randomUUID(),
+      runId,
+      sessionId,
+      projectId,
+      agentId: 'codex' as const,
+      state: 'ready' as const,
+      revision: 1,
+      preCheckpointId: crypto.randomUUID(),
+      postCheckpointId: crypto.randomUUID(),
+      fileCount: 3,
+      undoableFileCount: 3,
+      additions: 12,
+      deletions: 4,
+      countsAvailable: true,
+      undoUnavailableReason: null,
+      effectsUncertain: false,
+      createdAt: timestamp,
+      finalizedAt: timestamp,
+    }
+    const runWithChanges: AgentRun = {
+      ...createRun(sessionId, runId, userMsgId, 'completed'),
+      workspaceChanges,
+    }
+
+    h.getConversation.mockImplementation(async (input: ConversationGetInput) => {
+      if (input.scope === 'messages') {
+        return {
+          ok: true,
+          value: createMessagePage(sessionId, incarnation, 1, {
+            latestRun: runWithChanges,
+            runs: [runWithChanges],
+          }),
+        }
+      }
+      return {
+        ok: true,
+        value: {
+          scope: 'drafts',
+          sessionId,
+          observation: { incarnation, sequence: 1 },
+          commentsRevision: 0,
+          comments: [],
+          hasMore: false,
+        },
+      }
+    })
+
+    const controller = new ConversationProjectionController({
+      sessionId,
+      visible: true,
+      projectionActive: true,
+      disableAutoInterest: false,
+      onNotice: h.onNotice,
+      onErrorNotice: h.onErrorNotice,
+      transport: h.transport,
+    })
+    controller.startListening()
+    await controller.loadInitial()
+
+    // Emit a resync patch whose run summary stripped workspaceChanges due to 64 KiB budget pressure.
+    h.emit({
+      version: 'conversation-patch-v1',
+      sessionId,
+      observation: { incarnation, sequence: 2 },
+      session: createSession(sessionId),
+      messages: [],
+      runs: [createRun(sessionId, runId, userMsgId, 'completed')],
+      activities: [],
+      activityStates: [],
+      resync: { messages: true, drafts: false, activityRunIds: [] },
+    })
+
+    expect(controller.getSnapshot().window?.view.runs[0]?.workspaceChanges).toEqual(
+      workspaceChanges,
+    )
+    controller.dispose()
+
+    // Aborting uploadLargeConversationInput after window.pact is torn down must reject cleanly with cancel error.
+    const beginGate =
+      Promise.withResolvers<RpcResult<import('@pact/contracts').ConversationInputState>>()
+    const previousWindow = (globalThis as { window?: unknown }).window
+    const timerHandle = {
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      pact: {
+        writeConversationInput: vi.fn<
+          () => Promise<RpcResult<import('@pact/contracts').ConversationInputState>>
+        >(() => beginGate.promise),
+      },
+    }
+    ;(globalThis as { window?: unknown }).window = timerHandle
+    try {
+      const abortController = new AbortController()
+      const uploadPromise = uploadLargeConversationInput({
+        sessionId,
+        clientMessageId: crypto.randomUUID(),
+        content: 'X'.repeat(100),
+        controller: abortController,
+        cancelErrorMessage: 'Upload cancelled.',
+        startErrorMessage: 'Start failed.',
+        appendErrorMessage: 'Append failed.',
+        sealErrorMessage: 'Seal failed.',
+        cancelledCheckErrorMessage: 'Cancelled check.',
+      })
+      abortController.abort()
+      // Tear down window.pact before the late begin ACK resolves.
+      ;(timerHandle as { pact?: unknown }).pact = undefined
+      beginGate.resolve({
+        ok: true,
+        value: {
+          inputId: crypto.randomUUID(),
+          offset: 0,
+          sealed: false,
+          bytes: 0,
+          chars: 0,
+        },
+      })
+      await expect(uploadPromise).rejects.toThrow('Upload cancelled.')
+      await Promise.resolve()
+    } finally {
+      ;(globalThis as { window?: unknown }).window = previousWindow
+    }
+  })
+})

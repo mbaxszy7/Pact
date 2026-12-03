@@ -3,6 +3,10 @@ import { contextBridge, ipcRenderer } from 'electron'
 import type { DesktopBridge } from '@pact/contracts'
 
 import {
+  relayDecisionAnswerSchema,
+  preparedInputContinueSchema,
+  relayDecisionReceiptReadSchema,
+  relayDecisionReceiptSchema,
   appearanceSnapshotSchema,
   updateStateSchema,
   updateNoticeResultSchema,
@@ -17,6 +21,12 @@ import {
   monacoIpcObservationSchema,
   projectContextSchema,
   projectDirectoryOpenResultSchema,
+  projectWorktreeOverviewSchema,
+  sessionWorktreeMutationResultSchema,
+  worktreeCommitResultSchema,
+  worktreeDeliveryStatusSchema,
+  worktreeSquashMergeResultSchema,
+  worktreeUndoMergeResultSchema,
   workspaceArchivePreviewSchema,
   workspaceArchiveReceiptSchema,
   nativeSessionResolveInputSchema,
@@ -31,7 +41,55 @@ import {
   nativeQuitDecisionInputSchema,
   nativeQuitDecisionResultSchema,
   nativeSessionOpenedResultSchema,
+  sessionReminderActionSchema,
+  sessionReminderActionResultSchema,
+  sessionReminderStateSchema,
   sessionCatalogChangeSchema,
+  schedulingSettingsSchema,
+  schedulingStateSchema,
+  schedulingStateInputSchema,
+  schedulingSettingsSaveSchema,
+  relayCredentialSaveSchema,
+  relayCredentialRemoveSchema,
+  relayCredentialReceiptReadSchema,
+  relayCredentialReceiptSchema,
+  relayCredentialRevealSchema,
+  relayCredentialRevealedSchema,
+  schedulingActivityReadSchema,
+  schedulingActivityPageSchema,
+  schedulingChangedSchema,
+  providerUsageCancelInputSchema,
+  providerUsageCancelResultSchema,
+  providerUsageReadInputSchema,
+  providerUsageRefreshInputSchema,
+  providerUsageSnapshotSchema,
+  createSideChatInputSchema,
+  createSideChatReceiptSchema,
+  discardEmptySideChatInputSchema,
+  discardEmptySideChatResultSchema,
+  readSideChatReceiptInputSchema,
+  listSideChatsInputSchema,
+  listSideChatsPageSchema,
+  runtimePreparationGetInputSchema,
+  sideChatSyncMainInputSchema,
+  sideChatSyncMainReceiptSchema,
+  terminalCloseInputSchema,
+  terminalCloseResultSchema,
+  terminalCreateInputSchema,
+  terminalLastExitNoticeResultSchema,
+  terminalListInputSchema,
+  terminalListResultSchema,
+  terminalOutputEventSchema,
+  terminalResizeInputSchema,
+  terminalResizeResultSchema,
+  terminalSnapshotInputSchema,
+  terminalSnapshotResultSchema,
+  terminalStateEventSchema,
+  terminalSummarySchema,
+  terminalWriteInputSchema,
+  terminalWriteResultSchema,
+  workspaceSearchInputSchema,
+  workspaceSearchResultSchema,
 } from '@pact/contracts'
 
 import {
@@ -39,6 +97,7 @@ import {
   LogicalIpcTrafficCollector,
   logicalIpcTrafficSnapshot,
 } from '../shared/logical-ipc-traffic'
+import { PreloadTerminalPortClient } from './terminal-port-client'
 
 if (!process.contextIsolated) {
   throw new Error('Pact requires context isolation')
@@ -57,6 +116,9 @@ const traffic =
     : undefined
 const monacoTraffic = traffic
   ? new LogicalIpcTrafficCollector('renderer-monaco', observationEpoch())
+  : undefined
+const terminalPortTraffic = traffic
+  ? new LogicalIpcTrafficCollector('renderer-terminal-port', observationEpoch())
   : undefined
 const controlChannels = new Set<string>([
   IPC_CHANNELS.runtimeHealth,
@@ -148,6 +210,11 @@ const onAppearanceSettingsChanged = eventSubscription(
   appearanceSnapshotSchema,
   'business',
 )
+const onSchedulingChanged = eventSubscription(
+  IPC_CHANNELS.schedulingChanged,
+  schedulingChangedSchema,
+  'business',
+)
 
 if (traffic) {
   const add: unknown = Reflect.get(globalThis, 'addEventListener')
@@ -159,6 +226,7 @@ if (traffic) {
         eventCleanup.length = 0
         traffic.dispose()
         monacoTraffic?.dispose()
+        terminalPortTraffic?.dispose()
       },
       { once: true },
     ])
@@ -182,6 +250,43 @@ const onNativeQuitStateChanged = eventSubscription(
   nativeQuitStateSchema.nullable(),
   'business',
 )
+
+const onSessionReminderChanged = eventSubscription(
+  IPC_CHANNELS.sessionReminderChanged,
+  sessionReminderStateSchema,
+  'business',
+)
+
+const onTerminalOutputFallback = eventSubscription(
+  IPC_CHANNELS.terminalOutput,
+  terminalOutputEventSchema,
+  'business',
+)
+
+const terminalPortClient = new PreloadTerminalPortClient({
+  ipcRenderer,
+  invoke,
+  fallbackOnTerminalOutput: onTerminalOutputFallback,
+  bridgeTraffic: traffic,
+  portTraffic: terminalPortTraffic,
+})
+eventCleanup.push(() => terminalPortClient.dispose())
+
+const onTerminalOutput: DesktopBridge['onTerminalOutput'] = (listener) =>
+  terminalPortClient.onTerminalOutput(listener)
+
+const onTerminalStateRaw = eventSubscription(
+  IPC_CHANNELS.terminalState,
+  terminalStateEventSchema,
+  'business',
+)
+const onTerminalState: DesktopBridge['onTerminalState'] = (listener) =>
+  onTerminalStateRaw((event) => {
+    if (event.kind === 'removed') {
+      terminalPortClient.closePortsForTerminal(event.terminalId)
+    }
+    listener(event)
+  })
 
 const bridge: DesktopBridge = {
   getUpdateState: async () =>
@@ -226,6 +331,15 @@ const bridge: DesktopBridge = {
       await invoke(IPC_CHANNELS.nativeQuitRespond, nativeQuitDecisionInputSchema.parse(input)),
     ),
   onNativeQuitStateChanged,
+  onSessionReminderChanged,
+  viewSessionReminder: async (input) =>
+    rpcResultSchema(sessionReminderActionResultSchema).parse(
+      await invoke(IPC_CHANNELS.sessionReminderView, sessionReminderActionSchema.parse(input)),
+    ),
+  dismissSessionReminder: async (input) =>
+    rpcResultSchema(sessionReminderActionResultSchema).parse(
+      await invoke(IPC_CHANNELS.sessionReminderDismiss, sessionReminderActionSchema.parse(input)),
+    ),
   prepareWorkspaceArchive: async (input) =>
     rpcResultSchema(workspaceArchivePreviewSchema).parse(
       await invoke(IPC_CHANNELS.workspaceArchivePrepare, input),
@@ -303,16 +417,62 @@ const bridge: DesktopBridge = {
         ...parsed.data.value,
         ipcTraffic: logicalIpcTrafficSnapshot(traffic.snapshot(), [
           ...observation.owners.filter(
-            (owner) => owner.owner !== 'renderer-bridge' && owner.owner !== 'renderer-monaco',
+            (owner) =>
+              owner.owner !== 'renderer-bridge' &&
+              owner.owner !== 'renderer-monaco' &&
+              owner.owner !== 'renderer-terminal-port',
           ),
           ...(monacoTraffic ? [monacoTraffic.snapshot()] : []),
+          ...(terminalPortTraffic ? [terminalPortTraffic.snapshot()] : []),
         ]),
       },
     }
   },
-  getRuntimePreparation: () => invoke(IPC_CHANNELS.runtimePreparationGet),
+  getRuntimePreparation: async (input) =>
+    input === undefined
+      ? invoke(IPC_CHANNELS.runtimePreparationGet)
+      : invoke(IPC_CHANNELS.runtimePreparationGet, runtimePreparationGetInputSchema.parse(input)),
   chooseRuntimeExecutable: (agentId) => invoke(IPC_CHANNELS.runtimeExecutableChoose, agentId),
-  getDefaultSessionSettingsEditorState: () => invoke(IPC_CHANNELS.defaultSessionSettingsGet),
+  getSchedulingState: async (input) =>
+    rpcResultSchema(schedulingStateSchema).parse(
+      await invoke(IPC_CHANNELS.schedulingStateGet, schedulingStateInputSchema.parse(input)),
+    ),
+  getSchedulingSettings: async () =>
+    rpcResultSchema(schedulingSettingsSchema).parse(
+      await invoke(IPC_CHANNELS.schedulingSettingsGet),
+    ),
+  saveSchedulingSettings: async (input) =>
+    rpcResultSchema(schedulingSettingsSchema).parse(
+      await invoke(IPC_CHANNELS.schedulingSettingsSave, schedulingSettingsSaveSchema.parse(input)),
+    ),
+  saveRelayApiKey: async (input) =>
+    rpcResultSchema(relayCredentialReceiptSchema).parse(
+      await invoke(IPC_CHANNELS.relayCredentialSave, relayCredentialSaveSchema.parse(input)),
+    ),
+  removeRelayApiKey: async (input) =>
+    rpcResultSchema(relayCredentialReceiptSchema).parse(
+      await invoke(IPC_CHANNELS.relayCredentialRemove, relayCredentialRemoveSchema.parse(input)),
+    ),
+  revealRelayApiKey: async (input) =>
+    rpcResultSchema(relayCredentialRevealedSchema).parse(
+      await invoke(IPC_CHANNELS.relayCredentialReveal, relayCredentialRevealSchema.parse(input)),
+    ),
+  readRelayCredentialReceipt: async (input) =>
+    rpcResultSchema(relayCredentialReceiptSchema.nullable()).parse(
+      await invoke(
+        IPC_CHANNELS.relayCredentialReceiptRead,
+        relayCredentialReceiptReadSchema.parse(input),
+      ),
+    ),
+  readSchedulingActivity: async (input) =>
+    rpcResultSchema(schedulingActivityPageSchema).parse(
+      await invoke(IPC_CHANNELS.schedulingActivityRead, schedulingActivityReadSchema.parse(input)),
+    ),
+  onSchedulingChanged: (listener) => onSchedulingChanged(() => listener()),
+  getDefaultSessionSettingsEditorState: (activePair) =>
+    activePair !== undefined
+      ? invoke(IPC_CHANNELS.defaultSessionSettingsGet, activePair)
+      : invoke(IPC_CHANNELS.defaultSessionSettingsGet),
   saveDefaultSessionSettings: (input) => invoke(IPC_CHANNELS.defaultSessionSettingsSave, input),
   getProjectCatalog: () => invoke(IPC_CHANNELS.projectCatalogGet),
   readProjectContext: async (input) => {
@@ -345,14 +505,91 @@ const bridge: DesktopBridge = {
   },
   getSessionCatalog: (projectId, cursor) =>
     invoke(IPC_CHANNELS.sessionCatalogGet, projectId, cursor),
-  prepareSessionCreation: (projectId) => invoke(IPC_CHANNELS.sessionCreationPrepare, projectId),
+  getSessionPage: (input) => invoke(IPC_CHANNELS.sessionPageGet, input),
+  getSessionGroups: (input) => invoke(IPC_CHANNELS.sessionGroupsGet, input),
+  getSessionGroup: (input) => invoke(IPC_CHANNELS.sessionGroupGet, input),
+  getSessionMembership: (input) => invoke(IPC_CHANNELS.sessionMembershipGet, input),
+  locateSessionNavigation: (input) => invoke(IPC_CHANNELS.sessionNavigationLocate, input),
+  recoverSessionOrganization: () => invoke(IPC_CHANNELS.sessionOrganizationRecover),
+  getSessionCreationState: (input) => invoke(IPC_CHANNELS.sessionCreationState, input),
+  createSessionGroup: (input) => invoke(IPC_CHANNELS.sessionGroupCreate, input),
+  updateSessionGroup: (input) => invoke(IPC_CHANNELS.sessionGroupUpdate, input),
+  moveSessionGroup: (input) => invoke(IPC_CHANNELS.sessionGroupMove, input),
+  dissolveSessionGroup: (input) => invoke(IPC_CHANNELS.sessionGroupDissolve, input),
+  setSessionGroup: (input) => invoke(IPC_CHANNELS.sessionGroupSet, input),
+  prepareSessionCreation: (projectId, activePair) =>
+    activePair !== undefined
+      ? invoke(IPC_CHANNELS.sessionCreationPrepare, projectId, activePair)
+      : invoke(IPC_CHANNELS.sessionCreationPrepare, projectId),
   createSession: (input) => invoke(IPC_CHANNELS.sessionCreate, input),
   renameSession: (input) => invoke(IPC_CHANNELS.sessionRename, input),
   markSessionRead: (input) => invoke(IPC_CHANNELS.sessionMarkRead, input),
-  archiveSession: (sessionId, operationId) =>
-    invoke(IPC_CHANNELS.sessionArchive, sessionId, operationId),
+  archiveSession: (sessionId, operationId, worktreeDisposition) =>
+    worktreeDisposition !== undefined
+      ? invoke(IPC_CHANNELS.sessionArchive, sessionId, operationId, worktreeDisposition)
+      : invoke(IPC_CHANNELS.sessionArchive, sessionId, operationId),
   restoreSession: (sessionId) => invoke(IPC_CHANNELS.sessionRestore, sessionId),
-  getSessionSettings: (sessionId) => invoke(IPC_CHANNELS.sessionSettingsGet, sessionId),
+  listProjectWorktrees: async (input) => {
+    const result = rpcResultSchema(projectWorktreeOverviewSchema).safeParse(
+      await invoke(IPC_CHANNELS.projectWorktreesList, input),
+    )
+    return result.success
+      ? result.data
+      : { ok: false, error: { code: 'INTERNAL', message: 'Invalid project worktrees response.' } }
+  },
+  bindSessionWorktree: async (input) => {
+    const result = rpcResultSchema(sessionWorktreeMutationResultSchema).safeParse(
+      await invoke(IPC_CHANNELS.sessionWorktreeBind, input),
+    )
+    return result.success
+      ? result.data
+      : { ok: false, error: { code: 'INTERNAL', message: 'Invalid session worktree response.' } }
+  },
+  recreateSessionWorktree: async (input) => {
+    const result = rpcResultSchema(sessionWorktreeMutationResultSchema).safeParse(
+      await invoke(IPC_CHANNELS.sessionWorktreeRecreate, input),
+    )
+    return result.success
+      ? result.data
+      : { ok: false, error: { code: 'INTERNAL', message: 'Invalid worktree recreate response.' } }
+  },
+  inspectWorktreeDelivery: async (input) => {
+    const result = rpcResultSchema(worktreeDeliveryStatusSchema).safeParse(
+      await invoke(IPC_CHANNELS.worktreeDeliveryInspect, input),
+    )
+    return result.success
+      ? result.data
+      : { ok: false, error: { code: 'INTERNAL', message: 'Invalid worktree delivery response.' } }
+  },
+  commitWorktree: async (input) => {
+    const result = rpcResultSchema(worktreeCommitResultSchema).safeParse(
+      await invoke(IPC_CHANNELS.worktreeDeliveryCommit, input),
+    )
+    return result.success
+      ? result.data
+      : { ok: false, error: { code: 'INTERNAL', message: 'Invalid worktree commit response.' } }
+  },
+  squashMergeWorktree: async (input) => {
+    const result = rpcResultSchema(worktreeSquashMergeResultSchema).safeParse(
+      await invoke(IPC_CHANNELS.worktreeDeliverySquashMerge, input),
+    )
+    return result.success
+      ? result.data
+      : { ok: false, error: { code: 'INTERNAL', message: 'Invalid squash merge response.' } }
+  },
+  undoWorktreeMerge: async (input) => {
+    const result = rpcResultSchema(worktreeUndoMergeResultSchema).safeParse(
+      await invoke(IPC_CHANNELS.worktreeDeliveryUndoMerge, input),
+    )
+    return result.success
+      ? result.data
+      : { ok: false, error: { code: 'INTERNAL', message: 'Invalid undo merge response.' } }
+  },
+  setSessionSidebarHidden: (input) => invoke(IPC_CHANNELS.sessionSidebarHiddenSet, input),
+  getSessionSettings: (sessionId, activePair) =>
+    activePair !== undefined
+      ? invoke(IPC_CHANNELS.sessionSettingsGet, sessionId, activePair)
+      : invoke(IPC_CHANNELS.sessionSettingsGet, sessionId),
   saveSessionSettings: (input) => invoke(IPC_CHANNELS.sessionSettingsSave, input),
   saveSessionPermission: (input) => invoke(IPC_CHANNELS.sessionPermissionSave, input),
   saveSessionSpeed: (input) => invoke(IPC_CHANNELS.sessionSpeedSave, input),
@@ -361,9 +598,56 @@ const bridge: DesktopBridge = {
   readSkillDocument: (input) => invoke(IPC_CHANNELS.skillDocumentRead, input),
   cancelSkillDocument: (requestId) => invoke(IPC_CHANNELS.skillDocumentCancel, requestId),
   actOnCollaboration: (input) => invoke(IPC_CHANNELS.collaborationAction, input),
+  answerRelayDecision: async (input) =>
+    rpcResultSchema(relayDecisionReceiptSchema).parse(
+      await invoke(IPC_CHANNELS.relayDecisionAnswer, relayDecisionAnswerSchema.parse(input)),
+    ),
+  continuePreparedConversationInput: async (input) =>
+    rpcResultSchema(conversationPatchSchema).parse(
+      await invoke(IPC_CHANNELS.preparedInputContinue, preparedInputContinueSchema.parse(input)),
+    ),
+  getRelayDecisionReceipt: async (input) =>
+    rpcResultSchema(relayDecisionReceiptSchema).parse(
+      await invoke(
+        IPC_CHANNELS.relayDecisionReceiptRead,
+        relayDecisionReceiptReadSchema.parse(input),
+      ),
+    ),
   getConversation: (input) => invoke(IPC_CHANNELS.conversationGet, input),
   setConversationInterest: (sessionId, generation) =>
-    invoke(IPC_CHANNELS.conversationInterest, { sessionId, generation }),
+    invoke(
+      IPC_CHANNELS.conversationInterest,
+      typeof sessionId === 'string' || sessionId === null
+        ? { sessionId, generation }
+        : { sessionIds: [...sessionId], generation },
+    ),
+  createSideChat: async (input) =>
+    rpcResultSchema(createSideChatReceiptSchema).parse(
+      await invoke(IPC_CHANNELS.sideChatCreate, createSideChatInputSchema.parse(input)),
+    ),
+  readCreateSideChatReceipt: async (input) =>
+    rpcResultSchema(createSideChatReceiptSchema.nullable()).parse(
+      await invoke(IPC_CHANNELS.sideChatCreateReceipt, readSideChatReceiptInputSchema.parse(input)),
+    ),
+  listSideChats: async (input) =>
+    rpcResultSchema(listSideChatsPageSchema).parse(
+      await invoke(IPC_CHANNELS.sideChatList, listSideChatsInputSchema.parse(input)),
+    ),
+  discardEmptySideChat: async (input) =>
+    rpcResultSchema(discardEmptySideChatResultSchema).parse(
+      await invoke(IPC_CHANNELS.sideChatDiscardEmpty, discardEmptySideChatInputSchema.parse(input)),
+    ),
+  syncSideChatToMain: async (input) =>
+    rpcResultSchema(sideChatSyncMainReceiptSchema).parse(
+      await invoke(IPC_CHANNELS.sideChatSyncMain, sideChatSyncMainInputSchema.parse(input)),
+    ),
+  readSyncSideChatReceipt: async (input) =>
+    rpcResultSchema(sideChatSyncMainReceiptSchema.nullable()).parse(
+      await invoke(
+        IPC_CHANNELS.sideChatSyncMainReceipt,
+        readSideChatReceiptInputSchema.parse(input),
+      ),
+    ),
   writeConversationImage: (input) => invoke(IPC_CHANNELS.conversationImageWrite, input),
   chooseConversationImages: (input) => invoke(IPC_CHANNELS.conversationImageChoose, input),
   readConversationImage: (input) => invoke(IPC_CHANNELS.conversationImageRead, input),
@@ -391,11 +675,69 @@ const bridge: DesktopBridge = {
   readWorkspaceChanges: (input) => invoke(IPC_CHANNELS.workspaceChangesRead, input),
   readWorkspaceChangeFile: (input) => invoke(IPC_CHANNELS.workspaceChangeFileRead, input),
   undoWorkspaceChanges: (input) => invoke(IPC_CHANNELS.workspaceChangesUndo, input),
+  listSessionCheckpoints: (input) => invoke(IPC_CHANNELS.sessionCheckpointsList, input),
+  previewSessionCheckpointRestore: (input) =>
+    invoke(IPC_CHANNELS.sessionCheckpointRestorePreview, input),
+  restoreSessionCheckpoint: (input) => invoke(IPC_CHANNELS.sessionCheckpointRestore, input),
+  restoreAndForkSessionCheckpoint: (input) =>
+    invoke(IPC_CHANNELS.sessionCheckpointRestoreAndFork, input),
+  readSessionDiff: (input) => invoke(IPC_CHANNELS.sessionDiffRead, input),
+  readSessionDiffFile: (input) => invoke(IPC_CHANNELS.sessionDiffFileRead, input),
   onConversationChanged,
   getAppearanceSettings: () => invoke(IPC_CHANNELS.appearanceGet),
   updateAppearanceSettings: (input) => invoke(IPC_CHANNELS.appearanceUpdate, input),
   resetAppearanceSettings: (input) => invoke(IPC_CHANNELS.appearanceReset, input),
   onAppearanceSettingsChanged,
+  getProviderUsage: async (input) =>
+    rpcResultSchema(providerUsageSnapshotSchema).parse(
+      await invoke(IPC_CHANNELS.providerUsageGet, providerUsageReadInputSchema.parse(input)),
+    ),
+  refreshProviderUsage: async (input) =>
+    rpcResultSchema(providerUsageSnapshotSchema).parse(
+      await invoke(IPC_CHANNELS.providerUsageRefresh, providerUsageRefreshInputSchema.parse(input)),
+    ),
+  cancelProviderUsage: async (input) =>
+    rpcResultSchema(providerUsageCancelResultSchema).parse(
+      await invoke(IPC_CHANNELS.providerUsageCancel, providerUsageCancelInputSchema.parse(input)),
+    ),
+  listTerminals: async (input) =>
+    rpcResultSchema(terminalListResultSchema).parse(
+      await invoke(IPC_CHANNELS.terminalList, terminalListInputSchema.parse(input)),
+    ),
+  createTerminal: async (input) =>
+    rpcResultSchema(terminalSummarySchema).parse(
+      await invoke(IPC_CHANNELS.terminalCreate, terminalCreateInputSchema.parse(input)),
+    ),
+  subscribeTerminal: (input) => terminalPortClient.subscribeTerminal(input),
+  unsubscribeTerminal: (input) => terminalPortClient.unsubscribeTerminal(input),
+  ackTerminalOutput: (input) => terminalPortClient.ackTerminalOutput(input),
+  releaseProjectTerminalViews: (input) => terminalPortClient.releaseProjectTerminalViews(input),
+  writeTerminal: async (input) =>
+    rpcResultSchema(terminalWriteResultSchema).parse(
+      await invoke(IPC_CHANNELS.terminalWrite, terminalWriteInputSchema.parse(input)),
+    ),
+  resizeTerminal: async (input) =>
+    rpcResultSchema(terminalResizeResultSchema).parse(
+      await invoke(IPC_CHANNELS.terminalResize, terminalResizeInputSchema.parse(input)),
+    ),
+  closeTerminal: async (input) =>
+    rpcResultSchema(terminalCloseResultSchema).parse(
+      await invoke(IPC_CHANNELS.terminalClose, terminalCloseInputSchema.parse(input)),
+    ),
+  readTerminalSnapshot: async (input) =>
+    rpcResultSchema(terminalSnapshotResultSchema).parse(
+      await invoke(IPC_CHANNELS.terminalReadSnapshot, terminalSnapshotInputSchema.parse(input)),
+    ),
+  consumeTerminalLastExitNotice: async () =>
+    rpcResultSchema(terminalLastExitNoticeResultSchema).parse(
+      await invoke(IPC_CHANNELS.terminalLastExitNotice),
+    ),
+  onTerminalOutput,
+  onTerminalState,
+  searchWorkspace: async (input) =>
+    rpcResultSchema(workspaceSearchResultSchema).parse(
+      await invoke(IPC_CHANNELS.workspaceSearch, workspaceSearchInputSchema.parse(input)),
+    ),
 }
 
 contextBridge.exposeInMainWorld('pact', bridge)

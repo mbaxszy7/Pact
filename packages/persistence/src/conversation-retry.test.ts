@@ -7,15 +7,21 @@ import { describe, expect, it } from 'vitest'
 
 import type { DefaultSessionSettings } from '@pact/contracts'
 
-import { PactDatabase, conversationMessages, agentRuns, nativeAgentContexts } from './index.js'
+import { PactDatabase } from './index.js'
 import { copyLegacyDatabase, seedHistoricalAnswerAttempt } from './legacy-database.test-support.js'
+import { agentRuns, conversationMessages, nativeAgentContexts } from './schema/index.js'
 
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
 const settings: DefaultSessionSettings = {
   primaryAgentId: 'codex',
-  agents: { claude: { model: null, effort: null }, codex: { model: null, effort: null } },
+  secondaryAgentId: 'claude',
+  agents: {
+    claude: { model: null, effort: null },
+    codex: { model: null, effort: null },
+    agy: { model: null, effort: null },
+  },
   maxDiscussionRounds: 6,
-  runningMessagePolicy: 'immediate_safe_point',
+
   maxReviewCycles: 3,
   maxRepairAttempts: 3,
 }

@@ -9,16 +9,21 @@ import type {
   AgentNativeForkWitness,
   DefaultSessionSettings,
   RuntimeAgentId,
-  CollaborationResult,
-  CollaborationTodoDelta,
 } from '@pact/contracts'
 
-import { collaborationTaskSchema, prepareCollaborationSupplement } from '@pact/contracts'
+import {
+  advanceAutomaticCollaboration,
+  collaborationTaskSchema,
+  collaborationTurnAuthorizationSchema,
+  defaultTaskStageRoles,
+} from '@pact/contracts'
 
 import { PactDatabase } from './pact-database.js'
 import {
+  agentEventJournal,
   agentRuns,
   collaborationInputs,
+  workflowTurns,
   anchoredComments,
   conversationMessages,
   nativeAgentContexts,
@@ -42,17 +47,19 @@ const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
 const agents = ['claude', 'codex'] as const
 const settings: DefaultSessionSettings = {
   primaryAgentId: 'claude',
+  secondaryAgentId: 'codex',
   agents: {
     claude: { model: 'fixture-claude', effort: 'high' },
     codex: { model: 'fixture-codex', effort: 'high' },
+    agy: { model: 'fixture-agy', effort: 'high' },
   },
   maxDiscussionRounds: 3,
-  runningMessagePolicy: 'next_round',
+
   maxReviewCycles: 2,
   maxRepairAttempts: 2,
 }
 
-async function fixture(filePath = ':memory:', withCollaboration = false) {
+async function fixture(filePath = ':memory:', withCollaboration = false, withStageRoles = false) {
   const db = await PactDatabase.open({ filePath, migrationsFolder })
   ownedDatabases.push(db)
   const projectId = randomUUID(),
@@ -72,7 +79,7 @@ async function fixture(filePath = ':memory:', withCollaboration = false) {
   )
   db.sessionRepository.saveSettings(sourceId, {
     ...settings,
-    permissionModes: { claude: 'full', codex: 'ask' },
+    permissionModes: { claude: 'full', codex: 'ask', agy: 'ask' },
   })
   if (!withCollaboration) {
     for (const [index, agentId] of agents.entries()) {
@@ -169,40 +176,29 @@ async function fixture(filePath = ':memory:', withCollaboration = false) {
       sessionId: sourceId,
       kind: 'plan',
       revision: 0,
-      primary: 'codex',
-      drafter: 'claude',
-      implementer: 'claude',
+      protocol: 'native-workflow-v1',
+      owner: 'claude',
+      automation: 'active',
+      inputSequence: 0,
+      handledInputSequence: 0,
       reviewer: 'codex',
       task: 'Implement cancellation.',
       taskMessageId: taskMessageId,
-      stage: 'draft',
+      stage: 'plan',
       actor: 'claude',
       status: 'running',
       runId: taskMessageId,
       planVersion: 0,
       discussionRounds: 0,
-      discussionHalf: false,
       reviewCycles: 0,
       repairAttempts: 0,
-      rereview: false,
-      nextCycle: false,
+      ...(withStageRoles
+        ? { rolePolicy: 'split-stages-v1' as const, stageRoles: defaultTaskStageRoles('claude') }
+        : {}),
     })
-    const finish = (runId: string, report: CollaborationResult) => {
+    const finish = (runId: string, plan: string) => {
       const run = repo.findRun(runId)!
-      const auth = repo.collaborationTurnAuthorization(runId)!
-      const required = repo.readRequiredInputMembers(runId).items
-      const normalized = {
-        ...report,
-        submission: auth.duty,
-        inputResponses: required.map((item) => ({
-          batchId: item.batchId,
-          memberId: item.memberId,
-          disposition: 'resolved' as const,
-          reason: 'Handled the original request and its exact source.',
-          todoId: null,
-        })),
-      }
-      const answer = run.agentId === 'claude' ? 'message-1' : 'message-3'
+      const answer = runId === runIds[0] ? 'message-1' : 'message-3'
       repo.applyEvent(sourceId, runId, {
         type: 'session.started',
         agentId: run.agentId,
@@ -213,12 +209,9 @@ async function fixture(filePath = ':memory:', withCollaboration = false) {
         agentId: run.agentId,
         turnId: runId,
       })
-      repo.recordCollaborationCarrier(runId, {
-        version: 'pact-collaboration-envelope-v5',
-        answer,
-        result: normalized,
-      })
-      repo.recordCollaborationResult(runId, normalized)
+      if (run.agentId === 'claude') repo.recordWorkflowPlan(runId, { nativeId: runId, text: plan })
+      else repo.recordWorkflowReview(runId, { verdict: 'accepted' })
+      repo.recordNativeEffects(runId, 'settled')
       repo.applyEvent(sourceId, runId, {
         type: 'text.completed',
         agentId: run.agentId,
@@ -238,7 +231,6 @@ async function fixture(filePath = ':memory:', withCollaboration = false) {
           nativeSessionId: `source-${run.agentId}`,
           nativeTurnId: runId,
           bindingGeneration: 1,
-          answerFormat: 'collaboration_envelope_v5',
         },
       })
       repo.applyEvent(sourceId, runId, {
@@ -252,25 +244,7 @@ async function fixture(filePath = ':memory:', withCollaboration = false) {
         .set({ nativeEffectsState: 'settled' })
         .where(eq(agentRuns.id, runId))
         .run()
-      if (repo.collaboration(sourceId)?.reportFailure)
-        throw Error(repo.collaboration(sourceId)?.notice)
       return repo.findRun(runId)!.responseMessageId!
-    }
-    const opinion: CollaborationTodoDelta = {
-      todoId: 'ownership',
-      expectedRevision: 0,
-      operation: 'create',
-      kind: 'opinion',
-      title: 'Keep ownership together',
-      detail: 'Dispose with the request owner.',
-      recommendation: 'Use the existing lifecycle.',
-      evidence: null,
-      question: null,
-      resolutionKind: null,
-      reason: '',
-      mergeTargetId: null,
-      userSourceIds: [],
-      evidenceRefs: [],
     }
     const first = repo.beginRun({
       sessionId: sourceId,
@@ -285,14 +259,7 @@ async function fixture(filePath = ':memory:', withCollaboration = false) {
       collaboration: initial,
     })
     runIds[0] = first.run.id
-    messageIds[1] = finish(first.run.id, {
-      submission: 'plan_submission',
-      outcome: 'complete',
-      summary: 'Draft ready for review.',
-      plan: 'Draft plan',
-      todoDeltas: [opinion],
-      inputResponses: [],
-    })
+    messageIds[1] = finish(first.run.id, 'Draft plan')
     const draft = repo.collaboration(sourceId)!
     repo.saveCommentDraft({
       mode: 'create',
@@ -327,7 +294,7 @@ async function fixture(filePath = ':memory:', withCollaboration = false) {
         quote: 'Draft',
       },
     })
-    const next = prepareCollaborationSupplement(draft, 'codex', settings, 'maintain_plan')
+    const next = advanceAutomaticCollaboration(draft, settings)
     const second = repo.beginRun({
       sessionId: sourceId,
       clientMessageId: messageIds[2]!,
@@ -338,25 +305,11 @@ async function fixture(filePath = ':memory:', withCollaboration = false) {
       settingsRevision: 2,
       model: settings.agents.codex.model,
       effort: 'high',
+      expectedCollaborationRevision: draft.revision,
       collaboration: next,
     })
     runIds[1] = second.run.id
-    messageIds[3] = finish(second.run.id, {
-      submission: 'plan_adoption',
-      outcome: 'complete',
-      summary: 'One opinion needs confirmation.',
-      plan: 'Confirmed plan',
-      todoDeltas: [
-        {
-          ...opinion,
-          operation: 'propose_resolution',
-          expectedRevision: 1,
-          resolutionKind: 'not_adopted',
-          reason: 'The request already belongs to its lifecycle owner.',
-        },
-      ],
-      inputResponses: [],
-    })
+    messageIds[3] = finish(second.run.id, 'Confirmed plan')
     repo.saveCommentDraft({
       mode: 'create',
       sessionId: sourceId,
@@ -409,7 +362,7 @@ async function fixture(filePath = ':memory:', withCollaboration = false) {
 }
 function witness(
   f: Awaited<ReturnType<typeof fixture>>,
-  agentId: RuntimeAgentId,
+  agentId: 'claude' | 'codex',
   nativeSessionId = `child-${agentId}`,
 ): AgentNativeForkWitness {
   return {
@@ -431,71 +384,194 @@ function witness(
 }
 
 describe('Frozen Fork through ConversationRepository', () => {
-  it('copies exact Todo revisions, plan sources and Batch members as readonly history without dispatch authority', async () => {
-    const f = await fixture(':memory:', true)
-    const sourceTask = f.repo.collaboration(f.sourceId)!
-    expect(sourceTask).toMatchObject({ planVersion: 2, ledgerAwaitingCount: 1 })
-    const sourceTodo = f.repo.readTodoRevision(sourceTask.id, 'ownership', 2)
-    expect(sourceTodo).toMatchObject({ status: 'awaiting_review', resolutionKind: 'not_adopted' })
-    const child = f.commit(),
-      page = f.repo.read(child.sessionId)
-    const inheritedTask = page.runs.find((run) => run.agentId === 'codex')!
-    const inherited = f.repo.readPage({
+  it('strips a parent Plan revision fence and its reply eligibility from inherited history', async () => {
+    const f = await fixture(':memory:', true, true)
+    const source = f.repo.collaboration(f.sourceId)!
+    const turn = f.db.drizzle
+      .select()
+      .from(workflowTurns)
+      .where(eq(workflowTurns.runId, source.runId))
+      .get()!
+    const authorization = collaborationTurnAuthorizationSchema.parse(
+      JSON.parse(turn.authorizationJson),
+    )
+    f.db.drizzle
+      .update(workflowTurns)
+      .set({
+        stateJson: JSON.stringify({
+          ...source,
+          planRevision: {
+            requestRunId: source.runId,
+            inputSequence: source.inputSequence,
+            writeRunId: f.runIds[0],
+            planReference: source.planReference,
+          },
+        }),
+        authorizationJson: JSON.stringify({
+          ...authorization,
+          planRevisionWriteRunId: f.runIds[0],
+        }),
+      })
+      .where(eq(workflowTurns.runId, source.runId))
+      .run()
+    const child = f.commit()
+    const inherited = f.repo
+      .read(child.sessionId)
+      .runs.find((run) => run.forkSourceRunId === source.runId)!
+    const page = f.repo.readPage({
       scope: 'collaboration',
       sessionId: child.sessionId,
-      runId: inheritedTask.id,
-      projection: 'todos',
-      todoId: 'ownership',
-      todoRevision: 1,
-      todoStatus: 'source',
+      runId: inherited.id,
+      projection: 'current',
     })
-    if (inherited.scope !== 'collaboration') throw Error('Missing collaboration history')
-    expect(inherited.view).toMatchObject({
-      actionable: false,
-      task: { sessionId: child.sessionId, runId: inheritedTask.id, planVersion: 2 },
-      todo: { id: 'ownership', revision: 1, status: 'open' },
-      todoCurrent: { revision: 2, status: 'awaiting_review' },
-      todos: { group: 'active', activeCount: 1 },
+    if (page.scope !== 'collaboration') throw Error('Missing inherited collaboration')
+    expect(page.view.actionable).toBe(false)
+    expect(page.view.task?.planRevision).toBeUndefined()
+    expect(
+      f.repo.collaborationTurnAuthorization(inherited.id)?.planRevisionWriteRunId,
+    ).toBeUndefined()
+  })
+
+  it.each([false, true])(
+    'copies exact plan sources and Batch members as readonly history without dispatch authority (stageRoles=%s)',
+    async (withStageRoles) => {
+      const f = await fixture(':memory:', true, withStageRoles)
+      const sourceTask = f.repo.collaboration(f.sourceId)!
+      expect(sourceTask.stageRoles).toEqual(
+        withStageRoles ? defaultTaskStageRoles('claude') : undefined,
+      )
+      expect(sourceTask).toMatchObject({ planVersion: 1 })
+      const child = f.commit(),
+        page = f.repo.read(child.sessionId)
+      const inheritedTask = page.runs.find((run) => run.forkSourceRunId === f.runIds[1])!
+      const inherited = f.repo.readPage({
+        scope: 'collaboration',
+        sessionId: child.sessionId,
+        runId: inheritedTask.id,
+        projection: 'current',
+      })
+      if (inherited.scope !== 'collaboration') throw Error('Missing collaboration history')
+      expect(inherited.view).toMatchObject({
+        actionable: false,
+        task: { sessionId: child.sessionId, runId: inheritedTask.id, planVersion: 1 },
+      })
+      expect(inherited.view.task?.stageRoles).toEqual(sourceTask.stageRoles)
+      expect(inherited.view.task?.authorization).toBeUndefined()
+      // The frozen turn's authorization record survives as history; the live task has none.
+      expect(f.repo.collaborationTurnAuthorization(inheritedTask.id)?.stageRoles).toEqual(
+        sourceTask.stageRoles,
+      )
+      expect(f.repo.collaboration(child.sessionId)).toBeUndefined()
+      expect(
+        f.db.drizzle
+          .select()
+          .from(collaborationInputs)
+          .where(eq(collaborationInputs.sessionId, child.sessionId))
+          .all(),
+      ).toHaveLength(0)
+      expect(page.runs).toHaveLength(2)
+      const sentWith = page.messages.find((message) => message.sequence === 2)!
+      const comment = f.repo
+        .commentsForMessage(sentWith.id)
+        .find((value) => value.body === 'Plan reference')!
+      if (comment.anchor.type !== 'message' || !comment.anchor.plan)
+        throw Error('Missing inherited plan Comment')
+      expect(comment.anchor.messageId).not.toBe(f.messageIds[0])
+      expect(comment.anchor.plan.runId).not.toBe(f.runIds[0])
+      expect(comment.anchor.contentHash).toBe(hash('Draft plan'))
+      expect(f.repo.findRun(comment.anchor.plan.runId)).toMatchObject({
+        sessionId: child.sessionId,
+        userMessageId: comment.anchor.messageId,
+      })
+      expect(f.repo.collaboration(child.sessionId, comment.anchor.plan.runId, true)).toMatchObject({
+        planVersion: 1,
+      })
+      expect(
+        f.repo.collaboration(child.sessionId, comment.anchor.plan.runId)?.authorization,
+      ).toBeUndefined()
+      const sourceBatch = f.repo.inputBatchForRun(f.runIds[1]!)!
+      const inheritedBatch = f.repo.inputBatchForRun(inheritedTask.id)!
+      expect(inheritedBatch.id).not.toBe(sourceBatch.id)
+      expect(inheritedBatch.memberCount).toBe(2)
+      const frozen = f.repo.readFrozenInputBatch(inheritedTask.id, inheritedBatch.id)
+      expect(frozen.members).toHaveLength(2)
+      expect(frozen.members.map((item) => item.commentId)).toContain(comment.id)
+    },
+  )
+  it('does not transfer parent-only Plan acceptance or review control coverage to the historical Fork', async () => {
+    const f = await fixture(':memory:', true)
+    const parent = f.repo.collaboration(f.sourceId)!
+    const frozen = f.db.drizzle
+      .select()
+      .from(workflowTurns)
+      .where(eq(workflowTurns.runId, parent.runId))
+      .get()!
+    const state = collaborationTaskSchema.parse(JSON.parse(frozen.stateJson))
+    const coverage = {
+      reviewRunId: parent.review!.runId,
+      planReference: parent.planReference!,
+      fromInputSequence: 1,
+      throughInputSequence: 2,
+      producerRunId: parent.runId,
+      evaluationId: randomUUID(),
+      handoffId: hash('parent handoff'),
+      sourceFingerprint: hash('parent-only sources'),
+    }
+    const control = {
+      kind: 'repair_role_request' as const,
+      reviewRunId: parent.review!.runId,
+      reviewInputSequence: 1,
+      report: parent.review!.document,
+      scope: parent.planReference!.document,
+      producerRunId: parent.runId,
+      priorInputSequence: 1,
+      inputSequence: 2,
+      inputId: randomUUID(),
+      inputDigest: hash('parent-only control'),
+    }
+    const authorization = collaborationTurnAuthorizationSchema.parse({
+      ...collaborationTurnAuthorizationSchema.parse(JSON.parse(frozen.authorizationJson)),
+      replyIntentBasis: {
+        kind: control.kind,
+        inputId: control.inputId,
+        inputDigest: control.inputDigest,
+        priorInputSequence: 1,
+        taskRevision: parent.revision,
+        review: parent.review,
+      },
     })
-    expect(inherited.view.task?.approvedPlanVersion).toBeUndefined()
-    expect(inherited.view.task?.authorization).toBeUndefined()
+    f.db.drizzle
+      .update(workflowTurns)
+      .set({
+        stateJson: JSON.stringify(
+          collaborationTaskSchema.parse({
+            ...state,
+            planAcceptanceCoverage: coverage,
+            reviewControlCoverage: control,
+          }),
+        ),
+        authorizationJson: JSON.stringify(authorization),
+      })
+      .where(eq(workflowTurns.runId, parent.runId))
+      .run()
+    const child = f.commit()
+    const inherited = f.repo
+      .read(child.sessionId)
+      .runs.find((run) => run.forkSourceRunId === parent.runId)!
+    expect(
+      f.repo.collaboration(child.sessionId, inherited.id)?.planAcceptanceCoverage,
+    ).toBeUndefined()
+    expect(
+      f.repo.collaboration(child.sessionId, inherited.id)?.reviewControlCoverage,
+    ).toBeUndefined()
+    expect(f.repo.collaborationTurnAuthorization(inherited.id)?.replyIntentBasis).toBeUndefined()
     expect(f.repo.collaboration(child.sessionId)).toBeUndefined()
     expect(
-      f.db.drizzle
-        .select()
-        .from(collaborationInputs)
-        .where(eq(collaborationInputs.sessionId, child.sessionId))
-        .all(),
-    ).toHaveLength(0)
-    expect(page.runs).toHaveLength(2)
-    const sentWith = page.messages.find((message) => message.sequence === 2)!
-    const comment = f.repo
-      .commentsForMessage(sentWith.id)
-      .find((value) => value.body === 'Plan reference')!
-    if (comment.anchor.type !== 'message' || !comment.anchor.plan)
-      throw Error('Missing inherited plan Comment')
-    expect(comment.anchor.messageId).not.toBe(f.messageIds[0])
-    expect(comment.anchor.plan.runId).not.toBe(f.runIds[0])
-    expect(comment.anchor.contentHash).toBe(hash('Draft plan'))
-    expect(f.repo.findRun(comment.anchor.plan.runId)).toMatchObject({
-      sessionId: child.sessionId,
-      userMessageId: comment.anchor.messageId,
-    })
-    expect(f.repo.collaboration(child.sessionId, comment.anchor.plan.runId, true)).toMatchObject({
-      plan: 'Draft plan',
-      planVersion: 1,
-    })
-    expect(
-      f.repo.collaboration(child.sessionId, comment.anchor.plan.runId)?.approvedPlanVersion,
-    ).toBeUndefined()
-    const sourceBatch = f.repo.inputBatchForRun(f.runIds[1]!)!
-    const inheritedBatch = f.repo.inputBatchForRun(inheritedTask.id)!
-    expect(inheritedBatch.id).not.toBe(sourceBatch.id)
-    expect(inheritedBatch.memberCount).toBe(2)
-    const frozen = f.repo.readFrozenInputBatch(inheritedTask.id, inheritedBatch.id)
-    expect(frozen.members).toHaveLength(2)
-    expect(frozen.members.map((item) => item.commentId)).toContain(comment.id)
+      f.db.drizzle.select().from(workflowTurns).where(eq(workflowTurns.runId, parent.runId)).get()
+        ?.stateJson,
+    ).toContain(coverage.evaluationId)
   })
+
   it('refuses a plan Comment whose source Run lies outside the frozen prefix', async () => {
     const f = await fixture()
     f.db.drizzle
@@ -602,9 +678,6 @@ describe('Frozen Fork through ConversationRepository', () => {
         projectId: f.db.sessionRepository.find(f.sourceId)!.projectId,
         agentId: 'claude',
         root: '/owned/fork',
-        rootDevice: '1',
-        rootInode: '1',
-        stagingRoot: '/owned/staging',
         state: 'recovery_required',
         fileCount: 0,
         projectionPending: false,
@@ -657,7 +730,7 @@ describe('Frozen Fork through ConversationRepository', () => {
     expect(f.db.drizzle.select().from(sessions).all()).toHaveLength(1)
     f.db.sessionRepository.saveSettings(f.sourceId, {
       ...settings,
-      permissionModes: { claude: 'full', codex: 'ask' },
+      permissionModes: { claude: 'full', codex: 'ask', agy: 'ask' },
       maxDiscussionRounds: 4,
     })
     expect(() => f.repo.commitFork(randomUUID(), selection, f.boundaries, ['claude'])).toThrow(
@@ -831,8 +904,8 @@ it('admits a 9000-message frozen prefix when its actual complete material is bel
           id: randomUUID(),
           sessionId: f.sourceId,
           role: 'user' as const,
-          // Retain the original serialized workload after adding nullable Skill metadata.
-          content: 'x'.repeat(478),
+          // Retain the original serialized workload after adding nullable Skill, side-chat origin, and workspace restore metadata.
+          content: 'x'.repeat(424),
           state: 'complete' as const,
           sequence: start + index,
           createdAt: timestamp,
@@ -857,4 +930,139 @@ it('admits a 9000-message frozen prefix when its actual complete material is bel
       .get()!.count,
   ).toBe(9000)
   expect(performance.now() - start).toBeLessThan(10_000)
+})
+
+it('evaluates checkpoint restore fork eligibility, target anchor, and excludeJournalSequence commit fencing', async () => {
+  const f = await fixture()
+  const session = f.db.sessionRepository.find(f.sourceId)!
+  const eligibleContext = f.repo.evaluateCheckpointRestoreContext({
+    sessionId: f.sourceId,
+    checkpoint: { kind: 'turn_settled', runId: f.runIds[1]! },
+    settings: session.settings,
+    settingsRevision: session.settingsRevision,
+  })
+  expect(eligibleContext.forkEligibility).toMatchObject({
+    eligible: true,
+    reason: null,
+    targetMessageId: f.messageIds[3],
+    messageRevision: 0,
+    settingsRevision: session.settingsRevision,
+    fullAccessAgents: ['claude'],
+  })
+  expect(eligibleContext.forkEligibility.sourceRevision).toBeTruthy()
+  expect(eligibleContext.targetAnchor).toMatchObject({
+    agentId: 'codex',
+    messageId: f.messageIds[3],
+    preview: 'message-3',
+  })
+
+  const baselineContext = f.repo.evaluateCheckpointRestoreContext({
+    sessionId: f.sourceId,
+    checkpoint: { kind: 'task_baseline', runId: null },
+    settings: session.settings,
+    settingsRevision: session.settingsRevision,
+  })
+  expect(baselineContext.forkEligibility.eligible).toBe(false)
+  expect(baselineContext.targetAnchor).toBeNull()
+
+  const protectiveContext = f.repo.evaluateCheckpointRestoreContext({
+    sessionId: f.sourceId,
+    checkpoint: { kind: 'protective_restore', runId: null },
+    settings: session.settings,
+    settingsRevision: session.settingsRevision,
+  })
+  expect(protectiveContext.forkEligibility.eligible).toBe(false)
+  expect(protectiveContext.targetAnchor).toBeNull()
+
+  // Simulate Phase 2 appending a single workspace.checkpoint_restored row after selectForkSource.
+  const selection = f.select()
+  const beforeSeq = f.repo.latestJournalSequence(f.sourceId)
+  const checkpointId = randomUUID()
+  const restoreSeq = (beforeSeq ?? -1) + 1
+  f.db.drizzle
+    .insert(agentEventJournal)
+    .values({
+      sessionId: f.sourceId,
+      sequence: restoreSeq,
+      runId: `checkpoint_restore:${checkpointId}`,
+      eventType: 'workspace.checkpoint_restored',
+      payload: JSON.stringify({
+        checkpointId,
+        appliedFileCount: 1,
+        files: [{ path: 'src/a.ts', action: 'modify' }],
+      }),
+      createdAt: timestamp,
+    })
+    .run()
+
+  // Without excludeJournalSequence, commitFork strictly detects the journal advance.
+  expect(() => f.repo.commitFork(randomUUID(), selection, f.boundaries, ['claude'])).toThrow(
+    /Source history changed/u,
+  )
+
+  const foundRestoreSeq = f.repo.findCheckpointRestoreJournalSequence(
+    f.sourceId,
+    checkpointId,
+    beforeSeq,
+  )
+  expect(foundRestoreSeq).toBe(restoreSeq)
+
+  // If ANY OTHER concurrent journal event ALSO landed, excludeJournalSequence still rejects cleanly.
+  const rogueSelection = f.select()
+  const beforeRogue = f.repo.latestJournalSequence(f.sourceId)
+  const cp2 = randomUUID()
+  const restoreSeq2 = (beforeRogue ?? -1) + 1
+  f.db.drizzle
+    .insert(agentEventJournal)
+    .values([
+      {
+        sessionId: f.sourceId,
+        sequence: restoreSeq2,
+        runId: `checkpoint_restore:${cp2}`,
+        eventType: 'workspace.checkpoint_restored',
+        payload: JSON.stringify({ checkpointId: cp2, appliedFileCount: 1, files: [] }),
+        createdAt: timestamp,
+      },
+      {
+        sessionId: f.sourceId,
+        sequence: restoreSeq2 + 1,
+        runId: randomUUID(),
+        eventType: 'run.started',
+        payload: '{}',
+        createdAt: timestamp,
+      },
+    ])
+    .run()
+  expect(() =>
+    f.repo.commitFork(randomUUID(), rogueSelection, f.boundaries, ['claude'], {
+      excludeJournalSequence: restoreSeq2,
+    }),
+  ).toThrow(/Source history changed/u)
+
+  // On a clean post-restore selection (only ONE restore row added), excludeJournalSequence allows commitFork.
+  const cleanSelection = f.select()
+  const beforeClean = f.repo.latestJournalSequence(f.sourceId)
+  const cp3 = randomUUID()
+  const restoreSeq3 = (beforeClean ?? -1) + 1
+  f.db.drizzle
+    .insert(agentEventJournal)
+    .values({
+      sessionId: f.sourceId,
+      sequence: restoreSeq3,
+      runId: `checkpoint_restore:${cp3}`,
+      eventType: 'workspace.checkpoint_restored',
+      payload: JSON.stringify({
+        checkpointId: cp3,
+        appliedFileCount: 1,
+        files: [{ path: 'src/a.ts', action: 'modify' }],
+      }),
+      createdAt: timestamp,
+    })
+    .run()
+  const fork = f.repo.commitFork(randomUUID(), cleanSelection, f.boundaries, ['claude'], {
+    excludeJournalSequence: restoreSeq3,
+  })
+  expect(fork.sourceMessageId).toBe(f.messageIds[3])
+  expect(f.repo.unseenWorkspaceStateEvents(fork.sessionId, 'claude')).toEqual([])
+  expect(f.repo.unseenWorkspaceStateEvents(fork.sessionId, 'codex')).toEqual([])
 })

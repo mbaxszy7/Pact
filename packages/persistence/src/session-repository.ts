@@ -4,6 +4,7 @@ import {
   desc,
   eq,
   gt,
+  gte,
   inArray,
   isNull,
   lt,
@@ -23,34 +24,122 @@ import type {
   SessionCatalogChange,
   SessionCatalogCursor,
   SessionCatalogPage,
+  SessionSidebarHiddenInput,
   NativeSessionRow,
   NativeSessionOpenInput,
   NativeJumpListSuppressionInput,
+  SessionPage,
+  SessionPageInput,
+  SessionPageScope,
+  SessionPageCursor,
+  SessionGroupPage,
+  SessionGroupPageInput,
+  SessionGroupDetail,
+  SessionGroupDetailInput,
+  SessionMembership,
+  SessionMembershipInput,
+  LocateSessionNavigationInput,
+  LocatedSessionNavigation,
+  SessionCreationState,
+  SessionCreationStateInput,
+  CreateSessionGroupInput,
+  UpdateSessionGroupInput,
+  MoveSessionGroupInput,
+  DissolveSessionGroupInput,
+  SetSessionGroupInput,
+  SessionGroupMutation,
+  ListSideChatsInput,
+  ListSideChatsPage,
+  SideChatCursor,
+  SideChatSummary,
+  SessionWorktreeSummary,
 } from '@pact/contracts'
 
-import { SESSION_CATALOG_PAGE_BYTES, SESSION_CATALOG_PAGE_ITEMS } from '@pact/contracts'
+import {
+  isAgentInPair,
+  resolveActiveAgentPair,
+  SESSION_CATALOG_PAGE_BYTES,
+  SESSION_CATALOG_PAGE_ITEMS,
+  SIDE_CHAT_LIST_PAGE_BYTES,
+  SIDE_CHAT_LIST_PAGE_ITEMS,
+  sideChatAnchorSchema,
+  type RuntimeAgentId,
+} from '@pact/contracts'
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
-import { updateSessionNativeMetadata } from './native-presence-metadata.js'
+import {
+  liveProjects,
+  liveRootSessions,
+  liveSessions,
+  liveSideChatsOf,
+  sidebarVisibleSessions,
+} from './live-predicates.js'
+import {
+  refreshNativeSessionMetadata,
+  updateSessionNativeMetadata,
+} from './native-presence-metadata.js'
 import {
   agentRuns,
+  collaborationInputs,
+  collaborationTasks,
+  conversationInputBatches,
   conversationMessages,
+  nativeForkIntents,
+  nativeRebuildOperations,
+  relayDecisions,
   sessionCatalogRevisions,
   sessionSettingsRevisions,
+  sessionWorktrees,
   sessions,
   sessionForkOperations,
   nativeAgentContexts,
   projects,
   nativePresenceMetadata,
   sessionOpenOperations,
+  sessionGroups,
+  sessionGroupMembers,
 } from './schema/index.js'
+import {
+  syncSessionArchiveFlagTx,
+  syncSessionSearchDocTx,
+  syncWorktreeSearchDocTx,
+} from './search-index-mutations.js'
+import { isRetiredAgentRecoverySettled } from './session-issues.js'
 import {
   deriveSessionActivity,
   hasUnreadSessionMessage,
   projectSessionTitle,
   type LatestRunActivity,
 } from './session-projection.js'
+import {
+  bumpCatalogRevision,
+  createSessionGroup as createSessionGroupQuery,
+  dissolveIfSidebarEmpty,
+  dissolveSessionGroup as dissolveSessionGroupQuery,
+  locateSessionNavigation as locateSessionNavigationQuery,
+  moveSessionGroup as moveSessionGroupQuery,
+  navigationCursor,
+  readCatalogRevision,
+  readGroupRevision,
+  readSessionCreationState as readSessionCreationStateQuery,
+  readSessionGroup as readSessionGroupQuery,
+  readSessionGroups as readSessionGroupsQuery,
+  readSessionMembership as readSessionMembershipQuery,
+  sameScope,
+  setSessionGroup as setSessionGroupQuery,
+  shiftMembers,
+  StaleSessionGroupError,
+  type SessionGroupHost,
+  updateSessionGroup as updateSessionGroupQuery,
+} from './session-repository/session-group-queries.js'
+import {
+  SessionWorktreeConflictError,
+  toSessionWorktreeSummary,
+} from './session-worktree-repository.js'
+import { trimToSurrogateSafePrefix } from './side-chat-persistence.js'
+
+export { StaleSessionGroupError }
 import {
   assertArchiveCommit,
   assertProjectAvailable,
@@ -60,6 +149,14 @@ import {
 type SessionRow = typeof sessions.$inferSelect
 type SettingsRevisionRow = typeof sessionSettingsRevisions.$inferSelect
 type SettingsRevisionValues = typeof sessionSettingsRevisions.$inferInsert
+type DrizzleTransaction = Parameters<Parameters<PactDrizzleDatabase['transaction']>[0]>[0]
+
+type NavigationAnchor = {
+  id: string
+  createdAt: string
+  groupPosition?: number | undefined
+}
+type NavigationEntry = { session: CollaborationSession; groupPosition: number | null }
 
 function nativeMenuText(value: string): string {
   // Native menu labels must not retain control characters from user-owned titles.
@@ -92,6 +189,30 @@ export class OversizedCatalogSessionError extends Error {
     super(`${identity} exceeds the 1 MiB Catalog limit. Its saved data was not truncated.`)
   }
 }
+
+export class SessionSettingsConflictError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'SessionSettingsConflictError'
+  }
+}
+
+const sessionForkErrorExpr = sql<number>`EXISTS (
+  SELECT 1 FROM ${sessionForkOperations} f
+  WHERE f.session_id=${sessions.id}
+    AND (
+      f.ready=0
+      OR (SELECT count(*) FROM ${nativeAgentContexts} c WHERE c.session_id=f.session_id)<2
+      OR EXISTS (
+        SELECT 1 FROM ${nativeForkIntents} i
+        WHERE i.operation_id=f.id
+          AND NOT EXISTS (
+            SELECT 1 FROM ${nativeAgentContexts} c
+            WHERE c.session_id=f.session_id AND c.agent_id=i.agent_id
+          )
+      )
+    )
+)`
 
 export class SessionRepository {
   constructor(private readonly database: PactDrizzleDatabase) {}
@@ -146,15 +267,16 @@ export class SessionRepository {
   }
 
   nativeRecent(): NativeSessionRow[] {
-    const ids = this.database
-      .select({ id: sessions.id })
-      .from(sessions)
-      .where(
-        sql`${sessions.workspaceVisible} = 1 AND ${sessions.needsAttention} = 0 AND ${sessions.lastOpenedOrdinal} IS NOT NULL`,
-      )
-      .orderBy(desc(sessions.lastOpenedOrdinal), desc(sessions.id))
-      .limit(18)
-      .all()
+    const ids = this.database.all<{ id: string }>(sql`
+      SELECT ${sessions.id} AS id
+      FROM ${sessions} INDEXED BY sessions_native_recent_idx
+      WHERE ${sessions.workspaceVisible} = 1
+        AND ${sessions.needsAttention} = 0
+        AND ${sessions.lastOpenedOrdinal} IS NOT NULL
+        AND ${sessions.parentSessionId} IS NULL
+      ORDER BY ${sessions.lastOpenedOrdinal} DESC, ${sessions.id} DESC
+      LIMIT 18
+    `)
     return ids.flatMap((row) => {
       const item = this.findNativeRow(row.id)
       return item ? [item] : []
@@ -165,17 +287,28 @@ export class SessionRepository {
     // The two indexed partitions cover every visible opened Session. Their top
     // five can contribute at most ten candidates to the final five.
     const select = (attention: boolean) =>
-      this.database
-        .select({ id: sessions.id, ordinal: sessions.lastOpenedOrdinal })
-        .from(sessions)
-        .where(
-          attention
-            ? sql`${sessions.workspaceVisible} = 1 AND ${sessions.needsAttention} = 1 AND ${sessions.lastOpenedOrdinal} IS NOT NULL`
-            : sql`${sessions.workspaceVisible} = 1 AND ${sessions.needsAttention} = 0 AND ${sessions.lastOpenedOrdinal} IS NOT NULL`,
-        )
-        .orderBy(desc(sessions.lastOpenedOrdinal), desc(sessions.id))
-        .limit(5)
-        .all()
+      this.database.all<{ id: string; ordinal: number | null }>(
+        attention
+          ? sql`
+              SELECT ${sessions.id} AS id, ${sessions.lastOpenedOrdinal} AS ordinal
+              FROM ${sessions} INDEXED BY sessions_native_attention_idx
+              WHERE ${sessions.workspaceVisible} = 1
+                AND ${sessions.needsAttention} = 1
+                AND ${sessions.lastOpenedOrdinal} IS NOT NULL
+              ORDER BY ${sessions.lastOpenedOrdinal} DESC, ${sessions.id} DESC
+              LIMIT 5
+            `
+          : sql`
+              SELECT ${sessions.id} AS id, ${sessions.lastOpenedOrdinal} AS ordinal
+              FROM ${sessions} INDEXED BY sessions_native_recent_idx
+              WHERE ${sessions.workspaceVisible} = 1
+                AND ${sessions.needsAttention} = 0
+                AND ${sessions.lastOpenedOrdinal} IS NOT NULL
+                AND ${sessions.parentSessionId} IS NULL
+              ORDER BY ${sessions.lastOpenedOrdinal} DESC, ${sessions.id} DESC
+              LIMIT 5
+            `,
+      )
     return [...select(false), ...select(true)]
       .toSorted(
         (a, b) => (b.ordinal ?? 0) - (a.ordinal ?? 0) || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
@@ -231,6 +364,7 @@ export class SessionRepository {
         session: {
           id: sessions.id,
           projectId: sessions.projectId,
+          parentSessionId: sessions.parentSessionId,
           title: sessions.title,
           titleSource: sessions.titleSource,
           lastSeen: sessions.lastSeenMessageSequence,
@@ -245,17 +379,14 @@ export class SessionRepository {
       })
       .from(sessions)
       .innerJoin(projects, eq(projects.id, sessions.projectId))
-      .where(
-        and(
-          eq(sessions.id, sessionId),
-          isNull(sessions.archivedAt),
-          sql`${sessions.status} <> 'archived'`,
-          isNull(projects.archivedAt),
-        ),
-      )
+      .where(and(eq(sessions.id, sessionId), liveSessions(), liveProjects()))
       .get()
     if (!row) return undefined
-    const title = projectSessionTitle(row.session.title, row.session.titleSource).title
+    const title = projectSessionTitle(
+      row.session.title,
+      row.session.titleSource,
+      row.session.parentSessionId ? 'New side chat' : 'New session',
+    ).title
     return {
       sessionId: row.session.id,
       projectId: row.session.projectId,
@@ -269,14 +400,44 @@ export class SessionRepository {
   }
 
   resolveNativeSession(sessionId: string): SessionCatalogChange {
-    if (!this.findNativeRow(sessionId))
-      throw new Error('This Session or its Project is archived or no longer available.')
-    return this.change(sessionId)
+    return this.database.transaction((transaction) => {
+      const row = this.findNativeRow(sessionId)
+      if (!row) throw new Error('This Session or its Project is archived or no longer available.')
+      const meta = transaction
+        .select({ parentSessionId: sessions.parentSessionId })
+        .from(sessions)
+        .where(eq(sessions.id, sessionId))
+        .get()
+      if (meta?.parentSessionId) {
+        if (!this.findNativeRow(meta.parentSessionId))
+          throw new Error('This Session or its Project is archived or no longer available.')
+        const resolvedSideChat = this.find(sessionId)
+        const result: SessionCatalogChange = {
+          ...this.change(meta.parentSessionId),
+          groupRevision: readGroupRevision(transaction, row.projectId).revision,
+          ...(resolvedSideChat ? { resolvedSideChat } : {}),
+        }
+        if (SessionRepository.responseBytes(result) > SESSION_CATALOG_PAGE_BYTES) {
+          throw new OversizedCatalogSessionError(result.session)
+        }
+        return result
+      }
+      return {
+        ...this.change(sessionId),
+        groupRevision: readGroupRevision(transaction, row.projectId).revision,
+      }
+    })
   }
 
   recordNativeOpened(input: NativeSessionOpenInput): boolean {
     return this.database.transaction((transaction) => {
       if (!this.findNativeRow(input.sessionId)) throw new Error('This Session is unavailable.')
+      const target = transaction
+        .select({ parentSessionId: sessions.parentSessionId })
+        .from(sessions)
+        .where(eq(sessions.id, input.sessionId))
+        .get()
+      if (target?.parentSessionId) return false
       const prior = transaction
         .select()
         .from(sessionOpenOperations)
@@ -369,14 +530,20 @@ export class SessionRepository {
       const rows = transaction
         .select({
           session: sessions,
-          forkError: sql<number>`EXISTS (SELECT 1 FROM ${sessionForkOperations} f WHERE f.session_id=${sessions.id} AND (f.ready=0 OR (SELECT count(*) FROM ${nativeAgentContexts} c WHERE c.session_id=f.session_id)<>2))`,
+          forkError: sessionForkErrorExpr,
           settings: sessionSettingsRevisions,
+          worktree: sessionWorktrees,
           latestRun: {
             agentId: agentRuns.agentId,
             status: agentRuns.status,
             attemptCount: agentRuns.attemptCount,
           },
           latestCompletedMessageSequence: latestCompletedSequence,
+          groupId: sql<
+            string | null
+          >`(SELECT group_id FROM session_group_members m WHERE m.session_id = ${sessions.id})`.as(
+            'session_group_id',
+          ),
         })
         .from(sessions)
         .innerJoin(
@@ -386,15 +553,9 @@ export class SessionRepository {
             eq(sessionSettingsRevisions.revision, sessions.settingsRevision),
           ),
         )
+        .leftJoin(sessionWorktrees, eq(sessionWorktrees.id, sessions.worktreeId))
         .leftJoin(agentRuns, eq(agentRuns.id, latestRunId))
-        .where(
-          and(
-            eq(sessions.projectId, projectId),
-            isNull(sessions.archivedAt),
-            sql`${sessions.status} <> 'archived'`,
-            after,
-          ),
-        )
+        .where(and(eq(sessions.projectId, projectId), liveRootSessions(), after))
         .orderBy(desc(sessions.createdAt), desc(sessions.id))
         .limit(SESSION_CATALOG_PAGE_ITEMS + 1)
         .all()
@@ -408,6 +569,15 @@ export class SessionRepository {
           row.settings,
           row.latestRun ?? undefined,
           row.latestCompletedMessageSequence ?? undefined,
+          row.groupId,
+          undefined,
+          row.worktree
+            ? row.worktree.status === 'removed'
+              ? row.session.status === 'archived'
+                ? undefined
+                : { ...toSessionWorktreeSummary(row.worktree), status: 'missing' as const }
+              : toSessionWorktreeSummary(row.worktree)
+            : undefined,
         )
         if (row.forkError) projected.activity = { state: 'error' }
         const entityBytes = Buffer.byteLength(JSON.stringify(projected), 'utf8') + 1
@@ -437,12 +607,476 @@ export class SessionRepository {
     })
   }
 
+  /** Keyset-paginated list of non-archived side chats under a parent Session (<=5 items / <=64 KiB). */
+  listSideChatsPage(input: ListSideChatsInput): ListSideChatsPage {
+    const limit = Math.min(
+      Math.max(1, input.limit ?? SIDE_CHAT_LIST_PAGE_ITEMS),
+      SIDE_CHAT_LIST_PAGE_ITEMS,
+    )
+    const direction = input.direction ?? 'older'
+    return this.database.transaction((transaction) => {
+      const parent = transaction
+        .select({ id: sessions.id, parentSessionId: sessions.parentSessionId })
+        .from(sessions)
+        .where(eq(sessions.id, input.parentSessionId))
+        .get()
+      if (!parent) throw new Error('Session does not exist.')
+      if (parent.parentSessionId) throw new Error('Side chats cannot contain nested side chats.')
+
+      const scopeFilter = and(liveSideChatsOf(input.parentSessionId))
+      const counts = transaction
+        .select({
+          activeCount: sql<number>`coalesce(sum(CASE WHEN (${sessions.needsAttention} = 1 OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.session_id = "sessions"."id" AND r.fork_source_run_id IS NULL AND r.control_disposition <> 'abandoned' AND r.status IN ('starting', 'running', 'recovering') LIMIT 1)) THEN 1 ELSE 0 END), 0)`,
+          attentionCount: sql<number>`coalesce(sum(CASE WHEN ${sessions.needsAttention} = 1 THEN 1 ELSE 0 END), 0)`,
+          unreadCount: sql<number>`coalesce(sum(CASE WHEN (${sessions.lastSeenMessageSequence} IS NOT NULL AND (SELECT max(m.sequence) FROM conversation_messages m WHERE m.session_id = "sessions"."id" AND m.role = 'assistant' AND m.state = 'complete' AND m.is_visible = 1) > ${sessions.lastSeenMessageSequence}) THEN 1 ELSE 0 END), 0)`,
+        })
+        .from(sessions)
+        .where(scopeFilter)
+        .get()!
+
+      const cursorBoundary = input.cursor
+        ? direction === 'older'
+          ? or(
+              lt(sessions.createdAt, input.cursor.createdAt),
+              and(eq(sessions.createdAt, input.cursor.createdAt), lt(sessions.id, input.cursor.id)),
+            )
+          : or(
+              gt(sessions.createdAt, input.cursor.createdAt),
+              and(eq(sessions.createdAt, input.cursor.createdAt), gt(sessions.id, input.cursor.id)),
+            )
+        : undefined
+
+      const rows = transaction
+        .select({
+          id: sessions.id,
+          parentSessionId: sessions.parentSessionId,
+          projectId: sessions.projectId,
+          title: sessions.title,
+          titleSource: sessions.titleSource,
+          sideChatOrigin: sessions.sideChatOrigin,
+          anchorQuotePreview: sessions.anchorQuotePreview,
+          status: sessions.status,
+          needsAttention: sessions.needsAttention,
+          lastSeenMessageSequence: sessions.lastSeenMessageSequence,
+          latestCompleteAssistantSequence: sql<number | null>`(
+            SELECT max(m.sequence)
+            FROM conversation_messages m
+            WHERE m.session_id = "sessions"."id"
+              AND m.role = 'assistant'
+              AND m.state = 'complete'
+              AND m.is_visible = 1
+          )`,
+          createdAt: sessions.createdAt,
+          updatedAt: sessions.updatedAt,
+          isRunning: sql<number>`EXISTS (
+            SELECT 1 FROM agent_runs r
+            WHERE r.session_id = "sessions"."id"
+              AND r.fork_source_run_id IS NULL
+              AND r.control_disposition <> 'abandoned'
+              AND r.status IN ('starting', 'running', 'recovering')
+            LIMIT 1
+          )`,
+          previewRaw: sql<string | null>`(
+            SELECT substr(m.content, 1, 512)
+            FROM conversation_messages m
+            WHERE m.session_id = "sessions"."id"
+              AND m.is_visible = 1
+              AND length(trim(m.content)) > 0
+            ORDER BY m.sequence DESC
+            LIMIT 1
+          )`,
+        })
+        .from(sessions)
+        .where(and(scopeFilter, cursorBoundary))
+        .orderBy(
+          direction === 'older' ? desc(sessions.createdAt) : asc(sessions.createdAt),
+          direction === 'older' ? desc(sessions.id) : asc(sessions.id),
+        )
+        .limit(limit + 1)
+        .all()
+
+      const sliced = rows.slice(0, limit)
+      const ordered = direction === 'newer' ? sliced.toReversed() : sliced
+      const items: SideChatSummary[] = ordered.map((row) => {
+        const title = projectSessionTitle(row.title, row.titleSource, 'New side chat')
+        const normalizedPreview = row.previewRaw
+          ? trimToSurrogateSafePrefix(row.previewRaw.replace(/\s+/gu, ' ').trim(), 240)
+          : ''
+        return {
+          id: row.id,
+          parentSessionId: row.parentSessionId ?? input.parentSessionId,
+          projectId: row.projectId,
+          title: title.title,
+          origin: row.sideChatOrigin ?? 'btw',
+          anchorQuotePreview: row.anchorQuotePreview ?? null,
+          previewText: normalizedPreview || null,
+          status: row.status,
+          isRunning: Boolean(row.isRunning),
+          needsAttention: row.needsAttention,
+          hasUnread: hasUnreadSessionMessage(
+            row.lastSeenMessageSequence,
+            row.latestCompleteAssistantSequence ?? undefined,
+          ),
+          createdAt: row.createdAt,
+          updatedAt: row.updatedAt,
+        }
+      })
+
+      const pagePayload = (
+        entries: SideChatSummary[],
+        older: boolean,
+        newer: boolean,
+      ): ListSideChatsPage => ({
+        parentSessionId: input.parentSessionId,
+        items: entries,
+        nextCursor:
+          older && entries.length
+            ? { createdAt: entries.at(-1)!.createdAt, id: entries.at(-1)!.id }
+            : null,
+        prevCursor:
+          newer && entries.length ? { createdAt: entries[0]!.createdAt, id: entries[0]!.id } : null,
+        hasMoreOlder: older,
+        hasMoreNewer: newer,
+        activeCount: counts.activeCount,
+        attentionCount: counts.attentionCount,
+        unreadCount: counts.unreadCount,
+      })
+
+      const existsEdge = (dir: 'older' | 'newer', edge: SideChatCursor): boolean =>
+        Boolean(
+          transaction
+            .select({ id: sessions.id })
+            .from(sessions)
+            .where(
+              and(
+                scopeFilter,
+                dir === 'older'
+                  ? or(
+                      lt(sessions.createdAt, edge.createdAt),
+                      and(eq(sessions.createdAt, edge.createdAt), lt(sessions.id, edge.id)),
+                    )
+                  : or(
+                      gt(sessions.createdAt, edge.createdAt),
+                      and(eq(sessions.createdAt, edge.createdAt), gt(sessions.id, edge.id)),
+                    ),
+              ),
+            )
+            .limit(1)
+            .get(),
+        )
+
+      let hasMoreOlder = items.length
+        ? direction === 'older' && rows.length > items.length
+          ? true
+          : existsEdge('older', items.at(-1)!)
+        : input.cursor
+          ? existsEdge('older', input.cursor)
+          : false
+      let hasMoreNewer = items.length
+        ? direction === 'newer' && rows.length > items.length
+          ? true
+          : input.cursor
+            ? existsEdge('newer', items[0]!)
+            : false
+        : input.cursor
+          ? existsEdge('newer', input.cursor)
+          : false
+
+      let page = pagePayload(items, hasMoreOlder, hasMoreNewer)
+      while (Buffer.byteLength(JSON.stringify(page), 'utf8') > SIDE_CHAT_LIST_PAGE_BYTES) {
+        if (items.length <= 1) {
+          throw new Error('Side chat summary exceeded the 64 KiB page budget.')
+        }
+        if (direction === 'newer') items.shift()
+        else items.pop()
+        hasMoreOlder = existsEdge('older', items.at(-1)!)
+        hasMoreNewer = existsEdge('newer', items[0]!)
+        page = pagePayload(items, hasMoreOlder, hasMoreNewer)
+      }
+      return page
+    })
+  }
+
+  readSessionPage(input: SessionPageInput): SessionPage {
+    return this.database.transaction((transaction) => {
+      const revision = readCatalogRevision(transaction)
+      const { revision: groupRevision } = readGroupRevision(transaction, input.projectId, 'visible')
+      if (input.scope.kind === 'group') {
+        const group = transaction
+          .select({ id: sessionGroups.id })
+          .from(sessionGroups)
+          .where(
+            and(
+              eq(sessionGroups.projectId, input.projectId),
+              eq(sessionGroups.id, input.scope.groupId),
+            ),
+          )
+          .get()
+        if (!group) throw new Error('The target Session group no longer exists.')
+      }
+      const direction = input.cursor?.direction ?? 'older'
+      if (
+        input.cursor &&
+        (input.cursor.projectId !== input.projectId ||
+          input.cursor.revision !== revision ||
+          !sameScope(input.cursor.scope, input.scope))
+      ) {
+        throw new StaleCatalogCursorError()
+      }
+      const rows = SessionRepository.readNavigationWindow(
+        transaction,
+        input.projectId,
+        input.scope,
+        direction,
+        SESSION_CATALOG_PAGE_ITEMS + 1,
+        input.cursor,
+      )
+      const entries: NavigationEntry[] = []
+      let usedBytes = 1024
+      for (const entry of rows) {
+        if (entries.length === SESSION_CATALOG_PAGE_ITEMS) break
+        const entityBytes = Buffer.byteLength(JSON.stringify(entry.session), 'utf8') + 1
+        if (entityBytes + 1024 > SESSION_CATALOG_PAGE_BYTES)
+          throw new OversizedCatalogSessionError(entry.session)
+        if (usedBytes + entityBytes > SESSION_CATALOG_PAGE_BYTES) break
+        entries.push(entry)
+        usedBytes += entityBytes
+      }
+      const hasMore = rows.length > entries.length
+      const page = direction === 'newer' ? entries.toReversed() : entries
+      const last = page.at(-1)
+      const first = page[0]
+      const nextCursor =
+        (direction === 'older' ? hasMore : Boolean(input.cursor)) && last
+          ? navigationCursor(input.projectId, input.scope, revision, 'older', last)
+          : undefined
+      const previousCursor =
+        (direction === 'newer' ? hasMore : Boolean(input.cursor)) && first
+          ? navigationCursor(input.projectId, input.scope, revision, 'newer', first)
+          : undefined
+      const hasGroups = Boolean(
+        transaction
+          .select({ id: sessionGroups.id })
+          .from(sessionGroups)
+          .where(eq(sessionGroups.projectId, input.projectId))
+          .limit(1)
+          .get(),
+      )
+      return {
+        kind: 'page',
+        projectId: input.projectId,
+        scope: input.scope,
+        revision,
+        groupRevision,
+        sessions: page.map((entry) => entry.session),
+        hasGroups,
+        ...(nextCursor ? { nextCursor } : {}),
+        ...(previousCursor ? { previousCursor } : {}),
+      }
+    })
+  }
+
+  private static readNavigationWindow(
+    transaction: DrizzleTransaction,
+    projectId: string,
+    scope: SessionPageScope,
+    direction: SessionPageCursor['direction'],
+    limit: number,
+    anchor?: NavigationAnchor,
+    inclusive = false,
+  ): NavigationEntry[] {
+    const forward = direction === 'older'
+    const settingsJoin = and(
+      eq(sessionSettingsRevisions.sessionId, sessions.id),
+      eq(sessionSettingsRevisions.revision, sessions.settingsRevision),
+    )
+    const groupPosition = anchor?.groupPosition
+    if (scope.kind === 'group' && anchor && groupPosition === undefined)
+      throw new StaleCatalogCursorError()
+    const timestampBoundary = anchor
+      ? or(
+          forward
+            ? lt(sessions.createdAt, anchor.createdAt)
+            : gt(sessions.createdAt, anchor.createdAt),
+          and(
+            eq(sessions.createdAt, anchor.createdAt),
+            forward
+              ? inclusive
+                ? lte(sessions.id, anchor.id)
+                : lt(sessions.id, anchor.id)
+              : gt(sessions.id, anchor.id),
+          ),
+        )
+      : undefined
+    // Limit the indexed membership range before deriving activity for any Session.
+    const candidates =
+      scope.kind === 'group'
+        ? transaction
+            .select({
+              id: sessionGroupMembers.sessionId,
+              position: sessionGroupMembers.position,
+            })
+            .from(sessionGroupMembers)
+            .innerJoin(sessions, eq(sessions.id, sessionGroupMembers.sessionId))
+            .innerJoin(sessionSettingsRevisions, settingsJoin)
+            .where(
+              and(
+                eq(sessionGroupMembers.groupId, scope.groupId),
+                eq(sessionGroupMembers.projectId, projectId),
+                sidebarVisibleSessions(),
+                groupPosition === undefined
+                  ? undefined
+                  : forward
+                    ? inclusive
+                      ? gte(sessionGroupMembers.position, groupPosition)
+                      : gt(sessionGroupMembers.position, groupPosition)
+                    : lt(sessionGroupMembers.position, groupPosition),
+              ),
+            )
+            .orderBy(
+              forward ? asc(sessionGroupMembers.position) : desc(sessionGroupMembers.position),
+            )
+            .limit(limit)
+            .all()
+        : undefined
+    if (candidates && !candidates.length) return []
+    const latestRunId = sql<string>`(
+      SELECT id FROM agent_runs
+      WHERE session_id = ${sessions.id} AND control_disposition <> 'abandoned' AND fork_source_run_id IS NULL
+        AND NOT EXISTS (SELECT 1 FROM native_agent_contexts n WHERE n.session_id=agent_runs.session_id AND n.agent_id=agent_runs.agent_id AND n.binding_generation<>agent_runs.binding_generation)
+      ORDER BY created_at DESC, rowid DESC
+      LIMIT 1
+    )`
+    const projection = transaction
+      .select({
+        session: sessions,
+        settings: sessionSettingsRevisions,
+        worktree: sessionWorktrees,
+        forkError: sessionForkErrorExpr,
+        latestRun: {
+          agentId: agentRuns.agentId,
+          status: agentRuns.status,
+          attemptCount: agentRuns.attemptCount,
+        },
+        latestCompletedMessageSequence: sql<number | null>`(
+        SELECT sequence FROM conversation_messages
+        WHERE session_id = ${sessions.id} AND role = 'assistant' AND state = 'complete' AND is_visible = 1
+        ORDER BY sequence DESC LIMIT 1
+      )`,
+      })
+      .from(sessions)
+      .innerJoin(sessionSettingsRevisions, settingsJoin)
+      .leftJoin(sessionWorktrees, eq(sessionWorktrees.id, sessions.worktreeId))
+      .leftJoin(agentRuns, eq(agentRuns.id, latestRunId))
+    const rows = candidates
+      ? projection
+          .where(
+            inArray(
+              sessions.id,
+              candidates.map((candidate) => candidate.id),
+            ),
+          )
+          .all()
+      : projection
+          .where(
+            and(
+              eq(sessions.projectId, projectId),
+              sidebarVisibleSessions(),
+              sql`NOT EXISTS (SELECT 1 FROM session_group_members m WHERE m.session_id = ${sessions.id})`,
+              timestampBoundary,
+            ),
+          )
+          .orderBy(
+            forward ? desc(sessions.createdAt) : asc(sessions.createdAt),
+            forward ? desc(sessions.id) : asc(sessions.id),
+          )
+          .limit(limit)
+          .all()
+    const project = (row: (typeof rows)[number], position: number | null): NavigationEntry => {
+      const session = SessionRepository.toSession(
+        row.session,
+        row.settings,
+        row.latestRun ?? undefined,
+        row.latestCompletedMessageSequence ?? undefined,
+        scope.kind === 'group' ? scope.groupId : null,
+        undefined,
+        row.worktree
+          ? row.worktree.status === 'removed'
+            ? row.session.status === 'archived'
+              ? undefined
+              : { ...toSessionWorktreeSummary(row.worktree), status: 'missing' as const }
+            : toSessionWorktreeSummary(row.worktree)
+          : undefined,
+      )
+      if (row.forkError) session.activity = { state: 'error' }
+      return { session, groupPosition: position }
+    }
+    if (!candidates) return rows.map((row) => project(row, null))
+    const byId = new Map(rows.map((row) => [row.session.id, row]))
+    return candidates.map((candidate) => {
+      const row = byId.get(candidate.id)
+      if (!row) throw new Error('The Session navigation window changed.')
+      return project(row, candidate.position)
+    })
+  }
+
+  private groupHost(): SessionGroupHost {
+    return {
+      database: this.database,
+      find: (sessionId) => this.find(sessionId),
+      readNavigationWindow: (...args) => SessionRepository.readNavigationWindow(...args),
+    }
+  }
+
+  readSessionGroups(input: SessionGroupPageInput): SessionGroupPage {
+    return readSessionGroupsQuery(this.database, input)
+  }
+
+  readSessionGroup(input: SessionGroupDetailInput): SessionGroupDetail {
+    return readSessionGroupQuery(this.database, input)
+  }
+
+  readSessionMembership(input: SessionMembershipInput): SessionMembership {
+    return readSessionMembershipQuery(this.database, input)
+  }
+
+  locateSessionNavigation(input: LocateSessionNavigationInput): LocatedSessionNavigation {
+    return locateSessionNavigationQuery(this.groupHost(), input)
+  }
+
+  readSessionCreationState(input: SessionCreationStateInput): SessionCreationState {
+    return readSessionCreationStateQuery(this.groupHost(), input)
+  }
+
+  createSessionGroup(input: CreateSessionGroupInput): SessionGroupMutation {
+    return createSessionGroupQuery(this.groupHost(), input)
+  }
+
+  updateSessionGroup(input: UpdateSessionGroupInput): SessionGroupMutation {
+    return updateSessionGroupQuery(this.database, input)
+  }
+
+  moveSessionGroup(input: MoveSessionGroupInput): SessionGroupMutation {
+    return moveSessionGroupQuery(this.database, input)
+  }
+
+  dissolveSessionGroup(input: DissolveSessionGroupInput): SessionGroupMutation {
+    return dissolveSessionGroupQuery(this.database, input)
+  }
+
+  setSessionGroup(input: SetSessionGroupInput): SessionGroupMutation {
+    return setSessionGroupQuery(this.groupHost(), input)
+  }
+
   find(sessionId: string): CollaborationSession | undefined {
     const row = this.database
       .select({
         session: sessions,
         settings: sessionSettingsRevisions,
-        forkError: sql<number>`EXISTS (SELECT 1 FROM ${sessionForkOperations} f WHERE f.session_id=${sessions.id} AND (f.ready=0 OR (SELECT count(*) FROM ${nativeAgentContexts} c WHERE c.session_id=f.session_id)<>2))`,
+        forkError: sessionForkErrorExpr,
+        sideChatHasContext: sql<
+          number | null
+        >`CASE WHEN ${sessions.parentSessionId} IS NOT NULL THEN EXISTS (SELECT 1 FROM conversation_cutoffs c WHERE c.id = ${sessions.anchorCutoffId} AND c.max_message_sequence >= 0) ELSE NULL END`,
       })
       .from(sessions)
       .innerJoin(
@@ -486,12 +1120,48 @@ export class SessionRepository {
       .orderBy(desc(conversationMessages.sequence))
       .get()
 
+    const membership = this.database
+      .select({ groupId: sessionGroupMembers.groupId })
+      .from(sessionGroupMembers)
+      .where(eq(sessionGroupMembers.sessionId, sessionId))
+      .get()
+    let worktreeSummary: SessionWorktreeSummary | undefined
+    if (row) {
+      let effectiveWorktreeId = row.session.worktreeId
+      if (!effectiveWorktreeId && row.session.parentSessionId) {
+        effectiveWorktreeId =
+          this.database
+            .select({ worktreeId: sessions.worktreeId })
+            .from(sessions)
+            .where(eq(sessions.id, row.session.parentSessionId))
+            .get()?.worktreeId ?? null
+      }
+      if (effectiveWorktreeId) {
+        const wt = this.database
+          .select()
+          .from(sessionWorktrees)
+          .where(eq(sessionWorktrees.id, effectiveWorktreeId))
+          .get()
+        if (wt) {
+          if (wt.status === 'removed') {
+            if (row.session.status !== 'archived') {
+              worktreeSummary = { ...toSessionWorktreeSummary(wt), status: 'missing' }
+            }
+          } else {
+            worktreeSummary = toSessionWorktreeSummary(wt)
+          }
+        }
+      }
+    }
     const projected = row
       ? SessionRepository.toSession(
           row.session,
           row.settings,
           latestRun,
           latestCompletedMessage?.sequence,
+          membership?.groupId ?? null,
+          row.session.parentSessionId ? Boolean(row.sideChatHasContext) : undefined,
+          worktreeSummary,
         )
       : undefined
     if (projected && row?.forkError) projected.activity = { state: 'error' }
@@ -512,13 +1182,95 @@ export class SessionRepository {
     return row ? SessionRepository.toSettings(row) : undefined
   }
 
-  create(record: NewSessionRecord, settings: DefaultSessionSettings): SessionCatalogChange {
-    this.database.transaction((transaction) => {
+  create(
+    record: NewSessionRecord,
+    settings: DefaultSessionSettings,
+    groupId: string | null = null,
+    expectedGroupRevision?: number,
+    worktree?: {
+      mode: 'new' | 'reuse'
+      worktreeId: string
+      canonicalPath?: string
+      branchName?: string
+      baseCommitOid?: string | null
+    },
+  ): SessionCatalogChange {
+    const groupRevision = this.database.transaction((transaction) => {
       assertProjectAvailable(transaction, record.projectId)
+      const grouping = groupId ? readGroupRevision(transaction, record.projectId) : undefined
+      if (grouping && grouping.revision !== expectedGroupRevision) {
+        throw new StaleSessionGroupError()
+      }
+      if (groupId) {
+        const group = transaction
+          .select({ id: sessionGroups.id })
+          .from(sessionGroups)
+          .where(and(eq(sessionGroups.projectId, record.projectId), eq(sessionGroups.id, groupId)))
+          .get()
+        if (!group) throw new Error('The target Session group no longer exists.')
+      }
+      if (worktree) {
+        const wt = transaction
+          .select()
+          .from(sessionWorktrees)
+          .where(eq(sessionWorktrees.id, worktree.worktreeId))
+          .get()
+        if (!wt || wt.projectId !== record.projectId) {
+          throw new SessionWorktreeConflictError('This worktree does not belong to this Project.')
+        }
+        if (worktree.mode === 'new') {
+          if (wt.status !== 'creating') {
+            throw new SessionWorktreeConflictError('This worktree is no longer available to bind.')
+          }
+          transaction
+            .update(sessionWorktrees)
+            .set({
+              status: 'active',
+              ...(worktree.canonicalPath !== undefined
+                ? { canonicalPath: worktree.canonicalPath }
+                : {}),
+              ...(worktree.branchName !== undefined ? { branchName: worktree.branchName } : {}),
+              ...(worktree.baseCommitOid !== undefined
+                ? { baseCommitOid: worktree.baseCommitOid }
+                : {}),
+              updatedAt: record.createdAt,
+            })
+            .where(eq(sessionWorktrees.id, worktree.worktreeId))
+            .run()
+        } else {
+          const activeOwner = transaction
+            .select({ id: sessions.id, title: sessions.title })
+            .from(sessions)
+            .where(
+              and(
+                eq(sessions.worktreeId, worktree.worktreeId),
+                isNull(sessions.parentSessionId),
+                isNull(sessions.archivedAt),
+                ne(sessions.status, 'archived'),
+              ),
+            )
+            .limit(1)
+            .get()
+          if (activeOwner) {
+            throw new SessionWorktreeConflictError(
+              `This worktree is currently in use by “${activeOwner.title}”.`,
+            )
+          }
+          if (wt.status !== 'preserved') {
+            throw new SessionWorktreeConflictError('This worktree is not available for reuse.')
+          }
+          transaction
+            .update(sessionWorktrees)
+            .set({ status: 'active', updatedAt: record.createdAt })
+            .where(eq(sessionWorktrees.id, worktree.worktreeId))
+            .run()
+        }
+      }
       transaction
         .insert(sessions)
         .values({
           ...record,
+          ...(worktree ? { worktreeId: worktree.worktreeId } : {}),
           titleSource: 'placeholder',
           status: 'draft',
           settingsRevision: 1,
@@ -526,6 +1278,8 @@ export class SessionRepository {
           updatedAt: record.createdAt,
         })
         .run()
+      syncSessionSearchDocTx(transaction, record.id)
+      if (worktree) syncWorktreeSearchDocTx(transaction, worktree.worktreeId)
       transaction
         .insert(sessionSettingsRevisions)
         .values(
@@ -534,40 +1288,137 @@ export class SessionRepository {
             1,
             {
               ...settings,
+              permissionModes: {
+                claude: 'ask',
+                codex: 'native',
+                agy: 'ask',
+              },
               agents: {
                 claude: { ...settings.agents.claude, speed: 'native' },
                 codex: { ...settings.agents.codex, speed: 'native' },
+                agy: { ...settings.agents.agy, speed: 'native' },
               },
             },
             record.createdAt,
           ),
         )
         .run()
-      transaction
-        .update(sessionCatalogRevisions)
-        .set({ revision: sql`${sessionCatalogRevisions.revision} + 1` })
-        .where(eq(sessionCatalogRevisions.id, 1))
-        .run()
+      if (groupId) {
+        shiftMembers(transaction, record.projectId, groupId, 0, 1)
+        transaction
+          .insert(sessionGroupMembers)
+          .values({ sessionId: record.id, projectId: record.projectId, groupId, position: 0 })
+          .run()
+        if (grouping) {
+          transaction
+            .update(projects)
+            .set({ sessionGroupRevision: grouping.revision + 1 })
+            .where(eq(projects.id, record.projectId))
+            .run()
+        }
+      }
+      bumpCatalogRevision(transaction)
+      return grouping ? grouping.revision + 1 : undefined
     })
-    return this.change(record.id)
+    return { ...this.change(record.id), groupRevision }
   }
 
   saveSettings(sessionId: string, settings: SessionSettings): SessionCatalogChange {
+    let pairReplaced = false
     this.database.transaction((transaction) => {
+      if (settings.primaryAgentId === settings.secondaryAgentId) {
+        throw new SessionSettingsConflictError('Primary and Secondary Agents must be distinct.')
+      }
       const current = transaction.select().from(sessions).where(eq(sessions.id, sessionId)).get()
       if (!current) throw new Error('Session does not exist.')
+      if (current.archivedAt || current.status === 'archived') {
+        throw new SessionSettingsConflictError('This Session is archived.')
+      }
+      if (current.parentSessionId) {
+        throw new SessionSettingsConflictError(
+          'Side chat settings are inherited from the parent Session.',
+        )
+      }
+
+      const currentSettingsRow = transaction
+        .select()
+        .from(sessionSettingsRevisions)
+        .where(
+          and(
+            eq(sessionSettingsRevisions.sessionId, sessionId),
+            eq(sessionSettingsRevisions.revision, current.settingsRevision),
+          ),
+        )
+        .get()
+      if (!currentSettingsRow) {
+        throw new Error('Current Session settings revision is missing.')
+      }
+
+      const previousPair = resolveActiveAgentPair({
+        primaryAgentId: currentSettingsRow.primaryAgentId,
+        secondaryAgentId: currentSettingsRow.secondaryAgentId,
+      })
+      const nextPair = resolveActiveAgentPair({
+        primaryAgentId: settings.primaryAgentId,
+        secondaryAgentId: settings.secondaryAgentId,
+      })
+      const retiredAgents = previousPair.filter((id) => !isAgentInPair(id, nextPair))
+
+      const baseModes: NonNullable<SessionSettings['permissionModes']> = {
+        claude: settings.permissionModes?.claude ?? currentSettingsRow.claudePermissionMode,
+        codex: settings.permissionModes?.codex ?? currentSettingsRow.codexPermissionMode,
+        agy: settings.permissionModes?.agy ?? currentSettingsRow.agyPermissionMode,
+      }
+
+      if (retiredAgents.length > 0) {
+        pairReplaced = true
+        SessionRepository.assertSafeAgentReplacement(transaction, sessionId, retiredAgents)
+        for (const retiredAgent of retiredAgents) {
+          if (baseModes[retiredAgent] === 'full') {
+            baseModes[retiredAgent] = 'ask'
+          }
+        }
+      }
+
+      for (const candidate of ['claude', 'codex', 'agy'] as const) {
+        if (!isAgentInPair(candidate, nextPair) && baseModes[candidate] === 'full') {
+          const previousMode =
+            candidate === 'claude'
+              ? currentSettingsRow.claudePermissionMode
+              : candidate === 'codex'
+                ? currentSettingsRow.codexPermissionMode
+                : currentSettingsRow.agyPermissionMode
+          if (previousMode !== 'full') {
+            throw new SessionSettingsConflictError('Cannot grant Full access to an inactive Agent.')
+          }
+          baseModes[candidate] = 'ask'
+        }
+      }
 
       const revision = current.settingsRevision + 1
       const updatedAt = new Date().toISOString()
       transaction
         .insert(sessionSettingsRevisions)
-        .values(SessionRepository.settingsValues(sessionId, revision, settings, updatedAt))
+        .values(
+          SessionRepository.settingsValues(
+            sessionId,
+            revision,
+            {
+              ...settings,
+              permissionModes: baseModes,
+            },
+            updatedAt,
+          ),
+        )
         .run()
       transaction
         .update(sessions)
         .set({ settingsRevision: revision, updatedAt })
         .where(eq(sessions.id, sessionId))
         .run()
+      if (pairReplaced) {
+        refreshNativeSessionMetadata(transaction, sessionId)
+      }
       transaction
         .update(sessionCatalogRevisions)
         .set({ revision: sql`${sessionCatalogRevisions.revision} + 1` })
@@ -578,9 +1429,217 @@ export class SessionRepository {
     return this.change(sessionId)
   }
 
+  static replacementGateQueries(sessionId: string, retiredAgents: readonly RuntimeAgentId[]) {
+    return {
+      activeRun: sql`
+        SELECT id FROM ${agentRuns} INDEXED BY agent_runs_one_active_per_session
+        WHERE ${agentRuns.sessionId} = ${sessionId}
+          AND ${agentRuns.forkSourceRunId} IS NULL
+          AND ${agentRuns.controlDisposition} <> 'abandoned'
+          AND ${agentRuns.status} IN ('starting', 'running', 'recovering')
+        LIMIT 1
+      `,
+      unreadyFork: sql`
+        SELECT id FROM ${sessionForkOperations}
+        WHERE ${sessionForkOperations.sessionId} = ${sessionId}
+          AND ${sessionForkOperations.ready} = 0
+        LIMIT 1
+      `,
+      queuedInput: sql`
+        SELECT id FROM ${collaborationInputs} INDEXED BY collaboration_inputs_pending_session
+        WHERE ${collaborationInputs.sessionId} = ${sessionId}
+          AND ${collaborationInputs.state} IN ('accepted', 'blocked')
+        LIMIT 1
+      `,
+      pendingRoute: sql`
+        SELECT id FROM ${conversationMessages} INDEXED BY conversation_messages_pending_route_idx
+        WHERE ${conversationMessages.routePendingAgentId} IN ('claude', 'codex', 'agy')
+          AND ${conversationMessages.sessionId} = ${sessionId}
+          AND ${conversationMessages.routePendingAgentId} IS NOT NULL
+        LIMIT 1
+      `,
+      pendingPreparedBatch: sql`
+        SELECT id FROM ${conversationInputBatches} INDEXED BY conversation_input_batches_preparing_session_idx
+        WHERE ${conversationInputBatches.sessionId} = ${sessionId}
+          AND ${conversationInputBatches.dispatchState} = 'prepared'
+        LIMIT 1
+      `,
+      pendingPausedBatch: sql`
+        SELECT id FROM ${conversationInputBatches} INDEXED BY conversation_input_batches_paused_session_idx
+        WHERE ${conversationInputBatches.sessionId} = ${sessionId}
+          AND ${conversationInputBatches.dispatchState} = 'paused'
+        LIMIT 1
+      `,
+      unansweredDecision: sql`
+        SELECT id FROM ${relayDecisions} INDEXED BY relay_decisions_session_active
+        WHERE ${relayDecisions.sessionId} = ${sessionId}
+          AND ${relayDecisions.active} = 1
+          AND ${relayDecisions.state} IN ('requested', 'awaiting_answer')
+        LIMIT 1
+      `,
+      activeTask: sql`
+        SELECT state_json AS stateJson FROM ${collaborationTasks} INDEXED BY collaboration_tasks_active_session
+        WHERE ${collaborationTasks.sessionId} = ${sessionId}
+          AND ${collaborationTasks.active} = 1
+        LIMIT 1
+      `,
+      retired: retiredAgents.map((retiredAgent) => ({
+        retiredAgent,
+        unsettledRun: sql`
+          SELECT id FROM ${agentRuns} INDEXED BY agent_runs_native_quit_unsettled_idx
+          WHERE ${agentRuns.sessionId} = ${sessionId}
+            AND ${agentRuns.forkSourceRunId} IS NULL
+            AND ((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned')
+              OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
+              OR (${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${agentRuns.nativeOutcome} IS NULL))
+            AND ${agentRuns.agentId} = ${retiredAgent}
+            AND (${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
+              OR (${agentRuns.controlDisposition} <> 'abandoned'
+                AND ${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted')
+                AND ${agentRuns.nativeOutcome} IS NULL))
+          LIMIT 1
+        `,
+        pendingRebuildStage: sql`
+          SELECT id FROM ${nativeRebuildOperations} INDEXED BY native_rebuild_operations_one_pending_idx
+          WHERE ${nativeRebuildOperations.sessionId} = ${sessionId}
+            AND ${nativeRebuildOperations.agentId} = ${retiredAgent}
+            AND ${nativeRebuildOperations.stage} IN ('preparing', 'creating', 'seeding', 'unconfirmed')
+          LIMIT 1
+        `,
+        pendingRebuildWork: sql`
+          SELECT id FROM ${nativeRebuildOperations} INDEXED BY native_rebuild_operations_unsettled_work_idx
+          WHERE ${nativeRebuildOperations.sessionId} = ${sessionId}
+            AND ${nativeRebuildOperations.agentId} = ${retiredAgent}
+            AND ${nativeRebuildOperations.nativeWorkState} IN ('pending', 'unknown')
+          LIMIT 1
+        `,
+        context: sql`
+          SELECT
+            continuation_state AS continuationState,
+            recovery_action AS recoveryAction,
+            recovery_failure_kind AS recoveryFailureKind,
+            permission_requests_json AS permissionRequestsJson
+          FROM ${nativeAgentContexts}
+          WHERE ${nativeAgentContexts.sessionId} = ${sessionId}
+            AND ${nativeAgentContexts.agentId} = ${retiredAgent}
+          LIMIT 1
+        `,
+      })),
+    }
+  }
+
+  private static assertSafeAgentReplacement(
+    transaction: DrizzleTransaction,
+    sessionId: string,
+    retiredAgents: readonly RuntimeAgentId[],
+  ): void {
+    const queries = SessionRepository.replacementGateQueries(sessionId, retiredAgents)
+    if (transaction.get<{ id: string }>(queries.activeRun)) {
+      throw new SessionSettingsConflictError(
+        'Wait until the current Agent turn finishes before replacing an Agent in this Session.',
+      )
+    }
+
+    if (transaction.get<{ id: string }>(queries.unreadyFork)) {
+      throw new SessionSettingsConflictError(
+        'Finish initializing the forked Session before replacing an Agent.',
+      )
+    }
+
+    if (transaction.get<{ id: string }>(queries.queuedInput)) {
+      throw new SessionSettingsConflictError(
+        'Send, return, or remove the queued message before replacing an Agent in this Session.',
+      )
+    }
+
+    if (transaction.get<{ id: string }>(queries.pendingRoute)) {
+      throw new SessionSettingsConflictError(
+        'Wait for the @all message sequence to finish before replacing an Agent in this Session.',
+      )
+    }
+
+    if (
+      transaction.get<{ id: string }>(queries.pendingPreparedBatch) ||
+      transaction.get<{ id: string }>(queries.pendingPausedBatch)
+    ) {
+      throw new SessionSettingsConflictError(
+        'Finish or cancel the pending message preparation before replacing an Agent in this Session.',
+      )
+    }
+
+    if (transaction.get<{ id: string }>(queries.unansweredDecision)) {
+      throw new SessionSettingsConflictError(
+        'Resolve the pending decision card before replacing an Agent in this Session.',
+      )
+    }
+
+    const activeTask = transaction.get<{ stateJson: string }>(queries.activeTask)
+    if (activeTask) {
+      const parsedTask: unknown = JSON.parse(activeTask.stateJson)
+      const status =
+        typeof parsedTask === 'object' && parsedTask !== null
+          ? Reflect.get(parsedTask, 'status')
+          : undefined
+      const ending =
+        typeof parsedTask === 'object' && parsedTask !== null
+          ? Reflect.get(parsedTask, 'ending')
+          : undefined
+      if (status !== 'complete' && !ending) {
+        throw new SessionSettingsConflictError(
+          'Finish or end the current collaboration task before replacing an Agent in this Session.',
+        )
+      }
+    }
+
+    for (const retired of queries.retired) {
+      if (transaction.get<{ id: string }>(retired.unsettledRun)) {
+        throw new SessionSettingsConflictError(
+          'Wait for the retiring Agent’s background effects and turn status to settle before replacing it.',
+        )
+      }
+
+      if (
+        transaction.get<{ id: string }>(retired.pendingRebuildStage) ||
+        transaction.get<{ id: string }>(retired.pendingRebuildWork)
+      ) {
+        throw new SessionSettingsConflictError(
+          'Finish or resolve the retiring Agent’s session rebuild before replacing it.',
+        )
+      }
+
+      const context = transaction.get<{
+        continuationState: string
+        recoveryAction: string | null
+        recoveryFailureKind: string | null
+        permissionRequestsJson: string | null
+      }>(retired.context)
+      if (context) {
+        const hasPendingPermission =
+          context.permissionRequestsJson !== null && context.permissionRequestsJson !== '[]'
+        if (
+          !isRetiredAgentRecoverySettled({
+            continuationState: context.continuationState,
+            recoveryAction: context.recoveryAction,
+            recoveryFailureKind: context.recoveryFailureKind,
+            hasPendingPermission,
+          })
+        ) {
+          throw new SessionSettingsConflictError(
+            'Resolve the retiring Agent’s pending approval, question, or recovery check before replacing it.',
+          )
+        }
+      }
+    }
+  }
+
   savePermission(input: SessionPermissionSaveInput): SessionCatalogChange {
     return this.database.transaction(() => {
       const current = this.find(input.sessionId)
+      if (current?.parentSessionId) {
+        throw new SessionSettingsConflictError(
+          'Side chat settings are inherited from the parent Session.',
+        )
+      }
       if (
         !current ||
         current.status === 'archived' ||
@@ -589,9 +1648,16 @@ export class SessionRepository {
         throw new Error('Session settings changed. Reopen the permissions menu and try again.')
       if (input.mode === 'full' && !input.confirmedFullAccess)
         throw new Error('Full access requires explicit confirmation.')
+      const pair = resolveActiveAgentPair(current.settings)
+      if (!isAgentInPair(input.agentId, pair)) {
+        throw new SessionSettingsConflictError(
+          'Permissions can only be changed for the Session’s active Agent pair.',
+        )
+      }
       const modes = current.settings.permissionModes ?? {
         claude: 'ask' as const,
         codex: 'native' as const,
+        agy: 'ask' as const,
       }
       if (modes[input.agentId] === input.mode) return this.change(input.sessionId)
       return this.saveSettings(input.sessionId, {
@@ -604,12 +1670,23 @@ export class SessionRepository {
   saveSpeed(input: SessionSpeedSaveInput): SessionCatalogChange {
     return this.database.transaction(() => {
       const current = this.find(input.sessionId)
+      if (current?.parentSessionId) {
+        throw new SessionSettingsConflictError(
+          'Side chat settings are inherited from the parent Session.',
+        )
+      }
       if (
         !current ||
         current.status === 'archived' ||
         current.settingsRevision !== input.expectedRevision
       )
         throw new Error('Session settings changed. Reopen the Speed menu and try again.')
+      const pair = resolveActiveAgentPair(current.settings)
+      if (!isAgentInPair(input.agentId, pair)) {
+        throw new SessionSettingsConflictError(
+          'Speed can only be changed for the Session’s active Agent pair.',
+        )
+      }
       const selected = current.settings.agents[input.agentId]
       if ((selected.speed ?? 'native') === input.speed) return this.change(input.sessionId)
       return this.saveSettings(input.sessionId, {
@@ -631,6 +1708,7 @@ export class SessionRepository {
         .where(and(eq(sessions.id, sessionId), ne(sessions.status, 'archived')))
         .run()
       if (result.changes === 0) throw new Error('Session does not exist.')
+      syncSessionSearchDocTx(transaction, sessionId)
       transaction
         .update(sessionCatalogRevisions)
         .set({ revision: sql`${sessionCatalogRevisions.revision} + 1` })
@@ -679,21 +1757,168 @@ export class SessionRepository {
     return this.change(sessionId)
   }
 
-  archive(sessionId: string, operationId?: string): SessionCatalogChange {
+  archive(
+    sessionId: string,
+    operationId?: string,
+    options?: { removeWorktree?: boolean },
+  ): SessionCatalogChange {
     const archivedAt = new Date().toISOString()
     this.database.transaction((transaction) => {
-      if (!this.find(sessionId)?.archivedAt)
+      const target = transaction
+        .select({
+          id: sessions.id,
+          parentSessionId: sessions.parentSessionId,
+          archivedAt: sessions.archivedAt,
+          worktreeId: sessions.worktreeId,
+        })
+        .from(sessions)
+        .where(eq(sessions.id, sessionId))
+        .get()
+      if (!target) throw new Error('Session does not exist.')
+      if (!target.archivedAt)
         assertArchiveCommit(transaction, { kind: 'session', sessionId }, operationId)
-      const result = transaction
+      const cascadeScope = target.parentSessionId
+        ? eq(sessions.id, sessionId)
+        : or(eq(sessions.id, sessionId), eq(sessions.parentSessionId, sessionId))
+      const updated = transaction
         .update(sessions)
         .set({ status: 'archived', archivedAt, updatedAt: archivedAt })
-        .where(and(eq(sessions.id, sessionId), ne(sessions.status, 'archived')))
-        .run()
-      if (result.changes === 0) {
-        if (this.find(sessionId)?.status !== 'archived') throw new Error('Session does not exist.')
-        return
+        .where(and(cascadeScope, ne(sessions.status, 'archived')))
+        .returning({ id: sessions.id })
+        .all()
+      if (updated.length === 0) return
+      if (!target.parentSessionId && target.worktreeId) {
+        if (options?.removeWorktree) {
+          transaction
+            .update(sessionWorktrees)
+            .set({ status: 'removed', removedAt: archivedAt, updatedAt: archivedAt })
+            .where(eq(sessionWorktrees.id, target.worktreeId))
+            .run()
+        } else {
+          transaction
+            .update(sessionWorktrees)
+            .set({ status: 'preserved', updatedAt: archivedAt })
+            .where(
+              and(
+                eq(sessionWorktrees.id, target.worktreeId),
+                eq(sessionWorktrees.status, 'active'),
+              ),
+            )
+            .run()
+        }
       }
-      updateSessionNativeMetadata(transaction, sessionId)
+      for (const row of updated) {
+        updateSessionNativeMetadata(transaction, row.id)
+        syncSessionArchiveFlagTx(transaction, row.id, true)
+      }
+      if (!target.parentSessionId && target.worktreeId) {
+        syncWorktreeSearchDocTx(transaction, target.worktreeId)
+      }
+      transaction
+        .update(sessionCatalogRevisions)
+        .set({ revision: sql`${sessionCatalogRevisions.revision} + 1` })
+        .where(eq(sessionCatalogRevisions.id, 1))
+        .run()
+    })
+    const change = this.change(sessionId)
+    return options?.removeWorktree ? { ...change, worktreeRemoved: true } : change
+  }
+
+  restore(sessionId: string): SessionCatalogChange {
+    const restoredAt = new Date().toISOString()
+    this.database.transaction((transaction) => {
+      const target = transaction
+        .select({
+          id: sessions.id,
+          projectId: sessions.projectId,
+          parentSessionId: sessions.parentSessionId,
+          status: sessions.status,
+          archivedAt: sessions.archivedAt,
+          worktreeId: sessions.worktreeId,
+        })
+        .from(sessions)
+        .where(eq(sessions.id, sessionId))
+        .get()
+      if (!target) throw new Error('Session does not exist.')
+      if (workspaceArchiveBlocked(transaction, target.projectId, sessionId))
+        throw new Error('This archive is still settling. Check its result before restoring.')
+      if (target.parentSessionId) {
+        const parent = transaction
+          .select({ archivedAt: sessions.archivedAt, status: sessions.status })
+          .from(sessions)
+          .where(eq(sessions.id, target.parentSessionId))
+          .get()
+        if (!parent || parent.archivedAt || parent.status === 'archived')
+          throw new Error('Restore the parent Session before restoring a side chat.')
+      }
+      const archivedFilter = sql`(${sessions.archivedAt} IS NOT NULL OR ${sessions.status} = 'archived')`
+      if (!target.archivedAt && target.status !== 'archived') return
+      if (!target.parentSessionId && target.worktreeId) {
+        const worktree = transaction
+          .select()
+          .from(sessionWorktrees)
+          .where(eq(sessionWorktrees.id, target.worktreeId))
+          .get()
+        if (!worktree || worktree.status === 'removed' || worktree.status === 'removing') {
+          throw new SessionWorktreeConflictError(
+            'This Session’s worktree was removed and cannot be restored.',
+          )
+        }
+        const activeOwner = transaction
+          .select({ id: sessions.id, title: sessions.title })
+          .from(sessions)
+          .where(
+            and(
+              eq(sessions.worktreeId, target.worktreeId),
+              isNull(sessions.parentSessionId),
+              isNull(sessions.archivedAt),
+              ne(sessions.status, 'archived'),
+              ne(sessions.id, sessionId),
+            ),
+          )
+          .limit(1)
+          .get()
+        if (activeOwner) {
+          throw new SessionWorktreeConflictError(
+            `This Session’s worktree is now in use by “${activeOwner.title}”.`,
+          )
+        }
+        if (worktree.status === 'preserved') {
+          transaction
+            .update(sessionWorktrees)
+            .set({ status: 'active', updatedAt: restoredAt })
+            .where(eq(sessionWorktrees.id, target.worktreeId))
+            .run()
+        }
+      }
+      const cascadeScope = target.parentSessionId
+        ? and(eq(sessions.id, sessionId), archivedFilter)
+        : or(
+            and(eq(sessions.id, sessionId), archivedFilter),
+            and(
+              eq(sessions.parentSessionId, sessionId),
+              target.archivedAt ? eq(sessions.archivedAt, target.archivedAt) : sql`0`,
+            ),
+          )
+      const restored = transaction
+        .update(sessions)
+        .set({
+          status: 'draft',
+          archivedAt: null,
+          sidebarHidden: sql<boolean>`CASE WHEN ${sessions.parentSessionId} IS NOT NULL THEN 1 ELSE 0 END`,
+          updatedAt: restoredAt,
+        })
+        .where(cascadeScope)
+        .returning({ id: sessions.id })
+        .all()
+      if (restored.length === 0) return
+      for (const row of restored) {
+        updateSessionNativeMetadata(transaction, row.id)
+        syncSessionArchiveFlagTx(transaction, row.id, false)
+      }
+      if (!target.parentSessionId && target.worktreeId) {
+        syncWorktreeSearchDocTx(transaction, target.worktreeId)
+      }
       transaction
         .update(sessionCatalogRevisions)
         .set({ revision: sql`${sessionCatalogRevisions.revision} + 1` })
@@ -703,34 +1928,53 @@ export class SessionRepository {
     return this.change(sessionId)
   }
 
-  restore(sessionId: string): SessionCatalogChange {
-    const restoredAt = new Date().toISOString()
-    this.database.transaction((transaction) => {
-      const session = this.find(sessionId)
-      if (session && workspaceArchiveBlocked(transaction, session.projectId, sessionId))
-        throw new Error('This archive is still settling. Check its result before restoring.')
-      const result = transaction
-        .update(sessions)
-        .set({ status: 'draft', archivedAt: null, updatedAt: restoredAt })
+  setSidebarHidden(input: SessionSidebarHiddenInput): SessionCatalogChange {
+    return this.database.transaction((transaction) => {
+      const row = transaction
+        .select({
+          projectId: sessions.projectId,
+          parentSessionId: sessions.parentSessionId,
+          groupId: sessionGroupMembers.groupId,
+        })
+        .from(sessions)
+        .leftJoin(sessionGroupMembers, eq(sessionGroupMembers.sessionId, sessions.id))
         .where(
           and(
-            eq(sessions.id, sessionId),
-            sql`(${sessions.archivedAt} IS NOT NULL OR ${sessions.status} = 'archived')`,
+            eq(sessions.id, input.sessionId),
+            isNull(sessions.archivedAt),
+            ne(sessions.status, 'archived'),
           ),
         )
+        .get()
+      if (!row) throw new Error('This Session is no longer available.')
+      if (row.parentSessionId)
+        throw new Error('Side chats do not appear in the main Session sidebar.')
+      assertProjectAvailable(transaction, row.projectId)
+      let { revision } = readGroupRevision(transaction, row.projectId)
+      const updated = transaction
+        .update(sessions)
+        .set({ sidebarHidden: input.hidden })
+        .where(and(eq(sessions.id, input.sessionId), ne(sessions.sidebarHidden, input.hidden)))
         .run()
-      if (result.changes === 0) {
-        if (!this.find(sessionId)) throw new Error('Session does not exist.')
-        return
+      const dissolvedGroupId =
+        updated.changes && input.hidden && row.groupId
+          ? dissolveIfSidebarEmpty(transaction, row.projectId, row.groupId)
+          : undefined
+      if (updated.changes) {
+        revision += 1
+        transaction
+          .update(projects)
+          .set({ sessionGroupRevision: revision })
+          .where(eq(projects.id, row.projectId))
+          .run()
+        bumpCatalogRevision(transaction)
       }
-      updateSessionNativeMetadata(transaction, sessionId)
-      transaction
-        .update(sessionCatalogRevisions)
-        .set({ revision: sql`${sessionCatalogRevisions.revision} + 1` })
-        .where(eq(sessionCatalogRevisions.id, 1))
-        .run()
+      return {
+        ...this.change(input.sessionId),
+        groupRevision: revision,
+        ...(dissolvedGroupId ? { dissolvedGroupId } : {}),
+      }
     })
-    return this.change(sessionId)
   }
 
   change(sessionId: string): SessionCatalogChange {
@@ -742,7 +1986,22 @@ export class SessionRepository {
       .where(eq(sessionCatalogRevisions.id, 1))
       .get()?.revision
     if (revision === undefined) throw new Error('Session Catalog revision is unavailable.')
-    const result: SessionCatalogChange = { kind: 'change', revision, session }
+    let worktreeRemoved = false
+    if (session.status === 'archived') {
+      const bound = this.database
+        .select({ status: sessionWorktrees.status })
+        .from(sessions)
+        .innerJoin(sessionWorktrees, eq(sessions.worktreeId, sessionWorktrees.id))
+        .where(eq(sessions.id, sessionId))
+        .get()
+      worktreeRemoved = bound?.status === 'removed'
+    }
+    const result: SessionCatalogChange = {
+      kind: 'change',
+      revision,
+      session,
+      ...(worktreeRemoved ? { worktreeRemoved: true } : {}),
+    }
     if (SessionRepository.responseBytes(result) > SESSION_CATALOG_PAGE_BYTES) {
       throw new OversizedCatalogSessionError(session)
     }
@@ -770,16 +2029,21 @@ export class SessionRepository {
       sessionId,
       revision,
       primaryAgentId: settings.primaryAgentId,
+      secondaryAgentId: settings.secondaryAgentId,
       claudeModel: settings.agents.claude.model,
       claudeEffort: settings.agents.claude.effort,
       claudeSpeed: settings.agents.claude.speed ?? 'native',
       codexModel: settings.agents.codex.model,
       codexEffort: settings.agents.codex.effort,
       codexSpeed: settings.agents.codex.speed ?? 'native',
+      agyModel: settings.agents.agy.model,
+      agyEffort: settings.agents.agy.effort,
+      agySpeed: settings.agents.agy.speed ?? 'native',
       claudePermissionMode: settings.permissionModes?.claude ?? 'ask',
       codexPermissionMode: settings.permissionModes?.codex ?? 'native',
+      agyPermissionMode: settings.permissionModes?.agy ?? 'ask',
       maxDiscussionRounds: settings.maxDiscussionRounds,
-      runningMessagePolicy: settings.runningMessagePolicy,
+      runningMessagePolicy: 'next_round',
       maxReviewCycles: settings.maxReviewCycles,
       maxRepairAttempts: settings.maxRepairAttempts,
       createdAt,
@@ -791,8 +2055,15 @@ export class SessionRepository {
     settings: SettingsRevisionRow,
     latestRun?: LatestRunActivity,
     latestCompletedMessageSequence?: number,
+    groupId: string | null = null,
+    sideChatHasContext?: boolean,
+    worktree?: SessionWorktreeSummary,
   ): CollaborationSession {
-    const title = projectSessionTitle(session.title, session.titleSource)
+    const title = projectSessionTitle(
+      session.title,
+      session.titleSource,
+      session.parentSessionId ? 'New side chat' : 'New session',
+    )
     const result: CollaborationSession = {
       id: session.id,
       projectId: session.projectId,
@@ -809,16 +2080,42 @@ export class SessionRepository {
       createdAt: session.createdAt,
       updatedAt: session.updatedAt,
     }
+    if (groupId) result.groupId = groupId
     if (session.archivedAt) result.archivedAt = session.archivedAt
+    if (session.sidebarHidden) result.sidebarHidden = true
+    if (worktree) result.worktree = worktree
+    if (session.parentSessionId) {
+      result.parentSessionId = session.parentSessionId
+      if (sideChatHasContext !== undefined) result.sideChatHasContext = sideChatHasContext
+    }
+    if (session.sideChatOrigin) result.sideChatOrigin = session.sideChatOrigin
+    if (
+      session.sideChatOrigin === 'selection' &&
+      session.anchorMessageId &&
+      session.anchorQuote !== null &&
+      session.anchorQuotePreview !== null &&
+      session.anchorStartOffset !== null &&
+      session.anchorEndOffset !== null
+    ) {
+      result.sideChatAnchor = sideChatAnchorSchema.parse({
+        messageId: session.anchorMessageId,
+        quote: session.anchorQuote,
+        quotePreview: session.anchorQuotePreview,
+        startOffset: session.anchorStartOffset,
+        endOffset: session.anchorEndOffset,
+      })
+    }
     return result
   }
 
   private static toSettings(settings: SettingsRevisionRow): SessionSettings {
     return {
       primaryAgentId: settings.primaryAgentId,
+      secondaryAgentId: settings.secondaryAgentId,
       permissionModes: {
         claude: settings.claudePermissionMode,
         codex: settings.codexPermissionMode,
+        agy: settings.agyPermissionMode,
       },
       agents: {
         claude: {
@@ -831,9 +2128,13 @@ export class SessionRepository {
           effort: settings.codexEffort,
           speed: settings.codexSpeed,
         },
+        agy: {
+          model: settings.agyModel,
+          effort: settings.agyEffort,
+          speed: settings.agySpeed,
+        },
       },
       maxDiscussionRounds: settings.maxDiscussionRounds,
-      runningMessagePolicy: settings.runningMessagePolicy,
       maxReviewCycles: settings.maxReviewCycles,
       maxRepairAttempts: settings.maxRepairAttempts,
     }

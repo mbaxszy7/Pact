@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
-import { PactDatabase, agentRuns, agentRunActivities } from './index.js'
+import { PactDatabase } from './index.js'
+import { agentRunActivities, agentRuns } from './schema/index.js'
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
 describe('Indexed streaming history isolation', () => {
   it.each([1_000, 10_000])(
@@ -25,9 +26,14 @@ describe('Indexed streaming history isolation', () => {
           { id: sessionId, projectId, title: 'Stream', createdAt },
           {
             primaryAgentId: 'codex',
-            agents: { claude: { model: null, effort: null }, codex: { model: null, effort: null } },
+            secondaryAgentId: 'claude',
+            agents: {
+              claude: { model: null, effort: null },
+              codex: { model: null, effort: null },
+              agy: { model: null, effort: null },
+            },
             maxDiscussionRounds: 6,
-            runningMessagePolicy: 'immediate_safe_point',
+
             maxReviewCycles: 3,
             maxRepairAttempts: 3,
           },

@@ -1,34 +1,26 @@
 import { z } from 'zod'
 
-const component = z
+export const PROJECT_FILE_PREVIEW_BYTES = 1024 * 1024
+export const PROJECT_FILE_PREVIEW_TIMEOUT_MS = 5_000
+export const MAX_DIRECTORY_DEPTH = 128
+export const MAX_DIRECTORY_REQUEST_BYTES = 64 * 1024
+
+const previewComponent = z
   .string()
   .min(1)
   .max(255)
   .refine(
-    (value) =>
-      value !== '.' &&
-      value !== '..' &&
-      !value.includes('/') &&
-      !value.includes('\\') &&
-      value.split('').every((character) => character.charCodeAt(0) >= 32),
-    'Invalid file-name component.',
+    (value) => value !== '.' && value !== '..' && !value.includes('/') && !value.includes('\0'),
+    'Invalid preview file-name component.',
   )
 export const directoryFileOperationInputSchema = z.strictObject({
-  operation: z.enum(['capture', 'stash', 'install', 'absent']),
+  operation: z.literal('preview'),
   rootPath: z.string().min(1).max(4096),
   rootDevice: z.string().regex(/^\d{1,40}$/u),
   rootInode: z.string().regex(/^\d{1,40}$/u),
-  directories: z.array(component).max(128),
-  name: component,
-  auxiliaryPath: z.string().min(1).max(4096).optional(),
-  /** Only a durable Pact intent may identify this private installation candidate. */
-  linkedCandidatePath: z.string().min(1).max(4096).optional(),
-  maximumBytes: z
-    .number()
-    .int()
-    .positive()
-    .max(64 * 1024 * 1024)
-    .optional(),
+  directories: z.array(previewComponent).max(MAX_DIRECTORY_DEPTH),
+  name: previewComponent,
+  deadlineAt: z.number().int().positive(),
 })
 export type DirectoryFileOperationInput = z.infer<typeof directoryFileOperationInputSchema>
 
@@ -49,6 +41,12 @@ export const directoryFileOperationResultSchema = z.discriminatedUnion('ok', [
     inode: z
       .string()
       .regex(/^\d{1,40}$/u)
+      .optional(),
+    preview: z
+      .strictObject({
+        content: z.string().max(PROJECT_FILE_PREVIEW_BYTES),
+        updatedAt: z.string().datetime(),
+      })
       .optional(),
   }),
   z.strictObject({

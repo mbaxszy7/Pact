@@ -1,0 +1,20 @@
+import { is } from 'drizzle-orm'
+import { SQLiteTable } from 'drizzle-orm/sqlite-core'
+import { describe, expect, it } from 'vitest'
+
+import * as schemaExports from './index.js'
+
+describe('persistence schema barrel', () => {
+  it('registers every exported Drizzle table in the aggregate schema object without omissions or non-table entries', () => {
+    const exportedTables = Object.keys(schemaExports)
+      .filter((key) => key !== 'schema')
+      .toSorted()
+    const registeredTables = Object.keys(schemaExports.schema).toSorted()
+
+    expect(exportedTables).toHaveLength(78)
+    expect(registeredTables).toEqual(exportedTables)
+    for (const [name, entry] of Object.entries(schemaExports.schema)) {
+      expect(is(entry, SQLiteTable), `schema.${name} must be a Drizzle SQLiteTable`).toBe(true)
+    }
+  })
+})
