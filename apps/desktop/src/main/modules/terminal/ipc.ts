@@ -1,7 +1,9 @@
-import { ipcMain } from 'electron'
+import { ipcMain, MessageChannelMain, type MessagePortMain } from 'electron'
 
 import {
   IPC_CHANNELS,
+  MAX_TERMINAL_SUBSCRIPTIONS_PER_TERMINAL,
+  MAX_TOTAL_TERMINAL_SUBSCRIPTIONS,
   rpcResultSchema,
   TERMINAL_FLOW_HIGH_WATERMARK_BYTES,
   TERMINAL_FLOW_LOW_WATERMARK_BYTES,
@@ -13,12 +15,15 @@ import {
   terminalLastExitNoticeResultSchema,
   terminalListInputSchema,
   terminalListResultSchema,
+  terminalPortGrantSchema,
+  terminalPortRevokedNoticeSchema,
   terminalReleaseProjectViewsInputSchema,
   terminalReleaseProjectViewsResultSchema,
   terminalResizeInputSchema,
   terminalResizeResultSchema,
   terminalSnapshotInputSchema,
   terminalSnapshotResultSchema,
+  terminalStateEventSchema,
   terminalSubscribeInputSchema,
   terminalSubscribeResultSchema,
   terminalSummarySchema,
@@ -38,23 +43,69 @@ interface TerminalSubscriptionEntry {
   projectId: string
   webContentsId: number
   webContents: Electron.WebContents
+  directPort: boolean
   unackedBytes: number
   backpressurePaused: boolean
+}
+
+interface PendingSubscriptionEntry {
+  subscriptionId: string
+  terminalId: string
+  projectId: string
+  webContentsId: number
+  webContents: Electron.WebContents
+  cancelled: boolean
+  cancelRendererRetained: boolean
+}
+
+interface RevokedNavigationSubscription {
+  subscriptionId: string
+  terminalId: string
+  projectId: string
+}
+
+interface DocumentLifecycleState {
+  webContentsId: number
+  webContents: Electron.WebContents
+  navigating: boolean
+  revokedDuringNavigation: RevokedNavigationSubscription[]
+  dispose: () => void
+}
+
+export interface TerminalIpcOptions {
+  readonly createChannel?: () => { port1: MessagePortMain; port2: MessagePortMain }
+}
+
+function closePortQuietly(port: MessagePortMain): void {
+  try {
+    port.close()
+  } catch {
+    // Ignore already-closed port.
+  }
 }
 
 /**
  * Registers IPC handlers and Renderer event forwarders for integrated Terminal panes,
  * bound strictly to trusted, live subscribed Renderer frames.
+ *
+ * Control plane (`list`, `create`, `subscribe`, `unsubscribe`, `write`, `resize`, `close`,
+ * `readSnapshot`, `state`) remains on named IPC with `RendererTrust`. High-frequency
+ * `output` and `ack` traffic bypasses Main via a per-subscription Utility <-> Preload
+ * `MessageChannelMain` brokered here only after Utility confirms attach, with zero Main
+ * data listeners and immediate document-lifecycle revocation.
  */
 export function registerTerminalIpcHandlers(
   trust: RendererTrust,
   utilityClient: UtilityProcessClient,
   lastExitNotice: NativeLastExitNoticeStore,
+  options?: TerminalIpcOptions,
 ): () => void {
+  const createChannel = options?.createChannel ?? (() => new MessageChannelMain())
   const bySubscriptionId = new Map<string, TerminalSubscriptionEntry>()
+  const pendingSubscribes = new Map<string, PendingSubscriptionEntry>()
   const subscriptionIdsByTerminal = new Map<string, Set<string>>()
   const subscriptionIdsByWebContents = new Map<number, Set<string>>()
-  const watchedWebContents = new Map<number, () => void>()
+  const documentStates = new Map<number, DocumentLifecycleState>()
 
   const isWebContentsTrusted = (webContents: Electron.WebContents): boolean => {
     if (webContents.isDestroyed() || webContents.isCrashed()) return false
@@ -64,18 +115,61 @@ export function registerTerminalIpcHandlers(
     return false
   }
 
-  const syncAggregateBackpressure = (terminalId: string): void => {
+  const sendPortRevokedNotice = (
+    webContents: Electron.WebContents,
+    notice: {
+      subscriptionId: string
+      terminalId: string
+      reason: 'stalled' | 'worker_fault' | 'navigation_aborted' | 'utility_exited' | 'closed'
+    },
+  ): void => {
+    if (!isWebContentsTrusted(webContents)) return
+    try {
+      webContents.send(
+        IPC_CHANNELS.terminalPortRevoked,
+        terminalPortRevokedNoticeSchema.parse(notice),
+      )
+    } catch {
+      // Ignore late sends to closing frames.
+    }
+  }
+
+  const sendResyncStateEvent = (
+    webContents: Electron.WebContents,
+    payload: {
+      terminalId: string
+      projectId: string
+      subscriptionId?: string
+      reason: 'stalled' | 'worker_fault' | 'navigation_aborted'
+    },
+  ): void => {
+    if (!isWebContentsTrusted(webContents)) return
+    try {
+      webContents.send(
+        IPC_CHANNELS.terminalState,
+        terminalStateEventSchema.parse({ kind: 'resync', ...payload }),
+      )
+    } catch {
+      // Ignore late sends to closing frames.
+    }
+  }
+
+  const syncLegacyAggregateBackpressure = (terminalId: string): void => {
     const subIds = subscriptionIdsByTerminal.get(terminalId)
+    let hasLegacy = false
     let anyPaused = false
     if (subIds) {
       for (const id of subIds) {
-        if (bySubscriptionId.get(id)?.backpressurePaused) {
+        const sub = bySubscriptionId.get(id)
+        if (!sub || sub.directPort) continue
+        hasLegacy = true
+        if (sub.backpressurePaused) {
           anyPaused = true
           break
         }
       }
     }
-    if ((subIds?.size ?? 0) > 0) {
+    if (hasLegacy) {
       void utilityClient.setTerminalVisibility({
         terminalId,
         visible: true,
@@ -84,9 +178,36 @@ export function registerTerminalIpcHandlers(
     }
   }
 
+  const countTotalForTerminal = (terminalId: string): number => {
+    let count = subscriptionIdsByTerminal.get(terminalId)?.size ?? 0
+    // All unsettled pending transfers consume capacity until Utility settles them.
+    for (const pending of pendingSubscribes.values()) {
+      if (pending.terminalId === terminalId) count += 1
+    }
+    return count
+  }
+
+  const countTotalSubscriptions = (): number => bySubscriptionId.size + pendingSubscribes.size
+
+  const cancelPendingFor = (
+    predicate: (entry: PendingSubscriptionEntry) => boolean,
+    rendererRetained = false,
+  ): void => {
+    for (const pending of pendingSubscribes.values()) {
+      if (predicate(pending)) {
+        pending.cancelled = true
+        if (!rendererRetained) pending.cancelRendererRetained = false
+      }
+    }
+  }
+
   const removeSubscription = (
     subscriptionId: string,
-    options?: { notifyVisibilityIfEmpty?: boolean; rendererRetained?: boolean },
+    removeOptions?: {
+      notifyVisibilityIfEmpty?: boolean
+      rendererRetained?: boolean
+      skipUtilityDetach?: boolean
+    },
   ): void => {
     const entry = bySubscriptionId.get(subscriptionId)
     if (!entry) return
@@ -103,51 +224,166 @@ export function registerTerminalIpcHandlers(
       wcSet.delete(subscriptionId)
       if (wcSet.size === 0) {
         subscriptionIdsByWebContents.delete(entry.webContentsId)
-        watchedWebContents.get(entry.webContentsId)?.()
-        watchedWebContents.delete(entry.webContentsId)
       }
     }
 
-    const remainingCount = subscriptionIdsByTerminal.get(entry.terminalId)?.size ?? 0
-    if (remainingCount === 0 && options?.notifyVisibilityIfEmpty) {
+    if (entry.directPort) {
+      if (!removeOptions?.skipUtilityDetach) {
+        utilityClient.detachTerminalSubscriptionPort?.({
+          subscriptionId,
+          terminalId: entry.terminalId,
+          ...(removeOptions?.rendererRetained !== undefined
+            ? { rendererRetained: removeOptions.rendererRetained }
+            : {}),
+        })
+      }
+      return
+    }
+
+    let remainingLegacy = 0
+    for (const id of subscriptionIdsByTerminal.get(entry.terminalId) ?? []) {
+      const sub = bySubscriptionId.get(id)
+      if (sub && !sub.directPort) remainingLegacy += 1
+    }
+    if (remainingLegacy === 0 && removeOptions?.notifyVisibilityIfEmpty) {
       void utilityClient.setTerminalVisibility({
         terminalId: entry.terminalId,
         visible: false,
-        rendererRetained: options.rendererRetained ?? true,
+        rendererRetained: removeOptions.rendererRetained ?? true,
         backpressurePaused: false,
       })
-    } else if (remainingCount > 0 && entry.backpressurePaused) {
-      syncAggregateBackpressure(entry.terminalId)
+    } else if (remainingLegacy > 0 && entry.backpressurePaused) {
+      syncLegacyAggregateBackpressure(entry.terminalId)
     }
   }
 
-  const removeAllForWebContents = (webContentsId: number, rendererRetained = false): void => {
+  const removeAllForWebContents = (
+    webContentsId: number,
+    rendererRetained = false,
+    recordForNavigationAbort?: RevokedNavigationSubscription[],
+  ): void => {
+    for (const pending of pendingSubscribes.values()) {
+      if (pending.webContentsId === webContentsId && !pending.cancelled) {
+        pending.cancelled = true
+        recordForNavigationAbort?.push({
+          subscriptionId: pending.subscriptionId,
+          terminalId: pending.terminalId,
+          projectId: pending.projectId,
+        })
+      }
+    }
     const subIds = [...(subscriptionIdsByWebContents.get(webContentsId) ?? [])]
     for (const subId of subIds) {
+      const existing = bySubscriptionId.get(subId)
+      if (existing) {
+        recordForNavigationAbort?.push({
+          subscriptionId: existing.subscriptionId,
+          terminalId: existing.terminalId,
+          projectId: existing.projectId,
+        })
+      }
       removeSubscription(subId, { notifyVisibilityIfEmpty: true, rendererRetained })
     }
   }
 
-  const ensureWebContentsLifecycle = (webContents: Electron.WebContents): void => {
+  const ensureDocumentLifecycle = (webContents: Electron.WebContents): DocumentLifecycleState => {
     const webContentsId = webContents.id
-    if (watchedWebContents.has(webContentsId)) return
+    const existing = documentStates.get(webContentsId)
+    if (existing) return existing
+
+    const state: DocumentLifecycleState = {
+      webContentsId,
+      webContents,
+      navigating: false,
+      revokedDuringNavigation: [],
+      dispose: () => undefined,
+    }
+
+    const onStartNavigation = (
+      details: { isMainFrame?: boolean; isSameDocument?: boolean } | undefined,
+      _url?: string,
+      isInPlace?: boolean,
+      isMainFrame?: boolean,
+    ): void => {
+      const mainFrame =
+        typeof isMainFrame === 'boolean' ? isMainFrame : details?.isMainFrame === true
+      const sameDocument =
+        typeof isInPlace === 'boolean' ? isInPlace : details?.isSameDocument === true
+      if (mainFrame && !sameDocument) {
+        state.navigating = true
+        removeAllForWebContents(webContentsId, false, state.revokedDuringNavigation)
+      }
+    }
+
     const onNavigate = (): void => {
+      state.navigating = false
+      state.revokedDuringNavigation.length = 0
       removeAllForWebContents(webContentsId, false)
     }
+
+    const onNavigationSettledWithoutCommit = (): void => {
+      if (!state.navigating) return
+      state.navigating = false
+      const revoked = state.revokedDuringNavigation.splice(0)
+      if (!isWebContentsTrusted(webContents)) return
+      for (const item of revoked) {
+        sendPortRevokedNotice(webContents, {
+          subscriptionId: item.subscriptionId,
+          terminalId: item.terminalId,
+          reason: 'navigation_aborted',
+        })
+        sendResyncStateEvent(webContents, {
+          terminalId: item.terminalId,
+          projectId: item.projectId,
+          subscriptionId: item.subscriptionId,
+          reason: 'navigation_aborted',
+        })
+      }
+    }
+
+    const onFailLoad = (
+      _event: unknown,
+      _errorCode?: number,
+      _errorDescription?: string,
+      _validatedURL?: string,
+      isMainFrame?: boolean,
+    ): void => {
+      if (isMainFrame === false) return
+      onNavigationSettledWithoutCommit()
+    }
+
     const onGone = (): void => {
+      state.navigating = false
+      state.revokedDuringNavigation.length = 0
       removeAllForWebContents(webContentsId, false)
     }
+
     const onDestroyed = (): void => {
+      state.navigating = false
+      state.revokedDuringNavigation.length = 0
       removeAllForWebContents(webContentsId, false)
+      state.dispose()
+      documentStates.delete(webContentsId)
     }
+
+    webContents.on('did-start-navigation', onStartNavigation)
     webContents.on('did-navigate', onNavigate)
+    webContents.on('did-fail-load', onFailLoad)
+    webContents.on('did-stop-loading', onNavigationSettledWithoutCommit)
     webContents.on('render-process-gone', onGone)
     webContents.once('destroyed', onDestroyed)
-    watchedWebContents.set(webContentsId, () => {
+
+    state.dispose = () => {
+      webContents.removeListener('did-start-navigation', onStartNavigation)
       webContents.removeListener('did-navigate', onNavigate)
+      webContents.removeListener('did-fail-load', onFailLoad)
+      webContents.removeListener('did-stop-loading', onNavigationSettledWithoutCommit)
       webContents.removeListener('render-process-gone', onGone)
       webContents.removeListener('destroyed', onDestroyed)
-    })
+    }
+
+    documentStates.set(webContentsId, state)
+    return state
   }
 
   ipcMain.handle(IPC_CHANNELS.terminalList, async (event, raw: unknown) => {
@@ -174,8 +410,37 @@ export function registerTerminalIpcHandlers(
         error: { code: 'CONFLICT', message: 'Terminal session was not found.' },
       })
     }
+    if (event.sender.isDestroyed() || event.sender.isCrashed()) {
+      return rpcResultSchema(terminalSubscribeResultSchema).parse({
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Renderer frame is no longer available.' },
+      })
+    }
 
     const webContentsId = event.sender.id
+    const docState = ensureDocumentLifecycle(event.sender)
+    if (docState.navigating) {
+      return rpcResultSchema(terminalSubscribeResultSchema).parse({
+        ok: false,
+        error: { code: 'CONFLICT', message: 'Renderer frame is navigating; retry once ready.' },
+      })
+    }
+
+    // Never allow a caller to hijack another window's subscriptionId or collide with an unsettled attach.
+    const existingById = bySubscriptionId.get(input.subscriptionId)
+    if (existingById && existingById.webContentsId !== webContentsId) {
+      return rpcResultSchema(terminalSubscribeResultSchema).parse({
+        ok: false,
+        error: { code: 'CONFLICT', message: 'Terminal subscription ID is already in use.' },
+      })
+    }
+    if (pendingSubscribes.has(input.subscriptionId)) {
+      return rpcResultSchema(terminalSubscribeResultSchema).parse({
+        ok: false,
+        error: { code: 'CONFLICT', message: 'Terminal subscription ID is already in use.' },
+      })
+    }
+
     const existingForWc = [...(subscriptionIdsByWebContents.get(webContentsId) ?? [])]
     for (const existingId of existingForWc) {
       const existing = bySubscriptionId.get(existingId)
@@ -184,11 +449,141 @@ export function registerTerminalIpcHandlers(
         existing.terminalId === input.terminalId &&
         existingId !== input.subscriptionId
       ) {
-        removeSubscription(existingId, { notifyVisibilityIfEmpty: false })
+        removeSubscription(existingId, { notifyVisibilityIfEmpty: false, rendererRetained: true })
       }
     }
-    if (bySubscriptionId.has(input.subscriptionId)) {
-      removeSubscription(input.subscriptionId, { notifyVisibilityIfEmpty: false })
+    cancelPendingFor(
+      (pending) =>
+        pending.webContentsId === webContentsId && pending.terminalId === input.terminalId,
+      true,
+    )
+    if (existingById) {
+      removeSubscription(input.subscriptionId, {
+        notifyVisibilityIfEmpty: false,
+        rendererRetained: true,
+      })
+    }
+
+    if (
+      countTotalForTerminal(input.terminalId) >= MAX_TERMINAL_SUBSCRIPTIONS_PER_TERMINAL ||
+      countTotalSubscriptions() >= MAX_TOTAL_TERMINAL_SUBSCRIPTIONS
+    ) {
+      return rpcResultSchema(terminalSubscribeResultSchema).parse({
+        ok: false,
+        error: { code: 'AGENT_CAPACITY', message: 'Too many active terminal subscriptions.' },
+      })
+    }
+
+    const senderFrame = event.senderFrame
+    const canUseDirectPort =
+      typeof utilityClient.attachTerminalSubscriptionPort === 'function' &&
+      senderFrame !== null &&
+      senderFrame !== undefined &&
+      !senderFrame.isDestroyed?.() &&
+      typeof senderFrame.postMessage === 'function'
+
+    if (canUseDirectPort) {
+      const pending: PendingSubscriptionEntry = {
+        subscriptionId: input.subscriptionId,
+        terminalId: input.terminalId,
+        projectId: summary.projectId,
+        webContentsId,
+        webContents: event.sender,
+        cancelled: false,
+        cancelRendererRetained: true,
+      }
+      pendingSubscribes.set(input.subscriptionId, pending)
+
+      const { port1, port2 } = createChannel()
+      const attachRes = await utilityClient.attachTerminalSubscriptionPort!(
+        { subscriptionId: input.subscriptionId, terminalId: input.terminalId },
+        port1,
+      )
+      if (pendingSubscribes.get(input.subscriptionId) === pending) {
+        pendingSubscribes.delete(input.subscriptionId)
+      }
+
+      if (!attachRes.ok) {
+        closePortQuietly(port2)
+        return rpcResultSchema(terminalSubscribeResultSchema).parse(attachRes)
+      }
+
+      const stillValid =
+        !pending.cancelled &&
+        !docState.navigating &&
+        !event.sender.isDestroyed() &&
+        !event.sender.isCrashed() &&
+        isWebContentsTrusted(event.sender) &&
+        event.sender.mainFrame === senderFrame &&
+        !senderFrame.isDestroyed?.()
+
+      if (!stillValid) {
+        closePortQuietly(port2)
+        const retainOnRollback =
+          pending.cancelled && pending.cancelRendererRetained && !docState.navigating
+        utilityClient.detachTerminalSubscriptionPort?.({
+          subscriptionId: input.subscriptionId,
+          terminalId: input.terminalId,
+          rendererRetained: retainOnRollback,
+        })
+        return rpcResultSchema(terminalSubscribeResultSchema).parse({
+          ok: false,
+          error: {
+            code: docState.navigating ? 'CONFLICT' : 'RUNTIME_UNAVAILABLE',
+            message: docState.navigating
+              ? 'Renderer frame navigated before subscription completed.'
+              : 'Renderer frame is no longer available.',
+          },
+        })
+      }
+
+      const entry: TerminalSubscriptionEntry = {
+        subscriptionId: input.subscriptionId,
+        terminalId: input.terminalId,
+        projectId: summary.projectId,
+        webContentsId,
+        webContents: event.sender,
+        directPort: true,
+        unackedBytes: 0,
+        backpressurePaused: false,
+      }
+      bySubscriptionId.set(input.subscriptionId, entry)
+      let terminalSet = subscriptionIdsByTerminal.get(input.terminalId)
+      if (!terminalSet) {
+        terminalSet = new Set<string>()
+        subscriptionIdsByTerminal.set(input.terminalId, terminalSet)
+      }
+      terminalSet.add(input.subscriptionId)
+      let wcSet = subscriptionIdsByWebContents.get(webContentsId)
+      if (!wcSet) {
+        wcSet = new Set<string>()
+        subscriptionIdsByWebContents.set(webContentsId, wcSet)
+      }
+      wcSet.add(input.subscriptionId)
+
+      try {
+        senderFrame.postMessage(
+          IPC_CHANNELS.terminalPortGrant,
+          terminalPortGrantSchema.parse({
+            subscriptionId: input.subscriptionId,
+            terminalId: input.terminalId,
+          }),
+          [port2],
+        )
+      } catch {
+        closePortQuietly(port2)
+        removeSubscription(input.subscriptionId, { rendererRetained: false })
+        return rpcResultSchema(terminalSubscribeResultSchema).parse({
+          ok: false,
+          error: { code: 'RUNTIME_UNAVAILABLE', message: 'Renderer frame is no longer available.' },
+        })
+      }
+
+      const latest = utilityClient.getTrackedTerminal?.(input.terminalId) ?? summary
+      return rpcResultSchema(terminalSubscribeResultSchema).parse({
+        ok: true,
+        value: { subscribed: true, terminal: latest },
+      })
     }
 
     const entry: TerminalSubscriptionEntry = {
@@ -197,6 +592,7 @@ export function registerTerminalIpcHandlers(
       projectId: summary.projectId,
       webContentsId,
       webContents: event.sender,
+      directPort: false,
       unackedBytes: 0,
       backpressurePaused: false,
     }
@@ -213,7 +609,6 @@ export function registerTerminalIpcHandlers(
       subscriptionIdsByWebContents.set(webContentsId, wcSet)
     }
     wcSet.add(input.subscriptionId)
-    ensureWebContentsLifecycle(event.sender)
 
     const vis = await utilityClient.setTerminalVisibility({
       terminalId: input.terminalId,
@@ -239,6 +634,12 @@ export function registerTerminalIpcHandlers(
   ipcMain.handle(IPC_CHANNELS.terminalUnsubscribe, (event, raw: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = terminalUnsubscribeInputSchema.parse(raw)
+    cancelPendingFor(
+      (pending) =>
+        pending.subscriptionId === input.subscriptionId &&
+        pending.webContentsId === event.sender.id,
+      true,
+    )
     const entry = bySubscriptionId.get(input.subscriptionId)
     if (entry && entry.webContentsId === event.sender.id) {
       removeSubscription(input.subscriptionId, {
@@ -256,11 +657,16 @@ export function registerTerminalIpcHandlers(
     trust.assertTrustedMainFrame(event)
     const input = terminalAckOutputInputSchema.parse(raw)
     const entry = bySubscriptionId.get(input.subscriptionId)
-    if (entry && entry.webContentsId === event.sender.id && entry.terminalId === input.terminalId) {
+    if (
+      entry &&
+      !entry.directPort &&
+      entry.webContentsId === event.sender.id &&
+      entry.terminalId === input.terminalId
+    ) {
       entry.unackedBytes = Math.max(0, entry.unackedBytes - input.ackedBytes)
       if (entry.backpressurePaused && entry.unackedBytes <= TERMINAL_FLOW_LOW_WATERMARK_BYTES) {
         entry.backpressurePaused = false
-        syncAggregateBackpressure(entry.terminalId)
+        syncLegacyAggregateBackpressure(entry.terminalId)
       }
     }
     return rpcResultSchema(terminalAckOutputResultSchema).parse({
@@ -273,11 +679,14 @@ export function registerTerminalIpcHandlers(
     trust.assertTrustedMainFrame(event)
     const input = terminalReleaseProjectViewsInputSchema.parse(raw)
     const webContentsId = event.sender.id
+    cancelPendingFor(
+      (pending) => pending.webContentsId === webContentsId && pending.projectId === input.projectId,
+    )
     const subIds = [...(subscriptionIdsByWebContents.get(webContentsId) ?? [])]
     for (const subId of subIds) {
       const sub = bySubscriptionId.get(subId)
       if (sub && sub.projectId === input.projectId) {
-        removeSubscription(subId, { notifyVisibilityIfEmpty: false })
+        removeSubscription(subId, { notifyVisibilityIfEmpty: false, rendererRetained: false })
       }
     }
     return rpcResultSchema(terminalReleaseProjectViewsResultSchema).parse(
@@ -327,7 +736,7 @@ export function registerTerminalIpcHandlers(
     if (!subIds || subIds.size === 0) return
     for (const subId of Array.from(subIds)) {
       const entry = bySubscriptionId.get(subId)
-      if (!entry) continue
+      if (!entry || entry.directPort) continue
       if (!isWebContentsTrusted(entry.webContents)) {
         removeSubscription(subId, { notifyVisibilityIfEmpty: true, rendererRetained: false })
         continue
@@ -347,9 +756,10 @@ export function registerTerminalIpcHandlers(
 
   const unsubscribeState = utilityClient.subscribeTerminalState((payload) => {
     if (payload.kind === 'removed') {
+      cancelPendingFor((pending) => pending.terminalId === payload.terminalId)
       const subIds = [...(subscriptionIdsByTerminal.get(payload.terminalId) ?? [])]
       for (const subId of subIds) {
-        removeSubscription(subId, { notifyVisibilityIfEmpty: false })
+        removeSubscription(subId, { notifyVisibilityIfEmpty: false, skipUtilityDetach: true })
       }
     }
     for (const window of trust.trustedWindows()) {
@@ -359,13 +769,61 @@ export function registerTerminalIpcHandlers(
     }
   })
 
+  const unsubscribePortRevoked =
+    utilityClient.subscribeTerminalPortRevoked?.((event) => {
+      cancelPendingFor((pending) => pending.subscriptionId === event.subscriptionId)
+      const entry = bySubscriptionId.get(event.subscriptionId)
+      if (!entry) return
+      removeSubscription(event.subscriptionId, {
+        notifyVisibilityIfEmpty: false,
+        skipUtilityDetach: true,
+      })
+      sendPortRevokedNotice(entry.webContents, {
+        subscriptionId: event.subscriptionId,
+        terminalId: event.terminalId,
+        reason: event.reason,
+      })
+      if (event.reason === 'stalled') {
+        sendResyncStateEvent(entry.webContents, {
+          terminalId: event.terminalId,
+          projectId: entry.projectId,
+          subscriptionId: event.subscriptionId,
+          reason: 'stalled',
+        })
+      }
+    }) ?? (() => undefined)
+
+  const unsubscribeUtilityExit =
+    utilityClient.subscribeUtilityExit?.(() => {
+      for (const pending of pendingSubscribes.values()) {
+        pending.cancelled = true
+      }
+      for (const [subId, entry] of Array.from(bySubscriptionId)) {
+        removeSubscription(subId, { notifyVisibilityIfEmpty: false, skipUtilityDetach: true })
+        sendPortRevokedNotice(entry.webContents, {
+          subscriptionId: subId,
+          terminalId: entry.terminalId,
+          reason: 'utility_exited',
+        })
+      }
+    }) ?? (() => undefined)
+
   return () => {
     unsubscribeOutput()
     unsubscribeState()
-    for (const disposeWatcher of watchedWebContents.values()) {
-      disposeWatcher()
+    unsubscribePortRevoked()
+    unsubscribeUtilityExit()
+    for (const pending of pendingSubscribes.values()) {
+      pending.cancelled = true
     }
-    watchedWebContents.clear()
+    pendingSubscribes.clear()
+    for (const subId of Array.from(bySubscriptionId.keys())) {
+      removeSubscription(subId, { notifyVisibilityIfEmpty: false, rendererRetained: false })
+    }
+    for (const docState of documentStates.values()) {
+      docState.dispose()
+    }
+    documentStates.clear()
     bySubscriptionId.clear()
     subscriptionIdsByTerminal.clear()
     subscriptionIdsByWebContents.clear()

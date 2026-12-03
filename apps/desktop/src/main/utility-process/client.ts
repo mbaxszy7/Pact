@@ -1,4 +1,4 @@
-import { app } from 'electron'
+import { app, type MessagePortMain } from 'electron'
 import { join } from 'node:path'
 
 import {
@@ -159,6 +159,7 @@ import {
   type TerminalListInput,
   type TerminalListResult,
   type TerminalOutputEvent,
+  type TerminalPortRevokedEvent,
   type TerminalResizeInput,
   type TerminalResizeResult,
   type TerminalSnapshotInput,
@@ -470,6 +471,17 @@ export interface UtilityProcessClient {
   readTerminalSnapshot(input: TerminalSnapshotInput): Promise<RpcResult<TerminalSnapshotResult>>
   subscribeTerminalOutput(listener: (event: TerminalOutputEvent) => void): () => void
   subscribeTerminalState(listener: (event: TerminalStateEvent) => void): () => void
+  subscribeTerminalPortRevoked?(listener: (event: TerminalPortRevokedEvent) => void): () => void
+  subscribeUtilityExit?(listener: () => void): () => void
+  attachTerminalSubscriptionPort?(
+    input: { subscriptionId: string; terminalId: string },
+    port: MessagePortMain,
+  ): Promise<RpcResult<{ attached: true }>>
+  detachTerminalSubscriptionPort?(input: {
+    subscriptionId: string
+    terminalId: string
+    rendererRetained?: boolean | undefined
+  }): boolean
   getTrackedTerminal?(terminalId: string): TerminalSummary | undefined
   trackedOpenTerminalCount?(): number
   request(
@@ -623,6 +635,25 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
   }
   subscribeTerminalState(listener: (event: TerminalStateEvent) => void): () => void {
     return this.transport.subscribeTerminalState(listener)
+  }
+  subscribeTerminalPortRevoked(listener: (event: TerminalPortRevokedEvent) => void): () => void {
+    return this.transport.subscribeTerminalPortRevoked(listener)
+  }
+  subscribeUtilityExit(listener: () => void): () => void {
+    return this.transport.subscribeUtilityExit(listener)
+  }
+  attachTerminalSubscriptionPort(
+    input: { subscriptionId: string; terminalId: string },
+    port: MessagePortMain,
+  ): Promise<RpcResult<{ attached: true }>> {
+    return this.transport.attachTerminalSubscriptionPort(input, port)
+  }
+  detachTerminalSubscriptionPort(input: {
+    subscriptionId: string
+    terminalId: string
+    rendererRetained?: boolean | undefined
+  }): boolean {
+    return this.transport.detachTerminalSubscriptionPort(input)
   }
 
   // ── Runtime Preparation, Default Settings & Provider Usage ──────────────

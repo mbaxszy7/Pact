@@ -73,8 +73,6 @@ import {
   runtimePreparationGetInputSchema,
   sideChatSyncMainInputSchema,
   sideChatSyncMainReceiptSchema,
-  terminalAckOutputInputSchema,
-  terminalAckOutputResultSchema,
   terminalCloseInputSchema,
   terminalCloseResultSchema,
   terminalCreateInputSchema,
@@ -82,18 +80,12 @@ import {
   terminalListInputSchema,
   terminalListResultSchema,
   terminalOutputEventSchema,
-  terminalReleaseProjectViewsInputSchema,
-  terminalReleaseProjectViewsResultSchema,
   terminalResizeInputSchema,
   terminalResizeResultSchema,
   terminalSnapshotInputSchema,
   terminalSnapshotResultSchema,
   terminalStateEventSchema,
-  terminalSubscribeInputSchema,
-  terminalSubscribeResultSchema,
   terminalSummarySchema,
-  terminalUnsubscribeInputSchema,
-  terminalUnsubscribeResultSchema,
   terminalWriteInputSchema,
   terminalWriteResultSchema,
 } from '@pact/contracts'
@@ -103,6 +95,7 @@ import {
   LogicalIpcTrafficCollector,
   logicalIpcTrafficSnapshot,
 } from '../shared/logical-ipc-traffic'
+import { PreloadTerminalPortClient } from './terminal-port-client'
 
 if (!process.contextIsolated) {
   throw new Error('Pact requires context isolation')
@@ -121,6 +114,9 @@ const traffic =
     : undefined
 const monacoTraffic = traffic
   ? new LogicalIpcTrafficCollector('renderer-monaco', observationEpoch())
+  : undefined
+const terminalPortTraffic = traffic
+  ? new LogicalIpcTrafficCollector('renderer-terminal-port', observationEpoch())
   : undefined
 const controlChannels = new Set<string>([
   IPC_CHANNELS.runtimeHealth,
@@ -228,6 +224,7 @@ if (traffic) {
         eventCleanup.length = 0
         traffic.dispose()
         monacoTraffic?.dispose()
+        terminalPortTraffic?.dispose()
       },
       { once: true },
     ])
@@ -258,17 +255,36 @@ const onSessionReminderChanged = eventSubscription(
   'business',
 )
 
-const onTerminalOutput = eventSubscription(
+const onTerminalOutputFallback = eventSubscription(
   IPC_CHANNELS.terminalOutput,
   terminalOutputEventSchema,
   'business',
 )
 
-const onTerminalState = eventSubscription(
+const terminalPortClient = new PreloadTerminalPortClient({
+  ipcRenderer,
+  invoke,
+  fallbackOnTerminalOutput: onTerminalOutputFallback,
+  bridgeTraffic: traffic,
+  portTraffic: terminalPortTraffic,
+})
+eventCleanup.push(() => terminalPortClient.dispose())
+
+const onTerminalOutput: DesktopBridge['onTerminalOutput'] = (listener) =>
+  terminalPortClient.onTerminalOutput(listener)
+
+const onTerminalStateRaw = eventSubscription(
   IPC_CHANNELS.terminalState,
   terminalStateEventSchema,
   'business',
 )
+const onTerminalState: DesktopBridge['onTerminalState'] = (listener) =>
+  onTerminalStateRaw((event) => {
+    if (event.kind === 'removed') {
+      terminalPortClient.closePortsForTerminal(event.terminalId)
+    }
+    listener(event)
+  })
 
 const bridge: DesktopBridge = {
   getUpdateState: async () =>
@@ -399,9 +415,13 @@ const bridge: DesktopBridge = {
         ...parsed.data.value,
         ipcTraffic: logicalIpcTrafficSnapshot(traffic.snapshot(), [
           ...observation.owners.filter(
-            (owner) => owner.owner !== 'renderer-bridge' && owner.owner !== 'renderer-monaco',
+            (owner) =>
+              owner.owner !== 'renderer-bridge' &&
+              owner.owner !== 'renderer-monaco' &&
+              owner.owner !== 'renderer-terminal-port',
           ),
           ...(monacoTraffic ? [monacoTraffic.snapshot()] : []),
+          ...(terminalPortTraffic ? [terminalPortTraffic.snapshot()] : []),
         ]),
       },
     }
@@ -686,25 +706,10 @@ const bridge: DesktopBridge = {
     rpcResultSchema(terminalSummarySchema).parse(
       await invoke(IPC_CHANNELS.terminalCreate, terminalCreateInputSchema.parse(input)),
     ),
-  subscribeTerminal: async (input) =>
-    rpcResultSchema(terminalSubscribeResultSchema).parse(
-      await invoke(IPC_CHANNELS.terminalSubscribe, terminalSubscribeInputSchema.parse(input)),
-    ),
-  unsubscribeTerminal: async (input) =>
-    rpcResultSchema(terminalUnsubscribeResultSchema).parse(
-      await invoke(IPC_CHANNELS.terminalUnsubscribe, terminalUnsubscribeInputSchema.parse(input)),
-    ),
-  ackTerminalOutput: async (input) =>
-    rpcResultSchema(terminalAckOutputResultSchema).parse(
-      await invoke(IPC_CHANNELS.terminalAckOutput, terminalAckOutputInputSchema.parse(input)),
-    ),
-  releaseProjectTerminalViews: async (input) =>
-    rpcResultSchema(terminalReleaseProjectViewsResultSchema).parse(
-      await invoke(
-        IPC_CHANNELS.terminalReleaseProjectViews,
-        terminalReleaseProjectViewsInputSchema.parse(input),
-      ),
-    ),
+  subscribeTerminal: (input) => terminalPortClient.subscribeTerminal(input),
+  unsubscribeTerminal: (input) => terminalPortClient.unsubscribeTerminal(input),
+  ackTerminalOutput: (input) => terminalPortClient.ackTerminalOutput(input),
+  releaseProjectTerminalViews: (input) => terminalPortClient.releaseProjectTerminalViews(input),
   writeTerminal: async (input) =>
     rpcResultSchema(terminalWriteResultSchema).parse(
       await invoke(IPC_CHANNELS.terminalWrite, terminalWriteInputSchema.parse(input)),
