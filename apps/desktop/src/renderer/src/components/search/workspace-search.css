@@ -1,0 +1,96 @@
+.pact-search-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: min(12vh, 88px) 16px 24px;
+  background: rgb(15 23 42 / 22%);
+  backdrop-filter: blur(2px);
+  animation: pact-search-backdrop-in 140ms var(--ease-silk-out) both;
+}
+
+[data-theme='dark'] .pact-search-backdrop {
+  background: rgb(6 10 15 / 52%);
+}
+
+.pact-search-dialog {
+  position: relative;
+  margin: 0;
+  padding: 0;
+  width: min(580px, 100%);
+  max-height: min(480px, calc(100vh - 128px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: var(--radius-panel);
+  border: 1px solid var(--pact-border-strong);
+  background: var(--pact-surface-raised);
+  color: var(--pact-text-primary);
+  box-shadow: var(--pact-shadow-dialog);
+  animation: pact-search-dialog-in 160ms var(--ease-silk-out) both;
+}
+
+.pact-search-mark {
+  background: var(--pact-selection);
+  color: var(--pact-text-primary);
+  border-radius: 3px;
+  padding: 0 2px;
+  font-weight: 500;
+}
+
+.pact-search-kbd {
+  font-family: var(--pact-font-mono);
+  font-size: 11px;
+  line-height: 1;
+  padding: 3px 5px;
+  border-radius: 5px;
+  border: 1px solid var(--pact-border-strong);
+  background: var(--pact-surface-muted);
+  color: var(--pact-text-secondary);
+}
+
+@keyframes pact-search-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes pact-search-dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pact-search-backdrop {
+    animation-duration: 90ms;
+  }
+
+  .pact-search-dialog {
+    animation: pact-search-backdrop-in 90ms linear both;
+  }
+}
+
+@media (forced-colors: active) {
+  .pact-search-dialog {
+    background: Canvas;
+    color: CanvasText;
+    border-color: ButtonBorder;
+    box-shadow: none;
+  }
+
+  .pact-search-mark {
+    background: Mark;
+    color: MarkText;
+  }
+}

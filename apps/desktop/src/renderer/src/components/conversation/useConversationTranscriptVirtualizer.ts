@@ -1006,7 +1006,10 @@ export function useConversationTranscriptVirtualizer(
           markNavigationApplied(messageNavigation)
           return true
         }
-        if (messageNavigation.textBasis === 'plain-visible-v1') {
+        if (
+          messageNavigation.endOffset <= messageNavigation.startOffset ||
+          messageNavigation.textBasis === 'plain-visible-v1'
+        ) {
           const transcript = transcriptRef.current
           const rect = message.getBoundingClientRect()
           if (transcript && rect.height > 0) {

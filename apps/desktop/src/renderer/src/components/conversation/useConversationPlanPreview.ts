@@ -31,6 +31,7 @@ export interface ConversationMessageNavigation {
 export interface UseConversationPlanPreviewOptions {
   readonly sessionId: string
   readonly visible: boolean
+  readonly planPanelOpen?: boolean | undefined
   readonly latestRun: AgentRun | undefined
   readonly queueRevision: number | undefined
   readonly messageNavigation: ConversationMessageNavigation | undefined
@@ -49,6 +50,7 @@ export function useConversationPlanPreview(options: UseConversationPlanPreviewOp
   const {
     sessionId,
     visible,
+    planPanelOpen,
     latestRun,
     queueRevision,
     messageNavigation,
@@ -61,11 +63,100 @@ export function useConversationPlanPreview(options: UseConversationPlanPreviewOp
   const [dismissedNavigation, setDismissedNavigation] = useState<
     ConversationMessageNavigation | undefined
   >()
+  const [resolvedPlanNavigation, setResolvedPlanNavigation] = useState<
+    { navigation: ConversationMessageNavigation; mode: 'live' | 'historical' } | undefined
+  >()
   const [cardPlanNavigation, setCardPlanNavigation] = useState<
     (ConversationMessageNavigation & { sessionId: string }) | undefined
   >()
+  const [planSourcePreview, setPlanSourcePreview] = useState<{
+    key: string
+    taskId?: string | undefined
+    plan?: CurrentPlanDocument | undefined
+    error?: string | undefined
+  }>()
+  const [prevPlanPanelOpen, setPrevPlanPanelOpen] = useState(planPanelOpen)
+  const [currentPlan, setCurrentPlan] = useState<{
+    sessionId: string
+    readKey: string
+    task?: CollaborationTask | undefined
+    actionable?: boolean | undefined
+    availableActions?:
+      | Extract<ConversationPage, { scope: 'collaboration' }>['view']['availableActions']
+      | undefined
+    reviewFindings?:
+      | Extract<ConversationPage, { scope: 'collaboration' }>['view']['reviewFindings']
+      | undefined
+    replacement?:
+      | Extract<ConversationPage, { scope: 'collaboration' }>['view']['replacement']
+      | undefined
+    planSync?: Extract<ConversationPage, { scope: 'collaboration' }>['view']['planSync'] | undefined
+    source?: { runId: string; messageId: string } | undefined
+    error?: string | undefined
+  }>()
+  const [planRefresh, setPlanRefresh] = useState(0)
+  const planReadKey = `${latestRun?.id ?? ''}:${latestRun?.status ?? ''}:${latestRun && !['starting', 'running', 'recovering'].includes(latestRun.status) ? latestRun.updatedAt : ''}:${queueRevision ?? ''}:${planRefresh}`
+
+  if (prevPlanPanelOpen !== planPanelOpen) {
+    setPrevPlanPanelOpen(planPanelOpen)
+    if (prevPlanPanelOpen === true && planPanelOpen === false) {
+      if (cardPlanNavigation) setCardPlanNavigation(undefined)
+      if (messageNavigation?.plan && dismissedNavigation !== messageNavigation) {
+        setDismissedNavigation(messageNavigation)
+      }
+      if (planSourcePreview) setPlanSourcePreview(undefined)
+    }
+  }
+
+  const hasActivePlanMessageNavigation = Boolean(
+    messageNavigation?.plan && dismissedNavigation !== messageNavigation,
+  )
+  if (hasActivePlanMessageNavigation && cardPlanNavigation) {
+    setCardPlanNavigation(undefined)
+  }
+
+  const currentTask = currentPlan?.sessionId === sessionId ? currentPlan.task : undefined
+  const planningTask =
+    currentTask && (currentTask.kind === 'plan' || Boolean(currentTask.planReference))
+      ? currentTask
+      : undefined
+  const resolvedMode =
+    messageNavigation && resolvedPlanNavigation?.navigation === messageNavigation
+      ? resolvedPlanNavigation.mode
+      : undefined
+  const isZeroRangePlanNavigation = Boolean(
+    hasActivePlanMessageNavigation &&
+    messageNavigation &&
+    messageNavigation.endOffset <= messageNavigation.startOffset,
+  )
+  const currentPlanLoadedForSession =
+    currentPlan?.sessionId === sessionId && currentPlan.readKey === planReadKey
+  const matchesLiveCurrentPlan = Boolean(
+    isZeroRangePlanNavigation &&
+    resolvedMode === undefined &&
+    currentPlanLoadedForSession &&
+    planningTask?.planReference &&
+    currentPlan?.source?.runId === messageNavigation?.plan?.runId &&
+    planningTask.planVersion === messageNavigation?.plan?.version,
+  )
+  const matchesHistoricalPlan =
+    isZeroRangePlanNavigation &&
+    resolvedMode === undefined &&
+    currentPlanLoadedForSession &&
+    !matchesLiveCurrentPlan
+  if (matchesLiveCurrentPlan && messageNavigation) {
+    setResolvedPlanNavigation({ navigation: messageNavigation, mode: 'live' })
+  } else if (matchesHistoricalPlan && messageNavigation) {
+    setResolvedPlanNavigation({ navigation: messageNavigation, mode: 'historical' })
+  }
+  const consumedAsLivePlan = resolvedMode === 'live'
+  const pendingLivePlanCheck =
+    isZeroRangePlanNavigation && resolvedMode === undefined && !currentPlanLoadedForSession
   const planSourceNavigation =
-    messageNavigation?.plan && dismissedNavigation !== messageNavigation
+    hasActivePlanMessageNavigation &&
+    !consumedAsLivePlan &&
+    !matchesLiveCurrentPlan &&
+    !pendingLivePlanCheck
       ? messageNavigation
       : cardPlanNavigation?.sessionId === sessionId
         ? cardPlanNavigation
@@ -96,6 +187,40 @@ export function useConversationPlanPreview(options: UseConversationPlanPreviewOp
     planAvailableCallback.current = onPlanAvailable
   }, [planSourceNavigation, onOpenPlan, onPlanAvailable])
 
+  const hasPlanSourceNavigation = Boolean(planSourceNavigation)
+  const prevHadPlanSourceRef = useRef(hasPlanSourceNavigation)
+  useEffect(() => {
+    const hadSource = prevHadPlanSourceRef.current
+    prevHadPlanSourceRef.current = hasPlanSourceNavigation
+    if (hadSource && !hasPlanSourceNavigation && currentPlan?.sessionId === sessionId) {
+      planAvailableCallback.current?.(
+        sessionId,
+        planningTask?.planReference && currentPlan.source ? planningTask.id : undefined,
+      )
+    }
+  }, [
+    hasPlanSourceNavigation,
+    currentPlan?.sessionId,
+    currentPlan?.source,
+    planningTask,
+    sessionId,
+  ])
+
+  useEffect(() => {
+    if (
+      !visible ||
+      !consumedAsLivePlan ||
+      !messageNavigation ||
+      !planningTask ||
+      appliedNavigationRef.current === messageNavigation
+    ) {
+      return
+    }
+    appliedNavigationRef.current = messageNavigation
+    planAvailableCallback.current?.(sessionId, planningTask.id)
+    openPlanCallback.current?.()
+  }, [visible, consumedAsLivePlan, messageNavigation, planningTask, sessionId])
+
   const isNavigationApplied = useCallback(
     (navigation: ConversationMessageNavigation): boolean =>
       appliedNavigationRef.current === navigation,
@@ -111,30 +236,11 @@ export function useConversationPlanPreview(options: UseConversationPlanPreviewOp
     clearProjectionHighlight()
   }, [messageNavigation])
 
-  const [currentPlan, setCurrentPlan] = useState<{
-    sessionId: string
-    task?: CollaborationTask | undefined
-    actionable?: boolean | undefined
-    availableActions?:
-      | Extract<ConversationPage, { scope: 'collaboration' }>['view']['availableActions']
-      | undefined
-    reviewFindings?:
-      | Extract<ConversationPage, { scope: 'collaboration' }>['view']['reviewFindings']
-      | undefined
-    replacement?:
-      | Extract<ConversationPage, { scope: 'collaboration' }>['view']['replacement']
-      | undefined
-    planSync?: Extract<ConversationPage, { scope: 'collaboration' }>['view']['planSync'] | undefined
-    source?: { runId: string; messageId: string } | undefined
-    error?: string | undefined
-  }>()
-  const [planRefresh, setPlanRefresh] = useState(0)
   const planReadOwner = useRef<{
     active: boolean
     pending: boolean
     desired?: { sessionId: string; key: string } | undefined
   }>({ active: true, pending: false })
-  const planReadKey = `${latestRun?.id ?? ''}:${latestRun?.status ?? ''}:${latestRun && !['starting', 'running', 'recovering'].includes(latestRun.status) ? latestRun.updatedAt : ''}:${queueRevision ?? ''}:${planRefresh}`
 
   useEffect(() => {
     const owner = planReadOwner.current
@@ -163,6 +269,7 @@ export function useConversationPlanPreview(options: UseConversationPlanPreviewOp
           setCurrentPlan((current) => ({
             ...(current?.sessionId === requested.sessionId ? current : {}),
             sessionId: requested.sessionId,
+            readKey: requested.key,
             error: response.ok ? 'Plan unavailable.' : response.error.message,
           }))
           return
@@ -171,6 +278,7 @@ export function useConversationPlanPreview(options: UseConversationPlanPreviewOp
         const task = view.task ?? undefined
         setCurrentPlan({
           sessionId: requested.sessionId,
+          readKey: requested.key,
           task,
           actionable: view.actionable,
           availableActions: view.availableActions,
@@ -189,6 +297,7 @@ export function useConversationPlanPreview(options: UseConversationPlanPreviewOp
           setCurrentPlan((current) => ({
             ...(current?.sessionId === requested.sessionId ? current : {}),
             sessionId: requested.sessionId,
+            readKey: requested.key,
             error: 'Plan unavailable.',
           }))
       } finally {
@@ -199,11 +308,6 @@ export function useConversationPlanPreview(options: UseConversationPlanPreviewOp
     void read()
   }, [sessionId, planReadKey, visible])
 
-  const currentTask = currentPlan?.sessionId === sessionId ? currentPlan.task : undefined
-  const planningTask =
-    currentTask && (currentTask.kind === 'plan' || Boolean(currentTask.planReference))
-      ? currentTask
-      : undefined
   const unfinishedTask = currentTask?.status === 'complete' ? undefined : currentTask
   const inputGateState = unfinishedTask ? collaborationInputGate(unfinishedTask) : undefined
   const planRecovery =
@@ -219,12 +323,6 @@ export function useConversationPlanPreview(options: UseConversationPlanPreviewOp
       : undefined
   const decisionTakeover = Boolean(decisionSource)
 
-  const [planSourcePreview, setPlanSourcePreview] = useState<{
-    key: string
-    taskId?: string | undefined
-    plan?: CurrentPlanDocument | undefined
-    error?: string | undefined
-  }>()
   const planSourceRead = useRef<{
     active: boolean
     pending: boolean
@@ -395,9 +493,13 @@ export function useConversationPlanPreview(options: UseConversationPlanPreviewOp
       setPlanSourcePreview(undefined)
       setCardPlanNavigation(undefined)
       setDismissedNavigation(messageNavigation)
+      planAvailableCallback.current?.(
+        sessionId,
+        planningTask?.planReference && currentPlan?.source ? planningTask.id : undefined,
+      )
     }
     onClosePlan?.()
-  }, [messageNavigation, onClosePlan])
+  }, [currentPlan?.source, messageNavigation, onClosePlan, planningTask, sessionId])
 
   return {
     dismissedNavigation,

@@ -22,6 +22,7 @@ import { useNativeNavigation, useWindowPresence } from './app/useNativePresenceF
 import { useRuntimePreparationFlow, useSessionSettingsFlow } from './app/useSessionSettingsFlow'
 import { useSideChatFlow } from './app/useSideChatFlow'
 import { useWorkspacePanels } from './app/useWorkspacePanels'
+import { useWorkspaceSearchNavigation } from './app/useWorkspaceSearchNavigation'
 import { useConversation } from './components/conversation/useConversation'
 import { NativeAttentionView } from './components/native-presence/NativeAttentionView'
 import { NativeQuitConfirmation } from './components/native-presence/NativeQuitConfirmation'
@@ -258,6 +259,7 @@ function App(): React.JSX.Element {
     changesTabVisible: conversationVisible && changesTabVisible,
     waitForInterest,
     utilityRecovery,
+    inspectorNavigationEpochRef,
     onInspectorNavigate: bumpInspectorNavigationEpoch,
     conversation,
     sideChatConversation: sideChatFlow.conversation,
@@ -371,6 +373,7 @@ function App(): React.JSX.Element {
     const projectId = options?.projectId ?? session?.projectId
     setSelectedProjectId(projectId)
     sessionWorkspace.retainSelected(sessionId)
+    selectedSessionIdRef.current = sessionId
     setSelectedSessionId(sessionId)
     if (options?.projectId && !options.sidebarHidden)
       presence.requestSessionLocation(options.projectId, sessionId)
@@ -449,6 +452,7 @@ function App(): React.JSX.Element {
   const clearSelectedSessionState = (): void => {
     bumpInspectorNavigationEpoch()
     panels.clearContextPanels()
+    selectedSessionIdRef.current = undefined
     setSelectedSessionId(undefined)
     sessionSettings.clearSessionSettingsState()
     setSideChatsOpen(false)
@@ -559,6 +563,25 @@ function App(): React.JSX.Element {
       return { ...cache, sessions: nextSessions }
     })
   }, [liveSnapshotSession, queryClient, syncWorktreeForParentSession])
+
+  const handleSelectSearchHit = useWorkspaceSearchNavigation({
+    queryClient,
+    selectedSessionId,
+    selectedSessionIdRef,
+    catalogSessions: sessionWorkspace.catalog?.sessions ?? [],
+    residentMessages: conversation.snapshot?.messages,
+    userSelectionEpochRef: presence.userSelectionEpochRef,
+    inspectorNavigationEpochRef,
+    beginUserSelection: presence.beginUserSelection,
+    bumpInspectorNavigationEpoch,
+    selectSession,
+    panels,
+    clearSessionSettingsState: sessionSettings.clearSessionSettingsState,
+    setPreviewBackToSideChatId,
+    applyResolvedSideChat: sideChatFlow.applyResolvedSideChat,
+    showWarning: notifications.showWarning,
+    showToast: notifications.showToast,
+  })
 
   const toastNotice = notifications.toast ? (
     <AppToast
@@ -996,6 +1019,7 @@ function App(): React.JSX.Element {
           onOpenProjectFile={panels.openProjectFile}
           onProjectFilePanelExpandedChange={panels.setProjectFilePanelExpanded}
           onRetryProjectFile={panels.retryProjectFile}
+          onSelectSearchHit={handleSelectSearchHit}
           archiveNotice={
             <>
               {archive.archiveResults.length ? (

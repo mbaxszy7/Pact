@@ -69,6 +69,10 @@ export interface WorkspacePanelsFlow {
   overlayCloseToken: number
   invalidateContextRead: () => number
   clearContextPanels: (options?: { clearMessageNavigation?: boolean }) => void
+  dismissInspectorForMainFocus: (options?: {
+    clearMessageNavigation?: boolean
+    closePlanOverlay?: boolean
+  }) => void
   clearWorkspaceChangesPanel: () => void
   focusChangesTab: () => void
   registerChangesNavigationGuard: (guard: WorkspaceChangesNavigationGuard | undefined) => void
@@ -77,7 +81,7 @@ export interface WorkspacePanelsFlow {
     sessionId: string,
     skill: Pick<SkillSelection, 'id' | 'agentId' | 'name'>,
   ) => Promise<void>
-  openProjectFile: (target: ProjectFileTarget) => void
+  openProjectFile: (target: ProjectFileTarget, sessionIdOverride?: string) => void
   openWorkspaceChanges: (
     changeSetId: string,
     path: string,
@@ -98,6 +102,36 @@ export interface WorkspacePanelsFlow {
     revision?: number,
   ) => void
   viewSyncedMainMessage: (receipt: SideChatSyncMainReceipt) => void
+  navigateMainMessageTarget: (
+    parentSessionId: string,
+    target: {
+      messageId: string
+      queuedOperationId?: string | undefined
+      startOffset: number
+      endOffset: number
+      textBasis?: MessageCommentAnchor['textBasis'] | undefined
+      report?: MessageCommentAnchor['report'] | undefined
+    },
+    options?: {
+      expectSessionSwitch?: boolean
+      dismissPanels?: boolean
+      isCurrent?: () => boolean
+    },
+  ) => void
+  openCommentById: (
+    requestedSessionId: string,
+    commentId: string,
+    options?: {
+      expectedParentSessionId?: string
+      expectSessionSwitch?: boolean
+      dismissPanels?: boolean
+      isCurrent?: () => boolean
+      onOpenCutoffSideChat?: (
+        sideChatId: string,
+        onOpened: (resolvedSideChatId: string) => void,
+      ) => void
+    },
+  ) => void
   openSentComment: (comment: AnchoredComment) => void
   createFileComment: (
     anchor: FileCommentAnchor,
@@ -119,6 +153,7 @@ export function useWorkspacePanels({
   changesTabVisible = false,
   waitForInterest,
   utilityRecovery = 0,
+  inspectorNavigationEpochRef,
   onInspectorNavigate,
   conversation,
   sideChatConversation,
@@ -144,9 +179,10 @@ export function useWorkspacePanels({
   changesTabVisible?: boolean | undefined
   waitForInterest?: (() => Promise<boolean>) | undefined
   utilityRecovery?: number | undefined
+  inspectorNavigationEpochRef?: React.RefObject<number> | undefined
   onInspectorNavigate?: (() => void) | undefined
-  conversation: ConversationFlow
-  sideChatConversation: ConversationFlow
+  conversation: Pick<ConversationFlow, 'snapshot' | 'saveCommentDraft'>
+  sideChatConversation: Pick<ConversationFlow, 'snapshot' | 'saveCommentDraft'>
   setSessionSettingsOpen: React.Dispatch<React.SetStateAction<boolean>>
   setSessionSettingsEditorState: React.Dispatch<
     React.SetStateAction<SessionSettingsEditorState | undefined>
@@ -163,7 +199,9 @@ export function useWorkspacePanels({
   >()
   const [projectFilePanelExpanded, setProjectFilePanelExpanded] = useState(false)
   const [skillDocumentPanel, setSkillDocumentPanel] = useState<SkillDocumentPanelState>()
-  const [messageNavigation, setMessageNavigation] = useState<MessageNavigationState | undefined>()
+  const [messageNavigation, setMessageNavigationState] = useState<
+    MessageNavigationState | undefined
+  >()
   const [overlayCloseToken, setOverlayCloseToken] = useState(0)
   const [changesNavigationToken, setChangesNavigationToken] = useState(0)
   const [fileNavigationToken, setFileNavigationToken] = useState(0)
@@ -171,6 +209,19 @@ export function useWorkspacePanels({
   const projectFileRequestRef = useRef(0)
   const skillDocumentRequestRef = useRef<string | undefined>(undefined)
   const viewSourceTimerRef = useRef<number | undefined>(undefined)
+  const cancelPendingNavigationTimer = useCallback((): void => {
+    window.clearTimeout(viewSourceTimerRef.current)
+    viewSourceTimerRef.current = undefined
+  }, [])
+  const setMessageNavigation: React.Dispatch<
+    React.SetStateAction<MessageNavigationState | undefined>
+  > = useCallback(
+    (next) => {
+      cancelPendingNavigationTimer()
+      setMessageNavigationState(next)
+    },
+    [cancelPendingNavigationTimer],
+  )
   const changesNavigationGuardRef = useRef<WorkspaceChangesNavigationGuard | undefined>(undefined)
   const workspaceChangesPanelRef = useRef(workspaceChangesPanel)
   const waitForInterestRef = useRef(waitForInterest)
@@ -348,6 +399,7 @@ export function useWorkspacePanels({
   }, [activeSideChatId, selectedChangesRevision, selectedSessionId, workspaceChangesPanel])
 
   const clearContextPanels = (options?: { clearMessageNavigation?: boolean }): void => {
+    cancelPendingNavigationTimer()
     invalidateContextRead()
     setWorkspaceChangesPanel(undefined)
     setProjectFilePanel(undefined)
@@ -356,11 +408,37 @@ export function useWorkspacePanels({
     if (options?.clearMessageNavigation) setMessageNavigation(undefined)
   }
 
+  const dismissInspectorForMainFocus = (options?: {
+    clearMessageNavigation?: boolean
+    closePlanOverlay?: boolean
+  }): void => {
+    cancelPendingNavigationTimer()
+    if (activeSideChatId) maybeDiscardEmptySideChat(activeSideChatId)
+    setSideChatsOpen(false)
+    setActiveSideChatId(undefined)
+    setPreviewBackToSideChatId(undefined)
+    setSessionSettingsOpen(false)
+    setSessionSettingsEditorState(undefined)
+    clearContextPanels(options)
+    if (options?.closePlanOverlay !== false) {
+      setOverlayCloseToken((current) => current + 1)
+    }
+  }
+
   const clearWorkspaceChangesPanel = (): void => {
     setWorkspaceChangesPanel(undefined)
   }
 
-  const readProjectFile = async (sessionId: string, target: ProjectFileTarget): Promise<void> => {
+  const readProjectFile = async (
+    sessionId: string,
+    target: ProjectFileTarget,
+    options?: {
+      isCurrent?: (() => boolean) | undefined
+      sideChatBackId?: string | undefined
+      dismissSideChatOnSuccess?: boolean | undefined
+    },
+  ): Promise<void> => {
+    cancelPendingNavigationTimer()
     setWorkspaceChangesPanel(undefined)
     setSessionSettingsEditorState(undefined)
     setSessionSettingsOpen(false)
@@ -395,7 +473,12 @@ export function useWorkspacePanels({
         ...(!omitRangeForClamp && lineStart !== undefined ? { lineStart } : {}),
         ...(!omitRangeForClamp && lineEnd !== undefined ? { lineEnd } : {}),
       })
-      if (requestId !== projectFileRequestRef.current) return
+      if (
+        requestId !== projectFileRequestRef.current ||
+        (options?.isCurrent && !options.isCurrent())
+      ) {
+        return
+      }
       if (!result.ok) {
         if (commentNavigation) {
           showToast('Comment source is unavailable.', 'error')
@@ -419,6 +502,15 @@ export function useWorkspacePanels({
         })
         return
       }
+      if (options?.sideChatBackId) {
+        setSideChatsOpen(true)
+        setPreviewBackToSideChatId(options.sideChatBackId)
+      } else if (options?.dismissSideChatOnSuccess) {
+        if (activeSideChatId) maybeDiscardEmptySideChat(activeSideChatId)
+        setSideChatsOpen(false)
+        setActiveSideChatId(undefined)
+        setPreviewBackToSideChatId(undefined)
+      }
       setProjectFileSessionId(sessionId)
       setProjectFilePanel({ target, requestId, file: result.value, loading: false })
       if (commentNavigation) {
@@ -426,7 +518,12 @@ export function useWorkspacePanels({
         setFileNavigationToken((current) => current + 1)
       }
     } catch {
-      if (requestId !== projectFileRequestRef.current) return
+      if (
+        requestId !== projectFileRequestRef.current ||
+        (options?.isCurrent && !options.isCurrent())
+      ) {
+        return
+      }
       if (commentNavigation) {
         showToast('Comment source is unavailable.', 'error')
         return
@@ -445,6 +542,7 @@ export function useWorkspacePanels({
     sessionId: string,
     skill: Pick<SkillSelection, 'id' | 'agentId' | 'name'>,
   ): Promise<void> => {
+    cancelPendingNavigationTimer()
     const epoch = invalidateContextRead()
     const requestId = crypto.randomUUID()
     skillDocumentRequestRef.current = requestId
@@ -482,13 +580,14 @@ export function useWorkspacePanels({
     }
   }
 
-  const openProjectFile = (target: ProjectFileTarget): void => {
-    if (!selectedSessionId) return
+  const openProjectFile = (target: ProjectFileTarget, sessionIdOverride?: string): void => {
+    const targetSessionId = sessionIdOverride ?? selectedSessionId
+    if (!targetSessionId) return
     if (activeSideChatId) maybeDiscardEmptySideChat(activeSideChatId)
     setActiveSideChatId(undefined)
     setSideChatsOpen(false)
     setPreviewBackToSideChatId(undefined)
-    void readProjectFile(selectedSessionId, target)
+    void readProjectFile(targetSessionId, target)
   }
 
   const openSideChatProjectFile = (target: ProjectFileTarget, sideChatId: string): void => {
@@ -512,6 +611,7 @@ export function useWorkspacePanels({
     target: WorkspaceChangesNavigationTarget,
     isSideChatTarget: boolean,
   ): void => {
+    cancelPendingNavigationTimer()
     if (isSideChatTarget) {
       invalidateContextRead()
       setProjectFilePanel(undefined)
@@ -643,12 +743,19 @@ export function useWorkspacePanels({
       startOffset: number
       endOffset: number
       textBasis?: MessageCommentAnchor['textBasis'] | undefined
+      report?: MessageCommentAnchor['report'] | undefined
+    },
+    options?: {
+      expectSessionSwitch?: boolean
+      dismissPanels?: boolean
+      isCurrent?: () => boolean
     },
   ): void => {
-    window.clearTimeout(viewSourceTimerRef.current)
+    cancelPendingNavigationTimer()
     const isOverlayModal = typeof window !== 'undefined' && window.innerWidth < 1100
-    const applyNavigation = (): void => {
-      if (selectedSessionIdRef.current !== parentSessionId) return
+    const applyNavigation = (verifySelected: boolean): void => {
+      if (options?.isCurrent && !options.isCurrent()) return
+      if (verifySelected && selectedSessionIdRef.current !== parentSessionId) return
       setMessageNavigation({
         sessionId: parentSessionId,
         navigationId: crypto.randomUUID(),
@@ -656,25 +763,31 @@ export function useWorkspacePanels({
         ...(target.queuedOperationId ? { queuedOperationId: target.queuedOperationId } : {}),
         startOffset: target.startOffset,
         endOffset: target.endOffset,
-        textBasis: target.textBasis ?? 'plain-visible-v1',
+        textBasis: target.textBasis ?? MESSAGE_ANCHOR_TEXT_BASIS,
+        ...(target.report ? { report: target.report } : {}),
       })
     }
-    if (isOverlayModal) {
-      setSideChatsOpen(false)
-      setSessionSettingsOpen(false)
-      setPreviewBackToSideChatId(undefined)
-      invalidateContextRead()
-      setWorkspaceChangesPanel(undefined)
-      setProjectFilePanel(undefined)
-      setProjectFileSessionId(undefined)
-      setOverlayCloseToken((current) => current + 1)
-      viewSourceTimerRef.current = window.setTimeout(() => {
-        viewSourceTimerRef.current = undefined
-        applyNavigation()
-      }, 160)
+    if (options?.dismissPanels || isOverlayModal) {
+      dismissInspectorForMainFocus({ clearMessageNavigation: false })
+      if (isOverlayModal) {
+        const timerInspectorEpoch = inspectorNavigationEpochRef?.current
+        viewSourceTimerRef.current = window.setTimeout(() => {
+          viewSourceTimerRef.current = undefined
+          if (
+            inspectorNavigationEpochRef &&
+            timerInspectorEpoch !== inspectorNavigationEpochRef.current
+          ) {
+            return
+          }
+          applyNavigation(true)
+        }, 160)
+        return
+      }
+      applyNavigation(!options?.expectSessionSwitch)
       return
     }
-    applyNavigation()
+    setProjectFilePanelExpanded(false)
+    applyNavigation(!options?.expectSessionSwitch)
   }
 
   const viewSyncedMainMessage = (receipt: SideChatSyncMainReceipt): void => {
@@ -697,22 +810,41 @@ export function useWorkspacePanels({
     }
   }
 
-  const openSentComment = (comment: AnchoredComment): void => {
-    if (!selectedSessionId) return
-    if (comment.anchor.type === 'unavailable') {
-      showToast(`Source unavailable. ${comment.anchor.reason}`, 'warning')
-      return
-    }
+  const openCommentById = (
+    requestedSessionId: string,
+    commentId: string,
+    options?: {
+      expectedParentSessionId?: string
+      expectSessionSwitch?: boolean
+      dismissPanels?: boolean
+      isCurrent?: () => boolean
+      onOpenCutoffSideChat?: (
+        sideChatId: string,
+        onOpened: (resolvedSideChatId: string) => void,
+      ) => void
+    },
+  ): void => {
+    const parentSessionId = options?.expectedParentSessionId ?? selectedSessionIdRef.current
+    if (!parentSessionId) return
+    cancelPendingNavigationTimer()
     setWorkspaceChangesPanel(undefined)
     setProjectFilePanel(undefined)
     setProjectFileSessionId(undefined)
+    setProjectFilePanelExpanded(false)
+    setPreviewBackToSideChatId(undefined)
     setSessionSettingsOpen(false)
-    const requestedSessionId = comment.sessionId
     const requestId = invalidateContextRead()
     void (async () => {
-      const resolved = await window.pact.resolveCommentSource(requestedSessionId, comment.id)
-      if (requestId !== projectFileRequestRef.current) return
-      if (!resolved.ok) {
+      const resolved = await window.pact
+        .resolveCommentSource(requestedSessionId, commentId)
+        .catch(() => undefined)
+      if (
+        requestId !== projectFileRequestRef.current ||
+        (options?.isCurrent && !options.isCurrent())
+      ) {
+        return
+      }
+      if (!resolved?.ok) {
         showToast('Comment source is unavailable.', 'error')
         return
       }
@@ -737,45 +869,84 @@ export function useWorkspacePanels({
         return
       }
       if (anchor.type === 'file') {
-        if (requestedSessionId !== selectedSessionId) {
-          setSideChatsOpen(true)
-          setPreviewBackToSideChatId(requestedSessionId)
-        } else {
-          setSideChatsOpen(false)
-          setPreviewBackToSideChatId(undefined)
-        }
-        void readProjectFile(requestedSessionId, {
-          path: anchor.path,
-          lineStart: anchor.startLine,
-          lineEnd: anchor.endLine,
-          startColumn: anchor.startColumn,
-          endColumn: anchor.endColumn,
-          expectedContentHash: anchor.contentHash,
-          commentId: comment.id,
-          quote: anchor.quote,
-        })
+        const isSideChatComment = requestedSessionId !== parentSessionId
+        void readProjectFile(
+          requestedSessionId,
+          {
+            path: anchor.path,
+            lineStart: anchor.startLine,
+            lineEnd: anchor.endLine,
+            startColumn: anchor.startColumn,
+            endColumn: anchor.endColumn,
+            expectedContentHash: anchor.contentHash,
+            commentId,
+            quote: anchor.quote,
+          },
+          {
+            isCurrent: options?.isCurrent,
+            ...(isSideChatComment
+              ? { sideChatBackId: requestedSessionId }
+              : { dismissSideChatOnSuccess: true }),
+          },
+        )
         return
       }
       if (anchor.type === 'cutoff_message') {
-        if (anchor.sourceSessionId === selectedSessionId) {
-          navigateMainMessageTarget(anchor.sourceSessionId, {
+        if (anchor.sourceSessionId === parentSessionId) {
+          navigateMainMessageTarget(
+            anchor.sourceSessionId,
+            {
+              messageId: anchor.messageId,
+              startOffset: anchor.startOffset,
+              endOffset: anchor.endOffset,
+              textBasis: anchor.textBasis ?? MESSAGE_ANCHOR_TEXT_BASIS,
+            },
+            {
+              ...(options?.expectSessionSwitch ? { expectSessionSwitch: true } : {}),
+              ...(options?.dismissPanels ? { dismissPanels: true } : {}),
+              ...(options?.isCurrent ? { isCurrent: options.isCurrent } : {}),
+            },
+          )
+          return
+        }
+        const applySideChatNavigation = (resolvedSideChatId: string): void => {
+          setMessageNavigation({
+            sessionId: resolvedSideChatId,
+            navigationId: crypto.randomUUID(),
             messageId: anchor.messageId,
             startOffset: anchor.startOffset,
             endOffset: anchor.endOffset,
             textBasis: anchor.textBasis ?? MESSAGE_ANCHOR_TEXT_BASIS,
           })
+        }
+        if (options?.onOpenCutoffSideChat) {
+          options.onOpenCutoffSideChat(anchor.sourceSessionId, applySideChatNavigation)
           return
         }
         openSideChatDetail(anchor.sourceSessionId)
-        setMessageNavigation({
-          sessionId: anchor.sourceSessionId,
-          navigationId: crypto.randomUUID(),
-          messageId: anchor.messageId,
-          startOffset: anchor.startOffset,
-          endOffset: anchor.endOffset,
-          textBasis: anchor.textBasis ?? MESSAGE_ANCHOR_TEXT_BASIS,
-        })
+        applySideChatNavigation(anchor.sourceSessionId)
         return
+      }
+      if (requestedSessionId === parentSessionId && !anchor.plan) {
+        navigateMainMessageTarget(
+          requestedSessionId,
+          {
+            messageId: anchor.messageId,
+            startOffset: anchor.startOffset,
+            endOffset: anchor.endOffset,
+            textBasis: anchor.textBasis ?? MESSAGE_ANCHOR_TEXT_BASIS,
+            ...(anchor.report ? { report: anchor.report } : {}),
+          },
+          {
+            ...(options?.expectSessionSwitch ? { expectSessionSwitch: true } : {}),
+            dismissPanels: true,
+            ...(options?.isCurrent ? { isCurrent: options.isCurrent } : {}),
+          },
+        )
+        return
+      }
+      if (anchor.plan && options?.dismissPanels) {
+        dismissInspectorForMainFocus({ clearMessageNavigation: false, closePlanOverlay: false })
       }
       setMessageNavigation({
         sessionId: requestedSessionId,
@@ -783,11 +954,20 @@ export function useWorkspacePanels({
         messageId: anchor.messageId,
         startOffset: anchor.startOffset,
         endOffset: anchor.endOffset,
-        textBasis: anchor.textBasis,
+        textBasis: anchor.textBasis ?? MESSAGE_ANCHOR_TEXT_BASIS,
         ...(anchor.plan ? { plan: anchor.plan } : {}),
         ...(anchor.report ? { report: anchor.report } : {}),
       })
     })()
+  }
+
+  const openSentComment = (comment: AnchoredComment): void => {
+    if (!selectedSessionId) return
+    if (comment.anchor.type === 'unavailable') {
+      showToast(`Source unavailable. ${comment.anchor.reason}`, 'warning')
+      return
+    }
+    openCommentById(comment.sessionId, comment.id, { expectedParentSessionId: selectedSessionId })
   }
 
   const createFileComment = async (
@@ -844,6 +1024,7 @@ export function useWorkspacePanels({
     overlayCloseToken,
     invalidateContextRead,
     clearContextPanels,
+    dismissInspectorForMainFocus,
     clearWorkspaceChangesPanel,
     focusChangesTab,
     registerChangesNavigationGuard,
@@ -855,6 +1036,8 @@ export function useWorkspacePanels({
     openSideChatSkillDocument,
     openSideChatWorkspaceChanges,
     viewSyncedMainMessage,
+    navigateMainMessageTarget,
+    openCommentById,
     openSentComment,
     createFileComment,
     retryProjectFile,

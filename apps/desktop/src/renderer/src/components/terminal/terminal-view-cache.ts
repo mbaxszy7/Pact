@@ -357,8 +357,24 @@ function installKeyHandler(view: CachedTerminalView, platform?: string): void {
         }
         return true
       }
-      if (event.metaKey && !event.ctrlKey && !event.altKey && event.key.toLowerCase() === 'k') {
+      if (
+        event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === 'k'
+      ) {
         term.clear()
+        event.preventDefault()
+        return false
+      }
+      if (
+        event.metaKey &&
+        event.shiftKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        event.key.toLowerCase() === 'k'
+      ) {
         return false
       }
       if (event.metaKey && !event.ctrlKey && !event.altKey && event.key.toLowerCase() === 'v') {
@@ -368,6 +384,16 @@ function installKeyHandler(view: CachedTerminalView, platform?: string): void {
       return true
     }
 
+    // Windows / Linux: Ctrl+Shift+K bubbles to global workspace search without typing into PTY.
+    if (
+      event.ctrlKey &&
+      event.shiftKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      event.key.toLowerCase() === 'k'
+    ) {
+      return false
+    }
     // Windows / Linux: Ctrl+Shift+C/V and Ctrl+C copies when selection exists, or sends \x03 when empty.
     if (event.ctrlKey && event.shiftKey && !event.altKey && event.key.toLowerCase() === 'c') {
       if (term.hasSelection()) {
