@@ -20,6 +20,7 @@ import {
   sessions,
   sessionWorktrees,
 } from './schema/index.js'
+import { deleteWorktreeSearchDocTx, syncWorktreeSearchDocTx } from './search-index-mutations.js'
 import { assertProjectAvailable, assertSessionAvailable } from './workspace-archive-repository.js'
 
 export class SessionWorktreeConflictError extends Error {
@@ -492,6 +493,7 @@ export class SessionWorktreeRepository {
       tx.delete(sessionWorktrees)
         .where(and(eq(sessionWorktrees.id, worktreeId), eq(sessionWorktrees.status, 'creating')))
         .run()
+      deleteWorktreeSearchDocTx(tx, worktreeId)
     })
   }
 
@@ -571,6 +573,10 @@ export class SessionWorktreeRepository {
         .where(eq(sessions.id, input.sessionId))
         .run()
 
+      if (previousWorktreeId && previousWorktreeId !== input.worktreeId) {
+        syncWorktreeSearchDocTx(tx, previousWorktreeId)
+      }
+      syncWorktreeSearchDocTx(tx, input.worktreeId)
       bumpRevision(tx)
       const updated = tx
         .select()
@@ -675,6 +681,10 @@ export class SessionWorktreeRepository {
         .where(eq(sessions.id, input.sessionId))
         .run()
 
+      if (previousWorktreeId && previousWorktreeId !== input.worktreeId) {
+        syncWorktreeSearchDocTx(tx, previousWorktreeId)
+      }
+      syncWorktreeSearchDocTx(tx, input.worktreeId)
       bumpRevision(tx)
       const updated = tx
         .select()
@@ -728,6 +738,7 @@ export class SessionWorktreeRepository {
           .where(eq(sessionWorktrees.id, previous.id))
           .run()
       }
+      if (previous) syncWorktreeSearchDocTx(tx, previous.id)
       bumpRevision(tx)
       return previous ? toRecord(previous) : undefined
     })
@@ -761,6 +772,7 @@ export class SessionWorktreeRepository {
         })
         .where(eq(sessionWorktrees.id, worktreeId))
         .run()
+      syncWorktreeSearchDocTx(tx, worktreeId)
       if (options?.bumpCatalog) bumpRevision(tx)
       const updated = tx
         .select()

@@ -57,6 +57,7 @@ import {
   workflowTurns,
   workspaceChangeSets,
 } from '../schema/index.js'
+import { syncMessageSearchDocTx, syncSessionSearchDocTx } from '../search-index-mutations.js'
 import {
   allocateSessionMessageSequence,
   finalizeMainSyncBackReceipt,
@@ -1045,6 +1046,8 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         })
         .where(eq(sessions.id, input.sessionId))
         .run()
+      if (input.suggestedTitle) syncSessionSearchDocTx(transaction, input.sessionId)
+      syncMessageSearchDocTx(transaction, userMessageId)
       if (input.syncMainOperationId && effectiveOriginSideChat) {
         finalizeMainSyncBackReceipt(transaction, {
           operationId: input.syncMainOperationId,
@@ -1417,6 +1420,7 @@ export function failPendingRoutedContinuation(
         updatedAt: now,
       })
       .run()
+    syncMessageSearchDocTx(transaction, systemMessageId)
     appendAgentEvent(transaction, {
       sessionId,
       runId: `route:${userMessageId}`,
@@ -1873,6 +1877,7 @@ export function recordWorkspaceRestoreOutcomeInTx(
       updatedAt: now,
     })
     .run()
+  syncMessageSearchDocTx(transaction, dividerId)
 
   const invalidatedRunIds = input.skipCollaborationInvalidation
     ? []

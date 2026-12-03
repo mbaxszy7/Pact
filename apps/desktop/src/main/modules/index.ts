@@ -15,6 +15,7 @@ import {
 import { registerProviderUsageIpcHandlers } from './provider-usage/ipc'
 import { createRuntimePreparationController } from './runtime-preparation/controller'
 import { registerRuntimePreparationIpcHandlers } from './runtime-preparation/ipc'
+import { registerSearchIpcHandlers } from './search/ipc'
 import { SessionNotificationController } from './session-notifications/controller'
 import { registerSessionNotificationIpcHandlers } from './session-notifications/ipc'
 import { registerSettingsIpcHandlers } from './settings/ipc'
@@ -55,6 +56,7 @@ export function registerDesktopModules(
     registerRuntimePreparationIpcHandlers(trust, runtimePreparation),
     registerProviderUsageIpcHandlers(trust, utilityClient),
     registerSettingsIpcHandlers(trust, utilityClient),
+    registerSearchIpcHandlers(trust, utilityClient),
     registerTerminalIpcHandlers(trust, utilityClient, lastExitNotice),
     registerWorkspaceIpcHandlers(trust, utilityClient, projectCatalog),
   ]

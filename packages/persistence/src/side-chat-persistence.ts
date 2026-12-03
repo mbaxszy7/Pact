@@ -44,6 +44,11 @@ import {
   workspaceArchiveOperations,
   workspaceChangeSets,
 } from './schema/index.js'
+import {
+  deleteCommentSearchDocsByIdsTx,
+  syncCommentSearchDocTx,
+  syncSessionSearchDocTx,
+} from './search-index-mutations.js'
 import { projectSessionTitle } from './session-projection.js'
 import {
   buildSideChatTitle,
@@ -300,6 +305,13 @@ export function createSideChatInTransaction(
   }
 
   updateSessionNativeMetadata(transaction, sideChatId)
+  syncSessionSearchDocTx(transaction, sideChatId)
+  if (input.origin === 'selection') {
+    syncCommentSearchDocTx(
+      transaction,
+      deterministicUuid('side-chat-initial-comment', input.operationId),
+    )
+  }
 
   const sideChat: SideChatSummary = {
     id: sideChatId,
@@ -633,6 +645,7 @@ export function prepareMainSyncBackInTransaction(
         updatedAt: now,
       })
       .run()
+    syncCommentSearchDocTx(transaction, mintedId)
   }
 
   // Side-chat draft comments remain intact until finalizeMainSyncBackReceipt commits the parent send or queue write.
@@ -803,6 +816,7 @@ export function finalizeMainSyncBackReceipt(
     }
     for (const chunk of chunkArray(consumedDraftIds)) {
       database.delete(anchoredComments).where(inArray(anchoredComments.id, chunk)).run()
+      deleteCommentSearchDocsByIdsTx(database, chunk)
     }
     database
       .update(sessions)
@@ -1077,6 +1091,18 @@ export function rollbackMainSyncBackInTransaction(
     .get()
   if (materialized || queued) return false
 
+  const rolledBackCommentIds = database
+    .select({ id: anchoredComments.id })
+    .from(anchoredComments)
+    .where(
+      and(
+        eq(anchoredComments.sessionId, existing.targetSessionId),
+        eq(anchoredComments.pendingReceiptId, mainMessageId),
+        isNull(anchoredComments.sentWithMessageId),
+      ),
+    )
+    .all()
+    .map((row) => row.id)
   database
     .delete(anchoredComments)
     .where(
@@ -1087,6 +1113,7 @@ export function rollbackMainSyncBackInTransaction(
       ),
     )
     .run()
+  deleteCommentSearchDocsByIdsTx(database, rolledBackCommentIds)
   database
     .delete(conversationImageAssets)
     .where(

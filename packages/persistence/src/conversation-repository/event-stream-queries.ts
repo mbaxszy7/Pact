@@ -59,6 +59,11 @@ import {
   sessions,
 } from '../schema/index.js'
 import {
+  deleteMessageSearchDocTx,
+  syncMessageSearchDocTx,
+  syncSessionSearchDocTx,
+} from '../search-index-mutations.js'
+import {
   allocateSessionMessageSequence,
   preserveMessagesBeforeCutoffMutation,
 } from '../side-chat-persistence.js'
@@ -283,6 +288,7 @@ function commitBackgroundReport(
         })
         .run()
     }
+    syncMessageSearchDocTx(transaction, id)
     if (body)
       transaction
         .update(conversationBodyInputs)
@@ -724,7 +730,7 @@ export function commitEvents(
 
 function applyEventWithinTransaction(
   repo: ConversationRepositoryHost,
-  transaction: Pick<PactDrizzleDatabase, 'select' | 'insert' | 'update'>,
+  transaction: Pick<PactDrizzleDatabase, 'select' | 'insert' | 'update' | 'delete'>,
   sessionId: string,
   runId: string,
   event: NormalizedAgentEvent,
@@ -927,6 +933,7 @@ function applyEventWithinTransaction(
         )
         .returning({ id: sessions.id })
         .get()
+      if (adopted) syncSessionSearchDocTx(transaction, sessionId)
       if (adopted && event.origin === 'turn_result' && eventSequence !== undefined)
         transaction
           .update(agentEventJournal)
@@ -1200,6 +1207,9 @@ function applyEventWithinTransaction(
           .set({ state: bodyState, updatedAt: now })
           .where(eq(conversationMessages.id, previous.id))
           .run()
+        if (bodyState === 'complete' || bodyState === 'incomplete') {
+          syncMessageSearchDocTx(transaction, previous.id)
+        }
       }
       messageChange = { id: previous.id, mode: 'metadata' }
     } else if (identicalHiddenSnapshot && previous) {
@@ -1217,6 +1227,9 @@ function applyEventWithinTransaction(
         })
         .where(eq(conversationMessages.id, existing.id))
         .run()
+      if (bodyState === 'complete' || bodyState === 'incomplete') {
+        syncMessageSearchDocTx(transaction, existing.id)
+      }
       if (cut)
         transaction
           .update(conversationOutputSnapshots)
@@ -1269,6 +1282,7 @@ function applyEventWithinTransaction(
           .set({ isVisible: false })
           .where(eq(conversationMessages.id, visible.id))
           .run()
+        deleteMessageSearchDocTx(transaction, visible.id)
         if (replacesSnapshot && outputSnapshotMetadata(repo.database, visible.id)?.frozen)
           snapshotMessageId = visible.id
         else removedMessageIds.push(visible.id)
@@ -1293,6 +1307,9 @@ function applyEventWithinTransaction(
           updatedAt: now,
         })
         .run()
+      if (bodyState === 'complete' || bodyState === 'incomplete') {
+        syncMessageSearchDocTx(transaction, messageId)
+      }
       if (cut && mayProjectBody)
         transaction
           .update(conversationOutputSnapshots)
@@ -1476,6 +1493,7 @@ function applyEventWithinTransaction(
             .set({ isVisible: false })
             .where(eq(conversationMessages.id, previous.id))
             .run()
+          deleteMessageSearchDocTx(transaction, previous.id)
           if (outputSnapshotMetadata(repo.database, previous.id)?.frozen)
             snapshotMessageId = previous.id
           else removedMessageIds.push(previous.id)
@@ -1525,6 +1543,7 @@ function applyEventWithinTransaction(
         })
         .where(eq(conversationMessages.id, assistantMessage.id))
         .run()
+      syncMessageSearchDocTx(transaction, assistantMessage.id)
       messageChange = {
         id: assistantMessage.id,
         mode: assistantMessage.visible ? 'metadata' : 'replace',
@@ -1681,6 +1700,9 @@ export function failRun(
       .set({ state: 'incomplete', updatedAt })
       .where(and(eq(conversationMessages.runId, runId), eq(conversationMessages.role, 'assistant')))
       .run()
+    for (const item of failedAssistantMessages) {
+      syncMessageSearchDocTx(transaction, item.id)
+    }
     transaction
       .update(agentRunActivities)
       .set({ status: nextActivityStatus, updatedAt })
@@ -2201,6 +2223,7 @@ export function recordSystemMessage(
         updatedAt: now,
       })
       .run()
+    syncMessageSearchDocTx(transaction, messageId)
     appendAgentEvent(transaction, {
       sessionId,
       runId,

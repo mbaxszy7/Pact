@@ -59,6 +59,7 @@ import {
   sessions,
   sessionSettingsRevisions,
 } from '../schema/index.js'
+import { syncMessageSearchDocTx } from '../search-index-mutations.js'
 import { allocateSessionMessageSequence } from '../side-chat-persistence.js'
 import { assertSessionAvailable } from '../workspace-archive-repository.js'
 import { fitsPage, storedReceivedMetadata, toComment } from './helpers.js'
@@ -1219,6 +1220,7 @@ export function markQueuedSteerAccepted(
         updatedAt: now,
       })
       .run()
+    syncMessageSearchDocTx(repo.database, row.id)
     const frozenSourceId = freezeOutputAtSteer(repo.database, run, row.id)
     repo.database
       .update(conversationInputBatches)

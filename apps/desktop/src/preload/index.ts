@@ -88,6 +88,8 @@ import {
   terminalSummarySchema,
   terminalWriteInputSchema,
   terminalWriteResultSchema,
+  workspaceSearchInputSchema,
+  workspaceSearchResultSchema,
 } from '@pact/contracts'
 
 import {
@@ -732,6 +734,10 @@ const bridge: DesktopBridge = {
     ),
   onTerminalOutput,
   onTerminalState,
+  searchWorkspace: async (input) =>
+    rpcResultSchema(workspaceSearchResultSchema).parse(
+      await invoke(IPC_CHANNELS.workspaceSearch, workspaceSearchInputSchema.parse(input)),
+    ),
 }
 
 contextBridge.exposeInMainWorld('pact', bridge)

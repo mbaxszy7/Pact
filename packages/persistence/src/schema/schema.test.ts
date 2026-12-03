@@ -11,7 +11,7 @@ describe('persistence schema barrel', () => {
       .toSorted()
     const registeredTables = Object.keys(schemaExports.schema).toSorted()
 
-    expect(exportedTables).toHaveLength(76)
+    expect(exportedTables).toHaveLength(78)
     expect(registeredTables).toEqual(exportedTables)
     for (const [name, entry] of Object.entries(schemaExports.schema)) {
       expect(is(entry, SQLiteTable), `schema.${name} must be a Drizzle SQLiteTable`).toBe(true)

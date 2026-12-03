@@ -56,6 +56,7 @@ import {
   runReexecutionOperations,
   workflowTurns,
 } from '../schema/index.js'
+import { syncPlanSearchDocTx } from '../search-index-mutations.js'
 import {
   isBoundNonGitCodeFixRun,
   isLegacy0107CodeChangeRun,
@@ -110,6 +111,7 @@ export function recordWorkflowPlan(
       .set({ planBodyId: source.id, planNativeId: plan.nativeId })
       .where(eq(workflowTurns.runId, runId))
       .run()
+    syncPlanSearchDocTx(repo.database, runId, plan.text)
     repo.nativeFact(runId, 'workflow.plan_observed', { nativeId: plan.nativeId, source })
   })
 }

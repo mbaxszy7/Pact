@@ -1,0 +1,176 @@
+import { performance } from 'node:perf_hooks'
+
+import {
+  WORKSPACE_SEARCH_MAX_FILE_RESULTS,
+  WORKSPACE_SEARCH_MAX_RESULTS,
+  WORKSPACE_SEARCH_TIMEOUT_MS,
+  WORKSPACE_SEARCH_WIRE_BUDGET_BYTES,
+  type RpcResult,
+  type WorkspaceSearchHit,
+  type WorkspaceSearchInput,
+  type WorkspaceSearchResult,
+} from '@pact/contracts'
+import {
+  trimHitsToWireBudget,
+  type ProjectCatalogRepository,
+  type SearchRepository,
+  type SessionRepository,
+} from '@pact/persistence'
+
+import type { SessionWorkspaceRootResolver } from '../session-workspace/session-workspace-root'
+import type { WorkspaceFileSearch } from './workspace-file-search'
+
+export interface WorkspaceSearchServiceOptions {
+  readonly projects: ProjectCatalogRepository
+  readonly sessions: SessionRepository
+  readonly searchRepository: SearchRepository
+  readonly fileSearch: WorkspaceFileSearch
+  readonly resolveSessionWorkspaceRoot: SessionWorkspaceRootResolver
+  readonly timeoutMs?: number | undefined
+}
+
+const RESERVED_FILE_SLOTS = 8
+
+function mergeAndBudgetHits(
+  dbHits: readonly WorkspaceSearchHit[],
+  fileHits: readonly WorkspaceSearchHit[],
+  limit: number,
+  alreadyTruncated: boolean,
+): { hits: WorkspaceSearchHit[]; truncated: boolean } {
+  let combined: WorkspaceSearchHit[]
+  let truncated = alreadyTruncated
+
+  if (dbHits.length + fileHits.length <= limit) {
+    combined = [...dbHits, ...fileHits]
+  } else {
+    truncated = true
+    const maxFiles = Math.min(
+      fileHits.length,
+      WORKSPACE_SEARCH_MAX_FILE_RESULTS,
+      Math.min(RESERVED_FILE_SLOTS, limit),
+    )
+    const maxDb = Math.max(0, limit - maxFiles)
+    const keptDb = dbHits.slice(0, maxDb)
+    const remainingSlots = Math.max(0, limit - keptDb.length)
+    const keptFiles = fileHits.slice(0, Math.min(WORKSPACE_SEARCH_MAX_FILE_RESULTS, remainingSlots))
+    combined = [...keptDb, ...keptFiles]
+  }
+
+  const budgeted = trimHitsToWireBudget(combined, WORKSPACE_SEARCH_WIRE_BUDGET_BYTES)
+  return {
+    hits: budgeted.hits,
+    truncated: truncated || budgeted.truncated,
+  }
+}
+
+export class WorkspaceSearchService {
+  private readonly timeoutMs: number
+
+  constructor(private readonly options: WorkspaceSearchServiceOptions) {
+    this.timeoutMs = Math.max(50, options.timeoutMs ?? WORKSPACE_SEARCH_TIMEOUT_MS)
+  }
+
+  async search(input: WorkspaceSearchInput): Promise<RpcResult<WorkspaceSearchResult>> {
+    const startedAt = performance.now()
+    const project = this.options.projects.find(input.projectId)
+    if (!project) {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Project does not exist.' },
+      }
+    }
+    if (project.archivedAt) {
+      return {
+        ok: false,
+        error: { code: 'CONFLICT', message: 'Archived Projects cannot be searched.' },
+      }
+    }
+
+    const limit = Math.min(
+      WORKSPACE_SEARCH_MAX_RESULTS,
+      Math.max(1, input.limit ?? WORKSPACE_SEARCH_MAX_RESULTS),
+    )
+    const trimmedQuery = input.query.trim()
+    if (!trimmedQuery) {
+      return {
+        ok: true,
+        value: {
+          query: '',
+          hits: [],
+          truncated: false,
+        },
+      }
+    }
+
+    const dbResult = this.options.searchRepository.search({
+      projectId: input.projectId,
+      query: trimmedQuery,
+      limit,
+    })
+
+    let fileHits: WorkspaceSearchHit[] = []
+    let fileTruncated = false
+
+    const remainingMs = Math.floor(this.timeoutMs - (performance.now() - startedAt))
+    if (remainingMs <= 10) {
+      fileTruncated = true
+    } else {
+      const effectiveCwd = this.resolveEffectiveCwd(
+        project.id,
+        project.directoryPath,
+        input.activeSessionId,
+      )
+      const controller = new AbortController()
+      const deadline = setTimeout(
+        () => controller.abort(new Error('Workspace file search deadline exceeded.')),
+        remainingMs,
+      )
+      deadline.unref?.()
+      try {
+        const files = await this.options.fileSearch.searchFiles({
+          projectId: project.id,
+          effectiveCwd,
+          query: trimmedQuery,
+          limit: Math.min(limit, WORKSPACE_SEARCH_MAX_FILE_RESULTS),
+          signal: controller.signal,
+        })
+        fileHits = files.hits
+        fileTruncated = files.truncated
+      } catch {
+        fileTruncated = true
+      } finally {
+        clearTimeout(deadline)
+      }
+    }
+
+    const merged = mergeAndBudgetHits(
+      dbResult.hits,
+      fileHits,
+      limit,
+      dbResult.truncated || fileTruncated,
+    )
+
+    return {
+      ok: true,
+      value: {
+        query: trimmedQuery,
+        hits: merged.hits,
+        truncated: merged.truncated,
+      },
+    }
+  }
+
+  private resolveEffectiveCwd(
+    projectId: string,
+    projectDirectoryPath: string,
+    activeSessionId: string | undefined,
+  ): string {
+    if (!activeSessionId) return projectDirectoryPath
+    const session = this.options.sessions.find(activeSessionId)
+    if (!session || session.projectId !== projectId) return projectDirectoryPath
+    return this.options.resolveSessionWorkspaceRoot(session, {
+      id: projectId,
+      directoryPath: projectDirectoryPath,
+    }).effectiveCwd
+  }
+}
