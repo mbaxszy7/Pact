@@ -536,7 +536,7 @@ export function useSideChatFlow({
             upsertSideChatSessionMap(current, loaded, [sideChatId, latest.previewBackToSideChatId]),
           )
         }
-        openSideChatDetail(sideChatId)
+        openSideChatDetail(sideChatId, { clearOtherPanels: true })
         return
       }
       const targetParent = latest.sessionWorkspaceCatalog?.sessions.find(
@@ -841,6 +841,9 @@ export function useSideChatFlow({
   }
 
   const applyResolvedSideChat = (session: CollaborationSession): void => {
+    if (activeSideChatId && activeSideChatId !== session.id) {
+      maybeDiscardEmptySideChat(activeSideChatId)
+    }
     setSideChatSessionsById((current) => upsertSideChatSessionMap(current, session, [session.id]))
     setPreviewBackToSideChatId(undefined)
     setActiveSideChatId(session.id)

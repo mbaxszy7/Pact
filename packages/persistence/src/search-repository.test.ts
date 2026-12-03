@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import {
   MESSAGE_ANCHOR_TEXT_BASIS,
+  settledReviewFindingsSchema,
   WORKSPACE_SEARCH_DOC_MAX_BYTES,
   WORKSPACE_SEARCH_WIRE_BUDGET_BYTES,
   workspaceSearchResultSchema,
@@ -255,21 +256,26 @@ describe('SearchRepository & FTS5 trigram indexing', () => {
           .run()
         syncPlanSearchDocTx(tx, runId)
 
+        const settledFindings = settledReviewFindingsSchema.parse([
+          {
+            id: 'f1',
+            severity: 'high',
+            blocking: true,
+            title: 'Missing abort propagation on slow directory walk',
+            body: 'Ensure AbortSignal cancels BFS walk immediately.',
+            recommendation: 'Check signal.throwIfAborted() per directory.',
+            location: {
+              file: 'src/utility/search/workspace-file-search.ts',
+              startLine: 92,
+              endLine: 96,
+            },
+            locationStatus: 'unverified',
+          },
+        ])
         tx.insert(workflowReviewFindings)
           .values({
             runId,
-            findingsJson: JSON.stringify([
-              {
-                id: 'f-1',
-                severity: 'high',
-                blocking: true,
-                title: 'Missing abort propagation on slow directory walk',
-                body: 'Ensure AbortSignal cancels BFS walk immediately.',
-                recommendation: 'Check signal.throwIfAborted() per directory.',
-                location: { path: 'src/utility/search/workspace-file-search.ts', startLine: 92 },
-                locationStatus: 'verified_line',
-              },
-            ]),
+            findingsJson: JSON.stringify(settledFindings),
             totalCount: 1,
             blockingCount: 1,
             createdAt: '2026-12-03T00:05:00.000Z',
@@ -327,6 +333,21 @@ describe('SearchRepository & FTS5 trigram indexing', () => {
       )
       expect(reviewSearch.hits[0]?.filePath).toBe('src/utility/search/workspace-file-search.ts')
       expect(reviewSearch.hits[0]?.line).toBe(92)
+      expect(reviewSearch.hits[0]?.messageId).toBe(completeAssistantId)
+
+      const reviewByFileSearch = db.searchRepository.search({
+        projectId: projectA,
+        query: 'workspace-file-search.ts',
+      })
+      expect(
+        reviewByFileSearch.hits.some(
+          (h) =>
+            h.kind === 'review_finding' &&
+            h.runId === runId &&
+            h.filePath === 'src/utility/search/workspace-file-search.ts' &&
+            h.line === 92,
+        ),
+      ).toBe(true)
 
       const planSearch = db.searchRepository.search({ projectId: projectA, query: 'Trigram' })
       expect(planSearch.hits.some((h) => h.kind === 'plan' && h.runId === runId)).toBe(true)
@@ -336,7 +357,7 @@ describe('SearchRepository & FTS5 trigram indexing', () => {
         db.searchRepository.search({ projectId: projectA, query: 'deadbeefdeadbeef' }).hits,
       ).toHaveLength(0)
       expect(
-        db.searchRepository.search({ projectId: projectA, query: 'verified_line' }).hits,
+        db.searchRepository.search({ projectId: projectA, query: 'unverified' }).hits,
       ).toHaveLength(0)
 
       // Short-query (<3 codepoints) Chinese 2-char search works seamlessly
@@ -645,22 +666,176 @@ describe('SearchRepository & FTS5 trigram indexing', () => {
     expect(commentFields.bodyText).not.toContain('ffff')
 
     const findingFields = extractReviewFindingsSearchFields(
-      JSON.stringify([
-        {
-          id: 'f-1',
-          severity: 'medium',
-          blocking: false,
-          title: 'Prefer single-flight cache',
-          body: 'Deduplicate concurrent file scans.',
-          recommendation: 'Store pending Promise by canonical root.',
-          location: { path: 'src/search.ts', startLine: 44 },
-          locationStatus: 'verified_line',
-        },
-      ]),
+      JSON.stringify(
+        settledReviewFindingsSchema.parse([
+          {
+            id: 'f1',
+            severity: 'medium',
+            blocking: false,
+            title: 'Prefer single-flight cache',
+            body: 'Deduplicate concurrent file scans.',
+            recommendation: 'Store pending Promise by canonical root.',
+            location: { file: 'src/search.ts', startLine: 44, endLine: 48 },
+            locationStatus: 'unverified',
+          },
+        ]),
+      ),
     )
     expect(findingFields.title).toBe('Prefer single-flight cache')
     expect(findingFields.filePath).toBe('src/search.ts')
     expect(findingFields.lineNumber).toBe(44)
+    expect(findingFields.bodyText).toContain('src/search.ts')
     expect(findingFields.bodyText).not.toContain('locationStatus')
+  })
+
+  it('binds review_finding search doc messageId to the latest visible assistant message by sequence DESC', async () => {
+    const { db, projectA } = await openTestDatabase()
+    try {
+      const sessionId = randomUUID()
+      db.sessionRepository.create(
+        { id: sessionId, projectId: projectA, title: 'Multi-Snapshot Review', createdAt },
+        defaultSettings,
+      )
+      const runId = randomUUID()
+      const taskId = randomUUID()
+      const userMsgId = randomUUID()
+      const earlyAssistantId = randomUUID()
+      const canonicalAssistantId = randomUUID()
+      const hiddenAssistantId = randomUUID()
+
+      db.drizzle.transaction((tx) => {
+        tx.insert(conversationMessages)
+          .values([
+            {
+              id: userMsgId,
+              sessionId,
+              runId,
+              role: 'user',
+              content: 'Review the implementation.',
+              state: 'complete',
+              isVisible: true,
+              sequence: 0,
+              createdAt,
+              updatedAt: createdAt,
+            },
+            {
+              id: earlyAssistantId,
+              sessionId,
+              runId,
+              role: 'assistant',
+              agentId: 'claude',
+              content: 'Preliminary preamble before tool calls.',
+              state: 'complete',
+              isVisible: true,
+              sequence: 1,
+              createdAt,
+              updatedAt: createdAt,
+            },
+            {
+              id: canonicalAssistantId,
+              sessionId,
+              runId,
+              role: 'assistant',
+              agentId: 'claude',
+              content: 'Canonical final review report.',
+              state: 'complete',
+              isVisible: true,
+              sequence: 2,
+              createdAt,
+              updatedAt: createdAt,
+            },
+            {
+              id: hiddenAssistantId,
+              sessionId,
+              runId,
+              role: 'assistant',
+              agentId: 'claude',
+              content: 'Hidden internal snapshot.',
+              state: 'complete',
+              isVisible: false,
+              sequence: 3,
+              createdAt,
+              updatedAt: createdAt,
+            },
+          ])
+          .run()
+        tx.insert(agentRuns)
+          .values({
+            id: runId,
+            sessionId,
+            userMessageId: userMsgId,
+            agentId: 'claude',
+            status: 'completed',
+            attemptCount: 1,
+            settingsRevision: 1,
+            createdAt,
+            updatedAt: createdAt,
+          })
+          .run()
+        tx.insert(collaborationTasks)
+          .values({
+            id: taskId,
+            sessionId,
+            stateJson: '{}',
+            updatedAt: createdAt,
+          })
+          .run()
+        tx.insert(workflowTurns)
+          .values({
+            runId,
+            taskId,
+            stage: 'code_review',
+            actor: 'claude',
+            inputSequence: 1,
+            authorizationJson: '{}',
+            stateJson: '{}',
+            createdAt,
+          })
+          .run()
+        tx.insert(workflowReviewFindings)
+          .values({
+            runId,
+            findingsJson: JSON.stringify([
+              {
+                id: 'f-multi',
+                severity: 'medium',
+                blocking: true,
+                title: 'Canonical review finding anchor check',
+                body: 'Ensure latest visible assistant sequence is selected.',
+                recommendation: 'Order by sequence DESC with is_visible = 1.',
+                locationStatus: 'unlocated',
+              },
+            ]),
+            totalCount: 1,
+            blockingCount: 1,
+            createdAt,
+          })
+          .run()
+        syncReviewFindingsSearchDocTx(tx, runId)
+      })
+
+      const hits = db.searchRepository.search({
+        projectId: projectA,
+        query: 'Canonical review finding',
+      }).hits
+      expect(hits).toHaveLength(1)
+      expect(hits[0]?.kind).toBe('review_finding')
+      expect(hits[0]?.messageId).toBe(canonicalAssistantId)
+
+      const replyPlan = db.drizzle
+        .all<{ detail: string }>(sql`
+          EXPLAIN QUERY PLAN
+          SELECT id
+          FROM conversation_messages
+          WHERE run_id = ${runId} AND role = 'assistant' AND is_visible = 1
+          ORDER BY sequence DESC
+          LIMIT 1
+        `)
+        .map((row) => row.detail)
+        .join(' | ')
+      expect(replyPlan).toContain('conversation_messages_run_role_idx')
+    } finally {
+      db.close()
+    }
   })
 })

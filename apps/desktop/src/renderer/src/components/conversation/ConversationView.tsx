@@ -213,6 +213,7 @@ export interface ConversationViewProps {
 
 export function ConversationView({
   planPanelHost,
+  planPanelOpen,
   planPanelExpanded = false,
   onPlanPanelExpandedChange,
   planAvailable,
@@ -393,6 +394,7 @@ export function ConversationView({
   } = useConversationPlanPreview({
     sessionId: session.id,
     visible,
+    planPanelOpen,
     latestRun,
     queueRevision: snapshot?.queue?.revision,
     messageNavigation,

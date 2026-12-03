@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNull, ne, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray, isNull, ne, sql } from 'drizzle-orm'
 
 import {
   WORKSPACE_SEARCH_DOC_MAX_BYTES,
@@ -200,8 +200,14 @@ export function extractReviewFindingsSearchFields(findingsJson: string): {
       let locPath: string | null = null
       let locLine: number | null = null
       if (isPlainRecord(entry['location'])) {
-        if (typeof entry['location']['path'] === 'string' && entry['location']['path'].length > 0) {
-          locPath = entry['location']['path']
+        const rawPath =
+          typeof entry['location']['file'] === 'string' && entry['location']['file'].length > 0
+            ? entry['location']['file']
+            : typeof entry['location']['path'] === 'string' && entry['location']['path'].length > 0
+              ? entry['location']['path']
+              : null
+        if (rawPath) {
+          locPath = rawPath
         }
         if (
           typeof entry['location']['startLine'] === 'number' &&
@@ -649,6 +655,20 @@ export function syncReviewFindingsSearchDocTx(
     if (!options?.insertOnly) deleteSearchDocumentTx(db, 'review_finding', runId)
     return 0
   }
+  const replyMessage = db
+    .select({ id: conversationMessages.id })
+    .from(conversationMessages)
+    .where(
+      and(
+        eq(conversationMessages.runId, row.runId),
+        eq(conversationMessages.role, 'assistant'),
+        eq(conversationMessages.isVisible, true),
+        inArray(conversationMessages.state, ['complete', 'incomplete']),
+      ),
+    )
+    .orderBy(desc(conversationMessages.sequence))
+    .limit(1)
+    .get()
   return upsertSearchDocumentTx(
     db,
     {
@@ -657,7 +677,7 @@ export function syncReviewFindingsSearchDocTx(
       projectId: row.projectId,
       sessionId: row.sessionId,
       parentSessionId: row.parentSessionId,
-      messageId: null,
+      messageId: replyMessage?.id ?? null,
       messageSequence: null,
       runId: row.runId,
       filePath: extracted.filePath,

@@ -18,6 +18,7 @@ import {
   Pencil,
   RefreshCw,
   Reply,
+  Search,
   Settings,
   X,
 } from 'lucide-react'
@@ -91,7 +92,10 @@ interface ProjectNavigationProps {
   selectedSessionId?: string | undefined
   updateAvailable?: boolean
   navigationVisible?: boolean
+  platform?: string | undefined
+  searchButtonRef?: React.RefObject<HTMLButtonElement | null> | undefined
   settingsButtonRef: React.RefObject<HTMLButtonElement | null>
+  onOpenSearch?: (() => void) | undefined
   onAddProject: () => void
   onArchiveProject: (projectId: string) => void
   onRenameProject: (projectId: string, name: string) => Promise<RpcResult<ProjectNameChange>>
@@ -200,9 +204,12 @@ export function ProjectNavigation({
   renamingProjectId,
   archivingSessionId,
   selectedSessionId,
+  platform,
+  searchButtonRef,
   settingsButtonRef,
   updateAvailable,
   navigationVisible = true,
+  onOpenSearch,
   onAddProject,
   onArchiveProject,
   onRenameProject,
@@ -1127,6 +1134,28 @@ export function ProjectNavigation({
 
   return (
     <div className="flex h-full min-h-72 flex-col p-group" data-pact-surface>
+      {onOpenSearch && projects.length > 0 && (
+        <button
+          ref={searchButtonRef}
+          type="button"
+          className="mb-1.5 flex h-8 w-full items-center gap-2 rounded-control border border-border bg-row-hover px-2.5 text-caption text-secondary transition-colors duration-100 hover:border-border-strong hover:bg-navigation-selected hover:text-primary"
+          aria-label="Search workspace"
+          aria-keyshortcuts={
+            platform === 'darwin' ? 'Meta+K Meta+Shift+K' : 'Control+K Control+Shift+K'
+          }
+          data-testid="sidebar-search-trigger"
+          onClick={onOpenSearch}
+        >
+          <Search className="size-3.5 shrink-0 opacity-75" strokeWidth={1.75} aria-hidden="true" />
+          <span className="min-w-0 flex-1 truncate text-left">Search…</span>
+          <span
+            className="shrink-0 rounded-[5px] border border-border px-1.5 py-0.5 font-sans text-[11px] leading-none font-medium text-tertiary"
+            aria-hidden="true"
+          >
+            {platform === 'darwin' ? '⌘K' : 'Ctrl+K'}
+          </span>
+        </button>
+      )}
       <div className="flex h-8 items-center justify-between gap-group px-1">
         <h2 className="text-caption font-medium text-secondary">Projects</h2>
         <button

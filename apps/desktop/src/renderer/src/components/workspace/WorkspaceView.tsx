@@ -30,6 +30,7 @@ import type {
   ProjectNameChange,
   RpcResult,
   SchedulingState,
+  WorkspaceSearchHit,
 } from '@pact/contracts'
 
 import type {
@@ -73,6 +74,7 @@ import {
   WorktreeDeliveryModal,
   type WorktreeDeliveryController,
 } from '../project-file/WorktreeDeliveryModals'
+import { WorkspaceSearchModal } from '../search/WorkspaceSearchModal'
 import { SessionSettingsPanel } from '../settings/session/SessionSettingsPanel'
 import { TerminalPanel } from '../terminal/TerminalPanel'
 import {
@@ -290,6 +292,7 @@ interface WorkspaceViewProps {
   onOpenProjectFile: (target: ProjectFileTarget) => void
   onProjectFilePanelExpandedChange: (expanded: boolean) => void
   onRetryProjectFile: () => void
+  onSelectSearchHit?: ((hit: WorkspaceSearchHit) => void) | undefined
 }
 
 interface InspectorSyncSignals {
@@ -331,6 +334,8 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   const [sideChatsMountedSessionId, setSideChatsMountedSessionId] = useState<string | undefined>()
   const [restoreRequest, setRestoreRequest] = useState<CheckpointRestoreRequest | undefined>()
   const [sessionDiffRefreshToken, setSessionDiffRefreshToken] = useState(0)
+  const [searchOpen, setSearchOpen] = useState(false)
+  const searchButtonRef = useRef<HTMLButtonElement>(null)
 
   const runsChangesSignature = useMemo(
     () =>
@@ -519,6 +524,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     })
     if (sessionChanged) {
       setSideChatsMountedSessionId(props.sideChatsOpen && sessionId ? sessionId : undefined)
+      setPlanPane((current) => (current?.expanded ? { ...current, expanded: false } : current))
     }
     if (overlayClosed) {
       setPlanPane((current) => (current ? { ...current, open: false, expanded: false } : current))
@@ -749,11 +755,38 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
 
   const acceptedPlanTaskRef = useRef<{ sessionId: string; taskId: string } | undefined>(undefined)
   const rightContextOpenRef = useRef(rightContextOpen)
-  useEffect(() => {
+  const prevSessionIdForPlanRef = useRef(sessionId)
+  const initialPlanSettledSessionRef = useRef<string | undefined>(undefined)
+  const prevOverlayCloseTokenRef = useRef(overlayCloseToken)
+  const suppressedPlanAutoOpenSessionRef = useRef<string | undefined>(undefined)
+  useLayoutEffect(() => {
     rightContextOpenRef.current = rightContextOpen
   }, [rightContextOpen])
+  useLayoutEffect(() => {
+    if (prevSessionIdForPlanRef.current !== sessionId) {
+      prevSessionIdForPlanRef.current = sessionId
+      initialPlanSettledSessionRef.current = undefined
+    }
+    if (overlayCloseToken !== prevOverlayCloseTokenRef.current) {
+      prevOverlayCloseTokenRef.current = overlayCloseToken
+      if (sessionId && initialPlanSettledSessionRef.current !== sessionId) {
+        suppressedPlanAutoOpenSessionRef.current = sessionId
+      }
+    } else if (
+      suppressedPlanAutoOpenSessionRef.current &&
+      sessionId &&
+      suppressedPlanAutoOpenSessionRef.current !== sessionId
+    ) {
+      suppressedPlanAutoOpenSessionRef.current = undefined
+    }
+  }, [overlayCloseToken, sessionId])
 
   const acceptPlanTask = useCallback((nextSessionId: string, taskId?: string): void => {
+    initialPlanSettledSessionRef.current = nextSessionId
+    const suppressAutoOpen = suppressedPlanAutoOpenSessionRef.current === nextSessionId
+    if (suppressAutoOpen) {
+      suppressedPlanAutoOpenSessionRef.current = undefined
+    }
     if (!taskId) {
       if (acceptedPlanTaskRef.current?.sessionId === nextSessionId) {
         acceptedPlanTaskRef.current = undefined
@@ -766,12 +799,13 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
       return
     }
     acceptedPlanTaskRef.current = { sessionId: nextSessionId, taskId }
+    const open = !suppressAutoOpen
     setPlanPane((current) =>
       current?.sessionId === nextSessionId && current.taskId === taskId
         ? current
-        : { sessionId: nextSessionId, taskId, open: true, expanded: false },
+        : { sessionId: nextSessionId, taskId, open, expanded: false },
     )
-    if (!rightContextOpenRef.current) {
+    if (open && !rightContextOpenRef.current) {
       setRequestedTab('plan')
     }
   }, [])
@@ -780,6 +814,77 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     setPlanPane((current) => (current ? { ...current, open: true } : current))
     setRequestedTab('plan')
   }, [])
+
+  const searchSuspended = Boolean(
+    !activeProject || props.nativePresentationSuspended || props.settingsPage,
+  )
+  if (searchSuspended && searchOpen) {
+    setSearchOpen(false)
+  }
+
+  const isMacPlatform = props.platform === 'darwin'
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.isComposing || event.keyCode === 229 || event.defaultPrevented || event.altKey) {
+        return
+      }
+      const matchesShortcut = isMacPlatform
+        ? event.metaKey && !event.ctrlKey && event.key.toLowerCase() === 'k'
+        : event.ctrlKey && !event.metaKey && event.key.toLowerCase() === 'k'
+      if (!matchesShortcut) return
+      if (!activeProject || props.settingsPage || props.nativePresentationSuspended) return
+      if (
+        !searchOpen &&
+        document.querySelector(
+          'dialog[open]:not(.workspace-context-dialog):not([data-provider-usage-popover])',
+        )
+      ) {
+        return
+      }
+      event.preventDefault()
+      setSearchOpen((current) => !current)
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [
+    isMacPlatform,
+    activeProject,
+    props.settingsPage,
+    props.nativePresentationSuspended,
+    searchOpen,
+  ])
+
+  const { onSelectSearchHit } = props
+  const activeProjectIdForSearch = activeProject?.id
+  const handleSelectSearchHit = useCallback(
+    (hit: WorkspaceSearchHit): void => {
+      if (hit.kind === 'plan') {
+        suppressedPlanAutoOpenSessionRef.current = undefined
+      } else if (
+        hit.kind !== 'file' &&
+        !hit.parentSessionId &&
+        hit.sessionId &&
+        initialPlanSettledSessionRef.current !== hit.sessionId
+      ) {
+        suppressedPlanAutoOpenSessionRef.current = hit.sessionId
+      }
+      if (
+        activeProjectIdForSearch &&
+        workspaceTerminals.uiByProject[activeProjectIdForSearch]?.maximized
+      ) {
+        workspaceTerminals.setProjectMaximized(activeProjectIdForSearch, false)
+      }
+      if (
+        hit.projectId &&
+        hit.projectId !== activeProjectIdForSearch &&
+        workspaceTerminals.uiByProject[hit.projectId]?.maximized
+      ) {
+        workspaceTerminals.setProjectMaximized(hit.projectId, false)
+      }
+      onSelectSearchHit?.(hit)
+    },
+    [activeProjectIdForSearch, onSelectSearchHit, workspaceTerminals],
+  )
 
   const setPlanExpanded = useCallback((expanded: boolean): void => {
     setPlanPane((current) => (current ? { ...current, expanded } : current))
@@ -1071,7 +1176,10 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
               renamingProjectId={props.renamingProjectId}
               archivingSessionId={props.archivingSessionId}
               selectedSessionId={props.selectedSessionId}
+              platform={props.platform}
+              searchButtonRef={searchButtonRef}
               settingsButtonRef={props.settingsButtonRef}
+              onOpenSearch={activeProject ? () => setSearchOpen(true) : undefined}
               onAddProject={props.onAddProject}
               onArchiveProject={props.onArchiveProject}
               onRenameProject={props.onRenameProject}
@@ -1299,6 +1407,14 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
           }}
         />
       ) : null}
+      <WorkspaceSearchModal
+        open={searchOpen && !props.nativePresentationSuspended && !props.settingsPage}
+        projectId={activeProject?.id}
+        activeSessionId={selectedSession?.id}
+        sessions={props.sessions}
+        onClose={() => setSearchOpen(false)}
+        onSelectHit={handleSelectSearchHit}
+      />
     </>
   )
 }
@@ -1387,6 +1503,7 @@ function WorkspaceContentWithTerminals({
               creatingProject={creatingProject}
               activeProject={activeProject}
               isChangesActive={isChangesActive}
+              terminalMaximized={activeTerminalMaximized}
               onRegisterShowCurrentPlan={onRegisterShowCurrentPlan}
               onRequestRestoreCheckpoint={onRequestRestoreCheckpoint}
               onUndoWorkspaceChanges={onUndoWorkspaceChanges}
@@ -1483,6 +1600,7 @@ function WorkspaceContent({
   creatingProject,
   activeProject,
   isChangesActive,
+  terminalMaximized,
   onRegisterShowCurrentPlan,
   onRequestRestoreCheckpoint,
   onUndoWorkspaceChanges,
@@ -1496,6 +1614,7 @@ function WorkspaceContent({
   creatingProject: Project | undefined
   activeProject: Project | undefined
   isChangesActive: boolean
+  terminalMaximized: boolean
   onRegisterShowCurrentPlan: (fn: (() => void) | undefined) => void
   onRequestRestoreCheckpoint: (
     checkpointId: string,
@@ -1588,7 +1707,7 @@ function WorkspaceContent({
               relayDecision={props.relayDecision}
               onOpenRelaySettings={() => props.onOpenSettings('decision-scheduling')}
               onOpenSessionSettings={() => props.onOpenSessionSettings(selectedSession.id)}
-              visible={props.conversationVisible}
+              visible={props.conversationVisible && !terminalMaximized}
               snapshot={props.conversation}
               history={props.conversationHistory}
               composer={props.conversationComposer}

@@ -2,7 +2,16 @@ import type { Virtualizer } from '@tanstack/react-virtual'
 import type { ComponentProps } from 'react'
 
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 // oxlint-disable-next-line eslint/no-restricted-imports -- jsdom lacks browser SubtleCrypto; this test-only provider verifies the real source hash.
 import { webcrypto } from 'node:crypto'
 import { useState } from 'react'
@@ -10,7 +19,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { AgentRun, ConversationPage, DesktopBridge, WorkspaceChangeSet } from '@pact/contracts'
 
-import { collaborationActor, collaborationTaskSchema } from '@pact/contracts'
+import {
+  collaborationActor,
+  collaborationTaskSchema,
+  MESSAGE_ANCHOR_TEXT_BASIS,
+} from '@pact/contracts'
 
 import { collaborationFixture, reportPage, markdownPage } from './collaboration.test-helper'
 import { composerBridgeFixture } from './composer.test-helper'
@@ -18,6 +31,10 @@ import { windowFromPage } from './conversation-window'
 import { ConversationView } from './ConversationView'
 import { CurrentPlanPanel, type CurrentPlanDocument } from './CurrentPlanPanel'
 import { focusProjectionRange } from './message-selection'
+import {
+  useConversationPlanPreview,
+  type ConversationMessageNavigation,
+} from './useConversationPlanPreview'
 import { WorkspaceChangesCard } from './WorkspaceChangesCard'
 
 const virtualState = vi.hoisted(() => ({
@@ -3707,5 +3724,566 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
       freezeDrafts: true,
     })
     expect(payload.commentIds).toBeUndefined()
+  })
+
+  it('scrolls, pulses, and converges zero-range MESSAGE_ANCHOR_TEXT_BASIS navigation without re-running ensureMessage on subsequent messages', async () => {
+    const { props, run } = recordingFixture()
+    delete run.workspaceChanges
+    props.snapshot!.nativeContexts = []
+    const targetMessage = props.snapshot!.messages[0]!
+    const ensureMessage = vi.fn<typeof props.history.ensureMessage>(async () => undefined)
+    props.history.ensureMessage = ensureMessage
+    props.history.window!.sourceMessageId = targetMessage.id
+    props.messageNavigation = {
+      navigationId: 'search-whole-msg-1',
+      messageId: targetMessage.id,
+      startOffset: 0,
+      endOffset: 0,
+      textBasis: MESSAGE_ANCHOR_TEXT_BASIS,
+    }
+
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockReturnValue(new DOMRect(0, 120, 600, 80))
+    try {
+      // While hidden (e.g. terminal maximized -> visible={false}), navigation must NOT be prematurely consumed
+      const view = render(<ConversationView {...props} visible={false} />)
+      const scrollSpy = vi.spyOn(virtualState.instance!, 'scrollToOffset')
+      expect(view.container.querySelector('[data-pact-comment-pulse="true"]')).toBeNull()
+      expect(scrollSpy).not.toHaveBeenCalled()
+
+      // Once visible returns true (terminal un-maximized), the same navigation scrolls and pulses
+      view.rerender(<ConversationView {...props} visible />)
+      await waitFor(() => {
+        expect(view.container.querySelector('[data-pact-comment-pulse="true"]')).toBeTruthy()
+      })
+      expect(scrollSpy).toHaveBeenCalled()
+
+      // Trigger scroll & pulse on already-mounted message with a fresh navigation object
+      const freshNavigation = { ...props.messageNavigation, navigationId: 'search-whole-msg-2' }
+      view.rerender(<ConversationView {...props} messageNavigation={freshNavigation} />)
+
+      await waitFor(() => {
+        expect(view.container.querySelector('[data-pact-comment-pulse="true"]')).toBeTruthy()
+      })
+      expect(scrollSpy).toHaveBeenCalled()
+
+      // Appending a new message later must NOT re-trigger ensureMessage for the already-applied navigation
+      ensureMessage.mockClear()
+      const appendedMessage = {
+        ...targetMessage,
+        id: crypto.randomUUID(),
+        content: 'Follow-up user message after jump.',
+        sequence: 5,
+      }
+      const nextSnapshot = {
+        ...props.snapshot!,
+        messages: [...props.snapshot!.messages, appendedMessage],
+      }
+      const nextHistory = {
+        ...props.history,
+        window: {
+          ...props.history.window!,
+          view: nextSnapshot,
+        },
+      }
+      view.rerender(
+        <ConversationView
+          {...props}
+          snapshot={nextSnapshot}
+          history={nextHistory}
+          messageNavigation={freshNavigation}
+        />,
+      )
+      await act(async () => {
+        await Promise.resolve()
+      })
+      expect(ensureMessage).not.toHaveBeenCalled()
+    } finally {
+      rectSpy.mockRestore()
+    }
+  })
+
+  it('opens zero-range active plan search navigation as live CurrentPlanPanel ("Plan vN") and historical plans as "Earlier version"', async () => {
+    const { props, run } = recordingFixture()
+    const { task, planReference } = collaborationFixture()
+    const historicalRunId = crypto.randomUUID()
+    const liveRunId = run.id
+    task.sessionId = props.session.id
+    task.runId = liveRunId
+    task.taskMessageId = run.userMessageId
+    task.planVersion = 2
+    task.planAuthor = 'codex'
+    task.planReference = {
+      ...planReference,
+      version: 2,
+      sourceRunId: liveRunId,
+      sourceMessageId: run.userMessageId,
+      author: 'codex',
+    }
+    task.review = {
+      runId: crypto.randomUUID(),
+      actor: 'claude',
+      stage: 'plan_review',
+      verdict: 'accepted',
+      inputSequence: 0,
+      planReference: task.planReference,
+      document: task.planReference.document,
+    }
+    const historicalTask = {
+      ...task,
+      runId: historicalRunId,
+      planVersion: 1,
+      planReference: {
+        ...planReference,
+        version: 1,
+        sourceRunId: historicalRunId,
+        sourceMessageId: run.userMessageId,
+        author: 'codex' as const,
+      },
+    }
+    run.collaboration = { taskId: task.id, kind: 'plan', stage: 'implement', planVersion: 2 }
+    run.nativeEffectsState = 'settled'
+    props.snapshot!.messages[0]!.runId = liveRunId
+    props.snapshot!.nativeContexts = []
+    props.history.window!.latestRun = run
+
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const onOpenPlan = vi.fn<() => void>()
+    const getConversationMock = vi
+      .fn<DesktopBridge['getConversation']>()
+      .mockImplementation(async (req) => {
+        if (req.scope === 'collaboration-markdown') {
+          return { ok: true, value: markdownPage(task, '# Live Plan v2 body') }
+        }
+        if (req.scope === 'collaboration' && req.projection === 'plan') {
+          return {
+            ok: true,
+            value: reportPage(historicalTask, {
+              planSource: { runId: historicalRunId, messageId: run.userMessageId },
+            }),
+          }
+        }
+        return {
+          ok: true,
+          value: reportPage(task, {
+            planSource: { runId: liveRunId, messageId: run.userMessageId },
+          }),
+        }
+      })
+    vi.stubGlobal('pact', {
+      ...composerBridgeFixture(),
+      getConversation: getConversationMock,
+    })
+
+    try {
+      const liveNav = {
+        navigationId: 'live-plan-hit',
+        messageId: run.userMessageId,
+        startOffset: 0,
+        endOffset: 0,
+        textBasis: MESSAGE_ANCHOR_TEXT_BASIS,
+        plan: { runId: liveRunId, version: 2 },
+      }
+      const view = render(
+        <ConversationView
+          {...props}
+          planPanelHost={host}
+          onOpenPlan={onOpenPlan}
+          messageNavigation={liveNav}
+        />,
+      )
+      await waitFor(() => {
+        expect(within(host).getByRole('heading', { name: 'Plan v2' })).toBeDefined()
+      })
+      expect(host.textContent).toContain('Accepted')
+      expect(host.textContent).not.toContain('Earlier version')
+      expect(host.textContent).not.toContain('Original version')
+      expect(onOpenPlan).toHaveBeenCalled()
+      expect(
+        getConversationMock.mock.calls.some(
+          ([req]) => req.scope === 'collaboration' && req.projection === 'plan',
+        ),
+      ).toBe(false)
+
+      // Historical superseded runId still opens as "Earlier version" with "View latest · v2"
+      const historicalNav = {
+        navigationId: 'historical-plan-hit',
+        messageId: run.userMessageId,
+        startOffset: 0,
+        endOffset: 0,
+        textBasis: MESSAGE_ANCHOR_TEXT_BASIS,
+        plan: { runId: historicalRunId, version: 1 },
+      }
+      view.rerender(
+        <ConversationView
+          {...props}
+          planPanelHost={host}
+          onOpenPlan={onOpenPlan}
+          messageNavigation={historicalNav}
+        />,
+      )
+      await waitFor(() => {
+        expect(within(host).getByRole('heading', { name: 'Earlier version· v1' })).toBeDefined()
+      })
+      expect(within(host).getByRole('button', { name: 'View latest plan version 2' })).toBeDefined()
+
+      // Advancing latestRun status / queueRevision while viewing historical Plan v1 must NOT flash back to Plan v2 or re-fetch projection: 'plan'
+      const planCallsBefore = getConversationMock.mock.calls.filter(
+        ([req]) => req.scope === 'collaboration' && req.projection === 'plan',
+      ).length
+      const nextRun: AgentRun = {
+        ...run,
+        id: crypto.randomUUID(),
+        status: 'running',
+        updatedAt: '2026-12-04T00:05:00.000Z',
+      }
+      const nextHistory = {
+        ...props.history,
+        window: {
+          ...props.history.window!,
+          latestRun: nextRun,
+          view: {
+            ...props.snapshot!,
+            ...(props.snapshot!.queue ? { queue: { ...props.snapshot!.queue, revision: 2 } } : {}),
+          },
+        },
+      }
+      view.rerender(
+        <ConversationView
+          {...props}
+          history={nextHistory}
+          planPanelHost={host}
+          onOpenPlan={onOpenPlan}
+          messageNavigation={historicalNav}
+        />,
+      )
+      expect(within(host).getByRole('heading', { name: 'Earlier version· v1' })).toBeDefined()
+      expect(within(host).queryByRole('heading', { name: 'Plan v2' })).toBeNull()
+      await act(async () => {
+        await Promise.resolve()
+      })
+      const planCallsAfter = getConversationMock.mock.calls.filter(
+        ([req]) => req.scope === 'collaboration' && req.projection === 'plan',
+      ).length
+      expect(planCallsAfter).toBe(planCallsBefore)
+
+      // Closing historical plan in a session with NO current planningTask clears onPlanAvailable(sessionId, undefined)
+      const onPlanAvailable = vi.fn<(sessionId: string, taskId?: string) => void>()
+      const noPlanRun: AgentRun = {
+        ...nextRun,
+        id: crypto.randomUUID(),
+        status: 'completed',
+        updatedAt: '2026-12-04T00:06:00.000Z',
+      }
+      getConversationMock.mockImplementation(async (req) => {
+        if (req.scope === 'collaboration-markdown') {
+          return { ok: true, value: markdownPage(historicalTask, '# Historical Plan v1') }
+        }
+        if (req.scope === 'collaboration' && req.projection === 'plan') {
+          return {
+            ok: true,
+            value: reportPage(historicalTask, {
+              planSource: { runId: historicalRunId, messageId: run.userMessageId },
+            }),
+          }
+        }
+        return {
+          ok: true,
+          value: {
+            scope: 'collaboration',
+            sessionId: props.session.id,
+            view: {
+              task: null,
+              reportAvailable: false,
+              accepted: false,
+              actionable: false,
+              availableActions: [],
+              documents: [],
+            },
+          },
+        }
+      })
+      view.rerender(
+        <ConversationView
+          {...props}
+          history={{
+            ...nextHistory,
+            window: { ...nextHistory.window, latestRun: noPlanRun },
+          }}
+          planPanelHost={host}
+          onPlanAvailable={onPlanAvailable}
+          onOpenPlan={onOpenPlan}
+          messageNavigation={historicalNav}
+        />,
+      )
+      await act(async () => {
+        await Promise.resolve()
+      })
+      onPlanAvailable.mockClear()
+      fireEvent.click(within(host).getByRole('button', { name: 'Close context panel' }))
+      expect(onPlanAvailable).toHaveBeenCalledWith(props.session.id, undefined)
+    } finally {
+      host.remove()
+    }
+  })
+
+  it('re-syncs onPlanAvailable on external planPanelOpen close or non-plan navigation override and clears stale cardPlanNavigation', async () => {
+    const { props, run } = recordingFixture()
+    const { task, planReference } = collaborationFixture()
+    const runV1 = crypto.randomUUID()
+    const runV2 = crypto.randomUUID()
+    const taskV1 = {
+      ...task,
+      id: crypto.randomUUID(),
+      sessionId: props.session.id,
+      runId: runV1,
+      planVersion: 1,
+      planReference: {
+        ...planReference,
+        version: 1,
+        sourceRunId: runV1,
+        sourceMessageId: run.userMessageId,
+        author: 'codex' as const,
+      },
+    }
+    const taskV2 = {
+      ...task,
+      id: crypto.randomUUID(),
+      sessionId: props.session.id,
+      runId: runV2,
+      planVersion: 2,
+      planReference: {
+        ...planReference,
+        version: 2,
+        sourceRunId: runV2,
+        sourceMessageId: run.userMessageId,
+        author: 'codex' as const,
+      },
+    }
+
+    let currentHasPlan = false
+    const getConversationMock = vi
+      .fn<DesktopBridge['getConversation']>()
+      .mockImplementation(async (req) => {
+        if (req.scope === 'collaboration-markdown') {
+          return { ok: true, value: markdownPage(taskV1, '# Historical Plan') }
+        }
+        if (req.scope === 'collaboration' && req.projection === 'plan') {
+          const matched = req.runId === runV2 ? taskV2 : taskV1
+          return {
+            ok: true,
+            value: reportPage(matched, {
+              planSource: { runId: req.runId!, messageId: run.userMessageId },
+            }),
+          }
+        }
+        return {
+          ok: true,
+          value: currentHasPlan
+            ? reportPage(taskV2, {
+                planSource: { runId: runV2, messageId: run.userMessageId },
+              })
+            : {
+                scope: 'collaboration',
+                sessionId: props.session.id,
+                view: {
+                  task: null,
+                  reportAvailable: false,
+                  accepted: false,
+                  actionable: false,
+                  availableActions: [],
+                  documents: [],
+                },
+              },
+        }
+      })
+    vi.stubGlobal('pact', {
+      ...composerBridgeFixture(),
+      getConversation: getConversationMock,
+    })
+
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const onPlanAvailable = vi.fn<(sessionId: string, taskId?: string) => void>()
+    const onOpenPlan = vi.fn<() => void>()
+
+    try {
+      // Path A (no current planningTask): external close (planPanelOpen: true -> false) clears ghost Plan button
+      const histNav1 = {
+        navigationId: 'hist-ext-close',
+        messageId: run.userMessageId,
+        startOffset: 0,
+        endOffset: 0,
+        textBasis: MESSAGE_ANCHOR_TEXT_BASIS,
+        plan: { runId: runV1, version: 1 },
+      }
+      const view = render(
+        <ConversationView
+          {...props}
+          planPanelHost={host}
+          planPanelOpen
+          onPlanAvailable={onPlanAvailable}
+          onOpenPlan={onOpenPlan}
+          messageNavigation={histNav1}
+        />,
+      )
+      await waitFor(() => {
+        expect(within(host).getByRole('heading', { name: 'Earlier version· v1' })).toBeDefined()
+      })
+      onPlanAvailable.mockClear()
+      view.rerender(
+        <ConversationView
+          {...props}
+          planPanelHost={host}
+          planPanelOpen={false}
+          onPlanAvailable={onPlanAvailable}
+          onOpenPlan={onOpenPlan}
+          messageNavigation={histNav1}
+        />,
+      )
+      await waitFor(() => {
+        expect(onPlanAvailable).toHaveBeenCalledWith(props.session.id, undefined)
+      })
+
+      // Path B (no current planningTask): switching messageNavigation to normal message clears ghost Plan button
+      const histNav2 = {
+        navigationId: 'hist-override',
+        messageId: run.userMessageId,
+        startOffset: 0,
+        endOffset: 0,
+        textBasis: MESSAGE_ANCHOR_TEXT_BASIS,
+        plan: { runId: runV1, version: 1 },
+      }
+      view.rerender(
+        <ConversationView
+          {...props}
+          planPanelHost={host}
+          planPanelOpen
+          onPlanAvailable={onPlanAvailable}
+          onOpenPlan={onOpenPlan}
+          messageNavigation={histNav2}
+        />,
+      )
+      await waitFor(() => {
+        expect(within(host).getByRole('heading', { name: 'Earlier version· v1' })).toBeDefined()
+      })
+      onPlanAvailable.mockClear()
+      view.rerender(
+        <ConversationView
+          {...props}
+          planPanelHost={host}
+          planPanelOpen={false}
+          onPlanAvailable={onPlanAvailable}
+          onOpenPlan={onOpenPlan}
+          messageNavigation={{
+            navigationId: 'normal-msg-override',
+            messageId: run.userMessageId,
+            startOffset: 0,
+            endOffset: 0,
+            textBasis: MESSAGE_ANCHOR_TEXT_BASIS,
+          }}
+        />,
+      )
+      await waitFor(() => {
+        expect(onPlanAvailable).toHaveBeenCalledWith(props.session.id, undefined)
+      })
+    } finally {
+      host.remove()
+    }
+
+    // Path A2 + Path C via useConversationPlanPreview:
+    // 1) With active Plan v2: external close + refreshTaskPlan does NOT reopen Earlier version
+    // 2) openRecordedPlan(v1) -> search historical Plan v2 -> normal message clears stale cardPlanNavigation without re-opening
+    currentHasPlan = true
+    const hookOpenPlan = vi.fn<() => void>()
+    const hookPlanAvailable = vi.fn<(sessionId: string, taskId?: string) => void>()
+    const histNavA2: ConversationMessageNavigation = {
+      navigationId: 'hist-v1-a2',
+      messageId: run.userMessageId,
+      startOffset: 0,
+      endOffset: 0,
+      textBasis: MESSAGE_ANCHOR_TEXT_BASIS,
+      plan: { runId: runV1, version: 1 },
+    }
+    const { result, rerender } = renderHook(
+      (hookProps: {
+        planPanelOpen: boolean
+        messageNavigation: ConversationMessageNavigation | undefined
+      }) =>
+        useConversationPlanPreview({
+          sessionId: props.session.id,
+          visible: true,
+          planPanelOpen: hookProps.planPanelOpen,
+          latestRun: run,
+          queueRevision: 1,
+          messageNavigation: hookProps.messageNavigation,
+          onPlanAvailable: hookPlanAvailable,
+          onOpenPlan: hookOpenPlan,
+          onClosePlan: undefined,
+          onRegisterShowCurrentPlan: undefined,
+        }),
+      {
+        initialProps: {
+          planPanelOpen: true,
+          messageNavigation: histNavA2,
+        },
+      },
+    )
+    await waitFor(() => {
+      expect(result.current.planSourcePreview?.plan?.runId).toBe(runV1)
+    })
+
+    // External close -> refreshTaskPlan() must NOT reopen Earlier version
+    hookOpenPlan.mockClear()
+    rerender({
+      planPanelOpen: false,
+      messageNavigation: histNavA2,
+    })
+    act(() => {
+      result.current.refreshTaskPlan()
+    })
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(result.current.planSourceKey).toBeUndefined()
+    expect(hookOpenPlan).not.toHaveBeenCalled()
+
+    // Path C: openRecordedPlan(v1) -> search historical Plan (v1b) -> normal message hit does NOT fall back to v1 or re-open
+    act(() => {
+      result.current.openRecordedPlan({ runId: runV1, messageId: run.userMessageId, version: 1 })
+    })
+    await waitFor(() => {
+      expect(result.current.planSourcePreview?.plan?.runId).toBe(runV1)
+    })
+    const runV1b = crypto.randomUUID()
+    rerender({
+      planPanelOpen: true,
+      messageNavigation: {
+        navigationId: 'search-hist-v1b',
+        messageId: run.userMessageId,
+        startOffset: 0,
+        endOffset: 0,
+        textBasis: MESSAGE_ANCHOR_TEXT_BASIS,
+        plan: { runId: runV1b, version: 1 },
+      },
+    })
+    hookOpenPlan.mockClear()
+    rerender({
+      planPanelOpen: false,
+      messageNavigation: {
+        navigationId: 'search-normal-msg',
+        messageId: run.userMessageId,
+        startOffset: 0,
+        endOffset: 0,
+        textBasis: MESSAGE_ANCHOR_TEXT_BASIS,
+      },
+    })
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(result.current.planSourceKey).toBeUndefined()
+    expect(hookOpenPlan).not.toHaveBeenCalled()
   })
 })
