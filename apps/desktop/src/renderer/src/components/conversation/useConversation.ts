@@ -451,6 +451,7 @@ export function useConversation(
       draftError: Boolean(visibleWindow && projectionSnapshot.draftError),
       retryDrafts: () => projection.retryDrafts(),
       retryComments: () => projection.retryComments(),
+      cachePatch: (patch) => projection.cachePatch(patch),
       commentPages: projectionSnapshot.commentPages,
       loadingCommentsFor: projectionSnapshot.loadingCommentsFor,
       loadCommentPage,

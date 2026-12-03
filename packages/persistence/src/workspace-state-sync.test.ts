@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { DefaultSessionSettings } from '@pact/contracts'
 
 import {
+  activeUnresolvedReview,
   collaborationTaskSchema,
   conversationMessageSchema,
   defaultTaskStageRoles,
@@ -24,6 +25,7 @@ import {
   nativeAgentContexts,
   nativeRebuildOperations,
   sessionCheckpoints,
+  workflowReviewFindings,
   workflowTurns,
 } from './schema/index.js'
 
@@ -894,5 +896,292 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
     expect(afterUndoTask.openMode).toBe(true)
     expect(afterUndoTask.unreviewedCodeActor).toBe('codex')
     expect(deriveCollaborationDecision(afterUndoTask).availableActions).toContain('review_code')
+  })
+
+  it('invalidates changes_requested code_review on both single-round undo and checkpoint restore even with trailing non-settlement journal events, restoring review_code and avoiding false complete', async () => {
+    const setupChangesRequestedReview = async () => {
+      const f = await createFixture()
+      const repo = f.db.conversationRepository
+      const ws = f.db.workspaceChangesRepository
+      const taskId = randomUUID()
+      const reviewRunId = randomUUID()
+      const stageRoles = defaultTaskStageRoles('codex', 'claude')
+
+      f.db.drizzle
+        .insert(agentRuns)
+        .values({
+          id: reviewRunId,
+          sessionId: f.sessionId,
+          userMessageId: f.userMsgId,
+          agentId: 'claude',
+          status: 'completed',
+          attemptCount: 1,
+          settingsRevision: 1,
+          model: null,
+          effort: null,
+          nativeSessionId: 'native-claude-review-b3',
+          nativeTurnId: 'turn-claude-review-b3',
+          nativeOutcome: 'completed',
+          nativeEffectsState: 'settled',
+          dispatchPhase: 'ended',
+          collaborationTaskId: taskId,
+          collaborationKind: 'review',
+          collaborationStage: 'code_review',
+          createdAt: f.now,
+          updatedAt: f.now,
+        })
+        .run()
+      f.db.drizzle
+        .update(agentRuns)
+        .set({
+          collaborationTaskId: taskId,
+          collaborationKind: 'review',
+          collaborationStage: 'implement',
+        })
+        .where(eq(agentRuns.id, f.runId))
+        .run()
+
+      const changesRequestedTask = collaborationTaskSchema.parse({
+        protocol: 'native-workflow-v1',
+        id: taskId,
+        sessionId: f.sessionId,
+        kind: 'review',
+        revision: 3,
+        owner: 'codex',
+        reviewer: 'claude',
+        openMode: true,
+        rolePolicy: 'split-stages-v1',
+        stageRoles,
+        task: 'Review recent edits',
+        taskMessageId: f.userMsgId,
+        stage: 'code_review',
+        actor: 'claude',
+        status: 'waiting',
+        automation: 'paused',
+        runId: reviewRunId,
+        lastCodeActor: 'codex',
+        inputSequence: 1,
+        handledInputSequence: 1,
+        planVersion: 0,
+        discussionRounds: 0,
+        reviewCycles: 1,
+        repairAttempts: 0,
+        review: {
+          runId: reviewRunId,
+          actor: 'claude',
+          stage: 'code_review',
+          verdict: 'changes_requested',
+          inputSequence: 1,
+          document: { id: randomUUID(), sha256: 'c'.repeat(64), bytes: 10, chars: 10 },
+        },
+      })
+      f.db.drizzle
+        .insert(collaborationTasks)
+        .values({
+          id: taskId,
+          sessionId: f.sessionId,
+          stateJson: JSON.stringify(changesRequestedTask),
+          active: true,
+          inputSequence: 1,
+          processedWatermark: 1,
+          updatedAt: f.now,
+        })
+        .run()
+      const reportBodyId = randomUUID()
+      f.db.drizzle
+        .insert(conversationBodyInputs)
+        .values({
+          id: reportBodyId,
+          sessionId: f.sessionId,
+          sourceRunId: reviewRunId,
+          clientMessageId: reportBodyId,
+          ownerKey: `test:${reportBodyId}`,
+          purpose: 'collaboration',
+          bytes: 10,
+          chars: 10,
+          parts: 1,
+          sealed: true,
+          hash: 'c'.repeat(64),
+          createdAt: f.now,
+          updatedAt: f.now,
+        })
+        .run()
+      f.db.drizzle
+        .insert(workflowTurns)
+        .values({
+          runId: reviewRunId,
+          taskId,
+          stage: 'code_review',
+          actor: 'claude',
+          inputSequence: 1,
+          taskRevision: 3,
+          verdict: 'changes_requested',
+          reportBodyId,
+          authorizationJson: '{}',
+          stateJson: JSON.stringify(changesRequestedTask),
+          applied: true,
+          createdAt: f.now,
+        })
+        .run()
+      f.db.drizzle
+        .insert(workflowReviewFindings)
+        .values({
+          runId: reviewRunId,
+          findingsJson: JSON.stringify([
+            {
+              id: 'f1',
+              severity: 'high',
+              blocking: true,
+              title: 'Missing bounds check',
+              body: 'Check array bounds.',
+              recommendation: 'Guard index.',
+              locationStatus: 'unverified',
+              location: { file: 'src/a.ts', startLine: 1, endLine: 3 },
+            },
+          ]),
+          totalCount: 1,
+          blockingCount: 1,
+          truncated: false,
+          droppedCount: 0,
+          settledJournalSeq: 0,
+          createdAt: f.now,
+        })
+        .run()
+      f.db.drizzle
+        .insert(agentEventJournal)
+        .values({
+          sessionId: f.sessionId,
+          sequence: 0,
+          runId: reviewRunId,
+          eventType: 'turn.completed',
+          payload: '{}',
+          createdAt: f.now,
+        })
+        .run()
+      return { f, repo, ws, reviewRunId }
+    }
+
+    // 1. Single-round Undo with a late non-settlement event appended AFTER workspace.round_undone under reviewRunId.
+    const undoFx = await setupChangesRequestedReview()
+    undoFx.ws.begin({
+      runId: undoFx.f.runId,
+      sessionId: undoFx.f.sessionId,
+      projectId: undoFx.f.projectId,
+      agentId: 'codex',
+      root: '/sync-fixture',
+      rootDevice: '1',
+      rootInode: '2',
+      preCheckpointId: undoFx.f.baseline.id,
+      preTreeOid: undoFx.f.baseline.treeOid,
+    })
+    undoFx.ws.settle({
+      id: undoFx.f.runId,
+      postCheckpointId: undoFx.f.baseline.id,
+      postTreeOid: oid('post-undo-b3'),
+      files: [
+        {
+          path: 'src/a.ts',
+          previousPath: null,
+          kind: 'modified',
+          beforeBlobOid: oid('b3-u-before'),
+          afterBlobOid: oid('b3-u-after'),
+          before: { hash: 'a'.repeat(64), bytes: 10, mode: 0o644 },
+          after: { hash: 'b'.repeat(64), bytes: 12, mode: 0o644 },
+          additions: 1,
+          deletions: 0,
+          undone: false,
+          undoStrategy: 'three_way',
+          reason: null,
+          hidden: false,
+        },
+      ],
+    })
+    const undoneSummary = undoFx.ws.markFilesUndone(undoFx.f.runId, 'all', undefined, ['src/a.ts'])
+    // Append a late non-settlement event under reviewRunId at sequence > workspace.round_undone (regression guard for R2-F1).
+    undoFx.f.db.drizzle
+      .insert(agentEventJournal)
+      .values({
+        sessionId: undoFx.f.sessionId,
+        sequence: 99,
+        runId: undoFx.reviewRunId,
+        eventType: 'workspace.recording_unavailable',
+        payload: JSON.stringify({ reason: 'late note' }),
+        createdAt: undoFx.f.now,
+      })
+      .run()
+    const undoPatch = undoFx.repo.recordWorkspaceChanges(undoneSummary)
+    expect(undoPatch.runs.map((r) => r.id)).toContain(undoFx.reviewRunId)
+    expect(undoPatch.collaborationNotification?.state).not.toBe('complete')
+
+    const afterUndo = undoFx.repo.collaboration(undoFx.f.sessionId)!
+    expect(afterUndo.review?.supersededByRestore).toBe(true)
+    expect(activeUnresolvedReview(afterUndo)).toBeUndefined()
+    expect(afterUndo.status).toBe('waiting')
+    expect(afterUndo.openMode).toBe(true)
+    expect(afterUndo.unreviewedCodeActor).toBe('codex')
+    expect(afterUndo.notice).toMatch(/undone/i)
+    const undoDecision = deriveCollaborationDecision(afterUndo)
+    expect(undoDecision.availableActions).toContain('review_code')
+    expect(undoDecision.availableActions).not.toContain('fix')
+
+    const undoPage = undoFx.repo.readPage({
+      scope: 'collaboration-findings',
+      sessionId: undoFx.f.sessionId,
+      runId: undoFx.reviewRunId,
+    })
+    if (undoPage.scope !== 'collaboration-findings') throw new Error('expected findings page')
+    expect(undoPage.currency).toBe('superseded_by_restore')
+
+    // 2. Checkpoint Restore over changes_requested code_review produces the exact same symmetric recovery.
+    const restoreFx = await setupChangesRequestedReview()
+    const restoreOp = restoreFx.ws.beginRestoreOp({
+      projectId: restoreFx.f.projectId,
+      sessionId: restoreFx.f.sessionId,
+      kind: 'checkpoint_restore',
+      root: '/sync-fixture',
+      rootDevice: '1',
+      rootInode: '2',
+      protectiveCheckpointId: restoreFx.f.baseline.id,
+      targetCheckpointId: restoreFx.f.baseline.id,
+      targets: ['src/a.ts'],
+    })
+    restoreFx.ws.completeCheckpointRestoreOp({
+      opId: restoreOp.id,
+      sessionId: restoreFx.f.sessionId,
+      checkpointId: restoreFx.f.baseline.id,
+      protectiveCheckpointId: restoreFx.f.baseline.id,
+      appliedFileCount: 1,
+      appliedFiles: [{ path: 'src/a.ts', action: 'modify' }],
+      targetTreeOid: restoreFx.f.baseline.treeOid,
+      liveTreeOidBefore: oid('b3-live-before'),
+    })
+    const restorePatch = restoreFx.repo.recordWorkspaceRestoreOutcome({
+      sessionId: restoreFx.f.sessionId,
+      targetCheckpointId: restoreFx.f.baseline.id,
+      protectiveCheckpointId: restoreFx.f.baseline.id,
+      appliedFileCount: 1,
+    })
+    expect(restorePatch).toBeDefined()
+    expect(restorePatch!.runs.map((r) => r.id)).toContain(restoreFx.reviewRunId)
+    expect(restorePatch!.collaborationNotification?.state).not.toBe('complete')
+
+    const afterRestore = restoreFx.repo.collaboration(restoreFx.f.sessionId)!
+    expect(afterRestore.review?.supersededByRestore).toBe(true)
+    expect(activeUnresolvedReview(afterRestore)).toBeUndefined()
+    expect(afterRestore.status).toBe('waiting')
+    expect(afterRestore.openMode).toBe(true)
+    expect(afterRestore.unreviewedCodeActor).toBe('codex')
+    expect(afterRestore.notice).toMatch(/restored/i)
+    const restoreDecision = deriveCollaborationDecision(afterRestore)
+    expect(restoreDecision.availableActions).toContain('review_code')
+    expect(restoreDecision.availableActions).not.toContain('fix')
+
+    const restorePage = restoreFx.repo.readPage({
+      scope: 'collaboration-findings',
+      sessionId: restoreFx.f.sessionId,
+      runId: restoreFx.reviewRunId,
+    })
+    if (restorePage.scope !== 'collaboration-findings') throw new Error('expected findings page')
+    expect(restorePage.currency).toBe('superseded_by_restore')
   })
 })

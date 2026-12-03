@@ -696,8 +696,9 @@ export function freezeCollaborationAuthorization(
   relayWorkRef?: CollaborationDocument,
   previousTask?: CollaborationTask,
   targetedRepair?: {
-    selectedFindingIds: string[]
-    targetedRepairRef: CollaborationDocument
+    repairReviewRunId?: string
+    selectedFindingIds?: string[]
+    targetedRepairRef?: CollaborationDocument
   },
 ): void {
   const row = repo.database
@@ -811,7 +812,10 @@ export function freezeCollaborationAuthorization(
     ...(planRevisionContextRef ? { planRevisionContextRef } : {}),
     ...(sourceManifestRef ? { sourceManifestRef } : {}),
     ...(relayWorkRef ? { relayWorkRef } : {}),
-    ...(targetedRepair
+    ...(targetedRepair?.repairReviewRunId
+      ? { repairReviewRunId: targetedRepair.repairReviewRunId }
+      : {}),
+    ...(targetedRepair?.selectedFindingIds && targetedRepair.targetedRepairRef
       ? {
           selectedFindingIds: targetedRepair.selectedFindingIds,
           targetedRepairRef: targetedRepair.targetedRepairRef,

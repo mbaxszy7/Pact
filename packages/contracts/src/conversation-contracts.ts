@@ -26,6 +26,7 @@ import {
   MAX_REVIEW_FINDINGS_SCAN,
   pactSkillSchema,
   reviewFindingsCurrencySchema,
+  reviewFindingsRepairDispatchSchema,
   reviewFindingsWorkspaceStateSchema,
   settledReviewFindingSchema,
 } from './collaboration.js'
@@ -1261,6 +1262,7 @@ export const conversationPageSchema = z
         truncated: z.boolean(),
         droppedCount: z.number().int().nonnegative().max(MAX_REVIEW_FINDINGS_SCAN),
         findings: z.array(settledReviewFindingSchema).max(MAX_REVIEW_FINDINGS),
+        repairDispatch: reviewFindingsRepairDispatchSchema.optional(),
       })
       .refine(
         (v) => new TextEncoder().encode(JSON.stringify(v)).byteLength <= COLLABORATION_BYTES,

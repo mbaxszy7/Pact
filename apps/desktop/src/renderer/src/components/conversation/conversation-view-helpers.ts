@@ -11,11 +11,20 @@ import type {
   SkillSelection,
 } from '@pact/contracts'
 
-import { agentDisplayName, isCollaborationOpenMode } from '@pact/contracts'
+import {
+  agentDisplayName,
+  isCollaborationOpenMode,
+  otherAgent,
+  parseComposerCommandPrefix,
+  resolveLegacyCompatibleTaskStageRoles,
+} from '@pact/contracts'
 
+import type { ComposerDocument } from './composer-document'
 import type { DraftImage } from './image-client'
 import type { ConversationComposerMention } from './useConversation'
 import type { WorkspaceChangesList } from './WorkspaceChangesCard'
+
+import { composerHasContent, resolveComposerRoute } from './composer-document'
 
 export const EMPTY_SKILLS: SkillSelection[] = []
 export const EMPTY_IMAGES: readonly DraftImage[] = []
@@ -408,4 +417,115 @@ export function resolvePlanStatusLabel(
   if (planningTask.unreviewedPlanActor) return 'Unreviewed'
   if (isCollaborationOpenMode(planningTask)) return 'Accepted'
   return planningTask.stage === 'plan_review' ? 'In review' : 'Drafting'
+}
+
+export function validateReviewFixComposerDraft(input: {
+  document: ComposerDocument
+  targetActor: RuntimeAgentId
+  defaultRecipient: RuntimeAgentId
+  secondaryAgentId: RuntimeAgentId
+  staged: boolean
+  hasImages: boolean
+  hasReturnedOrSavedInput: boolean
+  hasUnsavedCommentEditor: boolean
+  hasDraftComments: boolean
+}): { ok: true; note: string; attachDraftComments: boolean } | { ok: false; notice: string } {
+  const prefix = parseComposerCommandPrefix(input.document.text, input.document.skills)
+  if (prefix.error) return { ok: false, notice: prefix.error }
+  if (prefix.btw) {
+    return {
+      ok: false,
+      notice: input.staged
+        ? 'Clear the selected review findings before starting a /btw side chat.'
+        : 'Send or clear your /btw side chat draft before starting a Fix.',
+    }
+  }
+  if (
+    prefix.pact ||
+    input.hasImages ||
+    input.document.skills.length > 0 ||
+    input.hasReturnedOrSavedInput
+  ) {
+    return {
+      ok: false,
+      notice: input.staged
+        ? 'Clear the selected review findings before sending images, skills, or a Pact command.'
+        : 'Send or clear images, skills, or Pact commands in Composer before starting a Fix.',
+    }
+  }
+  if (input.hasUnsavedCommentEditor) {
+    return { ok: false, notice: 'Save or cancel your open comment before sending this fix.' }
+  }
+  const { sendRoute } = resolveComposerRoute(input.document, input.defaultRecipient, {
+    allowMainRoute: false,
+    secondaryAgentId: input.secondaryAgentId,
+  })
+  if (sendRoute?.type === 'all') {
+    return {
+      ok: false,
+      notice: `Review fixes target ${agentDisplayName(input.targetActor)}. Remove @all${input.staged ? ' or clear the selected review findings' : ''}.`,
+    }
+  }
+  if (sendRoute?.type === 'agent' && sendRoute.agentId !== input.targetActor) {
+    return {
+      ok: false,
+      notice: `Review fixes target ${agentDisplayName(input.targetActor)}. Remove @${sendRoute.agentId}${input.staged ? ' or clear the selected review findings' : ''}.`,
+    }
+  }
+  const rawNote = composerHasContent(input.document.text) ? input.document.text.trim() : ''
+  const normalizedNote =
+    rawNote &&
+    sendRoute?.type === 'agent' &&
+    sendRoute.agentId === input.targetActor &&
+    new RegExp(`^@${input.targetActor}\\b\\s*$`, 'iu').test(rawNote)
+      ? ''
+      : rawNote
+  if (normalizedNote.length > 32_768) {
+    return { ok: false, notice: 'Fix note is too long (maximum 32,768 characters).' }
+  }
+  return { ok: true, note: normalizedNote, attachDraftComments: input.hasDraftComments }
+}
+
+export function resolveUnresolvedReviewRepairActor(
+  task: CollaborationTask | undefined,
+  reviewActor: RuntimeAgentId | undefined,
+): RuntimeAgentId | undefined {
+  if (!task || !reviewActor) return undefined
+  const pair: readonly [RuntimeAgentId, RuntimeAgentId] =
+    task.owner !== task.reviewer
+      ? [task.owner, task.reviewer]
+      : (() => {
+          const roles = resolveLegacyCompatibleTaskStageRoles(task)
+          return [roles.planAuthor, roles.planReviewer] as const
+        })()
+  return otherAgent(reviewActor, pair)
+}
+
+export function buildFindingsRefreshKey(input: {
+  latestRun?: Pick<AgentRun, 'id' | 'status' | 'updatedAt'> | undefined
+  taskRevision?: number | undefined
+  worktreeStatus?: string | undefined
+  runs?: readonly AgentRun[] | undefined
+  messages?: readonly { id: string; role: string; workspaceRestore?: unknown }[] | undefined
+}): string {
+  const workspaceStamp = (input.runs ?? [])
+    .filter((run) => run.workspaceChanges)
+    .map(
+      (run) =>
+        `${run.id}:${run.workspaceChanges!.state}:${run.workspaceChanges!.revision ?? ''}:${run.workspaceChanges!.fileCount}`,
+    )
+    .join(',')
+  const restoreStamp = (input.messages ?? [])
+    .filter((message) => message.role === 'system' && Boolean(message.workspaceRestore))
+    .map((message) => message.id)
+    .join(',')
+  return [
+    input.latestRun?.id ?? '',
+    input.latestRun?.status ?? '',
+    input.latestRun?.updatedAt ?? '',
+    input.taskRevision ?? '',
+    input.worktreeStatus ?? '',
+    workspaceStamp,
+    restoreStamp,
+  ].join('|')
 }

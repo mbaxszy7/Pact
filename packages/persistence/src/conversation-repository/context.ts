@@ -1057,8 +1057,9 @@ export interface ConversationRepositoryHost {
     relayWorkRef?: CollaborationDocument,
     previousTask?: CollaborationTask,
     targetedRepair?: {
-      selectedFindingIds: string[]
-      targetedRepairRef: CollaborationDocument
+      repairReviewRunId?: string
+      selectedFindingIds?: string[]
+      targetedRepairRef?: CollaborationDocument
     },
   ): void
   sealInputBatchSources(batchId: string, runId: string): void
@@ -1709,6 +1710,7 @@ export interface ConversationRepositoryHost {
     | {
         userAuthority: NonNullable<CollaborationTurnAuthorization['userAuthority']>
         relayWorkRef?: CollaborationDocument
+        repairReviewRunId?: string
         selectedFindingIds?: string[]
         targetedRepairRef?: CollaborationDocument
       }

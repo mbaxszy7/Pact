@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNotNull, max, ne, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, gt, inArray, isNotNull, lt, max, ne, sql } from 'drizzle-orm'
 import { isDeepStrictEqual } from 'node:util'
 
 import {
@@ -7,11 +7,13 @@ import {
   collaborationTurnAuthorizationSchema,
   MAX_REVIEW_FINDINGS,
   reviewFindingsSummarySchema,
+  selectedReviewFindingIdsSchema,
   settledReviewFindingsSchema,
   type CollaborationReviewVerdict,
   type CollaborationTask,
   type ConversationPage,
   type ReviewFindingsCurrency,
+  type ReviewFindingsRepairDispatch,
   type ReviewFindingsSummary,
   type ReviewFindingsWorkspaceState,
   type SettledReviewFinding,
@@ -22,6 +24,7 @@ import type { ConversationRepositoryHost } from './context.js'
 import {
   agentEventJournal,
   agentRuns,
+  collaborationActionReceipts,
   conversationMessages,
   projects,
   sessionWorktrees,
@@ -495,6 +498,204 @@ export function reviewFindingsSummary(
   return reviewFindingsSummarySchema.parse(row)
 }
 
+function resolveReviewRepairDispatch(
+  repo: ConversationRepositoryHost,
+  reviewTurn: { runId: string; taskId: string; taskRevision: number },
+): ReviewFindingsRepairDispatch | undefined {
+  const nextReview = repo.database
+    .select({ taskRevision: workflowTurns.taskRevision })
+    .from(workflowTurns)
+    .where(
+      and(
+        eq(workflowTurns.taskId, reviewTurn.taskId),
+        inArray(workflowTurns.stage, ['plan_review', 'code_review']),
+        gt(workflowTurns.taskRevision, reviewTurn.taskRevision),
+        eq(workflowTurns.applied, true),
+        isNotNull(workflowTurns.reportBodyId),
+      ),
+    )
+    .orderBy(
+      asc(workflowTurns.taskRevision),
+      asc(workflowTurns.createdAt),
+      asc(workflowTurns.runId),
+    )
+    .limit(1)
+    .get()
+  const nextReviewRevision = nextReview?.taskRevision
+
+  const receiptRows = repo.database
+    .select({
+      runId: workflowTurns.runId,
+      stage: workflowTurns.stage,
+      action: collaborationActionReceipts.action,
+      basisJson: collaborationActionReceipts.basisJson,
+      selectedFindingIdsJson: collaborationActionReceipts.selectedFindingIdsJson,
+      authorizationJson: workflowTurns.authorizationJson,
+    })
+    .from(collaborationActionReceipts)
+    .innerJoin(workflowTurns, eq(workflowTurns.runId, collaborationActionReceipts.boundRunId))
+    .where(
+      and(
+        eq(collaborationActionReceipts.taskId, reviewTurn.taskId),
+        inArray(collaborationActionReceipts.action, ['fix', 'retry']),
+        gt(workflowTurns.taskRevision, reviewTurn.taskRevision),
+        ...(nextReviewRevision !== undefined
+          ? [lt(workflowTurns.taskRevision, nextReviewRevision)]
+          : []),
+      ),
+    )
+    .orderBy(
+      asc(workflowTurns.taskRevision),
+      asc(workflowTurns.createdAt),
+      asc(workflowTurns.runId),
+    )
+    .limit(64)
+    .all()
+
+  let matched: { runId: string; scope: 'all' | 'subset'; selectedFindingIds?: string[] } | undefined
+  const receiptRunIds = new Set<string>()
+  for (const receipt of receiptRows) {
+    receiptRunIds.add(receipt.runId)
+    let basisReviewRunId: string | undefined
+    try {
+      const parsedBasis: unknown = JSON.parse(receipt.basisJson)
+      const basisReview: unknown =
+        parsedBasis && typeof parsedBasis === 'object' ? Reflect.get(parsedBasis, 'review') : null
+      const rawRunId: unknown =
+        basisReview && typeof basisReview === 'object'
+          ? Reflect.get(basisReview, 'runId')
+          : undefined
+      basisReviewRunId = typeof rawRunId === 'string' ? rawRunId : undefined
+    } catch {
+      basisReviewRunId = undefined
+    }
+    if (basisReviewRunId !== reviewTurn.runId) continue
+    if (receipt.action === 'retry') {
+      let retryTargetsFix = false
+      try {
+        const parsedAuth = collaborationTurnAuthorizationSchema.safeParse(
+          JSON.parse(receipt.authorizationJson),
+        )
+        retryTargetsFix = Boolean(
+          parsedAuth.success &&
+          (parsedAuth.data.repairReviewRunId === reviewTurn.runId ||
+            parsedAuth.data.targetedRepairRef ||
+            receipt.stage === 'repair'),
+        )
+      } catch {
+        retryTargetsFix = false
+      }
+      if (!retryTargetsFix) continue
+    } else if (receipt.action !== 'fix') {
+      continue
+    }
+    let selectedFindingIds: string[] | undefined
+    if (receipt.selectedFindingIdsJson) {
+      try {
+        const parsedIds = selectedReviewFindingIdsSchema.safeParse(
+          JSON.parse(receipt.selectedFindingIdsJson),
+        )
+        if (parsedIds.success) selectedFindingIds = parsedIds.data
+      } catch {
+        selectedFindingIds = undefined
+      }
+    }
+    matched = selectedFindingIds
+      ? { runId: receipt.runId, scope: 'subset', selectedFindingIds }
+      : { runId: receipt.runId, scope: 'all' }
+  }
+
+  if (!matched) {
+    // Forked sessions omit collaboration_action_receipts; read remapped turn authorizations directly.
+    const forkCandidates = repo.database
+      .select({
+        runId: workflowTurns.runId,
+        stage: workflowTurns.stage,
+        authorizationJson: workflowTurns.authorizationJson,
+        stateJson: workflowTurns.stateJson,
+      })
+      .from(workflowTurns)
+      .where(
+        and(
+          eq(workflowTurns.taskId, reviewTurn.taskId),
+          inArray(workflowTurns.stage, ['collaborate', 'repair']),
+          gt(workflowTurns.taskRevision, reviewTurn.taskRevision),
+          ...(nextReviewRevision !== undefined
+            ? [lt(workflowTurns.taskRevision, nextReviewRevision)]
+            : []),
+          sql`(${workflowTurns.stage} = 'repair' OR instr(${workflowTurns.authorizationJson}, '"repairReviewRunId"') > 0 OR instr(${workflowTurns.authorizationJson}, '"targetedRepairRef"') > 0)`,
+        ),
+      )
+      .orderBy(
+        asc(workflowTurns.taskRevision),
+        asc(workflowTurns.createdAt),
+        asc(workflowTurns.runId),
+      )
+      .limit(64)
+      .all()
+    for (const candidate of forkCandidates) {
+      if (receiptRunIds.has(candidate.runId)) continue
+      try {
+        const auth = collaborationTurnAuthorizationSchema.safeParse(
+          JSON.parse(candidate.authorizationJson),
+        )
+        const state = collaborationTaskSchema.safeParse(JSON.parse(candidate.stateJson))
+        if (!auth.success || !state.success) continue
+        const targetsReview =
+          auth.data.repairReviewRunId === reviewTurn.runId ||
+          (!auth.data.repairReviewRunId &&
+            state.data.review?.runId === reviewTurn.runId &&
+            (candidate.stage === 'repair' || Boolean(auth.data.targetedRepairRef)))
+        if (!targetsReview) continue
+        if (auth.data.selectedFindingIds?.length && auth.data.targetedRepairRef) {
+          matched = {
+            runId: candidate.runId,
+            scope: 'subset',
+            selectedFindingIds: [...auth.data.selectedFindingIds],
+          }
+        } else {
+          matched = { runId: candidate.runId, scope: 'all' }
+        }
+      } catch {
+        continue
+      }
+    }
+  }
+  if (!matched) return undefined
+  const repairRun = repo.database
+    .select({
+      id: agentRuns.id,
+      agentId: agentRuns.agentId,
+      status: agentRuns.status,
+      failureKind: agentRuns.failureKind,
+      controlDisposition: agentRuns.controlDisposition,
+    })
+    .from(agentRuns)
+    .where(eq(agentRuns.id, matched.runId))
+    .get()
+  if (!repairRun) return undefined
+  const status: ReviewFindingsRepairDispatch['status'] = [
+    'starting',
+    'running',
+    'recovering',
+  ].includes(repairRun.status)
+    ? 'running'
+    : repairRun.status === 'completed'
+      ? 'completed'
+      : repairRun.status === 'interrupted' ||
+          repairRun.failureKind === 'user_stopped' ||
+          repairRun.controlDisposition === 'abandoned'
+        ? 'stopped'
+        : 'failed'
+  return {
+    runId: repairRun.id,
+    actor: repairRun.agentId,
+    scope: matched.scope,
+    ...(matched.selectedFindingIds ? { selectedFindingIds: matched.selectedFindingIds } : {}),
+    status,
+  }
+}
+
 /**
  * Synchronous read-only T1 projection for `getConversation({ scope: 'collaboration-findings' })`.
  * Zero filesystem I/O: synthesizes `currency`, `workspaceState`, and per-file `changedAfterReview`
@@ -680,6 +881,8 @@ export function readCollaborationFindingsPage(
     }
   }
 
+  const repairDispatch = turn && isReviewTurn ? resolveReviewRepairDispatch(repo, turn) : undefined
+
   const page: Extract<ConversationPage, { scope: 'collaboration-findings' }> = {
     scope: 'collaboration-findings',
     sessionId: input.sessionId,
@@ -695,6 +898,7 @@ export function readCollaborationFindingsPage(
     truncated: row?.truncated ?? false,
     droppedCount: row?.droppedCount ?? 0,
     findings: projectedFindings,
+    ...(repairDispatch ? { repairDispatch } : {}),
   }
 
   if (utf8Encoder.encode(JSON.stringify(page)).byteLength > COLLABORATION_BYTES) {

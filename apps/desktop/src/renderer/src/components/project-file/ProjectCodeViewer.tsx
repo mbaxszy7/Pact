@@ -23,11 +23,14 @@ const DIFF_DECORATION_WIDTH = 26
 const MAX_POOLED_MODELS = 16
 const MAX_POOLED_DIFF_ENTRIES = Math.floor(MAX_POOLED_MODELS / 2)
 
-export interface CodeCommentSelection {
+export interface CodeCommentRange {
   startLine: number
   startColumn: number
   endLine: number
   endColumn: number
+}
+
+export interface CodeCommentSelection extends CodeCommentRange {
   quote: string
 }
 
@@ -54,6 +57,7 @@ interface ProjectCodeViewerProps {
   location?: FileLocation | undefined
   openRequest?: unknown
   wordWrap?: boolean | undefined
+  activeCommentRange?: CodeCommentRange | undefined
   onCreateComment?: ((selection: CodeCommentSelection) => void) | undefined
   onRenderedTargetChange?: ((mounted: RenderedViewerTarget | undefined) => void) | undefined
 }
@@ -259,6 +263,35 @@ function computeSelectionAction(
   }
 }
 
+function matchesCommentRange(
+  range: monaco.IRange,
+  activeCommentRange: CodeCommentRange | undefined,
+): boolean {
+  if (!activeCommentRange) return false
+  return (
+    range.startLineNumber === activeCommentRange.startLine &&
+    range.startColumn === activeCommentRange.startColumn &&
+    range.endLineNumber === activeCommentRange.endLine &&
+    range.endColumn === activeCommentRange.endColumn
+  )
+}
+
+function runProgrammaticSelection(
+  programmaticRef: { current: boolean },
+  armedRef: { current: boolean },
+  clearSelectionAction: () => void,
+  action: () => void,
+): void {
+  programmaticRef.current = true
+  armedRef.current = false
+  clearSelectionAction()
+  try {
+    action()
+  } finally {
+    programmaticRef.current = false
+  }
+}
+
 export function ProjectCodeViewer({
   path,
   content,
@@ -267,6 +300,7 @@ export function ProjectCodeViewer({
   location,
   openRequest,
   wordWrap = false,
+  activeCommentRange,
   onCreateComment,
   onRenderedTargetChange,
 }: ProjectCodeViewerProps): React.JSX.Element {
@@ -295,6 +329,8 @@ export function ProjectCodeViewer({
   const hadLocationRef = useRef(Boolean(location))
   const openRequestRef = useRef<unknown>(openRequest)
   const lastHandledOpenRequestRef = useRef<unknown>(undefined)
+  const programmaticSelectionRef = useRef(false)
+  const selectionActionArmedRef = useRef(false)
   const [selectionAction, setSelectionAction] = useState<CodeSelectionAction | undefined>()
   const [ready, setReady] = useState(false)
   const [loadError, setLoadError] = useState<Error | undefined>()
@@ -331,7 +367,12 @@ export function ProjectCodeViewer({
     lastHandledOpenRequestRef.current = openRequest
     hadLocationRef.current = Boolean(location)
     if (location) {
-      revealFileLocation(editor, mounted.model, location, decorationsRef)
+      runProgrammaticSelection(
+        programmaticSelectionRef,
+        selectionActionArmedRef,
+        () => setSelectionAction(undefined),
+        () => revealFileLocation(editor, mounted.model, location, decorationsRef),
+      )
     } else if (isNewOpenRequest || clearedLocation) {
       const activeKey = activeKeyRef.current
       if (activeKey) {
@@ -340,9 +381,16 @@ export function ProjectCodeViewer({
       }
       decorationsRef.current?.clear()
       decorationsRef.current = undefined
-      editor.setSelection(new monaco.Selection(1, 1, 1, 1))
-      editor.setScrollTop(0)
-      editor.setScrollLeft(0)
+      runProgrammaticSelection(
+        programmaticSelectionRef,
+        selectionActionArmedRef,
+        () => setSelectionAction(undefined),
+        () => {
+          editor.setSelection(new monaco.Selection(1, 1, 1, 1))
+          editor.setScrollTop(0)
+          editor.setScrollLeft(0)
+        },
+      )
     } else {
       revealFileLocation(editor, mounted.model, undefined, decorationsRef)
     }
@@ -424,7 +472,12 @@ export function ProjectCodeViewer({
       })
       editor = currentEditor
       editorRef.current = currentEditor
-      const updateSelectionAction = (): void => {
+      const syncSelectionAction = (allowArm: boolean): void => {
+        if (programmaticSelectionRef.current) {
+          selectionActionArmedRef.current = false
+          setSelectionAction(undefined)
+          return
+        }
         const mounted = mountedModelRef.current
         const target = targetPropsRef.current
         if (
@@ -432,16 +485,28 @@ export function ProjectCodeViewer({
           !target.onCreateComment ||
           !isCodeModelAligned(currentEditor, mounted, target)
         ) {
+          selectionActionArmedRef.current = false
           setSelectionAction(undefined)
+          return
+        }
+        const selection = currentEditor.getSelection()
+        if (!selection || selection.isEmpty()) {
+          selectionActionArmedRef.current = false
+          setSelectionAction(undefined)
+          return
+        }
+        if (allowArm) {
+          selectionActionArmedRef.current = true
+        } else if (!selectionActionArmedRef.current) {
           return
         }
         setSelectionAction(
           computeSelectionAction(host, currentEditor, mounted.model, target.targetKey),
         )
       }
-      selectionListener = currentEditor.onDidChangeCursorSelection(updateSelectionAction)
-      scrollListener = currentEditor.onDidScrollChange(updateSelectionAction)
-      layoutListener = currentEditor.onDidLayoutChange(updateSelectionAction)
+      selectionListener = currentEditor.onDidChangeCursorSelection(() => syncSelectionAction(true))
+      scrollListener = currentEditor.onDidScrollChange(() => syncSelectionAction(false))
+      layoutListener = currentEditor.onDidLayoutChange(() => syncSelectionAction(false))
       commentAction = currentEditor.addAction({
         id: 'pact.create-file-comment',
         label: 'Comment on selection',
@@ -458,6 +523,8 @@ export function ProjectCodeViewer({
             return
           const selection = currentEditor.getSelection()
           if (!selection || selection.isEmpty()) return
+          selectionActionArmedRef.current = false
+          setSelectionAction(undefined)
           emitSelectionComment(mounted.model, selection, target.onCreateComment)
         },
       })
@@ -482,6 +549,7 @@ export function ProjectCodeViewer({
     if (!editor) return undefined
     let cancelled = false
     const key = normalizedPath
+    selectionActionArmedRef.current = false
     setSelectionAction(undefined)
 
     const applyModel = (usePlaintextFallback: boolean): void => {
@@ -494,6 +562,7 @@ export function ProjectCodeViewer({
         if (prevEntry) prevEntry.viewState = editor.saveViewState()
       }
 
+      selectionActionArmedRef.current = false
       setSelectionAction(undefined)
       decorationsRef.current?.clear()
       decorationsRef.current = undefined
@@ -572,18 +641,43 @@ export function ProjectCodeViewer({
       hadLocationRef.current = Boolean(locationRef.current)
 
       if (locationRef.current) {
-        revealFileLocation(editor, entry.model, locationRef.current, decorationsRef)
+        runProgrammaticSelection(
+          programmaticSelectionRef,
+          selectionActionArmedRef,
+          () => setSelectionAction(undefined),
+          () => revealFileLocation(editor, entry.model, locationRef.current, decorationsRef),
+        )
       } else if (isExplicitUnanchoredOpen) {
         entry.viewState = null
-        editor.setSelection(new monaco.Selection(1, 1, 1, 1))
-        editor.setScrollTop(0)
-        editor.setScrollLeft(0)
+        runProgrammaticSelection(
+          programmaticSelectionRef,
+          selectionActionArmedRef,
+          () => setSelectionAction(undefined),
+          () => {
+            editor.setSelection(new monaco.Selection(1, 1, 1, 1))
+            editor.setScrollTop(0)
+            editor.setScrollLeft(0)
+          },
+        )
       } else if (entry.viewState && !contentChanged) {
-        editor.restoreViewState(entry.viewState)
+        const savedViewState = entry.viewState
+        runProgrammaticSelection(
+          programmaticSelectionRef,
+          selectionActionArmedRef,
+          () => setSelectionAction(undefined),
+          () => editor.restoreViewState(savedViewState),
+        )
       } else if (prevKey !== key || contentChanged) {
-        editor.setSelection(new monaco.Selection(1, 1, 1, 1))
-        editor.setScrollTop(0)
-        editor.setScrollLeft(0)
+        runProgrammaticSelection(
+          programmaticSelectionRef,
+          selectionActionArmedRef,
+          () => setSelectionAction(undefined),
+          () => {
+            editor.setSelection(new monaco.Selection(1, 1, 1, 1))
+            editor.setScrollTop(0)
+            editor.setScrollLeft(0)
+          },
+        )
       }
 
       onRenderedTargetChangeRef.current?.({
@@ -675,9 +769,14 @@ export function ProjectCodeViewer({
       ) : null}
       <SelectionCommentPill
         selectionAction={
-          onCreateComment && selectionAction?.targetKey === targetKey ? selectionAction : undefined
+          onCreateComment &&
+          selectionAction?.targetKey === targetKey &&
+          !matchesCommentRange(selectionAction.range, activeCommentRange)
+            ? selectionAction
+            : undefined
         }
         onCommit={(range) => {
+          selectionActionArmedRef.current = false
           const mounted = mountedModelRef.current
           const target = targetPropsRef.current
           if (

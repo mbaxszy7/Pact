@@ -377,14 +377,24 @@ export function useWorkspacePanels({
     }
     try {
       const {
+        autoComment,
+        clampLineRange,
         commentId: _commentId,
         endColumn: _endColumn,
         expectedContentHash,
+        lineEnd,
+        lineStart,
         quote: _quote,
         startColumn: _startColumn,
         ...input
       } = target
-      const result = await window.pact.readProjectFile({ sessionId, ...input })
+      const omitRangeForClamp = Boolean(autoComment || clampLineRange)
+      const result = await window.pact.readProjectFile({
+        sessionId,
+        ...input,
+        ...(!omitRangeForClamp && lineStart !== undefined ? { lineStart } : {}),
+        ...(!omitRangeForClamp && lineEnd !== undefined ? { lineEnd } : {}),
+      })
       if (requestId !== projectFileRequestRef.current) return
       if (!result.ok) {
         if (commentNavigation) {

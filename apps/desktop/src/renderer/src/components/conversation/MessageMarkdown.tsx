@@ -25,6 +25,14 @@ export interface ProjectFileTarget {
   expectedContentHash?: string
   commentId?: string
   quote?: string
+  /** Clamp unverified/drifted line targets on the live file instead of rejecting out-of-range lines. */
+  clampLineRange?: boolean
+  autoComment?: {
+    findingId: string
+    startLine: number
+    endLine: number
+    changedAfterReview?: boolean
+  }
 }
 
 interface MessageMarkdownProps {

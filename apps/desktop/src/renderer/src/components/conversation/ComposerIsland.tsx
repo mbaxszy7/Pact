@@ -60,6 +60,7 @@ import {
   agentName,
   commentSourceLabel,
   CONVERSATION_WIDTH,
+  speakerCrestClasses,
   type MentionOption,
   type MentionQuery,
 } from './conversation-view-helpers'
@@ -68,6 +69,11 @@ import { NativeInputCard } from './NativeInputCard'
 import { PermissionMenu } from './PermissionMenu'
 import { ProjectContextMenu } from './ProjectContextMenu'
 import { QueueMessageBar } from './QueueMessageBar'
+import {
+  formatReviewRepairScopeLabel,
+  formatReviewRepairSendLabel,
+  type ReviewRepairSelection,
+} from './ReviewFindingsCard'
 import { SessionWarningCard } from './SessionWarningCard'
 import { SpeedMenu } from './SpeedMenu'
 import { hasDecisionAnswers } from './useConversation'
@@ -437,6 +443,10 @@ export interface ComposerIslandProps {
     permissionId: string,
     decision: NativePermissionDecision,
   ) => Promise<boolean>
+  activeReviewDock?: ReactNode
+  reviewRepairSelection?: ReviewRepairSelection | undefined
+  onClearReviewRepairSelection?: (() => void) | undefined
+  fixSubmitting?: boolean | undefined
 }
 
 export function ComposerIsland({
@@ -564,6 +574,10 @@ export function ComposerIsland({
   onArchiveSession,
   onJumpToSession,
   worktreeDelivery,
+  activeReviewDock,
+  reviewRepairSelection,
+  onClearReviewRepairSelection,
+  fixSubmitting = false,
 }: ComposerIslandProps): React.JSX.Element {
   const [imageDropActive, setImageDropActive] = useState(false)
   const [switchingWorkspace, setSwitchingWorkspace] = useState(false)
@@ -976,6 +990,8 @@ export function ComposerIsland({
 
               {!planPanelExpanded ? commentEditorView : null}
 
+              {!planPanelExpanded ? activeReviewDock : null}
+
               {skillComposer.warning ? (
                 <div
                   id={`skill-warning-${session.id}`}
@@ -1091,6 +1107,33 @@ export function ComposerIsland({
                 aria-disabled={recoveryLocked}
               >
                 <div className="pact-composer-editing flex min-h-16 w-full flex-col gap-1.5">
+                  {!planPanelExpanded && reviewRepairSelection ? (
+                    <div
+                      className="flex w-full flex-wrap items-center gap-1.5 px-2 pt-1"
+                      aria-label="Selected review findings to repair"
+                    >
+                      <span
+                        data-pact-repair-scope-chip
+                        className={`inline-flex items-center gap-1.5 rounded-pill px-2.5 py-1 text-caption font-medium ${speakerCrestClasses(reviewRepairSelection.repairActor)}`}
+                      >
+                        <span>
+                          {formatReviewRepairScopeLabel(reviewRepairSelection)} ·{' '}
+                          {agentName(reviewRepairSelection.repairActor)}
+                        </span>
+                        {onClearReviewRepairSelection ? (
+                          <button
+                            type="button"
+                            aria-label="Clear selected review findings"
+                            disabled={disabled || fixSubmitting}
+                            onClick={onClearReviewRepairSelection}
+                            className="grid size-4 shrink-0 cursor-pointer place-items-center rounded-full hover:bg-black/10 dark:hover:bg-white/15"
+                          >
+                            <X aria-hidden="true" className="size-3" />
+                          </button>
+                        ) : null}
+                      </span>
+                    </div>
+                  ) : null}
                   {!planPanelExpanded ? commentDraftsView : null}
 
                   {returnedInput ? (
@@ -1192,11 +1235,13 @@ export function ComposerIsland({
                     placeholder={
                       isSideChat && sideChatSettingsState === 'loading'
                         ? 'Loading side chat settings…'
-                        : agentActionsEnabled
-                          ? 'What should we tackle next?'
-                          : isSideChat && effectiveMainSyncEnabled
-                            ? 'Mention @Main to send to main chat'
-                            : 'Agent actions are paused'
+                        : reviewRepairSelection && agentActionsEnabled
+                          ? `Optional note for ${agentName(reviewRepairSelection.repairActor)}, or press Send…`
+                          : agentActionsEnabled
+                            ? 'What should we tackle next?'
+                            : isSideChat && effectiveMainSyncEnabled
+                              ? 'Mention @Main to send to main chat'
+                              : 'Agent actions are paused'
                     }
                     disabled={composerDisabled || inputTakeover}
                     onKeyDown={(event) => {
@@ -1579,22 +1624,41 @@ export function ComposerIsland({
                     ) : null}
                     {showSend ? (
                       <button
-                        className="pact-pressable grid size-9 cursor-pointer place-items-center rounded-xl bg-surface-inverse text-inverse hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-40"
+                        className={`pact-pressable cursor-pointer rounded-xl bg-surface-inverse text-inverse hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-40 ${
+                          reviewRepairSelection && !isMainRoute
+                            ? 'inline-flex h-9 items-center gap-1.5 px-3 text-caption font-medium'
+                            : 'grid size-9 place-items-center'
+                        }`}
                         type="button"
-                        aria-label={isMainRoute ? 'Send to main' : 'Send message'}
-                        title={isMainRoute ? 'Send to main' : 'Send message'}
+                        aria-label={
+                          isMainRoute
+                            ? 'Send to main'
+                            : reviewRepairSelection
+                              ? `${formatReviewRepairSendLabel(reviewRepairSelection)} with ${agentName(reviewRepairSelection.repairActor)}`
+                              : 'Send message'
+                        }
+                        title={
+                          isMainRoute
+                            ? 'Send to main'
+                            : reviewRepairSelection
+                              ? `${formatReviewRepairSendLabel(reviewRepairSelection)} with ${agentName(reviewRepairSelection.repairActor)}`
+                              : 'Send message'
+                        }
                         disabled={
                           worktreeMissing ||
                           switchingWorkspace ||
                           recreatingWorktree ||
-                          (isBtwReady
-                            ? commonComposerBlocked || btwSubmitting || !onOpenBtwSideChat
-                            : isMainRoute
-                              ? mainSyncComposerBlocked || !onSyncToMain
-                              : disabled ||
-                                !hasDraft ||
-                                hasReplacement ||
-                                (responseInProgress && !queueEnabled && !hasUnfinishedTask))
+                          fixSubmitting ||
+                          (reviewRepairSelection && !isMainRoute
+                            ? disabled || hasReplacement || responseInProgress
+                            : isBtwReady
+                              ? commonComposerBlocked || btwSubmitting || !onOpenBtwSideChat
+                              : isMainRoute
+                                ? mainSyncComposerBlocked || !onSyncToMain
+                                : disabled ||
+                                  !hasDraft ||
+                                  hasReplacement ||
+                                  (responseInProgress && !queueEnabled && !hasUnfinishedTask))
                         }
                         onClick={() => void onSubmit()}
                       >
@@ -1605,6 +1669,23 @@ export function ComposerIsland({
                           >
                             <CornerUpLeft aria-hidden="true" className="size-4" strokeWidth={1.9} />
                           </span>
+                        ) : reviewRepairSelection ? (
+                          <>
+                            <span>
+                              {fixSubmitting
+                                ? 'Sending…'
+                                : formatReviewRepairSendLabel(reviewRepairSelection)}
+                            </span>
+                            {fixSubmitting ? (
+                              <LoaderCircle
+                                aria-hidden="true"
+                                className="size-3.5 animate-spin"
+                                strokeWidth={2}
+                              />
+                            ) : (
+                              <ArrowUp aria-hidden="true" className="size-3.5" strokeWidth={2.1} />
+                            )}
+                          </>
                         ) : (
                           <span
                             key="send-normal"

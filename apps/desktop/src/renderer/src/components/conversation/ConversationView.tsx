@@ -83,6 +83,7 @@ import { CurrentPlanPanel } from './CurrentPlanPanel'
 import { EditorialMessageItem } from './EditorialMessageItem'
 import { ImageGallery } from './ImageGallery'
 import { NativePermissionCard } from './NativePermissionCard'
+import { ActiveReviewDock } from './ReviewFindingsCard'
 import { NativeForkRecovery, SessionForkDialog, type SessionForkOpening } from './SessionFork'
 import { TaskReplacementConfirmation } from './TaskReplacementConfirmation'
 import { commentDraftSaveSucceeded, hasDecisionAnswers, sameDecision } from './useConversation'
@@ -90,6 +91,7 @@ import {
   useConversationPlanPreview,
   type ConversationMessageNavigation,
 } from './useConversationPlanPreview'
+import { useConversationReviewRepair } from './useConversationReviewRepair'
 import { useConversationTranscriptVirtualizer } from './useConversationTranscriptVirtualizer'
 import { useConversationWorkspaceChanges } from './useConversationWorkspaceChanges'
 import { useSkillComposer } from './useSkillComposer'
@@ -826,7 +828,6 @@ export function ConversationView({
     draftComments.length > 0 ||
     Boolean(history.draftPage?.hasMore || history.draftPage?.hasEarlier) ||
     composerImages.length > 0
-  const showSend = !showStop || hasDraft
   const workingIssues = backgroundIssues.filter((issue) => issue.phase === 'background_working')
   const waitingBackgroundIssue =
     queueEnabled &&
@@ -853,6 +854,8 @@ export function ConversationView({
     unfinishedTask &&
     (composerContentReady ||
       draftComments.length ||
+      history.draftPage?.hasMore ||
+      history.draftPage?.hasEarlier ||
       composerImages.length ||
       commentEditor?.body.trim()),
   )
@@ -1325,6 +1328,44 @@ export function ConversationView({
     refreshTaskPlan()
   }
 
+  const reviewRepair = useConversationReviewRepair({
+    session,
+    snapshot,
+    history,
+    latestRun,
+    currentPlan,
+    isSideChat,
+    planPanelExpanded,
+    responseInProgress,
+    inputTakeover,
+    disabled,
+    draftComments,
+    composerRevision,
+    defaultRecipient,
+    secondaryAgentId: activePair[1],
+    hasImages: composerImages.length > 0,
+    hasReturnedOrSavedInput: Boolean(
+      composerReturnedInputOperationId ||
+      returnedInput?.state === 'installed' ||
+      composerUserInformation,
+    ),
+    hasUnsavedCommentEditor: Boolean(commentEditor?.body.trim()),
+    getComposerDocument: () => composerRef.current?.document() ?? editorValue,
+    resetScrollForSubmit,
+    onClearComposerText: (submittedRevision) => {
+      if (onClearSubmittedDraft) onClearSubmittedDraft(submittedRevision)
+      else if (onComposerDocumentChange) onComposerDocumentChange({ text: '', skills: [] })
+      else onComposerChange('')
+    },
+    onAfterFixSubmitted: () => {
+      skillComposer.close()
+      setMentionQuery(undefined)
+    },
+    onNotice,
+    refreshTaskPlan,
+  })
+  const showSend = !showStop || hasDraft || Boolean(reviewRepair.activeReviewSelection)
+
   const submit = async (): Promise<void> => {
     if (inputTakeover) return
     const document = composerRef.current?.document() ?? editorValue
@@ -1337,6 +1378,10 @@ export function ConversationView({
       allowMainRoute: isSideChat,
       secondaryAgentId: activePair[1],
     })
+    if (!isSideChat && reviewRepair.activeReviewSelection) {
+      await reviewRepair.submitStagedReviewFix(document)
+      return
+    }
     if (!isSideChat && prefix.btw && !prefix.error) {
       if (btwSubmitting || commonComposerBlocked || !onOpenBtwSideChat) return
       if (decisionReply) {
@@ -1957,6 +2002,19 @@ export function ConversationView({
                         onViewSavedResponse={viewSavedResponse}
                         onRequestRestoreCheckpoint={onRequestRestoreCheckpoint}
                         renderWorkspaceChanges={renderWorkspaceChanges}
+                        reviewRepairSelection={reviewRepair.activeReviewSelection}
+                        onReviewRepairSelectionChange={reviewRepair.setSelectionState}
+                        draftComments={draftComments}
+                        activeDockVisible={reviewRepair.showActiveReviewDock}
+                        onFixWithDraft={
+                          !isSideChat &&
+                          reviewRepair.unresolvedReview &&
+                          reviewRepair.unresolvedReviewRepairActor
+                            ? reviewRepair.dispatchFixAllWithDraft
+                            : undefined
+                        }
+                        findingsRefreshKey={reviewRepair.findingsRefreshKey}
+                        suppressFixAction={Boolean(reviewRepair.storedReviewSelection)}
                       />
                     </li>
                   </Fragment>
@@ -2178,6 +2236,36 @@ export function ConversationView({
         onSaveSessionPermission={onSaveSessionPermission}
         onSaveSessionSpeed={onSaveSessionSpeed}
         onInputHeightDelta={handleInputHeightDelta}
+        activeReviewDock={
+          reviewRepair.showActiveReviewDock &&
+          reviewRepair.activeTaskForReview &&
+          reviewRepair.unresolvedReview &&
+          reviewRepair.unresolvedReviewRepairActor &&
+          (reviewRepair.unresolvedReview.stage === 'code_review' ||
+            reviewRepair.unresolvedReview.stage === 'plan_review') ? (
+            <ActiveReviewDock
+              sessionId={session.id}
+              reviewRunId={reviewRepair.unresolvedReview.runId}
+              taskId={reviewRepair.activeTaskForReview.id}
+              taskRevision={reviewRepair.activeTaskForReview.revision}
+              stage={reviewRepair.unresolvedReview.stage}
+              repairActor={reviewRepair.unresolvedReviewRepairActor}
+              refreshKey={reviewRepair.findingsRefreshKey}
+              selection={reviewRepair.activeReviewSelection}
+              hasComposerDraft={hasDraft}
+              disabled={disabled || responseInProgress}
+              fixing={reviewRepair.fixSubmitting}
+              draftComments={draftComments}
+              onSelectionChange={reviewRepair.setSelectionState}
+              onFixAll={() => void reviewRepair.dispatchFixAllWithDraft()}
+              onOpenProjectFile={openProjectFile}
+              commentingDisabled={recoveryLocked || inputTakeover}
+            />
+          ) : undefined
+        }
+        reviewRepairSelection={reviewRepair.activeReviewSelection}
+        onClearReviewRepairSelection={reviewRepair.clearSelection}
+        fixSubmitting={reviewRepair.fixSubmitting}
         workspaceRecoveryRequired={workspaceRecoveryRequired}
         recoveringWorkspace={recoveringWorkspace}
         onRecoverWorkspace={workspaceRecoveryRequired ? handleRecoverWorkspace : undefined}

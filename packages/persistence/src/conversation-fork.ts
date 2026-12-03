@@ -1134,6 +1134,8 @@ export function commitFork(
             'sourceChangeSetId',
             'implementationRunId',
             'originalWriteRunId',
+            'repairReviewRunId',
+            'resolvedByRunId',
           ].includes(key) &&
           typeof item === 'string'
         )

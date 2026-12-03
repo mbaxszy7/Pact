@@ -6,10 +6,12 @@ import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import {
+  activeUnresolvedReview,
   advanceAutomaticCollaboration,
   COLLABORATION_BYTES,
   collaborationActionPrompt,
   collaborationTaskSchema,
+  deriveCollaborationDecision,
   parseCollaborationReviewInput,
   TARGETED_REPAIR_DOC_BYTES,
   targetedReviewRepairDocumentSchema,
@@ -19,10 +21,12 @@ import {
 } from '@pact/contracts'
 
 import { appendAgentEvent } from './agent-event-journal.js'
+import { RunOperationConflictError } from './conversation-errors.js'
 import { NON_GIT_RECORDING_UNAVAILABLE_REASON } from './conversation-repository/collaboration-stage-queries.js'
 import { configureDecisionFixtureCredential } from './decision-fixture.test-support.js'
 import { PactDatabase } from './pact-database.js'
 import {
+  agentEventJournal,
   agentRuns,
   collaborationActionReceipts,
   conversationMessages,
@@ -2697,5 +2701,447 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
       }),
     ).toThrow(/original concrete user receipt/)
     expect(countSessionRows(lostBeforeBind.db, lostBeforeBind.sessionId)).toEqual(beforeBind)
+  })
+
+  it('resolves repairDispatch across >32 intervening Q&A turns, ignores unrelated Q&A retries, retires 0-diff Fix, and preserves Fork scope:all + remapped IDs', async () => {
+    const { repo, sessionId, reviewRunId, completeTurn } = await createReviewFixture('code_review')
+    const parsed = parseCollaborationReviewInput({
+      verdict: 'changes_requested',
+      findings: [
+        { severity: 'critical', blocking: true, title: 'Missing auth check', body: 'Guard API.' },
+        { severity: 'medium', blocking: false, title: 'Cache TTL', body: 'Bound cache.' },
+        { severity: 'low', blocking: false, title: 'Minor typo', body: 'Fix label.' },
+      ],
+    })
+    if (!parsed.ok) throw new Error('expected ok')
+    completeTurn(reviewRunId, { review: parsed.data })
+
+    // 1. Run 35 pure Q&A collaborate turns (0 code changes) -> unresolved review stays active!
+    for (let i = 0; i < 35; i++) {
+      const current = repo.collaboration(sessionId)!
+      expect(activeUnresolvedReview(current)?.runId).toBe(reviewRunId)
+      const drafts = repo.readPage({ scope: 'drafts', sessionId })
+      if (drafts.scope !== 'drafts') throw new Error('expected drafts')
+      const qaNonce = randomUUID()
+      const qaTask: CollaborationTask = {
+        ...current,
+        stage: 'collaborate',
+        actor: 'claude',
+        status: 'running',
+        runId: qaNonce,
+        revision: current.revision + 1,
+      }
+      const startedQa = repo.beginRun({
+        sessionId,
+        clientMessageId: qaNonce,
+        content: `@claude Question ${i + 1}?`,
+        expectedCommentsRevision: drafts.commentsRevision,
+        commentIds: [],
+        agentId: 'claude',
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        preserveDraftComments: true,
+        freezeDrafts: false,
+        collaboration: qaTask,
+        expectedCollaborationRevision: current.revision,
+      })
+      completeTurn(startedQa.run.id, { answer: `Answer ${i + 1}.` })
+    }
+
+    // 2. Dispatch subset Fix(['f1']) after 35 Q&A turns and complete with 0 code changes.
+    const afterQa = repo.collaboration(sessionId)!
+    expect(activeUnresolvedReview(afterQa)?.runId).toBe(reviewRunId)
+    expect(deriveCollaborationDecision(afterQa).availableActions).toContain('fix')
+    const fixNonce = randomUUID()
+    const preparedFix = repo.prepareCollaborationAction(
+      {
+        sessionId,
+        taskId: afterQa.id,
+        revision: afterQa.revision,
+        action: 'fix',
+        clientMessageId: fixNonce,
+        selectedFindingIds: ['f1'],
+      },
+      settings,
+    )
+    const fixDrafts = repo.readPage({ scope: 'drafts', sessionId })
+    if (fixDrafts.scope !== 'drafts') throw new Error('expected drafts')
+    const startedFix = repo.beginRun({
+      sessionId,
+      clientMessageId: fixNonce,
+      content: `@${preparedFix.next!.actor} ${collaborationActionPrompt(preparedFix.next!, 'fix', preparedFix.selectedFindingIds)}`,
+      expectedCommentsRevision: fixDrafts.commentsRevision,
+      commentIds: [],
+      agentId: preparedFix.next!.actor,
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      preserveDraftComments: true,
+      freezeDrafts: false,
+      collaboration: preparedFix.next!,
+      expectedCollaborationRevision: afterQa.revision,
+      collaborationActionReceiptId: preparedFix.receipt.id,
+      schedulingHandoff: preparedFix.handoff,
+    })
+    expect(repo.collaborationTurnAuthorization(startedFix.run.id)?.repairReviewRunId).toBe(
+      reviewRunId,
+    )
+    completeTurn(startedFix.run.id, { answer: 'Addressed f1 with 0 workspace diff.' })
+
+    // 0-diff Fix completion retires activeUnresolvedReview via resolvedByRunId.
+    const afterFix = repo.collaboration(sessionId)!
+    expect(afterFix.review?.resolvedByRunId).toBe(startedFix.run.id)
+    expect(activeUnresolvedReview(afterFix)).toBeUndefined()
+    expect(deriveCollaborationDecision(afterFix).availableActions).not.toContain('fix')
+
+    // Page resolves repairDispatch accurately despite 35 preceding Q&A turns.
+    const pageAfterFix = repo.readPage({
+      scope: 'collaboration-findings',
+      sessionId,
+      runId: reviewRunId,
+    })
+    if (pageAfterFix.scope !== 'collaboration-findings') {
+      throw new Error('expected collaboration-findings')
+    }
+    expect(pageAfterFix.repairDispatch).toMatchObject({
+      runId: startedFix.run.id,
+      status: 'completed',
+      scope: 'subset',
+      selectedFindingIds: ['f1'],
+    })
+
+    // 3. Unrelated failed Q&A collaborate turn + Retry must NOT overwrite prior subset repairDispatch (R2-F2).
+    const failedQaNonce = randomUUID()
+    const failedQaDrafts = repo.readPage({ scope: 'drafts', sessionId })
+    if (failedQaDrafts.scope !== 'drafts') throw new Error('expected drafts')
+    const startedFailedQa = repo.beginRun({
+      sessionId,
+      clientMessageId: failedQaNonce,
+      content: '@claude Follow-up question that gets interrupted?',
+      expectedCommentsRevision: failedQaDrafts.commentsRevision,
+      commentIds: [],
+      agentId: 'claude',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      preserveDraftComments: true,
+      freezeDrafts: false,
+      collaboration: {
+        ...afterFix,
+        stage: 'collaborate',
+        actor: 'claude',
+        status: 'running',
+        runId: failedQaNonce,
+        revision: afterFix.revision + 1,
+      },
+      expectedCollaborationRevision: afterFix.revision,
+    })
+    completeTurn(startedFailedQa.run.id, { outcome: 'interrupted' })
+
+    const failedQaTask = repo.collaboration(sessionId)!
+    expect(failedQaTask.status).toBe('failed')
+    const retryQaNonce = randomUUID()
+    const preparedQaRetry = repo.prepareCollaborationAction(
+      {
+        sessionId,
+        taskId: failedQaTask.id,
+        revision: failedQaTask.revision,
+        action: 'retry',
+        clientMessageId: retryQaNonce,
+      },
+      settings,
+    )
+    const retryQaDrafts = repo.readPage({ scope: 'drafts', sessionId })
+    if (retryQaDrafts.scope !== 'drafts') throw new Error('expected drafts')
+    const startedQaRetry = repo.beginRun({
+      sessionId,
+      clientMessageId: retryQaNonce,
+      content: `@${preparedQaRetry.next!.actor} ${collaborationActionPrompt(preparedQaRetry.next!, 'retry')}`,
+      expectedCommentsRevision: retryQaDrafts.commentsRevision,
+      commentIds: [],
+      agentId: preparedQaRetry.next!.actor,
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      preserveDraftComments: true,
+      freezeDrafts: false,
+      collaboration: preparedQaRetry.next!,
+      expectedCollaborationRevision: failedQaTask.revision,
+      collaborationActionReceiptId: preparedQaRetry.receipt.id,
+      schedulingHandoff: preparedQaRetry.handoff,
+    })
+    expect(
+      repo.collaborationTurnAuthorization(startedQaRetry.run.id)?.repairReviewRunId,
+    ).toBeUndefined()
+    completeTurn(startedQaRetry.run.id, { answer: 'Retried pure Q&A answer.' })
+
+    const pageAfterQaRetry = repo.readPage({
+      scope: 'collaboration-findings',
+      sessionId,
+      runId: reviewRunId,
+    })
+    if (pageAfterQaRetry.scope !== 'collaboration-findings') {
+      throw new Error('expected collaboration-findings')
+    }
+    expect(pageAfterQaRetry.repairDispatch).toMatchObject({
+      runId: startedFix.run.id,
+      status: 'completed',
+      scope: 'subset',
+      selectedFindingIds: ['f1'],
+    })
+
+    // 4. Separate session: stopped subset Fix(['f1']) -> completed Fix all -> Fork preserves scope:'all' + remapped IDs.
+    const forkFx = await createReviewFixture('code_review')
+    forkFx.completeTurn(forkFx.reviewRunId, { review: parsed.data })
+    const reviewedForFork = forkFx.repo.collaboration(forkFx.sessionId)!
+    const subNonce = randomUUID()
+    const prepSub = forkFx.repo.prepareCollaborationAction(
+      {
+        sessionId: forkFx.sessionId,
+        taskId: reviewedForFork.id,
+        revision: reviewedForFork.revision,
+        action: 'fix',
+        clientMessageId: subNonce,
+        selectedFindingIds: ['f1'],
+      },
+      settings,
+    )
+    const subDrafts = forkFx.repo.readPage({ scope: 'drafts', sessionId: forkFx.sessionId })
+    if (subDrafts.scope !== 'drafts') throw new Error('expected drafts')
+    const startedSub = forkFx.repo.beginRun({
+      sessionId: forkFx.sessionId,
+      clientMessageId: subNonce,
+      content: `@${prepSub.next!.actor} ${collaborationActionPrompt(prepSub.next!, 'fix', prepSub.selectedFindingIds)}`,
+      expectedCommentsRevision: subDrafts.commentsRevision,
+      commentIds: [],
+      agentId: prepSub.next!.actor,
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      preserveDraftComments: true,
+      freezeDrafts: false,
+      collaboration: prepSub.next!,
+      expectedCollaborationRevision: reviewedForFork.revision,
+      collaborationActionReceiptId: prepSub.receipt.id,
+      schedulingHandoff: prepSub.handoff,
+    })
+    forkFx.completeTurn(startedSub.run.id, { outcome: 'interrupted' })
+
+    // A quick pure Q&A turn clears the failed state without resolving the review, allowing Fix all.
+    const failedSubTask = forkFx.repo.collaboration(forkFx.sessionId)!
+    const clearFailNonce = randomUUID()
+    const clearFailDrafts = forkFx.repo.readPage({ scope: 'drafts', sessionId: forkFx.sessionId })
+    if (clearFailDrafts.scope !== 'drafts') throw new Error('expected drafts')
+    const clearFailRun = forkFx.repo.beginRun({
+      sessionId: forkFx.sessionId,
+      clientMessageId: clearFailNonce,
+      content: '@claude Let us actually fix everything instead.',
+      expectedCommentsRevision: clearFailDrafts.commentsRevision,
+      commentIds: [],
+      agentId: 'claude',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      preserveDraftComments: true,
+      freezeDrafts: false,
+      collaboration: {
+        ...failedSubTask,
+        stage: 'collaborate',
+        actor: 'claude',
+        status: 'running',
+        runId: clearFailNonce,
+        revision: failedSubTask.revision + 1,
+      },
+      expectedCollaborationRevision: failedSubTask.revision,
+    })
+    forkFx.completeTurn(clearFailRun.run.id, { answer: 'Sounds good, go ahead with Fix all.' })
+
+    // Re-dispatch full Fix all over the unresolved review after stopping subset Fix.
+    const waitingForAll = forkFx.repo.collaboration(forkFx.sessionId)!
+    const allNonce = randomUUID()
+    const prepAll = forkFx.repo.prepareCollaborationAction(
+      {
+        sessionId: forkFx.sessionId,
+        taskId: waitingForAll.id,
+        revision: waitingForAll.revision,
+        action: 'fix',
+        clientMessageId: allNonce,
+      },
+      settings,
+    )
+    const allDrafts = forkFx.repo.readPage({ scope: 'drafts', sessionId: forkFx.sessionId })
+    if (allDrafts.scope !== 'drafts') throw new Error('expected drafts')
+    const startedAll = forkFx.repo.beginRun({
+      sessionId: forkFx.sessionId,
+      clientMessageId: allNonce,
+      content: `@${prepAll.next!.actor} ${collaborationActionPrompt(prepAll.next!, 'fix')}`,
+      expectedCommentsRevision: allDrafts.commentsRevision,
+      commentIds: [],
+      agentId: prepAll.next!.actor,
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      preserveDraftComments: true,
+      freezeDrafts: false,
+      collaboration: prepAll.next!,
+      expectedCollaborationRevision: waitingForAll.revision,
+      collaborationActionReceiptId: prepAll.receipt.id,
+      schedulingHandoff: prepAll.handoff,
+    })
+    forkFx.completeTurn(startedAll.run.id, { answer: 'Fixed all findings cleanly.' })
+
+    const forkMsgs = forkFx.repo.readPage({ scope: 'messages', sessionId: forkFx.sessionId })
+    if (forkMsgs.scope !== 'messages') throw new Error('expected messages')
+    const lastAssistant = forkMsgs.messages
+      .toReversed()
+      .find((entry) => entry.kind === 'complete' && entry.message.runId === startedAll.run.id)!
+    const srcSession = forkFx.db.sessionRepository.find(forkFx.sessionId)!
+    const sel = forkFx.repo.selectForkSource(
+      forkFx.sessionId,
+      lastAssistant.message.id,
+      srcSession.settings,
+      srcSession.settingsRevision,
+    )
+    const forked = forkFx.repo.commitFork(
+      randomUUID(),
+      sel,
+      {
+        claude: {
+          nativeSessionId: 'fixture-claude',
+          nativeCutId: `turn-${forkFx.reviewRunId}`,
+          nativeTurnId: `turn-${forkFx.reviewRunId}`,
+          bindingGeneration: 1,
+          throughSequence: lastAssistant.message.sequence,
+          deliveryCursor: Math.max(0, lastAssistant.message.sequence - 1),
+          prefixHash: sha256('claude-b3-fork'),
+          prefixRecords: 2,
+          prefixBytes: 100,
+        },
+        codex: {
+          nativeSessionId: 'fixture-codex',
+          nativeCutId: `turn-${startedAll.run.id}`,
+          nativeTurnId: `turn-${startedAll.run.id}`,
+          bindingGeneration: 1,
+          throughSequence: lastAssistant.message.sequence,
+          deliveryCursor: Math.max(0, lastAssistant.message.sequence - 1),
+          prefixHash: sha256('codex-b3-fork'),
+          prefixRecords: 2,
+          prefixBytes: 100,
+        },
+      },
+      [],
+    )
+    const forkedRuns = forkFx.repo.read(forked.sessionId).runs
+    const forkedReview = forkedRuns.find((r) => r.forkSourceRunId === forkFx.reviewRunId)!
+    const forkedAll = forkedRuns.find((r) => r.forkSourceRunId === startedAll.run.id)!
+    expect(forkFx.repo.collaborationTurnAuthorization(forkedAll.id)?.repairReviewRunId).toBe(
+      forkedReview.id,
+    )
+    const forkedAllTurn = forkFx.db.drizzle
+      .select({ stateJson: workflowTurns.stateJson })
+      .from(workflowTurns)
+      .where(eq(workflowTurns.runId, forkedAll.id))
+      .get()
+    expect(
+      collaborationTaskSchema.parse(JSON.parse(forkedAllTurn!.stateJson)).review?.resolvedByRunId,
+    ).toBe(forkedAll.id)
+
+    const forkedPage = forkFx.repo.readPage({
+      scope: 'collaboration-findings',
+      sessionId: forked.sessionId,
+      runId: forkedReview.id,
+    })
+    if (forkedPage.scope !== 'collaboration-findings') {
+      throw new Error('expected collaboration-findings')
+    }
+    expect(forkedPage.repairDispatch).toMatchObject({
+      runId: forkedAll.id,
+      status: 'completed',
+      scope: 'all',
+    })
+    expect(forkedPage.repairDispatch?.selectedFindingIds).toBeUndefined()
+  })
+
+  it('rejects prepareCollaborationAction(fix) with RunOperationConflictError on stale commentsRevision before any side effects', async () => {
+    const { db, repo, sessionId, reviewRunId, completeTurn } =
+      await createReviewFixture('code_review')
+    const parsed = parseCollaborationReviewInput({
+      verdict: 'changes_requested',
+      findings: [
+        { severity: 'high', blocking: true, title: 'Guard error path', body: 'Add catch.' },
+      ],
+    })
+    if (!parsed.ok) throw new Error('expected ok')
+    completeTurn(reviewRunId, { review: parsed.data })
+
+    // Bump commentsRevision by saving a real draft comment.
+    const initialDrafts = repo.readPage({ scope: 'drafts', sessionId })
+    if (initialDrafts.scope !== 'drafts') throw new Error('expected drafts')
+    const commentId = randomUUID()
+    repo.saveCommentDraft({
+      mode: 'create',
+      sessionId,
+      commentId,
+      expectedCommentsRevision: initialDrafts.commentsRevision,
+      body: 'Please verify this guard.',
+      anchor: {
+        type: 'file',
+        path: 'src/app.ts',
+        contentHash: sha256('const x = 1\n'),
+        startLine: 1,
+        startColumn: 1,
+        endLine: 1,
+        endColumn: 12,
+        quote: 'const x = 1',
+      },
+    })
+    const drafts = repo.readPage({ scope: 'drafts', sessionId })
+    if (drafts.scope !== 'drafts') throw new Error('expected drafts')
+    expect(drafts.commentsRevision).toBeGreaterThan(0)
+
+    const reviewed = repo.collaboration(sessionId)!
+    const receiptsBefore = db.drizzle
+      .select()
+      .from(collaborationActionReceipts)
+      .where(eq(collaborationActionReceipts.sessionId, sessionId))
+      .all().length
+    const journalBefore = db.drizzle
+      .select()
+      .from(agentEventJournal)
+      .where(eq(agentEventJournal.sessionId, sessionId))
+      .all().length
+
+    expect(() =>
+      repo.prepareCollaborationAction(
+        {
+          sessionId,
+          taskId: reviewed.id,
+          revision: reviewed.revision,
+          action: 'fix',
+          clientMessageId: randomUUID(),
+          selectedFindingIds: ['f1'],
+          commentIds: [commentId],
+          expectedCommentsRevision: drafts.commentsRevision - 1,
+          freezeDrafts: true,
+        },
+        settings,
+      ),
+    ).toThrow(RunOperationConflictError)
+
+    expect(
+      db.drizzle
+        .select()
+        .from(collaborationActionReceipts)
+        .where(eq(collaborationActionReceipts.sessionId, sessionId))
+        .all().length,
+    ).toBe(receiptsBefore)
+    expect(
+      db.drizzle
+        .select()
+        .from(agentEventJournal)
+        .where(eq(agentEventJournal.sessionId, sessionId))
+        .all().length,
+    ).toBe(journalBefore)
   })
 })
