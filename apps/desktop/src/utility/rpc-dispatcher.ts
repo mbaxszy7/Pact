@@ -10,6 +10,9 @@ import type { ProjectCatalog } from './project-catalog/project-catalog'
 import type { ProjectFileReader } from './project-file/project-file-reader'
 import type { ProviderUsage } from './provider-usage/provider-usage'
 import type { RuntimePreparation } from './runtime-preparation/runtime-preparation'
+import type { SearchBackfillCoordinator } from './search/search-backfill-coordinator'
+import type { WorkspaceFileSearch } from './search/workspace-file-search'
+import type { WorkspaceSearchService } from './search/workspace-search-service'
 import type { SessionWorkspace } from './session-workspace/session-workspace'
 import type { SessionWorktreeManager } from './session-worktree/session-worktree-manager'
 import type { WorktreeDeliveryService } from './session-worktree/worktree-delivery-service'
@@ -37,6 +40,9 @@ export interface UtilityRpcDispatcherContext {
   readonly sessionWorktrees: SessionWorktreeManager
   readonly worktreeDelivery: WorktreeDeliveryService
   readonly terminalManager: TerminalManager
+  readonly workspaceSearch: WorkspaceSearchService
+  readonly workspaceFileSearch?: WorkspaceFileSearch | undefined
+  readonly searchBackfill?: SearchBackfillCoordinator | undefined
   readonly shouldFailAppearanceWrites: boolean
   readonly isClosing: () => boolean
   readonly hasActiveRequests: () => boolean
@@ -204,6 +210,9 @@ export function dispatchUtilityRpcRequest(
     projectFileReader,
     sessionWorkspace,
     terminalManager,
+    workspaceSearch,
+    workspaceFileSearch,
+    searchBackfill,
   } = ctx
 
   switch (request.type) {
@@ -569,14 +578,17 @@ export function dispatchUtilityRpcRequest(
       )
       return
     case 'session.fork.request':
-      replyAsync('session.fork.response', request.requestId, () =>
-        ctx.isClosing()
-          ? Promise.resolve({
-              ok: false as const,
-              error: { code: 'RUNTIME_UNAVAILABLE' as const, message: 'Pact is shutting down.' },
-            })
-          : conversation.forkSession(request.input),
-      )
+      replyAsync('session.fork.response', request.requestId, async () => {
+        if (ctx.isClosing()) {
+          return {
+            ok: false as const,
+            error: { code: 'RUNTIME_UNAVAILABLE' as const, message: 'Pact is shutting down.' },
+          }
+        }
+        const result = await conversation.forkSession(request.input)
+        if (result.ok) searchBackfill?.trigger()
+        return result
+      })
       return
 
     // ── Conversation, Skills, Images, Inputs, Queue & Collaboration ───────
@@ -757,9 +769,11 @@ export function dispatchUtilityRpcRequest(
       )
       return
     case 'workspace-changes.undo.request':
-      replyAsync('conversation.patch.response', request.requestId, () =>
-        conversation.undoWorkspaceChanges(request.input),
-      )
+      replyAsync('conversation.patch.response', request.requestId, async () => {
+        const result = await conversation.undoWorkspaceChanges(request.input)
+        workspaceFileSearch?.invalidateAll()
+        return result
+      })
       return
     case 'session-checkpoints.list.request':
       replySync('session-checkpoints.list.response', request.requestId, () =>
@@ -772,14 +786,19 @@ export function dispatchUtilityRpcRequest(
       )
       return
     case 'session-checkpoints.restore.request':
-      replyAsync('session-checkpoints.restore.response', request.requestId, () =>
-        conversation.restoreSessionCheckpoint(request.input),
-      )
+      replyAsync('session-checkpoints.restore.response', request.requestId, async () => {
+        const result = await conversation.restoreSessionCheckpoint(request.input)
+        workspaceFileSearch?.invalidateAll()
+        return result
+      })
       return
     case 'session-checkpoints.restore-and-fork.request':
-      replyAsync('session-checkpoints.restore-and-fork.response', request.requestId, () =>
-        conversation.restoreAndForkSessionCheckpoint(request.input),
-      )
+      replyAsync('session-checkpoints.restore-and-fork.response', request.requestId, async () => {
+        const result = await conversation.restoreAndForkSessionCheckpoint(request.input)
+        workspaceFileSearch?.invalidateAll()
+        if (result.ok) searchBackfill?.trigger()
+        return result
+      })
       return
     case 'session-diff.read.request':
       replyAsync('session-diff.response', request.requestId, () =>
@@ -861,6 +880,13 @@ export function dispatchUtilityRpcRequest(
     case 'terminal.snapshot.request':
       replyAsync('terminal.snapshot.response', request.requestId, () =>
         terminalManager.readSnapshot(request.input),
+      )
+      return
+
+    // ── Workspace Search ──────────────────────────────────────────────────
+    case 'workspace-search.query.request':
+      replyAsync('workspace-search.query.response', request.requestId, () =>
+        workspaceSearch.search(request.input),
       )
       return
     default: {

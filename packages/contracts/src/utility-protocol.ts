@@ -265,6 +265,12 @@ import {
   type SchedulingActivityPage,
 } from './scheduling-settings.js'
 import {
+  workspaceSearchInputSchema,
+  workspaceSearchResultSchema,
+  type WorkspaceSearchInput,
+  type WorkspaceSearchResult,
+} from './search.js'
+import {
   projectWorktreeListInputSchema,
   projectWorktreeOverviewSchema,
   sessionWorktreeBindInputSchema,
@@ -1028,6 +1034,11 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     requestId: z.string().uuid(),
     input: terminalSnapshotInputSchema,
   }),
+  z.strictObject({
+    type: z.literal('workspace-search.query.request'),
+    requestId: z.string().uuid(),
+    input: workspaceSearchInputSchema,
+  }),
 ])
 
 export type UtilityRequest = z.infer<typeof utilityRequestSchema>
@@ -1459,6 +1470,11 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
     requestId: z.string().uuid(),
     result: rpcResultSchema(terminalSnapshotResultSchema),
   }),
+  z.strictObject({
+    type: z.literal('workspace-search.query.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(workspaceSearchResultSchema),
+  }),
 ])
 
 export type UtilityResponse = z.infer<typeof utilityResponseSchema>
@@ -1792,4 +1808,5 @@ export interface DesktopBridge {
   consumeTerminalLastExitNotice(): Promise<RpcResult<TerminalLastExitNotice | null>>
   onTerminalOutput(listener: (event: TerminalOutputEvent) => void): () => void
   onTerminalState(listener: (event: TerminalStateEvent) => void): () => void
+  searchWorkspace(input: WorkspaceSearchInput): Promise<RpcResult<WorkspaceSearchResult>>
 }

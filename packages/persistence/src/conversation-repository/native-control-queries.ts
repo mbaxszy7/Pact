@@ -36,6 +36,7 @@ import {
   sessionSettingsRevisions,
   workflowTurns,
 } from '../schema/index.js'
+import { syncMessageSearchDocTx } from '../search-index-mutations.js'
 import { preserveMessagesBeforeCutoffMutation } from '../side-chat-persistence.js'
 import { publicRunColumns, RunOperationConflictError } from './types.js'
 
@@ -593,6 +594,7 @@ export function observationUnavailable(
           ),
         )
         .run()
+      for (const item of affected) syncMessageSearchDocTx(repo.database, item.id)
     }
     if (ownsNativeControl(repo, runId))
       repo.database
@@ -690,6 +692,7 @@ export function recordOutputFailure(
         .set({ state: 'incomplete' })
         .where(eq(conversationMessages.id, current.id))
         .run()
+      syncMessageSearchDocTx(repo.database, current.id)
     }
     return repo.createPatch(run.sessionId, {
       runs: [repo.findRun(runId)!],

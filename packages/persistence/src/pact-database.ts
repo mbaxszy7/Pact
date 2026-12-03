@@ -32,6 +32,7 @@ import {
   type RuntimePreparationRepository,
 } from './runtime-preparation-repository.js'
 import { schema } from './schema/index.js'
+import { SearchRepository } from './search-repository.js'
 import { SessionRepository } from './session-repository.js'
 import { SessionWorktreeRepository } from './session-worktree-repository.js'
 import { WorkspaceChangesRepository } from './workspace-changes-repository.js'
@@ -140,6 +141,7 @@ export class PactDatabase {
   readonly conversationRepository: ConversationRepository
   readonly defaultSessionSettingsRepository: DefaultSessionSettingsRepository
   readonly projectCatalogRepository: ProjectCatalogRepository
+  readonly searchRepository: SearchRepository
   readonly sessionRepository: SessionRepository
   readonly sessionWorktreeRepository: SessionWorktreeRepository
   readonly runtimePreparationRepository: RuntimePreparationRepository
@@ -161,6 +163,7 @@ export class PactDatabase {
     this.conversationRepository.recoverAbandonedBodyInputs()
     this.defaultSessionSettingsRepository = new DefaultSessionSettingsRepository(drizzle)
     this.projectCatalogRepository = new ProjectCatalogRepository(drizzle)
+    this.searchRepository = new SearchRepository(drizzle)
     this.sessionRepository = new SessionRepository(drizzle)
     this.sessionWorktreeRepository = new SessionWorktreeRepository(drizzle)
     this.runtimePreparationRepository = new DrizzleRuntimePreparationRepository(drizzle)

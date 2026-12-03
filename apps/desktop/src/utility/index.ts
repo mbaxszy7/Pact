@@ -36,6 +36,9 @@ import { ProjectFileReader } from './project-file/project-file-reader'
 import { ProviderUsage } from './provider-usage/provider-usage'
 import { dispatchUtilityRpcRequest } from './rpc-dispatcher'
 import { RuntimePreparation } from './runtime-preparation/runtime-preparation'
+import { SearchBackfillCoordinator } from './search/search-backfill-coordinator'
+import { WorkspaceFileSearch } from './search/workspace-file-search'
+import { WorkspaceSearchService } from './search/workspace-search-service'
 import { SessionWorkspace } from './session-workspace/session-workspace'
 import {
   SessionWorktreeError,
@@ -78,6 +81,8 @@ let providerUsageOwner: ProviderUsage | undefined
 let terminalManagerOwner: TerminalManager | undefined
 let sessionWorktreesOwner: SessionWorktreeManager | undefined
 let worktreeDeliveryOwner: WorktreeDeliveryService | undefined
+let searchBackfillOwner: SearchBackfillCoordinator | undefined
+let workspaceFileSearchOwner: WorkspaceFileSearch | undefined
 let eventLoopProbe: ReturnType<typeof monitorEventLoopDelay> | undefined
 let resourceHighWater = 0
 let workerTraffic: LogicalIpcWorkerTraffic | undefined
@@ -203,10 +208,15 @@ async function bootstrap(
         terminalManagerOwner?.hasActiveTerminalsForWorktree(worktreeId) ||
         worktreeDeliveryOwner?.hasActiveWriteForWorktree(worktreeId),
       ),
-    onWorktreeStatusChanged: (rootSessionId) =>
-      conversation?.refreshSessionWorktreeMetadata(rootSessionId),
-    onSessionWorkspaceSwitched: (sessionId, previousWorktreePath) =>
-      conversation?.handleSessionWorkspaceSwitched(sessionId, previousWorktreePath),
+    onWorktreeStatusChanged: (rootSessionId) => {
+      workspaceFileSearchOwner?.invalidateAll()
+      conversation?.refreshSessionWorktreeMetadata(rootSessionId)
+    },
+    onSessionWorkspaceSwitched: (sessionId, previousWorktreePath) => {
+      if (previousWorktreePath) workspaceFileSearchOwner?.invalidateRoot(previousWorktreePath)
+      else workspaceFileSearchOwner?.invalidateAll()
+      conversation?.handleSessionWorkspaceSwitched(sessionId, previousWorktreePath)
+    },
   })
   sessionWorktreesOwner = sessionWorktrees
   await sessionWorktrees.initialize()
@@ -225,8 +235,10 @@ async function bootstrap(
         conversation?.hasActiveWorkInWorkspaceRoot(projectId, canonicalRoot) ||
         workspaceChanges?.hasActiveOrUnsettledWorkInRoot(projectId, canonicalRoot),
       ),
-    onWorktreeChanged: (rootSessionId) =>
-      conversation?.refreshSessionWorktreeMetadata(rootSessionId),
+    onWorktreeChanged: (rootSessionId) => {
+      workspaceFileSearchOwner?.invalidateAll()
+      conversation?.refreshSessionWorktreeMetadata(rootSessionId)
+    },
   })
   worktreeDeliveryOwner = worktreeDelivery
   const resolveSessionWorkspaceRoot: SessionWorkspaceRootResolver = (session, project) =>
@@ -395,6 +407,23 @@ async function bootstrap(
   const appUpdates = new AppUpdates(openedDatabase.appUpdatesRepository)
   const conversationOwner = conversation
   let closing = false
+  const workspaceFileSearch = new WorkspaceFileSearch()
+  workspaceFileSearchOwner = workspaceFileSearch
+  const workspaceSearch = new WorkspaceSearchService({
+    projects: openedDatabase.projectCatalogRepository,
+    sessions: openedDatabase.sessionRepository,
+    searchRepository: openedDatabase.searchRepository,
+    fileSearch: workspaceFileSearch,
+    resolveSessionWorkspaceRoot,
+  })
+  const searchBackfill = new SearchBackfillCoordinator({
+    searchRepository: openedDatabase.searchRepository,
+    isClosing: () => closing,
+    onBatchError: () => {
+      recordDiagnostic({ operation: 'utility', phase: 'failed', level: 'warn' })
+    },
+  })
+  searchBackfillOwner = searchBackfill
   let activeRequests = 0
   let resolveIdle: (() => void) | undefined
   let shutdown: Promise<void> | undefined
@@ -511,6 +540,8 @@ async function bootstrap(
     }
     const currentAttempt = (shutdown ??= (async () => {
       closing = true
+      searchBackfill.dispose()
+      workspaceFileSearch.dispose()
       worktreeDelivery.cancelReadOperations()
       if (!shutdownBaseDone) {
         unsubscribeScheduling()
@@ -712,6 +743,9 @@ async function bootstrap(
     sessionWorktrees,
     worktreeDelivery,
     terminalManager,
+    workspaceSearch,
+    workspaceFileSearch,
+    searchBackfill,
     shouldFailAppearanceWrites,
     isClosing: () => closing,
     hasActiveRequests: () => activeRequests > 0,
@@ -750,6 +784,8 @@ async function bootstrap(
   // Publish only after initialization and the sole request handler are ready.
   parentPort.postMessage(utilityEventSchema.parse({ type: 'runtime.ready.event' }))
   recordDiagnostic({ operation: 'utility', phase: 'ready' })
+  // Historical search backfill begins only after runtime readiness so startup deadlines stay flat.
+  searchBackfill.trigger()
 }
 
 process.on('uncaughtExceptionMonitor', (_error, origin) => {
@@ -763,6 +799,8 @@ process.on('uncaughtExceptionMonitor', (_error, origin) => {
 
 process.once('exit', () => {
   eventLoopProbe?.disable()
+  searchBackfillOwner?.dispose()
+  workspaceFileSearchOwner?.dispose()
   worktreeDeliveryOwner?.dispose()
   void sessionWorktreesOwner?.dispose().catch(() => undefined)
   void terminalManagerOwner?.dispose().catch(() => undefined)

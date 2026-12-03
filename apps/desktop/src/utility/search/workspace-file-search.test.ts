@@ -1,0 +1,208 @@
+import { execFile } from 'node:child_process'
+import { realpathSync } from 'node:fs'
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import { WORKSPACE_SEARCH_MAX_FILE_RESULTS } from '@pact/contracts'
+
+import { WorkspaceFileSearch, type WorkspaceFileListingResult } from './workspace-file-search'
+
+const execFileAsync = promisify(execFile)
+const cleanupDirs: string[] = []
+
+afterEach(async () => {
+  while (cleanupDirs.length > 0) {
+    const dir = cleanupDirs.pop()!
+    // oxlint-disable-next-line no-await-in-loop -- Clean up each temporary workspace directory.
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+async function createTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix))
+  cleanupDirs.push(dir)
+  return dir
+}
+
+describe('WorkspaceFileSearch', () => {
+  it('enumerates tracked and untracked files in a real Git repository while respecting .gitignore', async () => {
+    const repoDir = await createTempDir('pact-file-search-git-')
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: repoDir })
+    await mkdir(join(repoDir, 'src', 'search'), { recursive: true })
+    await mkdir(join(repoDir, 'ignored-dir'), { recursive: true })
+    await writeFile(join(repoDir, '.gitignore'), 'ignored-dir/\n*.secret\n', 'utf8')
+    await writeFile(join(repoDir, 'src', 'search', 'palette.ts'), 'export {}\n', 'utf8')
+    await writeFile(join(repoDir, 'src', 'search', 'palette-store.ts'), 'export {}\n', 'utf8')
+    await writeFile(join(repoDir, 'ignored-dir', 'palette-ignored.ts'), 'export {}\n', 'utf8')
+    await writeFile(join(repoDir, 'palette.secret'), 'secret\n', 'utf8')
+    await execFileAsync('git', ['add', '.gitignore', 'src/search/palette.ts'], { cwd: repoDir })
+
+    const fileSearch = new WorkspaceFileSearch()
+    try {
+      const result = await fileSearch.searchFiles({
+        projectId: '00000000-0000-4000-8000-000000000001',
+        effectiveCwd: repoDir,
+        query: 'palette',
+        signal: new AbortController().signal,
+      })
+
+      const paths = result.hits.map((hit) => hit.filePath)
+      expect(paths).toContain('src/search/palette.ts')
+      expect(paths).toContain('src/search/palette-store.ts')
+      expect(paths).not.toContain('ignored-dir/palette-ignored.ts')
+      expect(paths).not.toContain('palette.secret')
+      // Exact prefix / shorter basename ranks ahead of longer compound name
+      expect(paths[0]).toBe('src/search/palette.ts')
+    } finally {
+      fileSearch.dispose()
+    }
+  })
+
+  it('uses bounded non-symlink BFS fallback for non-Git directories and skips node_modules and symlinks', async () => {
+    const dir = await createTempDir('pact-file-search-plain-')
+    const outsideDir = await createTempDir('pact-file-search-outside-')
+    await mkdir(join(dir, 'src'), { recursive: true })
+    await mkdir(join(dir, 'node_modules', 'pkg'), { recursive: true })
+    await writeFile(join(dir, 'src', 'index.ts'), 'export {}\n', 'utf8')
+    await writeFile(join(dir, 'node_modules', 'pkg', 'index.ts'), 'export {}\n', 'utf8')
+    await writeFile(join(outsideDir, 'index-escaped.ts'), 'export {}\n', 'utf8')
+    try {
+      await symlink(outsideDir, join(dir, 'linked-outside'))
+    } catch {
+      // Symlinks may require elevated privileges on some Windows setups; safe to skip symlink creation if unsupported.
+    }
+
+    const fileSearch = new WorkspaceFileSearch()
+    try {
+      const result = await fileSearch.searchFiles({
+        projectId: '00000000-0000-4000-8000-000000000001',
+        effectiveCwd: dir,
+        query: 'index',
+        signal: new AbortController().signal,
+      })
+      expect(result.hits.map((h) => h.filePath)).toEqual(['src/index.ts'])
+    } finally {
+      fileSearch.dispose()
+    }
+  })
+
+  it('enforces single-flight deduplication, 15s TTL, LRU root eviction, invalidation, and file hit caps', async () => {
+    let clock = 1_000
+    const rootA = await createTempDir('pact-cache-a-')
+    const rootB = await createTempDir('pact-cache-b-')
+    const rootC = await createTempDir('pact-cache-c-')
+
+    const canonicalRootA = realpathSync(rootA)
+    const manyFiles = Array.from({ length: 20 }, (_, i) => `src/module-${i}.ts`)
+    let resolveDeferred: ((value: WorkspaceFileListingResult) => void) | undefined
+    const enumerateRoot = vi.fn<
+      (root: string, signal: AbortSignal) => Promise<WorkspaceFileListingResult>
+    >(async (root) => {
+      if (root === canonicalRootA && resolveDeferred === undefined) {
+        return new Promise<WorkspaceFileListingResult>((resolve) => {
+          resolveDeferred = resolve
+        })
+      }
+      return {
+        paths: manyFiles,
+        bytes: manyFiles.join('\0').length,
+        truncated: false,
+      }
+    })
+
+    const fileSearch = new WorkspaceFileSearch({
+      now: () => clock,
+      ttlMs: 15_000,
+      maxRoots: 2,
+      enumerateRoot,
+    })
+
+    try {
+      // Two concurrent queries on rootA trigger enumerateRoot only ONCE (single-flight)
+      const req1 = fileSearch.searchFiles({
+        projectId: '00000000-0000-4000-8000-000000000001',
+        effectiveCwd: rootA,
+        query: 'module',
+        signal: new AbortController().signal,
+      })
+      const req2 = fileSearch.searchFiles({
+        projectId: '00000000-0000-4000-8000-000000000001',
+        effectiveCwd: rootA,
+        query: 'module',
+        signal: new AbortController().signal,
+      })
+      expect(enumerateRoot).toHaveBeenCalledTimes(1)
+      resolveDeferred!({
+        paths: manyFiles,
+        bytes: manyFiles.join('\0').length,
+        truncated: false,
+      })
+      const [res1, res2] = await Promise.all([req1, req2])
+      expect(res1.hits).toHaveLength(WORKSPACE_SEARCH_MAX_FILE_RESULTS)
+      expect(res1.truncated).toBe(true)
+      expect(res2.hits).toHaveLength(WORKSPACE_SEARCH_MAX_FILE_RESULTS)
+
+      // Within TTL: served from cache (still 1 call)
+      clock += 5_000
+      await fileSearch.searchFiles({
+        projectId: '00000000-0000-4000-8000-000000000001',
+        effectiveCwd: rootA,
+        query: 'module-1',
+        signal: new AbortController().signal,
+      })
+      expect(enumerateRoot).toHaveBeenCalledTimes(1)
+
+      // Invalidate rootA forces reload
+      fileSearch.invalidateRoot(rootA)
+      await fileSearch.searchFiles({
+        projectId: '00000000-0000-4000-8000-000000000001',
+        effectiveCwd: rootA,
+        query: 'module-1',
+        signal: new AbortController().signal,
+      })
+      expect(enumerateRoot).toHaveBeenCalledTimes(2)
+
+      // Fill rootB and rootC (maxRoots=2 evicts LRU rootA)
+      clock += 100
+      await fileSearch.searchFiles({
+        projectId: '00000000-0000-4000-8000-000000000001',
+        effectiveCwd: rootB,
+        query: 'module-1',
+        signal: new AbortController().signal,
+      })
+      clock += 100
+      await fileSearch.searchFiles({
+        projectId: '00000000-0000-4000-8000-000000000001',
+        effectiveCwd: rootC,
+        query: 'module-1',
+        signal: new AbortController().signal,
+      })
+      expect(enumerateRoot).toHaveBeenCalledTimes(4)
+
+      // rootA was evicted, so querying it re-enumerates
+      clock += 100
+      await fileSearch.searchFiles({
+        projectId: '00000000-0000-4000-8000-000000000001',
+        effectiveCwd: rootA,
+        query: 'module-1',
+        signal: new AbortController().signal,
+      })
+      expect(enumerateRoot).toHaveBeenCalledTimes(5)
+
+      // After TTL expiry, rootA reloads
+      clock += 20_000
+      await fileSearch.searchFiles({
+        projectId: '00000000-0000-4000-8000-000000000001',
+        effectiveCwd: rootA,
+        query: 'module-1',
+        signal: new AbortController().signal,
+      })
+      expect(enumerateRoot).toHaveBeenCalledTimes(6)
+    } finally {
+      fileSearch.dispose()
+    }
+  })
+})

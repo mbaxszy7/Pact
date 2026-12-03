@@ -181,6 +181,8 @@ import {
   type WorkspaceChangesPage,
   type WorkspaceChangesReadInput,
   type WorkspaceChangesUndoInput,
+  type WorkspaceSearchInput,
+  type WorkspaceSearchResult,
   type WorktreeCommitInput,
   type WorktreeCommitResult,
   type WorktreeDeliveryInspectInput,
@@ -497,6 +499,7 @@ export interface UtilityProcessClient {
       unconfirmedTerminals?: number | undefined
     }>
   >
+  searchWorkspace(input: WorkspaceSearchInput): Promise<RpcResult<WorkspaceSearchResult>>
   settlement(): Promise<void>
 }
 
@@ -1710,6 +1713,14 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
   }
   trackedOpenTerminalCount(): number {
     return this.terminalMirror.trackedOpenTerminalCount()
+  }
+  searchWorkspace(input: WorkspaceSearchInput): Promise<RpcResult<WorkspaceSearchResult>> {
+    return this.transport.callResult(
+      { type: 'workspace-search.query.request', input },
+      'workspace-search.query.response',
+      WORKSPACE_IPC_READ_TIMEOUT_MS,
+      'Unexpected workspace search response.',
+    )
   }
 
   // ── Private Helpers ─────────────────────────────────────────────────────

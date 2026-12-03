@@ -66,6 +66,7 @@ import {
   sessions,
   type nativeForkIntents,
 } from '../schema/index.js'
+import { deleteCommentSearchDocTx, syncCommentSearchDocTx } from '../search-index-mutations.js'
 import {
   buildCutoffInlineTail as buildSideChatCutoffInlineTail,
   captureCutoffInTransaction,
@@ -1687,6 +1688,7 @@ export function saveCommentDraft(
         .run()
     }
     revision = session.commentsRevision + 1
+    syncCommentSearchDocTx(repo.database, savedId)
     repo.database
       .update(sessions)
       .set({ commentsRevision: revision, updatedAt: now })
@@ -1741,6 +1743,7 @@ export function removeCommentDraft(
     if (!draft || draft.sentWithMessageId || draft.pendingReceiptId)
       throw new Error('Only an unsent Comment draft can be removed.')
     transaction.delete(anchoredComments).where(eq(anchoredComments.id, input.commentId)).run()
+    deleteCommentSearchDocTx(transaction, input.commentId)
     transaction
       .update(sessions)
       .set({ commentsRevision: session.commentsRevision + 1, updatedAt: now })

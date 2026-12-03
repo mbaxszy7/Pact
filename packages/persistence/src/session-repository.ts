@@ -100,6 +100,11 @@ import {
   sessionGroups,
   sessionGroupMembers,
 } from './schema/index.js'
+import {
+  syncSessionArchiveFlagTx,
+  syncSessionSearchDocTx,
+  syncWorktreeSearchDocTx,
+} from './search-index-mutations.js'
 import { isRetiredAgentRecoverySettled } from './session-issues.js'
 import {
   deriveSessionActivity,
@@ -1273,6 +1278,8 @@ export class SessionRepository {
           updatedAt: record.createdAt,
         })
         .run()
+      syncSessionSearchDocTx(transaction, record.id)
+      if (worktree) syncWorktreeSearchDocTx(transaction, worktree.worktreeId)
       transaction
         .insert(sessionSettingsRevisions)
         .values(
@@ -1701,6 +1708,7 @@ export class SessionRepository {
         .where(and(eq(sessions.id, sessionId), ne(sessions.status, 'archived')))
         .run()
       if (result.changes === 0) throw new Error('Session does not exist.')
+      syncSessionSearchDocTx(transaction, sessionId)
       transaction
         .update(sessionCatalogRevisions)
         .set({ revision: sql`${sessionCatalogRevisions.revision} + 1` })
@@ -1799,7 +1807,13 @@ export class SessionRepository {
             .run()
         }
       }
-      for (const row of updated) updateSessionNativeMetadata(transaction, row.id)
+      for (const row of updated) {
+        updateSessionNativeMetadata(transaction, row.id)
+        syncSessionArchiveFlagTx(transaction, row.id, true)
+      }
+      if (!target.parentSessionId && target.worktreeId) {
+        syncWorktreeSearchDocTx(transaction, target.worktreeId)
+      }
       transaction
         .update(sessionCatalogRevisions)
         .set({ revision: sql`${sessionCatalogRevisions.revision} + 1` })
@@ -1898,7 +1912,13 @@ export class SessionRepository {
         .returning({ id: sessions.id })
         .all()
       if (restored.length === 0) return
-      for (const row of restored) updateSessionNativeMetadata(transaction, row.id)
+      for (const row of restored) {
+        updateSessionNativeMetadata(transaction, row.id)
+        syncSessionArchiveFlagTx(transaction, row.id, false)
+      }
+      if (!target.parentSessionId && target.worktreeId) {
+        syncWorktreeSearchDocTx(transaction, target.worktreeId)
+      }
       transaction
         .update(sessionCatalogRevisions)
         .set({ revision: sql`${sessionCatalogRevisions.revision} + 1` })

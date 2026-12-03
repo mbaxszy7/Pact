@@ -88,3 +88,24 @@ export {
   type RuntimeAgentId,
   type RuntimePreparationRepository,
 } from './runtime-preparation-repository.js'
+export {
+  buildFts5MatchExpression,
+  buildSearchSnippet,
+  isShortTrigramQuery,
+  SEARCH_BACKFILL_DEFAULT_MAX_BYTES,
+  SEARCH_BACKFILL_DEFAULT_MAX_ROWS,
+  SEARCH_BACKFILL_SOURCES,
+  SearchRepository,
+  tokenizeSearchQuery,
+  trimHitsToWireBudget,
+  type SearchBackfillBatchResult,
+  type SearchBackfillSourceKind,
+  type SearchDbQueryInput,
+  type SearchDbQueryResult,
+} from './search-repository.js'
+export {
+  extractCommentSearchFields,
+  extractPlanTitle,
+  extractReviewFindingsSearchFields,
+  truncateUtf8Bytes,
+} from './search-index-mutations.js'

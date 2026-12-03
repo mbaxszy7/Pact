@@ -156,6 +156,7 @@ export const IPC_CHANNELS = {
   terminalPortRevoked: 'pact:terminal:port-revoked',
   terminalOutput: 'pact:terminal:output',
   terminalState: 'pact:terminal:state',
+  workspaceSearch: 'pact:workspace-search:query',
 } as const
 
 export const appErrorSchema = z.object({

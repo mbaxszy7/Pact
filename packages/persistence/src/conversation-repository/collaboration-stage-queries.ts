@@ -37,6 +37,7 @@ import {
   workflowReviewFindings,
   workflowTurns,
 } from '../schema/index.js'
+import { syncReviewFindingsSearchDocTx } from '../search-index-mutations.js'
 import { assertSessionAvailable } from '../workspace-archive-repository.js'
 import {
   resolveCheckpointBusinessRunId,
@@ -964,6 +965,7 @@ export function finishCollaboration(
           })
           .onConflictDoNothing()
           .run()
+        syncReviewFindingsSearchDocTx(repo.database, runId)
       }
     } else if (auth.stage === 'collaborate') {
       const isBoundCodeFix =

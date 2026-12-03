@@ -145,6 +145,7 @@ export const diagnosticRequestTypeSchema = z.enum([
   'terminal.resize.request',
   'terminal.close.request',
   'terminal.snapshot.request',
+  'workspace-search.query.request',
 ])
 export const diagnosticNativeMethodSchema = z.enum([
   'initialize',

@@ -80,6 +80,7 @@ import {
   workspaceChangeSets,
   workspaceFileChanges,
 } from './schema/index.js'
+import { markBackfillPendingForForkTx } from './search-index-mutations.js'
 import { assertSessionAvailable } from './workspace-archive-repository.js'
 
 const MAX_ENTITIES = 10_000
@@ -1700,6 +1701,7 @@ export function commitFork(
         createdAt: now,
       })
       .run()
+    markBackfillPendingForForkTx(database, now)
     for (const agentId of forkPair)
       database
         .insert(nativeForkIntents)

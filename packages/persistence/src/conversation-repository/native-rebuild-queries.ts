@@ -59,6 +59,7 @@ import {
   nativeRebuildOperations,
   sessions,
 } from '../schema/index.js'
+import { deleteMessageSearchDocTx, syncMessageSearchDocTx } from '../search-index-mutations.js'
 import { isRetiredAgentRecoverySettled } from '../session-issues.js'
 import { SessionRepository } from '../session-repository.js'
 import {
@@ -919,6 +920,7 @@ export function discardReturnedInput(
       .set({ isVisible: false })
       .where(eq(conversationMessages.id, record.messageId))
       .run()
+    deleteMessageSearchDocTx(repo.database, record.messageId)
     nativeFact(repo, record.runId, 'native.input_dismissed', {
       operationId,
       messageId: record.messageId,
@@ -1268,6 +1270,7 @@ export function completeNativeRebuild(
             .set({ isVisible: false })
             .where(eq(conversationMessages.id, returned.messageId))
             .run()
+          deleteMessageSearchDocTx(repo.database, returned.messageId)
           nativeFact(repo, returned.runId, 'native.input_return_prepared', {
             operationId: id,
             messageId: returned.messageId,
@@ -1294,6 +1297,7 @@ export function completeNativeRebuild(
         updatedAt: now,
       })
       .run()
+    syncMessageSearchDocTx(repo.database, dividerId)
 
     appendAgentEvent(repo.database, {
       sessionId: row.sessionId,
