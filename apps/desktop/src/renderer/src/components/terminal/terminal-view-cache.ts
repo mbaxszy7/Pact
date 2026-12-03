@@ -509,7 +509,7 @@ async function applySnapshotPages(
       if (!ok) return 'aborted'
     }
     if (nextOffset === null || guard >= 256) {
-      view.appliedSeq = Math.max(view.appliedSeq, latestSummary.seq)
+      view.appliedSeq = pinnedVersion
       view.summary = latestSummary
       return 'ok'
     }
@@ -532,7 +532,11 @@ async function applySnapshotPages(
   return applyRemaining(firstPage.nextOffset, firstPage.text, 0)
 }
 
-function startSubscribedSync(view: CachedTerminalView, forceSubscribe = false): Promise<void> {
+function startSubscribedSync(
+  view: CachedTerminalView,
+  forceSubscribe = false,
+  forceFullSnapshot = false,
+): Promise<void> {
   if (view.syncingPromise) return view.syncingPromise
 
   const mySyncEpoch = ++view.syncEpoch
@@ -567,7 +571,7 @@ function startSubscribedSync(view: CachedTerminalView, forceSubscribe = false): 
       }
       const snapRes = await window.pact.readTerminalSnapshot({
         terminalId: view.terminalId,
-        fromSeq: view.appliedSeq,
+        ...(forceFullSnapshot && retryCount === 0 ? {} : { fromSeq: view.appliedSeq }),
       })
       if (view.syncEpoch !== mySyncEpoch || !view.attached || !views.has(view.terminalId)) {
         return false
@@ -850,6 +854,49 @@ export function detachTerminalView(terminalId: string): void {
   }
 }
 
+function resetViewSubscriptionCursor(
+  view: CachedTerminalView,
+  options: { unsubscribeOld: boolean; resetAppliedSeq: boolean },
+): void {
+  if (view.ackTimer !== undefined) {
+    clearTimeout(view.ackTimer)
+    view.ackTimer = undefined
+  }
+  view.pendingAckBytes = 0
+  view.pendingAckSeq = 0
+  if (options.resetAppliedSeq) {
+    view.appliedSeq = 0
+    view.term.reset()
+    resetXtermSelectionRenderModel(view)
+  }
+  view.bufferedLiveEvents = []
+  view.inputReady = false
+  view.syncEpoch += 1
+  view.syncingPromise = undefined
+  const oldSubId = view.subscriptionId
+  view.subscriptionId = undefined
+  if (options.unsubscribeOld && oldSubId) {
+    void window.pact.unsubscribeTerminal({ subscriptionId: oldSubId }).catch(() => undefined)
+  }
+}
+
+export function resyncCachedTerminalView(terminalId: string, revokedSubscriptionId?: string): void {
+  const view = views.get(terminalId)
+  if (!view) return
+  if (
+    revokedSubscriptionId &&
+    view.subscriptionId &&
+    view.subscriptionId !== revokedSubscriptionId
+  ) {
+    return
+  }
+  // Same worker generation: retain appliedSeq so delta catch-up never duplicates displayed lines.
+  resetViewSubscriptionCursor(view, { unsubscribeOld: false, resetAppliedSeq: false })
+  if (view.attached) {
+    void startSubscribedSync(view, true, false)
+  }
+}
+
 export function updateCachedTerminalSummary(summary: TerminalSummary): void {
   const desired = desiredAttachments.get(summary.id)
   if (desired) {
@@ -858,7 +905,16 @@ export function updateCachedTerminalSummary(summary: TerminalSummary): void {
   const view = views.get(summary.id)
   if (view) {
     const prevState = view.summary.state
+    const prevInputEpoch = view.summary.inputEpoch
     view.summary = summary
+    if (summary.inputEpoch !== prevInputEpoch) {
+      // New worker generation: reset screen/cursor and force full snapshot before incremental deltas.
+      resetViewSubscriptionCursor(view, { unsubscribeOld: true, resetAppliedSeq: true })
+      if (view.attached) {
+        void startSubscribedSync(view, true, true)
+      }
+      return
+    }
     if (
       view.attached &&
       summary.state === 'running' &&

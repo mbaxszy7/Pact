@@ -10,6 +10,8 @@ import {
   type TerminalInputModes,
 } from '@pact/contracts/terminal'
 
+import { clampUtf16BoundaryLeft, measureJsonBytes, splitUtf16ByBudgets } from './chunk-budget'
+
 const MAX_SCROLLBACK_LINES = 2000
 const MAX_SERIALIZED_SCROLLBACK_BYTES = 4 * 1024 * 1024
 const MAX_INSTANCE_RESIDENT_BYTES = 12 * 1024 * 1024
@@ -137,71 +139,6 @@ const instances = new Map<string, WorkerTerminalInstance>()
 
 function postWorkerMessage(message: TerminalWorkerMessage): void {
   parentPort?.postMessage(message)
-}
-
-function clampUtf16BoundaryLeft(text: string, index: number): number {
-  if (index <= 0 || index >= text.length) return Math.max(0, Math.min(text.length, index))
-  const prev = text.charCodeAt(index - 1)
-  const curr = text.charCodeAt(index)
-  if (prev >= 0xd800 && prev <= 0xdbff && curr >= 0xdc00 && curr <= 0xdfff) {
-    return index - 1
-  }
-  return index
-}
-
-function measureJsonBytes(sample: unknown): number {
-  return Buffer.byteLength(JSON.stringify(sample), 'utf8')
-}
-
-function splitUtf16ByBudgets(
-  text: string,
-  startOffset: number,
-  buildEnvelope: (slice: string) => unknown,
-  maxJsonBytes: number,
-  maxRawUtf8Bytes?: number,
-): { slice: string; nextOffset: number } {
-  if (startOffset >= text.length) {
-    return { slice: '', nextOffset: text.length }
-  }
-  const remaining = text.slice(startOffset)
-  const fits = (candidate: string): boolean =>
-    (maxRawUtf8Bytes === undefined || Buffer.byteLength(candidate, 'utf8') <= maxRawUtf8Bytes) &&
-    measureJsonBytes(buildEnvelope(candidate)) <= maxJsonBytes
-
-  if (fits(remaining)) {
-    return { slice: remaining, nextOffset: text.length }
-  }
-
-  let lo = 1
-  let hi = remaining.length
-  let best = 0
-  while (lo <= hi) {
-    const rawMid = Math.floor((lo + hi) / 2)
-    const leftAligned = clampUtf16BoundaryLeft(remaining, rawMid)
-    let probeLen: number
-    if (leftAligned >= lo) {
-      probeLen = leftAligned
-    } else if (rawMid + 1 <= hi) {
-      probeLen = rawMid + 1
-    } else {
-      break
-    }
-    const candidate = remaining.slice(0, probeLen)
-    if (fits(candidate)) {
-      best = probeLen
-      lo = probeLen + 1
-    } else {
-      hi = probeLen - 1
-    }
-  }
-  if (best < 1) {
-    const first = remaining.charCodeAt(0)
-    best = first >= 0xd800 && first <= 0xdbff && remaining.length > 1 ? 2 : 1
-  }
-  return {
-    slice: remaining.slice(0, best),
-    nextOffset: startOffset + best,
-  }
 }
 
 function currentInputModes(instance: WorkerTerminalInstance): TerminalInputModes {
@@ -480,17 +417,18 @@ function handleFeed(req: Extract<TerminalWorkerRequest, { type: 'feed' }>): Prom
           let budgetOk = true
           while (offset < req.data.length) {
             const previousSeq = instance.seq
-            const { slice, nextOffset } = splitUtf16ByBudgets(
+            const envelopeOverheadBytes = measureJsonBytes({
+              terminalId: instance.terminalId,
+              projectId: instance.projectId,
+              seq: previousSeq + 1,
+              previousSeq,
+              utf8Bytes: MAX_TERMINAL_OUTPUT_CHUNK_BYTES,
+              data: '',
+            })
+            const { slice, nextOffset, utf8Bytes } = splitUtf16ByBudgets(
               req.data,
               offset,
-              (candidate) => ({
-                terminalId: instance.terminalId,
-                projectId: instance.projectId,
-                seq: previousSeq + 1,
-                previousSeq,
-                utf8Bytes: Buffer.byteLength(candidate, 'utf8'),
-                data: candidate,
-              }),
+              envelopeOverheadBytes,
               MAX_JSON_EVENT_PAYLOAD_BYTES,
               MAX_TERMINAL_OUTPUT_CHUNK_BYTES,
             )
@@ -498,7 +436,6 @@ function handleFeed(req: Extract<TerminalWorkerRequest, { type: 'feed' }>): Prom
             if (!slice.length) break
             const nextSeq = previousSeq + 1
             instance.seq = nextSeq
-            const utf8Bytes = Buffer.byteLength(slice, 'utf8')
             instance.deltaRing.push({ seq: nextSeq, previousSeq, data: slice, utf8Bytes })
             instance.ringUtf8Bytes += utf8Bytes
             if (!enforceGlobalMemoryBounds(instance)) {
@@ -616,20 +553,21 @@ function handleSnapshot(
       snap.text,
       Math.min(req.offset ?? 0, snap.text.length),
     )
+    const snapshotEnvelopeOverheadBytes = measureJsonBytes({
+      kind: 'snapshot',
+      snapshotVersion: snap.version,
+      cols: snap.cols,
+      rows: snap.rows,
+      offset: startOffset,
+      totalBytes: snap.totalBytes,
+      text: '',
+      nextOffset: Math.max(snap.text.length, 9999),
+      inputModes: snap.inputModes,
+    })
     const { slice, nextOffset } = splitUtf16ByBudgets(
       snap.text,
       startOffset,
-      (candidate) => ({
-        kind: 'snapshot',
-        snapshotVersion: snap.version,
-        cols: snap.cols,
-        rows: snap.rows,
-        offset: startOffset,
-        totalBytes: snap.totalBytes,
-        text: candidate,
-        nextOffset: null,
-        inputModes: snap.inputModes,
-      }),
+      snapshotEnvelopeOverheadBytes,
       MAX_JSON_EVENT_PAYLOAD_BYTES,
     )
     const hasMore = nextOffset < snap.text.length

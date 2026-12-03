@@ -333,6 +333,7 @@ export function logicalIpcTrafficSnapshot(
     ['utility-terminal-worker', 'utility-terminal'],
     ['main-diagnostic-log-worker', 'main-diagnostic-log'],
     ['renderer-monaco-workers', 'renderer-monaco'],
+    ['utility-renderer-terminal-port', 'renderer-terminal-port'],
   ]
   for (const [hop, owner] of coverage)
     if (

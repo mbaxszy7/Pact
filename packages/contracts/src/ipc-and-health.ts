@@ -152,6 +152,8 @@ export const IPC_CHANNELS = {
   terminalClose: 'pact:terminal:close',
   terminalReadSnapshot: 'pact:terminal:read-snapshot',
   terminalLastExitNotice: 'pact:terminal:last-exit-notice',
+  terminalPortGrant: 'pact:terminal:port-grant',
+  terminalPortRevoked: 'pact:terminal:port-revoked',
   terminalOutput: 'pact:terminal:output',
   terminalState: 'pact:terminal:state',
 } as const
@@ -237,6 +239,7 @@ export const IPC_TRAFFIC_OWNER_CATEGORIES = {
     'diagnostic-log-main.reply',
   ],
   'renderer-monaco': ['renderer-monaco.request', 'monaco-renderer.reply'],
+  'renderer-terminal-port': ['utility-renderer.terminal-output', 'renderer-utility.terminal-ack'],
 } as const
 export const ipcTrafficOwnerSchema = z.enum([
   'renderer-bridge',
@@ -249,6 +252,7 @@ export const ipcTrafficOwnerSchema = z.enum([
   'utility-terminal',
   'main-diagnostic-log',
   'renderer-monaco',
+  'renderer-terminal-port',
 ])
 export const ipcTrafficCategorySchema = z.enum([
   'renderer-main.invoke',
@@ -278,6 +282,8 @@ export const ipcTrafficCategorySchema = z.enum([
   'diagnostic-log-main.reply',
   'renderer-monaco.request',
   'monaco-renderer.reply',
+  'utility-renderer.terminal-output',
+  'renderer-utility.terminal-ack',
 ])
 export type IpcTrafficCategory = z.infer<typeof ipcTrafficCategorySchema>
 export const ipcTrafficIssueSchema = z.enum([
@@ -352,6 +358,7 @@ export const ipcTrafficUncoveredSchema = z.enum([
   'utility-terminal-worker',
   'main-diagnostic-log-worker',
   'renderer-monaco-workers',
+  'utility-renderer-terminal-port',
 ])
 const ipcTrafficCountsSchema = z
   .strictObject({
@@ -416,8 +423,8 @@ export const ipcTrafficSchema = z
     schemaVersion: z.literal(1),
     unit: z.literal(IPC_TRAFFIC_UNIT),
     complete: z.boolean(),
-    owners: z.array(ipcTrafficOwnerSnapshotSchema).max(10),
-    uncovered: z.array(ipcTrafficUncoveredSchema).max(10),
+    owners: z.array(ipcTrafficOwnerSnapshotSchema).max(11),
+    uncovered: z.array(ipcTrafficUncoveredSchema).max(11),
   })
   .refine(
     (value) =>
@@ -435,7 +442,7 @@ export const ipcTrafficSchema = z
         ),
       ) &&
       (!value.complete ||
-        (value.owners.length === 10 &&
+        (value.owners.length === 11 &&
           value.uncovered.length === 0 &&
           value.owners.every((owner) => owner.complete))),
   )

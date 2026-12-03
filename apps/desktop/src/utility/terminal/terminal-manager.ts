@@ -9,13 +9,20 @@ import {
   MAX_TERMINAL_COLS,
   MAX_TERMINAL_OUTPUT_CHUNK_BYTES,
   MAX_TERMINAL_ROWS,
+  MAX_TERMINAL_SUBSCRIPTIONS_PER_TERMINAL,
   MAX_TERMINALS_PER_PROJECT,
+  MAX_TOTAL_TERMINAL_SUBSCRIPTIONS,
   MAX_TOTAL_TERMINALS,
   MIN_TERMINAL_COLS,
   MIN_TERMINAL_ROWS,
   TERMINAL_FLOW_HIGH_WATERMARK_BYTES,
   TERMINAL_FLOW_LOW_WATERMARK_BYTES,
   TERMINAL_STARTUP_DEADLINE_MS,
+  terminalAckOutputInputSchema,
+  terminalPortAttachMessageSchema,
+  terminalPortAttachResponseSchema,
+  terminalPortDetachMessageSchema,
+  terminalPortRevokedEventSchema,
   type RpcResult,
   type TerminalCloseInput,
   type TerminalCloseResult,
@@ -24,6 +31,8 @@ import {
   type TerminalListInput,
   type TerminalListResult,
   type TerminalOutputEvent,
+  type TerminalPortAttachResponse,
+  type TerminalPortRevokedEvent,
   type TerminalQuitSummaryRow,
   type TerminalResizeInput,
   type TerminalSnapshotInput,
@@ -54,6 +63,31 @@ const CREATE_DEDUPE_TTL_MS = 30_000
 const MAX_RECENT_CREATES = 32
 const MAX_IN_FLIGHT_FEEDS_PER_TERMINAL = 2
 const MAX_INPUT_STREAMS_PER_TERMINAL = 32
+const DEFAULT_DIRECT_SUBSCRIPTION_STALL_MS = 10_000
+
+export interface TerminalDirectPortLike {
+  postMessage(message: unknown): void
+  on(event: 'message', listener: (event: { data: unknown }) => void): unknown
+  on(event: 'close', listener: () => void): unknown
+  removeListener(event: 'message', listener: (event: { data: unknown }) => void): unknown
+  removeListener(event: 'close', listener: () => void): unknown
+  start(): void
+  close(): void
+}
+
+interface DirectTerminalSubscription {
+  subscriptionId: string
+  terminalId: string
+  port: TerminalDirectPortLike
+  sentTotalBytes: number
+  ackedTotalBytes: number
+  lastAckedSeq: number
+  backpressurePaused: boolean
+  stallTimer?: ReturnType<typeof setTimeout> | undefined
+  onMessage: (event: { data: unknown }) => void
+  onClose: () => void
+  closed: boolean
+}
 
 interface QueuedOutputSlice {
   data: string
@@ -67,8 +101,14 @@ interface ManagedTerminalEntry {
   startupAbort?: AbortController | undefined
   closingPromise?: Promise<boolean> | undefined
   visible: boolean
+  legacyVisible: boolean
+  legacyBackpressurePaused: boolean
+  explicitRetained: boolean
   rendererRetained: boolean
   rendererBackpressurePaused: boolean
+  lastWorkerVisible?: boolean | undefined
+  lastWorkerRetained?: boolean | undefined
+  directSubscriptions: Map<string, DirectTerminalSubscription>
   pendingOutputQueue: QueuedOutputSlice[]
   queuedOutputBytes: number
   inFlightFeedCount: number
@@ -90,8 +130,10 @@ export interface TerminalManagerOptions {
   projectCatalog: ProjectCatalogRepository
   helperExecutablePath?: string | undefined
   traffic?: LogicalIpcTrafficCollector | undefined
+  directSubscriptionStallMs?: number | undefined
   onOutputEvent: (event: TerminalOutputEvent) => void
   onStateEvent: (event: TerminalStateEvent) => void
+  onPortControlMessage?: (message: TerminalPortAttachResponse | TerminalPortRevokedEvent) => void
   isQuitSealed: () => boolean
   resolveTerminalTarget?: (
     projectId: string,
@@ -104,6 +146,17 @@ export interface TerminalManagerOptions {
 
 export interface TerminalDisposeSummary {
   unconfirmedCount: number
+}
+
+function closeAllTerminalDirectPorts(list?: readonly TerminalDirectPortLike[]): void {
+  if (!list) return
+  for (const port of list) {
+    try {
+      port.close()
+    } catch {
+      // Ignore already-closed port.
+    }
+  }
 }
 
 function isBlockingState(summary: TerminalSummary): boolean {
@@ -170,6 +223,7 @@ function chunkUtf16ByUtf8Limit(text: string, maxUtf8Bytes: number): QueuedOutput
  */
 export class TerminalManager {
   private readonly terminals = new Map<string, ManagedTerminalEntry>()
+  private readonly directSubscriptionToTerminal = new Map<string, string>()
   private readonly activeByProject = new Map<string, string>()
   private readonly projectArchiveLockCounts = new Map<string, number>()
   private readonly worktreeArchiveLockCounts = new Map<string, number>()
@@ -446,8 +500,12 @@ export class TerminalManager {
       helper,
       startupAbort,
       visible: false,
+      legacyVisible: false,
+      legacyBackpressurePaused: false,
+      explicitRetained: true,
       rendererRetained: true,
       rendererBackpressurePaused: false,
+      directSubscriptions: new Map(),
       pendingOutputQueue: [],
       queuedOutputBytes: 0,
       inFlightFeedCount: 0,
@@ -538,17 +596,22 @@ export class TerminalManager {
 
       const workerCols = entry.summary.cols
       const workerRows = entry.summary.rows
+      const workerVisible = entry.visible
+      const workerRetained = entry.rendererRetained
       await this.requestWorker('create', {
         type: 'create',
         terminalId,
         projectId: input.projectId,
         cols: workerCols,
         rows: workerRows,
-        visible: entry.visible,
-        rendererRetained: entry.rendererRetained,
+        visible: workerVisible,
+        rendererRetained: workerRetained,
       })
       entry.workerCreated = true
+      entry.lastWorkerVisible = workerVisible
+      entry.lastWorkerRetained = workerRetained
       checkStillAdmitted()
+      this.syncWorkerVisibilityIfNeeded(entry)
 
       if (entry.summary.cols !== workerCols || entry.summary.rows !== workerRows) {
         await this.requestWorker('resize', {
@@ -611,27 +674,245 @@ export class TerminalManager {
     )
   }
 
+  consumeParentPortMessage(data: unknown, ports?: readonly TerminalDirectPortLike[]): boolean {
+    if (typeof data !== 'object' || data === null || !('type' in data)) return false
+    const type = Reflect.get(data, 'type')
+    if (type !== 'terminal.port.attach' && type !== 'terminal.port.detach') return false
+
+    if (type === 'terminal.port.attach') {
+      const parsed = terminalPortAttachMessageSchema.safeParse(data)
+      if (!parsed.success) {
+        closeAllTerminalDirectPorts(ports)
+        return true
+      }
+      if (!ports || ports.length !== 1 || !ports[0]) {
+        closeAllTerminalDirectPorts(ports)
+        this.emitPortControlMessage(
+          terminalPortAttachResponseSchema.parse({
+            type: 'terminal.port.attach.response',
+            requestId: parsed.data.requestId,
+            ok: false,
+            code: 'RUNTIME_UNAVAILABLE',
+            message: 'Terminal data port was not transferred.',
+          }),
+        )
+        return true
+      }
+      const outcome = this.attachSubscriptionPortInternal(
+        { subscriptionId: parsed.data.subscriptionId, terminalId: parsed.data.terminalId },
+        ports[0],
+      )
+      this.emitPortControlMessage(
+        terminalPortAttachResponseSchema.parse({
+          type: 'terminal.port.attach.response',
+          requestId: parsed.data.requestId,
+          ok: outcome.ok,
+          ...(outcome.ok ? {} : { code: outcome.code, message: outcome.message }),
+        }),
+      )
+      return true
+    }
+
+    closeAllTerminalDirectPorts(ports)
+    const parsed = terminalPortDetachMessageSchema.safeParse(data)
+    if (parsed.success) {
+      this.detachSubscriptionPort(parsed.data)
+    }
+    return true
+  }
+
+  attachSubscriptionPort(
+    input: { subscriptionId: string; terminalId: string },
+    port: TerminalDirectPortLike,
+  ): boolean {
+    return this.attachSubscriptionPortInternal(input, port).ok
+  }
+
+  private attachSubscriptionPortInternal(
+    input: { subscriptionId: string; terminalId: string },
+    port: TerminalDirectPortLike,
+  ):
+    | { ok: true }
+    | { ok: false; code: 'CONFLICT' | 'AGENT_CAPACITY' | 'RUNTIME_UNAVAILABLE'; message: string } {
+    const closePort = (): void => {
+      try {
+        port.close()
+      } catch {
+        // Ignore already-closed port.
+      }
+    }
+    if (this.disposed) {
+      closePort()
+      return { ok: false, code: 'RUNTIME_UNAVAILABLE', message: 'Pact is shutting down.' }
+    }
+    const entry = this.terminals.get(input.terminalId)
+    if (!entry || entry.closingPromise || entry.summary.state === 'closing') {
+      closePort()
+      return { ok: false, code: 'CONFLICT', message: 'Terminal session is unavailable or closing.' }
+    }
+
+    const replacingExisting = this.directSubscriptionToTerminal.has(input.subscriptionId)
+    if (
+      !replacingExisting &&
+      (entry.directSubscriptions.size >= MAX_TERMINAL_SUBSCRIPTIONS_PER_TERMINAL ||
+        this.directSubscriptionToTerminal.size >= MAX_TOTAL_TERMINAL_SUBSCRIPTIONS)
+    ) {
+      closePort()
+      return {
+        ok: false,
+        code: 'AGENT_CAPACITY',
+        message: 'Too many active terminal subscriptions.',
+      }
+    }
+    if (replacingExisting) {
+      this.detachSubscriptionPort({ subscriptionId: input.subscriptionId, rendererRetained: true })
+    }
+
+    const onMessage = (event: { data: unknown }): void => {
+      const parsed = terminalAckOutputInputSchema.safeParse(event.data)
+      if (
+        !parsed.success ||
+        parsed.data.subscriptionId !== input.subscriptionId ||
+        parsed.data.terminalId !== input.terminalId
+      ) {
+        this.detachSubscriptionPort({
+          subscriptionId: input.subscriptionId,
+          terminalId: input.terminalId,
+          rendererRetained: true,
+        })
+        return
+      }
+      const liveEntry = this.terminals.get(input.terminalId)
+      const liveSub = liveEntry?.directSubscriptions.get(input.subscriptionId)
+      if (!liveEntry || !liveSub || liveSub.closed) return
+      const nextAckedTotal = liveSub.ackedTotalBytes + parsed.data.ackedBytes
+      if (
+        parsed.data.ackedSeq < liveSub.lastAckedSeq ||
+        parsed.data.ackedSeq > liveEntry.summary.seq ||
+        nextAckedTotal > liveSub.sentTotalBytes
+      ) {
+        this.detachSubscriptionPort({
+          subscriptionId: input.subscriptionId,
+          terminalId: input.terminalId,
+          rendererRetained: true,
+        })
+        return
+      }
+      liveSub.ackedTotalBytes = nextAckedTotal
+      liveSub.lastAckedSeq = parsed.data.ackedSeq
+      const unackedBytes = liveSub.sentTotalBytes - liveSub.ackedTotalBytes
+      if (liveSub.backpressurePaused) {
+        if (unackedBytes <= TERMINAL_FLOW_LOW_WATERMARK_BYTES) {
+          liveSub.backpressurePaused = false
+          this.clearSubscriptionStallTimer(liveSub)
+          this.syncEntryVisibilityAndPressure(liveEntry)
+        } else {
+          // Valid positive ACK progress extends the stall deadline while still draining.
+          this.armSubscriptionStallTimer(liveEntry, liveSub)
+        }
+      }
+    }
+
+    const onClose = (): void => {
+      this.detachSubscriptionPort({
+        subscriptionId: input.subscriptionId,
+        terminalId: input.terminalId,
+        rendererRetained: true,
+      })
+    }
+
+    const sub: DirectTerminalSubscription = {
+      subscriptionId: input.subscriptionId,
+      terminalId: input.terminalId,
+      port,
+      sentTotalBytes: 0,
+      ackedTotalBytes: 0,
+      lastAckedSeq: 0,
+      backpressurePaused: false,
+      onMessage,
+      onClose,
+      closed: false,
+    }
+    port.on('message', onMessage)
+    port.on('close', onClose)
+    try {
+      port.start()
+    } catch {
+      port.removeListener('message', onMessage)
+      port.removeListener('close', onClose)
+      closePort()
+      return { ok: false, code: 'RUNTIME_UNAVAILABLE', message: 'Failed to start terminal port.' }
+    }
+
+    entry.directSubscriptions.set(input.subscriptionId, sub)
+    this.directSubscriptionToTerminal.set(input.subscriptionId, input.terminalId)
+    entry.explicitRetained = true
+    this.syncEntryVisibilityAndPressure(entry)
+    return { ok: true }
+  }
+
+  detachSubscriptionPort(input: {
+    subscriptionId: string
+    terminalId?: string | undefined
+    rendererRetained?: boolean | undefined
+  }): void {
+    const mappedTerminalId = this.directSubscriptionToTerminal.get(input.subscriptionId)
+    if (!mappedTerminalId) {
+      // Order-independent retention settlement: if peer port close raced ahead of Main's
+      // detach(rendererRetained: false), still apply the retention release when no active views remain.
+      if (input.terminalId && input.rendererRetained === false) {
+        const entry = this.terminals.get(input.terminalId)
+        if (entry && entry.directSubscriptions.size === 0 && !entry.legacyVisible) {
+          entry.explicitRetained = false
+          this.syncEntryVisibilityAndPressure(entry)
+        }
+      }
+      return
+    }
+    if (input.terminalId && input.terminalId !== mappedTerminalId) return
+
+    this.directSubscriptionToTerminal.delete(input.subscriptionId)
+    const entry = this.terminals.get(mappedTerminalId)
+    const sub = entry?.directSubscriptions.get(input.subscriptionId)
+    if (entry && sub) {
+      entry.directSubscriptions.delete(input.subscriptionId)
+      this.closeDirectSubscription(sub)
+      if (
+        input.rendererRetained !== undefined &&
+        entry.directSubscriptions.size === 0 &&
+        !entry.legacyVisible
+      ) {
+        entry.explicitRetained = input.rendererRetained
+      }
+      this.syncEntryVisibilityAndPressure(entry)
+    }
+  }
+
   async setVisibility(input: TerminalVisibilityInput): Promise<RpcResult<{ updated: true }>> {
     const entry = this.terminals.get(input.terminalId)
     if (!entry) {
       return { ok: true, value: { updated: true } }
     }
-    entry.visible = input.visible
+    entry.legacyVisible = input.visible
     if (input.rendererRetained !== undefined) {
-      entry.rendererRetained = input.rendererRetained
+      entry.explicitRetained = input.rendererRetained
     }
     if (!input.visible) {
-      entry.rendererBackpressurePaused = false
+      entry.legacyBackpressurePaused = false
     } else if (input.backpressurePaused !== undefined) {
-      entry.rendererBackpressurePaused = input.backpressurePaused
+      entry.legacyBackpressurePaused = input.backpressurePaused
     }
-    this.updateHelperBackpressure(entry)
-    await this.requestWorker('set-visibility', {
-      type: 'set-visibility',
-      terminalId: input.terminalId,
-      visible: entry.visible,
-      rendererRetained: entry.rendererRetained,
-    }).catch(() => undefined)
+    this.recomputeEntryVisibilityAndPressure(entry)
+    if (entry.workerCreated) {
+      entry.lastWorkerVisible = entry.visible
+      entry.lastWorkerRetained = entry.rendererRetained
+      await this.requestWorker('set-visibility', {
+        type: 'set-visibility',
+        terminalId: input.terminalId,
+        visible: entry.visible,
+        rendererRetained: entry.rendererRetained,
+      }).catch(() => undefined)
+    }
     return { ok: true, value: { updated: true } }
   }
 
@@ -641,16 +922,21 @@ export class TerminalManager {
     )
     await Promise.all(
       projectEntries.map(async (entry) => {
-        entry.visible = false
-        entry.rendererRetained = false
-        entry.rendererBackpressurePaused = false
-        this.updateHelperBackpressure(entry)
-        await this.requestWorker('set-visibility', {
-          type: 'set-visibility',
-          terminalId: entry.summary.id,
-          visible: false,
-          rendererRetained: false,
-        }).catch(() => undefined)
+        this.closeEntryDirectSubscriptions(entry)
+        entry.legacyVisible = false
+        entry.legacyBackpressurePaused = false
+        entry.explicitRetained = false
+        this.recomputeEntryVisibilityAndPressure(entry)
+        if (entry.workerCreated) {
+          entry.lastWorkerVisible = entry.visible
+          entry.lastWorkerRetained = entry.rendererRetained
+          await this.requestWorker('set-visibility', {
+            type: 'set-visibility',
+            terminalId: entry.summary.id,
+            visible: false,
+            rendererRetained: false,
+          }).catch(() => undefined)
+        }
       }),
     )
   }
@@ -925,6 +1211,15 @@ export class TerminalManager {
     this.disposed = true
     const deadlineAt = flushDeadlineAt ?? Date.now() + 4_000
     const entries = [...this.terminals.values()]
+    // Enter drain state and close all direct renderer data ports immediately before awaiting PTY teardown
+    // so paused backpressure can never block helper.stdout from delivering FRAME_EXIT.
+    for (const entry of entries) {
+      entry.suppressOutputPump = true
+      entry.legacyVisible = false
+      entry.legacyBackpressurePaused = false
+      this.closeEntryDirectSubscriptions(entry)
+      this.recomputeEntryVisibilityAndPressure(entry)
+    }
 
     const outcomes = await Promise.all(
       entries.map(async (entry) => {
@@ -941,9 +1236,127 @@ export class TerminalManager {
     )
 
     const unconfirmedCount = outcomes.filter((item) => !item.confirmed).length
+    for (const entry of Array.from(this.terminals.values())) {
+      this.closeEntryDirectSubscriptions(entry)
+    }
 
     await this.terminateWorkerNow()
     return { unconfirmedCount }
+  }
+
+  private emitPortControlMessage(
+    message: TerminalPortAttachResponse | TerminalPortRevokedEvent,
+  ): void {
+    try {
+      this.options.onPortControlMessage?.(message)
+    } catch {
+      // Ignore late control emissions during teardown.
+    }
+  }
+
+  private clearSubscriptionStallTimer(sub: DirectTerminalSubscription): void {
+    if (sub.stallTimer !== undefined) {
+      clearTimeout(sub.stallTimer)
+      sub.stallTimer = undefined
+    }
+  }
+
+  private armSubscriptionStallTimer(
+    entry: ManagedTerminalEntry,
+    sub: DirectTerminalSubscription,
+  ): void {
+    this.clearSubscriptionStallTimer(sub)
+    const stallMs = this.options.directSubscriptionStallMs ?? DEFAULT_DIRECT_SUBSCRIPTION_STALL_MS
+    sub.stallTimer = setTimeout(() => {
+      sub.stallTimer = undefined
+      if (this.disposed || sub.closed) return
+      const liveEntry = this.terminals.get(entry.summary.id)
+      const liveSub = liveEntry?.directSubscriptions.get(sub.subscriptionId)
+      if (!liveEntry || liveSub !== sub || !liveSub.backpressurePaused) return
+      this.detachSubscriptionPort({
+        subscriptionId: sub.subscriptionId,
+        terminalId: sub.terminalId,
+        rendererRetained: true,
+      })
+      this.emitPortControlMessage(
+        terminalPortRevokedEventSchema.parse({
+          type: 'terminal.port.revoked.event',
+          subscriptionId: sub.subscriptionId,
+          terminalId: sub.terminalId,
+          reason: 'stalled',
+        }),
+      )
+    }, stallMs)
+  }
+
+  private closeDirectSubscription(sub: DirectTerminalSubscription): void {
+    if (sub.closed) return
+    sub.closed = true
+    this.clearSubscriptionStallTimer(sub)
+    try {
+      sub.port.removeListener('message', sub.onMessage)
+      sub.port.removeListener('close', sub.onClose)
+    } catch {
+      // Best-effort listener cleanup.
+    }
+    try {
+      sub.port.close()
+    } catch {
+      // Ignore already-closed port.
+    }
+  }
+
+  private closeEntryDirectSubscriptions(entry: ManagedTerminalEntry): string[] {
+    const closedIds: string[] = []
+    for (const [subId, sub] of Array.from(entry.directSubscriptions)) {
+      entry.directSubscriptions.delete(subId)
+      this.directSubscriptionToTerminal.delete(subId)
+      this.closeDirectSubscription(sub)
+      closedIds.push(subId)
+    }
+    return closedIds
+  }
+
+  private recomputeEntryVisibilityAndPressure(entry: ManagedTerminalEntry): void {
+    const nextVisible = entry.legacyVisible || entry.directSubscriptions.size > 0
+    let anyDirectPaused = false
+    for (const sub of entry.directSubscriptions.values()) {
+      if (sub.backpressurePaused) {
+        anyDirectPaused = true
+        break
+      }
+    }
+    entry.visible = nextVisible
+    entry.rendererRetained =
+      entry.directSubscriptions.size > 0 || entry.legacyVisible || entry.explicitRetained
+    entry.rendererBackpressurePaused =
+      (entry.legacyVisible && entry.legacyBackpressurePaused) || anyDirectPaused
+    this.updateHelperBackpressure(entry)
+  }
+
+  private syncWorkerVisibilityIfNeeded(entry: ManagedTerminalEntry): void {
+    if (!entry.workerCreated || this.disposed) return
+    if (
+      entry.lastWorkerVisible === entry.visible &&
+      entry.lastWorkerRetained === entry.rendererRetained
+    ) {
+      return
+    }
+    const visible = entry.visible
+    const rendererRetained = entry.rendererRetained
+    entry.lastWorkerVisible = visible
+    entry.lastWorkerRetained = rendererRetained
+    void this.requestWorker('set-visibility', {
+      type: 'set-visibility',
+      terminalId: entry.summary.id,
+      visible,
+      rendererRetained,
+    }).catch(() => undefined)
+  }
+
+  private syncEntryVisibilityAndPressure(entry: ManagedTerminalEntry): void {
+    this.recomputeEntryVisibilityAndPressure(entry)
+    this.syncWorkerVisibilityIfNeeded(entry)
   }
 
   private isProjectArchiveLocked(projectId: string): boolean {
@@ -961,6 +1374,7 @@ export class TerminalManager {
     entry: ManagedTerminalEntry,
     reason: 'closed' | 'exited_cleaned',
   ): void {
+    this.closeEntryDirectSubscriptions(entry)
     this.terminals.delete(entry.summary.id)
     if (this.activeByProject.get(entry.summary.projectId) === entry.summary.id) {
       const next = [...this.terminals.values()].find(
@@ -1033,6 +1447,10 @@ export class TerminalManager {
   }
 
   private updateHelperBackpressure(entry: ManagedTerminalEntry): void {
+    if (this.disposed || entry.suppressOutputPump) {
+      entry.helper.resumeOutput()
+      return
+    }
     if (entry.memoryExceeded || entry.workerFaulted) {
       entry.helper.pauseOutput()
       return
@@ -1139,14 +1557,46 @@ export class TerminalManager {
             inputModes: chunk.inputModes,
           }
           if (!entry.visible) continue
-          this.options.onOutputEvent({
+          const outputEvent: TerminalOutputEvent = {
             terminalId: chunk.terminalId,
             projectId: chunk.projectId,
             seq: chunk.seq,
             previousSeq: chunk.previousSeq,
             utf8Bytes: chunk.utf8Bytes,
             data: chunk.data,
-          })
+          }
+          if (entry.directSubscriptions.size > 0) {
+            for (const sub of Array.from(entry.directSubscriptions.values())) {
+              if (sub.closed) continue
+              sub.sentTotalBytes += outputEvent.utf8Bytes
+              const unackedBytes = sub.sentTotalBytes - sub.ackedTotalBytes
+              if (!sub.backpressurePaused && unackedBytes >= TERMINAL_FLOW_HIGH_WATERMARK_BYTES) {
+                sub.backpressurePaused = true
+                this.armSubscriptionStallTimer(entry, sub)
+                this.recomputeEntryVisibilityAndPressure(entry)
+              }
+              try {
+                sub.port.postMessage(outputEvent)
+              } catch {
+                this.detachSubscriptionPort({
+                  subscriptionId: sub.subscriptionId,
+                  terminalId: entry.summary.id,
+                  rendererRetained: true,
+                })
+                this.emitPortControlMessage(
+                  terminalPortRevokedEventSchema.parse({
+                    type: 'terminal.port.revoked.event',
+                    subscriptionId: sub.subscriptionId,
+                    terminalId: entry.summary.id,
+                    reason: 'closed',
+                  }),
+                )
+              }
+            }
+          }
+          if (entry.legacyVisible) {
+            this.options.onOutputEvent(outputEvent)
+          }
         }
         return
       }
@@ -1164,7 +1614,13 @@ export class TerminalManager {
         else pending.reject(new Error(message.error))
       }
     })
+    let workerExited = false
+    worker.on('error', () => {
+      // Prevent uncaught worker error propagation; single-settlement recovery runs on exit.
+    })
     worker.once('exit', () => {
+      if (workerExited) return
+      workerExited = true
       const wasCurrent = this.worker === worker
       if (wasCurrent) this.worker = undefined
       for (const [id, pending] of this.pendingWorkerRequests) {
@@ -1184,7 +1640,21 @@ export class TerminalManager {
     const affected = [...this.terminals.values()]
     for (const entry of affected) {
       entry.workerFaulted = true
+      entry.workerCreated = false
       entry.helper.pauseOutput()
+      const closedSubIds = this.closeEntryDirectSubscriptions(entry)
+      for (const subscriptionId of closedSubIds) {
+        this.emitPortControlMessage(
+          terminalPortRevokedEventSchema.parse({
+            type: 'terminal.port.revoked.event',
+            subscriptionId,
+            terminalId: entry.summary.id,
+            reason: 'worker_fault',
+          }),
+        )
+      }
+      entry.legacyBackpressurePaused = false
+      this.recomputeEntryVisibilityAndPressure(entry)
       entry.summary = {
         ...entry.summary,
         inputEpoch: entry.summary.inputEpoch + 1,
@@ -1199,17 +1669,32 @@ export class TerminalManager {
         affected.map(async (entry) => {
           if (this.disposed || entry.summary.state === 'closing') return
           try {
+            const recoveryCols = entry.summary.cols
+            const recoveryRows = entry.summary.rows
+            const recoveryVisible = entry.visible
+            const recoveryRetained = entry.rendererRetained
             await this.requestWorker('create', {
               type: 'create',
               terminalId: entry.summary.id,
               projectId: entry.summary.projectId,
-              cols: entry.summary.cols,
-              rows: entry.summary.rows,
-              visible: entry.visible,
-              rendererRetained: entry.rendererRetained,
+              cols: recoveryCols,
+              rows: recoveryRows,
+              visible: recoveryVisible,
+              rendererRetained: recoveryRetained,
             })
+            if (entry.summary.cols !== recoveryCols || entry.summary.rows !== recoveryRows) {
+              await this.requestWorker('resize', {
+                type: 'resize',
+                terminalId: entry.summary.id,
+                cols: entry.summary.cols,
+                rows: entry.summary.rows,
+              })
+            }
+            entry.workerCreated = true
+            entry.lastWorkerVisible = recoveryVisible
+            entry.lastWorkerRetained = recoveryRetained
             entry.workerFaulted = false
-            this.updateHelperBackpressure(entry)
+            this.syncEntryVisibilityAndPressure(entry)
             this.pumpWorkerFeed(entry)
           } catch {
             entry.summary = {

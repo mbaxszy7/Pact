@@ -1,4 +1,4 @@
-import { app, utilityProcess, type UtilityProcess } from 'electron'
+import { app, utilityProcess, type MessagePortMain, type UtilityProcess } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { realpathSync } from 'node:fs'
 import { dirname, isAbsolute, join } from 'node:path'
@@ -8,6 +8,10 @@ import {
   NATIVE_METADATA_TIMEOUT_MS,
   rpcResultSchema,
   runtimeStartupFailureAckSchema,
+  terminalPortAttachMessageSchema,
+  terminalPortAttachResponseSchema,
+  terminalPortDetachMessageSchema,
+  terminalPortRevokedEventSchema,
   utilityEventSchema,
   utilityRequestSchema,
   utilityResponseSchema,
@@ -23,6 +27,7 @@ import {
   type RuntimeStartupFailure,
   type SessionNotificationEvent,
   type TerminalOutputEvent,
+  type TerminalPortRevokedEvent,
   type TerminalStateEvent,
   type UtilityRequest,
   type UtilityResponse,
@@ -165,6 +170,18 @@ export class UtilityTransportCore {
   >()
   private readonly terminalOutputListeners = new Set<(event: TerminalOutputEvent) => void>()
   private readonly terminalStateListeners = new Set<(event: TerminalStateEvent) => void>()
+  private readonly terminalPortRevokedListeners = new Set<
+    (event: TerminalPortRevokedEvent) => void
+  >()
+  private readonly utilityExitListeners = new Set<() => void>()
+  private readonly pendingTerminalPortAttaches = new Map<
+    string,
+    {
+      readonly child: UtilityProcess
+      readonly resolve: (result: RpcResult<{ attached: true }>) => void
+      readonly timeout: ReturnType<typeof setTimeout>
+    }
+  >()
 
   constructor(options: UtilityTransportCoreOptions) {
     this.utilityScriptPath = options.utilityScriptPath
@@ -356,6 +373,13 @@ export class UtilityTransportCore {
             `Pact background service exited unexpectedly (code ${code}).`,
           ),
       )
+      for (const listener of Array.from(this.utilityExitListeners)) {
+        try {
+          listener()
+        } catch {
+          // Listener failure must not block exit settlement.
+        }
+      }
       options.onExit?.()
     })
   }
@@ -659,6 +683,90 @@ export class UtilityTransportCore {
     return () => this.terminalStateListeners.delete(listener)
   }
 
+  subscribeTerminalPortRevoked(listener: (event: TerminalPortRevokedEvent) => void): () => void {
+    this.terminalPortRevokedListeners.add(listener)
+    return () => this.terminalPortRevokedListeners.delete(listener)
+  }
+
+  subscribeUtilityExit(listener: () => void): () => void {
+    this.utilityExitListeners.add(listener)
+    return () => this.utilityExitListeners.delete(listener)
+  }
+
+  attachTerminalSubscriptionPort(
+    input: { subscriptionId: string; terminalId: string },
+    port: MessagePortMain,
+  ): Promise<RpcResult<{ attached: true }>> {
+    const closePort = (): void => {
+      try {
+        port.close()
+      } catch {
+        // Ignore already-closed port.
+      }
+    }
+    const target = this.getActiveChild()
+    if (!target) {
+      closePort()
+      return Promise.resolve({
+        ok: false,
+        error: UtilityTransportCore.unavailable('Pact background service is not available.'),
+      })
+    }
+    const requestId = randomUUID()
+    const packet = terminalPortAttachMessageSchema.parse({
+      type: 'terminal.port.attach',
+      requestId,
+      subscriptionId: input.subscriptionId,
+      terminalId: input.terminalId,
+    })
+    return new Promise((resolve) => {
+      const timeout = setTimeout(() => {
+        const pending = this.pendingTerminalPortAttaches.get(requestId)
+        if (!pending) return
+        this.pendingTerminalPortAttaches.delete(requestId)
+        pending.resolve({ ok: false, error: UtilityTransportCore.timeoutError() })
+      }, REQUEST_TIMEOUT_MS)
+      this.pendingTerminalPortAttaches.set(requestId, { child: target, resolve, timeout })
+      try {
+        target.postMessage(packet, [port])
+        this.traffic?.record('main-utility.control', 'control', packet)
+      } catch {
+        clearTimeout(timeout)
+        this.pendingTerminalPortAttaches.delete(requestId)
+        closePort()
+        this.traffic?.invalidate('transport_error')
+        resolve({
+          ok: false,
+          error: UtilityTransportCore.unavailable('Couldn’t transfer terminal data port.'),
+        })
+      }
+    })
+  }
+
+  detachTerminalSubscriptionPort(input: {
+    subscriptionId: string
+    terminalId: string
+    rendererRetained?: boolean | undefined
+  }): boolean {
+    // Allow revocations to reach a still-live child even while graceful shutdown is draining PTYs.
+    const target = this.child
+    if (!target) return false
+    const packet = terminalPortDetachMessageSchema.parse({
+      type: 'terminal.port.detach',
+      subscriptionId: input.subscriptionId,
+      terminalId: input.terminalId,
+      ...(input.rendererRetained !== undefined ? { rendererRetained: input.rendererRetained } : {}),
+    })
+    try {
+      target.postMessage(packet)
+      this.traffic?.record('main-utility.control', 'control', packet)
+      return true
+    } catch {
+      this.traffic?.invalidate('transport_error')
+      return false
+    }
+  }
+
   shutdown(): Promise<
     RpcResult<{
       flushed: true
@@ -765,6 +873,8 @@ export class UtilityTransportCore {
     this.nativeQuitRecentListeners.clear()
     this.terminalOutputListeners.clear()
     this.terminalStateListeners.clear()
+    this.terminalPortRevokedListeners.clear()
+    this.utilityExitListeners.clear()
     this.readyChild = undefined
     this.startupDeadline = undefined
     if (target)
@@ -833,9 +943,59 @@ export class UtilityTransportCore {
       if (request.child !== target) continue
       this.finishRequest(requestId, UtilityTransportCore.requestFailure(request, error))
     }
+    for (const [requestId, pending] of this.pendingTerminalPortAttaches) {
+      if (pending.child !== target) continue
+      clearTimeout(pending.timeout)
+      this.pendingTerminalPortAttaches.delete(requestId)
+      pending.resolve({ ok: false, error })
+    }
   }
 
   private receiveResponse(source: UtilityProcess, message: unknown): void {
+    if (
+      typeof message === 'object' &&
+      message !== null &&
+      'type' in message &&
+      (message.type === 'terminal.port.attach.response' ||
+        message.type === 'terminal.port.revoked.event')
+    ) {
+      if (message.type === 'terminal.port.attach.response') {
+        const parsed = terminalPortAttachResponseSchema.safeParse(message)
+        if (!parsed.success) {
+          this.traffic?.invalidate('unvalidated_message')
+          return
+        }
+        this.traffic?.record('utility-main.control', 'control', parsed.data)
+        const pending = this.pendingTerminalPortAttaches.get(parsed.data.requestId)
+        if (!pending || pending.child !== source) return
+        clearTimeout(pending.timeout)
+        this.pendingTerminalPortAttaches.delete(parsed.data.requestId)
+        if (parsed.data.ok) {
+          pending.resolve({ ok: true, value: { attached: true } })
+        } else {
+          pending.resolve({
+            ok: false,
+            error: {
+              code: parsed.data.code ?? 'CONFLICT',
+              message: parsed.data.message ?? 'Terminal subscription could not attach.',
+            },
+          })
+        }
+        return
+      }
+      const parsed = terminalPortRevokedEventSchema.safeParse(message)
+      if (!parsed.success) {
+        this.traffic?.invalidate('unvalidated_message')
+        return
+      }
+      this.traffic?.record('utility-main.control', 'control', parsed.data)
+      if (this.child !== source) return
+      for (const listener of Array.from(this.terminalPortRevokedListeners)) {
+        listener(parsed.data)
+      }
+      return
+    }
+
     if (
       this.reverseChannels.receivePreDiagnostic(
         source,

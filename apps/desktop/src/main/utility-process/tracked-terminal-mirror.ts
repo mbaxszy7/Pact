@@ -34,6 +34,7 @@ export class TrackedTerminalMirror {
   }
 
   applyStateEvent(stateEvent: TerminalStateEvent): void {
+    if (stateEvent.kind === 'resync') return
     if (stateEvent.kind === 'removed') {
       this.terminals.delete(stateEvent.terminalId)
     } else {

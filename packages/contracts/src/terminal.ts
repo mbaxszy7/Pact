@@ -2,6 +2,8 @@ import { z } from 'zod'
 
 export const MAX_TERMINALS_PER_PROJECT = 8
 export const MAX_TOTAL_TERMINALS = 8
+export const MAX_TERMINAL_SUBSCRIPTIONS_PER_TERMINAL = 8
+export const MAX_TOTAL_TERMINAL_SUBSCRIPTIONS = 64
 export const MAX_TERMINAL_TITLE_LENGTH = 64
 export const MIN_TERMINAL_COLS = 2
 export const MAX_TERMINAL_COLS = 400
@@ -273,6 +275,13 @@ export const terminalStateEventSchema = z.discriminatedUnion('kind', [
     projectId: z.string().uuid(),
     reason: z.enum(['closed', 'exited_cleaned']),
   }),
+  z.strictObject({
+    kind: z.literal('resync'),
+    terminalId: z.string().uuid(),
+    projectId: z.string().uuid(),
+    subscriptionId: z.string().uuid().optional(),
+    reason: z.enum(['stalled', 'worker_fault', 'navigation_aborted']),
+  }),
 ])
 export type TerminalStateEvent = z.infer<typeof terminalStateEventSchema>
 
@@ -301,3 +310,49 @@ export type TerminalLastExitNotice = z.infer<typeof terminalLastExitNoticeSchema
 
 export const terminalLastExitNoticeResultSchema = terminalLastExitNoticeSchema.nullable()
 export type TerminalLastExitNoticeResult = z.infer<typeof terminalLastExitNoticeResultSchema>
+
+export const terminalPortGrantSchema = z.strictObject({
+  subscriptionId: z.string().uuid(),
+  terminalId: z.string().uuid(),
+})
+export type TerminalPortGrant = z.infer<typeof terminalPortGrantSchema>
+
+export const terminalPortRevokedNoticeSchema = z.strictObject({
+  subscriptionId: z.string().uuid(),
+  terminalId: z.string().uuid(),
+  reason: z.enum(['stalled', 'worker_fault', 'navigation_aborted', 'utility_exited', 'closed']),
+})
+export type TerminalPortRevokedNotice = z.infer<typeof terminalPortRevokedNoticeSchema>
+
+export const terminalPortAttachMessageSchema = z.strictObject({
+  type: z.literal('terminal.port.attach'),
+  requestId: z.string().uuid(),
+  subscriptionId: z.string().uuid(),
+  terminalId: z.string().uuid(),
+})
+export type TerminalPortAttachMessage = z.infer<typeof terminalPortAttachMessageSchema>
+
+export const terminalPortAttachResponseSchema = z.strictObject({
+  type: z.literal('terminal.port.attach.response'),
+  requestId: z.string().uuid(),
+  ok: z.boolean(),
+  code: z.enum(['CONFLICT', 'AGENT_CAPACITY', 'RUNTIME_UNAVAILABLE']).optional(),
+  message: z.string().min(1).max(256).optional(),
+})
+export type TerminalPortAttachResponse = z.infer<typeof terminalPortAttachResponseSchema>
+
+export const terminalPortDetachMessageSchema = z.strictObject({
+  type: z.literal('terminal.port.detach'),
+  subscriptionId: z.string().uuid(),
+  terminalId: z.string().uuid(),
+  rendererRetained: z.boolean().optional(),
+})
+export type TerminalPortDetachMessage = z.infer<typeof terminalPortDetachMessageSchema>
+
+export const terminalPortRevokedEventSchema = z.strictObject({
+  type: z.literal('terminal.port.revoked.event'),
+  subscriptionId: z.string().uuid(),
+  terminalId: z.string().uuid(),
+  reason: z.enum(['stalled', 'worker_fault', 'closed']),
+})
+export type TerminalPortRevokedEvent = z.infer<typeof terminalPortRevokedEventSchema>

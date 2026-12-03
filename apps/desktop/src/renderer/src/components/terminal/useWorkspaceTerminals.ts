@@ -5,6 +5,7 @@ import type { TerminalStateEvent, TerminalSummary } from '@pact/contracts'
 import {
   disposeProjectTerminalViews,
   disposeTerminalView,
+  resyncCachedTerminalView,
   updateCachedTerminalSummary,
 } from './terminal-view-cache'
 
@@ -145,6 +146,10 @@ export function useWorkspaceTerminals(
   useEffect(() => {
     if (typeof window.pact?.onTerminalState !== 'function') return undefined
     const unsub = window.pact.onTerminalState((event: TerminalStateEvent) => {
+      if (event.kind === 'resync') {
+        resyncCachedTerminalView(event.terminalId, event.subscriptionId)
+        return
+      }
       if (event.kind === 'upsert') {
         const summary = event.terminal
         updateCachedTerminalSummary(summary)

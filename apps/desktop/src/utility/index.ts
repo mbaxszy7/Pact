@@ -347,6 +347,13 @@ async function bootstrap(
         // Ignore late state events during teardown.
       }
     },
+    onPortControlMessage: (message) => {
+      try {
+        parentPort.postMessage(message)
+      } catch {
+        // Ignore late port control packets during teardown.
+      }
+    },
     isQuitSealed: () => Boolean(conversation?.isTerminalQuitSealed()),
   })
   terminalManagerOwner = terminalManager
@@ -657,6 +664,7 @@ async function bootstrap(
                     'main-directory-worker',
                     'main-diagnostic-log-worker',
                     'renderer-monaco-workers',
+                    'utility-renderer-terminal-port',
                   ] as const,
                 },
               }
@@ -719,6 +727,7 @@ async function bootstrap(
   parentPort.on('message', (event) => {
     if (relayCredentialClient.consume(event.data)) return
     if (agyStorageTransport.consume(event.data, event.ports)) return
+    if (terminalManager.consumeParentPortMessage(event.data, event.ports)) return
     if (receiveDiagnostic(event.data)) return
     const request = utilityRequestSchema.safeParse(event.data)
     if (!request.success) return
