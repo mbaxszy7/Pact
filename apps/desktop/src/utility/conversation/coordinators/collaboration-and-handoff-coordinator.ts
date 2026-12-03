@@ -202,6 +202,12 @@ export class CollaborationAndHandoffCoordinator {
       action: input.action,
       clientMessageId: input.clientMessageId,
       ...(input.selectedFindingIds ? { selectedFindingIds: input.selectedFindingIds } : {}),
+      ...(input.note !== undefined ? { note: input.note } : {}),
+      ...(input.commentIds ? { commentIds: input.commentIds } : {}),
+      ...(input.expectedCommentsRevision !== undefined
+        ? { expectedCommentsRevision: input.expectedCommentsRevision }
+        : {}),
+      ...(input.freezeDrafts !== undefined ? { freezeDrafts: input.freezeDrafts } : {}),
     })
     const existing = this.core.collaborationActions.get(input.sessionId)
     if (existing) {
@@ -243,9 +249,19 @@ export class CollaborationAndHandoffCoordinator {
     schedulingHandoff?: SchedulingHandoff,
     action?: CollaborationActionInput['action'],
     selectedFindingIds?: readonly string[],
+    fixAttachments?: {
+      note?: string
+      commentIds?: readonly string[]
+      expectedCommentsRevision?: number
+      freezeDrafts?: boolean
+    },
   ): Promise<RpcResult<ConversationPatch>> {
+    const attachComments =
+      action === 'fix' &&
+      fixAttachments?.freezeDrafts !== false &&
+      (fixAttachments?.freezeDrafts === true || (fixAttachments?.commentIds?.length ?? 0) > 0)
     const options: SendOptions = {
-      preserveDraftComments: true,
+      preserveDraftComments: !attachComments,
       collaboration: next,
       expectedCollaborationRevision: task.revision,
       collaborationActionReceiptId,
@@ -260,16 +276,21 @@ export class CollaborationAndHandoffCoordinator {
       if (drafts.scope !== 'drafts') {
         return this.core.sendFailure(new Error('Comment drafts are unavailable.'))
       }
-      const content = `@${next.actor} ${collaborationActionPrompt(next, action, selectedFindingIds)}`
+      const baseContent = `@${next.actor} ${collaborationActionPrompt(next, action, selectedFindingIds)}`
+      const trimmedNote = action === 'fix' ? fixAttachments?.note?.trim() : ''
+      const content = trimmedNote ? `${baseContent}\n\n${trimmedNote}` : baseContent
       return await this.core.sendAndSteer.enqueueSend(
         {
           sessionId: task.sessionId,
           clientMessageId,
           content,
           route: { type: 'agent', agentId: next.actor },
-          expectedCommentsRevision: drafts.commentsRevision,
-          commentIds: [],
-          freezeDrafts: false,
+          expectedCommentsRevision:
+            attachComments && fixAttachments?.expectedCommentsRevision !== undefined
+              ? fixAttachments.expectedCommentsRevision
+              : drafts.commentsRevision,
+          commentIds: attachComments ? [...(fixAttachments?.commentIds ?? [])] : [],
+          freezeDrafts: attachComments,
         },
         options,
       )
@@ -599,6 +620,19 @@ export class CollaborationAndHandoffCoordinator {
           prepared.handoff,
           input.action,
           prepared.selectedFindingIds,
+          input.action === 'fix' &&
+            (input.note !== undefined ||
+              input.commentIds !== undefined ||
+              input.freezeDrafts !== undefined)
+            ? {
+                ...(input.note !== undefined ? { note: input.note } : {}),
+                ...(input.commentIds !== undefined ? { commentIds: input.commentIds } : {}),
+                ...(input.expectedCommentsRevision !== undefined
+                  ? { expectedCommentsRevision: input.expectedCommentsRevision }
+                  : {}),
+                ...(input.freezeDrafts !== undefined ? { freezeDrafts: input.freezeDrafts } : {}),
+              }
+            : undefined,
         )
         this.core.scheduling.releaseDecisionHandoff(consultation)
         return await dispatched

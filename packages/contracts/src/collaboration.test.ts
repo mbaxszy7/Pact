@@ -1,7 +1,9 @@
 const randomUUID = () => crypto.randomUUID()
 import { describe, expect, it } from 'vitest'
 
+import { MAX_COMMENTS_PER_MESSAGE } from './anchored-comments.js'
 import {
+  activeUnresolvedReview,
   advanceAutomaticCollaboration,
   advanceCollaboration,
   buildBoundedNativePlanId,
@@ -2340,5 +2342,269 @@ describe('2-of-3 active agent pair invariants', () => {
       notice: undefined,
     })
     expect(activeRecovered.planSyncPaused).toBeUndefined()
+  })
+})
+
+describe('Module B3 unresolved review persistence, 0-diff retirement, and fix attachments', () => {
+  it('keeps Open Mode code_review and plan_review actionable across pure Q&A turns and clears on new artifacts, 0-diff Fix, or restore', () => {
+    const reviewRunId = randomUUID()
+    const qaRunId = randomUUID()
+    const fixRunId = randomUUID()
+    const reviewedPlanRef = plan()
+
+    // 1. Open Mode code_review (changes_requested) persists across pure Q&A (0 code changes).
+    const codeReviewTask = task({
+      openMode: true,
+      kind: 'review',
+      stage: 'code_review',
+      actor: 'claude',
+      status: 'waiting',
+      automation: 'paused',
+      runId: reviewRunId,
+      lastCodeActor: 'codex',
+      review: {
+        runId: reviewRunId,
+        actor: 'claude',
+        stage: 'code_review',
+        verdict: 'changes_requested',
+        inputSequence: 0,
+        document: document(),
+      },
+    })
+    expect(activeUnresolvedReview(codeReviewTask)?.runId).toBe(reviewRunId)
+
+    const qaAuth: CollaborationTurnAuthorization = {
+      runId: qaRunId,
+      taskId: codeReviewTask.id,
+      taskRevision: codeReviewTask.revision + 1,
+      stage: 'collaborate',
+      actor: 'claude',
+      inputSequence: 0,
+    }
+    const afterPureQa = settleCollaborationStage(
+      {
+        ...codeReviewTask,
+        stage: 'collaborate',
+        actor: 'claude',
+        status: 'running',
+        runId: qaRunId,
+      },
+      {
+        kind: 'collaborate',
+        authorization: qaAuth,
+        hasCodeChanges: false,
+        hasPublishedPlan: false,
+      },
+    )
+    expect(activeUnresolvedReview(afterPureQa)?.runId).toBe(reviewRunId)
+    expect(deriveCollaborationDecision(afterPureQa, limits).availableActions).toContain('fix')
+    expect(afterPureQa.review?.resolvedByRunId).toBeUndefined()
+
+    // 2. Completing a 0-diff Fix turn targeting reviewRunId retires activeUnresolvedReview via resolvedByRunId.
+    const fixAuth: CollaborationTurnAuthorization = {
+      runId: fixRunId,
+      taskId: afterPureQa.id,
+      taskRevision: afterPureQa.revision + 1,
+      stage: 'collaborate',
+      actor: 'codex',
+      inputSequence: 0,
+      repairReviewRunId: reviewRunId,
+    }
+    const afterZeroDiffFix = settleCollaborationStage(
+      { ...afterPureQa, stage: 'collaborate', actor: 'codex', status: 'running', runId: fixRunId },
+      {
+        kind: 'collaborate',
+        authorization: fixAuth,
+        hasCodeChanges: false,
+        hasPublishedPlan: false,
+      },
+    )
+    expect(afterZeroDiffFix.review?.resolvedByRunId).toBe(fixRunId)
+    expect(activeUnresolvedReview(afterZeroDiffFix)).toBeUndefined()
+    expect(deriveCollaborationDecision(afterZeroDiffFix, limits).availableActions).not.toContain(
+      'fix',
+    )
+
+    // 3. supersededByRestore or new unreviewedCodeActor also clears activeUnresolvedReview.
+    expect(
+      activeUnresolvedReview({
+        ...afterPureQa,
+        review: { ...afterPureQa.review!, supersededByRestore: true },
+      }),
+    ).toBeUndefined()
+    expect(activeUnresolvedReview({ ...afterPureQa, unreviewedCodeActor: 'codex' })).toBeUndefined()
+
+    // 4. Open Mode plan_review (changes_requested) retains unreviewedPlanActor for the reviewed plan version
+    //    yet stays actionable via activeUnresolvedReview across Q&A until a newer plan is published.
+    const planReviewTask = task({
+      openMode: true,
+      kind: 'plan',
+      stage: 'collaborate',
+      actor: 'claude',
+      status: 'waiting',
+      automation: 'paused',
+      runId: qaRunId,
+      planVersion: 1,
+      planAuthor: 'codex',
+      planReference: reviewedPlanRef,
+      unreviewedPlanActor: 'codex',
+      review: {
+        runId: reviewRunId,
+        actor: 'claude',
+        stage: 'plan_review',
+        verdict: 'changes_requested',
+        inputSequence: 0,
+        planReference: reviewedPlanRef,
+        document: document(),
+      },
+    })
+    expect(activeUnresolvedReview(planReviewTask)?.runId).toBe(reviewRunId)
+    expect(deriveCollaborationDecision(planReviewTask, limits).availableActions).toContain('fix')
+    expect(deriveCollaborationDecision(planReviewTask, limits).availableActions).not.toContain(
+      'review_plan',
+    )
+
+    // Publishing Plan v2 retires activeUnresolvedReview and restores review_plan.
+    const nextPlanRef = { ...plan(), version: 2 }
+    const withNewPlan = {
+      ...planReviewTask,
+      planVersion: 2,
+      planReference: nextPlanRef,
+      unreviewedPlanActor: 'codex' as const,
+    }
+    expect(activeUnresolvedReview(withNewPlan)).toBeUndefined()
+    expect(deriveCollaborationDecision(withNewPlan, limits).availableActions).toContain(
+      'review_plan',
+    )
+    expect(deriveCollaborationDecision(withNewPlan, limits).availableActions).not.toContain('fix')
+
+    // 5. Phase 1 (non-Open Mode) plan_review with changes_requested is never exposed as Open Mode activeUnresolvedReview
+    //    when moved to another runId and never exposes 'fix' action.
+    const phase1PlanReview = task({
+      openMode: false,
+      kind: 'plan',
+      stage: 'plan_review',
+      actor: 'claude',
+      status: 'waiting',
+      automation: 'paused',
+      runId: qaRunId,
+      planVersion: 1,
+      planReference: reviewedPlanRef,
+      review: {
+        runId: reviewRunId,
+        actor: 'claude',
+        stage: 'plan_review',
+        verdict: 'changes_requested',
+        inputSequence: 0,
+        planReference: reviewedPlanRef,
+        document: document(),
+      },
+    })
+    expect(activeUnresolvedReview(phase1PlanReview)).toBeUndefined()
+    expect(deriveCollaborationDecision(phase1PlanReview, limits).availableActions).not.toContain(
+      'fix',
+    )
+  })
+
+  it('validates fix-only attachments, comment cap/uniqueness, freezeDrafts, and expectedCommentsRevision in collaborationActionInputSchema', () => {
+    const base = {
+      sessionId: randomUUID(),
+      taskId: randomUUID(),
+      revision: 3,
+      clientMessageId: randomUUID(),
+    }
+    const c1 = randomUUID()
+    const c2 = randomUUID()
+
+    // Valid fix with note + frozen draft comments + selectedFindingIds
+    expect(
+      collaborationActionInputSchema.safeParse({
+        ...base,
+        action: 'fix',
+        selectedFindingIds: ['f1', 'f2'],
+        note: '  Please keep backwards compatibility.  ',
+        commentIds: [c1, c2],
+        expectedCommentsRevision: 4,
+        freezeDrafts: true,
+      }).success,
+    ).toBe(true)
+
+    // Valid fix with freezeDrafts: true and omitted commentIds (used when paginated drafts exceed resident window)
+    expect(
+      collaborationActionInputSchema.safeParse({
+        ...base,
+        action: 'fix',
+        expectedCommentsRevision: 4,
+        freezeDrafts: true,
+      }).success,
+    ).toBe(true)
+
+    // Rejects attachments on non-fix actions
+    for (const action of ['review_code', 'review_plan', 'execute', 'retry'] as const) {
+      expect(
+        collaborationActionInputSchema.safeParse({
+          ...base,
+          action,
+          note: 'Not allowed here',
+        }).success,
+      ).toBe(false)
+      expect(
+        collaborationActionInputSchema.safeParse({
+          ...base,
+          action,
+          freezeDrafts: true,
+          expectedCommentsRevision: 1,
+        }).success,
+      ).toBe(false)
+    }
+
+    // Rejects duplicate commentIds
+    expect(
+      collaborationActionInputSchema.safeParse({
+        ...base,
+        action: 'fix',
+        commentIds: [c1, c1],
+        expectedCommentsRevision: 1,
+        freezeDrafts: true,
+      }).success,
+    ).toBe(false)
+
+    // Rejects > MAX_COMMENTS_PER_MESSAGE commentIds
+    expect(
+      collaborationActionInputSchema.safeParse({
+        ...base,
+        action: 'fix',
+        commentIds: Array.from({ length: MAX_COMMENTS_PER_MESSAGE + 1 }, () => randomUUID()),
+        expectedCommentsRevision: 1,
+        freezeDrafts: true,
+      }).success,
+    ).toBe(false)
+
+    // Rejects freezeDrafts: false with non-empty commentIds
+    expect(
+      collaborationActionInputSchema.safeParse({
+        ...base,
+        action: 'fix',
+        commentIds: [c1],
+        expectedCommentsRevision: 1,
+        freezeDrafts: false,
+      }).success,
+    ).toBe(false)
+
+    // Rejects freezeDrafts: true or non-empty commentIds without expectedCommentsRevision
+    expect(
+      collaborationActionInputSchema.safeParse({
+        ...base,
+        action: 'fix',
+        freezeDrafts: true,
+      }).success,
+    ).toBe(false)
+    expect(
+      collaborationActionInputSchema.safeParse({
+        ...base,
+        action: 'fix',
+        commentIds: [c1],
+      }).success,
+    ).toBe(false)
   })
 })

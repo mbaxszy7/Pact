@@ -114,6 +114,13 @@ export function useConversationPlanPreview(options: UseConversationPlanPreviewOp
   const [currentPlan, setCurrentPlan] = useState<{
     sessionId: string
     task?: CollaborationTask | undefined
+    actionable?: boolean | undefined
+    availableActions?:
+      | Extract<ConversationPage, { scope: 'collaboration' }>['view']['availableActions']
+      | undefined
+    reviewFindings?:
+      | Extract<ConversationPage, { scope: 'collaboration' }>['view']['reviewFindings']
+      | undefined
     replacement?:
       | Extract<ConversationPage, { scope: 'collaboration' }>['view']['replacement']
       | undefined
@@ -165,6 +172,9 @@ export function useConversationPlanPreview(options: UseConversationPlanPreviewOp
         setCurrentPlan({
           sessionId: requested.sessionId,
           task,
+          actionable: view.actionable,
+          availableActions: view.availableActions,
+          reviewFindings: view.reviewFindings,
           replacement: view.replacement,
           source: view.planSource,
           planSync: view.planSync,

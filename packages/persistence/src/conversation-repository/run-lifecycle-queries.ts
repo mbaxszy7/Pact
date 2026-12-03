@@ -20,6 +20,7 @@ import {
   pactEntryPrimary,
   parseComposerCommandPrefix,
   resolveActiveAgentPair,
+  resolveLegacyCompatibleTaskStageRoles,
   workspaceChangeSetSchema,
   workspaceRestoreMessageMetaSchema,
   type AgentRun,
@@ -52,6 +53,7 @@ import {
   relayDecisions,
   sessions,
   sessionSettingsRevisions,
+  workflowReviewFindings,
   workflowTurns,
   workspaceChangeSets,
 } from '../schema/index.js'
@@ -391,7 +393,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         !input.originSideChat &&
         session.commentsRevision !== input.expectedCommentsRevision
       ) {
-        throw new Error('Comment drafts changed. Refresh and try again.')
+        throw new RunOperationConflictError('Comment drafts changed. Refresh and try again.')
       }
       const activeRun = transaction
         .select({ id: agentRuns.id })
@@ -918,10 +920,18 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           userAuthority,
           admittedAction?.relayWorkRef,
           currentTask,
-          admittedAction?.selectedFindingIds && admittedAction.targetedRepairRef
+          admittedAction?.repairReviewRunId ||
+            (admittedAction?.selectedFindingIds && admittedAction.targetedRepairRef)
             ? {
-                selectedFindingIds: admittedAction.selectedFindingIds,
-                targetedRepairRef: admittedAction.targetedRepairRef,
+                ...(admittedAction.repairReviewRunId
+                  ? { repairReviewRunId: admittedAction.repairReviewRunId }
+                  : {}),
+                ...(admittedAction.selectedFindingIds && admittedAction.targetedRepairRef
+                  ? {
+                      selectedFindingIds: admittedAction.selectedFindingIds,
+                      targetedRepairRef: admittedAction.targetedRepairRef,
+                    }
+                  : {}),
               }
             : undefined,
         )
@@ -1538,7 +1548,9 @@ export function recordWorkspaceChanges(
       activeTaskBeforeRecompute &&
       !activeTaskBeforeRecompute.ending &&
       activeTaskBeforeRecompute.review?.stage === 'code_review' &&
-      activeTaskBeforeRecompute.review.verdict === 'accepted' &&
+      (activeTaskBeforeRecompute.review.verdict === 'accepted' ||
+        (activeTaskBeforeRecompute.review.verdict === 'changes_requested' &&
+          !activeTaskBeforeRecompute.review.supersededByRestore)) &&
       latestMutation
     ) {
       const reviewRunId = activeTaskBeforeRecompute.review.runId
@@ -1750,15 +1762,27 @@ function isReviewSupersededByWorkspaceMutation(
   latestMutation: { sequence: number; createdAt: string } | undefined,
 ): boolean {
   if (!latestMutation) return false
-  const reviewMaxSeq = db
-    .select({ value: max(agentEventJournal.sequence) })
-    .from(agentEventJournal)
-    .where(
-      and(eq(agentEventJournal.sessionId, sessionId), eq(agentEventJournal.runId, reviewRunId)),
-    )
+  const settledSeq = db
+    .select({ value: workflowReviewFindings.settledJournalSeq })
+    .from(workflowReviewFindings)
+    .where(eq(workflowReviewFindings.runId, reviewRunId))
     .get()?.value
-  if (reviewMaxSeq !== null && reviewMaxSeq !== undefined) {
-    return latestMutation.sequence > reviewMaxSeq
+  const baselineSeq =
+    settledSeq !== null && settledSeq !== undefined
+      ? settledSeq
+      : db
+          .select({ value: max(agentEventJournal.sequence) })
+          .from(agentEventJournal)
+          .where(
+            and(
+              eq(agentEventJournal.sessionId, sessionId),
+              eq(agentEventJournal.runId, reviewRunId),
+              inArray(agentEventJournal.eventType, ['workflow.review_observed', 'turn.completed']),
+            ),
+          )
+          .get()?.value
+  if (baselineSeq !== null && baselineSeq !== undefined) {
+    return latestMutation.sequence > baselineSeq
   }
   return reviewCreatedAt ? latestMutation.createdAt >= reviewCreatedAt : true
 }
@@ -1769,24 +1793,34 @@ export function invalidateAcceptedCodeReviewInTx(
   reasonKind: 'restore' | 'undo',
 ): string[] {
   const task = repo.collaboration(sessionId)
-  if (
-    !task ||
-    task.ending ||
-    task.review?.stage !== 'code_review' ||
-    task.review.verdict !== 'accepted'
-  ) {
+  if (!task || task.ending || task.review?.stage !== 'code_review') {
     return []
   }
-  const previousReviewer = task.review.actor
   const previousReviewRunId = task.review.runId
-  const taskPair: readonly [RuntimeAgentId, RuntimeAgentId] = [task.owner, task.reviewer]
+  const previousReviewer = task.review.actor
+  const isChangesRequested = task.review.verdict === 'changes_requested'
+  const isAccepted = task.review.verdict === 'accepted'
+  if (!isAccepted && !isChangesRequested) {
+    return []
+  }
+  if (isChangesRequested && task.review.supersededByRestore) {
+    return []
+  }
+  const codeRoles = resolveLegacyCompatibleTaskStageRoles(task)
+  const taskPair: readonly [RuntimeAgentId, RuntimeAgentId] =
+    task.owner !== task.reviewer
+      ? [task.owner, task.reviewer]
+      : [codeRoles.codeAuthor, codeRoles.codeReviewer]
   task.unreviewedCodeActor = task.lastCodeActor ?? otherAgent(previousReviewer, taskPair)
-  task.review = undefined
+  task.review = isChangesRequested ? { ...task.review, supersededByRestore: true } : undefined
   task.reviewControlCoverage = undefined
   task.openMode = true
   if (task.status === 'complete') task.status = 'waiting'
-  task.notice =
-    reasonKind === 'undo'
+  task.notice = isChangesRequested
+    ? reasonKind === 'undo'
+      ? 'Workspace files were undone after the last code review. Review code again before continuing.'
+      : 'Workspace files were restored after the last code review. Review code again before continuing.'
+    : reasonKind === 'undo'
       ? 'Workspace files were undone after the last accepted code review. Review code again before treating these changes as accepted.'
       : 'Workspace files were restored after the last accepted code review. Review code again before treating these changes as accepted.'
   task.revision++

@@ -8,9 +8,22 @@ import {
   TextWrap,
   X,
 } from 'lucide-react'
-import { Component, lazy, Suspense, useMemo, useRef, useState, type ReactNode } from 'react'
+import {
+  Component,
+  lazy,
+  Suspense,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
 
-import type { FileCommentAnchor, ProjectFile } from '@pact/contracts'
+import {
+  buildFileLineRangeCommentAnchor,
+  type FileCommentAnchor,
+  type ProjectFile,
+} from '@pact/contracts'
 
 import type { ProjectFileTarget } from '../conversation/MessageMarkdown'
 import type { FileLocation } from './file-location'
@@ -70,6 +83,8 @@ interface FileCommentDraft {
   anchor: FileCommentAnchor
   quote: string
   body: string
+  findingId?: string | undefined
+  changedAfterReview?: boolean | undefined
 }
 
 const MAX_COMMENT_DRAFTS = 8
@@ -346,25 +361,53 @@ function FileContent({
   ) => Promise<FileCommentSaveOutcome>
   commentingDisabled: boolean
 }): React.JSX.Element {
-  const location = useMemo<FileLocation | undefined>(
-    () =>
-      file.lineStart
-        ? {
-            lineStart: file.lineStart,
-            lineEnd: file.lineEnd,
-            startColumn: target.startColumn,
-            endColumn: target.endColumn,
-          }
-        : undefined,
-    [file.lineStart, file.lineEnd, target.startColumn, target.endColumn],
-  )
+  const autoStartLine = target.autoComment?.startLine
+  const autoEndLine = target.autoComment?.endLine
+  const clampTargetStartLine = target.clampLineRange ? target.lineStart : undefined
+  const clampTargetEndLine = target.clampLineRange ? target.lineEnd : undefined
+  const location = useMemo<FileLocation | undefined>(() => {
+    const rawStart = file.lineStart ?? autoStartLine ?? clampTargetStartLine
+    const rawEnd = file.lineEnd ?? autoEndLine ?? clampTargetEndLine
+    if (rawStart === undefined) return undefined
+    const lineStart =
+      file.lineCount > 0 ? Math.min(Math.max(1, rawStart), file.lineCount) : rawStart
+    const lineEnd =
+      rawEnd !== undefined
+        ? file.lineCount > 0
+          ? Math.min(Math.max(lineStart, rawEnd), file.lineCount)
+          : Math.max(lineStart, rawEnd)
+        : undefined
+    return {
+      lineStart,
+      lineEnd,
+      startColumn: target.startColumn,
+      endColumn: target.endColumn,
+    }
+  }, [
+    file.lineStart,
+    file.lineEnd,
+    file.lineCount,
+    autoStartLine,
+    autoEndLine,
+    clampTargetStartLine,
+    clampTargetEndLine,
+    target.startColumn,
+    target.endColumn,
+  ])
   const fileKey = `${file.relativePath}:${file.contentHash}`
   const [draftsByKey, setDraftsByKey] = useState<ReadonlyMap<string, FileCommentDraft>>(
     () => new Map(),
   )
   const [draftLimitNotice, setDraftLimitNotice] = useState<string | undefined>()
   const [pendingReplacement, setPendingReplacement] = useState<
-    { fileKey: string; anchor: FileCommentAnchor; quote: string } | undefined
+    | {
+        fileKey: string
+        anchor: FileCommentAnchor
+        quote: string
+        findingId?: string | undefined
+        changedAfterReview?: boolean | undefined
+      }
+    | undefined
   >()
   const [savingRequest, setSavingRequest] = useState<
     { requestId: string; draftId: string; fileKey: string } | undefined
@@ -372,7 +415,34 @@ function FileContent({
   const savingRequestRef = useRef<
     { requestId: string; draftId: string; fileKey: string } | undefined
   >(undefined)
+  const [handledAutoCommentKey, setHandledAutoCommentKey] = useState<string | undefined>()
+  const commentTextareaRef = useRef<HTMLTextAreaElement | null>(null)
   const selection = draftsByKey.get(fileKey)
+  const selectionFindingId = selection?.findingId
+  const selectionStartLine = selection?.anchor.startLine
+  const selectionEndLine = selection?.anchor.endLine
+  const selectionStartColumn = selection?.anchor.startColumn
+  const selectionEndColumn = selection?.anchor.endColumn
+  const effectiveLocation = useMemo<FileLocation | undefined>(
+    () =>
+      location ??
+      (selectionFindingId && selectionStartLine !== undefined
+        ? {
+            lineStart: selectionStartLine,
+            lineEnd: selectionEndLine,
+            startColumn: selectionStartColumn,
+            endColumn: selectionEndColumn,
+          }
+        : undefined),
+    [
+      location,
+      selectionFindingId,
+      selectionStartLine,
+      selectionEndLine,
+      selectionStartColumn,
+      selectionEndColumn,
+    ],
+  )
   const activePendingReplacement =
     pendingReplacement?.fileKey === fileKey ? pendingReplacement : undefined
   const savingCurrent =
@@ -389,10 +459,20 @@ function FileContent({
     setDraftLimitNotice(undefined)
   }
 
-  const startCommentDraft = (anchor: FileCommentAnchor, quote: string): void => {
+  const startCommentDraft = (
+    anchor: FileCommentAnchor,
+    quote: string,
+    meta?: { findingId?: string | undefined; changedAfterReview?: boolean | undefined },
+  ): void => {
     const existing = draftsByKey.get(fileKey)
     if (existing && existing.body.trim().length > 0) {
-      setPendingReplacement({ fileKey, anchor, quote })
+      setPendingReplacement({
+        fileKey,
+        anchor,
+        quote,
+        findingId: meta?.findingId,
+        changedAfterReview: meta?.changedAfterReview,
+      })
       return
     }
     const newDraft: FileCommentDraft = {
@@ -403,6 +483,8 @@ function FileContent({
       anchor,
       quote,
       body: '',
+      findingId: meta?.findingId,
+      changedAfterReview: meta?.changedAfterReview,
     }
     const preview = putBoundedCommentDraft(draftsByKey, fileKey, newDraft)
     if (preview.evictedBlocked) {
@@ -418,6 +500,43 @@ function FileContent({
       return result.evictedBlocked ? current : result.next
     })
   }
+
+  const autoComment = target.autoComment
+  const autoCommentKey = autoComment
+    ? `${requestId ?? ''}:${fileKey}:${autoComment.findingId}:${autoComment.startLine}:${autoComment.endLine}`
+    : undefined
+  if (
+    autoComment &&
+    autoCommentKey &&
+    !commentingDisabled &&
+    !file.isExternal &&
+    handledAutoCommentKey !== autoCommentKey
+  ) {
+    setHandledAutoCommentKey(autoCommentKey)
+    const rawStartLine = autoComment.startLine
+    const rawEndLine = autoComment.endLine
+    const clampedStartLine =
+      file.lineCount > 0 ? Math.min(Math.max(1, rawStartLine), file.lineCount) : rawStartLine
+    const clampedEndLine =
+      file.lineCount > 0
+        ? Math.min(Math.max(clampedStartLine, rawEndLine), file.lineCount)
+        : rawEndLine
+    const built = buildFileLineRangeCommentAnchor(file, clampedStartLine, clampedEndLine)
+    if (!built.ok) {
+      setDraftLimitNotice(built.message)
+    } else {
+      startCommentDraft(built.anchor, built.anchor.quote, {
+        findingId: autoComment.findingId,
+        changedAfterReview: autoComment.changedAfterReview,
+      })
+    }
+  }
+
+  useEffect(() => {
+    if (selection?.draftId) {
+      commentTextareaRef.current?.focus()
+    }
+  }, [selection?.draftId])
 
   const saveSelection = async (): Promise<void> => {
     if (!selection?.body.trim() || commentingDisabled || savingRequestRef.current) return
@@ -516,9 +635,9 @@ function FileContent({
   }
   const plainTextFallback = (
     <PlainFileViewer
-      key={`${file.relativePath}:${file.contentHash}:${file.lineStart ?? ''}:${file.lineEnd ?? ''}`}
+      key={`${file.relativePath}:${file.contentHash}:${effectiveLocation?.lineStart ?? ''}:${effectiveLocation?.lineEnd ?? ''}`}
       file={file}
-      location={location}
+      location={effectiveLocation}
       wrapLines={language ? true : wrapPlain}
     />
   )
@@ -536,8 +655,9 @@ function FileContent({
               content={file.content}
               contentHash={file.contentHash}
               language={language}
-              location={location}
+              location={effectiveLocation}
               openRequest={requestId ?? target}
+              activeCommentRange={selection?.anchor}
               onCreateComment={
                 language === 'plaintext' || commentingDisabled || file.isExternal
                   ? undefined
@@ -545,7 +665,7 @@ function FileContent({
                       startCommentDraft(
                         {
                           type: 'file',
-                          path: file.relativePath.replace(/\\/gu, '/'),
+                          path: file.anchorPath ?? file.relativePath.replace(/\\/gu, '/'),
                           contentHash: file.contentHash,
                           startLine: range.startLine,
                           startColumn: range.startColumn,
@@ -625,6 +745,8 @@ function FileContent({
                         anchor: replacement.anchor,
                         quote: replacement.quote,
                         body: '',
+                        findingId: replacement.findingId,
+                        changedAfterReview: replacement.changedAfterReview,
                       })
                       return result.evictedBlocked ? current : result.next
                     })
@@ -635,10 +757,29 @@ function FileContent({
               </div>
             </div>
           ) : null}
-          <p className="line-clamp-2 text-caption text-secondary" title={selection.quote}>
-            Comment on “{selection.quote}”
-          </p>
+          {selection.changedAfterReview ? (
+            <div className="mb-2 rounded-lg bg-status-warning-muted px-2.5 py-1.5 text-caption text-status-warning-foreground">
+              File changed since review — verify the highlighted live lines before saving.
+            </div>
+          ) : null}
+          <div className="flex items-center justify-between gap-2">
+            <p
+              className="min-w-0 flex-1 line-clamp-2 text-caption text-secondary"
+              title={selection.quote}
+            >
+              Comment on “{selection.quote}”
+            </p>
+            {selection.findingId ? (
+              <span className="shrink-0 rounded-md bg-surface-muted px-1.5 py-0.5 font-mono text-[11px] text-secondary">
+                {selection.findingId} · L{selection.anchor.startLine}
+                {selection.anchor.endLine !== selection.anchor.startLine
+                  ? `–${selection.anchor.endLine}`
+                  : ''}
+              </span>
+            ) : null}
+          </div>
           <textarea
+            ref={commentTextareaRef}
             className="mt-2 min-h-16 w-full resize-y rounded-control bg-surface-muted p-2 text-caption text-primary outline-none focus:outline-2 focus:outline-focus"
             value={selection.body}
             disabled={commentingDisabled}

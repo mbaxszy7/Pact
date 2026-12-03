@@ -19,6 +19,7 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 
 import {
+  activeUnresolvedReview,
   agentDisplayName,
   collaborationActor,
   collaborationMarkdownNodeSchema,
@@ -497,7 +498,11 @@ export function readPage(
       })
     const planRecovery = Boolean(task && current && repo.needsWorkflowPlanRecovery(task.runId))
     const stage = task && !planRecovery ? collaborationNextStage(task) : undefined
-    const summaryRunId = input.runId ?? task?.review?.runId ?? task?.runId
+    const summaryRunId =
+      input.runId ??
+      (task ? activeUnresolvedReview(task)?.runId : undefined) ??
+      task?.review?.runId ??
+      task?.runId
     const reviewFindings = summaryRunId ? repo.reviewFindingsSummary(summaryRunId) : undefined
     return {
       scope: 'collaboration',

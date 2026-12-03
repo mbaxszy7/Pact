@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 
 import {
+  activeUnresolvedReview,
   advanceCollaboration,
   collaborationActionSchema,
   collaborationActor,
@@ -44,6 +45,7 @@ import {
   relayDecisions,
   runReexecutionOperations,
   schedulingBudgetReservations,
+  sessions,
   sessionSettingsRevisions,
   workflowReviewFindings,
   workflowTurns,
@@ -942,6 +944,28 @@ function inheritedTargetedRepairForRetry(
   return verified
 }
 
+function inheritedRepairReviewRunIdForRetry(
+  repo: ConversationRepositoryHost,
+  task: CollaborationTask,
+): string | undefined {
+  const sourceRunId = resolveCheckpointBusinessRunId(repo, task, true)
+  if (!sourceRunId) return undefined
+  const turn = repo.database
+    .select({ authorizationJson: workflowTurns.authorizationJson })
+    .from(workflowTurns)
+    .where(and(eq(workflowTurns.runId, sourceRunId), eq(workflowTurns.taskId, task.id)))
+    .get()
+  if (!turn) return undefined
+  try {
+    const parsed = collaborationTurnAuthorizationSchema.safeParse(
+      JSON.parse(turn.authorizationJson),
+    )
+    return parsed.success ? parsed.data.repairReviewRunId : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /** Capture the exact user action synchronously, before any preparation or advice await. */
 export function prepareCollaborationAction(
   repo: ConversationRepositoryHost,
@@ -976,6 +1000,19 @@ export function prepareCollaborationAction(
         throw new RunOperationConflictError(
           'Resolve the current input or native recovery before starting this action.',
         )
+      if (
+        input.action === 'fix' &&
+        (input.freezeDrafts === true || (input.commentIds?.length ?? 0) > 0)
+      ) {
+        const sessionRow = repo.database
+          .select({ commentsRevision: sessions.commentsRevision })
+          .from(sessions)
+          .where(eq(sessions.id, input.sessionId))
+          .get()
+        if (!sessionRow || sessionRow.commentsRevision !== input.expectedCommentsRevision) {
+          throw new RunOperationConflictError('Comment drafts changed. Refresh and try again.')
+        }
+      }
       repo.assertRelayDecisionResolved(task.sessionId, duplicate?.id, true)
       let next: CollaborationTask
       try {
@@ -995,7 +1032,7 @@ export function prepareCollaborationAction(
       let selectedFindingIdsJson: string | null = null
       let selectedFindingIds: string[] | undefined
       if (input.action === 'fix' && input.selectedFindingIds !== undefined) {
-        const latestReview = task.review?.runId === task.runId ? task.review : undefined
+        const latestReview = activeUnresolvedReview(task)
         if (!latestReview) {
           throw new RunOperationConflictError('There is no current review for selective repair.')
         }
@@ -1124,6 +1161,7 @@ export function admitCollaborationAction(
   | {
       userAuthority: NonNullable<CollaborationTurnAuthorization['userAuthority']>
       relayWorkRef?: CollaborationDocument
+      repairReviewRunId?: string
       selectedFindingIds?: string[]
       targetedRepairRef?: CollaborationDocument
     }
@@ -1380,9 +1418,17 @@ export function admitCollaborationAction(
     current.runId,
     receipt,
   )
+  let repairReviewRunId: string | undefined
   let selectedFindingIds: string[] | undefined
   let targetedRepairRef: CollaborationDocument | undefined
+  if (receipt.action === 'fix') {
+    const activeReview = activeUnresolvedReview(current)
+    if (activeReview?.verdict === 'changes_requested') {
+      repairReviewRunId = activeReview.runId
+    }
+  }
   if (receipt.action === 'retry') {
+    repairReviewRunId = inheritedRepairReviewRunIdForRetry(repo, current)
     const inherited = inheritedTargetedRepairForRetry(repo, current)
     if (storedIds) {
       if (!inherited || !isDeepStrictEqual(inherited.selectedFindingIds, storedIds)) {
@@ -1403,12 +1449,13 @@ export function admitCollaborationAction(
         'Selected review findings are only valid for repair actions.',
       )
     }
-    const review = current.review
-    if (!review || review.verdict !== 'changes_requested' || review.runId !== current.runId) {
+    const review = activeUnresolvedReview(current)
+    if (!review || review.verdict !== 'changes_requested') {
       throw new RunOperationConflictError(
         'The review referenced by the selected findings is no longer current.',
       )
     }
+    repairReviewRunId = review.runId
     const resolved = resolveTargetedReviewFindings(repo, review.runId, storedIds)
     if (resolved.allSelected) {
       throw new RunOperationConflictError(
@@ -1456,6 +1503,7 @@ export function admitCollaborationAction(
       purpose: continuation ? 'write_continuation' : 'action',
     },
     ...(relayWorkRef ? { relayWorkRef } : {}),
+    ...(repairReviewRunId ? { repairReviewRunId } : {}),
     ...(selectedFindingIds && targetedRepairRef ? { selectedFindingIds, targetedRepairRef } : {}),
   }
 }

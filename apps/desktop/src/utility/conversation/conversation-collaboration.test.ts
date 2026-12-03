@@ -1,6 +1,6 @@
 import { eq, sql } from 'drizzle-orm'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
@@ -6063,4 +6063,334 @@ it('preserves an awaiting optional Relay suggestion when an unavailable Fix is r
     active: 0,
     revision: beforeDecision.revision + 1,
   })
+})
+
+it('executes unified Fix with note + frozen draft comments, rejects stale commentsRevision without side effects, and keeps Open Mode plan_review fixable across pure Q&A', async () => {
+  // 1. Open Mode code_review: unified Fix with note + frozen draft comments + stale commentsRevision CONFLICT guard.
+  const f = await fixture('codex')
+  native.nextReview = {
+    verdict: 'changes_requested',
+    findings: [
+      {
+        id: 'f1',
+        severity: 'critical',
+        blocking: true,
+        title: 'Missing validation',
+        body: 'Validate cookie payload.',
+      },
+      {
+        id: 'f2',
+        severity: 'medium',
+        blocking: false,
+        title: 'Refactor helper',
+        body: 'Extract parser.',
+      },
+    ],
+  }
+  expect((await f.flow.send(f.input('/review Audit cookie parser.'))).ok).toBe(true)
+  await f.settled()
+
+  // Save a draft comment anchored to a real file in the project directory.
+  const projectDir = f.db.projectCatalogRepository.find(
+    f.db.sessionRepository.find(f.sessionId)!.projectId,
+  )!.directoryPath
+  const cookieContent = [
+    'export function parseSessionCookie(raw?: string) {',
+    '  if (!raw) return null',
+    '  const encoded = raw.trim()',
+    '  return decodeURIComponent(encoded)',
+    '}',
+  ].join('\n')
+  await mkdir(join(projectDir, 'src'), { recursive: true })
+  await writeFile(join(projectDir, 'src/cookie-parser.ts'), cookieContent, 'utf8')
+  const commentId = randomUUID()
+  const initialDrafts = f.db.conversationRepository.readPage({
+    scope: 'drafts',
+    sessionId: f.sessionId,
+  })
+  if (initialDrafts.scope !== 'drafts') throw Error('Missing initial drafts')
+  expect(
+    (
+      await f.flow.saveCommentDraft({
+        mode: 'create',
+        sessionId: f.sessionId,
+        commentId,
+        expectedCommentsRevision: initialDrafts.commentsRevision,
+        body: 'Keep null return on malformed URI.',
+        anchor: {
+          type: 'file',
+          path: 'src/cookie-parser.ts',
+          contentHash: createHash('sha256').update(cookieContent).digest('hex'),
+          startLine: 4,
+          startColumn: 3,
+          endLine: 4,
+          endColumn: 37,
+          quote: 'return decodeURIComponent(encoded)',
+        },
+      })
+    ).ok,
+  ).toBe(true)
+
+  const draftsWithComment = f.db.conversationRepository.readPage({
+    scope: 'drafts',
+    sessionId: f.sessionId,
+  })
+  if (draftsWithComment.scope !== 'drafts') throw Error('Missing drafts with comment')
+  expect(draftsWithComment.comments).toHaveLength(1)
+
+  const reviewed = f.db.conversationRepository.collaboration(f.sessionId)!
+  const reviewRunId = reviewed.review!.runId
+
+  // Pure Q&A turn (0 code changes) leaves the unresolved review active.
+  native.noCodeChanges = true
+  const inputsBeforeQa = native.inputs.length
+  expect(
+    (
+      await f.flow.send({
+        sessionId: f.sessionId,
+        clientMessageId: randomUUID(),
+        content: '@claude Why is f1 critical?',
+        commentIds: [],
+        expectedCommentsRevision: draftsWithComment.commentsRevision,
+        freezeDrafts: false,
+      })
+    ).ok,
+  ).toBe(true)
+  await vi.waitFor(() => expect(native.inputs.length).toBeGreaterThan(inputsBeforeQa))
+  await f.settled()
+
+  const afterQa = f.db.conversationRepository.collaboration(f.sessionId)!
+  expect(afterQa.review?.runId).toBe(reviewRunId)
+  expect(afterQa.review?.resolvedByRunId).toBeUndefined()
+
+  // Stale commentsRevision returns CONFLICT with ZERO side effects (draft remains unfrozen, no extra receipt/input).
+  const inputsBeforeConflict = native.inputs.length
+  const receiptsBeforeConflict = f.db.drizzle
+    .select()
+    .from(collaborationActionReceipts)
+    .where(eq(collaborationActionReceipts.sessionId, f.sessionId))
+    .all().length
+  const conflict = await f.flow.actOnCollaboration({
+    sessionId: f.sessionId,
+    taskId: afterQa.id,
+    revision: afterQa.revision,
+    action: 'fix',
+    clientMessageId: randomUUID(),
+    selectedFindingIds: ['f1'],
+    note: 'Please preserve existing signature.',
+    commentIds: [commentId],
+    expectedCommentsRevision: draftsWithComment.commentsRevision - 1,
+    freezeDrafts: true,
+  })
+  expect(conflict).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
+  expect(native.inputs).toHaveLength(inputsBeforeConflict)
+  expect(
+    f.db.drizzle
+      .select()
+      .from(collaborationActionReceipts)
+      .where(eq(collaborationActionReceipts.sessionId, f.sessionId))
+      .all().length,
+  ).toBe(receiptsBeforeConflict)
+  const draftsAfterConflict = f.db.conversationRepository.readPage({
+    scope: 'drafts',
+    sessionId: f.sessionId,
+  })
+  if (draftsAfterConflict.scope !== 'drafts') throw Error('Missing drafts after conflict')
+  expect(draftsAfterConflict.comments).toHaveLength(1)
+
+  // Fresh commentsRevision succeeds: note appended, draft frozen into promptEnvelope, repairReviewRunId stamped,
+  // and 0-diff Fix completion retires activeUnresolvedReview via resolvedByRunId.
+  const fixResult = await f.flow.actOnCollaboration({
+    sessionId: f.sessionId,
+    taskId: afterQa.id,
+    revision: afterQa.revision,
+    action: 'fix',
+    clientMessageId: randomUUID(),
+    selectedFindingIds: ['f1'],
+    note: 'Please preserve existing signature.',
+    commentIds: [commentId],
+    expectedCommentsRevision: draftsAfterConflict.commentsRevision,
+    freezeDrafts: true,
+  })
+  expect(fixResult.ok ? 'ok' : fixResult.error).toBe('ok')
+  await f.settled()
+
+  const fixInput = native.inputs.at(-1)!
+  expect(fixInput.promptEnvelope.message.content).toContain(
+    'Fix 1 selected review finding (f1).\n\nPlease preserve existing signature.',
+  )
+  expect(fixInput.promptEnvelope.comments).toHaveLength(1)
+  expect(fixInput.promptEnvelope.comments[0]?.id).toBe(commentId)
+  expect(fixInput.promptEnvelope.collaborationAuthorization?.repairReviewRunId).toBe(reviewRunId)
+
+  const draftsAfterFix = f.db.conversationRepository.readPage({
+    scope: 'drafts',
+    sessionId: f.sessionId,
+  })
+  if (draftsAfterFix.scope !== 'drafts') throw Error('Missing drafts after fix')
+  expect(draftsAfterFix.comments).toHaveLength(0)
+
+  const afterFix = f.db.conversationRepository.collaboration(f.sessionId)!
+  expect(afterFix.review?.resolvedByRunId).toBeDefined()
+  expect(afterFix.review?.resolvedByRunId).toBe(afterFix.runId)
+
+  // 2. Open Mode plan_review (changes_requested) + pure Q&A + freezeDrafts:true with omitted commentIds freezes all server drafts!
+  native.noCodeChanges = false
+  const fPlan = await fixture('codex')
+  native.next = { plan: '# Plan v1\nInitial steps.' }
+  native.reviews = [{ verdict: 'accepted' }]
+  expect((await fPlan.flow.send(fPlan.input('/plan Draft initial plan.'))).ok).toBe(true)
+  await vi.waitFor(() =>
+    expect(fPlan.db.conversationRepository.collaboration(fPlan.sessionId)?.status).toBe('ready'),
+  )
+  await fPlan.settled()
+  const readyPlan = fPlan.db.conversationRepository.collaboration(fPlan.sessionId)!
+  expect(
+    (
+      await fPlan.flow.actOnCollaboration({
+        sessionId: fPlan.sessionId,
+        taskId: readyPlan.id,
+        revision: readyPlan.revision,
+        action: 'execute',
+        clientMessageId: randomUUID(),
+      })
+    ).ok,
+  ).toBe(true)
+  await fPlan.settled()
+
+  // Publish Plan v2 in Open Mode and run review_plan -> changes_requested.
+  native.next = { plan: '# Plan v2\nExpanded rollout.' }
+  const planOpenDrafts = fPlan.db.conversationRepository.readPage({
+    scope: 'drafts',
+    sessionId: fPlan.sessionId,
+  })
+  if (planOpenDrafts.scope !== 'drafts') throw Error('Missing open drafts')
+  const inputsBeforePlanV2 = native.inputs.length
+  expect(
+    (
+      await fPlan.flow.send({
+        sessionId: fPlan.sessionId,
+        clientMessageId: randomUUID(),
+        content: 'Draft Plan v2 for rollout.',
+        commentIds: [],
+        expectedCommentsRevision: planOpenDrafts.commentsRevision,
+      })
+    ).ok,
+  ).toBe(true)
+  await vi.waitFor(() => expect(native.inputs.length).toBeGreaterThan(inputsBeforePlanV2))
+  await fPlan.settled()
+
+  const unreviewedPlan = fPlan.db.conversationRepository.collaboration(fPlan.sessionId)!
+  native.nextReview = {
+    verdict: 'changes_requested',
+    findings: [
+      {
+        id: 'f1',
+        severity: 'high',
+        blocking: true,
+        title: 'Missing rollback',
+        body: 'Document rollback step.',
+      },
+    ],
+  }
+  expect(
+    (
+      await fPlan.flow.actOnCollaboration({
+        sessionId: fPlan.sessionId,
+        taskId: unreviewedPlan.id,
+        revision: unreviewedPlan.revision,
+        action: 'review_plan',
+        clientMessageId: randomUUID(),
+      })
+    ).ok,
+  ).toBe(true)
+  await fPlan.settled()
+
+  // Save a draft comment anchored to a real file, ask a pure Q&A question (0 new plan), then dispatch Fix with freezeDrafts:true and omitted commentIds.
+  const planProjectDir = fPlan.db.projectCatalogRepository.find(
+    fPlan.db.sessionRepository.find(fPlan.sessionId)!.projectId,
+  )!.directoryPath
+  const planFileContent = '# Plan v2\nExpanded rollout.\n'
+  await mkdir(join(planProjectDir, 'docs'), { recursive: true })
+  await writeFile(join(planProjectDir, 'docs/plan.md'), planFileContent, 'utf8')
+  const planCommentId = randomUUID()
+  const planDrafts0 = fPlan.db.conversationRepository.readPage({
+    scope: 'drafts',
+    sessionId: fPlan.sessionId,
+  })
+  if (planDrafts0.scope !== 'drafts') throw Error('Missing plan drafts')
+  expect(
+    (
+      await fPlan.flow.saveCommentDraft({
+        mode: 'create',
+        sessionId: fPlan.sessionId,
+        commentId: planCommentId,
+        expectedCommentsRevision: planDrafts0.commentsRevision,
+        body: 'Add canary metrics to rollback.',
+        anchor: {
+          type: 'file',
+          path: 'docs/plan.md',
+          contentHash: createHash('sha256').update(planFileContent).digest('hex'),
+          startLine: 1,
+          startColumn: 1,
+          endLine: 1,
+          endColumn: 10,
+          quote: '# Plan v2',
+        },
+      })
+    ).ok,
+  ).toBe(true)
+
+  const planDrafts1 = fPlan.db.conversationRepository.readPage({
+    scope: 'drafts',
+    sessionId: fPlan.sessionId,
+  })
+  if (planDrafts1.scope !== 'drafts') throw Error('Missing plan drafts 1')
+  native.noCodeChanges = true
+  const inputsBeforePlanQa = native.inputs.length
+  expect(
+    (
+      await fPlan.flow.send({
+        sessionId: fPlan.sessionId,
+        clientMessageId: randomUUID(),
+        content: '@claude Can rollback be automated?',
+        commentIds: [],
+        expectedCommentsRevision: planDrafts1.commentsRevision,
+        freezeDrafts: false,
+      })
+    ).ok,
+  ).toBe(true)
+  await vi.waitFor(() => expect(native.inputs.length).toBeGreaterThan(inputsBeforePlanQa))
+  await fPlan.settled()
+
+  const planDrafts2 = fPlan.db.conversationRepository.readPage({
+    scope: 'drafts',
+    sessionId: fPlan.sessionId,
+  })
+  if (planDrafts2.scope !== 'drafts') throw Error('Missing plan drafts 2')
+  expect(planDrafts2.comments.map((c) => c.id)).toEqual([planCommentId])
+
+  const planAfterQa = fPlan.db.conversationRepository.collaboration(fPlan.sessionId)!
+  expect(planAfterQa.review?.stage).toBe('plan_review')
+  expect(planAfterQa.unreviewedPlanActor).toBeDefined()
+  const planFixResult = await fPlan.flow.actOnCollaboration({
+    sessionId: fPlan.sessionId,
+    taskId: planAfterQa.id,
+    revision: planAfterQa.revision,
+    action: 'fix',
+    clientMessageId: randomUUID(),
+    expectedCommentsRevision: planDrafts2.commentsRevision,
+    freezeDrafts: true,
+  })
+  expect(planFixResult.ok ? 'ok' : planFixResult.error).toBe('ok')
+  await fPlan.settled()
+
+  const planFixInput = native.inputs.at(-1)!
+  expect(planFixInput.promptEnvelope.comments.map((c) => c.id)).toEqual([planCommentId])
+  const planDraftsAfter = fPlan.db.conversationRepository.readPage({
+    scope: 'drafts',
+    sessionId: fPlan.sessionId,
+  })
+  if (planDraftsAfter.scope !== 'drafts') throw Error('Missing plan drafts after')
+  expect(planDraftsAfter.comments).toHaveLength(0)
 })

@@ -1,5 +1,6 @@
 import { z } from 'zod'
 
+import { MAX_COMMENTS_PER_MESSAGE } from './anchored-comments.js'
 import {
   COLLABORATION_PAGE_BYTES,
   collaborationDocumentSchema,
@@ -475,6 +476,10 @@ export const collaborationReviewSchema = z.strictObject({
   planReference: collaborationPlanReferenceSchema.optional(),
   scopeRef: collaborationDocumentSchema.optional(),
   document: collaborationDocumentSchema,
+  /** Set when an explicit fix run targeting this review settles cleanly (including 0-diff completions). */
+  resolvedByRunId: z.string().uuid().optional(),
+  /** Set when a workspace checkpoint restore or undo supersedes this code review. */
+  supersededByRestore: z.literal(true).optional(),
 })
 export type CollaborationReview = z.infer<typeof collaborationReviewSchema>
 
@@ -664,6 +669,8 @@ export const collaborationTurnAuthorizationSchema = z.strictObject({
   relayWorkRef: collaborationDocumentSchema.optional(),
   selectedFindingIds: selectedReviewFindingIdsSchema.optional(),
   targetedRepairRef: collaborationDocumentSchema.optional(),
+  /** Host-frozen review run ID targeted by an explicit fix (or its retry) turn. */
+  repairReviewRunId: z.string().uuid().optional(),
   /** A host-verified user receipt; inherited workflow stage is never write authority. */
   userAuthority: z
     .strictObject({
@@ -947,11 +954,49 @@ export const collaborationActionInputSchema = z
     action: collaborationActionSchema,
     clientMessageId: z.string().uuid(),
     selectedFindingIds: selectedReviewFindingIdsSchema.optional(),
+    note: z.string().trim().max(32_768).optional(),
+    commentIds: z.array(z.string().uuid()).max(MAX_COMMENTS_PER_MESSAGE).optional(),
+    expectedCommentsRevision: z.number().int().nonnegative().optional(),
+    freezeDrafts: z.boolean().optional(),
   })
-  .refine(
-    (value) => value.selectedFindingIds === undefined || value.action === 'fix',
-    'selectedFindingIds is only permitted when action is "fix".',
-  )
+  .superRefine((value, context) => {
+    const hasFixAttachment =
+      value.selectedFindingIds !== undefined ||
+      value.note !== undefined ||
+      value.commentIds !== undefined ||
+      value.expectedCommentsRevision !== undefined ||
+      value.freezeDrafts !== undefined
+    if (hasFixAttachment && value.action !== 'fix') {
+      context.addIssue({
+        code: 'custom',
+        message: 'selectedFindingIds and fix attachments are only permitted when action is "fix".',
+      })
+    }
+    if (value.commentIds && new Set(value.commentIds).size !== value.commentIds.length) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Comment IDs must be unique.',
+        path: ['commentIds'],
+      })
+    }
+    if (value.freezeDrafts === false && (value.commentIds?.length ?? 0) > 0) {
+      context.addIssue({
+        code: 'custom',
+        message: 'commentIds cannot be supplied when freezeDrafts is false.',
+        path: ['commentIds'],
+      })
+    }
+    if (
+      (value.freezeDrafts === true || (value.commentIds?.length ?? 0) > 0) &&
+      value.expectedCommentsRevision === undefined
+    ) {
+      context.addIssue({
+        code: 'custom',
+        message: 'expectedCommentsRevision is required when freezing comment drafts with fix.',
+        path: ['expectedCommentsRevision'],
+      })
+    }
+  })
 export type CollaborationActionInput = z.infer<typeof collaborationActionInputSchema>
 
 export const collaborationActionBasisSchema = z.strictObject({
@@ -1470,6 +1515,57 @@ export interface CollaborationDecision {
   continuationLimit: CollaborationStageLimit | undefined
 }
 
+/**
+ * Returns the active review eligible for `fix` or direct post-review actions.
+ * In Open Mode, an unresolved `changes_requested` review stays actionable across
+ * pure Q&A `collaborate` turns that produced neither code changes nor a newer plan.
+ */
+export function activeUnresolvedReview(
+  task: Pick<
+    CollaborationTask,
+    | 'openMode'
+    | 'kind'
+    | 'runId'
+    | 'review'
+    | 'codeRunId'
+    | 'unreviewedCodeActor'
+    | 'unreviewedPlanActor'
+    | 'planReference'
+    | 'planVersion'
+  >,
+): CollaborationReview | undefined {
+  if (!task.review) return undefined
+  if (task.review.supersededByRestore || task.review.resolvedByRunId) return undefined
+  if (task.review.runId === task.runId) return task.review
+  if (!isCollaborationOpenMode(task) || task.review.verdict !== 'changes_requested') {
+    return undefined
+  }
+  if (task.review.stage === 'code_review') {
+    if (task.unreviewedCodeActor) return undefined
+    if (task.codeRunId && task.codeRunId === task.runId) return undefined
+    return task.review
+  }
+  if (task.review.stage === 'plan_review') {
+    const reviewedRef = task.review.planReference
+    if (reviewedRef) {
+      if (task.planVersion > reviewedRef.version) return undefined
+      if (
+        task.planReference &&
+        (task.planReference.version !== reviewedRef.version ||
+          task.planReference.sourceRunId !== reviewedRef.sourceRunId ||
+          task.planReference.document.sha256 !== reviewedRef.document.sha256)
+      ) {
+        return undefined
+      }
+    } else if (task.unreviewedPlanActor) {
+      return undefined
+    }
+    if (task.planReference && task.planReference.sourceRunId === task.runId) return undefined
+    return task.review
+  }
+  return undefined
+}
+
 /** Resolve next step and available user Proposal actions from current task facts. */
 export function deriveCollaborationDecision(
   task: CollaborationTask,
@@ -1490,12 +1586,14 @@ export function deriveCollaborationDecision(
       if (!continuationLimit) availableActions.push('retry')
     } else if (task.status !== 'running') {
       if (open) {
-        const latestReview = task.review?.runId === task.runId ? task.review : undefined
+        const latestReview = activeUnresolvedReview(task)
         if (latestReview?.stage === 'code_review') {
           if (latestReview.verdict === 'changes_requested') availableActions.push('fix')
+          if (hasCurrentUnreviewedPlan(task)) availableActions.push('review_plan')
         } else if (latestReview?.stage === 'plan_review') {
           if (latestReview.verdict === 'accepted') availableActions.push('execute')
           else if (latestReview.verdict === 'changes_requested') availableActions.push('fix')
+          if (task.unreviewedCodeActor) availableActions.push('review_code')
         } else {
           const hasPlan = hasCurrentUnreviewedPlan(task)
           const hasCode = Boolean(task.unreviewedCodeActor)
@@ -1787,7 +1885,7 @@ export function advanceCollaboration(
         { kind: 'unavailable_action' },
         'Fix is only available after a review requests changes in open collaboration.',
       )
-    const latestReview = next.review?.runId === next.runId ? next.review : undefined
+    const latestReview = activeUnresolvedReview(next)
     if (
       !latestReview ||
       (latestReview.stage !== 'code_review' && latestReview.stage !== 'plan_review') ||
@@ -2203,6 +2301,15 @@ export function settleCollaborationStage(
         next.codeRunId = auth.runId
         next.lastCodeActor = auth.actor
         next.unreviewedCodeActor = auth.actor
+      }
+      if (
+        !settlement.decision &&
+        auth.repairReviewRunId &&
+        next.review &&
+        next.review.runId === auth.repairReviewRunId &&
+        next.review.verdict === 'changes_requested'
+      ) {
+        next.review = { ...next.review, resolvedByRunId: auth.runId }
       }
       if (settlement.hasPublishedPlan) {
         next.unreviewedPlanActor = auth.actor

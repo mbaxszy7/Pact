@@ -29,6 +29,7 @@ import { isConversationBackgroundReport } from '@pact/contracts'
 
 import type { ConversationViewProjection } from './conversation-window'
 import type { MessageTextSelection } from './MessageSelectionSurface'
+import type { ReviewRepairSelection } from './ReviewFindingsCard'
 import type { ConversationHistoryControls } from './useConversation'
 
 import { AgentActivityList } from './AgentActivityList'
@@ -117,6 +118,13 @@ export interface EditorialMessageItemProps {
     | ((checkpointId: string, options?: { fromForkedDivider?: boolean }) => void)
     | undefined
   renderWorkspaceChanges: (changeSet: WorkspaceChangeSet) => React.JSX.Element
+  reviewRepairSelection?: ReviewRepairSelection | undefined
+  onReviewRepairSelectionChange?: ((next: ReviewRepairSelection | undefined) => void) | undefined
+  draftComments?: readonly AnchoredComment[] | undefined
+  activeDockVisible?: boolean | undefined
+  onFixWithDraft?: (() => Promise<boolean>) | undefined
+  findingsRefreshKey?: string | undefined
+  suppressFixAction?: boolean | undefined
 }
 
 export function SpeakerCrest({
@@ -189,6 +197,13 @@ export function EditorialMessageItem({
   onViewSavedResponse,
   onRequestRestoreCheckpoint,
   renderWorkspaceChanges,
+  reviewRepairSelection,
+  onReviewRepairSelectionChange,
+  draftComments,
+  activeDockVisible = false,
+  onFixWithDraft,
+  findingsRefreshKey,
+  suppressFixAction = false,
 }: EditorialMessageItemProps): React.JSX.Element | null {
   const { message } = row
   const placeholderRun = row.run ?? activeRun
@@ -260,6 +275,14 @@ export function EditorialMessageItem({
             revealReportBasis={revealReportBasis}
             revealReportOffset={revealReportOffset}
             onReportReady={onReportReady}
+            reviewRepairSelection={reviewRepairSelection}
+            onReviewRepairSelectionChange={onReviewRepairSelectionChange}
+            draftComments={draftComments}
+            activeDockVisible={activeDockVisible}
+            commentingDisabled={recoveryLocked || inputTakeover}
+            onFixWithDraft={onFixWithDraft}
+            findingsRefreshKey={findingsRefreshKey}
+            suppressFixAction={suppressFixAction}
           />
         ) : null}
       </article>
@@ -317,6 +340,14 @@ export function EditorialMessageItem({
             revealReportBasis={revealReportBasis}
             revealReportOffset={revealReportOffset}
             onReportReady={onReportReady}
+            reviewRepairSelection={reviewRepairSelection}
+            onReviewRepairSelectionChange={onReviewRepairSelectionChange}
+            draftComments={draftComments}
+            activeDockVisible={activeDockVisible}
+            commentingDisabled={recoveryLocked || inputTakeover}
+            onFixWithDraft={onFixWithDraft}
+            findingsRefreshKey={findingsRefreshKey}
+            suppressFixAction={suppressFixAction}
           />
         ) : null}
       </article>
@@ -667,6 +698,14 @@ export function EditorialMessageItem({
           onReportReady={onReportReady}
           renderedMessageId={message.id}
           replyBodyComplete={message.state === 'complete'}
+          reviewRepairSelection={reviewRepairSelection}
+          onReviewRepairSelectionChange={onReviewRepairSelectionChange}
+          draftComments={draftComments}
+          activeDockVisible={activeDockVisible}
+          commentingDisabled={recoveryLocked || inputTakeover}
+          onFixWithDraft={onFixWithDraft}
+          findingsRefreshKey={findingsRefreshKey}
+          suppressFixAction={suppressFixAction}
         />
       ) : null}
 

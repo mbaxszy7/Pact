@@ -3290,4 +3290,422 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     expect(screen.getByLabelText('Stopped')).toBeTruthy()
     expect(screen.queryByLabelText('Failed')).toBeNull()
   })
+
+  it('stages finding selection from ActiveReviewDock into Composer, clears pure @targetActor text on Fix, and suspends/restores selection across planPanelExpanded', async () => {
+    const base = fixture()
+    const sessionId = base.session.id
+    const reviewRunId = crypto.randomUUID()
+    const qaRunId = crypto.randomUUID()
+    const taskId = crypto.randomUUID()
+    const createdAt = base.session.createdAt
+    const reviewDoc = { id: crypto.randomUUID(), sha256: 'a'.repeat(64), bytes: 42, chars: 42 }
+    const planDoc = { id: crypto.randomUUID(), sha256: 'b'.repeat(64), bytes: 64, chars: 64 }
+    const planRunId = crypto.randomUUID()
+    const planRef = {
+      version: 1,
+      sourceRunId: planRunId,
+      sourceMessageId: crypto.randomUUID(),
+      document: planDoc,
+    }
+    const task = collaborationTaskSchema.parse({
+      protocol: 'native-workflow-v1',
+      id: taskId,
+      sessionId,
+      kind: 'plan',
+      revision: 4,
+      owner: 'codex',
+      reviewer: 'claude',
+      openMode: true,
+      task: 'Review rollout plan',
+      taskMessageId: crypto.randomUUID(),
+      stage: 'collaborate',
+      actor: 'claude',
+      status: 'waiting',
+      automation: 'paused',
+      runId: qaRunId,
+      inputSequence: 1,
+      handledInputSequence: 1,
+      planVersion: 1,
+      planAuthor: 'codex',
+      planReference: planRef,
+      unreviewedPlanActor: 'codex',
+      discussionRounds: 1,
+      reviewCycles: 0,
+      repairAttempts: 0,
+      review: {
+        runId: reviewRunId,
+        actor: 'claude',
+        stage: 'plan_review',
+        verdict: 'changes_requested',
+        inputSequence: 1,
+        planReference: planRef,
+        document: reviewDoc,
+      },
+    })
+    const reviewUserId = crypto.randomUUID()
+    const reviewAssistantId = crypto.randomUUID()
+    const qaUserId = crypto.randomUUID()
+    const qaAssistantId = crypto.randomUUID()
+    base.snapshot!.collaborationTask = task
+    base.snapshot!.messages = [
+      {
+        id: reviewUserId,
+        sessionId,
+        role: 'user',
+        content: 'Review Plan v1.',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 1,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: reviewAssistantId,
+        sessionId,
+        role: 'assistant',
+        agentId: 'claude',
+        runId: reviewRunId,
+        content: 'Plan needs rollback metrics.',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 2,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: qaUserId,
+        sessionId,
+        role: 'user',
+        content: '@claude Why canary metrics?',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 3,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: qaAssistantId,
+        sessionId,
+        role: 'assistant',
+        agentId: 'claude',
+        runId: qaRunId,
+        content: 'Canary metrics catch regressions early.',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 4,
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+    base.snapshot!.nativeContexts = []
+    base.snapshot!.runs = [
+      {
+        id: reviewRunId,
+        sessionId,
+        userMessageId: reviewUserId,
+        responseMessageId: reviewAssistantId,
+        agentId: 'claude',
+        status: 'completed',
+        dispatchPhase: 'ended',
+        nativeOutcome: 'completed',
+        nativeEffectsState: 'settled',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        collaboration: {
+          taskId,
+          kind: 'plan',
+          stage: 'plan_review',
+        },
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: qaRunId,
+        sessionId,
+        userMessageId: qaUserId,
+        responseMessageId: qaAssistantId,
+        agentId: 'claude',
+        status: 'completed',
+        dispatchPhase: 'ended',
+        nativeOutcome: 'completed',
+        nativeEffectsState: 'settled',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        collaboration: { taskId, kind: 'plan', stage: 'collaborate' },
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+    base.history.window!.latestRun = base.snapshot!.runs.at(-1)
+
+    const findingsPage: Extract<ConversationPage, { scope: 'collaboration-findings' }> = {
+      scope: 'collaboration-findings',
+      sessionId,
+      runId: reviewRunId,
+      stage: 'plan_review',
+      verdict: 'changes_requested',
+      currency: 'current',
+      workspaceState: 'available',
+      totalCount: 2,
+      blockingCount: 1,
+      truncated: false,
+      droppedCount: 0,
+      findings: [
+        {
+          id: 'f1',
+          severity: 'high',
+          blocking: true,
+          title: 'Add canary rollback step',
+          body: 'Rollback needs metrics.',
+          locationStatus: 'none',
+          changedAfterReview: false,
+        },
+        {
+          id: 'f2',
+          severity: 'low',
+          blocking: false,
+          title: 'Clarify owner',
+          body: 'Name release owner.',
+          locationStatus: 'none',
+          changedAfterReview: false,
+        },
+      ],
+    }
+
+    const actOnCollaboration = vi.fn<DesktopBridge['actOnCollaboration']>().mockResolvedValue({
+      ok: true,
+      value: {
+        version: 'conversation-patch-v1',
+        sessionId,
+        observation: { incarnation: crypto.randomUUID(), sequence: 2 },
+        session: base.snapshot!.session,
+        messages: [],
+        runs: [],
+        activities: [],
+        activityStates: [],
+      },
+    })
+    const getConversation = vi.fn<DesktopBridge['getConversation']>(async (input) => {
+      if (input.scope === 'collaboration-findings') {
+        return { ok: true, value: findingsPage }
+      }
+      if (input.scope === 'collaboration-markdown') {
+        return { ok: true, value: markdownPage(task, '# Plan v1\nSteps.', planDoc) }
+      }
+      return {
+        ok: true,
+        value: reportPage(task, {
+          accepted: false,
+          availableActions: ['fix'],
+          reviewFindings: {
+            runId: reviewRunId,
+            totalCount: 2,
+            blockingCount: 1,
+            truncated: false,
+            droppedCount: 0,
+          },
+        }),
+      }
+    })
+    vi.stubGlobal('pact', {
+      ...composerBridgeFixture(),
+      getConversation,
+      actOnCollaboration,
+    })
+
+    const onComposerChange = vi.fn<ComponentProps<typeof ConversationView>['onComposerChange']>()
+    const view = render(
+      <ConversationView
+        {...base}
+        composer="@codex"
+        onComposerChange={onComposerChange}
+        planPanelExpanded={false}
+      />,
+    )
+
+    // ActiveReviewDock renders "No plan update yet" and lets user select f1.
+    await screen.findByText('No plan update yet')
+    fireEvent.click(screen.getByRole('checkbox', { name: /Select f1: Add canary rollback step/u }))
+    expect(screen.getByText('Update plan · f1 · Codex')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Update plan (1) with Codex' })).toBeTruthy()
+
+    // Expanding the Plan Panel suspends ActiveReviewDock & scope chip while preserving the underlying selection.
+    view.rerender(
+      <ConversationView
+        {...base}
+        composer="@codex"
+        onComposerChange={onComposerChange}
+        planPanelExpanded
+      />,
+    )
+    expect(screen.queryByText('No plan update yet')).toBeNull()
+    expect(screen.queryByText('Update plan · f1 · Codex')).toBeNull()
+
+    // Collapsing the Plan Panel restores the staged selection cleanly.
+    view.rerender(
+      <ConversationView
+        {...base}
+        composer="@codex"
+        onComposerChange={onComposerChange}
+        planPanelExpanded={false}
+      />,
+    )
+    expect(screen.getByText('Update plan · f1 · Codex')).toBeTruthy()
+
+    // Submitting with pure "@codex" dispatches targeted fix with NO redundant note AND clears Composer text (A2).
+    fireEvent.click(screen.getByRole('button', { name: 'Update plan (1) with Codex' }))
+    await waitFor(() => expect(actOnCollaboration).toHaveBeenCalledTimes(1))
+    expect(actOnCollaboration).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId,
+        taskId,
+        revision: task.revision,
+        action: 'fix',
+        selectedFindingIds: ['f1'],
+      }),
+    )
+    const callArg = actOnCollaboration.mock.calls[0]![0]
+    expect(callArg.note).toBeUndefined()
+    expect(onComposerChange).toHaveBeenCalledWith('')
+  })
+
+  it('freezes paginated server drafts without passing truncated commentIds when Fix issues is clicked', async () => {
+    const base = fixture()
+    const sessionId = base.session.id
+    const reviewRunId = crypto.randomUUID()
+    const taskId = crypto.randomUUID()
+    const createdAt = base.session.createdAt
+    const reviewDoc = { id: crypto.randomUUID(), sha256: 'c'.repeat(64), bytes: 42, chars: 42 }
+    const task = collaborationTaskSchema.parse({
+      protocol: 'native-workflow-v1',
+      id: taskId,
+      sessionId,
+      kind: 'review',
+      revision: 3,
+      owner: 'codex',
+      reviewer: 'claude',
+      openMode: true,
+      task: 'Audit parser',
+      taskMessageId: crypto.randomUUID(),
+      stage: 'code_review',
+      actor: 'claude',
+      status: 'waiting',
+      automation: 'paused',
+      runId: reviewRunId,
+      lastCodeActor: 'codex',
+      inputSequence: 1,
+      handledInputSequence: 1,
+      planVersion: 0,
+      discussionRounds: 0,
+      reviewCycles: 1,
+      repairAttempts: 0,
+      review: {
+        runId: reviewRunId,
+        actor: 'claude',
+        stage: 'code_review',
+        verdict: 'changes_requested',
+        inputSequence: 1,
+        document: reviewDoc,
+      },
+    })
+    const reviewUserId = crypto.randomUUID()
+    const reviewAssistantId = crypto.randomUUID()
+    base.snapshot!.collaborationTask = task
+    base.snapshot!.commentsRevision = 7
+    base.snapshot!.draftComments = []
+    base.snapshot!.messages = [
+      {
+        id: reviewUserId,
+        sessionId,
+        role: 'user',
+        content: '/review Audit parser',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 1,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: reviewAssistantId,
+        sessionId,
+        role: 'assistant',
+        agentId: 'claude',
+        runId: reviewRunId,
+        content: 'Found issues to fix.',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 2,
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+    base.snapshot!.nativeContexts = []
+    base.snapshot!.runs = [
+      {
+        id: reviewRunId,
+        sessionId,
+        userMessageId: reviewUserId,
+        responseMessageId: reviewAssistantId,
+        agentId: 'claude',
+        status: 'completed',
+        dispatchPhase: 'ended',
+        nativeOutcome: 'completed',
+        nativeEffectsState: 'settled',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        collaboration: { taskId, kind: 'review', stage: 'code_review' },
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+    base.history.window!.latestRun = base.snapshot!.runs.at(-1)
+    base.history.draftPage = {
+      hasEarlier: true,
+      hasMore: false,
+    }
+
+    const actOnCollaboration = vi.fn<DesktopBridge['actOnCollaboration']>().mockResolvedValue({
+      ok: true,
+      value: {
+        version: 'conversation-patch-v1',
+        sessionId,
+        observation: { incarnation: crypto.randomUUID(), sequence: 2 },
+        session: base.snapshot!.session,
+        messages: [],
+        runs: [],
+        activities: [],
+        activityStates: [],
+      },
+    })
+    vi.stubGlobal('pact', {
+      ...composerBridgeFixture(),
+      getConversation: vi.fn<DesktopBridge['getConversation']>(async () => ({
+        ok: true,
+        value: reportPage(task, { accepted: false, availableActions: ['fix'] }),
+      })),
+      actOnCollaboration,
+    })
+
+    render(<ConversationView {...base} />)
+    const fixButton = await screen.findByRole('button', { name: 'Fix issues · Codex' })
+    fireEvent.click(fixButton)
+
+    await waitFor(() => expect(actOnCollaboration).toHaveBeenCalledTimes(1))
+    const payload = actOnCollaboration.mock.calls[0]![0]
+    expect(payload).toMatchObject({
+      sessionId,
+      taskId,
+      revision: 3,
+      action: 'fix',
+      expectedCommentsRevision: 7,
+      freezeDrafts: true,
+    })
+    expect(payload.commentIds).toBeUndefined()
+  })
 })

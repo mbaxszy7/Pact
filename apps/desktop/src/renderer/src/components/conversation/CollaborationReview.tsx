@@ -3,6 +3,7 @@ import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from '
 
 import type {
   AgentRun,
+  AnchoredComment,
   CollaborationAction,
   CollaborationActionInput,
   CollaborationDocument,
@@ -13,6 +14,7 @@ import type {
 } from '@pact/contracts'
 
 import {
+  activeUnresolvedReview,
   agentDisplayName,
   collaborationContinuationLimit,
   collaborationActor,
@@ -27,6 +29,11 @@ import type { ProjectFileTarget } from './MessageMarkdown'
 import type { MessageTextSelection } from './MessageSelectionSurface'
 
 import { CollaborationDocumentView } from './CollaborationDocumentView'
+import {
+  formatReviewRepairScopeLabel,
+  ReviewFindingsCard,
+  type ReviewRepairSelection,
+} from './ReviewFindingsCard'
 import { TaskPlanConfirmation } from './TaskPlanConfirmation'
 
 export type PlanTextSelection = MessageTextSelection & {
@@ -77,6 +84,14 @@ export const CollaborationReview = memo(function CollaborationReview({
   onOpenPlan,
   onOpenSessionSettings,
   nativePresentationSuspended = false,
+  reviewRepairSelection,
+  onReviewRepairSelectionChange,
+  draftComments,
+  activeDockVisible = false,
+  commentingDisabled = false,
+  onFixWithDraft,
+  findingsRefreshKey,
+  suppressFixAction = false,
 }: {
   session: CollaborationSession
   run: AgentRun
@@ -99,6 +114,14 @@ export const CollaborationReview = memo(function CollaborationReview({
   onOpenPlan?: ((source: { runId: string; messageId: string; version: number }) => void) | undefined
   onOpenSessionSettings?: (() => void) | undefined
   nativePresentationSuspended?: boolean | undefined
+  reviewRepairSelection?: ReviewRepairSelection | undefined
+  onReviewRepairSelectionChange?: ((next: ReviewRepairSelection | undefined) => void) | undefined
+  draftComments?: readonly AnchoredComment[] | undefined
+  activeDockVisible?: boolean | undefined
+  commentingDisabled?: boolean | undefined
+  onFixWithDraft?: (() => Promise<boolean>) | undefined
+  findingsRefreshKey?: string | undefined
+  suppressFixAction?: boolean | undefined
 }) {
   const [view, setView] = useState<Extract<ConversationPage, { scope: 'collaboration' }>['view']>()
   const [loadedAt, setLoadedAt] = useState('')
@@ -338,7 +361,7 @@ export const CollaborationReview = memo(function CollaborationReview({
     label = 'Paused'
   }
   const showStageLabel = Boolean(label)
-  const actions = actionable
+  const rawActions = actionable
     ? (view?.availableActions ?? []).filter(
         (action): action is CollaborationAction =>
           (!continuationBlocked || action !== 'resume') &&
@@ -347,12 +370,46 @@ export const CollaborationReview = memo(function CollaborationReview({
           !(action === 'recover_plan' && visibleActionError),
       )
     : []
-  const draftBlocksActions = feedbackDraft && actions.some((action) => action !== 'recover_plan')
   const codeRoles = resolveLegacyCompatibleTaskStageRoles(task)
   const taskPair: readonly [RuntimeAgentId, RuntimeAgentId] =
     task.owner !== task.reviewer
       ? [task.owner, task.reviewer]
       : [codeRoles.planAuthor, codeRoles.planReviewer]
+  const isReviewStage = stage === 'plan_review' || stage === 'code_review'
+  const findingsSummary = isReviewStage ? view?.reviewFindings : undefined
+  const repairActor = review
+    ? otherAgent(review.actor, taskPair)
+    : collaborationActor(task, 'repair')
+  const canSelectFindings = Boolean(
+    isReviewStage &&
+    !historical &&
+    actionable &&
+    !activeDockVisible &&
+    rawActions.includes('fix') &&
+    findingsSummary &&
+    findingsSummary.totalCount > 0,
+  )
+  const stagedSelection =
+    canSelectFindings &&
+    reviewRepairSelection?.reviewRunId === run.id &&
+    reviewRepairSelection.findingIds.length > 0
+      ? reviewRepairSelection
+      : undefined
+  const unresolvedReview = activeUnresolvedReview(task)
+  const actions = rawActions.filter(
+    (action) =>
+      !(
+        action === 'fix' &&
+        (Boolean(stagedSelection) || suppressFixAction || (activeDockVisible && !isReviewStage))
+      ),
+  )
+  const fixWithDraftActive = Boolean(
+    feedbackDraft && !stagedSelection && onFixWithDraft && actions.includes('fix'),
+  )
+  const draftBlocksActions =
+    feedbackDraft &&
+    !stagedSelection &&
+    actions.some((action) => action !== 'recover_plan' && !(action === 'fix' && onFixWithDraft))
   const canOpenLimitSettings = Boolean(continuationLimit && onOpenSessionSettings)
   const actionLabel = (action: CollaborationAction): string =>
     ({
@@ -372,12 +429,14 @@ export const CollaborationReview = memo(function CollaborationReview({
           : collaborationActor(task, 'code_review'),
       )}`,
       fix:
-        task.review?.runId === task.runId && task.review.stage === 'plan_review'
-          ? `Update plan · ${agentName(otherAgent(task.review.actor, taskPair))}`
+        unresolvedReview?.stage === 'plan_review'
+          ? `Update plan · ${agentName(otherAgent(unresolvedReview.actor, taskPair))}`
           : `Fix issues · ${agentName(
-              task.review
-                ? otherAgent(task.review.actor, taskPair)
-                : collaborationActor(task, 'repair'),
+              unresolvedReview
+                ? otherAgent(unresolvedReview.actor, taskPair)
+                : task.review
+                  ? otherAgent(task.review.actor, taskPair)
+                  : collaborationActor(task, 'repair'),
             )}`,
       swap_code_roles: 'Swap implementer',
       resume: `Update plan · ${agentName(collaborationActor(task, 'plan'))}`,
@@ -447,6 +506,44 @@ export const CollaborationReview = memo(function CollaborationReview({
           onCreateComment={onCreateReportComment}
         />
       ) : null}
+      {isReviewStage && findingsSummary && findingsSummary.totalCount > 0 ? (
+        <ReviewFindingsCard
+          sessionId={session.id}
+          runId={run.id}
+          taskId={task.id}
+          taskRevision={task.revision}
+          stage={stage}
+          repairActor={repairActor}
+          historical={historical}
+          canSelect={canSelectFindings}
+          refreshKey={
+            findingsRefreshKey
+              ? refresh > 0
+                ? `${findingsRefreshKey}:${refresh}`
+                : findingsRefreshKey
+              : `${latestRunId ?? ''}:${task.revision}:${refresh}`
+          }
+          expectedTotalCount={findingsSummary.totalCount}
+          selection={reviewRepairSelection}
+          onSelectionChange={onReviewRepairSelectionChange}
+          draftComments={draftComments}
+          onOpenProjectFile={onOpenProjectFile}
+          commentingDisabled={commentingDisabled}
+        />
+      ) : null}
+      {stagedSelection ? (
+        <p className="mt-2 flex items-center gap-1.5 text-caption text-secondary">
+          <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-focus" />
+          <span>
+            <strong className="font-medium text-primary">
+              {formatReviewRepairScopeLabel(stagedSelection)}
+            </strong>{' '}
+            {feedbackDraft
+              ? 'will send together with your draft in Composer below.'
+              : 'staged in Composer below — add an optional comment/note or press Send.'}
+          </span>
+        </p>
+      ) : null}
       {planSync && !visibleActionError ? (
         <p className="mt-1 text-secondary">
           {planSync.kind === 'response'
@@ -479,9 +576,15 @@ export const CollaborationReview = memo(function CollaborationReview({
       {actionable && view?.received?.state === 'blocked' ? (
         <p className="mt-1 text-secondary">Your message delivery needs attention.</p>
       ) : null}
-      {draftBlocksActions ? (
+      {draftBlocksActions || fixWithDraftActive ? (
         <p id={draftHintId} className="mt-1 text-caption text-tertiary">
-          Send or clear your draft before continuing this task.
+          {fixWithDraftActive
+            ? canSelectFindings
+              ? 'Send below to ask a question, select findings above for a targeted fix, or click Fix to include your draft.'
+              : 'Send below to ask a question, or click Fix to include your draft.'
+            : canSelectFindings
+              ? 'Send below to ask a question (findings stay docked after reply), or select findings above to bundle a Fix.'
+              : 'Send or clear your draft before continuing this task.'}
         </p>
       ) : null}
       {actions.length || canOpenLimitSettings ? (
@@ -493,17 +596,19 @@ export const CollaborationReview = memo(function CollaborationReview({
           {actions.map((action, index) => {
             const actionText = actionLabel(action)
             const agentSeparator = actionText.lastIndexOf(' · ')
-            const draftBlocked = draftBlocksActions && action !== 'recover_plan'
+            const canFixWithDraft = Boolean(
+              action === 'fix' && feedbackDraft && !stagedSelection && onFixWithDraft,
+            )
+            const draftBlocked = feedbackDraft && action !== 'recover_plan' && !canFixWithDraft
             const title = draftBlocked
               ? `${actionText}. Send or clear your draft first.`
               : actionText
+            const isPrimaryStyle = index === 0 && !canFixWithDraft
             return (
               <button
                 key={action}
                 type="button"
-                disabled={
-                  disabled || busy || (feedbackDraft && action !== 'recover_plan') || !actionable
-                }
+                disabled={disabled || busy || draftBlocked || !actionable}
                 aria-label={actionText}
                 title={title}
                 aria-describedby={draftBlocked ? draftHintId : undefined}
@@ -522,10 +627,12 @@ export const CollaborationReview = memo(function CollaborationReview({
                         action,
                       },
                     })
+                  } else if (canFixWithDraft && onFixWithDraft) {
+                    void onFixWithDraft()
                   } else void act(action)
                 }}
                 className={`${proposalActionClass} ${
-                  index === 0
+                  isPrimaryStyle
                     ? 'border-transparent bg-surface-inverse px-3.5 text-inverse hover:opacity-90'
                     : 'border-border-strong bg-surface-raised text-primary hover:bg-surface-muted'
                 }`}

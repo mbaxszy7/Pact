@@ -1,6 +1,7 @@
 import type {
   AnchoredComment,
   CollaborationDecisionQuestions,
+  ConversationPatch,
   ConversationSendInput,
   NativeContextRebuildInput,
   NativeInputValues,
@@ -120,6 +121,7 @@ export interface ConversationHistoryControls {
   draftError: boolean
   retryDrafts: () => void
   retryComments: () => void
+  cachePatch?: ((patch: ConversationPatch) => void) | undefined
   commentPages?: Record<string, { hasMore: boolean; hasEarlier: boolean }> | undefined
   loadingCommentsFor?: string | undefined
   loadCommentPage?: ((messageId: string, first?: boolean) => void) | undefined

@@ -775,6 +775,23 @@ export function parseCollaborationReviewInput(
   return { ok: true, data: collaborationReviewObservationSchema.parse(observation) }
 }
 
+export const reviewFindingsRepairDispatchSchema = z
+  .strictObject({
+    runId: z.string().uuid(),
+    actor: z.enum(['claude', 'codex', 'agy']),
+    scope: z.enum(['all', 'subset']),
+    selectedFindingIds: selectedReviewFindingIdsSchema.optional(),
+    status: z.enum(['running', 'completed', 'failed', 'stopped']),
+  })
+  .refine(
+    (value) =>
+      value.scope === 'subset'
+        ? Boolean(value.selectedFindingIds?.length)
+        : value.selectedFindingIds === undefined,
+    'selectedFindingIds is required exactly when scope is "subset".',
+  )
+export type ReviewFindingsRepairDispatch = z.infer<typeof reviewFindingsRepairDispatchSchema>
+
 /**
  * Single shared raw-input admission gate for `submit_review` across MCP tool handlers
  * and native event projectors: enforces the 64 KiB raw payload ceiling before delegating
