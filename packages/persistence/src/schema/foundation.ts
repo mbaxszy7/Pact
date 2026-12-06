@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm'
-import { index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core'
+import { check, index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core'
 
 export const pactSchemaMeta = sqliteTable('pact_schema_meta', {
   key: text('key').primaryKey(),
@@ -13,36 +13,6 @@ export const appearanceSettings = sqliteTable('appearance_settings', {
   materialOpacity: integer('material_opacity').notNull(),
   revision: integer('revision').notNull(),
   updatedAt: text('updated_at').notNull(),
-})
-
-export const schedulingSettings = sqliteTable('scheduling_settings', {
-  id: integer('id').primaryKey(),
-  enabled: integer('enabled', { mode: 'boolean' }).notNull().default(false),
-  showIndicator: integer('show_indicator', { mode: 'boolean' }).notNull().default(true),
-  revision: integer('revision').notNull().default(0),
-  configurationGeneration: integer('configuration_generation').notNull().default(0),
-  updatedAt: text('updated_at').notNull(),
-})
-
-/** Encrypted-at-rest singleton; the plaintext key never enters this table. */
-
-export const relayCredentials = sqliteTable('relay_credentials', {
-  id: integer('id').primaryKey(),
-  ciphertext: text('ciphertext'),
-  revision: integer('revision').notNull().default(0),
-  updatedAt: text('updated_at').notNull(),
-})
-
-/** Durable credential mutation receipts; requestFingerprint is a ciphertext-identity hash, never key material. */
-
-export const relayCredentialReceipts = sqliteTable('relay_credential_receipts', {
-  nonce: text('nonce').primaryKey(),
-  operation: text('operation', { enum: ['save', 'remove'] }).notNull(),
-  expectedRevision: integer('expected_revision').notNull(),
-  revision: integer('revision').notNull(),
-  configured: integer('configured', { mode: 'boolean' }).notNull(),
-  requestFingerprint: text('request_fingerprint').notNull(),
-  createdAt: text('created_at').notNull(),
 })
 
 export const appUpdateSettings = sqliteTable('app_update_settings', {
@@ -72,35 +42,70 @@ export const runtimeCliPaths = sqliteTable('runtime_cli_paths', {
   updatedAt: text('updated_at').notNull(),
 })
 
-export const defaultSessionSettings = sqliteTable('default_session_settings', {
-  id: integer('id').primaryKey(),
-  primaryAgentId: text('primary_agent_id', { enum: ['claude', 'codex', 'agy'] }).notNull(),
-  secondaryAgentId: text('secondary_agent_id', { enum: ['claude', 'codex', 'agy'] })
-    .notNull()
-    .default('claude'),
-  claudeModel: text('claude_model'),
-  claudeEffort: text('claude_effort'),
-  claudeSpeed: text('claude_speed', { enum: ['native', 'standard', 'fast'] })
-    .notNull()
-    .default('native'),
-  codexModel: text('codex_model'),
-  codexEffort: text('codex_effort'),
-  codexSpeed: text('codex_speed', { enum: ['native', 'standard', 'fast'] })
-    .notNull()
-    .default('native'),
-  agyModel: text('agy_model'),
-  agyEffort: text('agy_effort'),
-  agySpeed: text('agy_speed', { enum: ['native', 'standard', 'fast'] })
-    .notNull()
-    .default('native'),
-  maxDiscussionRounds: integer('max_discussion_rounds').notNull(),
-  runningMessagePolicy: text('running_message_policy', {
-    enum: ['immediate_safe_point', 'next_round'],
-  }).notNull(),
-  maxReviewCycles: integer('max_review_cycles').notNull(),
-  maxRepairAttempts: integer('max_repair_attempts').notNull(),
-  updatedAt: text('updated_at').notNull(),
-})
+export const defaultSessionSettings = sqliteTable(
+  'default_session_settings',
+  {
+    id: integer('id').primaryKey(),
+    leadAgentId: text('lead_agent_id', { enum: ['claude', 'codex', 'agy'] }).notNull(),
+    leadModel: text('lead_model'),
+    leadEffort: text('lead_effort'),
+    leadSpeed: text('lead_speed', { enum: ['native', 'standard', 'fast'] })
+      .notNull()
+      .default('native'),
+    runningMessagePolicy: text('running_message_policy', {
+      enum: ['immediate_safe_point', 'next_round'],
+    })
+      .notNull()
+      .default('next_round'),
+    updatedAt: text('updated_at').notNull(),
+  },
+  () => [
+    check(
+      'default_session_settings_lead_agent_check',
+      sql.raw("lead_agent_id IN ('claude', 'codex', 'agy')"),
+    ),
+    check(
+      'default_session_settings_lead_speed_check',
+      sql.raw("lead_speed IN ('native', 'standard', 'fast')"),
+    ),
+  ],
+)
+
+export const defaultRoles = sqliteTable(
+  'default_roles',
+  {
+    id: text('id').primaryKey(),
+    slug: text('slug').notNull().unique(),
+    isBuiltin: integer('is_builtin', { mode: 'boolean' }).notNull().default(false),
+    displayName: text('display_name').notNull(),
+    specialty: text('specialty').notNull(),
+    capability: text('capability', { enum: ['read_only', 'write'] }).notNull(),
+    writeScopeJson: text('write_scope_json'),
+    agentId: text('agent_id', { enum: ['claude', 'codex', 'agy'] }).notNull(),
+    model: text('model'),
+    effort: text('effort'),
+    speed: text('speed', { enum: ['native', 'standard', 'fast'] })
+      .notNull()
+      .default('native'),
+    instructions: text('instructions').notNull().default(''),
+    position: integer('position').notNull().default(0),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    index('default_roles_position_idx').on(table.position, table.id),
+    check('default_roles_is_builtin_check', sql.raw('is_builtin IN (0, 1)')),
+    check('default_roles_capability_check', sql.raw("capability IN ('read_only', 'write')")),
+    check('default_roles_agent_check', sql.raw("agent_id IN ('claude', 'codex', 'agy')")),
+    check('default_roles_speed_check', sql.raw("speed IN ('native', 'standard', 'fast')")),
+    check(
+      'default_roles_builtin_advisor_check',
+      sql.raw(
+        "(is_builtin = 1 AND id = 'builtin:advisor' AND slug = 'advisor' AND capability = 'read_only') OR (is_builtin = 0 AND id <> 'builtin:advisor' AND slug <> 'advisor' AND id <> 'lead' AND slug <> 'lead')",
+      ),
+    ),
+  ],
+)
 
 export const sessionCatalogRevisions = sqliteTable('session_catalog_revisions', {
   id: integer('id').primaryKey(),

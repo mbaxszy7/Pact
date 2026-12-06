@@ -17,15 +17,15 @@ import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 
 import {
+  BUILTIN_ADVISOR_ROLE_ID,
   CONVERSATION_PAGE_BYTES,
   CONVERSATION_PAGE_ITEMS,
   frozenSkillInvocationSchema,
+  LEAD_ROLE_ID,
   parseComposerCommandPrefix,
-  resolveActiveAgentPair,
   skillArguments,
   type AgentRun,
   type AnchoredComment,
-  type CollaborationTask,
   type ConversationGetInput,
   type ConversationMessageRoute,
   type ConversationPage,
@@ -56,6 +56,7 @@ import {
   conversationQueueOperations,
   conversationRunSourceRefs,
   nativeRebuildOperations,
+  sessionRoles,
   sessions,
   sessionSettingsRevisions,
 } from '../schema/index.js'
@@ -84,8 +85,7 @@ export function activePairForSession(
   if (rev === undefined) return undefined
   const row = repo.database
     .select({
-      primaryAgentId: sessionSettingsRevisions.primaryAgentId,
-      secondaryAgentId: sessionSettingsRevisions.secondaryAgentId,
+      leadAgentId: sessionSettingsRevisions.leadAgentId,
     })
     .from(sessionSettingsRevisions)
     .where(
@@ -95,7 +95,13 @@ export function activePairForSession(
       ),
     )
     .get()
-  return row ? resolveActiveAgentPair(row) : undefined
+  if (!row) return undefined
+  const advisor = repo.database
+    .select({ agentId: sessionRoles.agentId })
+    .from(sessionRoles)
+    .where(and(eq(sessionRoles.sessionId, sessionId), eq(sessionRoles.id, BUILTIN_ADVISOR_ROLE_ID)))
+    .get()
+  return [row.leadAgentId, advisor?.agentId ?? row.leadAgentId]
 }
 
 function queueRoute(
@@ -285,10 +291,11 @@ export function receiveQueuedInput(
   ownerKey: string,
   anchorRunId: string,
   waitingForWork = true,
-  rolePolicy?: CollaborationTask['rolePolicy'],
   options?: {
     originSideChat?: OriginSideChat
     syncMainOperationId?: string
+    targetRoleId?: string
+    targetRoleSlug?: string
   },
 ): ConversationPatch {
   const run = repo.findRun(anchorRunId)
@@ -303,7 +310,6 @@ export function receiveQueuedInput(
       ownerKey,
       waitingForWork,
       anchorRunId,
-      rolePolicy,
       options,
     )
     repo.database
@@ -933,7 +939,14 @@ export function prepareQueuedSteer(
         .where(eq(collaborationInputs.id, row.id))
         .run()
     }
-    if (meta.workflowCommand || meta.route?.type === 'all' || row.taskId !== null)
+    if (
+      meta.workflowCommand ||
+      meta.route?.type === 'all' ||
+      row.taskId !== null ||
+      (meta.targetRoleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID ||
+      (run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID ||
+      Boolean(run.delegationId)
+    )
       throw new RunOperationConflictError('This input cannot be steered into the target execution.')
     const reservedNativeInputs = repo.database
       .select({ count: sql<number>`count(*)` })
@@ -1113,8 +1126,6 @@ function transitionQueuedSteer(
       inputRevision: op.inputRevision,
       historical,
     })
-    if (state === 'unknown' && !historical)
-      repo.recordSchedulingRecoveryOrigin({ kind: 'queue', id: operationId })
     return repo.createPatch(op.sessionId)
   })
 }

@@ -4,23 +4,20 @@ import { isDeepStrictEqual } from 'node:util'
 
 import {
   agentDisplayName,
+  BUILTIN_ADVISOR_ROLE_ID,
   collaborationActor,
-  collaborationInitialStage,
   collaborationInputGate,
   collaborationNextStage,
+  collaborationRebindClearsRetiredReviewerDecision,
   collaborationTaskSchema,
   CONVERSATION_PATCH_TEXT_BYTES,
-  defaultTaskStageRoles,
-  isAgentInPair,
+  counterpartAgent,
   isCollaborationOpenMode,
+  LEAD_ROLE_ID,
   MAX_COMMENTS_PER_MESSAGE,
   originSideChatSchema,
-  otherAgent,
   pactCommandRouteAllowed,
-  pactEntryPrimary,
   parseComposerCommandPrefix,
-  resolveActiveAgentPair,
-  resolveLegacyCompatibleTaskStageRoles,
   workspaceChangeSetSchema,
   workspaceRestoreMessageMetaSchema,
   type AgentRun,
@@ -34,7 +31,6 @@ import {
 import type { ConversationRepositoryHost } from './context.js'
 
 import { appendAgentEvent } from '../agent-event-journal.js'
-import * as scheduling from '../conversation-scheduling.js'
 import { liveSessions } from '../live-predicates.js'
 import {
   agentEventJournal,
@@ -50,7 +46,7 @@ import {
   conversationQueueOperations,
   conversationRunSourceRefs,
   nativeRebuildOperations,
-  relayDecisions,
+  sessionRoles,
   sessions,
   sessionSettingsRevisions,
   workflowReviewFindings,
@@ -70,25 +66,22 @@ import {
   isNonGitRecordingUnavailableReason,
 } from './collaboration-stage-queries.js'
 import { storedReceivedMetadata, toMessageRoute } from './helpers.js'
+import { resolvePersistentRoleId } from './native-control-queries.js'
 import {
   activeRunStatuses,
   HANDOFF_SOURCE_IDS_BYTES,
   HandoffTooLargeError,
-  publicRunColumns,
   RunOperationConflictError,
   type BeginRoutedContinuationInput,
   type BeginRunInput,
   type BeginRunResult,
 } from './types.js'
 
-/** Optional eligibility capture. Overflow closes recovery only; the original Send remains intact. */
-
 export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput): BeginRunResult {
   if (
     input.userInformation &&
     (input.collaboration ||
       input.receivedInputId ||
-      input.sourceProposalId ||
       input.sourceMessageId ||
       input.preserveDraftComments ||
       input.skillInvocation ||
@@ -114,26 +107,6 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
     input.collaboration && input.expectedCollaborationRevision !== undefined
       ? repo.collaboration(input.sessionId)
       : undefined
-  const handoff =
-    (input.preparedInput ? repo.preparedInputHandoff(input.preparedInput.batchId) : undefined) ??
-    input.schedulingHandoff ??
-    (currentTask
-      ? repo.workflowHandoff(currentTask, input.agentId, input.receivedInputId)
-      : undefined)
-  if (handoff) {
-    const receipt = repo.handoffReceipt(handoff.id)
-    if (receipt?.runId) {
-      const run = findRun(repo, receipt.runId)
-      if (!run || receipt.sessionId !== input.sessionId)
-        throw new RunOperationConflictError('The original handoff receipt is unavailable.')
-      if (
-        input.collaboration &&
-        (run.agentId !== input.agentId || run.collaboration?.stage !== input.collaboration.stage)
-      )
-        throw new RunOperationConflictError('A different action already owns this handoff.')
-      return { run, patch: repo.runPatch(run.id), created: false }
-    }
-  }
 
   const handoffSourceIds = JSON.stringify(input.handoffSourceRefs ?? [])
   if (Buffer.byteLength(handoffSourceIds, 'utf8') > HANDOFF_SOURCE_IDS_BYTES)
@@ -142,13 +115,9 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
   const runId = randomUUID()
   const userMessageId = input.clientMessageId
   const createdAt = new Date().toISOString()
-  const isPeerProposal = Boolean(input.sourceProposalId)
-  const isRoutedSecondLeg = Boolean(input.sourceMessageId && !input.sourceProposalId)
+  const isRoutedSecondLeg = Boolean(input.sourceMessageId)
   const unfrozenRun =
-    (!input.sourceMessageId || isPeerProposal) &&
-    !input.receivedInputId &&
-    !input.collaborationActionReceiptId
-  const supersededProposalRunIds: string[] = []
+    !input.sourceMessageId && !input.receivedInputId && !input.collaborationActionReceiptId
   let replacedTaskRunId: string | undefined
   const receivedMeta = input.receivedInputId
     ? storedReceivedMetadata(
@@ -174,7 +143,6 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
     input.sessionId,
     (transaction) => {
       assertSessionAvailable(transaction, input.sessionId)
-      repo.assertRelayDecisionResolved(input.sessionId, input.collaborationActionReceiptId)
       if (
         !input.receivedInputId &&
         !(
@@ -196,39 +164,52 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
       const effectiveSettingsRevision = usesLiveSettings
         ? session.settingsRevision
         : input.settingsRevision
-      const activePairForRun = usesLiveSettings
-        ? repo.activePairForSession(input.sessionId, session.settingsRevision)
-        : (repo.activePairForSession(input.sessionId, input.settingsRevision) ??
-          repo.activePairForSession(input.sessionId))
+      const configuredAgents = new Set<RuntimeAgentId>()
+      const revRowForAgents = transaction
+        .select({ leadAgentId: sessionSettingsRevisions.leadAgentId })
+        .from(sessionSettingsRevisions)
+        .where(
+          and(
+            eq(sessionSettingsRevisions.sessionId, input.sessionId),
+            eq(sessionSettingsRevisions.revision, effectiveSettingsRevision),
+          ),
+        )
+        .get()
+      if (revRowForAgents) configuredAgents.add(revRowForAgents.leadAgentId)
+      const activeRoleAgents = transaction
+        .select({ agentId: sessionRoles.agentId })
+        .from(sessionRoles)
+        .where(and(eq(sessionRoles.sessionId, input.sessionId), isNull(sessionRoles.retiredAt)))
+        .all()
+      for (const roleRow of activeRoleAgents) configuredAgents.add(roleRow.agentId)
       const ongoingTask = repo.collaboration(input.sessionId)
-      const effectiveAllowedPair: readonly [RuntimeAgentId, RuntimeAgentId] | undefined =
-        input.collaboration && input.collaboration.owner !== input.collaboration.reviewer
-          ? [input.collaboration.owner, input.collaboration.reviewer]
-          : !commandPrefix.pact &&
-              ongoingTask &&
-              ongoingTask.status !== 'complete' &&
-              !ongoingTask.ending &&
-              ongoingTask.owner !== ongoingTask.reviewer
-            ? [ongoingTask.owner, ongoingTask.reviewer]
-            : activePairForRun
-      if (effectiveAllowedPair && !isRoutedSecondLeg) {
-        if (!isAgentInPair(input.agentId, effectiveAllowedPair)) {
+      if (input.collaboration) {
+        configuredAgents.add(input.collaboration.owner)
+        configuredAgents.add(input.collaboration.reviewer)
+      } else if (
+        !commandPrefix.pact &&
+        ongoingTask &&
+        ongoingTask.status !== 'complete' &&
+        !ongoingTask.ending
+      ) {
+        configuredAgents.add(ongoingTask.owner)
+        configuredAgents.add(ongoingTask.reviewer)
+      }
+      if (configuredAgents.size > 0 && !isRoutedSecondLeg) {
+        if (!configuredAgents.has(input.agentId)) {
           throw new RunOperationConflictError(
             `${agentDisplayName(input.agentId)} is not an active Agent in this Session.`,
           )
         }
         if (
           commandPrefix.route?.type === 'agent' &&
-          !isAgentInPair(commandPrefix.route.agentId, effectiveAllowedPair)
+          !configuredAgents.has(commandPrefix.route.agentId)
         ) {
           throw new RunOperationConflictError(
             `@${commandPrefix.route.agentId} is not an active Agent in this Session.`,
           )
         }
-        if (
-          input.route?.type === 'agent' &&
-          !isAgentInPair(input.route.agentId, effectiveAllowedPair)
-        ) {
+        if (input.route?.type === 'agent' && !configuredAgents.has(input.route.agentId)) {
           throw new RunOperationConflictError(
             `@${input.route.agentId} is not an active Agent in this Session.`,
           )
@@ -236,29 +217,29 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         if (
           input.route?.type === 'all' &&
           'firstAgentId' in input.route &&
-          (!isAgentInPair(input.route.firstAgentId, effectiveAllowedPair) ||
-            !isAgentInPair(input.route.secondAgentId, effectiveAllowedPair))
+          (!configuredAgents.has(input.route.firstAgentId) ||
+            !configuredAgents.has(input.route.secondAgentId))
         ) {
           throw new RunOperationConflictError(
-            'The routed @all Agents do not match this Session’s active Agent pair.',
+            'The routed @all Agents do not match this Session’s configured Agents.',
           )
         }
         for (const skill of input.skills ?? []) {
-          if (!isAgentInPair(skill.agentId, effectiveAllowedPair)) {
+          if (!configuredAgents.has(skill.agentId)) {
             throw new RunOperationConflictError(
               `Skill /${skill.name} belongs to ${agentDisplayName(skill.agentId)}, which is not an active Agent in this Session.`,
             )
           }
         }
         for (const selection of input.skillInvocation?.selections ?? []) {
-          if (!isAgentInPair(selection.agentId, effectiveAllowedPair)) {
+          if (!configuredAgents.has(selection.agentId)) {
             throw new RunOperationConflictError(
               `Skill /${selection.name} belongs to ${agentDisplayName(selection.agentId)}, which is not an active Agent in this Session.`,
             )
           }
         }
         for (const binding of input.skillInvocation?.bindings ?? []) {
-          if (!isAgentInPair(binding.agentId, effectiveAllowedPair)) {
+          if (!configuredAgents.has(binding.agentId)) {
             throw new RunOperationConflictError(
               `Skill /${binding.name} belongs to ${agentDisplayName(binding.agentId)}, which is not an active Agent in this Session.`,
             )
@@ -272,116 +253,15 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
             : {
                 type: 'all',
                 firstAgentId: input.agentId,
-                secondAgentId: effectiveAllowedPair
-                  ? otherAgent(input.agentId, effectiveAllowedPair)
-                  : input.agentId === 'claude'
-                    ? 'codex'
-                    : 'claude',
+                secondAgentId:
+                  [...configuredAgents].find((id) => id !== input.agentId) ??
+                  (input.agentId === 'claude' ? 'codex' : 'claude'),
               }
           : input.route?.type === 'agent'
             ? input.route
             : { type: 'primary', agentId: input.agentId }
       const routeAgents =
         route.type === 'all' ? [route.firstAgentId, route.secondAgentId] : [route.agentId]
-      if (handoff) repo.assertSchedulingFreshness(handoff)
-      const roleMetadata = input.preparedInput?.metadata.taskRoles
-      const newTask = input.collaboration
-      const previousTask = roleMetadata ? repo.collaboration(input.sessionId) : undefined
-      if (roleMetadata) {
-        const prefix = parseComposerCommandPrefix(input.content, input.skills)
-        if (
-          !newTask ||
-          prefix.error ||
-          prefix.route ||
-          prefix.pact !== roleMetadata.kind ||
-          newTask.kind !== roleMetadata.kind ||
-          newTask.stage !== collaborationInitialStage(roleMetadata.kind) ||
-          newTask.rolePolicy !== 'split-stages-v1' ||
-          newTask.sessionId !== input.sessionId ||
-          newTask.taskMessageId !== input.clientMessageId ||
-          newTask.revision !== 0 ||
-          newTask.inputSequence !== 0 ||
-          newTask.handledInputSequence !== 0 ||
-          newTask.status !== 'running' ||
-          newTask.automation !== 'active' ||
-          newTask.authorization ||
-          newTask.pendingWork ||
-          newTask.planReference ||
-          newTask.review ||
-          newTask.reviewScopeRef ||
-          newTask.codeRunId ||
-          newTask.planVersion !== 0 ||
-          newTask.discussionRounds !== 0 ||
-          newTask.repairAttempts !== 0 ||
-          newTask.reviewCycles !== (roleMetadata.kind === 'review' ? 1 : 0) ||
-          (previousTask &&
-            (previousTask.status !== 'complete' || previousTask.id === newTask.id)) ||
-          input.expectedCollaborationRevision !== undefined ||
-          input.receivedInputId ||
-          input.collaborationActionReceiptId ||
-          input.schedulingHandoff ||
-          input.sourceMessageId ||
-          input.sourceProposalId ||
-          input.preserveDraftComments ||
-          input.returnedInputOperationId ||
-          input.queueReturnOperationId ||
-          input.replyToDecision ||
-          input.userInformation ||
-          input.skillInvocation ||
-          input.skills?.length ||
-          input.imageIds?.length ||
-          input.inputRouting ||
-          (input.route && input.route.type !== 'primary')
-        )
-          throw new RunOperationConflictError('The prepared roles do not belong to this new task.')
-      }
-      if (input.initialTaskRoles && !roleMetadata)
-        throw new RunOperationConflictError(
-          'Initial task roles require their original prepared input.',
-        )
-      if (input.inputRouting && input.initialTaskRoles)
-        throw new RunOperationConflictError('Only one prepared input selection may be adopted.')
-      const adoptedInputSelection = input.preparedInput
-        ? repo.admittedPreparedInputSelection(
-            input.preparedInput,
-            input.initialTaskRoles ?? input.inputRouting,
-          )
-        : undefined
-      const initialTaskRoles = input.preparedInput
-        ? repo.preparedInitialTaskRoles(input.preparedInput, input.initialTaskRoles)
-        : undefined
-      if (
-        input.preparedInput &&
-        (input.receivedInputId ||
-          (input.collaboration && !input.preparedInput.metadata.taskRoles) ||
-          input.agentId !==
-            repo.preparedInputRecipient(
-              input.preparedInput,
-              input.initialTaskRoles ?? input.inputRouting,
-            ) ||
-          (input.collaboration &&
-            (!initialTaskRoles ||
-              !isDeepStrictEqual(input.collaboration.stageRoles, initialTaskRoles))))
-      )
-        throw new RunOperationConflictError('The prepared input recipient is no longer authorized.')
-      const authoritySources =
-        input.collaborationActionReceiptId && handoff
-          ? repo.relayWorkflowBusinessSources(handoff)
-          : undefined
-      const actionDecision = input.collaborationActionReceiptId
-        ? transaction
-            .select({ version: relayDecisions.formatVersion })
-            .from(collaborationActionReceipts)
-            .innerJoin(
-              relayDecisions,
-              eq(relayDecisions.id, collaborationActionReceipts.decisionId),
-            )
-            .where(eq(collaborationActionReceipts.id, input.collaborationActionReceiptId))
-            .get()
-        : undefined
-      // Capture the admitted original source scope before the same transaction advances task state.
-      const approvedRelayScope =
-        actionDecision?.version === 2 && handoff ? repo.relayWorkflowSnapshot(handoff) : undefined
       const images = repo.resolveMessageImages(
         input.sessionId,
         input.imageIds ?? [],
@@ -390,7 +270,6 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
       if (
         freezeDrafts &&
         !input.receivedInputId &&
-        !input.preparedInput &&
         !input.originSideChat &&
         session.commentsRevision !== input.expectedCommentsRevision
       ) {
@@ -412,16 +291,14 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
       const draftsCondition = and(
         eq(anchoredComments.sessionId, input.sessionId),
         freezeDrafts ? undefined : sql`0`,
-        input.preparedInput
-          ? eq(anchoredComments.pendingReceiptId, input.preparedInput.clientMessageId)
-          : input.receivedInputId
-            ? eq(anchoredComments.pendingReceiptId, input.receivedInputId)
-            : input.originSideChat
-              ? eq(anchoredComments.pendingReceiptId, input.clientMessageId)
-              : and(
-                  isNull(anchoredComments.sentWithMessageId),
-                  isNull(anchoredComments.pendingReceiptId),
-                ),
+        input.receivedInputId
+          ? eq(anchoredComments.pendingReceiptId, input.receivedInputId)
+          : input.originSideChat
+            ? eq(anchoredComments.pendingReceiptId, input.clientMessageId)
+            : and(
+                isNull(anchoredComments.sentWithMessageId),
+                isNull(anchoredComments.pendingReceiptId),
+              ),
       )
       const draftCount = transaction
         .select({ value: sql<number>`count(*)` })
@@ -434,50 +311,6 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         throw new RunOperationConflictError(
           'Write a message, add a Comment, or attach an image before sending.',
         )
-      const sourceProposal = input.sourceProposalId
-        ? transaction
-            .select({
-              runId: agentRuns.id,
-              runStatus: agentRuns.status,
-              sourceAgentId: agentRuns.agentId,
-              targetAgentId: agentRuns.peerProposalTargetAgentId,
-              state: agentRuns.peerProposalState,
-              sourceMessageId: conversationMessages.id,
-              sourceMessageAgentId: conversationMessages.agentId,
-              sourceMessageState: conversationMessages.state,
-              sourceHasBody: sql<number>`length(trim(${conversationMessages.content}, char(9) || char(10) || char(13) || ' ')) > 0`,
-            })
-            .from(agentRuns)
-            .innerJoin(
-              conversationMessages,
-              and(
-                eq(conversationMessages.runId, agentRuns.id),
-                eq(conversationMessages.role, 'assistant'),
-                eq(conversationMessages.isVisible, true),
-              ),
-            )
-            .where(
-              and(
-                eq(agentRuns.sessionId, input.sessionId),
-                eq(agentRuns.peerProposalId, input.sourceProposalId),
-              ),
-            )
-            .orderBy(desc(conversationMessages.sequence))
-            .limit(1)
-            .get()
-        : undefined
-      if (
-        input.sourceProposalId &&
-        (!sourceProposal ||
-          sourceProposal.state !== 'pending' ||
-          sourceProposal.targetAgentId !== input.agentId ||
-          sourceProposal.runStatus !== 'completed' ||
-          sourceProposal.sourceMessageId !== input.sourceMessageId ||
-          sourceProposal.sourceMessageState !== 'complete' ||
-          !sourceProposal.sourceHasBody ||
-          sourceProposal.sourceMessageAgentId !== sourceProposal.sourceAgentId)
-      )
-        throw new RunOperationConflictError('This peer request is no longer available.')
       const queueReturn = input.queueReturnOperationId
         ? transaction
             .select()
@@ -517,26 +350,6 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           reason: input.returnedInputOperationId ? 'returned_input_sent' : 'new_input_sent',
         })
       }
-      const superseded = transaction
-        .select({ id: agentRuns.id })
-        .from(agentRuns)
-        .where(
-          and(
-            eq(agentRuns.sessionId, input.sessionId),
-            eq(agentRuns.peerProposalState, 'pending'),
-            ...(input.sourceProposalId
-              ? [ne(agentRuns.peerProposalId, input.sourceProposalId)]
-              : []),
-          ),
-        )
-        .all()
-      supersededProposalRunIds.push(...superseded.map((entry) => entry.id))
-      if (supersededProposalRunIds.length > 0)
-        transaction
-          .update(agentRuns)
-          .set({ peerProposalState: 'superseded', updatedAt: createdAt })
-          .where(inArray(agentRuns.id, supersededProposalRunIds))
-          .run()
       const messageSequence = allocateSessionMessageSequence(transaction, input.sessionId)
 
       if (input.receivedInputId) {
@@ -554,85 +367,6 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
       if (input.collaboration) {
         const task = collaborationTaskSchema.parse({ ...input.collaboration, runId })
         const current = repo.collaboration(input.sessionId)
-        if (
-          task.rolePolicy &&
-          (input.agentId !== task.actor ||
-            (!['reply', 'collaborate'].includes(task.stage) &&
-              !(
-                isCollaborationOpenMode(task) &&
-                (task.stage === 'code_review' || task.stage === 'plan_review')
-              ) &&
-              task.actor !== collaborationActor(task, task.stage)))
-        )
-          throw new RunOperationConflictError(
-            'The Run does not match its frozen stage responsibility.',
-          )
-        if (task.rolePolicy && current?.id !== task.id) {
-          const queued = input.receivedInputId ? repo.readReceivedInput(input.sessionId) : undefined
-          const settings = transaction
-            .select()
-            .from(sessionSettingsRevisions)
-            .where(
-              and(
-                eq(sessionSettingsRevisions.sessionId, input.sessionId),
-                eq(sessionSettingsRevisions.revision, input.settingsRevision),
-              ),
-            )
-            .get()
-          const activePair = settings
-            ? resolveActiveAgentPair({
-                primaryAgentId: settings.primaryAgentId,
-                secondaryAgentId: settings.secondaryAgentId,
-              })
-            : undefined
-          const rolePair = roleMetadata
-            ? resolveActiveAgentPair({
-                primaryAgentId: roleMetadata.primaryAgentId,
-                secondaryAgentId:
-                  roleMetadata.secondaryAgentId ?? roleMetadata.defaults.planReviewer,
-              })
-            : activePair
-          const primary =
-            roleMetadata?.primaryAgentId ??
-            (queued?.metadata.rolePolicy
-              ? task.kind === 'build'
-                ? otherAgent(queued.actor, rolePair)
-                : queued.actor
-              : settings
-                ? pactEntryPrimary(
-                    task.kind,
-                    settings.primaryAgentId,
-                    input.route?.type === 'agent' ? input.route.agentId : undefined,
-                    settings.secondaryAgentId,
-                  )
-                : undefined)
-          if (
-            !primary ||
-            !rolePair ||
-            !isAgentInPair(primary, rolePair) ||
-            task.owner !== primary ||
-            task.reviewer !== otherAgent(primary, rolePair) ||
-            (queued &&
-              (queued.id !== input.receivedInputId ||
-                queued.metadata.rolePolicy !== task.rolePolicy ||
-                queued.actor !== input.agentId))
-          )
-            throw new RunOperationConflictError(
-              'The new task does not match its accepted Primary responsibility.',
-            )
-          if (
-            task.stageRoles &&
-            !isDeepStrictEqual(
-              task.stageRoles,
-              roleMetadata
-                ? initialTaskRoles
-                : defaultTaskStageRoles(primary, otherAgent(primary, rolePair)),
-            )
-          )
-            throw new RunOperationConflictError(
-              'The initial stage roles have no current selection receipt.',
-            )
-        }
         const resuming = input.collaborationActionReceiptId
           ? transaction
               .select()
@@ -645,7 +379,8 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           [
             'resume',
             'retry',
-            'extend_plan_review',
+            'continue_plan_review',
+            'rebind_plan_reviewer',
             'execute',
             'review_plan',
             'review_code',
@@ -656,6 +391,16 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           resuming.taskId === current?.id &&
           task.automation === 'active',
         )
+        const explicitReviewerRebind = Boolean(
+          explicitResume &&
+          resuming?.action === 'rebind_plan_reviewer' &&
+          current?.reviewerRebindRequired &&
+          task.reviewerRoleId === BUILTIN_ADVISOR_ROLE_ID,
+        )
+        const openModeInTaskReview =
+          isCollaborationOpenMode(task) &&
+          task.stage === 'code_review' &&
+          Boolean(input.receivedInputId)
         if (current?.id === task.id) {
           if (
             input.expectedCollaborationRevision === undefined ||
@@ -663,9 +408,9 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
             task.revision !== current.revision + 1 ||
             task.inputSequence !== current.inputSequence ||
             task.owner !== current.owner ||
-            task.reviewer !== current.reviewer ||
-            task.rolePolicy !== current.rolePolicy ||
-            !isDeepStrictEqual(task.stageRoles, current.stageRoles) ||
+            (!explicitReviewerRebind &&
+              !openModeInTaskReview &&
+              task.reviewer !== current.reviewer) ||
             !isDeepStrictEqual(task.planAcceptanceCoverage, current.planAcceptanceCoverage) ||
             !isDeepStrictEqual(task.reviewControlCoverage, current.reviewControlCoverage) ||
             !repo.planRevisionBasisMatches(current, task) ||
@@ -679,14 +424,13 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
                   !isDeepStrictEqual(task.pendingWork, current.pendingWork)))) ||
             current.status === 'running' ||
             (!['reply', 'collaborate'].includes(task.stage) &&
-              !(
-                isCollaborationOpenMode(task) &&
-                task.stage === 'code_review' &&
-                Boolean(input.receivedInputId)
-              ) &&
+              !openModeInTaskReview &&
               current.automation !== 'active' &&
               !explicitResume) ||
             (!['reply', 'collaborate'].includes(task.stage) &&
+              !(
+                explicitReviewerRebind && collaborationRebindClearsRetiredReviewerDecision(current)
+              ) &&
               Boolean(collaborationInputGate(current)))
           )
             throw new RunOperationConflictError(
@@ -759,7 +503,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
             })
             .run()
         }
-      } else if (!input.sourceProposalId) {
+      } else {
         repo.registerWorkflowInput(input.sessionId, userMessageId)
       }
       transaction
@@ -795,11 +539,91 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           .where(eq(conversationImageAssets.id, image.id))
           .run()
       }
+      const runRoleId =
+        input.roleId ??
+        (revRowForAgents?.leadAgentId === input.agentId
+          ? LEAD_ROLE_ID
+          : (resolvePersistentRoleId(transaction, input.sessionId, input.agentId) ??
+            `legacy:${input.agentId}`))
+      const runRoleCapability = input.roleCapability ?? 'write'
+      const runRolePersistence = input.rolePersistence ?? 'persistent'
+      const runTurnWriteAccess =
+        input.turnWriteAccess ?? (runRoleCapability === 'read_only' ? 'read_only' : 'write')
+      if (
+        runRoleId === LEAD_ROLE_ID &&
+        revRowForAgents &&
+        revRowForAgents.leadAgentId !== input.agentId
+      ) {
+        throw new RunOperationConflictError(
+          'Lead role does not match the configured Lead Agent in this settings revision.',
+        )
+      }
+      if (usesLiveSettings && runRoleId !== LEAD_ROLE_ID && !runRoleId.startsWith('legacy:')) {
+        const liveRoleRow = transaction
+          .select({
+            agentId: sessionRoles.agentId,
+            capability: sessionRoles.capability,
+          })
+          .from(sessionRoles)
+          .where(
+            and(
+              eq(sessionRoles.sessionId, input.sessionId),
+              eq(sessionRoles.id, runRoleId),
+              isNull(sessionRoles.retiredAt),
+            ),
+          )
+          .get()
+        if (
+          !liveRoleRow ||
+          liveRoleRow.agentId !== input.agentId ||
+          liveRoleRow.capability !== runRoleCapability
+        ) {
+          throw new RunOperationConflictError(
+            'The target role configuration changed before this Run started.',
+          )
+        }
+      }
+      const isLegacyPendingWriteRetry = Boolean(
+        currentTask &&
+        !currentTask.openMode &&
+        currentTask.pendingWork &&
+        input.collaboration &&
+        (input.collaboration.stage === 'implement' || input.collaboration.stage === 'repair') &&
+        currentTask.pendingWork.stage === input.collaboration.stage,
+      )
+      const legacyPendingOrigRun =
+        isLegacyPendingWriteRetry && currentTask?.pendingWork
+          ? repo.findRun(currentTask.pendingWork.runId)
+          : undefined
+      if (
+        isLegacyPendingWriteRetry &&
+        (!legacyPendingOrigRun || legacyPendingOrigRun.agentId !== input.agentId)
+      ) {
+        throw new RunOperationConflictError(
+          'The original interrupted write execution could not be verified for this Retry.',
+        )
+      }
       const liveAgentModelSettings =
         Boolean(input.receivedInputId) && input.settingsRevision !== session.settingsRevision
           ? (() => {
+              if (runRoleId !== LEAD_ROLE_ID) {
+                const roleRow = transaction
+                  .select({ model: sessionRoles.model, effort: sessionRoles.effort })
+                  .from(sessionRoles)
+                  .where(
+                    and(
+                      eq(sessionRoles.sessionId, input.sessionId),
+                      eq(sessionRoles.id, runRoleId),
+                    ),
+                  )
+                  .get()
+                return roleRow ? { model: roleRow.model, effort: roleRow.effort } : undefined
+              }
               const revRow = transaction
-                .select()
+                .select({
+                  leadModel: sessionSettingsRevisions.leadModel,
+                  leadEffort: sessionSettingsRevisions.leadEffort,
+                })
                 .from(sessionSettingsRevisions)
                 .where(
                   and(
@@ -809,11 +633,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
                 )
                 .get()
               if (!revRow) return undefined
-              return input.agentId === 'claude'
-                ? { model: revRow.claudeModel, effort: revRow.claudeEffort }
-                : input.agentId === 'codex'
-                  ? { model: revRow.codexModel, effort: revRow.codexEffort }
-                  : { model: revRow.agyModel, effort: revRow.agyEffort }
+              return { model: revRow.leadModel, effort: revRow.leadEffort }
             })()
           : undefined
       transaction
@@ -826,13 +646,33 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           sessionId: input.sessionId,
           userMessageId,
           agentId: input.agentId,
+          roleId: runRoleId,
+          roleSlug: input.roleSlug ?? (runRoleId === LEAD_ROLE_ID ? LEAD_ROLE_ID : null),
+          roleDisplayName: input.roleDisplayName ?? null,
+          roleCapability: runRoleCapability,
+          rolePersistence: runRolePersistence,
+          turnWriteAccess: runTurnWriteAccess,
+          delegationId: input.delegationId ?? null,
           status: 'starting',
           bindingGeneration:
-            repo.nativeContext(input.sessionId, input.agentId)?.bindingGeneration ?? 1,
+            runRolePersistence === 'ephemeral_cold'
+              ? 1
+              : (repo.nativeContext(input.sessionId, input.agentId, runRoleId)?.bindingGeneration ??
+                1),
           nativeEffectsState: 'not_dispatched',
           attemptCount: 1,
           settingsRevision: effectiveSettingsRevision,
-          ...repo.runSettingsAt(input.sessionId, input.agentId, effectiveSettingsRevision),
+          ...(legacyPendingOrigRun
+            ? {
+                permissionMode: legacyPendingOrigRun.permissionMode,
+                speed: legacyPendingOrigRun.speed ?? 'native',
+              }
+            : repo.runSettingsAt(
+                input.sessionId,
+                input.agentId,
+                effectiveSettingsRevision,
+                runRoleId,
+              )),
           model: liveAgentModelSettings ? liveAgentModelSettings.model : input.model,
           effort: liveAgentModelSettings ? liveAgentModelSettings.effort : input.effort,
           handoffSourceIds,
@@ -841,17 +681,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           updatedAt: createdAt,
         })
         .run()
-      if (input.preparedInput) repo.finalizePreparedInputDispatch(input, runId, userMessageId)
-      else
-        repo.supersedePausedPreparedInput(input.sessionId, input.batchId ?? input.clientMessageId)
-      const admittedAction = repo.admitCollaborationAction(
-        input,
-        handoff,
-        runId,
-        currentTask,
-        undefined,
-        approvedRelayScope,
-      )
+      const admittedAction = repo.admitCollaborationAction(input, runId, currentTask)
       const userAuthority = admittedAction?.userAuthority
       const received = input.receivedInputId
         ? repo.receivedCollaborationInput(input.sessionId)
@@ -904,8 +734,6 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
             SELECT ${runId},source_message_id,source_revision,batch_id,documents_json
             FROM conversation_run_source_refs WHERE run_id=${original.run.id}`)
       }
-      if (authoritySources) repo.freezeRelayWorkflowSources(runId, authoritySources)
-      const sourceManifestRef = undefined
       if (input.collaboration)
         repo.freezeCollaborationAuthorization(
           {
@@ -917,9 +745,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           },
           runId,
           batch,
-          sourceManifestRef,
           userAuthority,
-          admittedAction?.relayWorkRef,
           currentTask,
           admittedAction?.repairReviewRunId ||
             (admittedAction?.selectedFindingIds && admittedAction.targetedRepairRef)
@@ -936,13 +762,6 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
               }
             : undefined,
         )
-      if (admittedAction?.relayWorkRef && approvedRelayScope) {
-        for (const source of approvedRelayScope.sources)
-          if (!repo.sourceDocumentAuthorized(runId, source.document))
-            throw new RunOperationConflictError(
-              'The complete approved scheduling sources could not be granted to this turn.',
-            )
-      }
       if (userAuthority)
         appendAgentEvent(transaction, {
           sessionId: input.sessionId,
@@ -951,35 +770,6 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           payload: JSON.stringify(userAuthority),
           createdAt,
         })
-      if (handoff) {
-        const claimed = scheduling.claimHandoff(
-          repo.database,
-          handoff,
-          input.preparedInput
-            ? `input:route_${input.agentId}`
-            : `workflow:${input.collaboration!.stage}`,
-          { runId },
-        )
-        if (!claimed.created)
-          throw new RunOperationConflictError('This handoff was already dispatched.')
-      }
-      if (input.preparedInput)
-        appendAgentEvent(transaction, {
-          sessionId: input.sessionId,
-          runId,
-          eventType: 'scheduling.input_dispatch_adopted',
-          payload: JSON.stringify({
-            handoffId: handoff!.id,
-            batchId: input.preparedInput.batchId,
-            evaluationId: adoptedInputSelection?.evaluationId ?? null,
-            candidateId: adoptedInputSelection?.candidateId ?? null,
-            recipient: input.agentId,
-            ...(initialTaskRoles ? { stageRoles: initialTaskRoles } : {}),
-          }),
-          createdAt,
-        })
-      if (adoptedInputSelection)
-        scheduling.recordGuidanceAdoptionActivity(repo.database, adoptedInputSelection.evaluationId)
       if (freezeDrafts && draftCount > 0)
         transaction
           .update(anchoredComments)
@@ -1018,17 +808,6 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
               input.imageIds?.length ? inArray(conversationImageAssets.id, input.imageIds) : sql`0`,
             ),
           )
-          .run()
-      }
-      if (input.sourceProposalId) {
-        transaction
-          .update(agentRuns)
-          .set({
-            peerProposalState: 'accepted',
-            peerProposalAcceptedMessageId: userMessageId,
-            updatedAt: createdAt,
-          })
-          .where(eq(agentRuns.peerProposalId, input.sourceProposalId))
           .run()
       }
       transaction
@@ -1080,7 +859,6 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           route,
           ...(images.length ? { images } : {}),
           sourceMessageId: input.sourceMessageId ?? null,
-          sourceProposalId: input.sourceProposalId ?? null,
           comments: [],
           freezeDrafts,
           inputBatchRef: batch,
@@ -1097,38 +875,15 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
 
   const run = findRun(repo, runId)
   if (!run) throw new Error('Agent Run was not created.')
-  const sourceRun = input.sourceProposalId
-    ? repo.database
-        .select(publicRunColumns)
-        .from(agentRuns)
-        .where(eq(agentRuns.peerProposalId, input.sourceProposalId))
-        .get()
-    : undefined
-  const supersededRuns =
-    supersededProposalRunIds.length > 0
-      ? repo.database
-          .select(publicRunColumns)
-          .from(agentRuns)
-          .where(inArray(agentRuns.id, supersededProposalRunIds))
-          .all()
-          .map((entry) => repo.toRun(entry))
-      : []
   // The mounted footer of the replaced task re-reads its ended state from this related Run.
   const endedRun = replacedTaskRunId ? findRun(repo, replacedTaskRunId) : undefined
-  const relatedRuns = [
-    ...(endedRun ? [endedRun] : []),
-    ...(sourceRun ? [repo.toRun(sourceRun)] : []),
-    ...supersededRuns,
-  ]
+  const relatedRuns = endedRun ? [endedRun] : []
   return {
     run,
     patch: repo.createPatch(input.sessionId, {
       resync: { messages: false, drafts: !input.originSideChat, activityRunIds: [] },
       messages: [repo.messageChange(userMessageId, 'replace', input.content)],
-      runs: [run, ...relatedRuns.slice(0, 3)],
-      ...(relatedRuns.length > 3
-        ? { resync: { messages: true, drafts: !input.originSideChat, activityRunIds: [] } }
-        : {}),
+      runs: [run, ...relatedRuns],
       comments: {
         revision: committedCommentsRevision,
         upserts: [],
@@ -1212,6 +967,14 @@ export function beginRoutedContinuation(
       .get()
     if (priorSecond) throw new RunOperationConflictError('The peer stage already exists.')
 
+    const continuationRoleId =
+      input.roleId ??
+      resolvePersistentRoleId(transaction, input.sessionId, input.agentId) ??
+      `legacy:${input.agentId}`
+    const continuationCapability = input.roleCapability ?? 'write'
+    const continuationPersistence = input.rolePersistence ?? 'persistent'
+    const continuationWriteAccess =
+      input.turnWriteAccess ?? (continuationCapability === 'read_only' ? 'read_only' : 'write')
     transaction
       .insert(agentRuns)
       .values({
@@ -1219,13 +982,28 @@ export function beginRoutedContinuation(
         sessionId: input.sessionId,
         userMessageId: input.userMessageId,
         agentId: input.agentId,
+        roleId: continuationRoleId,
+        roleSlug: input.roleSlug ?? null,
+        roleDisplayName: input.roleDisplayName ?? null,
+        roleCapability: continuationCapability,
+        rolePersistence: continuationPersistence,
+        turnWriteAccess: continuationWriteAccess,
+        delegationId: input.delegationId ?? null,
         status: 'starting',
         bindingGeneration:
-          repo.nativeContext(input.sessionId, input.agentId)?.bindingGeneration ?? 1,
+          continuationPersistence === 'ephemeral_cold'
+            ? 1
+            : (repo.nativeContext(input.sessionId, input.agentId, continuationRoleId)
+                ?.bindingGeneration ?? 1),
         nativeEffectsState: 'not_dispatched',
         attemptCount: 1,
         settingsRevision: input.settingsRevision,
-        ...repo.runSettingsAt(input.sessionId, input.agentId, input.settingsRevision),
+        ...repo.runSettingsAt(
+          input.sessionId,
+          input.agentId,
+          input.settingsRevision,
+          continuationRoleId,
+        ),
         model: input.model,
         effort: input.effort,
         handoffSourceIds,
@@ -1440,63 +1218,6 @@ export function failPendingRoutedContinuation(
       repo.messageChange(systemMessageId, 'replace', message),
     ],
   })
-}
-
-export function dismissPeerProposal(
-  repo: ConversationRepositoryHost,
-  sessionId: string,
-  proposalId: string,
-): ConversationPatch {
-  const run = repo.database
-    .select({ id: agentRuns.id, state: agentRuns.peerProposalState })
-    .from(agentRuns)
-    .where(and(eq(agentRuns.sessionId, sessionId), eq(agentRuns.peerProposalId, proposalId)))
-    .get()
-  if (!run || run.state !== 'pending')
-    throw new RunOperationConflictError('This peer request is no longer available.')
-  repo.database
-    .update(agentRuns)
-    .set({ peerProposalState: 'dismissed', updatedAt: new Date().toISOString() })
-    .where(eq(agentRuns.id, run.id))
-    .run()
-  const updated = findRun(repo, run.id)
-  if (!updated) throw new Error('The peer request Run is unavailable.')
-  return repo.createPatch(sessionId, { runs: [updated] })
-}
-
-export function peerProposal(
-  repo: ConversationRepositoryHost,
-  sessionId: string,
-  proposalId: string,
-): { run: AgentRun; sourceMessageId: string } | undefined {
-  const row = repo.database
-    .select({ run: publicRunColumns, sourceMessageId: conversationMessages.id })
-    .from(agentRuns)
-    .innerJoin(
-      conversationMessages,
-      and(
-        eq(conversationMessages.runId, agentRuns.id),
-        eq(conversationMessages.role, 'assistant'),
-        eq(conversationMessages.isVisible, true),
-      ),
-    )
-    .where(
-      and(
-        eq(agentRuns.sessionId, sessionId),
-        eq(agentRuns.peerProposalId, proposalId),
-        eq(agentRuns.status, 'completed'),
-        ne(agentRuns.controlDisposition, 'abandoned'),
-        isNull(agentRuns.forkSourceRunId),
-        sql`NOT EXISTS (SELECT 1 FROM native_agent_contexts n WHERE n.session_id=${agentRuns.sessionId} AND n.agent_id=${agentRuns.agentId} AND n.binding_generation<>${agentRuns.bindingGeneration})`,
-        eq(conversationMessages.state, 'complete'),
-        eq(conversationMessages.agentId, agentRuns.agentId),
-        sql`length(trim(${conversationMessages.content}, char(9) || char(10) || char(13) || ' ')) > 0`,
-      ),
-    )
-    .orderBy(desc(conversationMessages.sequence))
-    .limit(1)
-    .get()
-  return row ? { run: repo.toRun(row.run), sourceMessageId: row.sourceMessageId } : undefined
 }
 
 export function findRun(repo: ConversationRepositoryHost, runId: string): AgentRun | undefined {
@@ -1810,12 +1531,7 @@ export function invalidateAcceptedCodeReviewInTx(
   if (isChangesRequested && task.review.supersededByRestore) {
     return []
   }
-  const codeRoles = resolveLegacyCompatibleTaskStageRoles(task)
-  const taskPair: readonly [RuntimeAgentId, RuntimeAgentId] =
-    task.owner !== task.reviewer
-      ? [task.owner, task.reviewer]
-      : [codeRoles.codeAuthor, codeRoles.codeReviewer]
-  task.unreviewedCodeActor = task.lastCodeActor ?? otherAgent(previousReviewer, taskPair)
+  task.unreviewedCodeActor = task.lastCodeActor ?? counterpartAgent(task, previousReviewer)
   task.review = isChangesRequested ? { ...task.review, supersededByRestore: true } : undefined
   task.reviewControlCoverage = undefined
   task.openMode = true
@@ -1978,11 +1694,6 @@ export function updateAttempt(
         updatedAt,
       })
       .where(eq(agentRuns.id, runId))
-      .run()
-    transaction
-      .update(agentRuns)
-      .set({ peerProposalState: 'superseded', updatedAt })
-      .where(and(eq(agentRuns.id, runId), eq(agentRuns.peerProposalState, 'pending')))
       .run()
     transaction.update(sessions).set({ updatedAt }).where(eq(sessions.id, run.sessionId)).run()
   })

@@ -36,7 +36,6 @@ export {
 export {
   withdrawInputBatch,
   saveCollaboration,
-  adoptSplitStageRoles,
   planRevisionBasisMatches,
   setCollaborationState,
   pauseCollaboration,

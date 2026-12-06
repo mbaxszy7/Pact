@@ -11,6 +11,7 @@ import {
   WORKSPACE_SEARCH_DOC_MAX_BYTES,
   WORKSPACE_SEARCH_WIRE_BUDGET_BYTES,
   workspaceSearchResultSchema,
+  defaultBuiltInAdvisorRole,
 } from '@pact/contracts'
 
 import { PactDatabase } from './pact-database.js'
@@ -43,16 +44,8 @@ const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
 const createdAt = '2026-12-03T00:00:00.000Z'
 
 const defaultSettings = {
-  primaryAgentId: 'codex' as const,
-  secondaryAgentId: 'claude' as const,
-  agents: {
-    claude: { model: null, effort: null, speed: 'native' as const },
-    codex: { model: null, effort: null, speed: 'native' as const },
-    agy: { model: null, effort: null, speed: 'native' as const },
-  },
-  maxDiscussionRounds: 3,
-  maxReviewCycles: 3,
-  maxRepairAttempts: 3,
+  lead: { agentId: 'codex' as const, model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude' as const)],
 }
 
 const cleanupDirs: string[] = []
@@ -181,7 +174,7 @@ describe('SearchRepository & FTS5 trigram indexing', () => {
             {
               id: streamingAssistantId,
               sessionId: sessionA,
-              runId,
+              runId: randomUUID(),
               role: 'assistant',
               agentId: 'claude',
               content: 'STREAMING_UNCOMMITTED_SECRET_TOKEN_XYZ',
@@ -721,7 +714,7 @@ describe('SearchRepository & FTS5 trigram indexing', () => {
             {
               id: earlyAssistantId,
               sessionId,
-              runId,
+              runId: randomUUID(),
               role: 'assistant',
               agentId: 'claude',
               content: 'Preliminary preamble before tool calls.',

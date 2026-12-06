@@ -19,16 +19,12 @@ import {
 import { createHash, randomUUID } from 'node:crypto'
 
 import {
-  AGENTS,
+  LEAD_ROLE_ID,
   collaborationTaskSchema,
-  isAgentInPair,
+  defaultLeadPermissionMode,
   isConversationBackgroundReport,
-  resolveActiveAgentPair,
   collaborationTurnAuthorizationSchema,
   collaborationDocumentSchema,
-  preparedInformationControlSchema,
-  handoffGuidanceSchema,
-  HANDOFF_GUIDANCE_BYTES,
   type CollaborationDocument,
   type CollaborationTurnAuthorization,
   nativeForkBoundarySchema,
@@ -81,18 +77,12 @@ import {
   workspaceFileChanges,
 } from './schema/index.js'
 import { markBackfillPendingForForkTx } from './search-index-mutations.js'
+import { cloneActiveSessionRolesTx } from './session-repository/session-role-queries.js'
 import { assertSessionAvailable } from './workspace-archive-repository.js'
 
 const MAX_ENTITIES = 10_000
 const MAX_BYTES = 8 * 1024 * 1024
 type RunRow = typeof agentRuns.$inferSelect
-
-function orderedPairMembers(
-  pair: readonly [RuntimeAgentId, RuntimeAgentId],
-): [RuntimeAgentId, RuntimeAgentId] {
-  const ordered = AGENTS.filter((agentId) => isAgentInPair(agentId, pair))
-  return [ordered[0]!, ordered[1]!]
-}
 
 function assertForkBoundaryMatchesAgent(
   agentId: RuntimeAgentId,
@@ -172,7 +162,7 @@ function assertForkWitnessMatchesAgent(
 
 export interface ForkSelection {
   prepared: SessionForkPrepared
-  pair?: [RuntimeAgentId, RuntimeAgentId]
+  leadAgentId: RuntimeAgentId
   runs: Partial<Record<RuntimeAgentId, RunRow>>
 }
 
@@ -186,7 +176,7 @@ export function selectForkSource(
   options?: { excludeJournalSequence?: number | undefined },
 ): ForkSelection {
   return database.transaction(() => {
-    const pair = orderedPairMembers(resolveActiveAgentPair(settings))
+    const leadAgentId = settings.lead.agentId
     const session = database.select().from(sessions).where(eq(sessions.id, sourceSessionId)).get()
     const selected = database
       .select()
@@ -245,13 +235,14 @@ export function selectForkSource(
       .get()?.value
     const contexts = database
       .select({
+        roleId: nativeAgentContexts.roleId,
         agentId: nativeAgentContexts.agentId,
         nativeSessionId: nativeAgentContexts.nativeSessionId,
         generation: nativeAgentContexts.bindingGeneration,
       })
       .from(nativeAgentContexts)
       .where(eq(nativeAgentContexts.sessionId, sourceSessionId))
-      .orderBy(asc(nativeAgentContexts.agentId))
+      .orderBy(asc(nativeAgentContexts.roleId))
       .all()
     const ownForkIntents = new Map(
       database
@@ -272,44 +263,43 @@ export function selectForkSource(
         .map((row) => [row.agentId, row]),
     )
     const runs: Partial<Record<RuntimeAgentId, RunRow>> = {}
-    for (const agentId of pair) {
-      const ownIntent = ownForkIntents.get(agentId)
-      const allowedForkedSessionId =
-        ownIntent?.state === 'ready' && ownIntent.nativeSessionId
-          ? ownIntent.nativeSessionId
-          : undefined
-      const result = database
-        .select({ run: agentRuns })
-        .from(conversationMessages)
-        .innerJoin(agentRuns, eq(agentRuns.id, conversationMessages.runId))
-        .where(
-          and(
-            eq(conversationMessages.sessionId, sourceSessionId),
-            eq(conversationMessages.agentId, agentId),
-            eq(conversationMessages.role, 'assistant'),
-            eq(conversationMessages.state, 'complete'),
-            eq(conversationMessages.isVisible, true),
-            lte(conversationMessages.sequence, selectedSequence),
-            allowedForkedSessionId
-              ? or(
-                  isNull(agentRuns.forkSourceRunId),
-                  eq(agentRuns.nativeSessionId, allowedForkedSessionId),
-                )
-              : isNull(agentRuns.forkSourceRunId),
-          ),
-        )
-        .orderBy(desc(conversationMessages.sequence))
-        .limit(1)
-        .get()
-      if (!result?.run.nativeSessionId || !result.run.nativeTurnId || !result.run.nativeOutcome) {
-        const label =
-          agentId === 'claude' ? 'Claude' : agentId === 'codex' ? 'Codex' : 'Antigravity'
-        throw new Error(
-          `${label} has no confirmed native history at this message. Both Agents need native history before a fork can be created.`,
-        )
-      }
-      runs[agentId] = result.run
+    const ownIntent = ownForkIntents.get(leadAgentId)
+    const allowedForkedSessionId =
+      ownIntent?.state === 'ready' && ownIntent.nativeSessionId
+        ? ownIntent.nativeSessionId
+        : undefined
+    const result = database
+      .select({ run: agentRuns })
+      .from(conversationMessages)
+      .innerJoin(agentRuns, eq(agentRuns.id, conversationMessages.runId))
+      .where(
+        and(
+          eq(conversationMessages.sessionId, sourceSessionId),
+          eq(conversationMessages.agentId, leadAgentId),
+          eq(agentRuns.roleId, LEAD_ROLE_ID),
+          eq(conversationMessages.role, 'assistant'),
+          eq(conversationMessages.state, 'complete'),
+          eq(conversationMessages.isVisible, true),
+          lte(conversationMessages.sequence, selectedSequence),
+          allowedForkedSessionId
+            ? or(
+                isNull(agentRuns.forkSourceRunId),
+                eq(agentRuns.nativeSessionId, allowedForkedSessionId),
+              )
+            : isNull(agentRuns.forkSourceRunId),
+        ),
+      )
+      .orderBy(desc(conversationMessages.sequence))
+      .limit(1)
+      .get()
+    if (!result?.run.nativeSessionId || !result.run.nativeTurnId || !result.run.nativeOutcome) {
+      const label =
+        leadAgentId === 'claude' ? 'Claude' : leadAgentId === 'codex' ? 'Codex' : 'Antigravity'
+      throw new Error(
+        `${label} has no confirmed native history at this message. The Lead Agent needs native history before a fork can be created.`,
+      )
     }
+    runs[leadAgentId] = result.run
     const sourceRevision = createHash('sha256')
       .update(
         JSON.stringify({
@@ -322,7 +312,7 @@ export function selectForkSource(
       )
       .digest('hex')
     return {
-      pair,
+      leadAgentId,
       runs,
       prepared: {
         sourceSessionId,
@@ -447,12 +437,9 @@ export function evaluateCheckpointRestoreContext(
   }
   try {
     const selection = selectForkSource(database, sessionId, reply.id, settings, settingsRevision)
-    const pair = selection.pair ?? orderedPairMembers(resolveActiveAgentPair(settings))
-    const fullAccessAgents = pair.filter(
-      (agentId) =>
-        (settings.permissionModes?.[agentId] ?? (agentId === 'codex' ? 'native' : 'ask')) ===
-        'full',
-    )
+    const leadMode =
+      settings.lead.permissionMode ?? defaultLeadPermissionMode(settings.lead.agentId)
+    const fullAccessAgents = leadMode === 'full' ? [settings.lead.agentId] : []
     return {
       targetAnchor,
       forkEligibility: {
@@ -615,15 +602,14 @@ export function commitFork(
       ).prepared.sourceRevision !== prepared.sourceRevision
     )
       throw new Error('Source history changed. Review the fork confirmation again.')
-    const forkPair = orderedPairMembers(resolveActiveAgentPair(prepared.settings))
-    for (const agentId of forkPair) {
-      const mode =
-        prepared.settings.permissionModes?.[agentId] ?? (agentId === 'codex' ? 'native' : 'ask')
-      if (mode === 'full' && !fullConsent.includes(agentId))
-        throw new Error(`Full access for the new ${agentId} session must be explicitly confirmed.`)
-      const parsedBoundary = nativeForkBoundarySchema.parse(boundaries[agentId])
-      assertForkBoundaryMatchesAgent(agentId, parsedBoundary)
-    }
+    const leadAgentId = prepared.settings.lead.agentId
+    const leadMode = prepared.settings.lead.permissionMode ?? defaultLeadPermissionMode(leadAgentId)
+    if (leadMode === 'full' && !fullConsent.includes(leadAgentId))
+      throw new Error(
+        `Full access for the new ${leadAgentId} session must be explicitly confirmed.`,
+      )
+    const parsedBoundary = nativeForkBoundarySchema.parse(boundaries[leadAgentId])
+    assertForkBoundaryMatchesAgent(leadAgentId, parsedBoundary)
     const sessionId = randomUUID()
     const now = new Date().toISOString()
     let entities = 0,
@@ -953,21 +939,10 @@ export function commitFork(
         } catch {
           value = undefined
         }
-        // Unknown/invalid manifests remain evidence; they cannot add recursive references.
-        const guidance =
-          guidanceDocuments.has(ref.id) && old.bytes <= HANDOFF_GUIDANCE_BYTES
-            ? handoffGuidanceSchema.safeParse(value)
-            : undefined
-        if (guidanceDocuments.has(ref.id)) {
-          if (guidance?.success) {
-            const mapped = handoffGuidanceSchema.parse(remapMetadata(guidance.data))
-            if (mapped.version === 'handoff-guidance-v2') {
-              mapped.basis.task.id = identity('collaboration', mapped.basis.task.id)
-              mapped.basis.producerRunId = identity('run', mapped.basis.producerRunId)
-            }
-            text = JSON.stringify(handoffGuidanceSchema.parse(mapped))
-          }
-        } else if (value !== undefined) text = JSON.stringify(remapMetadata(value))
+        // Retired guidance manifests remain immutable opaque evidence without remapping.
+        if (!guidanceDocuments.has(ref.id) && value !== undefined) {
+          text = JSON.stringify(remapMetadata(value))
+        }
       }
       const sha256 =
         text === undefined ? ref.sha256 : createHash('sha256').update(text).digest('hex')
@@ -1345,6 +1320,9 @@ export function commitFork(
         settingsRevision: source.settingsRevision,
         commentsRevision: comments.length ? 1 : 0,
         lastSeenMessageSequence: prepared.sequence,
+        autoApproveReadOnlyDelegations: false,
+        autoApproveWriteGrantsJson: '[]',
+        delegationLimitDisabled: false,
         createdAt: now,
         updatedAt: now,
       })
@@ -1358,6 +1336,7 @@ export function commitFork(
           ...(saved.revision === source.settingsRevision ? { createdAt: now } : {}),
         })
         .run()
+    cloneActiveSessionRolesTx(database, source.id, sessionId, now)
     for (const row of runs)
       database
         .insert(agentRuns)
@@ -1579,22 +1558,6 @@ export function commitFork(
       const body = row.bodyDocumentJson
         ? remapDocument(JSON.parse(row.bodyDocumentJson))
         : undefined
-      const information = row.dispatchInformationJson
-        ? preparedInformationControlSchema.parse(JSON.parse(row.dispatchInformationJson))
-        : undefined
-      const historicalInformation = information
-        ? preparedInformationControlSchema.parse({
-            version: 'prepared-information-v1',
-            decisionId: forkId(sessionId, 'historical-information', information.decisionId),
-            revision: 0,
-            preview: information.preview,
-            originalCommentIds: information.originalCommentIds.map((id) => identity('comment', id)),
-            draftCopies: [],
-            ...(information.answerDocument
-              ? { answerDocument: remapDocument(information.answerDocument) }
-              : {}),
-          })
-        : undefined
       database
         .insert(conversationInputBatches)
         .values({
@@ -1607,9 +1570,7 @@ export function commitFork(
           runId: row.runId ? identity('run', row.runId) : null,
           messageId: row.messageId ? identity('message', row.messageId) : null,
           inputId: null,
-          dispatchInformationJson: historicalInformation
-            ? JSON.stringify(historicalInformation)
-            : null,
+          dispatchInformationJson: null,
           userInformationDocumentJson: row.userInformationDocumentJson
             ? JSON.stringify(remapDocument(JSON.parse(row.userInformationDocumentJson)))
             : null,
@@ -1702,18 +1663,17 @@ export function commitFork(
       })
       .run()
     markBackfillPendingForForkTx(database, now)
-    for (const agentId of forkPair)
-      database
-        .insert(nativeForkIntents)
-        .values({
-          operationId,
-          agentId,
-          settingsRevision: source.settingsRevision,
-          sourceJson: JSON.stringify(boundaries[agentId]),
-          state: 'prepared',
-          updatedAt: now,
-        })
-        .run()
+    database
+      .insert(nativeForkIntents)
+      .values({
+        operationId,
+        agentId: leadAgentId,
+        settingsRevision: source.settingsRevision,
+        sourceJson: JSON.stringify(boundaries[leadAgentId]),
+        state: 'prepared',
+        updatedAt: now,
+      })
+      .run()
     appendAgentEvent(database, {
       sessionId,
       runId: operationId,
@@ -1779,16 +1739,26 @@ export function readFork(
     revision: operation.revision,
     ready:
       operation.ready &&
-      sides.length === 2 &&
+      sides.length >= 1 &&
+      sides.length <= 2 &&
       sides.every(
         (side) =>
           !!database
-            .select({ agentId: nativeAgentContexts.agentId })
+            .select({ roleId: nativeAgentContexts.roleId })
             .from(nativeAgentContexts)
             .where(
               and(
                 eq(nativeAgentContexts.sessionId, sessionId),
-                eq(nativeAgentContexts.agentId, side.agentId),
+                or(
+                  and(
+                    eq(nativeAgentContexts.agentId, side.agentId),
+                    sql`${nativeAgentContexts.nativeSessionId} IS NOT NULL`,
+                  ),
+                  and(
+                    eq(nativeAgentContexts.roleId, LEAD_ROLE_ID),
+                    sql`${nativeAgentContexts.bindingGeneration} > 1`,
+                  ),
+                ),
               ),
             )
             .get(),
@@ -2009,7 +1979,10 @@ export function updateForkIntent(
       .get()?.value
     database
       .update(sessionForkOperations)
-      .set({ ready: !pending && count === 2, revision: sql`${sessionForkOperations.revision} + 1` })
+      .set({
+        ready: !pending && count !== undefined && count >= 1 && count <= 2,
+        revision: sql`${sessionForkOperations.revision} + 1`,
+      })
       .where(eq(sessionForkOperations.id, operationId))
       .run()
     database
@@ -2097,11 +2070,34 @@ export function completeForkSide(
           .run()
       }
     }
-    if (intent.state !== 'ready')
+    if (intent.state !== 'ready') {
+      const leadAgentRow = database
+        .select({ leadAgentId: sessionSettingsRevisions.leadAgentId })
+        .from(sessions)
+        .innerJoin(
+          sessionSettingsRevisions,
+          and(
+            eq(sessionSettingsRevisions.sessionId, sessions.id),
+            eq(sessionSettingsRevisions.revision, sessions.settingsRevision),
+          ),
+        )
+        .where(eq(sessions.id, sessionId))
+        .get()
+      const sideCount =
+        database
+          .select({ value: sql<number>`count(*)` })
+          .from(nativeForkIntents)
+          .where(eq(nativeForkIntents.operationId, operationId))
+          .get()?.value ?? 1
+      const targetRoleId =
+        sideCount === 1 || !leadAgentRow || leadAgentRow.leadAgentId === agentId
+          ? LEAD_ROLE_ID
+          : `legacy:${agentId}`
       database
         .insert(nativeAgentContexts)
         .values({
           sessionId,
+          roleId: targetRoleId,
           agentId,
           nativeSessionId,
           bindingGeneration: 1,
@@ -2113,8 +2109,9 @@ export function completeForkSide(
           updatedAt: new Date().toISOString(),
         })
         .onConflictDoUpdate({
-          target: [nativeAgentContexts.sessionId, nativeAgentContexts.agentId],
+          target: [nativeAgentContexts.sessionId, nativeAgentContexts.roleId],
           set: {
+            agentId,
             nativeSessionId,
             executorId: intent.executorId,
             state: 'active',
@@ -2130,6 +2127,7 @@ export function completeForkSide(
           },
         })
         .run()
+    }
     return updateForkIntent(database, sessionId, operationId, agentId, {
       state: 'ready',
       reason: null,
@@ -2148,13 +2146,17 @@ export function forkBlocksInput(database: PactDrizzleDatabase, sessionId: string
         eq(sessionForkOperations.sessionId, sessionId),
         sql`(
           ${sessionForkOperations.ready}=0
-          OR (SELECT count(*) FROM ${nativeAgentContexts} c WHERE c.session_id=${sessionForkOperations.sessionId})<2
+          OR NOT EXISTS (SELECT 1 FROM ${nativeForkIntents} i WHERE i.operation_id=${sessionForkOperations.id})
           OR EXISTS (
             SELECT 1 FROM ${nativeForkIntents} i
             WHERE i.operation_id=${sessionForkOperations.id}
               AND NOT EXISTS (
                 SELECT 1 FROM ${nativeAgentContexts} c
-                WHERE c.session_id=${sessionForkOperations.sessionId} AND c.agent_id=i.agent_id
+                WHERE c.session_id=${sessionForkOperations.sessionId}
+                  AND (
+                    (c.agent_id=i.agent_id AND c.native_session_id IS NOT NULL)
+                    OR (c.role_id=${LEAD_ROLE_ID} AND c.binding_generation > 1)
+                  )
               )
           )
         )`,

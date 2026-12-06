@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { expect, it } from 'vitest'
 
+import { defaultBuiltInAdvisorRole } from '@pact/contracts'
+
 import { PactDatabase } from './pact-database.js'
 import { conversationImageAssets, conversationMessageImages } from './schema/index.js'
 
@@ -73,17 +75,8 @@ it('upgrades the real 0060 schema through archive and native presence without lo
     database.sessionRepository.create(
       { id: sessionId, projectId, title: 'Existing conversation', createdAt },
       {
-        primaryAgentId: 'codex',
-        secondaryAgentId: 'claude',
-        agents: {
-          claude: { model: null, effort: null },
-          codex: { model: null, effort: null },
-          agy: { model: null, effort: null },
-        },
-        maxDiscussionRounds: 3,
-
-        maxReviewCycles: 3,
-        maxRepairAttempts: 3,
+        lead: { agentId: 'codex', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('claude')],
       },
     )
     const run = database.conversationRepository.beginRun({
@@ -205,9 +198,43 @@ it('upgrades the real 0060 schema through archive and native presence without lo
           const sourceColumns = new Set(
             names(source.prepare(`PRAGMA table_info("${table}")`).all()),
           )
-          const columns = names(legacy!.prepare(`PRAGMA table_info("${table}")`).all()).filter(
-            (name) => sourceColumns.has(name),
-          )
+          const legacyCols = names(legacy!.prepare(`PRAGMA table_info("${table}")`).all())
+          if (
+            (table === 'session_settings_revisions' || table === 'default_session_settings') &&
+            !sourceColumns.has('primary_agent_id') &&
+            legacyCols.includes('primary_agent_id')
+          ) {
+            const rawRows = source
+              .prepare(`SELECT * FROM "${table}" ORDER BY rowid`)
+              .all()
+              .map(record)
+            legacy!.exec(`DELETE FROM "${table}"`)
+            const insert = legacy!.prepare(
+              `INSERT INTO "${table}" (${legacyCols.map((c) => `"${c}"`).join(', ')}) VALUES (${legacyCols.map(() => '?').join(', ')})`,
+            )
+            for (const row of rawRows) {
+              const leadAgent =
+                typeof row['lead_agent_id'] === 'string' ? row['lead_agent_id'] : 'codex'
+              const synthesized: Record<string, unknown> = {
+                ...row,
+                primary_agent_id: leadAgent,
+                claude_model: leadAgent === 'claude' ? (row['lead_model'] ?? null) : null,
+                claude_effort: leadAgent === 'claude' ? (row['lead_effort'] ?? null) : null,
+                codex_model: leadAgent === 'codex' ? (row['lead_model'] ?? null) : null,
+                codex_effort: leadAgent === 'codex' ? (row['lead_effort'] ?? null) : null,
+                claude_permission_mode: 'ask',
+                codex_permission_mode: 'native',
+                agy_permission_mode: 'ask',
+                max_discussion_rounds: 6,
+                running_message_policy: 'immediate_safe_point',
+                max_review_cycles: 3,
+                max_repair_attempts: 3,
+              }
+              insert.run(...legacyCols.map((c) => synthesized[c] ?? null))
+            }
+            continue
+          }
+          const columns = legacyCols.filter((name) => sourceColumns.has(name))
           const projection = columns.map((name) => `"${name}"`).join(', ')
           const rows = source
             .prepare(`SELECT ${projection} FROM "${table}" ORDER BY rowid`)

@@ -9,8 +9,6 @@ import {
   NATIVE_PERMISSION_REQUESTS,
   nativePermissionRequestSchema,
   originSideChatSchema,
-  RELAY_CIPHERTEXT_BYTES,
-  relayCiphertextSchema,
   skillSelectionsSchema,
   storedCommentAnchor,
   workspaceRestoreMessageMetaSchema,
@@ -70,19 +68,8 @@ export function backgroundReportId(report: BackgroundReportIdentity): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`
 }
 
-/** Canonical ciphertext: strict base64 decode, 1..8192 bytes, re-encode identity. */
-export function canonicalCiphertext(value: string): Buffer {
-  const parsed = relayCiphertextSchema.safeParse(value)
-  if (!parsed.success) throw new RunOperationConflictError('The credential request is invalid.')
-  const decoded = Buffer.from(parsed.data, 'base64')
-  if (
-    decoded.length === 0 ||
-    decoded.length > RELAY_CIPHERTEXT_BYTES ||
-    decoded.toString('base64') !== parsed.data
-  )
-    throw new RunOperationConflictError('The credential request is invalid.')
-  return decoded
-}
+export const canonicalFingerprint = (facts: unknown): string =>
+  createHash('sha256').update(JSON.stringify(facts)).digest('hex')
 
 export function validBodyText(text: string): boolean {
   for (let index = 0; index < text.length; index++) {
@@ -156,7 +143,7 @@ export function createSourceQueries(database: PactDrizzleDatabase) {
             eq(agentRuns.sessionId, sql.placeholder('sessionId')),
             ne(agentRuns.controlDisposition, 'abandoned'),
             isNull(agentRuns.forkSourceRunId),
-            sql`NOT EXISTS (SELECT 1 FROM native_agent_contexts n WHERE n.session_id=${agentRuns.sessionId} AND n.agent_id=${agentRuns.agentId} AND n.binding_generation<>${agentRuns.bindingGeneration})`,
+            sql`NOT EXISTS (SELECT 1 FROM native_agent_contexts n WHERE n.session_id=${agentRuns.sessionId} AND n.role_id=${agentRuns.roleId} AND ${agentRuns.rolePersistence}='persistent' AND n.binding_generation<>${agentRuns.bindingGeneration})`,
           ),
         )
         .orderBy(desc(agentRuns.createdAt), desc(sql`rowid`))
@@ -207,7 +194,9 @@ export function createSourceQueries(database: PactDrizzleDatabase) {
               .where(
                 and(
                   eq(agentRuns.sessionId, sql.placeholder('sessionId')),
+                  eq(agentRuns.roleId, sql.placeholder('roleId')),
                   eq(agentRuns.agentId, sql.placeholder('agentId')),
+                  eq(agentRuns.rolePersistence, 'persistent'),
                   isNull(agentRuns.forkSourceRunId),
                 ),
               )
@@ -223,11 +212,12 @@ export function createSourceQueries(database: PactDrizzleDatabase) {
         .where(
           and(
             eq(agentRuns.sessionId, sql.placeholder('sessionId')),
+            eq(agentRuns.roleId, sql.placeholder('roleId')),
             eq(agentRuns.agentId, sql.placeholder('agentId')),
+            eq(agentRuns.rolePersistence, 'persistent'),
             isNull(agentRuns.forkSourceRunId),
             eq(agentRuns.bindingGeneration, sql.placeholder('generation')),
             ne(agentRuns.controlDisposition, 'abandoned'),
-            isNull(agentRuns.forkSourceRunId),
           ),
         )
         .orderBy(desc(agentRuns.createdAt), desc(sql`${agentRuns}.rowid`))
@@ -240,7 +230,7 @@ export function createSourceQueries(database: PactDrizzleDatabase) {
         .where(
           and(
             eq(nativeAgentContexts.sessionId, sql.placeholder('sessionId')),
-            eq(nativeAgentContexts.agentId, sql.placeholder('agentId')),
+            eq(nativeAgentContexts.roleId, sql.placeholder('roleId')),
           ),
         ),
     ),
@@ -251,7 +241,7 @@ export function createSourceQueries(database: PactDrizzleDatabase) {
         .where(
           and(
             eq(nativeRebuildOperations.sessionId, sql.placeholder('sessionId')),
-            eq(nativeRebuildOperations.agentId, sql.placeholder('agentId')),
+            eq(nativeRebuildOperations.roleId, sql.placeholder('roleId')),
           ),
         )
         .orderBy(desc(nativeRebuildOperations.createdAt), desc(nativeRebuildOperations.id))
@@ -458,8 +448,9 @@ export function toNativeContext(row: typeof nativeAgentContexts.$inferSelect): N
         }
       : {}),
     sessionId: row.sessionId,
+    roleId: row.roleId,
     agentId: row.agentId,
-    nativeSessionId: row.nativeSessionId,
+    ...(row.nativeSessionId ? { nativeSessionId: row.nativeSessionId } : {}),
     bindingGeneration: row.bindingGeneration,
     continuationState: row.continuationState,
     ...(row.executorId ? { executorId: row.executorId } : {}),

@@ -12,6 +12,7 @@ import {
   type AgentNativeForkWitness,
   type NativeBackgroundReport,
   type NativeContextRebuildChunk,
+  defaultBuiltInAdvisorRole,
 } from '@pact/contracts'
 
 import { outputTimelineSql } from './conversation-output-snapshots.js'
@@ -60,16 +61,8 @@ async function fixture(persistent = false, measurePerformance = false) {
   db.sessionRepository.create(
     { id: sessionId, projectId, title: 'Reports', createdAt: now },
     {
-      primaryAgentId: 'claude',
-      secondaryAgentId: 'codex',
-      agents: {
-        claude: { model: null, effort: null },
-        codex: { model: null, effort: null },
-        agy: { model: null, effort: null },
-      },
-      maxDiscussionRounds: 3,
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: 'claude', model: null, effort: null },
+      roles: [defaultBuiltInAdvisorRole('codex')],
     },
   )
   const revision = () => {
@@ -566,14 +559,36 @@ it.each(['user', 'assistant'] as const)(
     const source = f.repo.internalMessage(refused.userMessageId, f.sessionId)!
     // An existing later input or ordinary reply remains a history boundary.
     // It has a Run and is not an independent background-report Message.
+    const laterRunId = role === 'assistant' ? randomUUID() : f.root.id
+    if (role === 'assistant') {
+      f.db.drizzle
+        .insert(agentRuns)
+        .values({
+          id: laterRunId,
+          sessionId: f.sessionId,
+          userMessageId: refused.userMessageId,
+          agentId: 'codex',
+          roleId: 'builtin:advisor',
+          roleSlug: 'advisor',
+          roleCapability: 'read_only',
+          rolePersistence: 'ephemeral_cold',
+          status: 'completed',
+          attemptCount: 1,
+          settingsRevision: 1,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        })
+        .run()
+    }
     f.db.drizzle
       .insert(conversationMessages)
       .values({
         id: randomUUID(),
         sessionId: f.sessionId,
-        runId: f.root.id,
+        runId: laterRunId,
         role,
-        agentId: role === 'assistant' ? 'claude' : null,
+        agentId: role === 'assistant' ? 'codex' : null,
+        roleId: role === 'assistant' ? 'builtin:advisor' : null,
         sourceMessageId: null,
         isVisible: true,
         state: 'complete',
@@ -1108,34 +1123,42 @@ it('keeps immutable report bytes and Comment sources through two successive Fork
         prefixBytes: 100,
       }
     }
-    const boundaries = { claude: boundary('claude'), codex: boundary('codex') }
-    const operation = f.repo.commitFork(randomUUID(), selection, boundaries, [])
-    for (const agentId of ['claude', 'codex'] as const) {
-      const source = boundaries[agentId]
-      const nativeSessionId = `child-${generation}-${agentId}`
-      const witness: AgentNativeForkWitness = {
-        version: 'pact-native-fork-v1',
-        sourceNativeSessionId: source.nativeSessionId,
-        nativeSessionId,
-        sourceCutId: source.nativeCutId,
-        sourcePrefixHash: source.prefixHash,
-        candidatePrefixHash: source.prefixHash,
-        idMap: [[source.nativeTurnId, source.nativeTurnId]],
-        model: null,
-        effort: null,
-        permissionMode: agentId === 'claude' ? 'ask' : 'native',
-        initializedAt: new Date().toISOString(),
-        initializedPrefixHash: source.prefixHash,
-        initializedPrefixBytes: 100,
-        initializedPrefixRecords: 2,
-      }
-      f.repo.updateForkIntent(operation.sessionId, operation.id, agentId, {
-        nativeSessionId,
-        witnessJson: JSON.stringify(witness),
-        nativeWorkState: 'settled',
-      })
-      f.repo.completeForkSide(operation.sessionId, operation.id, agentId, nativeSessionId, witness)
+    const leadAgentId = selection.leadAgentId
+    if (leadAgentId !== 'claude' && leadAgentId !== 'codex') {
+      throw new Error(`Unexpected lead agent ${leadAgentId}`)
     }
+    const boundaries = { [leadAgentId]: boundary(leadAgentId) }
+    const operation = f.repo.commitFork(randomUUID(), selection, boundaries, [])
+    const source = boundaries[leadAgentId]!
+    const nativeSessionId = `child-${generation}-${leadAgentId}`
+    const witness: AgentNativeForkWitness = {
+      version: 'pact-native-fork-v1',
+      sourceNativeSessionId: source.nativeSessionId,
+      nativeSessionId,
+      sourceCutId: source.nativeCutId,
+      sourcePrefixHash: source.prefixHash,
+      candidatePrefixHash: source.prefixHash,
+      idMap: [[source.nativeTurnId, source.nativeTurnId]],
+      model: null,
+      effort: null,
+      permissionMode: leadAgentId === 'claude' ? 'ask' : 'native',
+      initializedAt: new Date().toISOString(),
+      initializedPrefixHash: source.prefixHash,
+      initializedPrefixBytes: 100,
+      initializedPrefixRecords: 2,
+    }
+    f.repo.updateForkIntent(operation.sessionId, operation.id, leadAgentId, {
+      nativeSessionId,
+      witnessJson: JSON.stringify(witness),
+      nativeWorkState: 'settled',
+    })
+    f.repo.completeForkSide(
+      operation.sessionId,
+      operation.id,
+      leadAgentId,
+      nativeSessionId,
+      witness,
+    )
     const copied = f.repo.read(operation.sessionId).messages.find(isConversationBackgroundReport)!
     expect(copied).toMatchObject({ content: text, state: 'complete' })
     expect(copied.id).not.toBe(original.id)

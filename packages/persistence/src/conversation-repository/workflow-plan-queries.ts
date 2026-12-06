@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from 'node:util'
 
 import {
   bindCollaborationQuestions,
+  BUILTIN_ADVISOR_ROLE_ID,
   claudePlanCheckpointSchema,
   COLLABORATION_PLAN_SYNC_FAILURE_NOTICE,
   COLLABORATION_PROTOCOL,
@@ -22,15 +23,12 @@ import {
   collaborationReviewObservationSchema,
   collaborationTaskSchema,
   collaborationTurnAuthorizationSchema,
-  DECISION_INPUT_BYTES,
-  DECISION_SOURCES,
-  decisionInputSchema,
   isCollaborationOpenMode,
-  otherAgent,
+  LEAD_ROLE_ID,
   settleCollaborationStage,
+  stripRetiredCollaborationFields,
   type AgentRun,
   type ClaudePlanCheckpoint,
-  type CollaborationDocument,
   type CollaborationInputObservation,
   type CollaborationOpenPlanFinalIntentInput,
   type CollaborationOpenPlanPublishIntent,
@@ -39,21 +37,17 @@ import {
   type CollaborationReviewObservation,
   type CollaborationTask,
   type CollaborationTurnAuthorization,
-  type RelaySourceRole,
   type RuntimeAgentId,
 } from '@pact/contracts'
 
 import type { ConversationRepositoryHost } from './context.js'
 
-import * as scheduling from '../conversation-scheduling.js'
 import {
   agentEventJournal,
-  agentRuns,
   collaborationInputs,
   collaborationTasks,
-  conversationBodyInputs,
   conversationInputBatches,
-  runReexecutionOperations,
+  sessionRoles,
   workflowTurns,
 } from '../schema/index.js'
 import { syncPlanSearchDocTx } from '../search-index-mutations.js'
@@ -63,6 +57,7 @@ import {
   isNonGitRecordingUnavailableReason,
 } from './collaboration-stage-queries.js'
 import { storedReceivedMetadata } from './helpers.js'
+import { supersedeUnstartedDelegationsForParentRun } from './role-delegation-queries.js'
 import { RunOperationConflictError, type FrozenCollaborationAuthorization } from './types.js'
 
 export function recordWorkflowPlan(
@@ -84,7 +79,7 @@ export function recordWorkflowPlan(
     const openPublisher = collaborationOpenPlanPublishAllowed(frozen, auth)
     if ((!planner || auth.actor !== collaborationActor(frozen, 'plan')) && !openPublisher)
       throw new RunOperationConflictError('Only the current plan author can submit a native plan.')
-    if (run.agentId !== auth.actor)
+    if (run.agentId !== auth.actor || (run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID)
       throw new RunOperationConflictError('Only the current turn author can publish a plan.')
     if (!plan.nativeId || plan.nativeId.length > 1024 || !plan.text.trim())
       throw new RunOperationConflictError('The native plan is incomplete.')
@@ -303,11 +298,19 @@ function applyAppliedPlanUnavailableProjection(
     isDeepStrictEqual(task.planReference, auth.planReference) &&
     task.inputSequence === auth.inputSequence,
   )
+  let clearedAwaiting = false
   if (taskMatches && task) {
+    clearedAwaiting = supersedeUnstartedDelegationsForParentRun(
+      repo,
+      run.id,
+      task,
+      'superseded_by_plan_submission',
+    )
     const taskDecision = collaborationInputProcessing(task).decision
     const desiredTaskStatus = taskDecision?.runId === run.id ? 'questions' : 'failed'
     const desiredTaskPause = resolvePlanUnavailablePausedReason(task)
     const taskNeedsUpdate =
+      clearedAwaiting ||
       task.status !== desiredTaskStatus ||
       task.automation !== 'paused' ||
       task.pauseReason !== desiredTaskPause.pauseReason ||
@@ -329,6 +332,7 @@ function applyAppliedPlanUnavailableProjection(
   const desiredTurnPause = resolvePlanUnavailablePausedReason(frozen)
   const targetRevision = taskMatches && task ? task.revision : frozen.revision
   const turnNeedsUpdate =
+    clearedAwaiting ||
     frozen.status !== desiredTurnStatus ||
     frozen.automation !== 'paused' ||
     frozen.pauseReason !== desiredTurnPause.pauseReason ||
@@ -338,6 +342,7 @@ function applyAppliedPlanUnavailableProjection(
   if (turnNeedsUpdate) {
     const nextSnapshotBase: CollaborationTask = {
       ...frozen,
+      ...(clearedAwaiting ? { awaitingDelegationId: undefined } : {}),
       status: desiredTurnStatus,
       automation: 'paused',
       pauseReason: desiredTurnPause.pauseReason,
@@ -595,7 +600,7 @@ export function workflowPlanCheckpoint(
   const auth = collaborationTurnAuthorizationSchema.parse(JSON.parse(turn.authorizationJson)),
     frozen = repo.decodedCollaboration(turn.stateJson),
     basis = auth.planReference,
-    binding = repo.nativeContext(run.sessionId, 'claude')
+    binding = repo.nativeContext(run.sessionId, 'claude', run.roleId)
   if (
     !basis ||
     !collaborationPlanMode(frozen, auth) ||
@@ -772,7 +777,8 @@ export function settleWorkflowPlan(
   turn: typeof workflowTurns.$inferSelect,
 ): boolean {
   if (workflowPlanSettled(repo, run.id)) return false
-  const context = repo.nativeContext(run.sessionId, run.agentId)
+  const isColdRun = run.rolePersistence === 'ephemeral_cold'
+  const context = isColdRun ? undefined : repo.nativeContext(run.sessionId, run.agentId, run.roleId)
   const frozen = repo.decodedCollaboration(turn.stateJson)
   const openPublisher = collaborationOpenPlanPublishAllowed(frozen, auth)
   if (
@@ -790,10 +796,11 @@ export function settleWorkflowPlan(
     run.nativeEffectsState !== 'settled' ||
     !repo.hasCompleteResponse(run.id) ||
     workflowPlanHasUnansweredInput(repo, run.id) ||
-    !context ||
-    context.nativeSessionId !== run.nativeSessionId ||
-    context.bindingGeneration !== run.bindingGeneration ||
-    !repo.isCurrentNativeCursor(run, context) ||
+    (!isColdRun &&
+      (!context ||
+        context.nativeSessionId !== run.nativeSessionId ||
+        context.bindingGeneration !== run.bindingGeneration ||
+        !repo.isCurrentNativeCursor(run, context))) ||
     !turn.planNativeId
   )
     return false
@@ -936,7 +943,14 @@ export function recoverAppliedWorkflowResult(
       task.inputSequence === auth.inputSequence &&
       isDeepStrictEqual(task.planReference, auth.planReference)
     ) {
+      const clearedAwaiting = supersedeUnstartedDelegationsForParentRun(
+        repo,
+        runId,
+        task,
+        'superseded_by_plan_submission',
+      )
       const needsDecisionUpdate =
+        clearedAwaiting ||
         task.status !== 'questions' ||
         collaborationInputProcessing(task).decision?.runId !== runId ||
         (planCaptureFailed &&
@@ -950,6 +964,7 @@ export function recoverAppliedWorkflowResult(
           ...(run.responseMessageId ? { messageId: run.responseMessageId } : {}),
           questions: bindCollaborationQuestions(workflowInputResult(repo, runId)?.questions),
           actor: auth.actor,
+          ...(run.roleId ? { roleId: run.roleId } : {}),
         }
         Object.assign(
           task,
@@ -1013,6 +1028,7 @@ export function recoverAppliedWorkflowResult(
       return
     }
     if (!settleWorkflowPlan(repo, task, run, auth, turn)) return
+    supersedeUnstartedDelegationsForParentRun(repo, runId, task, 'superseded_by_plan_submission')
     if (isCollaborationOpenMode(task)) {
       Object.assign(
         task,
@@ -1124,29 +1140,24 @@ export function recordWorkflowInputResult(
         return
       // A newer queued input supersedes this reply's settlement, but does not retire
       // its native root or the restriction established by an authenticated tool result.
-      const batchOwner = run.reexecutedFromRunId
-        ? originalPactUnsentTurn(repo, run, auth)?.run
-        : run
-      const batch =
-        batchOwner &&
-        repo.database
-          .select({ id: conversationInputBatches.id })
-          .from(conversationInputBatches)
-          .where(
-            and(
-              eq(conversationInputBatches.id, auth.inputBatchRef.id),
-              eq(conversationInputBatches.taskId, auth.taskId),
-              eq(conversationInputBatches.sessionId, run.sessionId),
-              eq(conversationInputBatches.runId, batchOwner.id),
-              eq(conversationInputBatches.messageId, run.userMessageId),
-              eq(conversationInputBatches.sequence, auth.inputSequence),
-              eq(conversationInputBatches.actor, auth.actor),
-              eq(conversationInputBatches.commentsRevision, auth.inputBatchRef.revision),
-              eq(conversationInputBatches.memberCount, auth.inputBatchRef.memberCount),
-              ne(conversationInputBatches.bodyState, 'withdrawn'),
-            ),
-          )
-          .get()
+      const batch = repo.database
+        .select({ id: conversationInputBatches.id })
+        .from(conversationInputBatches)
+        .where(
+          and(
+            eq(conversationInputBatches.id, auth.inputBatchRef.id),
+            eq(conversationInputBatches.taskId, auth.taskId),
+            eq(conversationInputBatches.sessionId, run.sessionId),
+            eq(conversationInputBatches.runId, run.id),
+            eq(conversationInputBatches.messageId, run.userMessageId),
+            eq(conversationInputBatches.sequence, auth.inputSequence),
+            eq(conversationInputBatches.actor, auth.actor),
+            eq(conversationInputBatches.commentsRevision, auth.inputBatchRef.revision),
+            eq(conversationInputBatches.memberCount, auth.inputBatchRef.memberCount),
+            ne(conversationInputBatches.bodyState, 'withdrawn'),
+          ),
+        )
+        .get()
       if (!batch) return
       if (!current.planRevision) {
         const writeRunId = auth.planRevisionWriteRunId!
@@ -1188,56 +1199,6 @@ export function recordWorkflowInputResult(
   })
 }
 
-/** A replacement may use the original Batch or grant only through its admitted unsent lineage. */
-function originalPactUnsentTurn(
-  repo: ConversationRepositoryHost,
-  run: AgentRun,
-  auth: CollaborationTurnAuthorization,
-) {
-  if (!run.reexecutedFromRunId) return undefined
-  const replacement = repo.database
-    .select({ operationId: agentRuns.reexecutionOperationId })
-    .from(agentRuns)
-    .where(eq(agentRuns.id, run.id))
-    .get()
-  const operation = repo.database
-    .select()
-    .from(runReexecutionOperations)
-    .where(eq(runReexecutionOperations.replacementRunId, run.id))
-    .get()
-  const original = operation && repo.findRun(operation.originalRunId)
-  const originalAuth = original && collaborationTurnAuthorization(repo, original.id)
-  const capture = original && repo.executionInput(original.id)
-  if (
-    !operation ||
-    operation.id !== replacement?.operationId ||
-    operation.originalRunId !== run.reexecutedFromRunId ||
-    !original ||
-    original.reexecutedFromRunId ||
-    !originalAuth ||
-    !capture?.proof ||
-    !repo.workflowInputWasNotSent(original) ||
-    original.sessionId !== run.sessionId ||
-    original.agentId !== run.agentId ||
-    original.userMessageId !== run.userMessageId ||
-    original.settingsRevision !== run.settingsRevision ||
-    capture.proof.runId !== original.id ||
-    capture.proof.inputSha256 !== capture.input.inputSha256 ||
-    capture.proof.nativeSessionId !== run.nativeSessionId ||
-    capture.proof.bindingGeneration !== run.bindingGeneration ||
-    !isDeepStrictEqual(
-      {
-        ...auth,
-        runId: original.id,
-        taskRevision: originalAuth.taskRevision,
-      },
-      originalAuth,
-    )
-  )
-    return undefined
-  return { run: original, auth: originalAuth }
-}
-
 export function currentReplyIntent(
   repo: ConversationRepositoryHost,
   task: CollaborationTask,
@@ -1251,12 +1212,9 @@ export function currentReplyIntent(
     auth.inputSequence !== intent.priorInputSequence + (intent.kind === 'ask_only' ? 0 : 1) ||
     task.inputSequence !== auth.inputSequence ||
     !isDeepStrictEqual(task.review, intent.review) ||
-    !isDeepStrictEqual(task.stageRoles, intent.stageRoles) ||
     !isDeepStrictEqual(task.planReference, intent.planReference)
   )
     return undefined
-  const predecessor = originalPactUnsentTurn(repo, run, auth)
-  if (run.reexecutedFromRunId && !predecessor) return undefined
   const received = repo.database
     .select({ digest: collaborationInputs.digest, metadata: collaborationInputs.metadataJson })
     .from(collaborationInputs)
@@ -1266,7 +1224,7 @@ export function currentReplyIntent(
         eq(collaborationInputs.sessionId, task.sessionId),
         eq(collaborationInputs.taskId, task.id),
         eq(collaborationInputs.state, 'materialized'),
-        eq(collaborationInputs.materializedRunId, predecessor?.run.id ?? run.id),
+        eq(collaborationInputs.materializedRunId, run.id),
       ),
     )
     .get()
@@ -1331,7 +1289,7 @@ export function finishAskOnly(
         .from(conversationInputBatches)
         .where(eq(conversationInputBatches.id, auth.inputBatchRef.id))
         .get()
-    const binding = repo.nativeContext(run.sessionId, run.agentId)
+    const binding = repo.nativeContext(run.sessionId, run.agentId, run.roleId)
     const settled = Boolean(
       report &&
       report.chars &&
@@ -1449,7 +1407,8 @@ export function settleWorkflowInput(
   const state = collaborationInputProcessing(task)
   const frozen = repo.decodedCollaboration(turn.stateJson)
   const pending = (auth.inputProcessing ?? collaborationInputProcessing(frozen)).pending
-  const binding = repo.nativeContext(run.sessionId, run.agentId)
+  const isColdRun = run.rolePersistence === 'ephemeral_cold'
+  const binding = isColdRun ? undefined : repo.nativeContext(run.sessionId, run.agentId, run.roleId)
   if (
     auth.stage !== 'reply' ||
     !pending ||
@@ -1464,10 +1423,11 @@ export function settleWorkflowInput(
     run.nativeOutcome !== 'completed' ||
     run.nativeEffectsState !== 'settled' ||
     !repo.hasCompleteResponse(run.id) ||
-    !binding ||
-    binding.bindingGeneration !== run.bindingGeneration ||
-    binding.nativeSessionId !== run.nativeSessionId ||
-    !repo.isCurrentNativeCursor(run, binding)
+    (!isColdRun &&
+      (!binding ||
+        binding.bindingGeneration !== run.bindingGeneration ||
+        binding.nativeSessionId !== run.nativeSessionId ||
+        !repo.isCurrentNativeCursor(run, binding)))
   )
     return false
   const planner = collaborationPlanMode(frozen, auth)
@@ -1546,6 +1506,7 @@ export function settleWorkflowInput(
           ...(run.responseMessageId ? { messageId: run.responseMessageId } : {}),
           questions: bindCollaborationQuestions(workflowInputResult(repo, run.id)?.questions),
           actor: auth.actor,
+          ...(run.roleId ? { roleId: run.roleId } : {}),
         },
       }
     : { kind: 'input_unconfirmed' as const }
@@ -1653,10 +1614,15 @@ export function recordWorkflowReview(
       .get()
     if (!run || run.forkSourceRunId || !turn || run.controlDisposition === 'abandoned') return
     const auth = collaborationTurnAuthorizationSchema.parse(JSON.parse(turn.authorizationJson))
+    const frozen = repo.decodedCollaboration(turn.stateJson)
+    const validReviewActor =
+      isCollaborationOpenMode(frozen) && auth.stage === 'code_review'
+        ? auth.actor === frozen.actor
+        : auth.actor === collaborationActor(frozen, auth.stage)
     if (
       !['plan_review', 'code_review'].includes(auth.stage) ||
       auth.actor !== run.agentId ||
-      auth.actor !== collaborationActor(repo.decodedCollaboration(turn.stateJson), auth.stage)
+      !validReviewActor
     )
       throw new RunOperationConflictError('This Turn does not own an independent review.')
     const parsed = collaborationReviewObservationSchema.parse(result)
@@ -1710,7 +1676,7 @@ export function registerWorkflowInput(
   askOnly = false,
 ): void {
   const task = repo.collaboration(sessionId)
-  if (!task || task.status === 'complete') return
+  if (!task || task.status === 'complete' || task.kind === 'build') return
   task.inputProcessing = {
     ...collaborationInputProcessing(task),
     pending: { inputId: messageId, inputSequence: task.inputSequence },
@@ -1735,7 +1701,7 @@ export function isInTaskReviewCommand(
     task.status !== 'complete' &&
     command === 'review' &&
     isCollaborationOpenMode(task) &&
-    (task.kind === 'plan' || task.kind === 'build'),
+    task.kind === 'plan',
   )
 }
 
@@ -1745,6 +1711,10 @@ export function workflowReply(
   actor: RuntimeAgentId,
   askOnly = false,
 ): CollaborationTask {
+  if (task.kind === 'build')
+    throw new RunOperationConflictError(
+      '/build has been retired; historical /build tasks are read-only.',
+    )
   if (task.status === 'running')
     throw new RunOperationConflictError('The current Agent is still working.')
   const open = !askOnly && isCollaborationOpenMode(task)
@@ -1772,17 +1742,51 @@ export function workflowInTaskReview(
   repo: ConversationRepositoryHost,
   task: CollaborationTask,
   explicitReviewer?: RuntimeAgentId,
+  explicitReviewerRole?: {
+    readonly id: string
+    readonly slug: string
+    readonly displayName: string
+    readonly agentId: RuntimeAgentId
+  },
 ): CollaborationTask {
+  if (task.kind === 'build')
+    throw new RunOperationConflictError(
+      '/build has been retired; historical /build tasks are read-only.',
+    )
   if (task.status === 'running')
     throw new RunOperationConflictError('The current Agent is still working.')
-  const peerBase =
-    task.unreviewedCodeActor ?? task.lastCodeActor ?? collaborationActor(task, 'implement')
-  const taskPair = task.owner !== task.reviewer ? ([task.owner, task.reviewer] as const) : undefined
-  const reviewer = explicitReviewer ?? otherAgent(peerBase, taskPair)
+  const defaultAdvisorRole = !explicitReviewerRole
+    ? repo.database
+        .select({
+          id: sessionRoles.id,
+          slug: sessionRoles.slug,
+          displayName: sessionRoles.displayName,
+          agentId: sessionRoles.agentId,
+        })
+        .from(sessionRoles)
+        .where(
+          and(
+            eq(sessionRoles.sessionId, task.sessionId),
+            eq(sessionRoles.id, BUILTIN_ADVISOR_ROLE_ID),
+            isNull(sessionRoles.retiredAt),
+          ),
+        )
+        .get()
+    : undefined
+  const resolvedRole = explicitReviewerRole ?? defaultAdvisorRole
+  const reviewer = explicitReviewer ?? resolvedRole?.agentId ?? task.reviewer
   return collaborationTaskSchema.parse({
     ...task,
     inputProcessing: collaborationInputProcessing(task),
     openMode: true,
+    reviewer,
+    ...(resolvedRole
+      ? {
+          reviewerRoleId: resolvedRole.id,
+          reviewerRoleSlug: resolvedRole.slug,
+          reviewerRoleDisplayName: resolvedRole.displayName,
+        }
+      : {}),
     stage: 'code_review',
     actor: reviewer,
     status: 'running',
@@ -1829,128 +1833,6 @@ export function adoptOpenModeInputRecipient(
   })
 }
 
-export async function readOpenModeRoutingSources(
-  repo: ConversationRepositoryHost,
-  sessionId: string,
-  task: CollaborationTask,
-  receivedId: string,
-  candidates: import('@pact/contracts').DecisionInput['candidates'],
-  options: { signal: AbortSignal; deadlineAt: number },
-) {
-  const check = () => {
-    options.signal.throwIfAborted()
-    if (!Number.isSafeInteger(options.deadlineAt) || Date.now() >= options.deadlineAt)
-      throw new RunOperationConflictError('Open-mode routing advice preparation timed out.')
-  }
-  check()
-  const currentTask = repo.collaboration(sessionId)
-  const received = repo.receivedCollaborationInput(sessionId)
-  if (
-    !currentTask ||
-    currentTask.id !== task.id ||
-    currentTask.revision !== task.revision ||
-    !received ||
-    received.id !== receivedId ||
-    received.taskId !== task.id
-  )
-    throw new RunOperationConflictError('The open-mode task changed before routing advice.')
-  const handoff = repo.workflowHandoff(
-    currentTask,
-    currentTask.lastCodeActor ?? collaborationActor(currentTask, 'implement'),
-    received.id,
-  )
-  const body = repo.database
-    .select()
-    .from(conversationBodyInputs)
-    .where(eq(conversationBodyInputs.id, received.inputId))
-    .get()
-  if (!body?.sealed || !body.hash)
-    throw new RunOperationConflictError('The sealed input body is unavailable.')
-  const bodyRead = repo.readBody(body, true)
-  if (bodyRead.hash !== received.digest)
-    throw new RunOperationConflictError('The received input body changed.')
-  const sources: import('@pact/contracts').DecisionInput['sources'] = []
-  const descriptors: Array<{
-    id: string
-    sha256: string
-    bytes: number
-    roles: RelaySourceRole[]
-    actor: RuntimeAgentId | null
-  }> = []
-  let totalBytes = 0
-  const addSource = (
-    text: string,
-    sha256: string,
-    roles: RelaySourceRole[],
-    actor: RuntimeAgentId | null,
-  ) => {
-    const bytes = Buffer.byteLength(text, 'utf8')
-    if (descriptors.length >= DECISION_SOURCES || totalBytes + bytes > DECISION_INPUT_BYTES) return
-    const id = `s${descriptors.length}`
-    totalBytes += bytes
-    descriptors.push({ id, sha256, bytes, roles, actor })
-    sources.push({ id, digest: sha256, text })
-  }
-  addSource(bodyRead.text, body.hash, ['input'], null)
-  // Add bounded open-mode task context (Current Plan + latest completed report/review)
-  const readDocText = async (doc: CollaborationDocument): Promise<string> => {
-    let text = ''
-    for (const chunk of repo.planRevisionDocumentChunks(sessionId, doc, check)) {
-      text += chunk
-      // oxlint-disable-next-line no-await-in-loop -- Bounded per chunk under active deadline.
-      await yieldImmediate(undefined, { signal: options.signal })
-    }
-    return text
-  }
-  if (currentTask.planReference) {
-    const planText = await readDocText(currentTask.planReference.document)
-    addSource(
-      planText,
-      currentTask.planReference.document.sha256,
-      ['plan'],
-      currentTask.planReference.author ??
-        currentTask.planAuthor ??
-        collaborationActor(currentTask, 'plan'),
-    )
-  }
-  if (currentTask.review) {
-    const reviewText = await readDocText(currentTask.review.document)
-    addSource(reviewText, currentTask.review.document.sha256, ['review'], currentTask.review.actor)
-  }
-  check()
-  const freshTask = repo.collaboration(sessionId)
-  const freshHandoff = freshTask
-    ? repo.workflowHandoff(
-        freshTask,
-        freshTask.lastCodeActor ?? collaborationActor(freshTask, 'implement'),
-        received.id,
-      )
-    : undefined
-  if (!freshTask || !freshHandoff || !isDeepStrictEqual(handoff, freshHandoff))
-    throw new RunOperationConflictError('Open-mode routing facts changed during preparation.')
-  const fallbackActor = freshTask.lastCodeActor ?? collaborationActor(freshTask, 'implement')
-  const input = decisionInputSchema.parse({
-    version: 1,
-    handoff,
-    candidates,
-    sources,
-    objective:
-      `Select one supplied recipient (${candidates.map((c) => c.id).join(' or ')}) for this open-mode task message when the evidence clearly favors switching or continuing with a specific agent. Return false to keep the current default implementer. ` +
-      JSON.stringify({
-        defaultActor: fallbackActor,
-        lastCodeActor: freshTask.lastCodeActor ?? null,
-        sources: descriptors.map(({ id, roles, actor }) => ({ id, roles, actor })),
-      }),
-  })
-  return {
-    handoff,
-    input,
-    sources: descriptors,
-    sourceFingerprint: scheduling.fingerprint(descriptors),
-    inputSha256: scheduling.fingerprint(input),
-  }
-}
-
 export function collaborationTurnAuthorization(
   repo: ConversationRepositoryHost,
   runId: string,
@@ -1960,7 +1842,11 @@ export function collaborationTurnAuthorization(
     .from(workflowTurns)
     .where(eq(workflowTurns.runId, runId))
     .get()
-  return row ? collaborationTurnAuthorizationSchema.parse(JSON.parse(row.authorization)) : undefined
+  return row
+    ? collaborationTurnAuthorizationSchema.parse(
+        stripRetiredCollaborationFields(JSON.parse(row.authorization)),
+      )
+    : undefined
 }
 
 export function collaborationReplyActor(
@@ -1968,7 +1854,23 @@ export function collaborationReplyActor(
   task: CollaborationTask,
   reference?: import('@pact/contracts').ConversationSendInput['replyToDecision'],
 ): RuntimeAgentId {
-  if (!reference) return collaborationActor(task, 'reply')
+  if (!reference) {
+    if (task.kind === 'review' && !task.lastCodeActor && task.reviewerRoleId) {
+      const activeReviewerRole = repo.database
+        .select({ agentId: sessionRoles.agentId })
+        .from(sessionRoles)
+        .where(
+          and(
+            eq(sessionRoles.sessionId, task.sessionId),
+            eq(sessionRoles.id, task.reviewerRoleId),
+            isNull(sessionRoles.retiredAt),
+          ),
+        )
+        .get()
+      if (activeReviewerRole) return activeReviewerRole.agentId
+    }
+    return collaborationActor(task, 'reply')
+  }
   const decision = collaborationInputProcessing(task).decision
   const run = repo.findRun(reference.runId)
   const authorization = collaborationTurnAuthorization(repo, reference.runId)

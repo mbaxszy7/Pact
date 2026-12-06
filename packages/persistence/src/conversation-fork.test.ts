@@ -15,6 +15,8 @@ import {
   advanceAutomaticCollaboration,
   collaborationTaskSchema,
   collaborationTurnAuthorizationSchema,
+  DEFAULT_COLLABORATION_LIMITS,
+  defaultBuiltInAdvisorRole,
   defaultTaskStageRoles,
 } from '@pact/contracts'
 
@@ -46,17 +48,8 @@ const timestamp = '2026-10-04T00:00:00.000Z'
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
 const agents = ['claude', 'codex'] as const
 const settings: DefaultSessionSettings = {
-  primaryAgentId: 'claude',
-  secondaryAgentId: 'codex',
-  agents: {
-    claude: { model: 'fixture-claude', effort: 'high' },
-    codex: { model: 'fixture-codex', effort: 'high' },
-    agy: { model: 'fixture-agy', effort: 'high' },
-  },
-  maxDiscussionRounds: 3,
-
-  maxReviewCycles: 2,
-  maxRepairAttempts: 2,
+  lead: { agentId: 'claude', model: 'fixture-claude', effort: 'high' },
+  roles: [defaultBuiltInAdvisorRole('codex', { model: 'fixture-codex', effort: 'high' })],
 }
 
 async function fixture(filePath = ':memory:', withCollaboration = false, withStageRoles = false) {
@@ -77,9 +70,12 @@ async function fixture(filePath = ':memory:', withCollaboration = false, withSta
     { id: sourceId, projectId, title: 'Source', createdAt: timestamp },
     settings,
   )
-  db.sessionRepository.saveSettings(sourceId, {
-    ...settings,
-    permissionModes: { claude: 'full', codex: 'ask', agy: 'ask' },
+  db.sessionRepository.savePermission({
+    sessionId: sourceId,
+    agentId: 'claude',
+    mode: 'full',
+    expectedRevision: 1,
+    confirmedFullAccess: true,
   })
   if (!withCollaboration) {
     for (const [index, agentId] of agents.entries()) {
@@ -93,7 +89,7 @@ async function fixture(filePath = ':memory:', withCollaboration = false, withSta
           status: 'completed',
           attemptCount: 1,
           settingsRevision: 1,
-          model: settings.agents[agentId].model,
+          model: agentId === 'claude' ? settings.lead.model : settings.roles[0]!.model,
           effort: 'high',
           nativeSessionId: `source-${agentId}`,
           nativeTurnId: runIds[index]!,
@@ -254,7 +250,7 @@ async function fixture(filePath = ':memory:', withCollaboration = false, withSta
       commentIds: [],
       agentId: 'claude',
       settingsRevision: 2,
-      model: settings.agents.claude.model,
+      model: settings.lead.model,
       effort: 'high',
       collaboration: initial,
     })
@@ -294,7 +290,7 @@ async function fixture(filePath = ':memory:', withCollaboration = false, withSta
         quote: 'Draft',
       },
     })
-    const next = advanceAutomaticCollaboration(draft, settings)
+    const next = advanceAutomaticCollaboration(draft, DEFAULT_COLLABORATION_LIMITS)
     const second = repo.beginRun({
       sessionId: sourceId,
       clientMessageId: messageIds[2]!,
@@ -303,7 +299,7 @@ async function fixture(filePath = ':memory:', withCollaboration = false, withSta
       commentIds: [],
       agentId: 'codex',
       settingsRevision: 2,
-      model: settings.agents.codex.model,
+      model: settings.roles[0]!.model,
       effort: 'high',
       expectedCollaborationRevision: draft.revision,
       collaboration: next,
@@ -373,7 +369,7 @@ function witness(
     sourcePrefixHash: f.boundaries[agentId].prefixHash,
     candidatePrefixHash: f.boundaries[agentId].prefixHash,
     idMap: [[f.boundaries[agentId].nativeTurnId, f.boundaries[agentId].nativeTurnId]],
-    model: settings.agents[agentId].model,
+    model: agentId === 'claude' ? settings.lead.model : settings.roles[0]!.model,
     effort: 'high',
     permissionMode: agentId === 'claude' ? 'full' : 'ask',
     initializedAt: timestamp,
@@ -432,72 +428,61 @@ describe('Frozen Fork through ConversationRepository', () => {
     ).toBeUndefined()
   })
 
-  it.each([false, true])(
-    'copies exact plan sources and Batch members as readonly history without dispatch authority (stageRoles=%s)',
-    async (withStageRoles) => {
-      const f = await fixture(':memory:', true, withStageRoles)
-      const sourceTask = f.repo.collaboration(f.sourceId)!
-      expect(sourceTask.stageRoles).toEqual(
-        withStageRoles ? defaultTaskStageRoles('claude') : undefined,
-      )
-      expect(sourceTask).toMatchObject({ planVersion: 1 })
-      const child = f.commit(),
-        page = f.repo.read(child.sessionId)
-      const inheritedTask = page.runs.find((run) => run.forkSourceRunId === f.runIds[1])!
-      const inherited = f.repo.readPage({
-        scope: 'collaboration',
-        sessionId: child.sessionId,
-        runId: inheritedTask.id,
-        projection: 'current',
-      })
-      if (inherited.scope !== 'collaboration') throw Error('Missing collaboration history')
-      expect(inherited.view).toMatchObject({
-        actionable: false,
-        task: { sessionId: child.sessionId, runId: inheritedTask.id, planVersion: 1 },
-      })
-      expect(inherited.view.task?.stageRoles).toEqual(sourceTask.stageRoles)
-      expect(inherited.view.task?.authorization).toBeUndefined()
-      // The frozen turn's authorization record survives as history; the live task has none.
-      expect(f.repo.collaborationTurnAuthorization(inheritedTask.id)?.stageRoles).toEqual(
-        sourceTask.stageRoles,
-      )
-      expect(f.repo.collaboration(child.sessionId)).toBeUndefined()
-      expect(
-        f.db.drizzle
-          .select()
-          .from(collaborationInputs)
-          .where(eq(collaborationInputs.sessionId, child.sessionId))
-          .all(),
-      ).toHaveLength(0)
-      expect(page.runs).toHaveLength(2)
-      const sentWith = page.messages.find((message) => message.sequence === 2)!
-      const comment = f.repo
-        .commentsForMessage(sentWith.id)
-        .find((value) => value.body === 'Plan reference')!
-      if (comment.anchor.type !== 'message' || !comment.anchor.plan)
-        throw Error('Missing inherited plan Comment')
-      expect(comment.anchor.messageId).not.toBe(f.messageIds[0])
-      expect(comment.anchor.plan.runId).not.toBe(f.runIds[0])
-      expect(comment.anchor.contentHash).toBe(hash('Draft plan'))
-      expect(f.repo.findRun(comment.anchor.plan.runId)).toMatchObject({
-        sessionId: child.sessionId,
-        userMessageId: comment.anchor.messageId,
-      })
-      expect(f.repo.collaboration(child.sessionId, comment.anchor.plan.runId, true)).toMatchObject({
-        planVersion: 1,
-      })
-      expect(
-        f.repo.collaboration(child.sessionId, comment.anchor.plan.runId)?.authorization,
-      ).toBeUndefined()
-      const sourceBatch = f.repo.inputBatchForRun(f.runIds[1]!)!
-      const inheritedBatch = f.repo.inputBatchForRun(inheritedTask.id)!
-      expect(inheritedBatch.id).not.toBe(sourceBatch.id)
-      expect(inheritedBatch.memberCount).toBe(2)
-      const frozen = f.repo.readFrozenInputBatch(inheritedTask.id, inheritedBatch.id)
-      expect(frozen.members).toHaveLength(2)
-      expect(frozen.members.map((item) => item.commentId)).toContain(comment.id)
-    },
-  )
+  it('copies exact plan sources and Batch members as readonly history without dispatch authority', async () => {
+    const f = await fixture(':memory:', true, false)
+    const sourceTask = f.repo.collaboration(f.sourceId)!
+    expect(sourceTask).toMatchObject({ planVersion: 1 })
+    const child = f.commit(),
+      page = f.repo.read(child.sessionId)
+    const inheritedTask = page.runs.find((run) => run.forkSourceRunId === f.runIds[1])!
+    const inherited = f.repo.readPage({
+      scope: 'collaboration',
+      sessionId: child.sessionId,
+      runId: inheritedTask.id,
+      projection: 'current',
+    })
+    if (inherited.scope !== 'collaboration') throw Error('Missing collaboration history')
+    expect(inherited.view).toMatchObject({
+      actionable: false,
+      task: { sessionId: child.sessionId, runId: inheritedTask.id, planVersion: 1 },
+    })
+    expect(inherited.view.task?.authorization).toBeUndefined()
+    expect(f.repo.collaboration(child.sessionId)).toBeUndefined()
+    expect(
+      f.db.drizzle
+        .select()
+        .from(collaborationInputs)
+        .where(eq(collaborationInputs.sessionId, child.sessionId))
+        .all(),
+    ).toHaveLength(0)
+    expect(page.runs).toHaveLength(2)
+    const sentWith = page.messages.find((message) => message.sequence === 2)!
+    const comment = f.repo
+      .commentsForMessage(sentWith.id)
+      .find((value) => value.body === 'Plan reference')!
+    if (comment.anchor.type !== 'message' || !comment.anchor.plan)
+      throw Error('Missing inherited plan Comment')
+    expect(comment.anchor.messageId).not.toBe(f.messageIds[0])
+    expect(comment.anchor.plan.runId).not.toBe(f.runIds[0])
+    expect(comment.anchor.contentHash).toBe(hash('Draft plan'))
+    expect(f.repo.findRun(comment.anchor.plan.runId)).toMatchObject({
+      sessionId: child.sessionId,
+      userMessageId: comment.anchor.messageId,
+    })
+    expect(f.repo.collaboration(child.sessionId, comment.anchor.plan.runId, true)).toMatchObject({
+      planVersion: 1,
+    })
+    expect(
+      f.repo.collaboration(child.sessionId, comment.anchor.plan.runId)?.authorization,
+    ).toBeUndefined()
+    const sourceBatch = f.repo.inputBatchForRun(f.runIds[1]!)!
+    const inheritedBatch = f.repo.inputBatchForRun(inheritedTask.id)!
+    expect(inheritedBatch.id).not.toBe(sourceBatch.id)
+    expect(inheritedBatch.memberCount).toBe(2)
+    const frozen = f.repo.readFrozenInputBatch(inheritedTask.id, inheritedBatch.id)
+    expect(frozen.members).toHaveLength(2)
+    expect(frozen.members.map((item) => item.commentId)).toContain(comment.id)
+  })
   it('does not transfer parent-only Plan acceptance or review control coverage to the historical Fork', async () => {
     const f = await fixture(':memory:', true)
     const parent = f.repo.collaboration(f.sourceId)!
@@ -604,7 +589,7 @@ describe('Frozen Fork through ConversationRepository', () => {
   it('keeps the frozen local Fork title while ordinary local titles still accept Native generation', async () => {
     const f = await fixture()
     const child = f.commit()
-    for (const agentId of agents) {
+    for (const agentId of ['claude'] as const) {
       const evidence = witness(f, agentId)
       f.repo.updateForkIntent(child.sessionId, child.id, agentId, {
         nativeSessionId: evidence.nativeSessionId,
@@ -630,19 +615,19 @@ describe('Frozen Fork through ConversationRepository', () => {
         content: 'New question',
         expectedCommentsRevision: draft.commentsRevision,
         commentIds: draft.comments.map((comment) => comment.id),
-        agentId: 'codex',
+        agentId: 'claude',
         settingsRevision: session.settingsRevision,
-        model: session.settings.agents.codex.model,
+        model: session.settings.lead.model,
         effort: 'high',
         ...(sessionId === f.sourceId ? { suggestedTitle: 'Local question fallback' } : {}),
       })
       f.repo.applyEvent(sessionId, started.run.id, {
-        agentId: 'codex',
+        agentId: 'claude',
         type: 'session.started',
-        nativeSessionId: sessionId === child.sessionId ? 'child-codex' : 'ordinary-codex',
+        nativeSessionId: sessionId === child.sessionId ? 'child-claude' : 'ordinary-claude',
       })
       f.repo.applyEvent(sessionId, started.run.id, {
-        agentId: 'codex',
+        agentId: 'claude',
         type: 'session.title.updated',
         title: 'Native generated title',
       })
@@ -653,16 +638,17 @@ describe('Frozen Fork through ConversationRepository', () => {
     expect(inheritedTitle).toContain('(fork)')
   })
 
-  it('rejects User targets and a peer first seen after the cutoff before creating a Session', async () => {
+  it('rejects User targets and a Lead missing confirmed native history before creating a Session', async () => {
     const f = await fixture()
     expect(() => f.select(f.messageIds[2])).toThrow(/Agent/u)
-    expect(() => f.select(f.messageIds[1])).toThrow(/codex/iu)
+    // Single-side Lead Fork succeeds once Lead ('claude') has confirmed history at messageIds[1]
+    expect(f.select(f.messageIds[1]).leadAgentId).toBe('claude')
     f.db.drizzle
       .update(agentRuns)
       .set({ nativeSessionId: null })
-      .where(eq(agentRuns.id, f.runIds[1]!))
+      .where(eq(agentRuns.id, f.runIds[0]!))
       .run()
-    expect(() => f.select()).toThrow(/codex/iu)
+    expect(() => f.select()).toThrow(/claude/iu)
     expect(f.db.drizzle.select().from(sessions).all()).toHaveLength(1)
     expect(f.db.drizzle.select().from(sessionForkOperations).all()).toHaveLength(0)
   })
@@ -704,10 +690,6 @@ describe('Frozen Fork through ConversationRepository', () => {
     expect(child.runs.map((run) => run.settingsRevision)).toEqual([1, 1])
     const inherited = child.runs.find((run) => run.agentId === 'claude')!
     expect(inherited.forkSourceRunId).toBe(f.runIds[0])
-    expect(inherited.peerProposal).toMatchObject({ state: 'superseded' })
-    expect(inherited.peerProposal!.id).not.toBe(
-      original.runs.find((run) => run.agentId === 'claude')!.peerProposal!.id,
-    )
     expect(f.repo.ownsNativeControl(inherited.id)).toBe(false)
     expect(f.repo.latestAgentRun(operation.sessionId, 'claude')).toBeUndefined()
     f.db.drizzle
@@ -729,9 +711,8 @@ describe('Frozen Fork through ConversationRepository', () => {
     )
     expect(f.db.drizzle.select().from(sessions).all()).toHaveLength(1)
     f.db.sessionRepository.saveSettings(f.sourceId, {
-      ...settings,
-      permissionModes: { claude: 'full', codex: 'ask', agy: 'ask' },
-      maxDiscussionRounds: 4,
+      lead: { agentId: 'claude', model: 'fixture-claude-v2', effort: 'high' },
+      roles: settings.roles,
     })
     expect(() => f.repo.commitFork(randomUUID(), selection, f.boundaries, ['claude'])).toThrow(
       /settings changed/iu,
@@ -770,7 +751,7 @@ describe('Frozen Fork through ConversationRepository', () => {
         .forkOperation(operation.sessionId)!
         .sides.every((side) => side.state === 'error' && side.canContinue),
     ).toBe(true)
-    for (const agentId of agents) {
+    for (const agentId of ['claude'] as const) {
       const evidence = witness(f, agentId)
       db.conversationRepository.updateForkIntent(operation.sessionId, operation.id, agentId, {
         nativeSessionId: evidence.nativeSessionId,
@@ -904,8 +885,8 @@ it('admits a 9000-message frozen prefix when its actual complete material is bel
           id: randomUUID(),
           sessionId: f.sourceId,
           role: 'user' as const,
-          // Retain the original serialized workload after adding nullable Skill, side-chat origin, and workspace restore metadata.
-          content: 'x'.repeat(424),
+          // Retain the original serialized workload after adding nullable role snapshot metadata.
+          content: 'x'.repeat(290),
           state: 'complete' as const,
           sequence: start + index,
           createdAt: timestamp,

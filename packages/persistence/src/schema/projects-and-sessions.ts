@@ -124,6 +124,15 @@ export const sessions = sqliteTable(
     anchorStartOffset: integer('anchor_start_offset'),
     anchorEndOffset: integer('anchor_end_offset'),
     worktreeId: text('worktree_id').references(() => sessionWorktrees.id, { onDelete: 'restrict' }),
+    autoApproveReadOnlyDelegations: integer('auto_approve_read_only_delegations', {
+      mode: 'boolean',
+    })
+      .notNull()
+      .default(false),
+    autoApproveWriteGrantsJson: text('auto_approve_write_grants_json').notNull().default('[]'),
+    delegationLimitDisabled: integer('delegation_limit_disabled', { mode: 'boolean' })
+      .notNull()
+      .default(false),
     mutationSeq: integer('mutation_seq').notNull().default(0),
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),
@@ -254,45 +263,86 @@ export const sessionSettingsRevisions = sqliteTable(
       .notNull()
       .references(() => sessions.id, { onDelete: 'cascade' }),
     revision: integer('revision').notNull(),
-    primaryAgentId: text('primary_agent_id', { enum: ['claude', 'codex', 'agy'] }).notNull(),
-    secondaryAgentId: text('secondary_agent_id', { enum: ['claude', 'codex', 'agy'] })
-      .notNull()
-      .default('claude'),
-    claudeModel: text('claude_model'),
-    claudeEffort: text('claude_effort'),
-    claudeSpeed: text('claude_speed', { enum: ['native', 'standard', 'fast'] })
+    leadAgentId: text('lead_agent_id', { enum: ['claude', 'codex', 'agy'] }).notNull(),
+    leadModel: text('lead_model'),
+    leadEffort: text('lead_effort'),
+    leadSpeed: text('lead_speed', { enum: ['native', 'standard', 'fast'] })
       .notNull()
       .default('native'),
-    codexModel: text('codex_model'),
-    codexEffort: text('codex_effort'),
-    codexSpeed: text('codex_speed', { enum: ['native', 'standard', 'fast'] })
-      .notNull()
-      .default('native'),
-    agyModel: text('agy_model'),
-    agyEffort: text('agy_effort'),
-    agySpeed: text('agy_speed', { enum: ['native', 'standard', 'fast'] })
-      .notNull()
-      .default('native'),
-    claudePermissionMode: text('claude_permission_mode', {
+    leadPermissionMode: text('lead_permission_mode', {
       enum: ['native', 'ask', 'auto', 'full'],
     })
       .notNull()
       .default('ask'),
-    codexPermissionMode: text('codex_permission_mode', { enum: ['native', 'ask', 'auto', 'full'] })
-      .notNull()
-      .default('native'),
-    agyPermissionMode: text('agy_permission_mode', { enum: ['native', 'ask', 'auto', 'full'] })
-      .notNull()
-      .default('native'),
-    maxDiscussionRounds: integer('max_discussion_rounds').notNull(),
     runningMessagePolicy: text('running_message_policy', {
       enum: ['immediate_safe_point', 'next_round'],
-    }).notNull(),
-    maxReviewCycles: integer('max_review_cycles').notNull(),
-    maxRepairAttempts: integer('max_repair_attempts').notNull(),
+    })
+      .notNull()
+      .default('next_round'),
     createdAt: text('created_at').notNull(),
   },
-  (table) => [primaryKey({ columns: [table.sessionId, table.revision] })],
+  (table) => [
+    primaryKey({ columns: [table.sessionId, table.revision] }),
+    check(
+      'session_settings_revisions_lead_agent_check',
+      sql.raw("lead_agent_id IN ('claude', 'codex', 'agy')"),
+    ),
+    check(
+      'session_settings_revisions_lead_speed_check',
+      sql.raw("lead_speed IN ('native', 'standard', 'fast')"),
+    ),
+    check(
+      'session_settings_revisions_lead_perm_check',
+      sql.raw("lead_permission_mode IN ('native', 'ask', 'auto', 'full')"),
+    ),
+  ],
+)
+
+export const sessionRoles = sqliteTable(
+  'session_roles',
+  {
+    id: text('id').notNull(),
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    slug: text('slug').notNull(),
+    isBuiltin: integer('is_builtin', { mode: 'boolean' }).notNull().default(false),
+    definitionRevision: integer('definition_revision').notNull().default(1),
+    displayName: text('display_name').notNull(),
+    specialty: text('specialty').notNull(),
+    capability: text('capability', { enum: ['read_only', 'write'] }).notNull(),
+    writeScopeJson: text('write_scope_json'),
+    agentId: text('agent_id', { enum: ['claude', 'codex', 'agy'] }).notNull(),
+    model: text('model'),
+    effort: text('effort'),
+    speed: text('speed', { enum: ['native', 'standard', 'fast'] })
+      .notNull()
+      .default('native'),
+    instructions: text('instructions').notNull().default(''),
+    position: integer('position').notNull().default(0),
+    retiredAt: text('retired_at'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.sessionId, table.id] }),
+    uniqueIndex('session_roles_active_slug_unique')
+      .on(table.sessionId, table.slug)
+      .where(sql`${table.retiredAt} IS NULL`),
+    index('session_roles_active_position_idx')
+      .on(table.sessionId, table.position, table.id)
+      .where(sql`${table.retiredAt} IS NULL`),
+    check('session_roles_is_builtin_check', sql.raw('is_builtin IN (0, 1)')),
+    check('session_roles_capability_check', sql.raw("capability IN ('read_only', 'write')")),
+    check('session_roles_agent_check', sql.raw("agent_id IN ('claude', 'codex', 'agy')")),
+    check('session_roles_speed_check', sql.raw("speed IN ('native', 'standard', 'fast')")),
+    check(
+      'session_roles_builtin_advisor_check',
+      sql.raw(
+        "(is_builtin = 1 AND id = 'builtin:advisor' AND slug = 'advisor' AND capability = 'read_only' AND retired_at IS NULL) OR (is_builtin = 0 AND id <> 'builtin:advisor' AND slug <> 'advisor' AND id <> 'lead' AND slug <> 'lead')",
+      ),
+    ),
+  ],
 )
 
 export const sideChatOperations = sqliteTable(

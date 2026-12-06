@@ -10,7 +10,6 @@ import {
   type AnchoredComment,
   type CollaborationDocument,
   type CollaborationInputBatchReference,
-  type CollaborationReviewObservation,
   type CollaborationTask,
   type CollaborationTurnAuthorization,
   type ConversationActivityChange,
@@ -18,23 +17,17 @@ import {
   type ConversationMessageRoute,
   type ConversationPatch,
   type FrozenSkillInvocation,
-  type InitialTaskRolesProposal,
-  type InputRoutingProposal,
   type NativeBackgroundReport,
   type NormalizedAgentEvent,
   type OriginSideChat,
-  type PreparedInputMetadata,
-  type RelayBasisV2,
-  type RelayPlanReviewExtensionOperation,
-  type RelayReassignRolesOperation,
-  type RelaySource,
+  type RoleCapability,
+  type RolePersistence,
   type RuntimeAgentId,
-  type SchedulingHandoff,
   type SkillSelection,
+  type TurnWriteAccess,
   type UserInformationDeclaration,
 } from '@pact/contracts'
 
-import { RunOperationConflictError } from '../conversation-errors.js'
 import { outputSnapshotSummarySql } from '../conversation-output-snapshots.js'
 import {
   agentRuns,
@@ -84,6 +77,13 @@ export const publicRunColumns = {
   sessionId: agentRuns.sessionId,
   userMessageId: agentRuns.userMessageId,
   agentId: agentRuns.agentId,
+  roleId: agentRuns.roleId,
+  roleSlug: agentRuns.roleSlug,
+  roleDisplayName: agentRuns.roleDisplayName,
+  roleCapability: agentRuns.roleCapability,
+  rolePersistence: agentRuns.rolePersistence,
+  turnWriteAccess: agentRuns.turnWriteAccess,
+  delegationId: agentRuns.delegationId,
   status: agentRuns.status,
   attemptCount: agentRuns.attemptCount,
   settingsRevision: agentRuns.settingsRevision,
@@ -114,24 +114,9 @@ export const publicRunColumns = {
   failureKind: agentRuns.failureKind,
   failureMessage: agentRuns.failureMessage,
   handoffMessageCount: agentRuns.handoffMessageCount,
-  peerProposalId: agentRuns.peerProposalId,
-  peerProposalTargetAgentId: agentRuns.peerProposalTargetAgentId,
-  peerProposalKind: agentRuns.peerProposalKind,
-  peerProposalReason: agentRuns.peerProposalReason,
-  peerProposalState: agentRuns.peerProposalState,
-  peerProposalAcceptedMessageId: agentRuns.peerProposalAcceptedMessageId,
   workspaceChangesJson: agentRuns.workspaceChangesJson,
   createdAt: agentRuns.createdAt,
   updatedAt: agentRuns.updatedAt,
-}
-
-/** Closed refusal metadata; it never changes information admission or fallback. */
-export class PreparedInformationConflictError extends RunOperationConflictError {
-  constructor(
-    readonly informationAdviceRefusal: 'missing_field' | 'unavailable_field' | 'field_mismatch',
-  ) {
-    super('The input clarification is no longer current.')
-  }
 }
 
 export class CommentLimitError extends Error {
@@ -216,7 +201,6 @@ export interface FrozenInputBatchPage {
   nextOrdinal: number
   body: CollaborationDocument | undefined
   userInformation: CollaborationDocument | undefined
-  clarificationAnswer: CollaborationDocument | undefined
 }
 
 export interface WorkflowInputsPage {
@@ -318,80 +302,9 @@ export const BODY_APP_PARTS = 131_072
 
 export const BODY_INTERNAL_READ_BYTES = 8 * 1024 * 1024
 
-export interface RelayWorkflowTurnSource {
-  taskId: string
-  runId: string
-  actor: RuntimeAgentId
-  stage: CollaborationTask['stage']
-  inputSequence: number
-  ordinal: number
-  sourceId: string
-  document: CollaborationDocument
-  messageId: string
-  sourceRevision: number
-  inReplyToRunId: string | null
-  verdict: CollaborationReviewObservation['verdict'] | null
-  planSha256: string | null
-  scopeId: string
-}
-
-interface RelayWorkflowAlternativeBase {
-  taskId: string
-  afterRunId: string
-  actor: RuntimeAgentId
-  returnActor: RuntimeAgentId
-  inputSequence: number
-  sourceFingerprint: string
-  budgetAvailable: true
-}
-
-export type RelayWorkflowAlternative = RelayWorkflowAlternativeBase &
-  (
-    | { kind: 'reassign_roles'; operation: RelayReassignRolesOperation }
-    | { kind: 'extend_plan_review'; operation: RelayPlanReviewExtensionOperation }
-  )
-
-export interface RelayWorkflowSnapshot {
-  task: CollaborationTask
-  basis: Extract<RelayBasisV2, { kind: 'workflow' }>
-  node:
-    | 'plan_to_review'
-    | 'plan_review_to_owner'
-    | 'owner_to_review'
-    | 'execution_to_review'
-    | 'code_review_to_next'
-    | 'plan_ready'
-    | 'plan_review_limit'
-  producer: RelayWorkflowTurnSource
-  reviews: RelayWorkflowTurnSource[]
-  responses: RelayWorkflowTurnSource[]
-  sources: RelaySource[]
-  sourceGrants: Array<{
-    messageId: string
-    revision: number
-    sourceRunId: string
-    document: CollaborationDocument
-  }>
-  sourceActors: Record<string, RuntimeAgentId | null>
-  planSourceId: string | null
-  scopeSourceId: string
-  processedDecision: {
-    sourceId: string
-    afterReviewRunId: string
-    inputSequence: number
-    incorporatedPlanSha256: string
-  } | null
-  retainedPlanSha256: string | null
-  sourceFingerprint: string
-}
-
 export interface BeginRunInput {
   userInformation?: UserInformationDeclaration | undefined
   collaborationActionReceiptId?: string | undefined
-  preparedInput?: PreparedInputDispatch | undefined
-  inputRouting?: InputRoutingProposal | undefined
-  initialTaskRoles?: InitialTaskRolesProposal | undefined
-  schedulingHandoff?: SchedulingHandoff | undefined
   replyToDecision?: import('@pact/contracts').ConversationSendInput['replyToDecision'] | undefined
   replaceTask?: import('@pact/contracts').ConversationSendInput['replaceTask'] | undefined
   inputBatchId?: string
@@ -412,37 +325,23 @@ export interface BeginRunInput {
   expectedCommentsRevision: number
   commentIds: string[]
   agentId: RuntimeAgentId
+  roleId?: string | undefined
+  roleSlug?: string | undefined
+  roleDisplayName?: string | undefined
+  roleCapability?: RoleCapability | undefined
+  rolePersistence?: RolePersistence | undefined
+  turnWriteAccess?: TurnWriteAccess | undefined
+  delegationId?: string | undefined
   settingsRevision: number
   model: string | null
   effort: string | null
   route?: ConversationMessageRoute | { type: 'primary' } | { type: 'all' } | undefined
   sourceMessageId?: string
-  sourceProposalId?: string
   preserveDraftComments?: boolean
   suggestedTitle?: string
   handoffSourceRefs?: HandoffSourceRef[]
   originSideChat?: OriginSideChat | undefined
   syncMainOperationId?: string | undefined
-}
-
-export interface PreparedInputDispatch {
-  batchId: string
-  sessionId: string
-  clientMessageId: string
-  recipient: null
-  metadata: PreparedInputMetadata
-}
-
-export interface PreparedInputSource {
-  id: string
-  kind: 'input' | 'comment' | 'anchor' | 'message' | 'document' | 'declaration'
-  identity: string
-  sha256: string
-  bytes: number
-  roles: Array<'input' | 'comment' | 'anchor' | 'anchor_target'>
-  actor: RuntimeAgentId | null
-  revision?: number
-  document?: CollaborationDocument
 }
 
 export interface BeginRunResult {
@@ -455,6 +354,13 @@ export interface BeginRoutedContinuationInput {
   sessionId: string
   userMessageId: string
   agentId: RuntimeAgentId
+  roleId?: string | undefined
+  roleSlug?: string | undefined
+  roleDisplayName?: string | undefined
+  roleCapability?: RoleCapability | undefined
+  rolePersistence?: RolePersistence | undefined
+  turnWriteAccess?: TurnWriteAccess | undefined
+  delegationId?: string | undefined
   settingsRevision: number
   model: string | null
   effort: string | null
@@ -501,3 +407,16 @@ export type StreamDeltaEvent = Extract<
   NormalizedAgentEvent,
   { type: 'text.delta' | 'reasoning.summary.delta' }
 >
+
+export interface EnqueueRoleDelegationInput {
+  readonly sessionId: string
+  readonly parentRunId: string
+  readonly rootUserMessageId: string
+  readonly nativeCallId: string
+  readonly roleSlug: string
+  readonly goal: string
+  readonly doneCriteria: string
+  readonly contextRefs?: readonly string[] | undefined
+  readonly suggestedPaths?: readonly string[] | undefined
+  readonly forbidWriteRoles?: boolean | undefined
+}

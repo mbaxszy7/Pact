@@ -1,4 +1,6 @@
 import {
+  LEAD_ROLE_ID,
+  MAX_NATIVE_CONTEXT_PATCH_ITEMS,
   agentDisplayName,
   type AgentRun,
   type NativeAgentContext,
@@ -21,7 +23,17 @@ export type SessionIssueRun = Pick<
   | 'failureKind'
   | 'failureMessage'
 > &
-  Partial<Pick<AgentRun, 'nativeSessionId' | 'executorId' | 'controlDisposition'>>
+  Partial<
+    Pick<
+      AgentRun,
+      | 'nativeSessionId'
+      | 'executorId'
+      | 'controlDisposition'
+      | 'roleId'
+      | 'roleDisplayName'
+      | 'rolePersistence'
+    >
+  >
 export type SessionIssueRebuild = Pick<
   NativeRebuildOperation,
   'id' | 'stage' | 'provisionalNativeSessionId' | 'checkAction' | 'failureReason'
@@ -29,7 +41,6 @@ export type SessionIssueRebuild = Pick<
 export type SessionIssueContext = Pick<
   NativeAgentContext,
   | 'agentId'
-  | 'nativeSessionId'
   | 'bindingGeneration'
   | 'continuationState'
   | 'state'
@@ -38,10 +49,27 @@ export type SessionIssueContext = Pick<
   | 'recoveryReason'
   | 'recoveryFailureMessage'
 > &
-  Partial<Pick<NativeAgentContext, 'lastRunId' | 'executorId' | 'permissionRequests'>> & {
+  Partial<
+    Pick<NativeAgentContext, 'roleId' | 'lastRunId' | 'executorId' | 'permissionRequests'>
+  > & {
+    nativeSessionId?: string | null | undefined
+    roleDisplayName?: string | undefined
     rebuildOperation?: SessionIssueRebuild | undefined
     hasPendingPermission?: boolean | undefined
   }
+
+export type SessionIssueOperationEntry = {
+  roleId?: string | undefined
+  agentId: RuntimeAgentId
+  operation: SessionIssueRebuild
+}
+
+function persistentBucketKey(item: {
+  roleId?: string | undefined
+  agentId: RuntimeAgentId
+}): string {
+  return item.roleId ?? `legacy:${item.agentId}`
+}
 
 export function isRetiredAgentRecoverySettled(input: {
   continuationState: string | undefined
@@ -71,28 +99,128 @@ export function projectSessionIssues(
   runs: Array<SessionIssueRun | undefined>,
   cursors: Array<SessionIssueRun | undefined> = [],
   incompleteResults: string[] = [],
-  operations: Array<{ agentId: RuntimeAgentId; operation: SessionIssueRebuild }> = [],
+  operations: SessionIssueOperationEntry[] = [],
   presentation?: {
     isArchivedRejection?: (error: unknown, nativeSessionId: string) => boolean
     sanitize?: (value: string, maximum: number) => string
-    activeAgents?: readonly [RuntimeAgentId, RuntimeAgentId] | undefined
+    activeRoleIds?: readonly string[] | undefined
+    roleDisplayNames?: ReadonlyMap<string, string> | undefined
     stoppingRunId?: string | undefined
   },
 ): SessionIssues {
   const isCodexArchivedSessionRejection = presentation?.isArchivedRejection ?? (() => false)
   const safeNativePermissionText = presentation?.sanitize ?? (() => '')
-  const activeAgents = presentation?.activeAgents
+  const activeRoleSet = presentation?.activeRoleIds
+    ? new Set(presentation.activeRoleIds)
+    : undefined
   const agents: SessionIssue[] = []
   let inputGate: SessionIssues['inputGate'] = 'open'
   let stoppingAgentId: RuntimeAgentId | undefined
-  for (const agentId of ['codex', 'claude', 'agy'] as const) {
-    const isActiveMember =
-      !activeAgents || activeAgents[0] === agentId || activeAgents[1] === agentId
-    const context = contexts.find((item) => item.agentId === agentId)
-    const latest = runs.find((item) => item?.agentId === agentId)
-    const cursor = cursors.find((item) => item?.agentId === agentId)
+
+  interface IssueBucket {
+    readonly key: string
+    readonly roleId: string | undefined
+    readonly agentId: RuntimeAgentId
+    readonly isColdRun: boolean
+    readonly context: SessionIssueContext | undefined
+    readonly latest: SessionIssueRun | undefined
+    readonly cursor: SessionIssueRun | undefined
+    readonly savedOperation: SessionIssueRebuild | undefined
+  }
+
+  const persistentKeys = new Set<string>()
+  const contextByKey = new Map<string, SessionIssueContext>()
+  const runByKey = new Map<string, SessionIssueRun>()
+  const cursorByKey = new Map<string, SessionIssueRun>()
+  const opByKey = new Map<string, SessionIssueRebuild>()
+  const coldRuns: SessionIssueRun[] = []
+
+  for (const ctx of contexts) {
+    const key = persistentBucketKey(ctx)
+    persistentKeys.add(key)
+    contextByKey.set(key, ctx)
+  }
+  for (const run of runs) {
+    if (!run) continue
+    if (run.rolePersistence === 'ephemeral_cold') {
+      coldRuns.push(run)
+      continue
+    }
+    const key = persistentBucketKey(run)
+    persistentKeys.add(key)
+    if (!runByKey.has(key)) runByKey.set(key, run)
+  }
+  for (const cursor of cursors) {
+    if (!cursor) continue
+    const key = persistentBucketKey(cursor)
+    persistentKeys.add(key)
+    if (!cursorByKey.has(key)) cursorByKey.set(key, cursor)
+  }
+  for (const entry of operations) {
+    const key = persistentBucketKey(entry)
+    persistentKeys.add(key)
+    if (!opByKey.has(key)) opByKey.set(key, entry.operation)
+  }
+
+  const orderedKeys = [...persistentKeys].toSorted((left, right) => {
+    if (left === LEAD_ROLE_ID) return -1
+    if (right === LEAD_ROLE_ID) return 1
+    const leftActive = activeRoleSet ? activeRoleSet.has(left) : true
+    const rightActive = activeRoleSet ? activeRoleSet.has(right) : true
+    if (leftActive !== rightActive) return leftActive ? -1 : 1
+    return left.localeCompare(right)
+  })
+
+  const buckets: IssueBucket[] = []
+  for (const key of orderedKeys) {
+    const context = contextByKey.get(key)
+    const latest = runByKey.get(key)
+    const cursor = cursorByKey.get(key)
+    const savedOperation = context?.rebuildOperation ?? opByKey.get(key)
+    const agentId =
+      context?.agentId ??
+      latest?.agentId ??
+      cursor?.agentId ??
+      operations.find((entry) => persistentBucketKey(entry) === key)?.agentId
+    if (!agentId) continue
+    const roleId =
+      context?.roleId ??
+      latest?.roleId ??
+      cursor?.roleId ??
+      (key.startsWith('legacy:') ? undefined : key)
+    buckets.push({
+      key,
+      roleId,
+      agentId,
+      isColdRun: false,
+      context,
+      latest,
+      cursor,
+      savedOperation,
+    })
+  }
+  for (const run of coldRuns) {
+    if (run.controlDisposition === 'abandoned') continue
+    buckets.push({
+      key: `cold:${run.id}`,
+      roleId: run.roleId,
+      agentId: run.agentId,
+      isColdRun: true,
+      context: undefined,
+      latest: run,
+      cursor: undefined,
+      savedOperation: undefined,
+    })
+  }
+
+  for (const bucket of buckets) {
+    const { roleId, agentId, context, latest, cursor, savedOperation } = bucket
+    const isActiveMember = bucket.isColdRun
+      ? true
+      : !activeRoleSet || !roleId || activeRoleSet.has(roleId)
     const retainedCursor =
       cursor &&
+      Boolean(context?.nativeSessionId) &&
       context?.lastRunId === cursor.id &&
       context.nativeSessionId === cursor.nativeSessionId &&
       context.bindingGeneration === cursor.bindingGeneration &&
@@ -104,8 +232,6 @@ export function projectSessionIssues(
           ['not_sent', 'rejected'].includes(latest.dispatchPhase ?? '') &&
           latest.bindingGeneration === cursor.bindingGeneration))
     const run = retainedCursor ? cursor : latest
-    const savedOperation =
-      context?.rebuildOperation ?? operations.find((item) => item.agentId === agentId)?.operation
     const operation =
       context?.continuationState === 'ready' && savedOperation?.stage === 'failed'
         ? undefined
@@ -175,7 +301,8 @@ export function projectSessionIssues(
       continue
     const contextHealthy =
       !context ||
-      (context.state === 'active' &&
+      ((context.state === 'active' ||
+        (context.state === 'superseded' && !context.nativeSessionId)) &&
         state === 'ready' &&
         !context.recoveryReason &&
         !context.recoveryFailureKind &&
@@ -211,7 +338,13 @@ export function projectSessionIssues(
                 run.nativeEffectsState === 'settled')))))
     if (cleanUserStop) continue
     if (!blocked && !lostForeground && !failed && !incomplete && !unsettledEffects) continue
-    const name = agentDisplayName(agentId)
+    const roleDisplayName =
+      roleId && roleId !== LEAD_ROLE_ID
+        ? (presentation?.roleDisplayNames?.get(roleId) ??
+          run?.roleDisplayName ??
+          context?.roleDisplayName)
+        : undefined
+    const name = roleDisplayName ?? agentDisplayName(agentId)
     const inputDisposition: SessionIssue['inputDisposition'] =
       !run || run.dispatchPhase === 'not_sent' || run.dispatchPhase === 'rejected'
         ? 'not_submitted'
@@ -222,10 +355,10 @@ export function projectSessionIssues(
     const archived =
       agentId === 'codex' &&
       state === 'recovery_required' &&
-      context &&
+      Boolean(context?.nativeSessionId) &&
       isCodexArchivedSessionRejection(
-        context.recoveryFailureMessage ?? context.recoveryReason,
-        context.nativeSessionId,
+        context!.recoveryFailureMessage ?? context!.recoveryReason,
+        context!.nativeSessionId!,
       )
     const repairRuntime =
       currentFailure &&
@@ -284,6 +417,24 @@ export function projectSessionIssues(
       action = 'rebuild'
       title = `${name} session not confirmed`
       reason = 'Pact couldn’t confirm whether the session received your message.'
+    } else if (
+      !context &&
+      run &&
+      run.rolePersistence === 'ephemeral_cold' &&
+      run.controlDisposition !== 'abandoned' &&
+      ['pending', 'unknown'].includes(run.nativeEffectsState ?? '')
+    ) {
+      inputGate = 'read_only'
+      phase = 'background_check'
+      action = 'rebuild'
+      title =
+        run.nativeEffectsReason === 'pact_restarted'
+          ? 'Background task status unknown'
+          : `${name} background work not confirmed`
+      reason =
+        run.nativeEffectsReason === 'pact_restarted'
+          ? 'Pact restarted before confirming this background task ended. Acknowledge to continue.'
+          : 'Pact couldn’t confirm whether this background task ended. Acknowledge to continue.'
     } else if (!context && !pending) {
       action = 'none'
     } else if (
@@ -414,8 +565,10 @@ export function projectSessionIssues(
       reason = 'The connection was reset during the session check.'
     agents.push({
       agentId,
+      ...(roleId ? { roleId } : {}),
+      ...(roleDisplayName ? { roleDisplayName } : {}),
       generation: context?.bindingGeneration ?? run?.bindingGeneration ?? 1,
-      ...(context ? { nativeSessionId: context.nativeSessionId } : {}),
+      ...(context?.nativeSessionId ? { nativeSessionId: context.nativeSessionId } : {}),
       ...(run ? { runId: run.id } : {}),
       ...(operation && !['completed', 'superseded'].includes(operation.stage)
         ? { rebuildId: operation.id }
@@ -436,5 +589,17 @@ export function projectSessionIssues(
       previousCreationUnconfirmed: operation?.stage === 'unconfirmed',
     })
   }
-  return { sessionId, inputGate, ...(stoppingAgentId ? { stoppingAgentId } : {}), agents }
+  const boundedAgents =
+    agents.length <= MAX_NATIVE_CONTEXT_PATCH_ITEMS
+      ? agents
+      : [
+          ...agents.filter((issue) => issue.phase !== 'resolved'),
+          ...agents.filter((issue) => issue.phase === 'resolved'),
+        ].slice(0, MAX_NATIVE_CONTEXT_PATCH_ITEMS)
+  return {
+    sessionId,
+    inputGate,
+    ...(stoppingAgentId ? { stoppingAgentId } : {}),
+    agents: boundedAgents,
+  }
 }

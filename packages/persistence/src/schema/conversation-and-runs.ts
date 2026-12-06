@@ -24,6 +24,12 @@ export const conversationMessages = sqliteTable(
     isVisible: integer('is_visible', { mode: 'boolean' }).notNull().default(true),
     role: text('role', { enum: ['user', 'assistant', 'system'] }).notNull(),
     agentId: text('agent_id', { enum: ['claude', 'codex', 'agy'] }),
+    roleId: text('role_id'),
+    roleSlug: text('role_slug'),
+    roleDisplayName: text('role_display_name'),
+    roleCapability: text('role_capability', { enum: ['read_only', 'write'] }),
+    rolePersistence: text('role_persistence', { enum: ['persistent', 'ephemeral_cold'] }),
+    delegationId: text('delegation_id'),
     routeKind: text('route_kind', { enum: ['primary', 'agent', 'all'] }),
     routeAgentsJson: text('route_agents_json'),
     skillInvocationJson: text('skill_invocation_json'),
@@ -66,10 +72,13 @@ export const conversationMessages = sqliteTable(
         sql`${table.isVisible} = 0 AND ${table.role} = 'assistant' AND ${table.runId} IS NULL AND ${table.sourceMessageId} IS NOT NULL`,
       ),
     uniqueIndex('conversation_messages_visible_reply_unique')
-      .on(table.replyToMessageId, table.agentId)
+      .on(table.runId)
       .where(
-        sql`${table.role} = 'assistant' AND ${table.isVisible} = 1 AND ${table.replyToMessageId} IS NOT NULL`,
+        sql`${table.role} = 'assistant' AND ${table.isVisible} = 1 AND ${table.runId} IS NOT NULL`,
       ),
+    index('conversation_messages_session_role_idx')
+      .on(table.sessionId, table.roleId, table.sequence)
+      .where(sql`${table.roleId} IS NOT NULL`),
     index('conversation_messages_pending_route_idx')
       .on(table.routePendingAgentId, table.sessionId)
       .where(sql`${table.routePendingAgentId} IS NOT NULL`),
@@ -102,6 +111,17 @@ export const agentRuns = sqliteTable(
       .references(() => sessions.id, { onDelete: 'cascade' }),
     userMessageId: text('user_message_id').notNull(),
     agentId: text('agent_id', { enum: ['claude', 'codex', 'agy'] }).notNull(),
+    roleId: text('role_id').notNull().default('lead'),
+    roleSlug: text('role_slug'),
+    roleDisplayName: text('role_display_name'),
+    roleCapability: text('role_capability', { enum: ['read_only', 'write'] }),
+    rolePersistence: text('role_persistence', { enum: ['persistent', 'ephemeral_cold'] })
+      .notNull()
+      .default('persistent'),
+    turnWriteAccess: text('turn_write_access', { enum: ['read_only', 'write'] })
+      .notNull()
+      .default('write'),
+    delegationId: text('delegation_id'),
     status: text('status', {
       enum: ['starting', 'running', 'recovering', 'completed', 'failed', 'interrupted'],
     }).notNull(),
@@ -232,6 +252,31 @@ export const agentRuns = sqliteTable(
     uniqueIndex('agent_runs_peer_proposal_unique')
       .on(table.peerProposalId)
       .where(sql`${table.peerProposalId} IS NOT NULL`),
+    index('agent_runs_session_role_generation_idx').on(
+      table.sessionId,
+      table.roleId,
+      table.bindingGeneration,
+    ),
+    index('agent_runs_native_role_latest_idx').on(table.sessionId, table.roleId, table.createdAt),
+    index('agent_runs_native_role_generation_latest_idx').on(
+      table.sessionId,
+      table.roleId,
+      table.bindingGeneration,
+      table.createdAt,
+    ),
+    index('agent_runs_native_role_unacknowledged_idx')
+      .on(table.sessionId, table.roleId, table.createdAt)
+      .where(
+        sql`${table.forkSourceRunId} IS NULL AND ${table.controlDisposition} <> 'abandoned' AND ${table.dispatchPhase} IN ('possibly_sent', 'accepted') AND ${table.status} IN ('failed', 'interrupted', 'recovering') AND ${table.nativeOutcome} IS NULL`,
+      ),
+    index('agent_runs_user_role_artifacts_idx')
+      .on(table.userMessageId, table.roleId, table.createdAt, table.id)
+      .where(
+        sql`${table.workspaceChangesJson} IS NOT NULL OR ${table.controlDisposition} = 'abandoned'`,
+      ),
+    index('agent_runs_delegation_idx')
+      .on(table.delegationId)
+      .where(sql`${table.delegationId} IS NOT NULL`),
   ],
 )
 
@@ -460,8 +505,9 @@ export const nativeAgentContexts = sqliteTable(
     sessionId: text('session_id')
       .notNull()
       .references(() => sessions.id, { onDelete: 'cascade' }),
+    roleId: text('role_id').notNull(),
     agentId: text('agent_id', { enum: ['claude', 'codex', 'agy'] }).notNull(),
-    nativeSessionId: text('native_session_id').notNull(),
+    nativeSessionId: text('native_session_id'),
     bindingGeneration: integer('binding_generation').notNull().default(1),
     executorId: text('executor_id'),
     continuationState: text('continuation_state', {
@@ -510,9 +556,9 @@ export const nativeAgentContexts = sqliteTable(
     updatedAt: text('updated_at').notNull(),
   },
   (table) => [
-    primaryKey({ columns: [table.sessionId, table.agentId] }),
+    primaryKey({ columns: [table.sessionId, table.roleId] }),
     index('native_contexts_pending_permission_idx')
-      .on(table.sessionId, table.agentId)
+      .on(table.sessionId, table.roleId)
       .where(sql`${table.permissionRequestsJson} IS NOT NULL`),
     index('native_contexts_quit_unsettled_idx')
       .on(table.sessionId)
@@ -522,6 +568,7 @@ export const nativeAgentContexts = sqliteTable(
       .where(
         sql`${table.continuationState} IN ('responding','waiting_user','checking','rebuilding')`,
       ),
+    index('native_contexts_session_agent_idx').on(table.sessionId, table.agentId),
   ],
 )
 
@@ -560,6 +607,7 @@ export const nativeRebuildOperations = sqliteTable(
     sessionId: text('session_id')
       .notNull()
       .references(() => sessions.id, { onDelete: 'cascade' }),
+    roleId: text('role_id').notNull().default('lead'),
     agentId: text('agent_id', { enum: ['claude', 'codex', 'agy'] }).notNull(),
     oldGeneration: integer('old_generation').notNull(),
     oldNativeSessionId: text('old_native_session_id'),
@@ -605,13 +653,99 @@ export const nativeRebuildOperations = sqliteTable(
       .where(sql`${table.nativeWorkState} IN ('pending', 'unknown')`),
     index('native_rebuild_operations_binding_idx').on(
       table.sessionId,
-      table.agentId,
+      table.roleId,
       table.createdAt,
       table.id,
     ),
     uniqueIndex('native_rebuild_operations_one_pending_idx')
-      .on(table.sessionId, table.agentId)
+      .on(table.sessionId, table.roleId)
       .where(sql`${table.stage} IN ('preparing', 'creating', 'seeding', 'unconfirmed')`),
+  ],
+)
+
+export const roleDelegations = sqliteTable(
+  'role_delegations',
+  {
+    id: text('id').primaryKey(),
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    rootUserMessageId: text('root_user_message_id').notNull(),
+    parentRunId: text('parent_run_id')
+      .notNull()
+      .references(() => agentRuns.id, { onDelete: 'cascade' }),
+    nativeCallId: text('native_call_id').notNull(),
+    turnSequenceOrdinal: integer('turn_sequence_ordinal').notNull(),
+    targetRoleId: text('target_role_id').notNull(),
+    targetRoleSlug: text('target_role_slug').notNull(),
+    targetRoleDisplayName: text('target_role_display_name').notNull(),
+    targetRoleRevision: integer('target_role_revision').notNull(),
+    targetAgentId: text('target_agent_id', { enum: ['claude', 'codex', 'agy'] }).notNull(),
+    capability: text('capability', { enum: ['read_only', 'write'] }).notNull(),
+    turnWriteAccess: text('turn_write_access', { enum: ['read_only', 'write'] }).notNull(),
+    rolePersistence: text('role_persistence', { enum: ['persistent', 'ephemeral_cold'] }).notNull(),
+    goal: text('goal').notNull(),
+    doneCriteria: text('done_criteria').notNull(),
+    contextRefsJson: text('context_refs_json').notNull().default('[]'),
+    suggestedPathsJson: text('suggested_paths_json').notNull().default('[]'),
+    status: text('status', {
+      enum: [
+        'queued_on_turn',
+        'awaiting_approval',
+        'approved',
+        'running',
+        'completed',
+        'declined',
+        'failed',
+        'cancelled',
+      ],
+    }).notNull(),
+    approvalKind: text('approval_kind', {
+      enum: ['read_only_ask', 'write_git', 'write_non_git', 'limit_read_only', 'limit_write'],
+    }),
+    specialistRunId: text('specialist_run_id').references(() => agentRuns.id, {
+      onDelete: 'set null',
+    }),
+    resumeLeadRunId: text('resume_lead_run_id').references(() => agentRuns.id, {
+      onDelete: 'set null',
+    }),
+    resumeClaimedAt: text('resume_claimed_at'),
+    resultSummary: text('result_summary'),
+    declineReason: text('decline_reason'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('role_delegations_parent_call_unique').on(table.parentRunId, table.nativeCallId),
+    index('role_delegations_session_status_created_idx').on(
+      table.sessionId,
+      table.status,
+      table.createdAt,
+    ),
+    index('role_delegations_session_root_ordinal_idx').on(
+      table.sessionId,
+      table.rootUserMessageId,
+      table.turnSequenceOrdinal,
+    ),
+    index('role_delegations_specialist_run_idx')
+      .on(table.specialistRunId)
+      .where(sql`${table.specialistRunId} IS NOT NULL`),
+    check('role_delegations_agent_check', sql.raw("target_agent_id IN ('claude', 'codex', 'agy')")),
+    check('role_delegations_capability_check', sql.raw("capability IN ('read_only', 'write')")),
+    check(
+      'role_delegations_write_access_check',
+      sql.raw("turn_write_access IN ('read_only', 'write')"),
+    ),
+    check(
+      'role_delegations_persistence_check',
+      sql.raw("role_persistence IN ('persistent', 'ephemeral_cold')"),
+    ),
+    check(
+      'role_delegations_status_check',
+      sql.raw(
+        "status IN ('queued_on_turn', 'awaiting_approval', 'approved', 'running', 'completed', 'declined', 'failed', 'cancelled')",
+      ),
+    ),
   ],
 )
 

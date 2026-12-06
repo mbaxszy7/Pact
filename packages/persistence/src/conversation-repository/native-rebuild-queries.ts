@@ -22,7 +22,8 @@ import type { ConversationImage } from '@pact/contracts/images'
 import {
   agentDisplayName,
   frozenSkillInvocationSchema,
-  isAgentInPair,
+  LEAD_ROLE_ID,
+  MAX_NATIVE_CONTEXT_PATCH_ITEMS,
   NATIVE_PERMISSION_REQUESTS,
   nativeContextRebuildChunkSchema,
   nativeEvidenceIdentitySchema,
@@ -37,8 +38,10 @@ import {
   type NativeContextRebuildChunk,
   type NativeInitializationWitness,
   type NativeRebuildOperation,
+  type PendingNativeRebuild,
   type RebuildInputRecovery,
   type RebuildReturnedInputRecord,
+  type RolePersistence,
   type RuntimeAgentId,
 } from '@pact/contracts'
 
@@ -46,7 +49,6 @@ import type { ConversationRepositoryHost } from './context.js'
 
 import { appendAgentEvent } from '../agent-event-journal.js'
 import * as forkFacts from '../conversation-fork.js'
-import * as scheduling from '../conversation-scheduling.js'
 import {
   agentEventJournal,
   agentRuns,
@@ -57,7 +59,9 @@ import {
   conversationRebuildSourceRefs,
   nativeAgentContexts,
   nativeRebuildOperations,
+  sessionRoles,
   sessions,
+  sessionSettingsRevisions,
 } from '../schema/index.js'
 import { deleteMessageSearchDocTx, syncMessageSearchDocTx } from '../search-index-mutations.js'
 import { isRetiredAgentRecoverySettled } from '../session-issues.js'
@@ -75,10 +79,13 @@ import {
   nativeFact,
   nativeMetadataTransaction,
   nativeRecoveryRun,
+  resolvePersistentRoleId,
   unacknowledgedNativeRun,
+  unsettledColdNativeRun,
   verifyRebuildReceipt,
 } from './native-control-queries.js'
 import {
+  activeRunStatuses,
   BODY_INTERNAL_READ_BYTES,
   COLLABORATION_INDEX_ITEMS,
   HANDOFF_SAFETY_BYTES,
@@ -129,9 +136,7 @@ export function recordNativeRebuildWork(
       payload: JSON.stringify({ operationId: id, executorId, state }),
       createdAt: new Date().toISOString(),
     })
-    scheduling.recordNativeRebuildActivity(repo.database, id)
   })
-  repo.schedulingChanged()
 }
 
 export function recordNativeRebuildCheck(
@@ -140,6 +145,7 @@ export function recordNativeRebuildCheck(
   agentId: RuntimeAgentId,
   expected: NativeRebuildOperation,
   expectedNativeSessionId: string | undefined,
+  roleId?: string,
 ): ConversationPatch {
   repo.database.transaction(() => {
     const row = repo.database
@@ -147,11 +153,16 @@ export function recordNativeRebuildCheck(
       .from(nativeRebuildOperations)
       .where(eq(nativeRebuildOperations.id, expected.id))
       .get()
-    const context = nativeContext(repo, sessionId, agentId)
+    const targetRoleId =
+      row?.roleId ??
+      resolvePersistentRoleId(repo.database, sessionId, agentId, roleId) ??
+      LEAD_ROLE_ID
+    const context = nativeContext(repo, sessionId, agentId, targetRoleId)
     if (
       !row ||
       row.sessionId !== sessionId ||
       row.agentId !== agentId ||
+      (roleId !== undefined && row.roleId !== roleId) ||
       row.stage !== 'unconfirmed' ||
       row.oldGeneration !== expected.oldGeneration ||
       row.provisionalNativeSessionId !== (expected.provisionalNativeSessionId ?? null) ||
@@ -168,9 +179,7 @@ export function recordNativeRebuildCheck(
       .set({ checkAction: 'rebuild' })
       .where(eq(nativeRebuildOperations.id, expected.id))
       .run()
-    scheduling.recordNativeRebuildActivity(repo.database, expected.id)
   })
-  repo.schedulingChanged()
   return repo.createPatch(sessionId)
 }
 
@@ -198,14 +207,17 @@ export function pendingNativeRebuild(
   repo: ConversationRepositoryHost,
   sessionId: string,
   agentId: RuntimeAgentId,
+  roleId?: string,
 ): NativeRebuildOperation | undefined {
+  const targetRoleId = resolvePersistentRoleId(repo.database, sessionId, agentId, roleId)
+  if (!targetRoleId) return undefined
   const row = repo.database
     .select({ id: nativeRebuildOperations.id })
     .from(nativeRebuildOperations)
     .where(
       and(
         eq(nativeRebuildOperations.sessionId, sessionId),
-        eq(nativeRebuildOperations.agentId, agentId),
+        eq(nativeRebuildOperations.roleId, targetRoleId),
         inArray(nativeRebuildOperations.stage, ['preparing', 'creating', 'seeding', 'unconfirmed']),
       ),
     )
@@ -218,9 +230,93 @@ export function lastNativeRebuild(
   repo: ConversationRepositoryHost,
   sessionId: string,
   agentId: RuntimeAgentId,
+  roleId?: string,
 ): NativeRebuildOperation | undefined {
-  const row = repo.sourceQueries.lastRebuild().get({ sessionId, agentId })
+  const targetRoleId = resolvePersistentRoleId(repo.database, sessionId, agentId, roleId)
+  if (!targetRoleId) return undefined
+  const row = repo.sourceQueries.lastRebuild().get({ sessionId, roleId: targetRoleId })
   return row ? nativeRebuildOperation(repo, row.id) : undefined
+}
+
+export function nativeRebuildOperationRoleId(
+  repo: ConversationRepositoryHost,
+  id: string,
+): string | undefined {
+  return repo.database
+    .select({ roleId: nativeRebuildOperations.roleId })
+    .from(nativeRebuildOperations)
+    .where(eq(nativeRebuildOperations.id, id))
+    .get()?.roleId
+}
+
+export function abandonColdUnacknowledgedRun(
+  repo: ConversationRepositoryHost,
+  input: {
+    sessionId: string
+    runId: string
+    agentId: RuntimeAgentId
+    abandon: boolean
+  },
+): ConversationPatch {
+  let updatedRunId: string | undefined
+  nativeMetadataTransaction(repo, input.sessionId, (transaction) => {
+    const run = repo.findRun(input.runId)
+    if (
+      !run ||
+      run.sessionId !== input.sessionId ||
+      run.agentId !== input.agentId ||
+      run.rolePersistence !== 'ephemeral_cold'
+    ) {
+      throw new RunOperationConflictError('The recovery target changed. Check it again.')
+    }
+    if (run.controlDisposition === 'abandoned') {
+      updatedRunId = run.id
+      return
+    }
+    const unacknowledgedOrUnsettled =
+      (!run.nativeOutcome && ['possibly_sent', 'accepted'].includes(run.dispatchPhase ?? '')) ||
+      ['pending', 'unknown'].includes(run.nativeEffectsState ?? '')
+    if (!unacknowledgedOrUnsettled) {
+      throw new RunOperationConflictError('The cold run is already settled.')
+    }
+    if (!input.abandon) {
+      throw new RunOperationConflictError(
+        'Confirm abandoning the unverified task before continuing.',
+      )
+    }
+    assertSessionAvailable(transaction, input.sessionId)
+    const now = new Date().toISOString()
+    // Abandoning control unblocks session input while preserving actual nativeEffectsState
+    // so Quit and workspace guards continue to report unconfirmed background effects honestly.
+    transaction
+      .update(agentRuns)
+      .set({
+        controlDisposition: 'abandoned',
+        status: run.status === 'completed' ? 'completed' : 'interrupted',
+        updatedAt: now,
+      })
+      .where(eq(agentRuns.id, run.id))
+      .run()
+    appendAgentEvent(transaction, {
+      sessionId: input.sessionId,
+      runId: run.id,
+      eventType: 'native.cold_run_abandoned',
+      payload: JSON.stringify({
+        roleId: run.roleId ?? null,
+        agentId: run.agentId,
+        previousDispatchPhase: run.dispatchPhase ?? null,
+      }),
+      createdAt: now,
+    })
+    transaction
+      .update(sessions)
+      .set({ updatedAt: now })
+      .where(eq(sessions.id, input.sessionId))
+      .run()
+    updatedRunId = run.id
+  })
+  const settled = updatedRunId ? repo.findRun(updatedRunId) : undefined
+  return repo.createPatch(input.sessionId, settled ? { runs: [settled] } : {})
 }
 
 export function beginNativeRebuild(
@@ -229,26 +325,103 @@ export function beginNativeRebuild(
     id: string
     sessionId: string
     agentId: RuntimeAgentId
+    roleId?: string
     expectedGeneration: number
     expectedRunId?: string | null
     abandon: boolean
     reservedNativeSessionId?: string
   },
 ): ConversationPatch {
+  const expectedRun = input.expectedRunId ? repo.findRun(input.expectedRunId) : undefined
+  if (expectedRun?.rolePersistence === 'ephemeral_cold') {
+    throw new RunOperationConflictError(
+      'Ephemeral cold runs do not own persistent native contexts and cannot be rebuilt.',
+    )
+  }
+  const targetRoleId =
+    resolvePersistentRoleId(
+      repo.database,
+      input.sessionId,
+      input.agentId,
+      input.roleId ?? expectedRun?.roleId,
+    ) ?? `legacy:${input.agentId}`
   const existing = nativeRebuildOperation(repo, input.id)
   if (existing) {
-    verifyRebuildReceipt(repo, input.id, input.sessionId, input.agentId, input.expectedRunId)
+    verifyRebuildReceipt(
+      repo,
+      input.id,
+      input.sessionId,
+      input.agentId,
+      input.expectedRunId,
+      targetRoleId,
+    )
     return repo.createPatch(input.sessionId)
   }
   nativeMetadataTransaction(repo, input.sessionId, () => {
-    const context = nativeContext(repo, input.sessionId, input.agentId)
+    const rawContext = repo.sourceQueries.nativeContext().get({
+      sessionId: input.sessionId,
+      roleId: targetRoleId,
+    })
+    if (rawContext && rawContext.agentId !== input.agentId) {
+      throw new RunOperationConflictError(
+        'The recovery CLI does not match the role’s persistent native binding.',
+      )
+    }
+    if (!targetRoleId.startsWith('legacy:')) {
+      if (targetRoleId === LEAD_ROLE_ID) {
+        const leadRow = repo.database
+          .select({ leadAgentId: sessionSettingsRevisions.leadAgentId })
+          .from(sessions)
+          .innerJoin(
+            sessionSettingsRevisions,
+            and(
+              eq(sessionSettingsRevisions.sessionId, sessions.id),
+              eq(sessionSettingsRevisions.revision, sessions.settingsRevision),
+            ),
+          )
+          .where(eq(sessions.id, input.sessionId))
+          .get()
+        if (leadRow && leadRow.leadAgentId !== input.agentId) {
+          throw new RunOperationConflictError('The recovery CLI does not match the Session Lead.')
+        }
+      } else {
+        const roleRow = repo.database
+          .select({
+            agentId: sessionRoles.agentId,
+            capability: sessionRoles.capability,
+            retiredAt: sessionRoles.retiredAt,
+          })
+          .from(sessionRoles)
+          .where(
+            and(eq(sessionRoles.sessionId, input.sessionId), eq(sessionRoles.id, targetRoleId)),
+          )
+          .get()
+        if (
+          !roleRow ||
+          roleRow.retiredAt !== null ||
+          roleRow.capability !== 'write' ||
+          roleRow.agentId !== input.agentId
+        ) {
+          throw new RunOperationConflictError(
+            'The recovery CLI does not match an active file-editing role.',
+          )
+        }
+      }
+    }
+    const context = nativeContext(repo, input.sessionId, input.agentId, targetRoleId)
     if ((context?.bindingGeneration ?? 1) !== input.expectedGeneration)
       throw new RunOperationConflictError('The Native binding changed. Check it again.')
-    const run = nativeRecoveryRun(repo, input.sessionId, input.agentId)
+    const run = nativeRecoveryRun(repo, input.sessionId, input.agentId, targetRoleId, true)
     if (input.expectedRunId !== undefined && (run?.id ?? null) !== input.expectedRunId)
       throw new RunOperationConflictError('The recovery target changed. Check it again.')
     if (
-      bindingHasUnsettledWork(repo, input.sessionId, input.agentId, input.expectedGeneration) &&
+      bindingHasUnsettledWork(
+        repo,
+        input.sessionId,
+        input.agentId,
+        input.expectedGeneration,
+        targetRoleId,
+      ) &&
       !input.abandon
     )
       throw new RunOperationConflictError(
@@ -271,8 +444,9 @@ export function beginNativeRebuild(
       input.sessionId,
       input.agentId,
       input.expectedGeneration,
+      targetRoleId,
     )
-    const pending = pendingNativeRebuild(repo, input.sessionId, input.agentId)
+    const pending = pendingNativeRebuild(repo, input.sessionId, input.agentId, targetRoleId)
     assertSessionAvailable(repo.database, input.sessionId)
     if (pending && pending.stage !== 'unconfirmed')
       throw new RunOperationConflictError('This Native rebuild is still in progress.')
@@ -282,13 +456,13 @@ export function beginNativeRebuild(
         .set({ stage: 'superseded' })
         .where(eq(nativeRebuildOperations.id, pending.id))
         .run()
-    if (pending) scheduling.recordNativeRebuildActivity(repo.database, pending.id)
     const now = new Date().toISOString()
     repo.database
       .insert(nativeRebuildOperations)
       .values({
         id: input.id,
         sessionId: input.sessionId,
+        roleId: targetRoleId,
         agentId: input.agentId,
         oldGeneration: input.expectedGeneration,
         oldNativeSessionId: context?.nativeSessionId ?? null,
@@ -310,7 +484,7 @@ export function beginNativeRebuild(
       .where(
         and(
           eq(nativeAgentContexts.sessionId, input.sessionId),
-          eq(nativeAgentContexts.agentId, input.agentId),
+          eq(nativeAgentContexts.roleId, targetRoleId),
           eq(nativeAgentContexts.bindingGeneration, input.expectedGeneration),
         ),
       )
@@ -527,6 +701,7 @@ export function rebuildInputRecovery(
     .select({
       id: nativeRebuildOperations.id,
       agentId: nativeRebuildOperations.agentId,
+      roleId: nativeRebuildOperations.roleId,
       generation: nativeRebuildOperations.oldGeneration,
       json: nativeRebuildOperations.returnedInputJson,
     })
@@ -548,7 +723,8 @@ export function rebuildInputRecovery(
     agentId: row.agentId,
     messageId: record.messageId,
     bindingGeneration:
-      nativeContext(repo, sessionId, row.agentId)?.bindingGeneration ?? row.generation + 1,
+      nativeContext(repo, sessionId, row.agentId, row.roleId)?.bindingGeneration ??
+      row.generation + 1,
     route: record.route,
     state: record.state === 'pending' ? 'pending' : 'installed',
     commentIds: [],
@@ -572,6 +748,7 @@ export function verifyReturnedInput(
   row: {
     stage: (typeof nativeRebuildOperations.$inferSelect)['stage']
     agentId: RuntimeAgentId
+    roleId: string
     returnedInputJson: string | null
   }
   record: RebuildReturnedInputRecord
@@ -583,6 +760,7 @@ export function verifyReturnedInput(
     .select({
       stage: nativeRebuildOperations.stage,
       agentId: nativeRebuildOperations.agentId,
+      roleId: nativeRebuildOperations.roleId,
       returnedInputJson: nativeRebuildOperations.returnedInputJson,
     })
     .from(nativeRebuildOperations)
@@ -794,7 +972,10 @@ export function claimReturnedInput(
   let installed = false
   repo.database.transaction(() => {
     const { row, record, batch } = verifyReturnedInput(repo, operationId, sessionId)
-    if (expectedGeneration !== nativeContext(repo, sessionId, row.agentId)?.bindingGeneration)
+    if (
+      expectedGeneration !==
+      nativeContext(repo, sessionId, row.agentId, row.roleId)?.bindingGeneration
+    )
       throw new RunOperationConflictError('Input recovery generation changed.')
     const session = repo.database.select().from(sessions).where(eq(sessions.id, sessionId)).get()!
     if (session.commentsRevision !== expectedCommentsRevision)
@@ -963,9 +1144,7 @@ export function markNativeRebuildDispatched(
         and(eq(nativeRebuildOperations.id, id), eq(nativeRebuildOperations.stage, 'preparing')),
       )
       .run()
-    scheduling.recordNativeRebuildActivity(repo.database, id)
   })
-  repo.schedulingChanged()
 }
 
 export function readNativeRebuildSource(
@@ -1016,9 +1195,7 @@ export function recordNativeRebuildIdentity(
       })
       .where(eq(nativeRebuildOperations.id, id))
       .run()
-    scheduling.recordNativeRebuildActivity(repo.database, id)
   })
-  repo.schedulingChanged()
 }
 
 export function failNativeRebuild(
@@ -1030,6 +1207,7 @@ export function failNativeRebuild(
     .select({
       sessionId: nativeRebuildOperations.sessionId,
       agentId: nativeRebuildOperations.agentId,
+      roleId: nativeRebuildOperations.roleId,
       stage: nativeRebuildOperations.stage,
       oldGeneration: nativeRebuildOperations.oldGeneration,
     })
@@ -1057,7 +1235,7 @@ export function failNativeRebuild(
       .where(
         and(
           eq(nativeAgentContexts.sessionId, row.sessionId),
-          eq(nativeAgentContexts.agentId, row.agentId),
+          eq(nativeAgentContexts.roleId, row.roleId),
           eq(nativeAgentContexts.bindingGeneration, row.oldGeneration),
         ),
       )
@@ -1070,9 +1248,7 @@ export function failNativeRebuild(
         payload: JSON.stringify({ operationId: id }),
         createdAt: new Date().toISOString(),
       })
-      repo.recordSchedulingRecoveryOrigin({ kind: 'rebuild', id })
     }
-    scheduling.recordNativeRebuildActivity(repo.database, id)
   })
   return repo.createPatch(row.sessionId)
 }
@@ -1151,7 +1327,7 @@ export function completeNativeRebuild(
   let retiredMessages: ConversationPatch['messages'] = []
   nativeMetadataTransaction(repo, row.sessionId, () => {
     assertSessionAvailable(repo.database, row.sessionId)
-    const context = nativeContext(repo, row.sessionId, row.agentId)
+    const context = nativeContext(repo, row.sessionId, row.agentId, row.roleId)
     if (
       (context?.bindingGeneration ?? 1) !== row.oldGeneration ||
       (context?.nativeSessionId ?? null) !== row.oldNativeSessionId
@@ -1163,22 +1339,10 @@ export function completeNativeRebuild(
     ).messages
     const now = new Date().toISOString()
     const oldRun = row.oldRunId ? repo.findRun(row.oldRunId) : undefined
-    repo.database
-      .update(agentRuns)
-      .set({ peerProposalState: 'superseded' })
-      .where(
-        and(
-          eq(agentRuns.sessionId, row.sessionId),
-          eq(agentRuns.agentId, row.agentId),
-          eq(agentRuns.bindingGeneration, row.oldGeneration),
-          eq(agentRuns.peerProposalState, 'pending'),
-        ),
-      )
-      .run()
     if (row.abandon && oldRun && oldRun.bindingGeneration === row.oldGeneration) {
       repo.database
         .update(agentRuns)
-        .set({ controlDisposition: 'abandoned', peerProposalState: 'superseded' })
+        .set({ controlDisposition: 'abandoned' })
         .where(eq(agentRuns.id, oldRun.id))
         .run()
       repo.database
@@ -1230,10 +1394,10 @@ export function completeNativeRebuild(
     }
     repo.database
       .insert(nativeAgentContexts)
-      .values({ sessionId: row.sessionId, agentId: row.agentId, ...next })
+      .values({ sessionId: row.sessionId, roleId: row.roleId, agentId: row.agentId, ...next })
       .onConflictDoUpdate({
-        target: [nativeAgentContexts.sessionId, nativeAgentContexts.agentId],
-        set: next,
+        target: [nativeAgentContexts.sessionId, nativeAgentContexts.roleId],
+        set: { agentId: row.agentId, ...next },
       })
       .run()
     repo.database
@@ -1281,7 +1445,6 @@ export function completeNativeRebuild(
       })
       .where(eq(nativeRebuildOperations.id, id))
       .run()
-    scheduling.recordNativeRebuildActivity(repo.database, id)
     const sequence = allocateSessionMessageSequence(repo.database, row.sessionId)
     repo.database
       .insert(conversationMessages)
@@ -1289,6 +1452,7 @@ export function completeNativeRebuild(
         id: dividerId,
         sessionId: row.sessionId,
         agentId: row.agentId,
+        roleId: row.roleId,
         role: 'system',
         content: `${agentDisplayName(row.agentId)} native session rebuilt`,
         state: 'complete',
@@ -1305,6 +1469,7 @@ export function completeNativeRebuild(
       eventType: 'native.rebuild_completed',
       payload: JSON.stringify({
         rebuildId: id,
+        roleId: row.roleId,
         agentId: row.agentId,
         bindingGeneration: next.bindingGeneration,
         dividerId,
@@ -1315,21 +1480,96 @@ export function completeNativeRebuild(
     if (queued && repo.queuedSteerDelivery(queued)?.rebuildId === id)
       repo.advanceQueue(row.sessionId)
   })
+  const latestRunAfterRebuild = latestAgentRun(
+    repo,
+    row.sessionId,
+    row.agentId,
+    undefined,
+    row.roleId,
+  )
   return repo.createPatch(row.sessionId, {
     ...(returnedMessageId ? { removedMessageIds: [returnedMessageId] } : {}),
     messages: [...retiredMessages, repo.messageChange(dividerId, 'replace')],
-    runs: latestAgentRun(repo, row.sessionId, row.agentId)
-      ? [latestAgentRun(repo, row.sessionId, row.agentId)!]
-      : [],
+    runs: latestRunAfterRebuild ? [latestRunAfterRebuild] : [],
   })
 }
 
-export function expireNativePermissions(repo: ConversationRepositoryHost): void {
-  repo.database
-    .update(nativeAgentContexts)
-    .set({ permissionRequestsJson: null })
-    .where(isNotNull(nativeAgentContexts.permissionRequestsJson))
+function restoreWaitingSessionStatus(
+  transaction: Parameters<Parameters<ConversationRepositoryHost['database']['transaction']>[0]>[0],
+  sessionId: string,
+  updatedAt?: string,
+): void {
+  const current = transaction
+    .select({ status: sessions.status, archivedAt: sessions.archivedAt })
+    .from(sessions)
+    .where(eq(sessions.id, sessionId))
+    .get()
+  if (!current || current.archivedAt !== null || current.status !== 'waiting_for_user') return
+  const hasActiveRun = Boolean(
+    transaction
+      .select({ id: agentRuns.id })
+      .from(agentRuns)
+      .where(
+        and(
+          eq(agentRuns.sessionId, sessionId),
+          inArray(agentRuns.status, [...activeRunStatuses]),
+          ne(agentRuns.controlDisposition, 'abandoned'),
+          isNull(agentRuns.forkSourceRunId),
+        ),
+      )
+      .limit(1)
+      .get(),
+  )
+  let nextStatus: 'discussing' | 'idle' | 'paused' = 'discussing'
+  if (!hasActiveRun) {
+    const latestRun = transaction
+      .select({ status: agentRuns.status })
+      .from(agentRuns)
+      .where(
+        and(
+          eq(agentRuns.sessionId, sessionId),
+          ne(agentRuns.controlDisposition, 'abandoned'),
+          isNull(agentRuns.forkSourceRunId),
+        ),
+      )
+      .orderBy(desc(agentRuns.createdAt), desc(sql`${agentRuns}.rowid`))
+      .limit(1)
+      .get()
+    nextStatus =
+      latestRun?.status === 'failed' || latestRun?.status === 'interrupted' ? 'paused' : 'idle'
+  }
+  transaction
+    .update(sessions)
+    .set({
+      status: nextStatus,
+      ...(updatedAt ? { updatedAt } : {}),
+    })
+    .where(
+      and(
+        eq(sessions.id, sessionId),
+        eq(sessions.status, 'waiting_for_user'),
+        isNull(sessions.archivedAt),
+      ),
+    )
     .run()
+}
+
+export function expireNativePermissions(repo: ConversationRepositoryHost): void {
+  repo.database.transaction((transaction) => {
+    transaction
+      .update(nativeAgentContexts)
+      .set({ permissionRequestsJson: null })
+      .where(isNotNull(nativeAgentContexts.permissionRequestsJson))
+      .run()
+    const waitingSessions = transaction
+      .select({ id: sessions.id })
+      .from(sessions)
+      .where(and(eq(sessions.status, 'waiting_for_user'), isNull(sessions.archivedAt)))
+      .all()
+    for (const waiting of waitingSessions) {
+      restoreWaitingSessionStatus(transaction, waiting.id)
+    }
+  })
 }
 
 export function recordContextPermissions(
@@ -1345,7 +1585,13 @@ export function recordContextPermissions(
     actionId?: string
     actionKind?: 'allow' | 'decline' | 'cancel' | 'rule'
   },
-  scope?: { bindingGeneration: number; projectionAllowed: boolean },
+  scope?: {
+    bindingGeneration: number
+    projectionAllowed: boolean
+    roleId?: string
+    rolePersistence?: RolePersistence
+    sessionHasPendingInteractions?: boolean
+  },
 ): ConversationPatch {
   const parsed = nativePermissionRequestSchema
     .array()
@@ -1362,6 +1608,8 @@ export function recordContextPermissions(
     if (request.operationId) summary.operationId = request.operationId
     return summary
   })
+  const hasSessionPendingInteractions = scope?.sessionHasPendingInteractions ?? summaries.length > 0
+  const sessionStatusProjectionAllowed = scope === undefined || scope.projectionAllowed
   repo.database.transaction((transaction) => {
     const createdAt = new Date().toISOString()
 
@@ -1369,11 +1617,51 @@ export function recordContextPermissions(
       sessionId,
       runId: operationId,
       eventType: decision ? 'native.permission_decided' : 'native.permission_requested',
-      payload: JSON.stringify({ agentId, requests: summaries, decision }),
+      payload: JSON.stringify({
+        agentId,
+        ...(scope?.roleId ? { roleId: scope.roleId } : {}),
+        requests: summaries,
+        decision,
+      }),
       createdAt,
     })
-    const binding = nativeContext(repo, sessionId, agentId)
-    const rebuild = pendingNativeRebuild(repo, sessionId, agentId)
+    if (sessionStatusProjectionAllowed) {
+      if (hasSessionPendingInteractions) {
+        const activeRun = transaction
+          .select({ id: agentRuns.id })
+          .from(agentRuns)
+          .where(
+            and(
+              eq(agentRuns.id, operationId),
+              eq(agentRuns.sessionId, sessionId),
+              inArray(agentRuns.status, [...activeRunStatuses]),
+              ne(agentRuns.controlDisposition, 'abandoned'),
+              isNull(agentRuns.forkSourceRunId),
+            ),
+          )
+          .get()
+        if (activeRun) {
+          transaction
+            .update(sessions)
+            .set({ status: 'waiting_for_user', updatedAt: createdAt })
+            .where(
+              and(
+                eq(sessions.id, sessionId),
+                isNull(sessions.archivedAt),
+                ne(sessions.status, 'draft'),
+              ),
+            )
+            .run()
+        }
+      } else {
+        restoreWaitingSessionStatus(transaction, sessionId, createdAt)
+      }
+    }
+    if (scope?.rolePersistence === 'ephemeral_cold') return
+    const targetRoleId = resolvePersistentRoleId(transaction, sessionId, agentId, scope?.roleId)
+    if (!targetRoleId) return
+    const binding = nativeContext(repo, sessionId, agentId, targetRoleId)
+    const rebuild = pendingNativeRebuild(repo, sessionId, agentId, targetRoleId)
     const projectionAllowed =
       scope === undefined ||
       (scope.projectionAllowed &&
@@ -1389,7 +1677,7 @@ export function recordContextPermissions(
         .where(
           and(
             eq(nativeAgentContexts.sessionId, sessionId),
-            eq(nativeAgentContexts.agentId, agentId),
+            eq(nativeAgentContexts.roleId, targetRoleId),
           ),
         )
         .run()
@@ -1405,7 +1693,10 @@ export function nativeContexts(
     .select()
     .from(nativeAgentContexts)
     .where(eq(nativeAgentContexts.sessionId, sessionId))
-    .orderBy(asc(nativeAgentContexts.agentId))
+    .orderBy(
+      sql`CASE WHEN ${nativeAgentContexts.roleId} = ${LEAD_ROLE_ID} THEN 0 ELSE 1 END`,
+      desc(nativeAgentContexts.updatedAt),
+    )
     .all()
     .map((context) => repo.projectNativeContext(context))
 }
@@ -1415,10 +1706,21 @@ export function nativeRecoveryBlocksInput(
   sessionId: string,
 ): boolean {
   if (forkFacts.forkBlocksInput(repo.database, sessionId)) return true
-  const activePair = repo.activePairForSession(sessionId)
+  const activeRoleRows = repo.database
+    .select({ id: sessionRoles.id })
+    .from(sessionRoles)
+    .where(
+      and(
+        eq(sessionRoles.sessionId, sessionId),
+        eq(sessionRoles.capability, 'write'),
+        isNull(sessionRoles.retiredAt),
+      ),
+    )
+    .all()
+  const activeRoleIds = new Set([LEAD_ROLE_ID, ...activeRoleRows.map((row) => row.id)])
   const contexts = repo.database
     .select({
-      agentId: nativeAgentContexts.agentId,
+      roleId: nativeAgentContexts.roleId,
       continuationState: nativeAgentContexts.continuationState,
       recoveryAction: nativeAgentContexts.recoveryAction,
       recoveryFailureKind: nativeAgentContexts.recoveryFailureKind,
@@ -1426,16 +1728,15 @@ export function nativeRecoveryBlocksInput(
     })
     .from(nativeAgentContexts)
     .where(eq(nativeAgentContexts.sessionId, sessionId))
-    .limit(3)
     .all()
   for (const ctx of contexts) {
-    if (!activePair || isAgentInPair(ctx.agentId, activePair)) {
+    if (activeRoleIds.has(ctx.roleId)) {
       if (['recovery_required', 'checking', 'rebuilding'].includes(ctx.continuationState)) {
         return true
       }
       continue
     }
-    const retiredGate = SessionRepository.replacementGateQueries(sessionId, [ctx.agentId])
+    const retiredGate = SessionRepository.replacementGateQueries(sessionId, [ctx.roleId])
       .retired[0]!
     const hasPendingPermission =
       ctx.permissionRequestsJson !== null && ctx.permissionRequestsJson !== '[]'
@@ -1457,7 +1758,10 @@ export function nativeRecoveryBlocksInput(
       return true
     }
   }
-  return unacknowledgedNativeRun(repo, sessionId) !== undefined
+  return (
+    unacknowledgedNativeRun(repo, sessionId) !== undefined ||
+    unsettledColdNativeRun(repo, sessionId) !== undefined
+  )
 }
 
 export function markNativeContextsMissing(
@@ -1465,30 +1769,54 @@ export function markNativeContextsMissing(
   sessionId: string,
   agentIds: RuntimeAgentId[],
   message = 'The saved Native Session is unavailable.',
+  roleIds?: string[],
 ): ConversationPatch {
   const now = new Date().toISOString()
   let retired: string | undefined
   nativeMetadataTransaction(repo, sessionId, (transaction) => {
     retired = repo.retirePendingRoute(sessionId, 'native_session_missing')
-    for (const agentId of agentIds) {
-      transaction
-        .update(nativeAgentContexts)
-        .set({
-          state: 'missing',
-          continuationState: 'recovery_required',
-          recoveryAction: 'rebuild',
-          recoveryReason: truncateUtf16Safe(message, 240),
-          recoveryFailureKind: 'context_resume_failed',
-          recoveryFailureMessage: truncateUtf16Safe(message, 2048),
-          updatedAt: now,
-        })
-        .where(
-          and(
-            eq(nativeAgentContexts.sessionId, sessionId),
-            eq(nativeAgentContexts.agentId, agentId),
-          ),
-        )
-        .run()
+    if (roleIds && roleIds.length > 0) {
+      for (const roleId of roleIds) {
+        transaction
+          .update(nativeAgentContexts)
+          .set({
+            state: 'missing',
+            continuationState: 'recovery_required',
+            recoveryAction: 'rebuild',
+            recoveryReason: truncateUtf16Safe(message, 240),
+            recoveryFailureKind: 'context_resume_failed',
+            recoveryFailureMessage: truncateUtf16Safe(message, 2048),
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(nativeAgentContexts.sessionId, sessionId),
+              eq(nativeAgentContexts.roleId, roleId),
+            ),
+          )
+          .run()
+      }
+    } else {
+      for (const agentId of agentIds) {
+        transaction
+          .update(nativeAgentContexts)
+          .set({
+            state: 'missing',
+            continuationState: 'recovery_required',
+            recoveryAction: 'rebuild',
+            recoveryReason: truncateUtf16Safe(message, 240),
+            recoveryFailureKind: 'context_resume_failed',
+            recoveryFailureMessage: truncateUtf16Safe(message, 2048),
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(nativeAgentContexts.sessionId, sessionId),
+              eq(nativeAgentContexts.agentId, agentId),
+            ),
+          )
+          .run()
+      }
     }
     transaction.update(sessions).set({ updatedAt: now }).where(eq(sessions.id, sessionId)).run()
   })
@@ -1710,12 +2038,36 @@ function undispatchedRoutedHistoryBoundary(
   return dispatched ? undefined : message.sequence - 1
 }
 
-export function rebuildOperations(repo: ConversationRepositoryHost, sessionId: string) {
-  return (['codex', 'claude', 'agy'] as const).flatMap((agentId) => {
-    const operation = lastNativeRebuild(repo, sessionId, agentId)
-    return operation &&
+export function rebuildOperations(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+): PendingNativeRebuild[] {
+  const rows = repo.database
+    .select({
+      roleId: nativeRebuildOperations.roleId,
+      agentId: nativeRebuildOperations.agentId,
+    })
+    .from(nativeRebuildOperations)
+    .where(eq(nativeRebuildOperations.sessionId, sessionId))
+    .orderBy(
+      sql`CASE WHEN ${nativeRebuildOperations.roleId} = ${LEAD_ROLE_ID} THEN 0 ELSE 1 END`,
+      desc(nativeRebuildOperations.createdAt),
+      desc(nativeRebuildOperations.id),
+    )
+    .all()
+  const seenRoles = new Set<string>()
+  const result: PendingNativeRebuild[] = []
+  for (const row of rows) {
+    if (seenRoles.has(row.roleId)) continue
+    seenRoles.add(row.roleId)
+    const operation = lastNativeRebuild(repo, sessionId, row.agentId, row.roleId)
+    if (
+      operation &&
       ['preparing', 'creating', 'seeding', 'unconfirmed', 'failed'].includes(operation.stage)
-      ? [{ agentId, operation }]
-      : []
-  })
+    ) {
+      result.push({ agentId: row.agentId, roleId: row.roleId, operation })
+      if (result.length >= MAX_NATIVE_CONTEXT_PATCH_ITEMS) break
+    }
+  }
+  return result
 }

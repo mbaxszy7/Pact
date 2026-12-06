@@ -11,19 +11,20 @@ import {
   COLLABORATION_BYTES,
   collaborationActionPrompt,
   collaborationTaskSchema,
+  DEFAULT_COLLABORATION_LIMITS,
+  defaultBuiltInAdvisorRole,
   deriveCollaborationDecision,
   parseCollaborationReviewInput,
   TARGETED_REPAIR_DOC_BYTES,
   targetedReviewRepairDocumentSchema,
   type CollaborationReviewObservation,
   type CollaborationTask,
-  type FrozenExecutionEnvelope,
+  type DefaultSessionSettings,
 } from '@pact/contracts'
 
 import { appendAgentEvent } from './agent-event-journal.js'
 import { RunOperationConflictError } from './conversation-errors.js'
 import { NON_GIT_RECORDING_UNAVAILABLE_REASON } from './conversation-repository/collaboration-stage-queries.js'
-import { configureDecisionFixtureCredential } from './decision-fixture.test-support.js'
 import { PactDatabase } from './pact-database.js'
 import {
   agentEventJournal,
@@ -47,18 +48,10 @@ afterEach(async () => {
   await Promise.all(directories.splice(0).map((path) => rm(path, { recursive: true, force: true })))
 })
 
-const settings = {
-  primaryAgentId: 'codex',
-  secondaryAgentId: 'claude',
-  agents: {
-    codex: { model: null, effort: null },
-    claude: { model: null, effort: null },
-    agy: { model: null, effort: null },
-  },
-  maxDiscussionRounds: 6,
-  maxReviewCycles: 3,
-  maxRepairAttempts: 3,
-} as const
+const settings: DefaultSessionSettings = {
+  lead: { agentId: 'codex', model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude')],
+}
 
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex')
 
@@ -235,9 +228,9 @@ async function createReviewFixture(
     completeTurn(planBegin.run.id, { plan: '# Plan v1\n\nStep 1: ship safely.' })
     const task = repo.collaboration(sessionId)!
     const nextReviewTask: CollaborationTask = advanceAutomaticCollaboration(task, {
-      maxDiscussionRounds: settings.maxDiscussionRounds,
-      maxReviewCycles: settings.maxReviewCycles,
-      maxRepairAttempts: settings.maxRepairAttempts,
+      maxDiscussionRounds: DEFAULT_COLLABORATION_LIMITS.maxDiscussionRounds,
+      maxReviewCycles: DEFAULT_COLLABORATION_LIMITS.maxReviewCycles,
+      maxRepairAttempts: DEFAULT_COLLABORATION_LIMITS.maxRepairAttempts,
     })
     const drafts = repo.readPage({ scope: 'drafts', sessionId })
     if (drafts.scope !== 'drafts') throw new Error('expected drafts')
@@ -360,9 +353,9 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
         clientMessageId: randomUUID(),
       },
       {
-        maxDiscussionRounds: settings.maxDiscussionRounds,
-        maxReviewCycles: settings.maxReviewCycles,
-        maxRepairAttempts: settings.maxRepairAttempts,
+        maxDiscussionRounds: DEFAULT_COLLABORATION_LIMITS.maxDiscussionRounds,
+        maxReviewCycles: DEFAULT_COLLABORATION_LIMITS.maxReviewCycles,
+        maxRepairAttempts: DEFAULT_COLLABORATION_LIMITS.maxRepairAttempts,
       },
     )
     expect(Buffer.byteLength(preparedFix.receipt.basisJson, 'utf8')).toBeLessThanOrEqual(4096)
@@ -590,9 +583,9 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
 
     const taskAfterReview = repo.collaboration(sessionId)!
     const nextPlanTask = advanceAutomaticCollaboration(taskAfterReview, {
-      maxDiscussionRounds: settings.maxDiscussionRounds,
-      maxReviewCycles: settings.maxReviewCycles,
-      maxRepairAttempts: settings.maxRepairAttempts,
+      maxDiscussionRounds: DEFAULT_COLLABORATION_LIMITS.maxDiscussionRounds,
+      maxReviewCycles: DEFAULT_COLLABORATION_LIMITS.maxReviewCycles,
+      maxRepairAttempts: DEFAULT_COLLABORATION_LIMITS.maxRepairAttempts,
     })
     const draftsBeforePlan2 = repo.readPage({ scope: 'drafts', sessionId })
     if (draftsBeforePlan2.scope !== 'drafts') throw new Error('expected drafts')
@@ -742,9 +735,9 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
         clientMessageId: fixClientMsgId,
       },
       {
-        maxDiscussionRounds: settings.maxDiscussionRounds,
-        maxReviewCycles: settings.maxReviewCycles,
-        maxRepairAttempts: settings.maxRepairAttempts,
+        maxDiscussionRounds: DEFAULT_COLLABORATION_LIMITS.maxDiscussionRounds,
+        maxReviewCycles: DEFAULT_COLLABORATION_LIMITS.maxReviewCycles,
+        maxRepairAttempts: DEFAULT_COLLABORATION_LIMITS.maxRepairAttempts,
       },
     )
     const drafts1 = fixFixture.repo.readPage({ scope: 'drafts', sessionId: fixFixture.sessionId })
@@ -1295,9 +1288,9 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
     planFixture.completeTurn(planFixture.reviewRunId, { review: planReviewObs.data })
     const taskAfterPlanReview = planFixture.repo.collaboration(planFixture.sessionId)!
     const nextPlanTurnTask = advanceAutomaticCollaboration(taskAfterPlanReview, {
-      maxDiscussionRounds: settings.maxDiscussionRounds,
-      maxReviewCycles: settings.maxReviewCycles,
-      maxRepairAttempts: settings.maxRepairAttempts,
+      maxDiscussionRounds: DEFAULT_COLLABORATION_LIMITS.maxDiscussionRounds,
+      maxReviewCycles: DEFAULT_COLLABORATION_LIMITS.maxReviewCycles,
+      maxRepairAttempts: DEFAULT_COLLABORATION_LIMITS.maxRepairAttempts,
     })
     const planDrafts = planFixture.repo.readPage({
       scope: 'drafts',
@@ -1364,9 +1357,9 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
         clientMessageId: retryMsgId,
       },
       {
-        maxDiscussionRounds: settings.maxDiscussionRounds,
-        maxReviewCycles: settings.maxReviewCycles,
-        maxRepairAttempts: settings.maxRepairAttempts,
+        maxDiscussionRounds: DEFAULT_COLLABORATION_LIMITS.maxDiscussionRounds,
+        maxReviewCycles: DEFAULT_COLLABORATION_LIMITS.maxReviewCycles,
+        maxRepairAttempts: DEFAULT_COLLABORATION_LIMITS.maxRepairAttempts,
       },
     )
     const retryDrafts = restoreRetryFixture.repo.readPage({
@@ -1685,7 +1678,7 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
           clientMessageId: randomUUID(),
           selectedFindingIds: ['f1'],
         },
-        settings,
+        DEFAULT_COLLABORATION_LIMITS,
       ),
     ).toThrow('no structured findings')
 
@@ -1700,7 +1693,7 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
         clientMessageId: allNonce,
         selectedFindingIds: allIds,
       },
-      settings,
+      DEFAULT_COLLABORATION_LIMITS,
     )
     expect(allPrepared.receipt.selectedFindingIdsJson).toBeNull()
     expect(allPrepared.selectedFindingIds).toBeUndefined()
@@ -1719,7 +1712,7 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
         clientMessageId: nonce,
         selectedFindingIds: twentyThreeOutOfOrder,
       },
-      settings,
+      DEFAULT_COLLABORATION_LIMITS,
     )
     expect(Buffer.byteLength(prepared.receipt.basisJson, 'utf8')).toBeLessThanOrEqual(4 * 1024)
     expect(prepared.receipt.basisJson).not.toContain('selectedFindingIds')
@@ -1738,7 +1731,7 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
         clientMessageId: nonce,
         selectedFindingIds: twentyThreeOutOfOrder,
       },
-      settings,
+      DEFAULT_COLLABORATION_LIMITS,
     )
     expect(replayed.receipt.id).toBe(prepared.receipt.id)
     expect(replayed.selectedFindingIds).toEqual(prepared.selectedFindingIds)
@@ -1754,7 +1747,7 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
           clientMessageId: nonce,
           selectedFindingIds: ['f1', 'f2'],
         },
-        settings,
+        DEFAULT_COLLABORATION_LIMITS,
       ),
     ).toThrow('different request')
 
@@ -1779,7 +1772,6 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
       collaboration: prepared.next!,
       expectedCollaborationRevision: reviewedTask.revision,
       collaborationActionReceiptId: prepared.receipt.id,
-      schedulingHandoff: prepared.handoff,
     })
     const fixAuth = repo.collaborationTurnAuthorization(startedFix.run.id)!
     expect(fixAuth.selectedFindingIds).toEqual(Array.from({ length: 23 }, (_, i) => `f${i + 1}`))
@@ -1832,7 +1824,7 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
         action: 'retry',
         clientMessageId: retryNonce1,
       },
-      settings,
+      DEFAULT_COLLABORATION_LIMITS,
     )
     expect(preparedRetry1.receipt.selectedFindingIdsJson).toBe(
       prepared.receipt.selectedFindingIdsJson,
@@ -1855,7 +1847,6 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
       collaboration: preparedRetry1.next!,
       expectedCollaborationRevision: failedTask.revision,
       collaborationActionReceiptId: preparedRetry1.receipt.id,
-      schedulingHandoff: preparedRetry1.handoff,
     })
     const retryAuth1 = repo.collaborationTurnAuthorization(startedRetry1.run.id)!
     expect(retryAuth1.selectedFindingIds).toEqual(fixAuth.selectedFindingIds)
@@ -1877,7 +1868,7 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
         action: 'retry',
         clientMessageId: retryNonce2,
       },
-      settings,
+      DEFAULT_COLLABORATION_LIMITS,
     )
     const retryDrafts2 = repo.readPage({ scope: 'drafts', sessionId })
     if (retryDrafts2.scope !== 'drafts') throw new Error('expected retry 2 drafts')
@@ -1896,7 +1887,6 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
       collaboration: preparedRetry2.next!,
       expectedCollaborationRevision: failedAgainTask.revision,
       collaborationActionReceiptId: preparedRetry2.receipt.id,
-      schedulingHandoff: preparedRetry2.handoff,
     })
     const retryAuth = repo.collaborationTurnAuthorization(startedRetry.run.id)!
     expect(retryAuth.selectedFindingIds).toEqual(fixAuth.selectedFindingIds)
@@ -2022,7 +2012,7 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
           clientMessageId: randomUUID(),
           selectedFindingIds: ['f1'],
         },
-        settings,
+        DEFAULT_COLLABORATION_LIMITS,
       ),
     ).toThrow(/open collaboration/)
 
@@ -2062,7 +2052,7 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
         clientMessageId: fixNonce,
         selectedFindingIds: ['f1'],
       },
-      settings,
+      DEFAULT_COLLABORATION_LIMITS,
     )
     const drafts = corrupted.repo.readPage({ scope: 'drafts', sessionId: corrupted.sessionId })
     if (drafts.scope !== 'drafts') throw new Error('expected drafts')
@@ -2081,7 +2071,6 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
       collaboration: preparedFix.next!,
       expectedCollaborationRevision: reviewed.revision,
       collaborationActionReceiptId: preparedFix.receipt.id,
-      schedulingHandoff: preparedFix.handoff,
     })
     corrupted.completeTurn(startedFix.run.id, { outcome: 'interrupted' })
 
@@ -2104,20 +2093,14 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
           action: 'retry',
           clientMessageId: randomUUID(),
         },
-        settings,
+        DEFAULT_COLLABORATION_LIMITS,
       ),
     ).toThrow(/incomplete/)
   })
 
-  it('rebinds >16 KiB <=32 KiB targetedRepairRef across confirmed-unsent replacement execution and Fork', async () => {
+  it('preserves >16 KiB <=32 KiB targetedRepairRef across Fork', async () => {
     const { db, repo, sessionId, reviewRunId, completeTurn } =
       await createReviewFixture('code_review')
-    configureDecisionFixtureCredential(repo)
-    repo.saveSchedulingSettings({
-      enabled: true,
-      expectedRevision: repo.schedulingSettings().revision,
-    })
-    repo.beginSchedulingRecoveryEpoch(randomUUID())
     const parsed = parseCollaborationReviewInput({
       verdict: 'changes_requested',
       findings: Array.from({ length: 24 }, (_, i) => ({
@@ -2142,7 +2125,7 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
         clientMessageId: fixNonce,
         selectedFindingIds: Array.from({ length: 23 }, (_, i) => `f${i + 1}`),
       },
-      settings,
+      DEFAULT_COLLABORATION_LIMITS,
     )
     const drafts = repo.readPage({ scope: 'drafts', sessionId })
     if (drafts.scope !== 'drafts') throw new Error('expected drafts')
@@ -2162,98 +2145,13 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
       collaboration: prepared.next!,
       expectedCollaborationRevision: reviewed.revision,
       collaborationActionReceiptId: prepared.receipt.id,
-      schedulingHandoff: prepared.handoff,
     })
     const originalRun = startedFix.run
     const originalAuth = repo.collaborationTurnAuthorization(originalRun.id)!
     const originalRef = originalAuth.targetedRepairRef!
     expect(originalRef.bytes).toBeGreaterThan(16 * 1024)
     expect(originalRef.bytes).toBeLessThanOrEqual(TARGETED_REPAIR_DOC_BYTES)
-
-    const nativeGeneration = randomUUID()
-    const executorId = randomUUID()
-    const nativeSessionId = `fixture-${originalRun.agentId}`
-    repo.recordExecutor(originalRun.id, executorId)
-    repo.applyEvent(sessionId, originalRun.id, {
-      type: 'session.started',
-      agentId: originalRun.agentId,
-      nativeSessionId,
-    })
-    repo.setContinuation(sessionId, originalRun.agentId, 'ready')
-    const inputBatchRef = repo.inputBatchForRun(originalRun.id)!
-    const envelope: FrozenExecutionEnvelope = {
-      version: 'pact-agent-prompt-v1',
-      sessionId,
-      message: { id: originalRun.userMessageId, content: promptText },
-      comments: [],
-      collaboration: repo.collaborationPromptState(repo.collaboration(sessionId)!),
-      collaborationAuthorization: originalAuth,
-      inputBatchRef,
-    }
-    const stream = (async function* () {
-      yield new TextEncoder().encode(JSON.stringify(envelope))
-    })()
-    expect(
-      await repo.captureExecutionInput({
-        runId: originalRun.id,
-        nativeGeneration,
-        requested: {
-          provider: originalRun.agentId,
-          model: originalRun.model ?? null,
-          effort: originalRun.effort ?? null,
-          permissionMode: originalRun.permissionMode ?? 'native',
-          speed: 'standard',
-        },
-        source: stream,
-        signal: new AbortController().signal,
-      }),
-    ).toBeDefined()
-    repo.recordEffectiveExecutionSettings(
-      originalRun.id,
-      nativeGeneration,
-      {
-        version: 1,
-        provider: originalRun.agentId,
-        provenance:
-          originalRun.agentId === 'claude'
-            ? 'claude_applied_settings'
-            : 'codex_thread_configuration',
-        model: 'resolved-original-model',
-        effort: { known: true, value: null },
-        permissionMode: originalRun.permissionMode ?? 'native',
-        speed: 'standard',
-        configurationSha256: 'a'.repeat(64),
-      },
-      { executorId, nativeSessionId },
-    )
-    repo.recordDispatch(originalRun.id, 'rejected', nativeSessionId, executorId)
-    repo.recordConfirmedUnsent(
-      originalRun.id,
-      nativeGeneration,
-      originalRun.agentId === 'claude'
-        ? { kind: 'claude_root_not_yielded' }
-        : { kind: 'codex_root_frame_not_written', requestId: 11 },
-      { executorId, nativeSessionId },
-    )
-    repo.failRun(originalRun.id, 'transient_transport', 'Confirmed unsent targeted fix.')
-    repo.finishCollaboration(originalRun.id, false, 'Confirmed unsent targeted fix.')
-    repo.armSchedulingRecoveryFaults(sessionId)
-    const fault = repo
-      .takeSchedulingRecoveryFaults()
-      .find((row) => row.fault.runId === originalRun.id)!
-    const replacement = repo.beginConfirmedUnsentReexecution({
-      operationId: randomUUID(),
-      faultId: fault.fault.id,
-      handoff: repo.recoveryHandoff({ kind: 'run', id: originalRun.id }),
-    }).run
-
-    const replacementAuth = repo.collaborationTurnAuthorization(replacement.id)!
-    const replacementRef = replacementAuth.targetedRepairRef!
-    expect(replacementRef.id).not.toBe(originalRef.id)
-    expect(replacementRef.sha256).toBe(originalRef.sha256)
-    expect(replacementRef.bytes).toBe(originalRef.bytes)
-    expect(replacementRef.chars).toBe(originalRef.chars)
-    expect(repo.sourceDocumentAuthorized(replacement.id, replacementRef)).toBe(true)
+    expect(repo.sourceDocumentAuthorized(originalRun.id, originalRef)).toBe(true)
 
     const readAllPages = (
       targetSessionId: string,
@@ -2278,22 +2176,22 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
         offset = p.nextOffset
       }
     }
-    const replacementRead = readAllPages(sessionId, replacementRef)
-    expect(replacementRead.pages).toBeGreaterThanOrEqual(2)
-    expect(sha256(replacementRead.text)).toBe(originalRef.sha256)
+    const originalRead = readAllPages(sessionId, originalRef)
+    expect(originalRead.pages).toBeGreaterThanOrEqual(2)
+    expect(sha256(originalRead.text)).toBe(originalRef.sha256)
 
-    completeTurn(replacement.id, { answer: 'Completed targeted repair on replacement run.' })
+    completeTurn(originalRun.id, { answer: 'Completed targeted repair.' })
 
-    // Fork at the completed replacement run and verify remapped reviewRunId & removed userAuthority.
+    // Fork at the completed repair run and verify remapped reviewRunId & removed userAuthority.
     const msgPage = repo.readPage({ scope: 'messages', sessionId })
     if (msgPage.scope !== 'messages') throw new Error('expected messages')
-    const replacementMsg = msgPage.messages
+    const repairMsg = msgPage.messages
       .toReversed()
-      .find((entry) => entry.kind === 'complete' && entry.message.runId === replacement.id)!
+      .find((entry) => entry.kind === 'complete' && entry.message.runId === originalRun.id)!
     const srcSession = db.sessionRepository.find(sessionId)!
     const sel = repo.selectForkSource(
       sessionId,
-      replacementMsg.message.id,
+      repairMsg.message.id,
       srcSession.settings,
       srcSession.settingsRevision,
     )
@@ -2306,19 +2204,19 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
           nativeCutId: `turn-${reviewRunId}`,
           nativeTurnId: `turn-${reviewRunId}`,
           bindingGeneration: 1,
-          throughSequence: replacementMsg.message.sequence,
-          deliveryCursor: Math.max(0, replacementMsg.message.sequence - 1),
+          throughSequence: repairMsg.message.sequence,
+          deliveryCursor: Math.max(0, repairMsg.message.sequence - 1),
           prefixHash: sha256('claude-unsent-fork'),
           prefixRecords: 2,
           prefixBytes: 100,
         },
         codex: {
           nativeSessionId: 'fixture-codex',
-          nativeCutId: `turn-${replacement.id}`,
-          nativeTurnId: `turn-${replacement.id}`,
+          nativeCutId: `turn-${originalRun.id}`,
+          nativeTurnId: `turn-${originalRun.id}`,
           bindingGeneration: 1,
-          throughSequence: replacementMsg.message.sequence,
-          deliveryCursor: Math.max(0, replacementMsg.message.sequence - 1),
+          throughSequence: repairMsg.message.sequence,
+          deliveryCursor: Math.max(0, repairMsg.message.sequence - 1),
           prefixHash: sha256('codex-unsent-fork'),
           prefixRecords: 2,
           prefixBytes: 100,
@@ -2327,9 +2225,9 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
       [],
     )
     const forkedRuns = repo.read(forked.sessionId).runs
-    const forkedReplacement = forkedRuns.find((r) => r.forkSourceRunId === replacement.id)!
+    const forkedRepair = forkedRuns.find((r) => r.forkSourceRunId === originalRun.id)!
     const forkedReview = forkedRuns.find((r) => r.forkSourceRunId === reviewRunId)!
-    const forkedAuth = repo.collaborationTurnAuthorization(forkedReplacement.id)!
+    const forkedAuth = repo.collaborationTurnAuthorization(forkedRepair.id)!
     expect(forkedAuth.userAuthority).toBeUndefined()
     expect(forkedAuth.targetedRepairRef).toBeDefined()
     const forkedRead = readAllPages(forked.sessionId, forkedAuth.targetedRepairRef!)
@@ -2369,7 +2267,7 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
         clientMessageId: fixNonce,
         selectedFindingIds: allVisibleIds,
       },
-      settings,
+      DEFAULT_COLLABORATION_LIMITS,
     )
     expect(prepared.receipt.selectedFindingIdsJson).toBe(JSON.stringify(allVisibleIds))
     expect(prepared.selectedFindingIds).toEqual(allVisibleIds)
@@ -2394,7 +2292,6 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
       collaboration: prepared.next!,
       expectedCollaborationRevision: reviewed.revision,
       collaborationActionReceiptId: prepared.receipt.id,
-      schedulingHandoff: prepared.handoff,
     })
     const fixAuth = repo.collaborationTurnAuthorization(startedFix.run.id)!
     expect(fixAuth.selectedFindingIds).toEqual(allVisibleIds)
@@ -2420,7 +2317,7 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
           action: 'retry',
           clientMessageId: retryNonce,
         },
-        settings,
+        DEFAULT_COLLABORATION_LIMITS,
       )
       expect(preparedRetry.selectedFindingIds).toEqual(allVisibleIds)
       const retryDrafts = repo.readPage({ scope: 'drafts', sessionId })
@@ -2440,7 +2337,6 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
         collaboration: preparedRetry.next!,
         expectedCollaborationRevision: currentTask.revision,
         collaborationActionReceiptId: preparedRetry.receipt.id,
-        schedulingHandoff: preparedRetry.handoff,
       })
       const retryAuth = repo.collaborationTurnAuthorization(startedRetry.run.id)!
       expect(retryAuth.selectedFindingIds).toEqual(allVisibleIds)
@@ -2533,7 +2429,7 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
           clientMessageId: nonce,
           selectedFindingIds: ['f1'],
         },
-        settings,
+        DEFAULT_COLLABORATION_LIMITS,
       )
       const drafts = fx.repo.readPage({ scope: 'drafts', sessionId: fx.sessionId })
       if (drafts.scope !== 'drafts') throw new Error('expected drafts')
@@ -2552,7 +2448,6 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
         collaboration: prepared.next!,
         expectedCollaborationRevision: reviewed.revision,
         collaborationActionReceiptId: prepared.receipt.id,
-        schedulingHandoff: prepared.handoff,
       })
       fx.completeTurn(started.run.id, { outcome: 'interrupted' })
       return { ...fx, receiptId: prepared.receipt.id, failedRunId: started.run.id }
@@ -2575,7 +2470,7 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
           action: 'retry',
           clientMessageId: randomUUID(),
         },
-        settings,
+        DEFAULT_COLLABORATION_LIMITS,
       ),
     ).toThrow(/receipt is missing/)
     expect(countSessionRows(missingReceipt.db, missingReceipt.sessionId)).toEqual(beforeMissing)
@@ -2598,7 +2493,7 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
           action: 'retry',
           clientMessageId: randomUUID(),
         },
-        settings,
+        DEFAULT_COLLABORATION_LIMITS,
       ),
     ).toThrow(/receipt is missing or does not match/)
     expect(countSessionRows(nulledReceipt.db, nulledReceipt.sessionId)).toEqual(beforeNulled)
@@ -2621,7 +2516,7 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
           action: 'retry',
           clientMessageId: randomUUID(),
         },
-        settings,
+        DEFAULT_COLLABORATION_LIMITS,
       ),
     ).toThrow(/does not match/)
     expect(countSessionRows(mismatchedReceipt.db, mismatchedReceipt.sessionId)).toEqual(
@@ -2642,7 +2537,7 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
         clientMessageId: nonce,
         selectedFindingIds: ['f1'],
       },
-      settings,
+      DEFAULT_COLLABORATION_LIMITS,
     )
     lostBeforeBind.db.drizzle
       .update(collaborationActionReceipts)
@@ -2671,7 +2566,6 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
         collaboration: prepared.next!,
         expectedCollaborationRevision: reviewedTask.revision,
         collaborationActionReceiptId: prepared.receipt.id,
-        schedulingHandoff: prepared.handoff,
       }),
     ).toThrow(/recorded authorization/)
     expect(countSessionRows(lostBeforeBind.db, lostBeforeBind.sessionId)).toEqual(beforeBind)
@@ -2697,7 +2591,6 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
         collaboration: prepared.next!,
         expectedCollaborationRevision: reviewedTask.revision,
         collaborationActionReceiptId: prepared.receipt.id,
-        schedulingHandoff: prepared.handoff,
       }),
     ).toThrow(/original concrete user receipt/)
     expect(countSessionRows(lostBeforeBind.db, lostBeforeBind.sessionId)).toEqual(beforeBind)
@@ -2763,7 +2656,7 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
         clientMessageId: fixNonce,
         selectedFindingIds: ['f1'],
       },
-      settings,
+      DEFAULT_COLLABORATION_LIMITS,
     )
     const fixDrafts = repo.readPage({ scope: 'drafts', sessionId })
     if (fixDrafts.scope !== 'drafts') throw new Error('expected drafts')
@@ -2782,7 +2675,6 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
       collaboration: preparedFix.next!,
       expectedCollaborationRevision: afterQa.revision,
       collaborationActionReceiptId: preparedFix.receipt.id,
-      schedulingHandoff: preparedFix.handoff,
     })
     expect(repo.collaborationTurnAuthorization(startedFix.run.id)?.repairReviewRunId).toBe(
       reviewRunId,
@@ -2850,7 +2742,7 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
         action: 'retry',
         clientMessageId: retryQaNonce,
       },
-      settings,
+      DEFAULT_COLLABORATION_LIMITS,
     )
     const retryQaDrafts = repo.readPage({ scope: 'drafts', sessionId })
     if (retryQaDrafts.scope !== 'drafts') throw new Error('expected drafts')
@@ -2869,7 +2761,6 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
       collaboration: preparedQaRetry.next!,
       expectedCollaborationRevision: failedQaTask.revision,
       collaborationActionReceiptId: preparedQaRetry.receipt.id,
-      schedulingHandoff: preparedQaRetry.handoff,
     })
     expect(
       repo.collaborationTurnAuthorization(startedQaRetry.run.id)?.repairReviewRunId,
@@ -2905,7 +2796,7 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
         clientMessageId: subNonce,
         selectedFindingIds: ['f1'],
       },
-      settings,
+      DEFAULT_COLLABORATION_LIMITS,
     )
     const subDrafts = forkFx.repo.readPage({ scope: 'drafts', sessionId: forkFx.sessionId })
     if (subDrafts.scope !== 'drafts') throw new Error('expected drafts')
@@ -2924,7 +2815,6 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
       collaboration: prepSub.next!,
       expectedCollaborationRevision: reviewedForFork.revision,
       collaborationActionReceiptId: prepSub.receipt.id,
-      schedulingHandoff: prepSub.handoff,
     })
     forkFx.completeTurn(startedSub.run.id, { outcome: 'interrupted' })
 
@@ -2968,7 +2858,7 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
         action: 'fix',
         clientMessageId: allNonce,
       },
-      settings,
+      DEFAULT_COLLABORATION_LIMITS,
     )
     const allDrafts = forkFx.repo.readPage({ scope: 'drafts', sessionId: forkFx.sessionId })
     if (allDrafts.scope !== 'drafts') throw new Error('expected drafts')
@@ -2987,7 +2877,6 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
       collaboration: prepAll.next!,
       expectedCollaborationRevision: waitingForAll.revision,
       collaborationActionReceiptId: prepAll.receipt.id,
-      schedulingHandoff: prepAll.handoff,
     })
     forkFx.completeTurn(startedAll.run.id, { answer: 'Fixed all findings cleanly.' })
 
@@ -3125,7 +3014,7 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
           expectedCommentsRevision: drafts.commentsRevision - 1,
           freezeDrafts: true,
         },
-        settings,
+        DEFAULT_COLLABORATION_LIMITS,
       ),
     ).toThrow(RunOperationConflictError)
 

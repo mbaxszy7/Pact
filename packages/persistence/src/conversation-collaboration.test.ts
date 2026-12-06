@@ -9,7 +9,6 @@ import {
   advanceAutomaticCollaboration,
   advanceCollaboration,
   COLLABORATION_PLAN_SYNC_FAILURE_NOTICE,
-  collaborationActor,
   collaborationActionBasisSchema,
   collaborationAvailableActions,
   collaborationDocumentSchema,
@@ -17,24 +16,19 @@ import {
   CONVERSATION_PATCH_TEXT_BYTES,
   conversationPatchSchema,
   collaborationTaskSchema,
-  decisionInputSchema,
+  DEFAULT_COLLABORATION_LIMITS,
+  defaultBuiltInAdvisorRole,
   deriveCollaborationDecision,
   isCollaborationOpenMode,
   type CollaborationDocument,
   type ConversationSendInput,
   type CollaborationTask,
-  type SchedulingHandoff,
 } from '@pact/contracts'
 
 import type { HandoffSourceRef } from './conversation-repository.js'
 
 import { appendAgentEvent } from './agent-event-journal.js'
 import { NON_GIT_RECORDING_UNAVAILABLE_REASON } from './conversation-repository/collaboration-stage-queries.js'
-import {
-  configureDecisionFixtureCredential,
-  decisionHttpOwnerFixture,
-  seedHistoricalDecisionEvaluation,
-} from './decision-fixture.test-support.js'
 import { PactDatabase } from './pact-database.js'
 import {
   agentRuns,
@@ -45,10 +39,6 @@ import {
   conversationImageAssets,
   conversationInputBatchMembers,
   conversationRunSourceRefs,
-  schedulingHandoffs,
-  schedulingEvaluations,
-  schedulingRuntimeOwners,
-  schedulingBudgetReservations,
   workflowTurns,
   collaborationActionReceipts,
   agentEventJournal,
@@ -60,55 +50,13 @@ afterEach(async () => {
   databases.splice(0).forEach((db) => db.close())
   await Promise.all(directories.splice(0).map((path) => rm(path, { recursive: true, force: true })))
 })
-const settings = {
-  primaryAgentId: 'codex',
-  secondaryAgentId: 'claude',
-  agents: {
-    codex: { model: null, effort: null },
-    claude: { model: null, effort: null },
-    agy: { model: null, effort: null },
-  },
-  maxDiscussionRounds: 6,
-
-  maxReviewCycles: 3,
-  maxRepairAttempts: 3,
-} as const
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
 
-function ensureDecisionFixture(f: Awaited<ReturnType<typeof fixture>>) {
-  const current = f.repo.schedulingSettings()
-  if (!current.enabled)
-    f.repo.saveSchedulingSettings({ expectedRevision: current.revision, enabled: true })
-  if (!f.repo.schedulingSettings().credential.configured) configureDecisionFixtureCredential(f.repo)
-}
-
-function evaluationInput(handoff: SchedulingHandoff) {
-  const text = JSON.stringify(handoff)
-  return decisionInputSchema.parse({
-    version: 1,
-    handoff,
-    objective: 'Check the supplied scheduling fact.',
-    candidates: [{ id: 'wait', description: 'Keep the current workflow.' }],
-    sources: [{ id: 'handoff', digest: hash(text), text }],
-  })
-}
-
-function evaluationArgs(f: Awaited<ReturnType<typeof fixture>>, handoff: SchedulingHandoff) {
-  const input = evaluationInput(handoff)
-  return {
-    handoff,
-    configurationFingerprint: f.repo.schedulingConfigurationFingerprint(),
-    inputSha256: hash(JSON.stringify(input)),
-    deadlineAt: Date.now() + 15_000,
-    httpOwner: decisionHttpOwnerFixture(),
-  }
-}
 async function fixture(
   filePath = ':memory:',
   onOpened?: () => void,
   roles: {
     primary: 'codex' | 'claude'
-    split?: boolean
     inputSequence?: number
     nativeSessionId?: string
     maxDiscussionRounds?: number
@@ -138,12 +86,8 @@ async function fixture(
   db.sessionRepository.create(
     { id: sessionId, projectId, title: 'Collaboration', createdAt: now },
     {
-      ...settings,
-      primaryAgentId: roles.primary,
-      secondaryAgentId: roles.primary === 'codex' ? 'claude' : 'codex',
-      ...(roles.maxDiscussionRounds !== undefined
-        ? { maxDiscussionRounds: roles.maxDiscussionRounds }
-        : {}),
+      lead: { agentId: roles.primary, model: null, effort: null },
+      roles: [defaultBuiltInAdvisorRole(roles.primary === 'codex' ? 'claude' : 'codex')],
     },
   )
   const initial = collaborationTaskSchema.parse({
@@ -154,7 +98,6 @@ async function fixture(
     protocol: 'native-workflow-v1',
     owner: roles.primary,
     reviewer: roles.primary === 'codex' ? 'claude' : 'codex',
-    ...(roles.split ? { rolePolicy: 'split-stages-v1' } : {}),
     automation: 'active',
     inputSequence: roles.inputSequence ?? 0,
     handledInputSequence: 0,
@@ -407,512 +350,6 @@ function readDocument(
   return text
 }
 
-function admitHandoff(
-  f: Awaited<ReturnType<typeof fixture>>,
-  task: CollaborationTask,
-  handoff: SchedulingHandoff,
-) {
-  const sessionSettings = f.db.sessionRepository.find(f.sessionId)!.settings
-  const next = advanceAutomaticCollaboration(task, sessionSettings)
-  return f.repo.beginRun({
-    sessionId: f.sessionId,
-    clientMessageId: randomUUID(),
-    content: `@${next.actor} Next stage.`,
-    commentIds: [],
-    expectedCommentsRevision: f.drafts().commentsRevision,
-    settingsRevision: f.db.sessionRepository.find(f.sessionId)!.settingsRevision,
-    agentId: next.actor,
-    model: null,
-    effort: null,
-    collaboration: next,
-    expectedCollaborationRevision: task.revision,
-    preserveDraftComments: true,
-    schedulingHandoff: handoff,
-  })
-}
-
-async function planSupplementOpportunity(f: Awaited<ReturnType<typeof fixture>>) {
-  ensureDecisionFixture(f)
-  const currentSettings = f.db.sessionRepository.find(f.sessionId)!.settings
-  f.db.sessionRepository.saveSettings(f.sessionId, {
-    ...currentSettings,
-    maxDiscussionRounds: 2,
-  })
-  f.finish()
-  for (let index = 0; index < 2; index++) {
-    const review = advance(f)
-    f.finish(review.id, { verdict: 'changes_requested' })
-    const revision = advance(f)
-    f.finish(revision.id, { plan: `Complete Plan revision ${index + 2}.` })
-  }
-}
-
-async function confirmedSupplement(f: Awaited<ReturnType<typeof fixture>>) {
-  ensureDecisionFixture(f)
-  const owner = decisionHttpOwnerFixture(),
-    configurationFingerprint = f.repo.schedulingConfigurationFingerprint()
-  const task = f.repo.collaboration(f.sessionId)!,
-    handoff = f.repo.workflowHandoff(task, task.owner),
-    kind = 'extend_plan_review' as const,
-    candidateId = `propose_${kind}`,
-    deadlineAt = Date.now() + 15_000
-  expect(
-    f.repo.relayWorkflowAlternatives(handoff)?.alternatives.find((e) => e.kind === kind)?.kind,
-  ).toBe(kind)
-  const material = await f.repo.readRelayWorkflowDecisionSources(
-    handoff,
-    [
-      {
-        id: candidateId,
-        description: 'One additional independent read-only Plan review at the discussion limit.',
-      },
-    ],
-    { signal: new AbortController().signal, deadlineAt },
-  )
-  const reserved = f.repo.reserveEvaluation({
-    handoff,
-    configurationFingerprint,
-    deadlineAt,
-    inputSha256: material.inputSha256,
-    httpOwner: owner,
-  })
-  if (reserved.status !== 'reserved') throw Error('Expected the original model evaluation')
-  f.repo.dispatchEvaluation(reserved.evaluation.id, owner)
-  f.repo.settleEvaluation(reserved.evaluation.id, {
-    outcome: 'completed',
-    physicalReleased: true,
-    selectedCandidateId: candidateId,
-    httpOwner: owner,
-    remoteOutcome: 'responded',
-  })
-  const card = f.repo.proposeRelayWorkflowAction({
-    handoff,
-    kind,
-    evaluationId: reserved.evaluation.id,
-    configurationGeneration: f.repo.schedulingConfigurationGeneration(),
-    configurationFingerprint,
-    inputSha256: material.inputSha256,
-    sourceFingerprint: material.sourceFingerprint,
-    deadlineAt,
-    sourceIds: material.sources.map((source) => source.id),
-  })
-  expect(
-    f.db.drizzle
-      .select()
-      .from(collaborationActionReceipts)
-      .where(eq(collaborationActionReceipts.handoffId, handoff.id))
-      .all(),
-  ).toEqual([])
-  const accepted = f.repo.answerRelaySchedulingDecision({
-    reference: { sessionId: f.sessionId, decisionId: card.decisionId, revision: card.revision },
-    clientOperationId: randomUUID(),
-    answer: { kind: 'confirm' },
-  })
-  if (!('receiptId' in accepted) || !accepted.receiptId)
-    throw Error('Expected a concrete user grant')
-  return f.repo.preparedRelayWorkflowAction(accepted.receiptId)
-}
-
-function startConfirmedSupplement(
-  f: Awaited<ReturnType<typeof fixture>>,
-  prepared: ReturnType<Awaited<ReturnType<typeof fixture>>['repo']['preparedRelayWorkflowAction']>,
-) {
-  return f.repo.beginRun({
-    sessionId: f.sessionId,
-    clientMessageId: prepared.receipt.clientNonce,
-    content: 'Perform the exact approved read-only clarification.',
-    commentIds: [],
-    expectedCommentsRevision: f.drafts().commentsRevision,
-    agentId: prepared.next.actor,
-    settingsRevision: f.db.sessionRepository.find(f.sessionId)!.settingsRevision,
-    model: null,
-    effort: null,
-    preserveDraftComments: true,
-    expectedCollaborationRevision: prepared.task.revision,
-    collaboration: prepared.next,
-    schedulingHandoff: prepared.handoff,
-    collaborationActionReceiptId: prepared.receipt.id,
-  }).run
-}
-
-describe('Shared handoff receipts and persistent scheduling budgets', () => {
-  it('arbitrates different manual/default client receipts as one business Run and one original counter', async () => {
-    const f = await fixture()
-    f.finish()
-    const task = f.repo.collaboration(f.sessionId)!,
-      node = f.repo.workflowHandoff(task, task.reviewer)
-    const results = await Promise.all([0, 1, 2, 3].map(async () => admitHandoff(f, task, node)))
-    expect(results.filter((result) => result.created)).toHaveLength(1)
-    expect(new Set(results.map((result) => result.run.id)).size).toBe(1)
-    expect(f.repo.collaboration(f.sessionId)!.discussionRounds).toBe(1)
-    expect(f.db.drizzle.select().from(schedulingHandoffs).all()).toHaveLength(1)
-    expect(f.repo.handoffReceipt(node.id)?.runId).toBe(results[0]!.run.id)
-    f.finish(results[0]!.run.id, { verdict: 'changes_requested' })
-    const next = f.repo.collaboration(f.sessionId)!
-    expect(f.repo.workflowHandoff(next, next.owner).id).not.toBe(node.id)
-  })
-
-  it('keeps node/fact identity through configuration and pause changes, but rejects an old guard', async () => {
-    const f = await fixture()
-    f.finish()
-    const task = f.repo.collaboration(f.sessionId)!,
-      old = f.repo.workflowHandoff(task, task.reviewer)
-    f.db.sessionRepository.saveSettings(f.sessionId, {
-      ...settings,
-      agents: { ...settings.agents, claude: { model: 'explicit-model', effort: 'high' } },
-    })
-    const changed = f.repo.workflowHandoff(task, task.reviewer)
-    expect(changed.id).toBe(old.id)
-    expect(changed.factFingerprint).toBe(old.factFingerprint)
-    expect(changed.freshnessGuard).not.toEqual(old.freshnessGuard)
-    expect(() => admitHandoff(f, task, old)).toThrow('handoff facts changed')
-    f.repo.pauseCollaboration(f.sessionId, 'user')
-    const paused = f.repo.collaboration(f.sessionId)!
-    expect(f.repo.workflowHandoff(paused, paused.reviewer).id).toBe(old.id)
-    f.repo.setCollaborationState({
-      ...paused,
-      revision: paused.revision + 1,
-      automation: 'active',
-      pauseReason: undefined,
-    })
-    const resumed = f.repo.collaboration(f.sessionId)!
-    const result = admitHandoff(f, resumed, f.repo.workflowHandoff(resumed, resumed.reviewer))
-    expect(admitHandoff(f, task, old)).toMatchObject({ created: false, run: { id: result.run.id } })
-  })
-
-  it('gives a new priority input its own business event while retaining the task budget root', async () => {
-    const f = await fixture()
-    f.finish()
-    const task = f.repo.collaboration(f.sessionId)!,
-      previous = f.repo.workflowHandoff(task, task.reviewer)
-    const received = f.receive(),
-      updated = f.repo.collaboration(f.sessionId)!
-    const node = f.repo.workflowHandoff(updated, updated.owner, received.send.clientMessageId)
-    expect(node.id).not.toBe(previous.id)
-    expect(node.budgetSubjectId).toBe(previous.budgetSubjectId)
-    expect(() => admitHandoff(f, task, previous)).toThrow('handoff facts changed')
-    const result = f.materialize()
-    expect(f.repo.handoffReceipt(node.id)?.runId).toBe(result.run.id)
-    expect(f.repo.handoffReceipt(previous.id)).toBeUndefined()
-  })
-
-  it('deduplicates the same evaluation facts across credential changes and retains physical capacity after logical failure', async () => {
-    const f = await fixture()
-    ensureDecisionFixture(f)
-    f.finish()
-    const task = f.repo.collaboration(f.sessionId)!,
-      node = f.repo.workflowHandoff(task, task.reviewer)
-    const args = evaluationArgs(f, node),
-      owner = args.httpOwner
-    const reserved = f.repo.reserveEvaluation(args)
-    if (reserved.status !== 'reserved') throw Error('Expected a reservation')
-    expect(f.repo.dispatchEvaluation(reserved.evaluation.id, owner).created).toBe(true)
-    expect(f.repo.dispatchEvaluation(reserved.evaluation.id, owner).created).toBe(false)
-    f.repo.settleEvaluation(reserved.evaluation.id, {
-      outcome: 'failed',
-      physicalReleased: false,
-      httpOwner: owner,
-      remoteOutcome: 'unknown',
-    })
-    expect(() =>
-      f.repo.settleEvaluation(reserved.evaluation.id, {
-        outcome: 'not_sent',
-        physicalReleased: true,
-        httpOwner: owner,
-        remoteOutcome: 'unknown',
-      }),
-    ).toThrow('cannot be refunded')
-    configureDecisionFixtureCredential(f.repo)
-    expect(
-      f.repo.reserveEvaluation(evaluationArgs(f, f.repo.workflowHandoff(task, task.reviewer)))
-        .status,
-    ).toBe('duplicate')
-    const fault = f.repo.recoveryHandoff({ kind: 'run', id: f.first.run.id })
-    expect(f.repo.reserveEvaluation(evaluationArgs(f, fault)).status).toBe('busy')
-    f.repo.settleEvaluation(reserved.evaluation.id, {
-      outcome: 'failed',
-      physicalReleased: true,
-      usage: { inputTokens: 12, outputTokens: 3 },
-      httpOwner: owner,
-      remoteOutcome: 'unknown',
-    })
-    expect(f.repo.schedulingBudget(node.budgetSubjectId)?.evaluationCalls).toBe(1)
-    expect(f.repo.reserveEvaluation(evaluationArgs(f, fault)).status).toBe('reserved')
-  })
-
-  it('rejects stale/expired invocation and preserves same-fact deduplication after a proven unsent evaluation', async () => {
-    const f = await fixture()
-    ensureDecisionFixture(f)
-    f.finish()
-    const task = f.repo.collaboration(f.sessionId)!,
-      node = f.repo.workflowHandoff(task, task.reviewer)
-    const args = evaluationArgs(f, node)
-    const reserved = f.repo.reserveEvaluation(args)
-    if (reserved.status !== 'reserved') throw Error('Expected a reservation')
-    f.db.drizzle
-      .update(schedulingEvaluations)
-      .set({ deadline: new Date(0).toISOString() })
-      .where(eq(schedulingEvaluations.id, reserved.evaluation.id))
-      .run()
-    f.db.drizzle
-      .update(schedulingRuntimeOwners)
-      .set({ deadline: new Date(0).toISOString() })
-      .where(eq(schedulingRuntimeOwners.id, reserved.evaluation.id))
-      .run()
-    expect(() => f.repo.dispatchEvaluation(reserved.evaluation.id, args.httpOwner)).toThrow(
-      'no longer eligible',
-    )
-    f.repo.settleEvaluation(reserved.evaluation.id, {
-      outcome: 'not_sent',
-      physicalReleased: true,
-      httpOwner: args.httpOwner,
-      remoteOutcome: 'not_sent',
-    })
-    expect(f.repo.reserveEvaluation(evaluationArgs(f, node)).status).toBe('duplicate')
-    expect(f.repo.schedulingBudget(node.budgetSubjectId)?.evaluationCalls ?? 0).toBe(0)
-  })
-
-  it('records more than twelve actual evaluations on one task without a cumulative evaluation cap', async () => {
-    const f = await fixture()
-    ensureDecisionFixture(f)
-    f.finish()
-    for (let index = 0; index < 16; index++) {
-      const task = f.repo.collaboration(f.sessionId)!,
-        node = f.repo.workflowHandoff(task, task.reviewer)
-      const args = evaluationArgs(f, node)
-      const result = f.repo.reserveEvaluation(args)
-      if (result.status !== 'reserved')
-        throw Error(`Expected reservation ${index}: ${result.status}`)
-      f.repo.dispatchEvaluation(result.evaluation.id, args.httpOwner)
-      f.repo.settleEvaluation(result.evaluation.id, {
-        outcome: 'completed',
-        physicalReleased: true,
-        httpOwner: args.httpOwner,
-        remoteOutcome: 'responded',
-      })
-      if (index < 15) {
-        f.receive(f.input(`New decision ${index}`))
-        const reply = f.materialize()
-        f.finish(reply.run.id, {
-          plan: `Complete revised plan ${index}`,
-        })
-      }
-    }
-    expect(f.repo.schedulingBudget(`task:${f.initial.id}`)?.evaluationCalls).toBe(16)
-  })
-
-  it('atomically retains task-wide extra Turn budgets across new Runs, revisions and restart', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'pact-scheduling-restart-'))
-    directories.push(directory)
-    const filePath = join(directory, 'pact.sqlite'),
-      f = await fixture(filePath)
-    await planSupplementOpportunity(f)
-    const prepared = await confirmedSupplement(f),
-      node = prepared.handoff
-    const supplement = startConfirmedSupplement(f, prepared),
-      reservations = f.db.drizzle.select().from(schedulingBudgetReservations).all()
-    expect(reservations).toHaveLength(1)
-    const extra = reservations[0]!
-    expect(extra).toMatchObject({
-      handoffId: node.id,
-      budget: 'extra_plan_turn',
-      state: 'reserved',
-      authorizationId: prepared.receipt.id,
-    })
-    expect(startConfirmedSupplement(f, prepared).id).toBe(supplement.id)
-    expect(f.db.drizzle.select().from(schedulingBudgetReservations).all()).toHaveLength(1)
-    f.repo.settleSchedulingBudget(extra.id, 'possibly_sent')
-    expect(() => f.repo.settleSchedulingBudget(extra.id, 'not_sent')).toThrow('cannot be refunded')
-    f.finish(supplement.id, { verdict: 'accepted' })
-    expect(f.repo.schedulingBudget(node.budgetSubjectId)?.extraPlanTurns).toBe(1)
-
-    // A new input and its real reply advance the revision, while the task root keeps its allowance.
-    f.receive(f.input('Preserve the clarified Plan while documenting the latest acceptance.'))
-    const reply = f.materialize()
-    f.finish(reply.run.id, { plan: 'Current complete Plan after the new priority input.' })
-    expect(f.repo.collaboration(f.sessionId)?.automation).toBe('active')
-    const after = f.repo.collaboration(f.sessionId)!,
-      nextNode = f.repo.workflowHandoff(after, after.owner)
-    expect(nextNode.id).not.toBe(node.id)
-    expect(nextNode.budgetSubjectId).toBe(node.budgetSubjectId)
-    expect(() =>
-      f.repo.reserveSchedulingBudget({
-        handoff: nextNode,
-        budget: 'extra_plan_turn',
-        authorizationId: randomUUID(),
-      }),
-    ).toThrow('no current, concrete single-use user grant')
-    expect(f.repo.schedulingBudget(node.budgetSubjectId)?.extraPlanTurns).toBe(1)
-    f.db.sessionRepository.saveSettings(f.sessionId, {
-      ...f.db.sessionRepository.find(f.sessionId)!.settings,
-      maxDiscussionRounds: 6,
-    })
-    const acceptedReview = advance(f)
-    f.finish(acceptedReview.id, { verdict: 'accepted' })
-    const implementation = advance(f, 'execute')
-    recordCodeChange(f, implementation.id, 'src/budget-impl.ts')
-    f.finish(implementation.id, { answer: 'Implementation completed within the accepted scope.' })
-    const codeReview = advance(f, 'review_code')
-    f.finish(codeReview.id, { verdict: 'changes_requested' })
-    const fixed = advance(f, 'fix')
-    recordCodeChange(f, fixed.id, 'src/budget-fix.ts')
-    f.finish(fixed.id, { answer: 'Fixed findings within Open Mode.' })
-    const secondCodeReview = advance(f, 'review_code')
-    f.finish(secondCodeReview.id, { verdict: 'accepted' })
-    expect(f.repo.schedulingBudget(node.budgetSubjectId)).toMatchObject({
-      extraPlanTurns: 1,
-      extraCodeTurns: 0,
-    })
-    databases.splice(databases.indexOf(f.db), 1)
-    f.db.close()
-    const reopened = await PactDatabase.open({
-      filePath,
-      migrationsFolder: resolve(import.meta.dirname, '../drizzle'),
-    })
-    databases.push(reopened)
-    const repo = reopened.conversationRepository
-    repo.recoverCollaborationTasks()
-    const restored = repo.collaboration(f.sessionId)!
-    expect(restored.id).toBe(prepared.task.id)
-    expect(restored.automation).toBe('paused')
-    expect(repo.schedulingBudget(node.budgetSubjectId)).toMatchObject({
-      extraPlanTurns: 1,
-      extraCodeTurns: 0,
-    })
-    expect(
-      repo.relayWorkflowAlternatives(repo.workflowHandoff(restored, restored.owner)),
-    ).toBeUndefined()
-  })
-
-  it('refunds only a proven unsent budget and never erases the deduplication receipt', async () => {
-    const f = await fixture()
-    await planSupplementOpportunity(f)
-    const prepared = await confirmedSupplement(f),
-      node = prepared.handoff
-    const extra = f.repo.reserveSchedulingBudget({
-      handoff: node,
-      budget: 'extra_plan_turn',
-      authorizationId: prepared.receipt.id,
-    })
-    if (extra.status !== 'reserved') throw Error('Expected reservation')
-    f.repo.settleSchedulingBudget(extra.reservation.id, 'not_sent')
-    expect(
-      f.repo.reserveSchedulingBudget({
-        handoff: node,
-        budget: 'extra_plan_turn',
-        authorizationId: prepared.receipt.id,
-      }),
-    ).toMatchObject({
-      status: 'duplicate',
-      reservation: { id: extra.reservation.id, state: 'not_sent' },
-    })
-    expect(f.repo.schedulingBudget(node.budgetSubjectId)?.extraPlanTurns).toBe(0)
-    expect(f.db.drizzle.select().from(schedulingBudgetReservations).all()).toHaveLength(1)
-  })
-
-  it('uses stable original fault budgets, accepts only new native facts and keeps Check separate from dispatch', async () => {
-    const f = await fixture()
-    const first = f.repo.recoveryHandoff({ kind: 'run', id: f.first.run.id })
-    const check = f.repo.reserveSchedulingBudget({ handoff: first, budget: 'automatic_check' })
-    if (check.status !== 'reserved') throw Error('Expected check reservation')
-    f.repo.settleSchedulingBudget(check.reservation.id, 'settled')
-    expect(
-      f.repo.reserveSchedulingBudget({ handoff: first, budget: 'automatic_check' }).status,
-    ).toBe('duplicate')
-    f.repo.recordDispatch(f.first.run.id, 'possibly_sent', 'native-fixture')
-    const second = f.repo.recoveryHandoff({ kind: 'run', id: f.first.run.id })
-    expect(second.id).not.toBe(first.id)
-    expect(second.budgetSubjectId).toBe(first.budgetSubjectId)
-    const again = f.repo.reserveSchedulingBudget({ handoff: second, budget: 'automatic_check' })
-    if (again.status !== 'reserved') throw Error('Expected second check reservation')
-    f.repo.settleSchedulingBudget(again.reservation.id, 'possibly_sent')
-    f.repo.recordDispatch(f.first.run.id, 'accepted', 'native-fixture')
-    const third = f.repo.recoveryHandoff({ kind: 'run', id: f.first.run.id })
-    expect(
-      f.repo.reserveSchedulingBudget({ handoff: third, budget: 'automatic_check' }).status,
-    ).toBe('exhausted')
-    expect(f.repo.schedulingBudget(first.budgetSubjectId)?.automaticChecks).toBe(2)
-    expect(f.db.drizzle.select().from(agentRuns).all()).toHaveLength(1)
-    expect(f.repo.findRun(f.first.run.id)?.dispatchPhase).toBe('accepted')
-  })
-
-  it('uses indexed bounded lookups with a representative retained history', async () => {
-    const f = await fixture()
-    f.finish()
-    const node = f.repo.workflowHandoff(f.repo.collaboration(f.sessionId)!, 'claude')
-    f.db.drizzle.transaction((transaction) => {
-      for (let index = 0; index < 1_000; index++) {
-        const id = hash(`historical-node-${index}`)
-        transaction
-          .insert(schedulingHandoffs)
-          .values({
-            id,
-            sessionId: f.sessionId,
-            budgetSubjectId: node.budgetSubjectId,
-            eventId: `historical-event-${index}`,
-            slot: 'workflow_next',
-            factFingerprint: hash(`fact-${index}`),
-            freshnessGuardJson: JSON.stringify(node.freshnessGuard),
-            createdAt: f.now,
-          })
-          .run()
-        transaction
-          .insert(schedulingEvaluations)
-          .values({
-            id: randomUUID(),
-            sessionId: f.sessionId,
-            handoffId: id,
-            budgetSubjectId: node.budgetSubjectId,
-            factFingerprint: hash(`fact-${index}`),
-            provider: 'codex',
-            model: 'fixture-model',
-            configurationFingerprint: hash('fixture-config'),
-            handoffJson: JSON.stringify(node),
-            active: false,
-            called: true,
-            outcome: 'completed',
-            createdAt: f.now,
-            deadline: f.now,
-          })
-          .run()
-        transaction
-          .insert(schedulingBudgetReservations)
-          .values({
-            id: randomUUID(),
-            sessionId: f.sessionId,
-            handoffId: id,
-            budgetSubjectId: node.budgetSubjectId,
-            faultSubjectId: `run:${randomUUID()}`,
-            factFingerprint: hash(`fact-${index}`),
-            budget: 'automatic_check',
-            state: 'settled',
-            createdAt: f.now,
-          })
-          .run()
-      }
-    })
-    const plans = [
-      f.db.drizzle.all<{ detail: string }>(
-        sql`EXPLAIN QUERY PLAN SELECT * FROM scheduling_handoffs WHERE id = ${node.id}`,
-      ),
-      f.db.drizzle.all<{ detail: string }>(
-        sql`EXPLAIN QUERY PLAN SELECT * FROM scheduling_evaluations WHERE budget_subject_id = ${node.budgetSubjectId} AND fact_fingerprint = ${node.factFingerprint}`,
-      ),
-      f.db.drizzle.all<{ detail: string }>(
-        sql`EXPLAIN QUERY PLAN SELECT id FROM scheduling_evaluations WHERE active = 1 LIMIT 1`,
-      ),
-      f.db.drizzle.all<{ detail: string }>(
-        sql`EXPLAIN QUERY PLAN SELECT * FROM scheduling_budget_reservations WHERE handoff_id = ${node.id} AND budget = 'automatic_check' AND replaces_reservation_id IS NULL`,
-      ),
-    ].map((plan) => plan.map((row) => row.detail).join('; '))
-    expect(plans[0]).toContain('USING INDEX sqlite_autoindex_scheduling_handoffs_1')
-    expect(plans[1]).toContain('USING INDEX scheduling_evaluations_fact')
-    expect(plans[2]).toContain('USING INDEX scheduling_evaluations_active_app')
-    expect(plans[3]).toContain('USING INDEX scheduling_budget_reservations_handoff')
-    expect(plans.every((plan) => plan.startsWith('SEARCH'))).toBe(true)
-  })
-})
-
 describe('Durable collaboration receipt and phase ownership', () => {
   it('ACKs a body without creating a placeholder User/Run and deduplicates before released temporary input resolution', async () => {
     const f = await fixture()
@@ -1087,7 +524,10 @@ describe('Durable collaboration receipt and phase ownership', () => {
   it('refunds a proved unsent reservation and preserves possibly delivered counts', async () => {
     const f = await fixture()
     f.finish()
-    const next = advanceAutomaticCollaboration(f.repo.collaboration(f.sessionId)!, settings)
+    const next = advanceAutomaticCollaboration(
+      f.repo.collaboration(f.sessionId)!,
+      DEFAULT_COLLABORATION_LIMITS,
+    )
     const started = f.repo.beginRun({
       sessionId: f.sessionId,
       clientMessageId: randomUUID(),
@@ -1109,7 +549,11 @@ describe('Durable collaboration receipt and phase ownership', () => {
       discussionRounds: 0,
       status: 'failed',
     })
-    const retried = advanceCollaboration(f.repo.collaboration(f.sessionId)!, 'retry', settings)
+    const retried = advanceCollaboration(
+      f.repo.collaboration(f.sessionId)!,
+      'retry',
+      DEFAULT_COLLABORATION_LIMITS,
+    )
     expect(retried.discussionRounds).toBe(1)
     const again = advance(f, 'retry')
     f.db.drizzle
@@ -1313,7 +757,6 @@ function advance(
   handoffSourceRefs?: HandoffSourceRef[],
 ) {
   const current = f.repo.collaboration(f.sessionId)!
-  const sessionSettings = f.db.sessionRepository.find(f.sessionId)!.settings
   const clientMessageId = randomUUID()
   const useAutomatic = action === 'auto' && !isCollaborationOpenMode(current)
   const prepared = useAutomatic
@@ -1326,9 +769,10 @@ function advance(
           clientMessageId,
           action: action === 'auto' ? 'retry' : action,
         },
-        sessionSettings,
+        DEFAULT_COLLABORATION_LIMITS,
       )
-  const next = prepared?.next ?? advanceAutomaticCollaboration(current, sessionSettings)
+  const next =
+    prepared?.next ?? advanceAutomaticCollaboration(current, DEFAULT_COLLABORATION_LIMITS)
   return f.repo.beginRun({
     sessionId: f.sessionId,
     clientMessageId,
@@ -1343,9 +787,7 @@ function advance(
     expectedCollaborationRevision: current.revision,
     ...(handoffSourceRefs ? { handoffSourceRefs } : {}),
     collaboration: next,
-    ...(prepared
-      ? { schedulingHandoff: prepared.handoff, collaborationActionReceiptId: prepared.receipt.id }
-      : {}),
+    ...(prepared ? { collaborationActionReceiptId: prepared.receipt.id } : {}),
   }).run
 }
 
@@ -1384,7 +826,7 @@ it('binds native plan/review facts to their actual actor and exact version, then
       effort: null,
       preserveDraftComments: true,
       expectedCollaborationRevision: ready.revision,
-      collaboration: advanceCollaboration(ready, 'execute', settings),
+      collaboration: advanceCollaboration(ready, 'execute', DEFAULT_COLLABORATION_LIMITS),
     }),
   ).toThrow('original concrete user receipt')
   const work = advance(f, 'execute')
@@ -1703,7 +1145,11 @@ it('persists structured questions with host IDs and requires a settled native re
     ],
   })
   expect(() =>
-    advanceCollaboration(f.repo.collaboration(f.sessionId)!, 'resume', settings),
+    advanceCollaboration(
+      f.repo.collaboration(f.sessionId)!,
+      'resume',
+      DEFAULT_COLLABORATION_LIMITS,
+    ),
   ).toThrow(/Reply/)
   f.receive(decisionInput(f, 'Only current scope.'))
   const reply = f.materialize()
@@ -1734,7 +1180,9 @@ it('retains unresolved questions when a reply fails to provide its authenticated
   expect(current.inputProcessing?.decision).toEqual(decision)
   expect(current.inputProcessing?.pending).toMatchObject({ inputSequence: 2 })
   expect(current).toMatchObject({ status: 'failed', automation: 'paused' })
-  expect(() => advanceCollaboration(current, 'resume', settings)).toThrow(/Reply/)
+  expect(() => advanceCollaboration(current, 'resume', DEFAULT_COLLABORATION_LIMITS)).toThrow(
+    /Reply/,
+  )
 })
 
 it('cold-reads exact documents and pauses automation without losing acceptance', async () => {
@@ -1819,7 +1267,7 @@ it.each(['identical', 'changed', 'retained'] as const)(
     expect(current.automation).toBe('active')
     expect(current.review?.inputSequence).toBe(1)
     expect(current.nextStage).toBe('plan_review')
-    expect(() => advanceCollaboration(current, 'execute', settings)).toThrow(
+    expect(() => advanceCollaboration(current, 'execute', DEFAULT_COLLABORATION_LIMITS)).toThrow(
       /not ready for implementation|not been accepted/,
     )
     expect(current.planReference?.sourceRunId).toBe(
@@ -1943,7 +1391,7 @@ it('rejects stale question-card identities and mixed composer drafts atomically'
     { ...valid, replyToDecision: { ...valid.replyToDecision!, expectedInputSequence: 0 } },
     { ...valid, freezeDrafts: true },
     { ...valid, route: { type: 'primary' as const } },
-    { ...valid, content: '/build execute now' },
+    { ...valid, content: '/plan execute now' },
   ]
   for (const send of candidates) {
     expect(() => f.receive({ ...send, clientMessageId: randomUUID() })).toThrow(
@@ -2083,7 +1531,9 @@ it('does not clear real unanswered questions when a native plan is recovered', a
   expect(current).toMatchObject({ status: 'questions', planVersion: 0, automation: 'active' })
   expect(current.inputProcessing?.decision).toEqual(before.inputProcessing?.decision)
   expect(f.repo.needsWorkflowPlanRecovery(f.first.run.id)).toBe(false)
-  expect(() => advanceCollaboration(current, 'resume', settings)).toThrow(/Reply/)
+  expect(() => advanceCollaboration(current, 'resume', DEFAULT_COLLABORATION_LIMITS)).toThrow(
+    /Reply/,
+  )
 })
 
 it('keeps a reviewer reply incomplete until its late authenticated result arrives', async () => {
@@ -2102,7 +1552,9 @@ it('keeps a reviewer reply incomplete until its late authenticated result arrive
   expect(failed).toMatchObject({ status: 'failed', automation: 'paused' })
   expect(failed.inputProcessing?.decision).toEqual(decision)
   expect(failed.inputProcessing?.pending).toMatchObject({ inputSequence: 2 })
-  expect(() => advanceCollaboration(failed, 'resume', settings)).toThrow(/Reply/)
+  expect(() => advanceCollaboration(failed, 'resume', DEFAULT_COLLABORATION_LIMITS)).toThrow(
+    /Reply/,
+  )
   f.repo.recordWorkflowInputResult(reply.run.id, { outcome: 'processed' })
   f.repo.reconcileCompletedCollaboration(reply.run.id)
   const settled = f.repo.collaboration(f.sessionId)!
@@ -2161,124 +1613,9 @@ it('does not settle a recovered author reply over a newer received answer', asyn
   expect(f.repo.needsWorkflowPlanRecovery(reply.run.id)).toBe(false)
 })
 
-it('keeps unknown old evaluations active without replay and reads the active owner through the bounded partial index', async () => {
-  const f = await fixture()
-  ensureDecisionFixture(f)
-  f.finish()
-  const task = f.repo.collaboration(f.sessionId)!,
-    node = f.repo.workflowHandoff(task, task.reviewer)
-  const id = seedHistoricalDecisionEvaluation(f.db, evaluationInput(node), null)
-  f.repo.recoverInterruptedRuns()
-  expect(f.repo.activeEvaluation()).toMatchObject({
-    id,
-    sessionId: f.sessionId,
-    called: true,
-    physicalWitnessJson: null,
-  })
-  expect(f.repo.reserveEvaluation(evaluationArgs(f, node)).status).toBe('duplicate')
-  const plan = f.db.drizzle.all(
-    sql`EXPLAIN QUERY PLAN SELECT id,session_id,called,outcome,physical_witness_json FROM scheduling_evaluations WHERE active=1 LIMIT 1`,
-  )
-  console.info('Active decision owner SQL plan', JSON.stringify(plan))
-  expect(JSON.stringify(plan)).toContain('scheduling_evaluations_active')
-  expect(f.repo.schedulingBudget(node.budgetSubjectId)?.evaluationCalls).toBe(1)
-})
-
-describe('Split collaboration stage responsibilities', () => {
+describe('Collaboration stage responsibilities', () => {
   it.each(['codex', 'claude'] as const)(
-    'binds planning, both reviews, implementation and fixes to the frozen %s Primary',
-    async (primary) => {
-      const secondary = primary === 'codex' ? 'claude' : 'codex'
-      const f = await fixture(':memory:', undefined, { primary, split: true })
-      expect(f.first.run.agentId).toBe(primary)
-      f.finish()
-      const plan = f.repo.collaboration(f.sessionId)!.planReference!
-      const refuseWrongActor = (next: CollaborationTask) => {
-        const current = f.repo.collaboration(f.sessionId)!
-        const wrong = next.actor === 'codex' ? 'claude' : 'codex'
-        const runs = f.repo.read(f.sessionId).runs.length
-        expect(() =>
-          f.repo.beginRun({
-            sessionId: f.sessionId,
-            clientMessageId: randomUUID(),
-            content: 'Wrong reviewer',
-            commentIds: [],
-            expectedCommentsRevision: f.drafts().commentsRevision,
-            agentId: wrong,
-            settingsRevision: 1,
-            model: null,
-            effort: null,
-            preserveDraftComments: true,
-            expectedCollaborationRevision: current.revision,
-            collaboration: { ...next, actor: wrong },
-          }),
-        ).toThrow(/frozen stage responsibility|No concrete|original concrete user receipt/)
-        expect(f.repo.read(f.sessionId).runs).toHaveLength(runs)
-      }
-      refuseWrongActor(advanceAutomaticCollaboration(f.repo.collaboration(f.sessionId)!, settings))
-      const planReview = advance(f)
-      expect(planReview.agentId).toBe(secondary)
-      expect(() => f.repo.recordWorkflowReview(f.first.run.id, { verdict: 'accepted' })).toThrow(
-        /independent review/,
-      )
-      expect(() =>
-        f.repo.recordWorkflowPlan(planReview.id, { nativeId: 'foreign', text: 'Wrong author' }),
-      ).toThrow(/plan author/)
-      f.finish(planReview.id, { verdict: 'accepted' })
-      refuseWrongActor(
-        advanceCollaboration(f.repo.collaboration(f.sessionId)!, 'execute', settings),
-      )
-      const implementation = advance(f, 'execute')
-      expect(implementation.agentId).toBe(secondary)
-      const writeAuth = f.repo.collaborationTurnAuthorization(implementation.id)!
-      const receipt = f.db.drizzle
-        .select()
-        .from(collaborationActionReceipts)
-        .where(eq(collaborationActionReceipts.id, writeAuth.userAuthority!.receiptId))
-        .get()!
-      expect(receipt.actor).toBe(secondary)
-      expect(collaborationActionBasisSchema.parse(JSON.parse(receipt.basisJson))).toMatchObject({
-        rolePolicy: 'split-stages-v1',
-        actor: secondary,
-        stage: 'implement',
-        planReference: plan,
-      })
-      expect(() => f.repo.recordWorkflowReview(implementation.id, { verdict: 'accepted' })).toThrow(
-        /independent review/,
-      )
-      recordCodeChange(f, implementation.id, 'src/split-impl.ts')
-      f.finish(implementation.id, { answer: 'Implemented exact scope.' })
-      const firstCodeReview = advance(f, 'review_code')
-      expect(firstCodeReview.agentId).toBe(primary)
-      f.finish(firstCodeReview.id, { verdict: 'changes_requested' })
-      const fixRun = advance(f, 'fix')
-      expect(fixRun.agentId).toBe(secondary)
-      recordCodeChange(f, fixRun.id, 'src/split-fix.ts')
-      f.finish(fixRun.id, { answer: 'Fixed the explicitly reviewed scope.' })
-      const finalCodeReview = advance(f, 'review_code')
-      expect(finalCodeReview.agentId).toBe(primary)
-      f.finish(finalCodeReview.id, { verdict: 'accepted' })
-      expect(f.repo.collaboration(f.sessionId)).toMatchObject({
-        rolePolicy: 'split-stages-v1',
-        openMode: true,
-        status: 'waiting',
-        owner: primary,
-        reviewer: secondary,
-        planReference: plan,
-        review: { actor: primary, stage: 'code_review', verdict: 'accepted' },
-      })
-      expect(
-        f.db.drizzle
-          .select()
-          .from(collaborationActionReceipts)
-          .all()
-          .map((row) => row.actor),
-      ).toEqual([secondary, primary, secondary, primary])
-    },
-  )
-
-  it.each(['codex', 'claude'] as const)(
-    'retains the original four legacy duties when %s is the historical owner',
+    'retains owner/reviewer duties when %s is the owner',
     async (primary) => {
       const secondary = primary === 'codex' ? 'claude' : 'codex'
       const f = await fixture(':memory:', undefined, { primary })
@@ -2296,184 +1633,10 @@ describe('Split collaboration stage responsibilities', () => {
         .get()!
       expect(JSON.parse(receipt.basisJson)).not.toHaveProperty('rolePolicy')
       recordCodeChange(f, implementation.id, 'src/legacy-impl.ts')
-      f.finish(implementation.id, { answer: 'Legacy owner completed authorized implementation.' })
+      f.finish(implementation.id, { answer: 'Owner completed authorized implementation.' })
       const codeReview = advance(f, 'review_code')
       expect(codeReview.agentId).toBe(secondary)
       f.finish(codeReview.id, { verdict: 'accepted' })
-      expect(f.repo.collaboration(f.sessionId)?.rolePolicy).toBeUndefined()
-    },
-  )
-
-  it.each(['codex', 'claude'] as const)(
-    'round-trips split %s plan extension grants through strict action bases',
-    async (primary) => {
-      const secondary = primary === 'codex' ? 'claude' : 'codex'
-      const f = await fixture(':memory:', undefined, { primary, split: true })
-      await planSupplementOpportunity(f)
-      const planExtension = await confirmedSupplement(f)
-      expect(planExtension.next.actor).toBe(secondary)
-      expect(
-        collaborationActionBasisSchema.parse(JSON.parse(planExtension.receipt.basisJson)),
-      ).toMatchObject({
-        rolePolicy: 'split-stages-v1',
-        actor: secondary,
-        stage: 'plan_review',
-      })
-      const extraReview = startConfirmedSupplement(f, planExtension)
-      f.finish(extraReview.id, { verdict: 'accepted', answer: 'Extended plan review accepted.' })
-      const implementation = advance(f, 'execute')
-      expect(implementation.agentId).toBe(secondary)
-      recordCodeChange(f, implementation.id, 'src/split-ext.ts')
-      f.finish(implementation.id, { answer: 'Implemented complete plan.' })
-      const codeReview = advance(f, 'review_code')
-      expect(codeReview.agentId).toBe(primary)
-      f.finish(codeReview.id, { verdict: 'changes_requested' })
-      const fixed = advance(f, 'fix')
-      expect(fixed.agentId).toBe(secondary)
-      recordCodeChange(f, fixed.id, 'src/split-ext-fix.ts')
-      f.finish(fixed.id, { answer: 'Fixed code issues.' })
-      const finalReview = advance(f, 'review_code')
-      expect(finalReview.agentId).toBe(primary)
-      f.finish(finalReview.id, { verdict: 'accepted' })
-      expect(f.repo.collaboration(f.sessionId)).toMatchObject({
-        openMode: true,
-        status: 'waiting',
-        review: { stage: 'code_review', verdict: 'accepted' },
-      })
-    },
-  )
-})
-
-describe('Explicit adoption of split roles for a ready plan', () => {
-  it.each(['codex', 'claude'] as const)(
-    'adopts %s Primary once without rewriting plan, review, frozen history or existing bindings, including restart',
-    async (primary) => {
-      const directory = await mkdtemp(join(tmpdir(), 'pact-split-adoption-'))
-      directories.push(directory)
-      const filePath = join(directory, 'pact.sqlite')
-      const f = await fixture(filePath, undefined, { primary })
-      f.finish()
-      const reviewed = advance(f)
-      f.finish(reviewed.id, { verdict: 'accepted' })
-      const before = f.repo.collaboration(f.sessionId)!
-      const snapshot = () => ({
-        turns: f.db.drizzle.select().from(workflowTurns).all(),
-        receipts: f.db.drizzle.select().from(collaborationActionReceipts).all(),
-        runIds: f.repo.read(f.sessionId).runs.map((run) => run.id),
-        bindings: (['codex', 'claude'] as const).map((agent) =>
-          f.repo.nativeContext(f.sessionId, agent),
-        ),
-      })
-      const frozen = snapshot()
-      const request = {
-        sessionId: f.sessionId,
-        taskId: before.id,
-        revision: before.revision,
-        settingsRevision: 1,
-        operationId: randomUUID(),
-      }
-      const oldHandoff = f.repo.workflowHandoff(before, before.owner)
-      f.repo.adoptSplitStageRoles(request)
-      const adopted = f.repo.collaboration(f.sessionId)!
-      expect(adopted).toEqual({
-        ...before,
-        rolePolicy: 'split-stages-v1',
-        revision: before.revision + 1,
-      })
-      expect(snapshot()).toEqual(frozen)
-      expect(f.repo.workflowHandoff(adopted, adopted.reviewer).factFingerprint).not.toBe(
-        oldHandoff.factFingerprint,
-      )
-      f.repo.adoptSplitStageRoles(request)
-      expect(f.repo.collaboration(f.sessionId)).toEqual(adopted)
-      expect(
-        f.db.drizzle
-          .select()
-          .from(agentEventJournal)
-          .where(eq(agentEventJournal.eventType, 'workflow.role_policy_adopted'))
-          .all(),
-      ).toHaveLength(1)
-      expect(() =>
-        f.repo.setCollaborationState({
-          ...adopted,
-          rolePolicy: undefined,
-          revision: adopted.revision + 1,
-        }),
-      ).toThrow(/collaboration changed/)
-      f.db.close()
-      databases.splice(databases.indexOf(f.db), 1)
-      const cold = await PactDatabase.open({
-        filePath,
-        migrationsFolder: resolve(import.meta.dirname, '../drizzle'),
-      })
-      databases.push(cold)
-      cold.conversationRepository.recoverCollaborationTasks()
-      const restored = cold.conversationRepository.collaboration(f.sessionId)!
-      expect(restored.rolePolicy).toBe('split-stages-v1')
-      expect(restored.planReference).toEqual(before.planReference)
-      expect(restored.review).toEqual(before.review)
-      expect(restored.authorization).toEqual(before.authorization)
-      expect(collaborationActor(restored, 'implement')).toBe(
-        primary === 'codex' ? 'claude' : 'codex',
-      )
-      expect(cold.drizzle.select().from(workflowTurns).all()).toEqual(frozen.turns)
-      expect(cold.conversationRepository.read(f.sessionId).runs.map((run) => run.id)).toEqual(
-        frozen.runIds,
-      )
-    },
-  )
-
-  it.each(['revision', 'settings', 'primary', 'input', 'effects', 'authority', 'write'] as const)(
-    'refuses adoption after %s changes without mutating the task or its audit history',
-    async (change) => {
-      const f = await fixture()
-      f.finish()
-      const review = advance(f)
-      f.finish(review.id, { verdict: 'accepted' })
-      const original = f.repo.collaboration(f.sessionId)!
-      if (change === 'settings' || change === 'primary') {
-        const saved = f.db.sessionRepository.find(f.sessionId)!.settings
-        f.db.sessionRepository.saveSettings(f.sessionId, {
-          ...saved,
-          primaryAgentId: change === 'primary' ? 'claude' : 'codex',
-          secondaryAgentId: change === 'primary' ? 'codex' : 'claude',
-        })
-      } else if (change === 'input') f.receive()
-      else if (change === 'effects') f.repo.recordNativeEffects(review.id, 'unknown')
-      else if (change === 'authority')
-        f.repo.prepareCollaborationAction(
-          {
-            sessionId: f.sessionId,
-            taskId: original.id,
-            revision: original.revision,
-            clientMessageId: randomUUID(),
-            action: 'execute',
-          },
-          settings,
-        )
-      else if (change === 'write') advance(f, 'execute')
-      const before = f.repo.collaboration(f.sessionId)!
-      const turns = f.db.drizzle.select().from(workflowTurns).all()
-      const runCount = f.repo.read(f.sessionId).runs.length
-      expect(() =>
-        f.repo.adoptSplitStageRoles({
-          sessionId: f.sessionId,
-          taskId: before.id,
-          revision: before.revision - (change === 'revision' ? 1 : 0),
-          settingsRevision: change === 'primary' ? 2 : 1,
-          operationId: randomUUID(),
-        }),
-      ).toThrow(/Only a settled accepted plan/)
-      expect(f.repo.collaboration(f.sessionId)).toEqual(before)
-      expect(f.db.drizzle.select().from(workflowTurns).all()).toEqual(turns)
-      expect(f.repo.read(f.sessionId).runs).toHaveLength(runCount)
-      expect(
-        f.db.drizzle
-          .select()
-          .from(agentEventJournal)
-          .where(eq(agentEventJournal.eventType, 'workflow.role_policy_adopted'))
-          .all(),
-      ).toHaveLength(0)
     },
   )
 })
@@ -2600,7 +1763,7 @@ function seedHistoricalPlanRevision(
 }
 
 async function legacyRetainedPlan() {
-  const f = await fixture(':memory:', undefined, { primary: 'codex', split: true })
+  const f = await fixture(':memory:', undefined, { primary: 'codex' })
   f.finish()
   const review = advance(f)
   f.finish(review.id, { verdict: 'accepted' })
@@ -2664,9 +1827,9 @@ it.each(['pending', 'rejected'] as const)(
               clientMessageId: randomUUID(),
               action: 'resume',
             },
-            settings,
+            DEFAULT_COLLABORATION_LIMITS,
           ).next
-        : advanceAutomaticCollaboration(current, settings)
+        : advanceAutomaticCollaboration(current, DEFAULT_COLLABORATION_LIMITS)
     expect(nextPlan?.stage).toBe('plan')
   },
 )
@@ -2686,7 +1849,7 @@ it.each(['direct', 'accepted_reply'] as const)(
     const resumed = advance(f, 'retry')
     expect(f.repo.collaborationTurnAuthorization(resumed.id)).toMatchObject({
       stage: 'implement',
-      actor: 'claude',
+      actor: 'codex',
       planReference: original.planReference,
       userAuthority: {
         purpose: 'write_continuation',
@@ -2740,7 +1903,7 @@ it('keeps a requirement revision through its questions, another Stop and cold re
     pendingWork: { runId: write.id },
     planRevision: blocked.planRevision,
   })
-  const resumed = advanceCollaboration(restored, 'resume', settings)
+  const resumed = advanceCollaboration(restored, 'resume', DEFAULT_COLLABORATION_LIMITS)
   expect(() => repo.setCollaborationState({ ...resumed, planRevision: undefined })).toThrow(
     /changed/,
   )
@@ -2759,7 +1922,7 @@ it('keeps a requirement revision through its questions, another Stop and cold re
         clientMessageId: randomUUID(),
         action: 'resume',
       },
-      settings,
+      DEFAULT_COLLABORATION_LIMITS,
     ).next,
   ).toMatchObject({ stage: 'plan', actor: restored.owner })
 })
@@ -3083,7 +2246,7 @@ it('rolls back a revised Implement when the original frozen write source is miss
       clientMessageId: randomUUID(),
       action: 'execute',
     },
-    settings,
+    DEFAULT_COLLABORATION_LIMITS,
   )
   const input = {
     sessionId: f.sessionId,
@@ -3098,7 +2261,6 @@ it('rolls back a revised Implement when the original frozen write source is miss
     preserveDraftComments: true,
     expectedCollaborationRevision: ready.revision,
     collaboration: prepared.next!,
-    schedulingHandoff: prepared.handoff,
     collaborationActionReceiptId: prepared.receipt.id,
   }
   f.db.drizzle
@@ -3153,10 +2315,9 @@ describe('Open Mode workflow transitions and review finding regressions', () => 
       unreviewedCodeActor: colab.agentId,
       unreviewedPlanActor: colab.agentId,
     })
-    expect(deriveCollaborationDecision(mixed, settings).availableActions).toEqual([
-      'review_plan',
-      'review_code',
-    ])
+    expect(
+      deriveCollaborationDecision(mixed, DEFAULT_COLLABORATION_LIMITS).availableActions,
+    ).toEqual(['review_plan', 'review_code'])
 
     const rejectedPlanReview = advance(f, 'review_plan')
     f.finish(rejectedPlanReview.id, { verdict: 'changes_requested', answer: 'Needs adjustment.' })
@@ -3169,9 +2330,9 @@ describe('Open Mode workflow transitions and review finding regressions', () => 
     const afterAcceptPlan = f.repo.collaboration(f.sessionId)!
     expect(afterAcceptPlan.unreviewedPlanActor).toBeUndefined()
     expect(afterAcceptPlan.unreviewedCodeActor).toBe(colab.agentId)
-    expect(deriveCollaborationDecision(afterAcceptPlan, settings).availableActions).toContain(
-      'execute',
-    )
+    expect(
+      deriveCollaborationDecision(afterAcceptPlan, DEFAULT_COLLABORATION_LIMITS).availableActions,
+    ).toContain('execute')
 
     const codeReview = advance(f, 'review_code')
     f.finish(codeReview.id, { verdict: 'accepted' })
@@ -3340,9 +2501,9 @@ describe('Open Mode workflow transitions and review finding regressions', () => 
     f.finish()
     const planned = f.repo.collaboration(f.sessionId)!
     expect(isCollaborationOpenMode(planned)).toBe(false)
-    expect(() => advanceCollaboration(planned, 'review_code', settings)).toThrow(
-      /There are no unreviewed code changes|unavailable|not available/i,
-    )
+    expect(() =>
+      advanceCollaboration(planned, 'review_code', DEFAULT_COLLABORATION_LIMITS),
+    ).toThrow(/There are no unreviewed code changes|unavailable|not available/i)
     f.receive(f.input('Phase 1 follow-up message.'))
     const replyRun = f.materialize().run
     expect(() =>
@@ -3361,7 +2522,7 @@ describe('Open Mode workflow transitions and review finding regressions', () => 
 it.each(['codex', 'claude'] as const)(
   'routes a changed requirement through the fixed plan roles and a new authorization with %s as Primary',
   async (primary) => {
-    const f = await fixture(':memory:', undefined, { primary, split: true })
+    const f = await fixture(':memory:', undefined, { primary })
     f.finish()
     f.finish(advance(f).id, { verdict: 'accepted' })
     const original = advance(f, 'execute')
@@ -3377,7 +2538,7 @@ it.each(['codex', 'claude'] as const)(
         clientMessageId: randomUUID(),
         action: 'retry',
       },
-      settings,
+      DEFAULT_COLLABORATION_LIMITS,
     )
 
     f.receive(f.input('Change the acceptance criterion to durable cancellation.'))
@@ -3404,7 +2565,6 @@ it.each(['codex', 'claude'] as const)(
         preserveDraftComments: true,
         expectedCollaborationRevision: interrupted.revision,
         collaboration: originalContinuation.next!,
-        schedulingHandoff: originalContinuation.handoff,
         collaborationActionReceiptId: originalContinuation.receipt.id,
       }),
     ).toThrow(/changed|current|handoff/i)
@@ -3426,7 +2586,7 @@ it.each(['codex', 'claude'] as const)(
     } else f.finish(planner.id, { plan: 'Scope and acceptance.' })
     const review = advance(f)
     expect(review).toMatchObject({
-      agentId: original.agentId,
+      agentId: primary === 'codex' ? 'claude' : 'codex',
       collaboration: { stage: 'plan_review' },
     })
     f.finish(review.id, { verdict: 'accepted' })
@@ -3451,8 +2611,8 @@ it.each(['codex', 'claude'] as const)(
 it.each(['codex', 'claude'] as const)(
   'resumes interrupted plan implementation after processed replies with %s as Primary',
   async (primary) => {
-    const f = await fixture(':memory:', undefined, { primary, split: true })
-    const implementer = primary === 'codex' ? 'claude' : 'codex'
+    const f = await fixture(':memory:', undefined, { primary })
+    const implementer = primary
     f.finish()
     const review = advance(f)
     f.finish(review.id, { verdict: 'accepted' })
@@ -3482,10 +2642,10 @@ it.each(['codex', 'claude'] as const)(
         clientMessageId: randomUUID(),
         action: 'retry',
       },
-      settings,
+      DEFAULT_COLLABORATION_LIMITS,
     )
     expect(prepared.next).toMatchObject({ stage: 'implement', actor: implementer })
-    if (!prepared.next || !prepared.task || !prepared.handoff) throw Error('Missing continuation')
+    if (!prepared.next || !prepared.task) throw Error('Missing continuation')
     const admission = {
       sessionId: f.sessionId,
       clientMessageId: prepared.receipt.clientNonce,
@@ -3499,7 +2659,6 @@ it.each(['codex', 'claude'] as const)(
       preserveDraftComments: true,
       expectedCollaborationRevision: prepared.task.revision,
       collaboration: prepared.next,
-      schedulingHandoff: prepared.handoff,
       collaborationActionReceiptId: prepared.receipt.id,
     }
     const continued = f.repo.beginRun(admission)
@@ -3522,20 +2681,15 @@ it.each(['codex', 'claude'] as const)(
   },
 )
 
-it.each([
-  { primary: 'codex', split: false },
-  { primary: 'claude', split: false },
-  { primary: 'codex', split: true },
-  { primary: 'claude', split: true },
-] as const)(
-  'continues the exact original $primary write after processed input, restart and Primary changes; split=$split',
-  async ({ primary, split }) => {
+it.each(['codex', 'claude'] as const)(
+  'continues the exact original %s write after processed input, restart and Primary changes',
+  async (primary) => {
     const directory = await mkdtemp(join(tmpdir(), 'pact-role-continuation-'))
     directories.push(directory)
     const filePath = join(directory, 'pact.sqlite')
-    const f = await fixture(filePath, undefined, { primary, split })
+    const f = await fixture(filePath, undefined, { primary })
     const secondary = primary === 'codex' ? 'claude' : 'codex'
-    const implementer = split ? secondary : primary
+    const implementer = primary
     f.finish()
     const review = advance(f)
     f.finish(review.id, { verdict: 'accepted' })
@@ -3563,10 +2717,16 @@ it.each([
       .where(eq(workflowTurns.runId, write.id))
       .get()!
     const currentSettings = f.db.sessionRepository.find(f.sessionId)!.settings
+    // Replacing the Lead Agent during an unfinished collaboration task is blocked; editing Lead model/effort is allowed.
+    expect(() =>
+      f.db.sessionRepository.saveSettings(f.sessionId, {
+        lead: { agentId: secondary, model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole(currentSettings.lead.agentId)],
+      }),
+    ).toThrow(/Finish or end the current collaboration task/i)
     f.db.sessionRepository.saveSettings(f.sessionId, {
-      ...currentSettings,
-      primaryAgentId: secondary,
-      secondaryAgentId: currentSettings.primaryAgentId,
+      lead: { agentId: currentSettings.lead.agentId, model: 'updated-model', effort: 'high' },
+      roles: currentSettings.roles,
     })
     f.db.close()
     databases.splice(databases.indexOf(f.db), 1)
@@ -3578,7 +2738,6 @@ it.each([
     const repo = db.conversationRepository
     repo.recoverCollaborationTasks()
     const current = repo.collaboration(f.sessionId)!
-    expect(current.rolePolicy).toBe(split ? 'split-stages-v1' : undefined)
     expect(current.pendingWork).toEqual(interrupted.pendingWork)
     const prepared = repo.prepareCollaborationAction(
       {
@@ -3588,14 +2747,12 @@ it.each([
         clientMessageId: randomUUID(),
         action: 'retry',
       },
-      settings,
+      DEFAULT_COLLABORATION_LIMITS,
     )
-    if (!prepared.next || !prepared.task || !prepared.handoff)
-      throw new Error('Missing concrete continuation')
+    if (!prepared.next || !prepared.task) throw new Error('Missing concrete continuation')
     expect(prepared.next.actor).toBe(implementer)
     const basis = collaborationActionBasisSchema.parse(JSON.parse(prepared.receipt.basisJson))
     expect(basis.actor).toBe(implementer)
-    expect(basis.rolePolicy).toBe(split ? 'split-stages-v1' : undefined)
     const admission = {
       sessionId: f.sessionId,
       clientMessageId: prepared.receipt.clientNonce,
@@ -3609,7 +2766,6 @@ it.each([
       preserveDraftComments: true,
       expectedCollaborationRevision: prepared.task.revision,
       collaboration: prepared.next,
-      schedulingHandoff: prepared.handoff,
       collaborationActionReceiptId: prepared.receipt.id,
     }
     const continued = repo.beginRun(admission)
@@ -3845,18 +3001,18 @@ describe('Open-mode plan publish intent, recovery, failure matrix, legacy repair
   it.each(openPlanFailureMatrix)(
     'persists matrix case decision=$hasDecision code=$hasCodeChanges unknownEffects=$unknownEffectsReported timing=$timing across SQLite reopen',
     async ({ hasDecision, hasCodeChanges, unknownEffectsReported, timing }) => {
-      const f = await openDiskFixture({ primary: 'codex', split: true })
+      const f = await openDiskFixture({ primary: 'codex' })
       f.finish()
       f.finish(advance(f).id, { verdict: 'accepted' })
       const initialImpl = advance(f, 'execute')
-      expect(initialImpl.agentId).toBe('claude') // distinct from planAuthor ('codex')
+      expect(initialImpl.agentId).toBe('codex')
       f.finish(initialImpl.id, { answer: 'Initial open implementation.' })
       const priorPlanReference = f.repo.collaboration(f.sessionId)!.planReference!
 
       f.receive(f.input('Iterate in open collaborate mode.'))
       const colab = f.materialize().run
       expect(colab.collaboration?.stage).toBe('collaborate')
-      expect(colab.agentId).toBe('claude')
+      expect(colab.agentId).toBe('codex')
 
       if (hasCodeChanges) recordCodeChange(f, colab.id, 'src/matrix.ts')
       if (hasDecision) recordUnansweredNativeForm(f, colab.id)
@@ -3900,8 +3056,8 @@ describe('Open-mode plan publish intent, recovery, failure matrix, legacy repair
         ...(hasCodeChanges
           ? {
               codeRunId: colab.id,
-              lastCodeActor: 'claude',
-              unreviewedCodeActor: 'claude',
+              lastCodeActor: 'codex',
+              unreviewedCodeActor: 'codex',
             }
           : {}),
       }
@@ -3947,7 +3103,7 @@ describe('Open-mode plan publish intent, recovery, failure matrix, legacy repair
       expect(recoveryState).toEqual({
         recoveryRequired: true,
         canRecoverNow: !hasDecision,
-        actor: 'claude',
+        actor: 'codex',
         kind: 'plan',
         retainedVersion: priorPlanReference.version,
       })
@@ -3965,18 +3121,18 @@ describe('Open-mode plan publish intent, recovery, failure matrix, legacy repair
     },
   )
 
-  it('persists open-mode publish_intent without advancing planVersion, survives reopen, and clears failure state upon recovery even when actor !== Phase-1 planAuthor', async () => {
-    const f = await openDiskFixture({ primary: 'codex', split: true })
+  it('persists open-mode publish_intent without advancing planVersion, survives reopen, and clears failure state upon recovery', async () => {
+    const f = await openDiskFixture({ primary: 'codex' })
     f.finish()
     f.finish(advance(f).id, { verdict: 'accepted' })
     const initialImpl = advance(f, 'execute')
-    expect(initialImpl.agentId).toBe('claude')
+    expect(initialImpl.agentId).toBe('codex')
     f.finish(initialImpl.id, { answer: 'Initial open implementation.' })
     const priorPlan = f.repo.collaboration(f.sessionId)!.planReference!
 
     f.receive(f.input('Refactor module and publish updated plan.'))
     const colab = f.materialize().run
-    expect(colab.agentId).toBe('claude') // Phase-1 planAuthor is 'codex', open publisher is 'claude'
+    expect(colab.agentId).toBe('codex')
     recordCodeChange(f, colab.id, 'src/open-intent.ts')
 
     const candidateMarkdown = '# Updated Open Plan\n\n- Step 1: Isolate storage\n- Step 2: Verify'
@@ -3987,7 +3143,7 @@ describe('Open-mode plan publish intent, recovery, failure matrix, legacy repair
       candidateMarkdown,
     })
     expect(firstIntent).toBeDefined()
-    expect(firstIntent!.actor).toBe('claude')
+    expect(firstIntent!.actor).toBe('codex')
     expect(firstIntent!.document.bytes).toBe(Buffer.byteLength(candidateMarkdown))
     // Intent MUST NOT advance planVersion or planReference.
     expect(f.repo.collaboration(f.sessionId)?.planVersion).toBe(priorPlan.version)
@@ -4024,8 +3180,8 @@ describe('Open-mode plan publish intent, recovery, failure matrix, legacy repair
       planVersion: 1,
       planReference: priorPlan,
       codeRunId: colab.id,
-      lastCodeActor: 'claude',
-      unreviewedCodeActor: 'claude',
+      lastCodeActor: 'codex',
+      unreviewedCodeActor: 'codex',
     })
     expect(f.repo.needsWorkflowPlanRecovery(colab.id)).toBe(true)
 
@@ -4053,11 +3209,11 @@ describe('Open-mode plan publish intent, recovery, failure matrix, legacy repair
       status: 'waiting',
       automation: 'active',
       planVersion: 2,
-      planAuthor: 'claude',
-      unreviewedPlanActor: 'claude',
-      unreviewedCodeActor: 'claude',
+      planAuthor: 'codex',
+      unreviewedPlanActor: 'codex',
+      unreviewedCodeActor: 'codex',
       codeRunId: colab.id,
-      lastCodeActor: 'claude',
+      lastCodeActor: 'codex',
     })
     expect(recoveredTask.pauseReason).toBeUndefined()
     expect(recoveredTask.notice).toBeUndefined()
@@ -4073,14 +3229,14 @@ describe('Open-mode plan publish intent, recovery, failure matrix, legacy repair
       status: 'waiting',
       automation: 'active',
       planVersion: 2,
-      unreviewedPlanActor: 'claude',
+      unreviewedPlanActor: 'codex',
     })
     expect(historicalRecovered.pauseReason).toBeUndefined()
     expect(historicalRecovered.notice).toBeUndefined()
   })
 
   it('rejects superseded Run mutations while updating historical Run snapshot and repairs legacy Journal-failed/Turn-waiting rows on bounded read and reconcile', async () => {
-    const f = await openDiskFixture({ primary: 'codex', split: true })
+    const f = await openDiskFixture({ primary: 'codex' })
     f.finish()
     f.finish(advance(f).id, { verdict: 'accepted' })
     const impl1 = advance(f, 'execute')
@@ -4164,7 +3320,7 @@ describe('Open-mode plan publish intent, recovery, failure matrix, legacy repair
   })
 
   it('uses indexed EXPLAIN QUERY PLAN for workflow.plan_publish_intent and workflow.plan_unavailable lookups', async () => {
-    const f = await openDiskFixture({ primary: 'codex', split: true })
+    const f = await openDiskFixture({ primary: 'codex' })
     const intentPlan = f.db.drizzle.all<{ detail: string }>(
       sql`EXPLAIN QUERY PLAN
           SELECT payload FROM agent_event_journal
@@ -4198,7 +3354,7 @@ describe('Open-mode plan publish intent, recovery, failure matrix, legacy repair
   })
 
   it('preserves explicit user pause across late Plan-unavailable and Open Mode Plan recovery, and persists nativePlanId separately from callKey', async () => {
-    const f = await openDiskFixture({ primary: 'codex', split: true })
+    const f = await openDiskFixture({ primary: 'codex' })
     f.finish(f.first.run.id, { plan: '# Initial Plan\nStep 1' })
     f.finish(advance(f).id, { verdict: 'accepted' })
     const impl = advance(f, 'execute')
@@ -4263,7 +3419,7 @@ describe('Open-mode plan publish intent, recovery, failure matrix, legacy repair
   })
 
   it('Wave 6: preserves explicit Stop pause persisted while an Open Mode run drains through Plan capture failure and Recover Plan', async () => {
-    const f = await openDiskFixture({ primary: 'codex', split: true })
+    const f = await openDiskFixture({ primary: 'codex' })
     f.finish(f.first.run.id, { plan: '# Initial Plan\nStep 1' })
     f.finish(advance(f).id, { verdict: 'accepted' })
     const impl = advance(f, 'execute')
@@ -4664,7 +3820,7 @@ describe('Open-mode plan publish intent, recovery, failure matrix, legacy repair
 
     // Part B: Open Mode code_review commits native completed, user clicks Stop before verdict applies ->
     // verdict `changes_requested` is preserved while automation stays `paused` with `pauseReason: 'stopped'`.
-    const fReview = await openDiskFixture({ primary: 'codex', split: true })
+    const fReview = await openDiskFixture({ primary: 'codex' })
     fReview.finish(fReview.first.run.id, { plan: '# Plan\nStep 1' })
     fReview.finish(advance(fReview).id, { verdict: 'accepted' })
     const impl = advance(fReview, 'execute')
@@ -4725,7 +3881,7 @@ describe('Open-mode plan publish intent, recovery, failure matrix, legacy repair
     const nonGitReason = NON_GIT_RECORDING_UNAVAILABLE_REASON
 
     // Case 1: code_review changes_requested -> Fix issues fails -> Retry succeeds in non-Git repo -> sets unreviewedCodeActor.
-    const fCode = await fixture(':memory:', undefined, { primary: 'codex', split: true })
+    const fCode = await fixture(':memory:', undefined, { primary: 'codex' })
     fCode.finish(fCode.first.run.id, { plan: '# Plan\nStep 1' })
     fCode.finish(advance(fCode).id, { verdict: 'accepted' })
     const impl = advance(fCode, 'execute')
@@ -4752,7 +3908,7 @@ describe('Open-mode plan publish intent, recovery, failure matrix, legacy repair
     })
 
     // Case 2: plan_review changes_requested -> Update plan fails -> Retry succeeds in non-Git repo -> MUST NOT set unreviewedCodeActor.
-    const fPlan = await fixture(':memory:', undefined, { primary: 'codex', split: true })
+    const fPlan = await fixture(':memory:', undefined, { primary: 'codex' })
     fPlan.finish(fPlan.first.run.id, { plan: '# Plan v1\nStep 1' })
     fPlan.finish(advance(fPlan).id, { verdict: 'accepted' })
     const implPlan = advance(fPlan, 'execute')
@@ -4787,7 +3943,7 @@ describe('Open-mode plan publish intent, recovery, failure matrix, legacy repair
     )
 
     // Case 3: Git recording-slot-full unavailable reason on a text-only implement turn MUST NOT fabricate unreviewedCodeActor.
-    const fSlots = await fixture(':memory:', undefined, { primary: 'codex', split: true })
+    const fSlots = await fixture(':memory:', undefined, { primary: 'codex' })
     fSlots.finish(fSlots.first.run.id, { plan: '# Plan\nStep 1' })
     fSlots.finish(advance(fSlots).id, { verdict: 'accepted' })
     const implSlots = advance(fSlots, 'execute')
@@ -4797,5 +3953,128 @@ describe('Open-mode plan publish intent, recovery, failure matrix, legacy repair
     )
     fSlots.finish(implSlots.id, { answer: 'Text-only response without file edits.' })
     expect(fSlots.repo.collaboration(fSlots.sessionId)?.unreviewedCodeActor).toBeUndefined()
+  })
+
+  it('projects workflowHandoff only for automatic agent handoff prompts across read, readPage, and beginRun patch', async () => {
+    const f = await fixture(':memory:', undefined, { primary: 'codex' })
+    f.finish(f.first.run.id, { plan: '# Plan v1\nInitial plan.' })
+
+    // 1. Root user `/plan` prompt is user-authored, never a workflow handoff.
+    const rootMessage = f.repo
+      .read(f.sessionId)
+      .messages.find((message) => message.id === f.first.run.userMessageId)
+    expect(rootMessage?.workflowHandoff).toBeUndefined()
+
+    // 2. Automatic plan_review handoff from Lead (codex) -> Chief Advisor (claude).
+    const beforeReview = f.repo.collaboration(f.sessionId)!
+    const nextReview = advanceAutomaticCollaboration(beforeReview, DEFAULT_COLLABORATION_LIMITS)
+    const reviewStarted = f.repo.beginRun({
+      sessionId: f.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Review Plan v1.',
+      commentIds: [],
+      expectedCommentsRevision: f.drafts().commentsRevision,
+      agentId: nextReview.actor,
+      settingsRevision: f.db.sessionRepository.find(f.sessionId)!.settingsRevision,
+      model: null,
+      effort: null,
+      preserveDraftComments: true,
+      expectedCollaborationRevision: beforeReview.revision,
+      collaboration: nextReview,
+    })
+    const reviewRun = reviewStarted.run
+    const expectedReviewHandoff = { fromAgentId: 'codex', fromLabel: 'Lead' }
+    expect(
+      reviewStarted.patch.messages?.find((change) => change.message.id === reviewRun.userMessageId)
+        ?.message.workflowHandoff,
+    ).toEqual(expectedReviewHandoff)
+    const reviewMsgFromRead = f.repo
+      .read(f.sessionId)
+      .messages.find((message) => message.id === reviewRun.userMessageId)
+    expect(reviewMsgFromRead?.workflowHandoff).toEqual(expectedReviewHandoff)
+
+    const reviewPage = f.repo.readPage({ scope: 'messages', sessionId: f.sessionId })
+    if (reviewPage.scope !== 'messages') throw Error('Expected messages page')
+    expect(
+      reviewPage.messages.find((item) => item.message.id === reviewRun.userMessageId)?.message
+        .workflowHandoff,
+    ).toEqual(expectedReviewHandoff)
+
+    // 3. After changes_requested, automatic plan revision handoff from Chief Advisor -> Lead.
+    f.finish(reviewRun.id, { verdict: 'changes_requested', answer: 'Tighten error handling.' })
+    const beforeRevision = f.repo.collaboration(f.sessionId)!
+    const nextRevision = {
+      ...advanceAutomaticCollaboration(beforeRevision, DEFAULT_COLLABORATION_LIMITS),
+      reviewerRoleDisplayName: 'Chief Advisor',
+    }
+    const revisionStarted = f.repo.beginRun({
+      sessionId: f.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Update Plan v1 based on the review.',
+      commentIds: [],
+      expectedCommentsRevision: f.drafts().commentsRevision,
+      agentId: nextRevision.actor,
+      settingsRevision: f.db.sessionRepository.find(f.sessionId)!.settingsRevision,
+      model: null,
+      effort: null,
+      preserveDraftComments: true,
+      expectedCollaborationRevision: beforeRevision.revision,
+      collaboration: nextRevision,
+    })
+    const revisionRun = revisionStarted.run
+    const expectedRevisionHandoff = { fromAgentId: 'claude', fromLabel: 'Chief Advisor' }
+    expect(
+      revisionStarted.patch.messages?.find(
+        (change) => change.message.id === revisionRun.userMessageId,
+      )?.message.workflowHandoff,
+    ).toEqual(expectedRevisionHandoff)
+    expect(
+      f.repo.read(f.sessionId).messages.find((message) => message.id === revisionRun.userMessageId)
+        ?.workflowHandoff,
+    ).toEqual(expectedRevisionHandoff)
+
+    // 4. After accepted, user-clicked `execute` action has a collaboration_action_receipt -> NOT a workflowHandoff.
+    f.finish(revisionRun.id, { plan: '# Plan v2\nTightened error handling.' })
+    const reviewRun2 = advance(f)
+    f.finish(reviewRun2.id, { verdict: 'accepted', answer: 'Looks solid.' })
+    const beforeExecute = f.repo.collaboration(f.sessionId)!
+    const executeClientId = randomUUID()
+    const preparedExecute = f.repo.prepareCollaborationAction(
+      {
+        sessionId: f.sessionId,
+        taskId: beforeExecute.id,
+        revision: beforeExecute.revision,
+        clientMessageId: executeClientId,
+        action: 'execute',
+      },
+      DEFAULT_COLLABORATION_LIMITS,
+    )
+    if (!preparedExecute.next) throw Error('Expected prepared execute next stage')
+    const executeStarted = f.repo.beginRun({
+      sessionId: f.sessionId,
+      clientMessageId: executeClientId,
+      content: 'Implement Plan v2.',
+      commentIds: [],
+      expectedCommentsRevision: f.drafts().commentsRevision,
+      agentId: preparedExecute.next.actor,
+      settingsRevision: f.db.sessionRepository.find(f.sessionId)!.settingsRevision,
+      model: null,
+      effort: null,
+      preserveDraftComments: true,
+      expectedCollaborationRevision: beforeExecute.revision,
+      collaboration: preparedExecute.next,
+      collaborationActionReceiptId: preparedExecute.receipt.id,
+    })
+    expect(
+      executeStarted.patch.messages?.find(
+        (change) => change.message.id === executeStarted.run.userMessageId,
+      )?.message.workflowHandoff,
+    ).toBeUndefined()
+    expect(
+      f.repo
+        .read(f.sessionId)
+        .messages.find((message) => message.id === executeStarted.run.userMessageId)
+        ?.workflowHandoff,
+    ).toBeUndefined()
   })
 })

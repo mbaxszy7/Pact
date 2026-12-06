@@ -7,6 +7,8 @@ import { describe, expect, it } from 'vitest'
 
 import type { DefaultSessionSettings } from '@pact/contracts'
 
+import { defaultBuiltInAdvisorRole } from '@pact/contracts'
+
 import type { PersistedWorkspaceFileChange } from './workspace-changes-repository.js'
 
 import { PactDatabase } from './pact-database.js'
@@ -14,16 +16,8 @@ import { agentEventJournal, workspaceRestoreOps } from './schema/index.js'
 
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
 const settings: DefaultSessionSettings = {
-  primaryAgentId: 'codex',
-  secondaryAgentId: 'claude',
-  agents: {
-    claude: { model: null, effort: null },
-    codex: { model: null, effort: null },
-    agy: { model: null, effort: null },
-  },
-  maxDiscussionRounds: 6,
-  maxReviewCycles: 3,
-  maxRepairAttempts: 3,
+  lead: { agentId: 'codex', model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude')],
 }
 
 function oid(seed: string): string {

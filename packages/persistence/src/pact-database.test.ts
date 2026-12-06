@@ -12,6 +12,7 @@ import {
   CONVERSATION_PAGE_BYTES,
   CONVERSATION_PATCH_BYTES,
   CONVERSATION_PATCH_TEXT_BYTES,
+  defaultBuiltInAdvisorRole,
 } from '@pact/contracts'
 
 import { DEFAULT_APPEARANCE_SETTINGS, PactDatabase } from './index.js'
@@ -101,7 +102,11 @@ describe('Pact database migrations', () => {
           sql`SELECT payload FROM agent_event_journal WHERE session_id = ${sessionId} AND sequence = 0`,
         ),
       ).toEqual({ payload: '{"phase":"possibly_sent"}' })
-      expect(db.drizzle.get(sql`SELECT count(*) AS count FROM scheduling_handoffs`)).toEqual({
+      expect(
+        db.drizzle.get(
+          sql`SELECT count(*) AS count FROM sqlite_master WHERE type = 'table' AND name = 'scheduling_handoffs'`,
+        ),
+      ).toEqual({
         count: 0,
       })
       expect(db.drizzle.get(sql`SELECT count(*) AS count FROM __drizzle_migrations`)).toEqual({
@@ -285,17 +290,8 @@ describe('Pact database migrations', () => {
     }
     const sessionId = randomUUID()
     const settings = {
-      primaryAgentId: 'codex' as const,
-      secondaryAgentId: 'claude' as const,
-      agents: {
-        claude: { model: null, effort: null },
-        codex: { model: null, effort: null },
-        agy: { model: null, effort: null },
-      },
-      maxDiscussionRounds: 6,
-
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: 'codex' as const, model: null, effort: null },
+      roles: [defaultBuiltInAdvisorRole('claude' as const)],
     }
     database.projectCatalogRepository.add(project)
 
@@ -318,22 +314,26 @@ describe('Pact database migrations', () => {
       activity: { state: 'idle' },
       hasUnread: false,
       settings: {
-        ...settings,
-        agents: {
-          claude: { ...settings.agents.claude, speed: 'native' },
-          codex: { ...settings.agents.codex, speed: 'native' },
-          agy: { ...settings.agents.agy, speed: 'native' },
-        },
-        permissionModes: { claude: 'ask', codex: 'native', agy: 'ask' },
+        lead: { ...settings.lead, speed: 'native', permissionMode: 'native' },
+        roles: settings.roles.map((role) => ({ ...role, definitionRevision: 1, retiredAt: null })),
       },
       settingsRevision: 1,
       createdAt: project.createdAt,
       updatedAt: project.createdAt,
     })
 
-    const updatedSettings = { ...settings, maxDiscussionRounds: 4 }
+    const updatedSettings = {
+      ...settings,
+      lead: { ...settings.lead, model: 'gpt-5.4', effort: 'high' },
+    }
     expect(database.sessionRepository.saveSettings(sessionId, updatedSettings)).toMatchObject({
-      session: { id: sessionId, settings: updatedSettings, settingsRevision: 2 },
+      session: {
+        id: sessionId,
+        settings: {
+          lead: { agentId: 'codex', model: 'gpt-5.4', effort: 'high' },
+        },
+        settingsRevision: 2,
+      },
     })
 
     expect(database.sessionRepository.archive(sessionId).session).toMatchObject({
@@ -1076,17 +1076,8 @@ function createConversationSession(database: PactDatabase): { sessionId: string 
   database.sessionRepository.create(
     { id: sessionId, projectId, title: 'New session', createdAt },
     {
-      primaryAgentId: 'codex',
-      secondaryAgentId: 'claude',
-      agents: {
-        claude: { model: null, effort: null },
-        codex: { model: 'gpt-5.6-sol', effort: 'high' },
-        agy: { model: null, effort: null },
-      },
-      maxDiscussionRounds: 6,
-
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: 'codex', model: 'gpt-5.6-sol', effort: 'high' },
+      roles: [defaultBuiltInAdvisorRole('claude')],
     },
   )
   return { sessionId }

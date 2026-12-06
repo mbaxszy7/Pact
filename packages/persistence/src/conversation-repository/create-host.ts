@@ -3,22 +3,16 @@ import type { WorkspaceArchiveRepository } from '../workspace-archive-repository
 import type { ConversationRepositoryHost } from './context.js'
 
 import * as collaborationQueries from './collaboration-queries.js'
-import * as confirmedUnsentQueries from './confirmed-unsent-queries.js'
 import * as eventStreamQueries from './event-stream-queries.js'
 import * as handoffSourceQueries from './handoff-source-queries.js'
-import * as handoffWorkflowQueries from './handoff-workflow-queries.js'
 import { createSourceQueries } from './helpers.js'
 import * as mediaAndBodyQueries from './media-and-body-queries.js'
 import * as messageWindowQueries from './message-window-queries.js'
 import * as nativeControlQueries from './native-control-queries.js'
 import * as nativeRebuildQueries from './native-rebuild-queries.js'
-import * as preparedInputQueries from './prepared-input-queries.js'
 import * as queueAndSteerQueries from './queue-and-steer-queries.js'
-import * as relayDecisionQueries from './relay-decision-queries.js'
-import * as relayWorkflowSnapshotQueries from './relay-workflow-snapshot-queries.js'
 import * as reviewFindingsQueries from './review-findings-queries.js'
 import * as runLifecycleQueries from './run-lifecycle-queries.js'
-import * as schedulingQueries from './scheduling-queries.js'
 import * as workflowPlanQueries from './workflow-plan-queries.js'
 
 export function createConversationRepositoryHost(
@@ -28,8 +22,6 @@ export function createConversationRepositoryHost(
   const host: ConversationRepositoryHost = {
     database,
     archives,
-    schedulingListeners: new Set(),
-    schedulingRecoveryEpoch: undefined,
     observations: new Map(),
     handoffSourceAgentsCache: new Map(),
     completeReadCount: 0,
@@ -41,18 +33,6 @@ export function createConversationRepositoryHost(
       activity: { queries: 0, returnedRows: 0 },
     },
     sourceQueries: createSourceQueries(database),
-    recordSchedulingRecoveryOrigin: (...args) =>
-      schedulingQueries.recordSchedulingRecoveryOrigin(host, ...args),
-    refreshSchedulingRecoveryFacts: (...args) =>
-      schedulingQueries.refreshSchedulingRecoveryFacts(host, ...args),
-    cancelSchedulingRecoveryFaults: (...args) =>
-      schedulingQueries.cancelSchedulingRecoveryFaults(host, ...args),
-    schedulingChanged: (...args) => schedulingQueries.schedulingChanged(host, ...args),
-    recordSchedulingBusinessActivity: (...args) =>
-      schedulingQueries.recordSchedulingBusinessActivity(host, ...args),
-    schedulingSettings: (...args) => schedulingQueries.schedulingSettings(host, ...args),
-    schedulingConfigurationGeneration: (...args) =>
-      schedulingQueries.schedulingConfigurationGeneration(host, ...args),
     nativeIssueMetadata: (...args) => nativeControlQueries.nativeIssueMetadata(host, ...args),
     nativeMetadataTransaction: (...args) =>
       nativeControlQueries.nativeMetadataTransaction(host, ...args),
@@ -74,35 +54,8 @@ export function createConversationRepositoryHost(
     sessionHasNativeWork: (...args) => mediaAndBodyQueries.sessionHasNativeWork(host, ...args),
     inputBatchForMessage: (...args) => handoffSourceQueries.inputBatchForMessage(host, ...args),
     inputBatchForRun: (...args) => handoffSourceQueries.inputBatchForRun(host, ...args),
-    preparedInputSources: (...args) => preparedInputQueries.preparedInputSources(host, ...args),
-    userInformation: (...args) => preparedInputQueries.userInformation(host, ...args),
-    freezeUserInformation: (...args) => preparedInputQueries.freezeUserInformation(host, ...args),
-    preparedInputHandoff: (...args) => preparedInputQueries.preparedInputHandoff(host, ...args),
-    preparedSourceText: (...args) => preparedInputQueries.preparedSourceText(host, ...args),
-    preparedInformation: (...args) => preparedInputQueries.preparedInformation(host, ...args),
-    writePreparedInformation: (...args) =>
-      preparedInputQueries.writePreparedInformation(host, ...args),
-    supersedePausedPreparedInput: (...args) =>
-      preparedInputQueries.supersedePausedPreparedInput(host, ...args),
-    preparedExecutionFacts: (...args) => preparedInputQueries.preparedExecutionFacts(host, ...args),
-    readPreparedInput: (...args) => preparedInputQueries.readPreparedInput(host, ...args),
-    isCancelledPreparedInformation: (...args) =>
-      preparedInputQueries.isCancelledPreparedInformation(host, ...args),
-    closeCancelledPreparedInformation: (...args) =>
-      preparedInputQueries.closeCancelledPreparedInformation(host, ...args),
-    restorePreparedInformationDrafts: (...args) =>
-      preparedInputQueries.restorePreparedInformationDrafts(host, ...args),
-    preparedOriginalRequest: (...args) =>
-      preparedInputQueries.preparedOriginalRequest(host, ...args),
-    cancelPreparedInputDispatch: (...args) =>
-      preparedInputQueries.cancelPreparedInputDispatch(host, ...args),
-    preparedInputRecipient: (...args) => preparedInputQueries.preparedInputRecipient(host, ...args),
-    preparedInitialTaskRoles: (...args) =>
-      preparedInputQueries.preparedInitialTaskRoles(host, ...args),
-    admittedPreparedInputSelection: (...args) =>
-      preparedInputQueries.admittedPreparedInputSelection(host, ...args),
-    finalizePreparedInputDispatch: (...args) =>
-      preparedInputQueries.finalizePreparedInputDispatch(host, ...args),
+    userInformation: (...args) => handoffSourceQueries.userInformation(host, ...args),
+    freezeUserInformation: (...args) => handoffSourceQueries.freezeUserInformation(host, ...args),
     freezeInputBatch: (...args) => handoffSourceQueries.freezeInputBatch(host, ...args),
     freezeCollaborationAuthorization: (...args) =>
       handoffSourceQueries.freezeCollaborationAuthorization(host, ...args),
@@ -209,28 +162,6 @@ export function createConversationRepositoryHost(
     submittedRunReceipt: (...args) => messageWindowQueries.submittedRunReceipt(host, ...args),
     actionReceiptBasis: (...args) => collaborationQueries.actionReceiptBasis(host, ...args),
     authorityJson: (...args) => collaborationQueries.authorityJson(host, ...args),
-    activeRelayDecisionRow: (...args) => relayDecisionQueries.activeRelayDecisionRow(host, ...args),
-    relayWorkflowActionExecutionFingerprint: (...args) =>
-      relayDecisionQueries.relayWorkflowActionExecutionFingerprint(host, ...args),
-    codeRoleChangeAvailable: (...args) =>
-      relayDecisionQueries.codeRoleChangeAvailable(host, ...args),
-    relayWorkflowActionNext: (...args) =>
-      relayDecisionQueries.relayWorkflowActionNext(host, ...args),
-    planReviewLimits: (...args) => relayDecisionQueries.planReviewLimits(host, ...args),
-    planReviewLimitReached: (...args) => relayDecisionQueries.planReviewLimitReached(host, ...args),
-    planReviewExtensionAvailable: (...args) =>
-      relayDecisionQueries.planReviewExtensionAvailable(host, ...args),
-    isUnansweredRelaySuggestion: (...args) =>
-      relayDecisionQueries.isUnansweredRelaySuggestion(host, ...args),
-    discardUnansweredRelaySchedulingDecision: (...args) =>
-      relayDecisionQueries.discardUnansweredRelaySchedulingDecision(host, ...args),
-    relayDecisionReceipt: (...args) => relayDecisionQueries.relayDecisionReceipt(host, ...args),
-    retireRelayDecisionGates: (...args) =>
-      relayDecisionQueries.retireRelayDecisionGates(host, ...args),
-    recoverRelayDecisionGates: (...args) =>
-      relayDecisionQueries.recoverRelayDecisionGates(host, ...args),
-    assertRelayDecisionResolved: (...args) =>
-      relayDecisionQueries.assertRelayDecisionResolved(host, ...args),
     collaborationActionProjection: (...args) =>
       collaborationQueries.collaborationActionProjection(host, ...args),
     collaborationActionReceipt: (...args) =>
@@ -244,30 +175,6 @@ export function createConversationRepositoryHost(
       collaborationQueries.admitCollaborationAction(host, ...args),
     settleCollaborationAction: (...args) =>
       collaborationQueries.settleCollaborationAction(host, ...args),
-    workflowHandoff: (...args) => handoffWorkflowQueries.workflowHandoff(host, ...args),
-    recoveryHandoff: (...args) => handoffWorkflowQueries.recoveryHandoff(host, ...args),
-    assertSchedulingFreshness: (...args) =>
-      schedulingQueries.assertSchedulingFreshness(host, ...args),
-    relayCompletedTurn: (...args) => relayWorkflowSnapshotQueries.relayCompletedTurn(host, ...args),
-    relayWorkflowBusinessSources: (...args) =>
-      relayWorkflowSnapshotQueries.relayWorkflowBusinessSources(host, ...args),
-    relayWorkflowSnapshot: (...args) =>
-      relayWorkflowSnapshotQueries.relayWorkflowSnapshot(host, ...args),
-    freezeRelayWorkflowSources: (...args) =>
-      relayWorkflowSnapshotQueries.freezeRelayWorkflowSources(host, ...args),
-    workflowDecisionMessageHasImages: (...args) =>
-      relayWorkflowSnapshotQueries.workflowDecisionMessageHasImages(host, ...args),
-    planRevisionDocumentChunks: (...args) =>
-      handoffWorkflowQueries.planRevisionDocumentChunks(host, ...args),
-    planRevisionAnchorText: (...args) =>
-      handoffWorkflowQueries.planRevisionAnchorText(host, ...args),
-    planRevisionAnchorTarget: (...args) =>
-      handoffWorkflowQueries.planRevisionAnchorTarget(host, ...args),
-    decisionEvaluationReceipt: (...args) =>
-      schedulingQueries.decisionEvaluationReceipt(host, ...args),
-    schedulingBudget: (...args) => schedulingQueries.schedulingBudget(host, ...args),
-    handoffReceipt: (...args) => schedulingQueries.handoffReceipt(host, ...args),
-    executionInput: (...args) => confirmedUnsentQueries.executionInput(host, ...args),
     hasPendingRoutedContinuation: (...args) =>
       runLifecycleQueries.hasPendingRoutedContinuation(host, ...args),
     cancelPendingRoutedContinuation: (...args) =>

@@ -13,6 +13,7 @@ import {
   deriveCollaborationDecision,
   WORKSPACE_STATE_SYNC_MAX_EVENTS,
   WORKSPACE_STATE_SYNC_MAX_FILES_PER_EVENT,
+  defaultBuiltInAdvisorRole,
 } from '@pact/contracts'
 
 import { PactDatabase } from './pact-database.js'
@@ -31,16 +32,8 @@ import {
 
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
 const settings: DefaultSessionSettings = {
-  primaryAgentId: 'codex',
-  secondaryAgentId: 'claude',
-  agents: {
-    claude: { model: null, effort: null },
-    codex: { model: null, effort: null },
-    agy: { model: null, effort: null },
-  },
-  maxDiscussionRounds: 6,
-  maxReviewCycles: 3,
-  maxRepairAttempts: 3,
+  lead: { agentId: 'codex', model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude')],
 }
 
 const ownedDatabases: PactDatabase[] = []
@@ -276,6 +269,7 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
       .values([
         {
           sessionId: f.sessionId,
+          roleId: 'legacy:claude',
           agentId: 'claude',
           nativeSessionId: 'native-claude-1',
           bindingGeneration: 1,
@@ -285,6 +279,7 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
         },
         {
           sessionId: f.sessionId,
+          roleId: 'lead',
           agentId: 'codex',
           nativeSessionId: 'native-codex-1',
           bindingGeneration: 1,
@@ -324,6 +319,7 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
         sessionId: f.sessionId,
         userMessageId: f.userMsgId,
         agentId: 'claude',
+        roleId: 'legacy:claude',
         status: 'running',
         attemptCount: 1,
         settingsRevision: 1,
@@ -385,7 +381,7 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
       protocol: 'native-workflow-v1',
       id: taskId,
       sessionId: f.sessionId,
-      kind: 'build',
+      kind: 'plan',
       revision: 4,
       owner: 'codex',
       reviewer: 'claude',
@@ -740,7 +736,7 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
         attemptCount: 1,
         settingsRevision: 1,
         collaborationTaskId: taskId,
-        collaborationKind: 'build',
+        collaborationKind: 'plan',
         collaborationStage: 'code_review',
         model: null,
         effort: null,
@@ -752,7 +748,7 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
       .update(agentRuns)
       .set({
         collaborationTaskId: taskId,
-        collaborationKind: 'build',
+        collaborationKind: 'plan',
         collaborationStage: 'implement',
       })
       .where(eq(agentRuns.id, f.runId))
@@ -762,7 +758,7 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
       protocol: 'native-workflow-v1',
       id: taskId,
       sessionId: f.sessionId,
-      kind: 'build',
+      kind: 'plan',
       revision: 3,
       owner: 'codex',
       reviewer: 'claude',

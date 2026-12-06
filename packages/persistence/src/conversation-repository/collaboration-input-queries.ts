@@ -1,24 +1,23 @@
-import { and, asc, desc, eq, gt, inArray, isNull, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, sql } from 'drizzle-orm'
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 
 import {
   agentDisplayName,
+  BUILTIN_ADVISOR_ROLE_ID,
   COLLABORATION_PROTOCOL,
-  collaborationActor,
   collaborationAskActor,
   collaborationAskAvailable,
   collaborationInputGate,
   collaborationInputProcessing,
+  collaborationTurnAuthorizationSchema,
   collaborationWorkflowInputBasis,
-  isAgentInPair,
+  LEAD_ROLE_ID,
   MAX_COMMENTS_PER_MESSAGE,
   originSideChatSchema,
-  otherAgent,
   pactCommandRouteAllowed,
-  pactEntryPrimary,
   parseComposerCommandPrefix,
-  resolveActiveAgentPair,
+  stripRetiredCollaborationFields,
   type AnchoredComment,
   type CollaborationAskRef,
   type CollaborationReplyIntentBasis,
@@ -40,6 +39,8 @@ import {
   conversationImageAssets,
   conversationInputBatches,
   conversationQueueOperations,
+  roleDelegations,
+  sessionRoles,
   sessions,
   sessionSettingsRevisions,
   workflowTurns,
@@ -76,6 +77,7 @@ export function assertDecisionInput(
     | 'sessionId'
     | 'content'
     | 'replyToDecision'
+    | 'replaceTask'
     | 'freezeDrafts'
     | 'imageIds'
     | 'commentIds'
@@ -89,10 +91,17 @@ export function assertDecisionInput(
   const task = saved?.status === 'complete' ? undefined : saved
   const decision = task && collaborationInputProcessing(task).decision
   if (!input.replyToDecision) {
-    if (decision)
-      throw new RunOperationConflictError(
-        'Answer the current questions in the question card before sending another message. Your message draft was preserved.',
-      )
+    if (decision) {
+      const replacingRetiredBuild =
+        task.kind === 'build' &&
+        Boolean(input.replaceTask) &&
+        Boolean(parseComposerCommandPrefix(input.content, input.skills).pact)
+      if (!replacingRetiredBuild) {
+        throw new RunOperationConflictError(
+          'Answer the current questions in the question card before sending another message. Your message draft was preserved.',
+        )
+      }
+    }
     return
   }
   const ref = input.replyToDecision
@@ -126,7 +135,8 @@ export function assertDecisionInput(
     input.queueReturnOperationId ||
     input.route ||
     prefix.pact ||
-    prefix.route
+    prefix.route ||
+    prefix.roleSlug
   )
     throw new RunOperationConflictError(
       'Submit only the card answers. Your message, attachments and other drafts must stay separate.',
@@ -214,6 +224,60 @@ function freezeReplyIntent(
  * ask_only keeps its legacy identity checks; explanation_only binds the already-admitted
  * ordinary input and carries the semantic workflow basis inside the checkpoint.
  */
+function isVerifiedReviewTurn(
+  repo: ConversationRepositoryHost,
+  task: CollaborationTask,
+  review: NonNullable<CollaborationTask['review']>,
+): boolean {
+  const row = repo.database
+    .select()
+    .from(workflowTurns)
+    .where(eq(workflowTurns.runId, review.runId))
+    .get()
+  if (
+    !row ||
+    row.taskId !== task.id ||
+    !row.applied ||
+    !row.reportBodyId ||
+    row.verdictConflict ||
+    row.verdict !== review.verdict ||
+    row.inputSequence !== review.inputSequence ||
+    row.actor !== review.actor ||
+    row.inputSequence > task.inputSequence
+  )
+    return false
+  const run = repo.findRun(row.runId)
+  const auth = collaborationTurnAuthorizationSchema.safeParse(
+    stripRetiredCollaborationFields(JSON.parse(row.authorizationJson)),
+  )
+  if (
+    !run ||
+    !auth.success ||
+    run.sessionId !== task.sessionId ||
+    run.collaboration?.taskId !== task.id ||
+    run.forkSourceRunId ||
+    run.controlDisposition === 'abandoned' ||
+    run.status !== 'completed' ||
+    run.dispatchPhase !== 'ended' ||
+    run.nativeOutcome !== 'completed' ||
+    run.nativeEffectsState !== 'settled' ||
+    run.agentId !== row.actor ||
+    !repo.hasCompleteResponse(run.id) ||
+    !run.responseMessageId ||
+    auth.data.taskId !== task.id ||
+    auth.data.runId !== run.id ||
+    auth.data.actor !== row.actor ||
+    auth.data.stage !== row.stage ||
+    auth.data.inputSequence !== row.inputSequence ||
+    auth.data.taskRevision !== row.taskRevision ||
+    !isDeepStrictEqual(auth.data.planReference, review.planReference)
+  )
+    return false
+  const document = repo.documentReference(task.sessionId, row.reportBodyId)
+  const carrier = collaborationDocumentRow(repo, task.sessionId, document)
+  return carrier.sourceRunId === run.id && isDeepStrictEqual(document, review.document)
+}
+
 function freezeReplyCheckpoint(
   repo: ConversationRepositoryHost,
   task: CollaborationTask,
@@ -225,7 +289,6 @@ function freezeReplyCheckpoint(
   mode: 'ask_only' | 'explanation_only',
 ): CollaborationReplyIntentBasis | undefined {
   const status = task.status
-  const gate = repo.activeRelayDecisionRow(task.sessionId)
   if (
     waitingForWork ||
     (mode === 'ask_only' &&
@@ -234,12 +297,21 @@ function freezeReplyCheckpoint(
     status === 'complete' ||
     (mode === 'ask_only' && actor !== collaborationAskActor(task)) ||
     !collaborationAskAvailable(task) ||
-    (gate && !repo.isUnansweredRelaySuggestion(gate)) ||
     repo.nativeRecoveryBlocksInput(task.sessionId) ||
     repo.hasPendingRoutedContinuation(task.sessionId)
   )
     return undefined
-  const binding = repo.nativeContext(task.sessionId, actor)
+  const askIsReviewer =
+    task.stage === 'code_review' ||
+    (task.kind === 'review' && !task.lastCodeActor) ||
+    actor !== task.owner
+  const askRoleId =
+    task.reviewerRoleId !== undefined
+      ? askIsReviewer
+        ? task.reviewerRoleId
+        : LEAD_ROLE_ID
+      : undefined
+  const binding = repo.nativeContext(task.sessionId, actor, askRoleId)
   if (
     !binding?.nativeSessionId ||
     binding.bindingGeneration === undefined ||
@@ -248,21 +320,7 @@ function freezeReplyCheckpoint(
   )
     return undefined
   const review = task.review
-  if (review) {
-    const original = repo.relayCompletedTurn(
-      task,
-      repo.database.select().from(workflowTurns).where(eq(workflowTurns.runId, review.runId)).get(),
-    )
-    if (
-      !original ||
-      original.source.verdict !== review.verdict ||
-      original.source.inputSequence !== review.inputSequence ||
-      original.source.actor !== review.actor ||
-      !isDeepStrictEqual(original.source.document, review.document) ||
-      !isDeepStrictEqual(original.auth.planReference, review.planReference)
-    )
-      return undefined
-  }
+  if (review && !isVerifiedReviewTurn(repo, task, review)) return undefined
   if (task.planReference) {
     const document = collaborationDocumentRow(repo, task.sessionId, task.planReference.document)
     if (document.sourceRunId !== task.planReference.sourceRunId) return undefined
@@ -297,7 +355,6 @@ function freezeReplyCheckpoint(
     priorInputSequence: task.inputSequence,
     taskRevision: task.revision,
     ...(review ? { review } : {}),
-    stageRoles: task.stageRoles,
     planReference: task.planReference,
   }
 }
@@ -311,10 +368,11 @@ export function receiveCollaborationInput(
   ownerKey: string,
   waitingForWork = false,
   anchorRunId?: string,
-  rolePolicy?: CollaborationTask['rolePolicy'],
   options?: {
     originSideChat?: OriginSideChat
     syncMainOperationId?: string
+    targetRoleId?: string
+    targetRoleSlug?: string
   },
 ): ConversationPatch {
   return repo.database.transaction(() => {
@@ -403,6 +461,7 @@ export function receiveCollaborationInput(
       input.askOnly &&
       (prefix.pact ||
         prefix.route ||
+        prefix.roleSlug ||
         input.route ||
         freezeDrafts ||
         input.commentIds.length ||
@@ -419,7 +478,7 @@ export function receiveCollaborationInput(
     const inTaskReview = repo.isInTaskReviewCommand(candidate, prefix.pact)
     const workflowCommand = Boolean(prefix.pact) && !inTaskReview
     const settings = repo.database
-      .select()
+      .select({ leadAgentId: sessionSettingsRevisions.leadAgentId })
       .from(sessionSettingsRevisions)
       .where(
         and(
@@ -431,69 +490,94 @@ export function receiveCollaborationInput(
     if (!settings) {
       throw new RunOperationConflictError('Session settings are unavailable.')
     }
-    const activePair = resolveActiveAgentPair({
-      primaryAgentId: settings.primaryAgentId,
-      secondaryAgentId: settings.secondaryAgentId,
-    })
-    const allowedMembers =
-      !workflowCommand && candidate && candidate.owner !== candidate.reviewer
-        ? ([candidate.owner, candidate.reviewer] as const)
-        : activePair
-    if (!isAgentInPair(actor, allowedMembers)) {
+    const allowedMembers = new Set<RuntimeAgentId>([settings.leadAgentId])
+    const activeRoles = repo.database
+      .select({
+        id: sessionRoles.id,
+        slug: sessionRoles.slug,
+        agentId: sessionRoles.agentId,
+        capability: sessionRoles.capability,
+      })
+      .from(sessionRoles)
+      .where(and(eq(sessionRoles.sessionId, input.sessionId), isNull(sessionRoles.retiredAt)))
+      .all()
+    for (const role of activeRoles) allowedMembers.add(role.agentId)
+    let explicitRole: (typeof activeRoles)[number] | undefined
+    if (prefix.roleSlug) {
+      explicitRole = activeRoles.find((role) => role.slug === prefix.roleSlug)
+      if (!explicitRole) {
+        const retiredRole = repo.database
+          .select({ id: sessionRoles.id })
+          .from(sessionRoles)
+          .where(
+            and(
+              eq(sessionRoles.sessionId, input.sessionId),
+              eq(sessionRoles.slug, prefix.roleSlug),
+              isNotNull(sessionRoles.retiredAt),
+            ),
+          )
+          .limit(1)
+          .get()
+        throw new RunOperationConflictError(
+          retiredRole
+            ? `@${prefix.roleSlug} has been retired in this Session. Choose an active @role; your draft was preserved.`
+            : `No active role named @${prefix.roleSlug} is configured in this Session. Your draft was preserved.`,
+        )
+      }
+      if (prefix.pact === 'plan' && explicitRole.capability !== 'read_only') {
+        throw new RunOperationConflictError(
+          `Plan reviewer @${explicitRole.slug} must be a read-only role. Choose @advisor or another read-only role; your draft was preserved.`,
+        )
+      }
+    }
+    if (!workflowCommand && candidate) {
+      allowedMembers.add(candidate.owner)
+      allowedMembers.add(candidate.reviewer)
+    }
+    if (!allowedMembers.has(actor)) {
       throw new RunOperationConflictError(
         `${agentDisplayName(actor)} is not an active Agent in this Session.`,
       )
     }
-    if (prefix.route?.type === 'agent' && !isAgentInPair(prefix.route.agentId, allowedMembers)) {
+    if (prefix.route?.type === 'agent' && !allowedMembers.has(prefix.route.agentId)) {
       throw new RunOperationConflictError(
         `@${prefix.route.agentId} is not an active Agent in this Session.`,
       )
     }
-    if (input.route?.type === 'agent' && !isAgentInPair(input.route.agentId, allowedMembers)) {
+    if (input.route?.type === 'agent' && !allowedMembers.has(input.route.agentId)) {
       throw new RunOperationConflictError(
         `@${input.route.agentId} is not an active Agent in this Session.`,
       )
     }
     for (const skill of input.skills ?? []) {
-      if (!isAgentInPair(skill.agentId, allowedMembers)) {
+      if (!allowedMembers.has(skill.agentId)) {
         throw new RunOperationConflictError(
           `Skill /${skill.name} belongs to ${agentDisplayName(skill.agentId)}, which is not an active Agent in this Session.`,
         )
       }
     }
-    if (rolePolicy) {
-      const requestedRoute = input.route ?? prefix.route
-      const primary = prefix.pact
-        ? pactEntryPrimary(
-            prefix.pact,
-            settings.primaryAgentId,
-            requestedRoute?.type === 'agent' ? requestedRoute.agentId : undefined,
-            settings.secondaryAgentId,
-          )
-        : undefined
-      if (
-        requestedRoute?.type === 'all' ||
-        (requestedRoute?.type === 'agent' && requestedRoute.agentId !== actor) ||
-        !prefix.pact ||
-        !primary ||
-        actor !==
-          collaborationActor(
-            {
-              kind: prefix.pact,
-              owner: primary,
-              reviewer: otherAgent(primary, activePair),
-              rolePolicy,
-            },
-            prefix.pact === 'plan' ? 'plan' : prefix.pact === 'build' ? 'implement' : 'code_review',
-          )
+    if (!workflowCommand && candidate?.kind === 'build') {
+      throw new RunOperationConflictError(
+        '/build has been retired; historical /build tasks are read-only. Start a new /plan or /review to replace it.',
       )
-        throw new RunOperationConflictError('The queued workflow role changed before receipt.')
     }
     const anchor = anchorRunId ? repo.findRun(anchorRunId) : undefined
+    const anchorTaskId =
+      anchor?.collaboration?.taskId ??
+      (anchor?.delegationId
+        ? (() => {
+            const delegationRow = repo.database
+              .select({ parentRunId: roleDelegations.parentRunId })
+              .from(roleDelegations)
+              .where(eq(roleDelegations.id, anchor.delegationId))
+              .get()
+            return delegationRow
+              ? repo.findRun(delegationRow.parentRunId)?.collaboration?.taskId
+              : undefined
+          })()
+        : undefined)
     const task =
-      !workflowCommand && (!anchor || anchor.collaboration?.taskId === candidate?.id)
-        ? candidate
-        : undefined
+      !workflowCommand && (!anchor || anchorTaskId === candidate?.id) ? candidate : undefined
     assertTaskReplacement(repo, input, workflowCommand)
     if (
       (task && input.route && prefix.route && !isDeepStrictEqual(input.route, prefix.route)) ||
@@ -531,21 +615,70 @@ export function receiveCollaborationInput(
         ? {
             type: 'all' as const,
             firstAgentId: actor,
-            secondAgentId: otherAgent(actor, allowedMembers),
+            secondAgentId: [...allowedMembers].find((id) => id !== actor) ?? actor,
           }
         : input.route
+    const advisorRole = activeRoles.find((role) => role.id === BUILTIN_ADVISOR_ROLE_ID)
+    const replyDecisionRun = input.replyToDecision
+      ? repo.findRun(input.replyToDecision.runId)
+      : undefined
+    const lastCodeRunRoleId =
+      task?.codeRunId && task.lastCodeActor === actor
+        ? repo.findRun(task.codeRunId)?.roleId
+        : undefined
+    const lastCodeActiveRole =
+      lastCodeRunRoleId && lastCodeRunRoleId !== LEAD_ROLE_ID
+        ? activeRoles.find((role) => role.id === lastCodeRunRoleId && role.agentId === actor)
+        : undefined
+    const frozenTargetRoleId =
+      replyDecisionRun?.roleId ??
+      options?.targetRoleId ??
+      (prefix.pact === 'plan'
+        ? LEAD_ROLE_ID
+        : explicitRole
+          ? explicitRole.id
+          : prefix.pact === 'review' || inTaskReview
+            ? (advisorRole?.id ?? BUILTIN_ADVISOR_ROLE_ID)
+            : task?.kind === 'review' && !task.lastCodeActor
+              ? (task.reviewerRoleId ?? BUILTIN_ADVISOR_ROLE_ID)
+              : lastCodeActiveRole
+                ? lastCodeActiveRole.id
+                : actor === settings.leadAgentId
+                  ? LEAD_ROLE_ID
+                  : (
+                      activeRoles.find(
+                        (role) => role.id === BUILTIN_ADVISOR_ROLE_ID && role.agentId === actor,
+                      ) ?? activeRoles.find((role) => role.agentId === actor)
+                    )?.id)
+    const frozenTargetRoleSlug =
+      options?.targetRoleSlug ??
+      (frozenTargetRoleId === LEAD_ROLE_ID
+        ? LEAD_ROLE_ID
+        : explicitRole && explicitRole.id === frozenTargetRoleId
+          ? explicitRole.slug
+          : activeRoles.find((role) => role.id === frozenTargetRoleId)?.slug)
+    const frozenTargetRoleCapability = replyDecisionRun
+      ? replyDecisionRun.roleCapability
+      : frozenTargetRoleId && frozenTargetRoleId !== LEAD_ROLE_ID
+        ? activeRoles.find((role) => role.id === frozenTargetRoleId)?.capability
+        : undefined
+    const frozenPlanReviewerRoleId =
+      prefix.pact === 'plan' && explicitRole ? explicitRole.id : undefined
     const metadata = JSON.stringify({
       workflowCommand,
       ...(inTaskReview ? { inTaskReview: true } : {}),
       ...(input.routeIntent ? { routeIntent: input.routeIntent } : {}),
       replyIntentBasis: intent,
-      ...(rolePolicy ? { rolePolicy } : {}),
       skills: input.skills ?? [],
       imageIds: images.map((v) => v.id),
       commentIds: [],
       batchId: input.batchId ?? input.clientMessageId,
       freezeDrafts,
       route: frozenQueueRoute,
+      ...(frozenTargetRoleId ? { targetRoleId: frozenTargetRoleId } : {}),
+      ...(frozenTargetRoleSlug ? { targetRoleSlug: frozenTargetRoleSlug } : {}),
+      ...(frozenTargetRoleCapability ? { targetRoleCapability: frozenTargetRoleCapability } : {}),
+      ...(frozenPlanReviewerRoleId ? { planReviewerRoleId: frozenPlanReviewerRoleId } : {}),
       replyToDecision: input.replyToDecision,
       replaceTask: input.replaceTask,
       ...(originSideChat ? { originSideChat } : {}),
@@ -597,7 +730,6 @@ export function receiveCollaborationInput(
         deadline: new Date(Date.now() + 10 * 60_000).toISOString(),
       })
       .run()
-    repo.supersedePausedPreparedInput(input.sessionId, input.batchId ?? input.clientMessageId)
     repo.database
       .update(conversationBodyInputs)
       .set({ pendingReceiptId: input.clientMessageId })
@@ -646,22 +778,39 @@ export function receiveCollaborationInput(
         queuedOperationId: input.clientMessageId,
       })
     }
-    repo.database
-      .update(agentRuns)
-      .set({ peerProposalState: 'superseded' })
-      .where(
-        and(eq(agentRuns.sessionId, input.sessionId), eq(agentRuns.peerProposalState, 'pending')),
-      )
-      .run()
     if (input.queueReturnOperationId) {
       repo.requireInstalledQueueReturn(input.sessionId, input.queueReturnOperationId)
       repo.consumeQueuedReturn(input.sessionId, input.queueReturnOperationId)
     }
-    const relayGate = repo.activeRelayDecisionRow(input.sessionId)
-    if (relayGate && repo.isUnansweredRelaySuggestion(relayGate))
-      repo.discardUnansweredRelaySchedulingDecision(input.sessionId, false)
-    if (!workflowCommand && !inTaskReview)
+    if (!workflowCommand && !inTaskReview) {
+      if (!askOnly && task && task.awaitingDelegationId) {
+        const cancelled = repo.database
+          .update(roleDelegations)
+          .set({
+            status: 'cancelled',
+            declineReason: 'superseded_by_user_input',
+            resumeClaimedAt: now,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(roleDelegations.id, task.awaitingDelegationId),
+              eq(roleDelegations.sessionId, input.sessionId),
+              inArray(roleDelegations.status, ['queued_on_turn', 'awaiting_approval', 'approved']),
+            ),
+          )
+          .returning({ id: roleDelegations.id })
+          .get()
+        if (cancelled) {
+          saveCollaboration(repo, {
+            ...task,
+            awaitingDelegationId: undefined,
+            revision: task.revision + 1,
+          })
+        }
+      }
       repo.registerWorkflowInput(input.sessionId, input.clientMessageId, askOnly)
+    }
     return repo.createPatch(input.sessionId, {
       receivedInputIds: [input.clientMessageId],
       ...(waitingForWork ? { queuedInputIds: [input.clientMessageId] } : {}),
@@ -838,6 +987,41 @@ function recoverUnsentPlanQuestions(repo: ConversationRepositoryHost): void {
   }
 }
 
+function recoverUnsentWorkflowTurns(repo: ConversationRepositoryHost): void {
+  let afterSession = ''
+  for (;;) {
+    const rows = repo.database
+      .select({ sessionId: collaborationTasks.sessionId, runId: agentRuns.id })
+      .from(collaborationTasks)
+      .innerJoin(
+        agentRuns,
+        sql`${agentRuns.id}=json_extract(${collaborationTasks.stateJson}, '$.runId')`,
+      )
+      .innerJoin(workflowTurns, eq(workflowTurns.runId, agentRuns.id))
+      .where(
+        and(
+          sql`${collaborationTasks.active} = 1`,
+          gt(collaborationTasks.sessionId, afterSession),
+          eq(workflowTurns.taskId, collaborationTasks.id),
+          eq(workflowTurns.applied, false),
+          inArray(agentRuns.status, ['failed', 'interrupted']),
+          inArray(agentRuns.dispatchPhase, ['not_sent', 'rejected']),
+          sql`coalesce(json_extract(${workflowTurns.authorizationJson}, '$.replyIntentBasis.kind'), '') <> 'ask_only'`,
+        ),
+      )
+      .orderBy(asc(collaborationTasks.sessionId))
+      .limit(25)
+      .all()
+    if (!rows.length) return
+    for (const { runId } of rows) {
+      const run = repo.findRun(runId)
+      if (run && workflowInputWasNotSent(repo, run))
+        finishCollaboration(repo, runId, false, 'Application restarted before sending the turn.')
+    }
+    afterSession = rows.at(-1)!.sessionId
+  }
+}
+
 export function recoverCollaborationTasks(repo: ConversationRepositoryHost): void {
   reconcileCollaborationActionReceipts(repo)
   // A saved grant is audit history, never a queue to resume after restart.
@@ -912,6 +1096,54 @@ export function recoverCollaborationTasks(repo: ConversationRepositoryHost): voi
       sql`${sessions.id} IN (SELECT i.session_id FROM collaboration_inputs i WHERE i.state IN ('accepted','blocked'))`,
     )
     .run()
+  // Cancel pending delegations across restart and clear any orphan awaitingDelegationId so /plan
+  // tasks never deadlock in waiting with empty actions (Invariants I6, I12).
+  const restartNow = new Date().toISOString()
+  repo.database
+    .update(roleDelegations)
+    .set({
+      status: 'cancelled',
+      declineReason: 'application_restarted',
+      resumeClaimedAt: restartNow,
+      updatedAt: restartNow,
+    })
+    .where(
+      inArray(roleDelegations.status, [
+        'queued_on_turn',
+        'awaiting_approval',
+        'approved',
+        'running',
+      ]),
+    )
+    .run()
+  repo.database
+    .update(roleDelegations)
+    .set({
+      resumeClaimedAt: restartNow,
+      updatedAt: restartNow,
+    })
+    .where(
+      and(
+        inArray(roleDelegations.status, ['completed', 'declined', 'failed']),
+        isNull(roleDelegations.resumeClaimedAt),
+      ),
+    )
+    .run()
+  repo.database
+    .update(collaborationTasks)
+    .set({
+      stateJson: sql`json_set(json_remove(${collaborationTasks.stateJson}, '$.awaitingDelegationId'), '$.nextStage', 'plan')`,
+    })
+    .where(
+      and(
+        eq(collaborationTasks.active, true),
+        sql`json_extract(${collaborationTasks.stateJson}, '$.protocol') = ${COLLABORATION_PROTOCOL}`,
+        sql`json_extract(${collaborationTasks.stateJson}, '$.status') <> 'complete'`,
+        sql`json_extract(${collaborationTasks.stateJson}, '$.awaitingDelegationId') IS NOT NULL`,
+      ),
+    )
+    .run()
+  recoverUnsentWorkflowTurns(repo)
   // Keep native outcome/current work intact; unfinished automation restarts paused.
   const limitPaused = sql`(json_extract(${collaborationTasks.stateJson}, '$.automation') = 'paused' AND json_extract(${collaborationTasks.stateJson}, '$.pauseReason') = 'limit' AND json_extract(${collaborationTasks.stateJson}, '$.kind') = 'plan' AND json_extract(${collaborationTasks.stateJson}, '$.stage') IN ('plan', 'reply') AND json_extract(${collaborationTasks.stateJson}, '$.status') = 'waiting' AND json_extract(${collaborationTasks.stateJson}, '$.pendingWork') IS NULL AND json_extract(${collaborationTasks.stateJson}, '$.inputProcessing.pending') IS NULL)`
   repo.database
@@ -928,6 +1160,5 @@ export function recoverCollaborationTasks(repo: ConversationRepositoryHost): voi
     )
     .run()
   recoverUnsentPlanQuestions(repo)
-  repo.recoverRelayDecisionGates()
   recoverIncompleteSyncMainOperations(repo.database)
 }

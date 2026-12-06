@@ -1,28 +1,33 @@
 import { and, desc, eq, isNull, ne, sql } from 'drizzle-orm'
 
-import type { RuntimeAgentId } from '@pact/contracts'
+import { LEAD_ROLE_ID } from '@pact/contracts'
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
 import {
   agentRuns,
   nativeAgentContexts,
+  nativeForkIntents,
   nativeRebuildOperations,
   sessionForkOperations,
-  sessionSettingsRevisions,
+  sessionRoles,
   nativePresenceMetadata,
   projects,
   sessions,
 } from './schema/index.js'
 import {
   projectSessionIssues,
-  type SessionIssueRun,
   type SessionIssueContext,
+  type SessionIssueOperationEntry,
+  type SessionIssueRun,
 } from './session-issues.js'
 
 const issueRunColumns = {
   id: agentRuns.id,
   agentId: agentRuns.agentId,
+  roleId: agentRuns.roleId,
+  roleDisplayName: agentRuns.roleDisplayName,
+  rolePersistence: agentRuns.rolePersistence,
   status: agentRuns.status,
   dispatchPhase: agentRuns.dispatchPhase,
   nativeOutcome: agentRuns.nativeOutcome,
@@ -40,6 +45,7 @@ function projectNativeIssueRun(
   return row
     ? {
         ...row,
+        roleDisplayName: row.roleDisplayName ?? undefined,
         nativeOutcome: row.nativeOutcome ?? undefined,
         nativeEffectsState: row.nativeEffectsState ?? undefined,
         failureKind: row.failureKind ?? undefined,
@@ -51,8 +57,27 @@ function projectNativeIssueRun(
 
 /** Narrow current metadata only; no private JSON decoding, bodies or native I/O. */
 export function nativeSessionIssueMetadata(database: PactDrizzleDatabase, sessionId: string) {
+  const roleRows = database
+    .select({
+      id: sessionRoles.id,
+      displayName: sessionRoles.displayName,
+      capability: sessionRoles.capability,
+      retiredAt: sessionRoles.retiredAt,
+    })
+    .from(sessionRoles)
+    .where(eq(sessionRoles.sessionId, sessionId))
+    .all()
+  const activeRoleIds = [
+    LEAD_ROLE_ID,
+    ...roleRows
+      .filter((row) => row.retiredAt === null && row.capability === 'write')
+      .map((row) => row.id),
+  ]
+  const roleDisplayNames = new Map(roleRows.map((row) => [row.id, row.displayName]))
+
   const contexts: SessionIssueContext[] = database
     .select({
+      roleId: nativeAgentContexts.roleId,
       agentId: nativeAgentContexts.agentId,
       nativeSessionId: nativeAgentContexts.nativeSessionId,
       bindingGeneration: nativeAgentContexts.bindingGeneration,
@@ -66,9 +91,14 @@ export function nativeSessionIssueMetadata(database: PactDrizzleDatabase, sessio
     })
     .from(nativeAgentContexts)
     .where(eq(nativeAgentContexts.sessionId, sessionId))
-    .limit(3)
+    .orderBy(
+      sql`CASE WHEN ${nativeAgentContexts.roleId} = ${LEAD_ROLE_ID} THEN 0 ELSE 1 END`,
+      desc(nativeAgentContexts.updatedAt),
+    )
     .all()
     .map((row) => ({
+      roleId: row.roleId,
+      roleDisplayName: roleDisplayNames.get(row.roleId),
       agentId: row.agentId,
       nativeSessionId: row.nativeSessionId,
       bindingGeneration: row.bindingGeneration,
@@ -81,32 +111,46 @@ export function nativeSessionIssueMetadata(database: PactDrizzleDatabase, sessio
       lastRunId: row.lastRunId ?? undefined,
       executorId: row.executorId ?? undefined,
     }))
-  const activeSettings = database
-    .select({
-      primaryAgentId: sessionSettingsRevisions.primaryAgentId,
-      secondaryAgentId: sessionSettingsRevisions.secondaryAgentId,
-    })
-    .from(sessions)
-    .innerJoin(
-      sessionSettingsRevisions,
+
+  const unsettledColdRuns = database
+    .select(issueRunColumns)
+    .from(agentRuns)
+    .where(
       and(
-        eq(sessionSettingsRevisions.sessionId, sessions.id),
-        eq(sessionSettingsRevisions.revision, sessions.settingsRevision),
+        eq(agentRuns.sessionId, sessionId),
+        eq(agentRuns.rolePersistence, 'ephemeral_cold'),
+        ne(agentRuns.controlDisposition, 'abandoned'),
+        isNull(agentRuns.forkSourceRunId),
+        sql`(${agentRuns.status} IN ('starting', 'running', 'recovering')
+          OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
+          OR (${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${agentRuns.nativeOutcome} IS NULL))`,
       ),
     )
-    .where(eq(sessions.id, sessionId))
-    .get()
-  const activeAgents: readonly [RuntimeAgentId, RuntimeAgentId] | undefined = activeSettings
-    ? [activeSettings.primaryAgentId, activeSettings.secondaryAgentId]
-    : undefined
-  const readRun = (agentId: RuntimeAgentId, generation?: number, unacknowledged = false) =>
+    .orderBy(desc(agentRuns.createdAt), desc(sql`${agentRuns}.rowid`))
+    .limit(8)
+    .all()
+
+  const rebuildRoleRows = database
+    .select({ roleId: nativeRebuildOperations.roleId })
+    .from(nativeRebuildOperations)
+    .where(eq(nativeRebuildOperations.sessionId, sessionId))
+    .all()
+
+  const persistentRoleIds = new Set<string>([
+    ...activeRoleIds,
+    ...contexts.map((ctx) => ctx.roleId ?? LEAD_ROLE_ID),
+    ...rebuildRoleRows.map((row) => row.roleId),
+  ])
+
+  const readRun = (roleId: string, generation?: number, unacknowledged = false) =>
     database
       .select(issueRunColumns)
       .from(agentRuns)
       .where(
         and(
           eq(agentRuns.sessionId, sessionId),
-          eq(agentRuns.agentId, agentId),
+          eq(agentRuns.roleId, roleId),
+          eq(agentRuns.rolePersistence, 'persistent'),
           isNull(agentRuns.forkSourceRunId),
           generation === undefined
             ? undefined
@@ -122,15 +166,23 @@ export function nativeSessionIssueMetadata(database: PactDrizzleDatabase, sessio
       .orderBy(desc(agentRuns.createdAt), desc(sql`${agentRuns}.rowid`))
       .limit(1)
       .get()
-  const runs = (['codex', 'claude', 'agy'] as const).map((agentId) => {
-    const context = contexts.find((row) => row.agentId === agentId)
+
+  const persistentRuns = [...persistentRoleIds].map((roleId) => {
+    const context = contexts.find((row) => row.roleId === roleId)
     return projectNativeIssueRun(
-      (!context ? readRun(agentId, undefined, true) : undefined) ??
-        readRun(agentId, context?.bindingGeneration),
+      (!context || !context.nativeSessionId ? readRun(roleId, undefined, true) : undefined) ??
+        readRun(roleId, context?.bindingGeneration),
     )
   })
+  const runs: Array<SessionIssueRun | undefined> = [
+    ...persistentRuns,
+    ...unsettledColdRuns.map((row) => projectNativeIssueRun(row)),
+  ]
   const cursors = contexts.map((context) => {
-    if (!context.lastRunId || context.bindingGeneration === undefined) return undefined
+    if (!context.lastRunId || !context.nativeSessionId || context.bindingGeneration === undefined) {
+      return undefined
+    }
+    const roleId = context.roleId ?? LEAD_ROLE_ID
     return projectNativeIssueRun(
       database
         .select(issueRunColumns)
@@ -139,14 +191,15 @@ export function nativeSessionIssueMetadata(database: PactDrizzleDatabase, sessio
           and(
             eq(agentRuns.id, context.lastRunId),
             eq(agentRuns.sessionId, sessionId),
-            eq(agentRuns.agentId, context.agentId),
+            eq(agentRuns.roleId, roleId),
             eq(agentRuns.nativeSessionId, context.nativeSessionId),
             eq(agentRuns.bindingGeneration, context.bindingGeneration),
             ne(agentRuns.controlDisposition, 'abandoned'),
             isNull(agentRuns.forkSourceRunId),
             sql`NOT EXISTS (
               SELECT 1 FROM agent_runs AS later
-              WHERE later.session_id=${sessionId} AND later.agent_id=${context.agentId}
+              WHERE later.session_id=${sessionId} AND later.role_id=${roleId}
+                AND later.role_persistence='persistent'
                 AND later.binding_generation=${context.bindingGeneration}
                 AND later.rowid > (SELECT rowid FROM agent_runs WHERE id=${context.lastRunId})
                 AND (later.status NOT IN ('failed','interrupted')
@@ -157,10 +210,11 @@ export function nativeSessionIssueMetadata(database: PactDrizzleDatabase, sessio
         .get(),
     )
   })
-  const operations = (['codex', 'claude', 'agy'] as const).flatMap((agentId) => {
+  const operations: SessionIssueOperationEntry[] = [...persistentRoleIds].flatMap((roleId) => {
     const row = database
       .select({
         id: nativeRebuildOperations.id,
+        agentId: nativeRebuildOperations.agentId,
         stage: nativeRebuildOperations.stage,
         provisionalNativeSessionId: nativeRebuildOperations.provisionalNativeSessionId,
         checkAction: nativeRebuildOperations.checkAction,
@@ -169,7 +223,7 @@ export function nativeSessionIssueMetadata(database: PactDrizzleDatabase, sessio
       .where(
         and(
           eq(nativeRebuildOperations.sessionId, sessionId),
-          eq(nativeRebuildOperations.agentId, agentId),
+          eq(nativeRebuildOperations.roleId, roleId),
         ),
       )
       .orderBy(desc(nativeRebuildOperations.createdAt), desc(nativeRebuildOperations.id))
@@ -178,9 +232,11 @@ export function nativeSessionIssueMetadata(database: PactDrizzleDatabase, sessio
     return row
       ? [
           {
-            agentId,
+            roleId,
+            agentId: row.agentId,
             operation: {
-              ...row,
+              id: row.id,
+              stage: row.stage,
               provisionalNativeSessionId: row.provisionalNativeSessionId ?? undefined,
               checkAction: row.checkAction ?? undefined,
             },
@@ -205,9 +261,10 @@ export function nativeSessionIssueMetadata(database: PactDrizzleDatabase, sessio
   })
   return {
     issues: projectSessionIssues(sessionId, contexts, runs, cursors, incomplete, operations, {
-      activeAgents,
+      activeRoleIds,
+      roleDisplayNames,
     }),
-    bindings: contexts.length,
+    bindings: contexts.filter((ctx) => Boolean(ctx.nativeSessionId)).length,
   }
 }
 
@@ -216,16 +273,38 @@ export function refreshNativeSessionMetadata(
   sessionId: string,
 ): void {
   const facts = nativeSessionIssueMetadata(database, sessionId)
-  const fork = database
-    .select({ ready: sessionForkOperations.ready })
-    .from(sessionForkOperations)
-    .where(eq(sessionForkOperations.sessionId, sessionId))
-    .get()
+  const unreadyFork = Boolean(
+    database
+      .select({ id: sessionForkOperations.id })
+      .from(sessionForkOperations)
+      .where(
+        and(
+          eq(sessionForkOperations.sessionId, sessionId),
+          sql`(
+            ${sessionForkOperations.ready}=0
+            OR NOT EXISTS (SELECT 1 FROM ${nativeForkIntents} i WHERE i.operation_id=${sessionForkOperations.id})
+            OR EXISTS (
+              SELECT 1 FROM ${nativeForkIntents} i
+              WHERE i.operation_id=${sessionForkOperations.id}
+                AND NOT EXISTS (
+                  SELECT 1 FROM ${nativeAgentContexts} c
+                  WHERE c.session_id=${sessionForkOperations.sessionId}
+                    AND (
+                      (c.agent_id=i.agent_id AND c.native_session_id IS NOT NULL)
+                      OR (c.role_id=${LEAD_ROLE_ID} AND c.binding_generation > 1)
+                    )
+                )
+            )
+          )`,
+        ),
+      )
+      .limit(1)
+      .get(),
+  )
   updateSessionNativeMetadata(
     database,
     sessionId,
-    Boolean(fork && (!fork.ready || facts.bindings < 2)) ||
-      facts.issues.agents.some((issue) => issue.phase !== 'resolved'),
+    unreadyFork || facts.issues.agents.some((issue) => issue.phase !== 'resolved'),
   )
 }
 

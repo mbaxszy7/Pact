@@ -3,6 +3,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
 
+import { defaultBuiltInAdvisorRole, type DefaultSessionSettings } from '@pact/contracts'
+
 import { PactDatabase } from './pact-database.js'
 import { agentRuns, conversationImageAssets, sessions } from './schema/index.js'
 
@@ -19,19 +21,10 @@ async function fixture() {
     owner = randomUUID(),
     projectId = randomUUID(),
     now = new Date().toISOString()
-  const settings = {
-    primaryAgentId: 'codex',
-    secondaryAgentId: 'claude',
-    agents: {
-      codex: { model: null, effort: null },
-      claude: { model: null, effort: null },
-      agy: { model: null, effort: null },
-    },
-    maxDiscussionRounds: 6,
-
-    maxReviewCycles: 3,
-    maxRepairAttempts: 3,
-  } as const
+  const settings: DefaultSessionSettings = {
+    lead: { agentId: 'codex', model: null, effort: null },
+    roles: [defaultBuiltInAdvisorRole('claude')],
+  }
   db.projectCatalogRepository.add({
     id: projectId,
     name: 'Images',
@@ -187,7 +180,8 @@ it('keeps immutable Fork images readable after deleting their original Session',
   const answer = f.repo
     .read(f.sessionId)
     .messages.findLast((message) => message.role === 'assistant')!
-  const selection = f.repo.selectForkSource(f.sessionId, answer.id, f.settings, 1)
+  const sessionSettings = f.db.sessionRepository.find(f.sessionId)!.settings
+  const selection = f.repo.selectForkSource(f.sessionId, answer.id, sessionSettings, 1)
   const boundary = (
     agentId: 'codex' | 'claude',
     runId: string,

@@ -111,9 +111,9 @@ it('resumes settled work and replays the same Resume receipt without clearing a 
 describe('queued workflow classification through the sealed body', () => {
   it.each([
     '/review inspect',
-    '@codex /review inspect',
-    '@claude /build implement',
-    ' '.repeat(32) + '@codex /plan inspect',
+    '@advisor /review inspect',
+    '@advisor /plan implement',
+    ' '.repeat(32) + '@advisor /plan inspect',
   ])('keeps %j independent from the existing collaboration Task', async (content) => {
     const value = await fixture(),
       root = value.root(true),
@@ -141,13 +141,13 @@ describe('queued workflow classification through the sealed body', () => {
   it('freezes ordinary feedback to the current Task and preserves a native chip named review', async () => {
     const value = await fixture(),
       root = value.root(true),
-      content = '@codex /review check the implementation',
+      content = '@advisor /review check the implementation',
       selection = {
         id: 'a'.repeat(64),
         agentId: 'codex' as const,
         name: 'review',
-        start: 7,
-        end: 14,
+        start: 9,
+        end: 16,
       }
     const request = value.queue(root, content, { skills: [selection] })
     const received = value.repo.readReceivedInput(value.sessionId)!
@@ -162,7 +162,7 @@ describe('queued workflow classification through the sealed body', () => {
       root = value.root(true)
     value.comment(root, 'Keep this draft')
     const before = value.drafts()
-    expect(() => value.queue(root, '@codex /review /format inspect')).toThrow(
+    expect(() => value.queue(root, '@advisor /review /format inspect')).toThrow(
       /Pact Skill or native Skills/,
     )
     expect(value.repo.queueState(value.sessionId).input).toBeNull()
@@ -422,9 +422,9 @@ describe('Steer receipts against the original native execution', () => {
     async (opaque) => {
       const value = await fixture(true),
         root = value.root(),
-        content = '@codex /format Use exact output',
+        content = '/format Use exact output',
         selections = opaque
-          ? [{ id: 'a'.repeat(64), agentId: 'codex' as const, name: 'format', start: 7, end: 14 }]
+          ? [{ id: 'a'.repeat(64), agentId: 'codex' as const, name: 'format', start: 0, end: 7 }]
           : [],
         request = value.queue(root, content, { skills: selections })
       const invocation: FrozenSkillInvocation = {

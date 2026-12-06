@@ -1,10 +1,8 @@
 import {
   and,
-  asc,
   desc,
   eq,
   getTableColumns,
-  gt,
   inArray,
   isNotNull,
   isNull,
@@ -23,6 +21,7 @@ import {
   CONVERSATION_STREAM_BATCH_BYTES,
   CONVERSATION_STREAM_BATCH_ITEMS,
   conversationStreamDeltaKey,
+  LEAD_ROLE_ID,
   type AgentRun,
   type ConversationActivityChange,
   type ConversationMessageChange,
@@ -42,7 +41,6 @@ import {
   outputRunContext,
   outputSnapshotMetadata,
 } from '../conversation-output-snapshots.js'
-import * as scheduling from '../conversation-scheduling.js'
 import { refreshNativeSessionMetadata } from '../native-presence-metadata.js'
 import {
   agentEventJournal,
@@ -50,7 +48,6 @@ import {
   agentRuns,
   anchoredComments,
   conversationBodyInputs,
-  conversationInputBatches,
   conversationMessages,
   conversationOutputSnapshots,
   nativeAgentContexts,
@@ -228,11 +225,16 @@ function commitBackgroundReport(
 ): ConversationPatch | undefined {
   return repo.database.transaction((transaction) => {
     const run = backgroundReportRun(repo, report)
-    const binding = repo.nativeContext(run.sessionId, run.agentId)
+    const isColdRun = run.rolePersistence === 'ephemeral_cold'
+    const runRoleId = run.roleId ?? LEAD_ROLE_ID
+    const binding = isColdRun
+      ? undefined
+      : repo.nativeContext(run.sessionId, run.agentId, runRoleId)
     const visible =
       repo.ownsBackgroundControl(run.id) &&
-      binding?.nativeSessionId === report.nativeSessionId &&
-      binding.executorId === report.executorId &&
+      (isColdRun ||
+        (binding?.nativeSessionId === report.nativeSessionId &&
+          binding.executorId === report.executorId)) &&
       repo.sourceQueries.session().get({ sessionId: run.sessionId })?.status !== 'archived'
     const previous = transaction
       .select({
@@ -278,6 +280,12 @@ function commitBackgroundReport(
           sourceMessageId: run.userMessageId,
           role: 'assistant',
           agentId: report.agentId,
+          roleId: runRoleId,
+          roleSlug: run.roleSlug ?? null,
+          roleDisplayName: run.roleDisplayName ?? null,
+          roleCapability: run.roleCapability ?? 'write',
+          rolePersistence: run.rolePersistence ?? 'persistent',
+          delegationId: run.delegationId ?? null,
           isVisible: current,
           state,
           content,
@@ -699,10 +707,6 @@ export function commitEvents(
         refreshNativeSessionMetadata(transaction, sessionId)
       const run = repo.findRun(runId)
       const runContext = outputRunContext(repo.database, runId)
-      if (
-        events.some((event) => event.type === 'turn.completed' || event.type === 'text.completed')
-      )
-        repo.recordSchedulingBusinessActivity(runId, repo.hasCompleteResponse(runId))
       return repo.createPatch(sessionId, {
         ...(runContext ? { runContexts: [runContext] } : {}),
         messages,
@@ -716,8 +720,6 @@ export function commitEvents(
       })
     })
     repo.eventTransactionCount += 1
-    if (events.some((event) => event.type === 'turn.completed' || event.type === 'text.completed'))
-      repo.schedulingChanged()
     return patch
   } catch (error) {
     // Projection validation and writes are atomic; no Patch escapes before COMMIT.
@@ -775,14 +777,18 @@ function applyEventWithinTransaction(
     if (!run) throw new RunOperationConflictError('The native Run is unavailable.')
     if (run.nativeSessionId && run.nativeSessionId !== event.nativeSessionId)
       throw new RunOperationConflictError('Native startup acknowledged a different Run binding.')
-    if (archive) {
+    if (archive || run.rolePersistence === 'ephemeral_cold') {
       transaction
         .update(agentRuns)
-        .set({ nativeSessionId: event.nativeSessionId })
+        .set({
+          nativeSessionId: event.nativeSessionId,
+          ...(archive ? {} : { status: 'running', updatedAt: now }),
+        })
         .where(eq(agentRuns.id, runId))
         .run()
       return { activityStates, removedMessageIds }
     }
+    const roleId = run.roleId ?? LEAD_ROLE_ID
     const priorContext = transaction
       .select({
         nativeSessionId: nativeAgentContexts.nativeSessionId,
@@ -794,16 +800,17 @@ function applyEventWithinTransaction(
       })
       .from(nativeAgentContexts)
       .where(
-        and(
-          eq(nativeAgentContexts.sessionId, sessionId),
-          eq(nativeAgentContexts.agentId, event.agentId),
-        ),
+        and(eq(nativeAgentContexts.sessionId, sessionId), eq(nativeAgentContexts.roleId, roleId)),
       )
       .get()
     const sameNativeContext = priorContext?.nativeSessionId === event.nativeSessionId
+    const freshPostSwitchContext =
+      priorContext?.nativeSessionId === null &&
+      priorContext.bindingGeneration === (run.bindingGeneration ?? 1)
     if (
       priorContext &&
-      (!sameNativeContext || priorContext.bindingGeneration !== run.bindingGeneration)
+      ((!sameNativeContext && !freshPostSwitchContext) ||
+        priorContext.bindingGeneration !== run.bindingGeneration)
     )
       throw new RunOperationConflictError(
         'The native binding changed before startup acknowledgement.',
@@ -812,6 +819,7 @@ function applyEventWithinTransaction(
       .insert(nativeAgentContexts)
       .values({
         sessionId,
+        roleId,
         agentId: event.agentId,
         nativeSessionId: event.nativeSessionId,
         bindingGeneration: run.bindingGeneration ?? 1,
@@ -826,8 +834,9 @@ function applyEventWithinTransaction(
         updatedAt: now,
       })
       .onConflictDoUpdate({
-        target: [nativeAgentContexts.sessionId, nativeAgentContexts.agentId],
+        target: [nativeAgentContexts.sessionId, nativeAgentContexts.roleId],
         set: {
+          agentId: event.agentId,
           nativeSessionId: event.nativeSessionId,
           bindingGeneration: run.bindingGeneration ?? 1,
           executorId: run.executorId ?? null,
@@ -961,46 +970,9 @@ function applyEventWithinTransaction(
       })
       .where(eq(agentRuns.id, runId))
       .run()
-  } else if (event.type === 'peer.assistance.requested') {
-    if (archive) return { activityStates, removedMessageIds }
-    if (event.targetAgentId === event.agentId)
-      throw new RunOperationConflictError('An Agent cannot request itself as a peer.')
-    const owner = transaction
-      .select({
-        id: agentRuns.peerProposalId,
-        state: agentRuns.peerProposalState,
-        agentId: agentRuns.agentId,
-        routeKind: conversationMessages.routeKind,
-      })
-      .from(agentRuns)
-      .innerJoin(conversationMessages, eq(conversationMessages.id, agentRuns.userMessageId))
-      .where(eq(agentRuns.id, runId))
-      .get()
-    if (!owner || owner.agentId !== event.agentId)
-      throw new RunOperationConflictError('This peer request does not belong to the Agent Run.')
-    if (owner.routeKind === 'all')
-      throw new RunOperationConflictError('@all Runs cannot request additional peer assistance.')
-    if (owner.id && owner.state === 'accepted')
-      return { message: undefined, activity: undefined, activityStates: [], removedMessageIds }
-    transaction
-      .update(agentRuns)
-      .set({
-        peerProposalId: event.proposalId,
-        peerProposalTargetAgentId: event.targetAgentId,
-        peerProposalKind: event.kind,
-        peerProposalReason: event.reason ?? null,
-        peerProposalState: 'pending',
-        peerProposalAcceptedMessageId: null,
-        updatedAt: now,
-      })
-      .where(eq(agentRuns.id, runId))
-      .run()
   } else if (event.type === 'interaction.requested') {
-    transaction
-      .update(sessions)
-      .set({ status: 'waiting_for_user', updatedAt: now })
-      .where(and(eq(sessions.id, sessionId), isNull(sessions.archivedAt)))
-      .run()
+    // Audited in agent_event_journal above; live session waiting_for_user status is owned
+    // synchronously by recordContextPermissions so fast answers or early cancels cannot race.
   } else if (
     event.type === 'reasoning.summary.delta' ||
     event.type === 'reasoning.summary.completed' ||
@@ -1249,32 +1221,59 @@ function applyEventWithinTransaction(
     } else {
       const run = repo.findRun(runId)
       if (!run) throw new Error('Agent Run does not exist.')
-      const visible = transaction
-        .select({
-          id: conversationMessages.id,
-          runId: conversationMessages.runId,
-          hasBody: sql<number>`length(trim(${conversationMessages.content}, char(9) || char(10) || char(13) || ' ')) > 0`,
-        })
-        .from(conversationMessages)
-        .where(
-          and(
-            eq(conversationMessages.replyToMessageId, run.userMessageId),
-            eq(conversationMessages.role, 'assistant'),
-            eq(conversationMessages.agentId, run.agentId),
-            eq(conversationMessages.isVisible, true),
-          ),
-        )
-        .limit(1)
-        .get()
+      const runRoleId = run.roleId ?? LEAD_ROLE_ID
+      const allowCrossRunIncompleteReplacement =
+        !run.delegationId && run.rolePersistence !== 'ephemeral_cold'
+      const visible =
+        transaction
+          .select({
+            id: conversationMessages.id,
+            runId: conversationMessages.runId,
+            hasBody: sql<number>`length(trim(${conversationMessages.content}, char(9) || char(10) || char(13) || ' ')) > 0`,
+          })
+          .from(conversationMessages)
+          .where(
+            and(
+              eq(conversationMessages.runId, runId),
+              eq(conversationMessages.role, 'assistant'),
+              eq(conversationMessages.isVisible, true),
+            ),
+          )
+          .limit(1)
+          .get() ??
+        (allowCrossRunIncompleteReplacement
+          ? transaction
+              .select({
+                id: conversationMessages.id,
+                runId: conversationMessages.runId,
+                hasBody: sql<number>`length(trim(${conversationMessages.content}, char(9) || char(10) || char(13) || ' ')) > 0`,
+              })
+              .from(conversationMessages)
+              .where(
+                and(
+                  eq(conversationMessages.replyToMessageId, run.userMessageId),
+                  eq(conversationMessages.role, 'assistant'),
+                  eq(conversationMessages.roleId, runRoleId),
+                  eq(conversationMessages.isVisible, true),
+                  inArray(conversationMessages.state, ['incomplete', 'streaming']),
+                ),
+              )
+              .limit(1)
+              .get()
+          : undefined)
       const replacesRecoveredSource =
         mayProjectBody &&
         bodyState === 'complete' &&
         visible?.runId === runId &&
         repo.ownsNativeControl(runId)
       const replacesSnapshot = Boolean(cut && mayProjectBody && visible?.runId === runId)
+      const nextIsVisible =
+        mayProjectBody && (replacesSnapshot || replacesRecoveredSource || !visible?.hasBody)
       if (
         visible &&
-        ((!visible.hasBody && !archive) || replacesRecoveredSource || replacesSnapshot)
+        ((!visible.hasBody && (!archive || (nextIsVisible && visible.runId === runId))) ||
+          replacesRecoveredSource ||
+          replacesSnapshot)
       ) {
         preserveMessagesBeforeCutoffMutation(transaction, [visible.id])
         transaction
@@ -1297,9 +1296,14 @@ function applyEventWithinTransaction(
           runId,
           role: 'assistant',
           replyToMessageId: run.userMessageId,
-          isVisible:
-            mayProjectBody && (replacesSnapshot || replacesRecoveredSource || !visible?.hasBody),
+          isVisible: nextIsVisible,
           agentId: event.agentId,
+          roleId: run.roleId ?? LEAD_ROLE_ID,
+          roleSlug: run.roleSlug ?? null,
+          roleDisplayName: run.roleDisplayName ?? null,
+          roleCapability: run.roleCapability ?? 'write',
+          rolePersistence: run.rolePersistence ?? 'persistent',
+          delegationId: run.delegationId ?? null,
           content: nextContent,
           state: bodyState ?? 'streaming',
           sequence: messageSequence,
@@ -1337,6 +1341,8 @@ function applyEventWithinTransaction(
   } else if (event.type === 'turn.completed') {
     const existingRunOutcome = transaction
       .select({
+        roleId: agentRuns.roleId,
+        rolePersistence: agentRuns.rolePersistence,
         status: agentRuns.status,
         dispatchPhase: agentRuns.dispatchPhase,
         nativeOutcome: agentRuns.nativeOutcome,
@@ -1359,7 +1365,7 @@ function applyEventWithinTransaction(
     const userStopped = hasCommittedUserStop(repo, runId)
     const effectiveOutcome: 'completed' | 'failed' | 'interrupted' =
       userStopped && !nativeFailed ? 'interrupted' : event.outcome
-    if (!archive)
+    if (!archive && existingRunOutcome?.rolePersistence !== 'ephemeral_cold')
       transaction
         .update(nativeAgentContexts)
         .set({
@@ -1371,16 +1377,11 @@ function applyEventWithinTransaction(
         .where(
           and(
             eq(nativeAgentContexts.sessionId, sessionId),
-            eq(nativeAgentContexts.agentId, event.agentId),
+            eq(nativeAgentContexts.roleId, existingRunOutcome?.roleId ?? LEAD_ROLE_ID),
             eq(nativeAgentContexts.lastRunId, runId),
           ),
         )
         .run()
-    const currentSessionStatus = transaction
-      .select({ status: sessions.status })
-      .from(sessions)
-      .where(eq(sessions.id, sessionId))
-      .get()?.status
     // A-2: Preserve recorded failure diagnostics when `turn.completed` settles non-completed.
     // Option 1 intent boundary: once user Stop committed, a racing native `completed` still
     // records `nativeOutcome = 'completed'` for audit while keeping the Run neutrally
@@ -1409,11 +1410,6 @@ function applyEventWithinTransaction(
       .where(eq(agentRuns.id, runId))
       .run()
     if (effectiveOutcome !== 'completed' && !archive) {
-      transaction
-        .update(agentRuns)
-        .set({ peerProposalState: 'superseded', updatedAt: now })
-        .where(and(eq(agentRuns.id, runId), eq(agentRuns.peerProposalState, 'pending')))
-        .run()
       const failedRun = transaction
         .select({ userMessageId: agentRuns.userMessageId })
         .from(agentRuns)
@@ -1464,23 +1460,47 @@ function applyEventWithinTransaction(
         assistantMessage.replyTo &&
         assistantMessage.hasBody
       ) {
-        const previous = transaction
-          .select({
-            id: conversationMessages.id,
-            runId: conversationMessages.runId,
-            state: conversationMessages.state,
-          })
-          .from(conversationMessages)
-          .where(
-            and(
-              eq(conversationMessages.replyToMessageId, assistantMessage.replyTo),
-              eq(conversationMessages.role, 'assistant'),
-              eq(conversationMessages.agentId, event.agentId),
-              eq(conversationMessages.isVisible, true),
-              ne(conversationMessages.id, assistantMessage.id),
-            ),
-          )
-          .get()
+        const completedRun = repo.findRun(runId)
+        const completedRoleId = completedRun?.roleId ?? LEAD_ROLE_ID
+        const allowCrossRunIncompleteReplacement =
+          !completedRun?.delegationId && completedRun?.rolePersistence !== 'ephemeral_cold'
+        const previous =
+          transaction
+            .select({
+              id: conversationMessages.id,
+              runId: conversationMessages.runId,
+              state: conversationMessages.state,
+            })
+            .from(conversationMessages)
+            .where(
+              and(
+                eq(conversationMessages.runId, runId),
+                eq(conversationMessages.role, 'assistant'),
+                eq(conversationMessages.isVisible, true),
+                ne(conversationMessages.id, assistantMessage.id),
+              ),
+            )
+            .get() ??
+          (allowCrossRunIncompleteReplacement
+            ? transaction
+                .select({
+                  id: conversationMessages.id,
+                  runId: conversationMessages.runId,
+                  state: conversationMessages.state,
+                })
+                .from(conversationMessages)
+                .where(
+                  and(
+                    eq(conversationMessages.replyToMessageId, assistantMessage.replyTo),
+                    eq(conversationMessages.role, 'assistant'),
+                    eq(conversationMessages.roleId, completedRoleId),
+                    eq(conversationMessages.isVisible, true),
+                    inArray(conversationMessages.state, ['incomplete', 'streaming']),
+                    ne(conversationMessages.id, assistantMessage.id),
+                  ),
+                )
+                .get()
+            : undefined)
         const replacesArchivedSource =
           archive &&
           previous?.runId === runId &&
@@ -1550,12 +1570,6 @@ function applyEventWithinTransaction(
       }
     }
     if (!archive) repo.finishCollaboration(runId, effectiveOutcome === 'completed')
-    if (effectiveOutcome === 'completed' && !assistantMessage?.hasBody)
-      transaction
-        .update(agentRuns)
-        .set({ peerProposalState: 'superseded', updatedAt: now })
-        .where(and(eq(agentRuns.id, runId), eq(agentRuns.peerProposalState, 'pending')))
-        .run()
     activityStates.push({
       runId,
       status: nextActivityStatus,
@@ -1564,12 +1578,7 @@ function applyEventWithinTransaction(
       transaction
         .update(sessions)
         .set({
-          status:
-            effectiveOutcome === 'completed'
-              ? currentSessionStatus === 'waiting_for_user'
-                ? 'waiting_for_user'
-                : 'idle'
-              : 'paused',
+          status: effectiveOutcome === 'completed' ? 'idle' : 'paused',
           updatedAt: now,
         })
         .where(and(eq(sessions.id, sessionId), isNull(sessions.archivedAt)))
@@ -1677,11 +1686,6 @@ export function failRun(
       .where(eq(agentRuns.id, runId))
       .run()
     transaction
-      .update(agentRuns)
-      .set({ peerProposalState: 'superseded', updatedAt })
-      .where(and(eq(agentRuns.id, runId), eq(agentRuns.peerProposalState, 'pending')))
-      .run()
-    transaction
       .update(conversationMessages)
       .set({ routePendingAgentId: null, updatedAt })
       .where(eq(conversationMessages.id, run.userMessageId))
@@ -1708,14 +1712,14 @@ export function failRun(
       .set({ status: nextActivityStatus, updatedAt })
       .where(and(eq(agentRunActivities.runId, runId), eq(agentRunActivities.status, 'running')))
       .run()
-    if (!cleanStop)
+    if (!cleanStop && run.rolePersistence !== 'ephemeral_cold')
       transaction
         .update(nativeAgentContexts)
         .set({ state: 'interrupted', updatedAt })
         .where(
           and(
             eq(nativeAgentContexts.sessionId, run.sessionId),
-            eq(nativeAgentContexts.agentId, run.agentId),
+            eq(nativeAgentContexts.roleId, run.roleId ?? LEAD_ROLE_ID),
             eq(nativeAgentContexts.lastRunId, runId),
           ),
         )
@@ -1725,7 +1729,6 @@ export function failRun(
       .set({ status: 'paused', updatedAt })
       .where(and(eq(sessions.id, run.sessionId), isNull(sessions.archivedAt)))
       .run()
-    if (!interrupted) repo.recordSchedulingRecoveryOrigin({ kind: 'run', id: runId })
   })
   const updated = repo.findRun(runId)
   if (!updated) throw new Error('Agent Run does not exist.')
@@ -1791,7 +1794,11 @@ export function settleKnownNativeEnding(
   const outputFailure = failure && failure.kind !== 'user_stopped' ? failure : undefined
   if (outputFailure) recordOutputFailure(repo, runId, outputFailure)
   const hasFail = Boolean(outputFailure) || hasOutputUnavailable(repo, runId)
-  const currentContext = repo.nativeContext(run.sessionId, run.agentId)
+  const isColdRun = run.rolePersistence === 'ephemeral_cold'
+  const runRoleId = run.roleId ?? LEAD_ROLE_ID
+  const currentContext = isColdRun
+    ? undefined
+    : repo.nativeContext(run.sessionId, run.agentId, runRoleId)
   const bindingHealthy =
     !currentContext ||
     (currentContext.bindingGeneration === (run.bindingGeneration ?? 1) &&
@@ -1842,7 +1849,7 @@ export function settleKnownNativeEnding(
         .set({ status: 'interrupted', updatedAt: new Date().toISOString() })
         .where(and(eq(agentRunActivities.runId, runId), eq(agentRunActivities.status, 'running')))
         .run()
-    if (repo.ownsNativeControl(runId) && (!userStopped || cleanUserStopped))
+    if (!isColdRun && repo.ownsNativeControl(runId) && (!userStopped || cleanUserStopped))
       repo.database
         .update(nativeAgentContexts)
         .set({
@@ -1853,12 +1860,11 @@ export function settleKnownNativeEnding(
         .where(
           and(
             eq(nativeAgentContexts.sessionId, run.sessionId),
-            eq(nativeAgentContexts.agentId, run.agentId),
+            eq(nativeAgentContexts.roleId, runRoleId),
             eq(nativeAgentContexts.bindingGeneration, run.bindingGeneration ?? 1),
           ),
         )
         .run()
-    repo.recordSchedulingBusinessActivity(runId, complete)
   })
   repo.finishCollaboration(
     runId,
@@ -1885,12 +1891,14 @@ export function restorePreDispatchContext(
   const run = repo.findRun(runId)
   if (
     !run ||
+    run.rolePersistence === 'ephemeral_cold' ||
     run.nativeTurnId ||
     run.nativeOutcome ||
     !['not_sent', 'rejected'].includes(run.dispatchPhase ?? '')
   ) {
     return undefined
   }
+  const runRoleId = run.roleId ?? LEAD_ROLE_ID
   const generation = run.bindingGeneration ?? 1
   let mutated = false
   repo.nativeMetadataTransaction(run.sessionId, (transaction) => {
@@ -1900,7 +1908,7 @@ export function restorePreDispatchContext(
       .where(
         and(
           eq(nativeAgentContexts.sessionId, run.sessionId),
-          eq(nativeAgentContexts.agentId, run.agentId),
+          eq(nativeAgentContexts.roleId, runRoleId),
         ),
       )
       .get()
@@ -1929,7 +1937,8 @@ export function restorePreDispatchContext(
       .where(
         and(
           eq(agentRuns.sessionId, run.sessionId),
-          eq(agentRuns.agentId, run.agentId),
+          eq(agentRuns.roleId, runRoleId),
+          eq(agentRuns.rolePersistence, 'persistent'),
           eq(agentRuns.bindingGeneration, generation),
           or(
             sql`${agentRuns.dispatchPhase} NOT IN ('not_sent', 'rejected')`,
@@ -1943,19 +1952,44 @@ export function restorePreDispatchContext(
       current.lastRunId === run.id &&
       current.rebuiltThroughSequence === null &&
       current.forkThroughSequence === null &&
-      !confirmedNativeInitialization(repo, run.sessionId, run.agentId) &&
+      !confirmedNativeInitialization(repo, run.sessionId, run.agentId, runRoleId) &&
       !dispatchedInGeneration
     if (unmaterializedFreshContext) {
-      transaction
-        .delete(nativeAgentContexts)
-        .where(
-          and(
-            eq(nativeAgentContexts.sessionId, run.sessionId),
-            eq(nativeAgentContexts.agentId, run.agentId),
-            eq(nativeAgentContexts.bindingGeneration, generation),
-          ),
-        )
-        .run()
+      if (generation === 1) {
+        transaction
+          .delete(nativeAgentContexts)
+          .where(
+            and(
+              eq(nativeAgentContexts.sessionId, run.sessionId),
+              eq(nativeAgentContexts.roleId, runRoleId),
+              eq(nativeAgentContexts.bindingGeneration, generation),
+            ),
+          )
+          .run()
+      } else {
+        transaction
+          .update(nativeAgentContexts)
+          .set({
+            nativeSessionId: null,
+            state: 'superseded',
+            continuationState: 'ready',
+            lastRunId: null,
+            executorId: null,
+            recoveryReason: null,
+            recoveryFailureKind: null,
+            recoveryFailureMessage: null,
+            recoveryAction: null,
+            updatedAt: new Date().toISOString(),
+          })
+          .where(
+            and(
+              eq(nativeAgentContexts.sessionId, run.sessionId),
+              eq(nativeAgentContexts.roleId, runRoleId),
+              eq(nativeAgentContexts.bindingGeneration, generation),
+            ),
+          )
+          .run()
+      }
       mutated = true
     } else if (
       current.continuationState === 'responding' ||
@@ -1980,7 +2014,7 @@ export function restorePreDispatchContext(
         .where(
           and(
             eq(nativeAgentContexts.sessionId, run.sessionId),
-            eq(nativeAgentContexts.agentId, run.agentId),
+            eq(nativeAgentContexts.roleId, runRoleId),
             eq(nativeAgentContexts.bindingGeneration, generation),
           ),
         )
@@ -1993,52 +2027,6 @@ export function restorePreDispatchContext(
 
 export function recoverInterruptedRuns(repo: ConversationRepositoryHost): string[] {
   const recovered = new Set<string>()
-  // The paused partial index bounds each legacy scan independently of retained Batch history.
-  let afterSession: string | undefined
-  for (;;) {
-    const paused = repo.database
-      .select({ id: conversationInputBatches.id, sessionId: conversationInputBatches.sessionId })
-      .from(conversationInputBatches)
-      .where(
-        and(
-          sql`${conversationInputBatches.dispatchState} = 'paused'`,
-          ...(afterSession ? [gt(conversationInputBatches.sessionId, afterSession)] : []),
-        ),
-      )
-      .orderBy(asc(conversationInputBatches.sessionId))
-      .limit(25)
-      .all()
-    if (!paused.length) break
-    repo.database.transaction(() => {
-      for (const receipt of paused) {
-        const batch = repo.database
-          .select()
-          .from(conversationInputBatches)
-          .where(eq(conversationInputBatches.id, receipt.id))
-          .get()!
-        if (!repo.isCancelledPreparedInformation(batch)) continue
-        repo.closeCancelledPreparedInformation(batch)
-        recovered.add(batch.sessionId)
-      }
-    })
-    afterSession = paused.at(-1)!.sessionId
-  }
-  for (;;) {
-    const prepared = repo.database
-      .select({
-        batchId: conversationInputBatches.id,
-        sessionId: conversationInputBatches.sessionId,
-      })
-      .from(conversationInputBatches)
-      .where(eq(conversationInputBatches.dispatchState, 'prepared'))
-      .limit(25)
-      .all()
-    if (!prepared.length) break
-    for (const receipt of prepared) {
-      repo.cancelPreparedInputDispatch(receipt, 'restarted')
-      recovered.add(receipt.sessionId)
-    }
-  }
   while (true) {
     const page = repo.database.all<{ sessionId: string }>(sql`WITH pending(session_id) AS (
         SELECT session_id FROM agent_runs WHERE status IN ('starting', 'running', 'recovering') AND control_disposition <> 'abandoned' AND fork_source_run_id IS NULL
@@ -2097,7 +2085,6 @@ export function recoverInterruptedRuns(repo: ConversationRepositoryHost): string
           ),
         )
         .run()
-      scheduling.refreshNativeRebuildActivityForRecovery(repo.database, sessionIds)
       repo.database
         .update(nativeAgentContexts)
         .set({
@@ -2186,16 +2173,18 @@ export function interruptRun(
       : 'Pact stopped before this Run completed.',
     true,
   )
-  repo.database
-    .update(nativeAgentContexts)
-    .set({ state: 'interrupted', updatedAt: new Date().toISOString() })
-    .where(
-      and(
-        eq(nativeAgentContexts.sessionId, run.sessionId),
-        eq(nativeAgentContexts.agentId, run.agentId),
-      ),
-    )
-    .run()
+  if (run.rolePersistence !== 'ephemeral_cold') {
+    repo.database
+      .update(nativeAgentContexts)
+      .set({ state: 'interrupted', updatedAt: new Date().toISOString() })
+      .where(
+        and(
+          eq(nativeAgentContexts.sessionId, run.sessionId),
+          eq(nativeAgentContexts.roleId, run.roleId ?? LEAD_ROLE_ID),
+        ),
+      )
+      .run()
+  }
 }
 
 export function recordSystemMessage(

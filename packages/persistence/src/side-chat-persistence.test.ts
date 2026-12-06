@@ -11,6 +11,7 @@ import {
   CUTOFF_INLINE_TAIL_MAX_BYTES,
   MESSAGE_ANCHOR_TEXT_BASIS,
   type DefaultSessionSettings,
+  defaultBuiltInAdvisorRole,
 } from '@pact/contracts'
 
 import { copyLegacyDatabase } from './legacy-database.test-support.js'
@@ -26,7 +27,6 @@ import {
   conversationImageAssets,
   conversationMessages,
   nativeAgentContexts,
-  schedulingRuntimeOwners,
   sessionForkOperations,
   sessions,
   sideChatOperations,
@@ -36,7 +36,6 @@ import {
 import {
   SideChatPersistenceError,
   allocateSessionMessageSequence,
-  discardEmptySideChatInTransaction,
   preserveMessagesBeforeCutoffMutation,
   recoverIncompleteSyncMainOperations,
 } from './side-chat-persistence.js'
@@ -46,16 +45,8 @@ const directories: string[] = []
 const databases: PactDatabase[] = []
 
 const DEFAULT_SETTINGS: DefaultSessionSettings = {
-  primaryAgentId: 'codex',
-  secondaryAgentId: 'claude',
-  agents: {
-    claude: { model: 'claude-sonnet-4-5', effort: 'high' },
-    codex: { model: 'gpt-5.4', effort: 'medium' },
-    agy: { model: 'gemini-3.1-pro', effort: 'high' },
-  },
-  maxDiscussionRounds: 6,
-  maxReviewCycles: 3,
-  maxRepairAttempts: 3,
+  lead: { agentId: 'codex', model: 'gpt-5.4', effort: 'medium' },
+  roles: [defaultBuiltInAdvisorRole('claude', { model: 'claude-sonnet-4-5', effort: 'high' })],
 }
 
 function sha256(text: string): string {
@@ -249,12 +240,9 @@ describe('side-chat persistence', () => {
       })
 
       // Mutating parent settings afterwards leaves the side chat's frozen settings snapshot untouched
-      const parentBefore = db.sessionRepository.find(parentId)!
       db.sessionRepository.saveSettings(parentId, {
-        ...parentBefore.settings,
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'codex',
-        maxDiscussionRounds: 9,
+        lead: { agentId: 'claude', model: 'claude-sonnet-4-5', effort: 'high' },
+        roles: [defaultBuiltInAdvisorRole('codex')],
       })
       const sideChatSession = db.sessionRepository.find(receipt.sideChat.id)!
       expect(sideChatSession.parentSessionId).toBe(parentId)
@@ -262,8 +250,8 @@ describe('side-chat persistence', () => {
       expect(sideChatSession.sideChatHasContext).toBe(true)
       expect(sideChatSession.title).toBe('New side chat')
       expect(sideChatSession.titleSource).toBe('placeholder')
-      expect(sideChatSession.settings.primaryAgentId).toBe('codex')
-      expect(sideChatSession.settings.maxDiscussionRounds).toBe(6)
+      expect(sideChatSession.settings.lead.agentId).toBe('codex')
+      expect(sideChatSession.settings.lead.model).toBe('gpt-5.4')
 
       // Creating a btw side chat seeds no draft comment and freezes the latest parent settings
       const btwOpId = randomUUID()
@@ -280,8 +268,8 @@ describe('side-chat persistence', () => {
       expect(btwSnapshot.commentsRevision).toBe(0)
       expect(btwSnapshot.comments).toHaveLength(0)
       const btwSession = db.sessionRepository.find(btwReceipt.sideChat.id)!
-      expect(btwSession.settings.primaryAgentId).toBe('claude')
-      expect(btwSession.settings.maxDiscussionRounds).toBe(9)
+      expect(btwSession.settings.lead.agentId).toBe('claude')
+      expect(btwSession.settings.lead.model).toBe('claude-sonnet-4-5')
     })
 
     it('rejects selection creation when anchor offsets or quote no longer match or message is streaming', async () => {
@@ -395,6 +383,7 @@ describe('side-chat persistence', () => {
           .insert(nativeAgentContexts)
           .values({
             sessionId: sideChatId,
+            roleId: agentId === 'codex' ? 'lead' : `legacy:${agentId}`,
             agentId,
             nativeSessionId,
             bindingGeneration: 1,
@@ -451,6 +440,7 @@ describe('side-chat persistence', () => {
         db.conversationRepository.commitFork(
           randomUUID(),
           {
+            leadAgentId: sideChatSession.settings.lead.agentId,
             runs: { claude: claudeRun, codex: codexRun },
             prepared: {
               sourceSessionId: sideChatId,
@@ -847,6 +837,7 @@ describe('side-chat persistence', () => {
         .insert(nativeAgentContexts)
         .values({
           sessionId: parentId,
+          roleId: 'lead',
           agentId: 'codex',
           nativeSessionId: 'native-codex-gen-1',
           bindingGeneration: 1,
@@ -1384,28 +1375,6 @@ describe('side-chat persistence', () => {
         .run()
       expect(db.conversationRepository.discardEmptySideChat(withForkOpId)).toBe(false)
 
-      const withSchedulingOwnerId = makeDraftBtw()
-      db.drizzle
-        .insert(schedulingRuntimeOwners)
-        .values({
-          id: randomUUID(),
-          kind: 'probe',
-          sessionId: withSchedulingOwnerId,
-          provider: 'codex',
-          model: 'gpt-5.4',
-          configurationFingerprint: sha256('cfg'),
-          active: false,
-          phase: 'released',
-          createdAt: now,
-          deadline: now,
-        })
-        .run()
-      expect(
-        db.drizzle.transaction((tx) =>
-          discardEmptySideChatInTransaction(tx, withSchedulingOwnerId),
-        ),
-      ).toBe(false)
-
       // All refused side chats still exist in sessions
       for (const sid of [
         nonDraftId,
@@ -1422,7 +1391,6 @@ describe('side-chat persistence', () => {
         withArchiveOpId,
         withChangeSetId,
         withForkOpId,
-        withSchedulingOwnerId,
       ]) {
         expect(db.sessionRepository.find(sid)).toBeDefined()
       }
@@ -1544,8 +1512,8 @@ describe('side-chat persistence', () => {
         commentIds: prepared.mainCommentIds,
         agentId: 'codex',
         settingsRevision: 1,
-        model: parentSettings.agents.codex.model,
-        effort: parentSettings.agents.codex.effort,
+        model: parentSettings.lead.model,
+        effort: parentSettings.lead.effort,
         originSideChat: prepared.originSideChat,
         syncMainOperationId: syncOpId,
       })
@@ -1604,8 +1572,8 @@ describe('side-chat persistence', () => {
         commentIds: prepared.mainCommentIds,
         agentId: 'codex',
         settingsRevision: 1,
-        model: parentSettings.agents.codex.model,
-        effort: parentSettings.agents.codex.effort,
+        model: parentSettings.lead.model,
+        effort: parentSettings.lead.effort,
         originSideChat: prepared.originSideChat,
         syncMainOperationId: syncOpId,
       })

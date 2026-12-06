@@ -8,6 +8,8 @@ import type {
   NativeContextRebuildChunk,
 } from '@pact/contracts'
 
+import { defaultBuiltInAdvisorRole } from '@pact/contracts'
+
 import { PactDatabase } from './pact-database.js'
 import {
   agentRuns,
@@ -39,7 +41,7 @@ export async function createInputReturnFixture(
       nativeId = randomUUID()
     const route = options.route ?? { type: 'agent' as const, agentId: 'codex' as const }
     const agentId = route.type === 'all' ? route.firstAgentId : route.agentId
-    const content = options.content ?? '@codex original request'
+    const content = options.content ?? 'original request'
     const quotedContent = content || 'An earlier message that the Comment quotes.'
     const quotedMessageId = content ? messageId : randomUUID()
     const now = inputReturnTimestamp
@@ -51,17 +53,8 @@ export async function createInputReturnFixture(
       createdAt: now,
     })
     const settings = {
-      primaryAgentId: 'codex' as const,
-      secondaryAgentId: 'claude' as const,
-      agents: {
-        claude: { model: null, effort: null },
-        codex: { model: null, effort: null },
-        agy: { model: null, effort: null },
-      },
-      maxDiscussionRounds: 3,
-
-      maxReviewCycles: 2,
-      maxRepairAttempts: 2,
+      lead: { agentId: 'codex' as const, model: null, effort: null },
+      roles: [defaultBuiltInAdvisorRole('claude' as const)],
     }
     db.sessionRepository.create(
       { id: sessionId, projectId, title: 'Recovery', createdAt: now },
@@ -144,6 +137,7 @@ export async function createInputReturnFixture(
       .insert(nativeAgentContexts)
       .values({
         sessionId,
+        roleId: started.run.roleId ?? 'lead',
         agentId,
         nativeSessionId: nativeId,
         bindingGeneration: 1,

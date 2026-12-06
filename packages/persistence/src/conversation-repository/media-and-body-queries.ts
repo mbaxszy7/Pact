@@ -92,6 +92,7 @@ import {
   type SideChatAnchorCutoffInfo,
 } from '../side-chat-persistence.js'
 import { toComment, validBodyText } from './helpers.js'
+import { resolvePersistentRoleId } from './native-control-queries.js'
 import {
   BODY_APP_PARTS,
   BODY_APP_STORAGE_BYTES,
@@ -675,8 +676,11 @@ export function deliveredCutoffIds(
   sessionId: string,
   agentId: RuntimeAgentId,
   expectedBindingGeneration?: number,
+  roleId?: string,
 ): string[] {
-  const row = repo.sourceQueries.nativeContext().get({ sessionId, agentId })
+  const targetRoleId = resolvePersistentRoleId(repo.database, sessionId, agentId, roleId)
+  if (!targetRoleId) return []
+  const row = repo.sourceQueries.nativeContext().get({ sessionId, roleId: targetRoleId })
   if (!row) return []
   if (
     expectedBindingGeneration !== undefined &&
@@ -692,10 +696,20 @@ export function markCutoffsDelivered(
   agentId: RuntimeAgentId,
   bindingGeneration: number,
   cutoffIds: string[],
+  roleId?: string,
 ): string[] {
-  return repo.database.transaction((transaction) =>
-    mergeDeliveredCutoffIds(transaction, sessionId, agentId, bindingGeneration, cutoffIds),
-  )
+  return repo.database.transaction((transaction) => {
+    const targetRoleId = resolvePersistentRoleId(transaction, sessionId, agentId, roleId)
+    if (!targetRoleId) return []
+    return mergeDeliveredCutoffIds(
+      transaction,
+      sessionId,
+      agentId,
+      bindingGeneration,
+      cutoffIds,
+      targetRoleId,
+    )
+  })
 }
 
 export function unseenWorkspaceStateEvents(
@@ -703,9 +717,18 @@ export function unseenWorkspaceStateEvents(
   sessionId: string,
   agentId: RuntimeAgentId,
   expectedBindingGeneration?: number,
-  options?: { coveredHandoffMessageIds?: readonly string[] },
+  options?: {
+    coveredHandoffMessageIds?: readonly string[]
+    roleId?: string
+    ephemeralCold?: boolean
+  },
 ): WorkspaceStateSyncEvent[] {
-  const row = repo.sourceQueries.nativeContext().get({ sessionId, agentId })
+  const targetRoleId = options?.ephemeralCold
+    ? undefined
+    : resolvePersistentRoleId(repo.database, sessionId, agentId, options?.roleId)
+  const row = targetRoleId
+    ? repo.sourceQueries.nativeContext().get({ sessionId, roleId: targetRoleId })
+    : undefined
   if (
     row &&
     expectedBindingGeneration !== undefined &&
@@ -821,8 +844,11 @@ export function advanceWorkspaceSyncWatermark(
   agentId: RuntimeAgentId,
   bindingGeneration: number,
   throughSequence: number,
+  roleId?: string,
 ): boolean {
   if (!Number.isInteger(throughSequence) || throughSequence < 0) return false
+  const targetRoleId = resolvePersistentRoleId(repo.database, sessionId, agentId, roleId)
+  if (!targetRoleId) return false
   const updated = repo.database
     .update(nativeAgentContexts)
     .set({
@@ -831,7 +857,7 @@ export function advanceWorkspaceSyncWatermark(
     .where(
       and(
         eq(nativeAgentContexts.sessionId, sessionId),
-        eq(nativeAgentContexts.agentId, agentId),
+        eq(nativeAgentContexts.roleId, targetRoleId),
         eq(nativeAgentContexts.bindingGeneration, bindingGeneration),
       ),
     )
