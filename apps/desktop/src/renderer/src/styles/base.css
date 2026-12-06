@@ -102,7 +102,8 @@
 }
 
 @layer utilities {
-  .pact-review-card {
+  .pact-review-card,
+  .pact-workflow-action-bar {
     container: pact-review / inline-size;
   }
   .pact-plan-document [data-pact-message-content] {

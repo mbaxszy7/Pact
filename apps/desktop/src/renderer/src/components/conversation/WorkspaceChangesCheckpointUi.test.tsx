@@ -13,6 +13,8 @@ import type {
   WorkspaceChangeSet,
 } from '@pact/contracts'
 
+import { defaultBuiltInSessionAdvisorRole } from '@pact/contracts'
+
 import { composerBridgeFixture } from './composer.test-helper'
 import { windowFromPage } from './conversation-window'
 import { ConversationView } from './ConversationView'
@@ -91,17 +93,8 @@ function makeSession(sessionId: string, projectId: string) {
     activity: { state: 'idle' as const },
     hasUnread: false,
     settings: {
-      primaryAgentId: 'claude' as const,
-      secondaryAgentId: 'codex' as const,
-      agents: {
-        claude: { model: 'claude-opus-4-6', effort: 'high' as const },
-        codex: { model: 'gpt-5.4', effort: 'high' as const },
-        agy: { model: null, effort: null },
-      },
-      permissionModes: { claude: 'ask' as const, codex: 'ask' as const, agy: 'ask' as const },
-      maxDiscussionRounds: 3,
-      maxReviewCycles: 2,
-      maxRepairAttempts: 2,
+      lead: { agentId: 'claude' as const, model: null, effort: null },
+      roles: [defaultBuiltInSessionAdvisorRole('codex' as const)],
     },
     settingsRevision: 1,
     createdAt: timestamp,
@@ -284,8 +277,6 @@ function makeConversationProps(
     onStop: complete,
     onRebuildNativeContext: complete,
     onCheckNativeContext: complete,
-    onAcceptPeerProposal: complete,
-    onDismissPeerProposal: complete,
     onRespondNativePermission: complete,
     onRespondNativeInput: complete,
     nativeInputDrafts: {},

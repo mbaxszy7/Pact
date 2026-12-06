@@ -426,6 +426,21 @@ export function mergeSessionCatalogPages(
   }
 }
 
+function sameWriteGrants(
+  left: CollaborationSession['autoApproveWriteGrants'],
+  right: CollaborationSession['autoApproveWriteGrants'],
+): boolean {
+  const a = left ?? []
+  const b = right ?? []
+  if (a.length !== b.length) return false
+  return a.every(
+    (entry, idx) =>
+      entry.roleId === b[idx]?.roleId &&
+      entry.definitionRevision === b[idx]?.definitionRevision &&
+      entry.agentId === b[idx]?.agentId,
+  )
+}
+
 export function patchCatalogSession(
   queryClient: QueryClient,
   patch: Pick<CollaborationSession, 'id'> & Partial<CollaborationSession>,
@@ -445,16 +460,32 @@ export function patchCatalogSession(
       existing.activity.attemptCount === activity.attemptCount)
   if (
     activityUnchanged &&
-    Object.entries(patch).every(
-      ([key, value]) =>
-        // Stream timestamps do not affect Sidebar display or Catalog order.
-        key === 'updatedAt' || key === 'activity' || Reflect.get(existing, key) === value,
-    )
+    Object.entries(patch).every(([key, value]) => {
+      // Stream timestamps do not affect Sidebar display or Catalog order.
+      if (key === 'updatedAt' || key === 'activity') return true
+      if (key === 'autoApproveReadOnlyDelegations' || key === 'delegationLimitDisabled') {
+        return Boolean(Reflect.get(existing, key)) === Boolean(value)
+      }
+      if (key === 'autoApproveWriteGrants') {
+        return sameWriteGrants(existing.autoApproveWriteGrants, patch.autoApproveWriteGrants)
+      }
+      return Reflect.get(existing, key) === value
+    })
   ) {
     return
   }
   const sessions = current.sessions.slice()
-  sessions[index] = { ...existing, ...patch }
+  const nextSession: CollaborationSession = { ...existing, ...patch }
+  if (patch.autoApproveReadOnlyDelegations === false) {
+    delete nextSession.autoApproveReadOnlyDelegations
+  }
+  if (patch.delegationLimitDisabled === false) {
+    delete nextSession.delegationLimitDisabled
+  }
+  if (patch.autoApproveWriteGrants && patch.autoApproveWriteGrants.length === 0) {
+    delete nextSession.autoApproveWriteGrants
+  }
+  sessions[index] = nextSession
   queryClient.setQueryData(sessionWorkspaceQueryKeys.catalog, { ...current, sessions })
 }
 

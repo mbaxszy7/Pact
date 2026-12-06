@@ -7,27 +7,37 @@ import { QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type {
-  CollaborationSession,
-  DesktopBridge,
-  Project,
-  RpcResult,
-  RuntimePreparation,
-  SessionIssues,
-  SessionSettingsEditorState,
-  SideChatSummary,
-  SideChatSyncMainReceipt,
+import {
+  defaultBuiltInSessionAdvisorRole,
+  type CollaborationSession,
+  type DesktopBridge,
+  type Project,
+  type RpcResult,
+  type RuntimeAgentId,
+  type RuntimePreparation,
+  type SessionIssues,
+  type SessionSettings,
+  type SessionSettingsEditorState,
+  type SideChatSummary,
+  type SideChatSyncMainReceipt,
 } from '@pact/contracts'
-
-import { OPENAI_DECISION_MODEL } from '@pact/contracts'
 
 import type { ConversationViewProjection } from './components/conversation/conversation-window'
 import type { WorkspaceView } from './components/workspace/WorkspaceView'
 
 import App, { requiredAgentsForSession } from './App'
 import { composerBridgeFixture } from './components/conversation/composer.test-helper'
-import { initialSessionSettings } from './components/settings/session/SessionSettingsFields'
 import { createRendererQueryClient } from './query-client'
+
+function makeSessionSettings(
+  leadAgentId: RuntimeAgentId,
+  advisorAgentId: RuntimeAgentId,
+): SessionSettings {
+  return {
+    lead: { agentId: leadAgentId, model: null, effort: null },
+    roles: [defaultBuiltInSessionAdvisorRole(advisorAgentId)],
+  }
+}
 
 const conversationState = vi.hoisted(() => ({
   mainSnapshot: undefined as ConversationViewProjection | undefined,
@@ -222,11 +232,7 @@ function setupAppFixture(options: {
     status: 'idle',
     activity: { state: 'idle' },
     hasUnread: false,
-    settings: {
-      ...initialSessionSettings,
-      primaryAgentId: 'claude',
-      secondaryAgentId: 'codex',
-    },
+    settings: makeSessionSettings('claude', 'codex'),
     settingsRevision: 2,
     createdAt: timestamp,
     updatedAt: timestamp,
@@ -260,25 +266,6 @@ function setupAppFixture(options: {
   )
 
   const bridge = {
-    onSchedulingChanged: vi.fn<DesktopBridge['onSchedulingChanged']>(() => () => undefined),
-    getSchedulingState: vi.fn<DesktopBridge['getSchedulingState']>(async (input) => ({
-      ok: true,
-      value: {
-        settings: {
-          enabled: false,
-          provider: 'openai',
-          model: OPENAI_DECISION_MODEL,
-          credential: { configured: false, revision: 0 },
-          showIndicator: true,
-          revision: 0,
-          updatedAt: timestamp,
-        },
-        configurationGeneration: 0,
-        connection: { status: 'unconfirmed', checkedAt: null, expiresAt: null },
-        context: input?.sessionId ? { sessionId: input.sessionId, eligibility: 'disabled' } : null,
-        activity: { decision: { status: 'idle' }, check: { status: 'idle' } },
-      },
-    })),
     getUpdateState: vi.fn<DesktopBridge['getUpdateState']>(async () => ({
       ok: true,
       value: {
@@ -418,11 +405,7 @@ describe('App 3-agent active-pair & Side Chat parity', () => {
       status: 'idle',
       activity: { state: 'idle' },
       hasUnread: false,
-      settings: {
-        ...initialSessionSettings,
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'codex',
-      },
+      settings: makeSessionSettings('claude', 'codex'),
       settingsRevision: 2,
       createdAt: timestamp,
       updatedAt: timestamp,
@@ -446,10 +429,7 @@ describe('App 3-agent active-pair & Side Chat parity', () => {
         },
       ],
     }
-    expect(requiredAgentsForSession(session, withSettledRetiredWarning)).toEqual([
-      'claude',
-      'codex',
-    ])
+    expect(requiredAgentsForSession(session, withSettledRetiredWarning)).toEqual(['claude'])
 
     const withBlockingRetiredIssue: SessionIssues = {
       sessionId: session.id,
@@ -469,11 +449,7 @@ describe('App 3-agent active-pair & Side Chat parity', () => {
         },
       ],
     }
-    expect(requiredAgentsForSession(session, withBlockingRetiredIssue)).toEqual([
-      'claude',
-      'codex',
-      'agy',
-    ])
+    expect(requiredAgentsForSession(session, withBlockingRetiredIssue)).toEqual(['claude', 'agy'])
 
     // Also verify live <App /> keeps mainActionsEnabled === true and no RuntimeDegradedNotice
     // when offline retired agy only has a historical warning!
@@ -575,11 +551,7 @@ describe('App 3-agent active-pair & Side Chat parity', () => {
             status: 'idle',
             activity: { state: 'idle' },
             hasUnread: false,
-            settings: {
-              ...initialSessionSettings,
-              primaryAgentId: 'claude',
-              secondaryAgentId: 'agy',
-            },
+            settings: makeSessionSettings('claude', 'agy'),
             settingsRevision: 1,
             createdAt: timestamp,
             updatedAt: timestamp,
@@ -767,11 +739,7 @@ describe('App 3-agent active-pair & Side Chat parity', () => {
             status: 'idle',
             activity: { state: 'idle' },
             hasUnread: false,
-            settings: {
-              ...initialSessionSettings,
-              primaryAgentId: 'claude',
-              secondaryAgentId: 'agy',
-            },
+            settings: makeSessionSettings('claude', 'agy'),
             settingsRevision: 1,
             createdAt: timestamp,
             updatedAt: timestamp,
@@ -815,11 +783,7 @@ describe('App 3-agent active-pair & Side Chat parity', () => {
       status: 'idle',
       activity: { state: 'idle' },
       hasUnread: false,
-      settings: {
-        ...initialSessionSettings,
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'codex',
-      },
+      settings: makeSessionSettings('claude', 'codex'),
       settingsRevision: 2,
       createdAt: timestamp,
       updatedAt: timestamp,
@@ -845,7 +809,7 @@ describe('App 3-agent active-pair & Side Chat parity', () => {
           },
         ],
       }),
-    ).toEqual(['claude', 'codex'])
+    ).toEqual(['claude'])
 
     expect(
       requiredAgentsForSession(baseSession, {
@@ -866,7 +830,7 @@ describe('App 3-agent active-pair & Side Chat parity', () => {
           },
         ],
       }),
-    ).toEqual(['claude', 'codex', 'agy'])
+    ).toEqual(['claude', 'agy'])
 
     // Cold-opened empty Side Chat: verify neutral copy while loading and on error (never guessing 'Ask Claude Code'!)
     const sideChatId = crypto.randomUUID()
@@ -985,11 +949,7 @@ describe('App 3-agent active-pair & Side Chat parity', () => {
           status: 'idle',
           activity: { state: 'idle' },
           hasUnread: false,
-          settings: {
-            ...initialSessionSettings,
-            primaryAgentId: 'codex',
-            secondaryAgentId: 'agy',
-          },
+          settings: makeSessionSettings('codex', 'agy'),
           settingsRevision: 1,
           createdAt: timestamp,
           updatedAt: timestamp,

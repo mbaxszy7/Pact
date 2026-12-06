@@ -1,4 +1,4 @@
-import { Bot, CornerUpLeft, Users } from 'lucide-react'
+import { Bot, CornerUpLeft } from 'lucide-react'
 
 import type {
   AgentRun,
@@ -7,16 +7,20 @@ import type {
   CollaborationTask,
   CommentAnchor,
   ConversationPage,
+  RoleCapability,
   RuntimeAgentId,
+  SessionRole,
   SkillSelection,
 } from '@pact/contracts'
 
 import {
   agentDisplayName,
+  collaborationContinuationLimit,
+  counterpartAgent,
+  DEFAULT_COLLABORATION_LIMITS,
   isCollaborationOpenMode,
-  otherAgent,
   parseComposerCommandPrefix,
-  resolveLegacyCompatibleTaskStageRoles,
+  resolveActiveRoles,
 } from '@pact/contracts'
 
 import type { ComposerDocument } from './composer-document'
@@ -304,41 +308,33 @@ export interface MentionQuery {
 }
 
 export interface MentionOption {
-  token: '@claude' | '@codex' | '@agy' | '@all' | '@Main'
+  token: `@${string}`
   label: string
   description: string
+  capability?: RoleCapability | undefined
+  roleId?: string | undefined
+  agentId?: RuntimeAgentId | undefined
   route: ConversationComposerMention['route']
   icon: typeof Bot
 }
 
-export function agentMentionOption(agentId: RuntimeAgentId): MentionOption {
-  const label = agentDisplayName(agentId)
-  const token = agentId === 'claude' ? '@claude' : agentId === 'codex' ? '@codex' : '@agy'
-  return {
-    token,
-    label,
-    description: `Send only to ${label}`,
-    route: { type: 'agent', agentId },
-    icon: Bot,
-  }
-}
-
 export function buildMentionOptions(
-  pair: readonly [RuntimeAgentId, RuntimeAgentId],
+  roles: readonly SessionRole[],
   isSideChat: boolean,
 ): MentionOption[] {
-  const [first, second] = pair
+  const options: MentionOption[] = resolveActiveRoles(roles).map((role) => ({
+    token: `@${role.slug}`,
+    label: role.displayName,
+    description: role.specialty,
+    capability: role.capability,
+    roleId: role.id,
+    agentId: role.agentId,
+    route: { type: 'role', roleSlug: role.slug, agentId: role.agentId },
+    icon: Bot,
+  }))
   if (isSideChat) {
     return [
-      agentMentionOption(first),
-      agentMentionOption(second),
-      {
-        token: '@all',
-        label: 'All Agents',
-        description: 'Primary, then Secondary',
-        route: { type: 'all' },
-        icon: Users,
-      },
+      ...options,
       {
         token: '@Main',
         label: 'Main chat',
@@ -348,22 +344,12 @@ export function buildMentionOptions(
       },
     ]
   }
-  return [
-    agentMentionOption(first),
-    agentMentionOption(second),
-    {
-      token: '@all',
-      label: 'All',
-      description: 'Primary, then Secondary',
-      route: { type: 'all' },
-      icon: Users,
-    },
-  ]
+  return options
 }
 
 export function mentionQueryAt(value: string, cursor: number): MentionQuery | undefined {
   const prefix = value.slice(0, cursor)
-  const match = /(?:^|\s)@([a-z]*)$/iu.exec(prefix)
+  const match = /(?:^|\s)@([a-z0-9-]*)$/iu.exec(prefix)
   if (!match) return undefined
   const start = cursor - match[1]!.length - 1
   return { start, end: cursor, query: match[1]!.toLowerCase() }
@@ -403,6 +389,13 @@ export function resolvePlanStatusLabel(
   if (planSync) return 'Needs restore'
   if (planningTask.status === 'running' && planningTask.stage === 'plan') return 'Drafting'
   if (planningTask.status === 'running' && planningTask.stage === 'plan_review') return 'In review'
+  const continuationLimit = collaborationContinuationLimit(
+    planningTask,
+    DEFAULT_COLLABORATION_LIMITS,
+  )
+  if (continuationLimit?.stage === 'plan_review' && planningTask.automation === 'paused') {
+    return `Paused (${continuationLimit.used} ${continuationLimit.used === 1 ? 'round' : 'rounds'})`
+  }
   if (
     planningTask.review?.stage === 'plan_review' &&
     planningTask.planReference &&
@@ -410,12 +403,12 @@ export function resolvePlanStatusLabel(
     planningTask.review.planReference?.document.sha256 ===
       planningTask.planReference.document.sha256
   ) {
-    if (planningTask.review.verdict === 'accepted') return 'Accepted'
+    if (planningTask.review.verdict === 'accepted') return 'Approved'
     if (planningTask.review.verdict === 'changes_requested') return 'Changes requested'
     return isCollaborationOpenMode(planningTask) ? 'Unreviewed' : 'In review'
   }
   if (planningTask.unreviewedPlanActor) return 'Unreviewed'
-  if (isCollaborationOpenMode(planningTask)) return 'Accepted'
+  if (isCollaborationOpenMode(planningTask)) return 'Approved'
   return planningTask.stage === 'plan_review' ? 'In review' : 'Drafting'
 }
 
@@ -491,14 +484,7 @@ export function resolveUnresolvedReviewRepairActor(
   reviewActor: RuntimeAgentId | undefined,
 ): RuntimeAgentId | undefined {
   if (!task || !reviewActor) return undefined
-  const pair: readonly [RuntimeAgentId, RuntimeAgentId] =
-    task.owner !== task.reviewer
-      ? [task.owner, task.reviewer]
-      : (() => {
-          const roles = resolveLegacyCompatibleTaskStageRoles(task)
-          return [roles.planAuthor, roles.planReviewer] as const
-        })()
-  return otherAgent(reviewActor, pair)
+  return counterpartAgent(task, reviewActor)
 }
 
 export function buildFindingsRefreshKey(input: {

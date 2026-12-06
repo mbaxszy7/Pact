@@ -6,22 +6,21 @@ import type {
   ConversationPage,
   ConversationQueueActionInput,
   ConversationSendInput,
+  RevokeDelegationPolicyInput,
+  RoleDelegationApprovalKind,
+  RoleDelegationDecision,
   RuntimeAgentId,
   SkillSelection,
   NativeContextRebuildInput,
 } from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
 
-import {
-  parseComposerCommandPrefix,
-  relaySchedulingDecisionSchema,
-  userInformationDeclarationSchema,
-} from '@pact/contracts'
+import { parseComposerCommandPrefix, userInformationDeclarationSchema } from '@pact/contracts'
 
 import type { ComposerResidencyStore } from './composer-residency-store'
 import type { ConversationProjectionController } from './conversation-projection-controller'
 
-import { conversationQueryKeys, RpcError, unwrapRpcResult } from '../../query-client'
+import { RpcError, unwrapRpcResult } from '../../query-client'
 import { assertComposerEditLengths, composerEncodedTextBytes } from './composer-capacity'
 import { composerRouteIntent } from './composer-document'
 import {
@@ -29,7 +28,6 @@ import {
   EMPTY_COMPOSER_IMAGES,
   formatDecisionAnswers,
   hasDecisionAnswers,
-  INFORMATION_CANCELLATION_ITEMS,
   INLINE_INPUT_BYTES,
   MAX_PENDING_SYNC_MAIN_SESSIONS,
   releasePreparedInput,
@@ -42,7 +40,6 @@ import {
   type ConversationComposerDraft,
   type ConversationComposerMention,
   type DecisionReplyContext,
-  type InformationCancellation,
   type PendingSubmission,
   type PendingSyncMain,
   type ReturnedInputRead,
@@ -73,7 +70,6 @@ export function useConversationActions(host: ConversationActionsHost) {
     onNotice,
     onErrorNotice,
     onInfoNotice,
-    queryClient,
     composerStore,
     projection,
     refetchConversation,
@@ -114,192 +110,6 @@ export function useConversationActions(host: ConversationActionsHost) {
     }
   }, [])
 
-  const currentInformationCancellation = (owner: InformationCancellation) =>
-    composerStore.getAllOperations()[owner.request.sessionId]?.informationCancellation?.input
-      .clientOperationId === owner.input.clientOperationId
-
-  const observeInformationCancellation = async (
-    owner: InformationCancellation,
-    invoke: () => Promise<
-      import('@pact/contracts').RpcResult<import('@pact/contracts').RelayDecisionReceipt>
-    >,
-    phase: 'cancel' | 'receipt',
-  ): Promise<boolean> => {
-    let result: Awaited<ReturnType<typeof invoke>>
-    try {
-      result = await invoke()
-    } catch {
-      result = {
-        ok: false,
-        error: {
-          code: 'UNCERTAIN',
-          message:
-            'The cancellation result is not confirmed. Check this decision before sending again.',
-        },
-      }
-    }
-    if (!currentInformationCancellation(owner)) return false
-    // This endpoint returns CONFLICT only before mutation; committed Cancel has its positive receipt.
-    if (!result.ok && phase === 'cancel' && result.error.code === 'CONFLICT') {
-      composerStore.updateSessionOperations(owner.request.sessionId, (state) => ({
-        ...state,
-        informationCancellation: undefined,
-      }))
-      onErrorNotice(result.error.message)
-      void queryClient.invalidateQueries({
-        queryKey: conversationQueryKeys.session(owner.request.sessionId),
-        exact: true,
-      })
-      return false
-    }
-    if (
-      result.ok &&
-      result.value.disposition === 'cancelled' &&
-      result.value.sessionId === owner.request.sessionId &&
-      result.value.decisionId === owner.request.decisionId &&
-      result.value.clientOperationId === owner.input.clientOperationId &&
-      result.value.runId === null &&
-      result.value.rebuildId === null
-    ) {
-      if (owner.declaration)
-        composerStore.clearCancelledInformation(owner.request.sessionId, owner.declaration)
-      const consumer = owner.request.request
-      const pending = composerStore.getPendingSubmission(owner.request.sessionId)
-      const cancelledSubmission =
-        consumer.category === 'necessary_information' &&
-        pending?.clientMessageId === consumer.consumer.clientMessageId
-          ? pending
-          : undefined
-      if (cancelledSubmission) {
-        composerStore.deletePendingSubmission(owner.request.sessionId)
-        cancelledSubmission.inputPreparation?.abort()
-      }
-      composerStore.updateSessionOperations(owner.request.sessionId, (state) => ({
-        ...state,
-        ...(cancelledSubmission
-          ? {
-              sendingOperationId:
-                state.sendingOperationId === cancelledSubmission.operationId
-                  ? undefined
-                  : state.sendingOperationId,
-              error:
-                state.error === cancelledSubmission.acknowledgementError ? undefined : state.error,
-            }
-          : {}),
-        informationCancellation: undefined,
-        cancelledInformationDecisionId: owner.request.decisionId,
-      }))
-      void queryClient.invalidateQueries({
-        queryKey: conversationQueryKeys.session(owner.request.sessionId),
-        exact: true,
-      })
-      return true
-    }
-    composerStore.updateSessionOperations(owner.request.sessionId, (state) => ({
-      ...state,
-      informationCancellation: {
-        ...owner,
-        busy: false,
-        status: 'receipt_unconfirmed',
-        error: result.ok
-          ? 'The cancellation receipt does not match. Check this decision before sending again.'
-          : 'The cancellation result is not confirmed. Check this decision before sending again.',
-      },
-    }))
-    return false
-  }
-
-  const checkInformationCancellation = async (ownerSessionId = sessionId): Promise<boolean> => {
-    const owner = ownerSessionId
-      ? composerStore.getAllOperations()[ownerSessionId]?.informationCancellation
-      : undefined
-    if (!owner || owner.busy) return false
-    composerStore.updateSessionOperations(owner.request.sessionId, (state) => ({
-      ...state,
-      informationCancellation: {
-        ...owner,
-        busy: true,
-        status: 'checking_receipt',
-        error: undefined,
-      },
-    }))
-    return observeInformationCancellation(
-      owner,
-      () =>
-        window.pact.getRelayDecisionReceipt({
-          sessionId: owner.request.sessionId,
-          decisionId: owner.request.decisionId,
-          clientOperationId: owner.input.clientOperationId,
-        }),
-      'receipt',
-    )
-  }
-
-  const cancelPreparedInformation = async (
-    raw: import('@pact/contracts').RelaySchedulingDecision,
-  ): Promise<boolean> => {
-    const parsed = relaySchedulingDecisionSchema.safeParse(raw)
-    if (!parsed.success) return false
-    const request = parsed.data
-    if (request.sessionId !== sessionId || request.request.category !== 'necessary_information')
-      return false
-    const current = composerStore.getAllOperations()[request.sessionId]
-    if (
-      current?.informationCancellation ||
-      current?.cancelledInformationDecisionId === request.decisionId
-    )
-      return false
-    // At most 32 pending operations: one 4 KiB card, one 4 KiB declaration and fixed metadata each.
-    if (
-      Object.values(composerStore.getAllOperations()).filter(
-        (state) => state.informationCancellation,
-      ).length >= INFORMATION_CANCELLATION_ITEMS
-    ) {
-      onNotice('Resolve a pending cancellation before cancelling another request.')
-      return false
-    }
-    const declaration = composerStore.getDraftsBySession()[request.sessionId]?.userInformation,
-      field = request.request.field,
-      expected =
-        declaration?.state.status === 'unanswered' &&
-        declaration.id === field.fieldId &&
-        declaration.question === field.prompt &&
-        declaration.input === field.input.kind &&
-        (field.input.kind === 'text' ||
-          JSON.stringify(declaration.options) === JSON.stringify(field.input.options))
-          ? declaration
-          : undefined,
-      owner: InformationCancellation = {
-        request,
-        declaration: expected,
-        busy: true,
-        status: 'submitting',
-        input: {
-          reference: {
-            sessionId: request.sessionId,
-            decisionId: request.decisionId,
-            revision: request.revision,
-          },
-          clientOperationId: crypto.randomUUID(),
-          answer: { kind: 'cancel' },
-        },
-      }
-    // Completed markers protect only mounted stale projections; other Session Views unmount.
-    composerStore.clearOtherCancelledInformation(request.sessionId)
-    composerStore.updateSessionOperations(request.sessionId, (state) => ({
-      ...state,
-      informationCancellation: owner,
-    }))
-    const confirmed = await observeInformationCancellation(
-      owner,
-      () => window.pact.answerRelayDecision(owner.input),
-      'cancel',
-    )
-    if (confirmed || !currentInformationCancellation(owner)) return confirmed
-    // Only receipt observation follows an uncertain answer; never repeat the mutation or poll.
-    return checkInformationCancellation(request.sessionId)
-  }
-
   const send = async (
     composerSnapshot: string,
     commentIds: string[],
@@ -308,12 +118,7 @@ export function useConversationActions(host: ConversationActionsHost) {
     decision?: DecisionReplyContext,
     replaceTask?: ConversationSendInput['replaceTask'],
   ): Promise<boolean> => {
-    if (
-      !sessionId ||
-      sending ||
-      composerStore.getReturnOperation()?.sessionId === sessionId ||
-      (!decision && composerStore.getAllOperations()[sessionId]?.informationCancellation)
-    )
+    if (!sessionId || sending || composerStore.getReturnOperation()?.sessionId === sessionId)
       return false
     const original = composerSnapshot.trim()
     const draftAnswers = composerStore.getDraftsBySession()[sessionId]?.decisionAnswers
@@ -566,10 +371,7 @@ export function useConversationActions(host: ConversationActionsHost) {
       )
         onInfoNotice("Your message is queued until the current Agent's work finishes.")
       if (result.value.sessionId === sessionId) {
-        if (result.value.sendDisposition === 'held_for_information') {
-          if (composerStore.getPendingSubmission(sessionId)?.operationId === operationId)
-            composerStore.deletePendingSubmission(sessionId)
-        } else composerStore.settleSubmission(sessionId, clientMessageId)
+        composerStore.settleSubmission(sessionId, clientMessageId)
       }
       projection.cachePatch(result.value)
       return true
@@ -1155,11 +957,70 @@ export function useConversationActions(host: ConversationActionsHost) {
     }
   }
 
+  const respondRoleDelegation = async (
+    delegationId: string,
+    decision: RoleDelegationDecision,
+    expectedApprovalKind?: RoleDelegationApprovalKind,
+  ): Promise<boolean> => {
+    if (!sessionId) return false
+    try {
+      const result = await window.pact.respondRoleDelegation({
+        sessionId,
+        delegationId,
+        decision,
+        ...(expectedApprovalKind ? { expectedApprovalKind } : {}),
+      })
+      if (!result.ok) {
+        onErrorNotice(result.error.message)
+        return false
+      }
+      projection.cachePatch(result.value)
+      return true
+    } catch {
+      onErrorNotice('The delegation decision could not be delivered. Try again.')
+      return false
+    }
+  }
+
+  const revokeDelegationPolicy = async (
+    input: Omit<RevokeDelegationPolicyInput, 'sessionId'>,
+  ): Promise<boolean> => {
+    if (!sessionId) return false
+    try {
+      const result = await window.pact.revokeDelegationPolicy({
+        sessionId,
+        ...input,
+      })
+      if (!result.ok) {
+        onErrorNotice(result.error.message)
+        return false
+      }
+      projection.cachePatch(result.value)
+      return true
+    } catch {
+      onErrorNotice('The session policy could not be updated. Try again.')
+      return false
+    }
+  }
+
   const checkNativeContext = (agentId: RuntimeAgentId, runId?: string): Promise<boolean> => {
     if (!sessionId) return Promise.resolve(false)
     if (runId) return inspectNativeContext(runId, agentId)
     const current = projection.getWindow()
-    const context = current?.view.nativeContexts.find((item) => item.agentId === agentId)
+    const issue = current?.view.sessionIssues?.agents.find(
+      (entry) => entry.agentId === agentId && entry.action !== 'none',
+    )
+    const context =
+      (issue?.roleId
+        ? current?.view.nativeContexts.find(
+            (item) => item.agentId === agentId && item.roleId === issue.roleId,
+          )
+        : undefined) ??
+      current?.view.nativeContexts.find(
+        (item) =>
+          item.agentId === agentId && item.continuationState && item.continuationState !== 'ready',
+      ) ??
+      current?.view.nativeContexts.find((item) => item.agentId === agentId)
     const matching = context
       ? current?.view.runs.filter(
           (item) =>
@@ -1538,7 +1399,12 @@ export function useConversationActions(host: ConversationActionsHost) {
         !recovery.draftEligibility.canRestore
       )
         return false
-      const context = current.view.nativeContexts.find((item) => item.agentId === recovery.agentId)
+      const context =
+        current.view.nativeContexts.find(
+          (item) =>
+            item.agentId === recovery.agentId &&
+            item.bindingGeneration === recovery.bindingGeneration,
+        ) ?? current.view.nativeContexts.find((item) => item.agentId === recovery.agentId)
       if (
         context?.bindingGeneration !== recovery.bindingGeneration ||
         context.continuationState !== 'ready'
@@ -1828,49 +1694,8 @@ export function useConversationActions(host: ConversationActionsHost) {
     }
   }
 
-  const acceptPeerProposal = async (proposalId: string): Promise<boolean> => {
-    if (!sessionId) return false
-    try {
-      const result = await window.pact.acceptPeerProposal({
-        sessionId,
-        proposalId,
-        clientMessageId: crypto.randomUUID(),
-      })
-      if (!result.ok) {
-        if (result.error.code === 'AGENT_CAPACITY') onNotice(result.error.message)
-        else if (result.error.code !== 'NATIVE_CONTEXT_RECOVERY_REQUIRED')
-          onErrorNotice(result.error.message)
-        return false
-      }
-      projection.cachePatch(result.value)
-      return true
-    } catch (error) {
-      onErrorNotice(error instanceof Error ? error.message : 'The peer request could not start.')
-      return false
-    }
-  }
-
-  const dismissPeerProposal = async (proposalId: string): Promise<boolean> => {
-    if (!sessionId) return false
-    try {
-      const result = await window.pact.dismissPeerProposal({ sessionId, proposalId })
-      if (!result.ok) {
-        if (result.error.code !== 'NATIVE_CONTEXT_RECOVERY_REQUIRED')
-          onErrorNotice(result.error.message)
-        return false
-      }
-      projection.cachePatch(result.value)
-      return true
-    } catch (error) {
-      onErrorNotice(error instanceof Error ? error.message : 'The peer request could not dismiss.')
-      return false
-    }
-  }
-
   return {
     restoringInput,
-    checkInformationCancellation,
-    cancelPreparedInformation,
     send,
     syncToMain,
     saveCommentDraft,
@@ -1878,6 +1703,8 @@ export function useConversationActions(host: ConversationActionsHost) {
     undoWorkspaceChanges,
     respondNativePermission,
     respondNativeInput,
+    respondRoleDelegation,
+    revokeDelegationPolicy,
     checkNativeContext,
     checkQueuedDelivery,
     rebuildNativeContext,
@@ -1886,7 +1713,5 @@ export function useConversationActions(host: ConversationActionsHost) {
     restoreReturnedInput,
     discardReturnedInput,
     stop,
-    acceptPeerProposal,
-    dismissPeerProposal,
   }
 }

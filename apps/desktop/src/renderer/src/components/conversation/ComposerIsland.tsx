@@ -21,21 +21,22 @@ import {
   type ReactNode,
 } from 'react'
 
-import type {
-  AgentRun,
-  AnchoredComment,
-  CollaborationSession,
-  CommentAnchor,
-  NativeInputRespond,
-  NativePermissionDecision,
-  RuntimeAgentId,
-  SchedulingState,
-  SessionCreateWorktreeInput,
-  SessionPermissionSaveInput,
-  SessionSpeedSaveInput,
-  SideChatSyncMainReceipt,
-} from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
+
+import {
+  LEAD_ROLE_ID,
+  type AgentRun,
+  type AnchoredComment,
+  type CollaborationSession,
+  type CommentAnchor,
+  type NativeInputRespond,
+  type NativePermissionDecision,
+  type RuntimeAgentId,
+  type SessionCreateWorktreeInput,
+  type SessionPermissionSaveInput,
+  type SessionSpeedSaveInput,
+  type SideChatSyncMainReceipt,
+} from '@pact/contracts'
 
 import type { ComposerDocument } from './composer-document'
 import type { ComposerEditorHandle } from './ComposerEditor'
@@ -50,9 +51,6 @@ import type {
 } from './useConversation'
 import type { ComposerEdit, ComposerSkillOption, useSkillComposer } from './useSkillComposer'
 
-import { PreparedInputCard } from '../scheduling/PreparedInputCard'
-import { RelayDecisionCard, type RelayDecisionPresentation } from '../scheduling/RelayDecisionCard'
-import { RelayActivityIndicator } from '../settings/scheduling/RelayActivityIndicator'
 import { InputReplacement } from '../ui/InputReplacement'
 import { CollaborationQuestionCard } from './CollaborationQuestionCard'
 import { ComposerEditor } from './ComposerEditor'
@@ -299,7 +297,6 @@ export interface ComposerIslandProps {
   platform?: string | undefined
   planPanelExpanded: boolean
   nativePresentationSuspended: boolean
-  schedulingState?: SchedulingState | undefined
   visibleSessionIssues?: ConversationViewProjection['sessionIssues']
   queuedBackgroundAgent?: RuntimeAgentId | undefined
   stoppingBackgroundAgent?: RuntimeAgentId | undefined
@@ -310,9 +307,7 @@ export interface ComposerIslandProps {
   activeRun?: AgentRun | undefined
   latestRun?: AgentRun | undefined
   runsById: ReadonlyMap<string, AgentRun>
-  activePair: readonly [RuntimeAgentId, RuntimeAgentId]
-  primaryName: string
-  secondaryName: string
+  activePair?: readonly [RuntimeAgentId, RuntimeAgentId] | undefined
   respondingAgentId?: RuntimeAgentId | undefined
   responseInProgress: boolean
   continuationBlocked: boolean
@@ -358,7 +353,6 @@ export interface ComposerIslandProps {
   nativeRequests: ReadonlyArray<ReturnType<typeof nativeInputRequests>[number]>
   nativeQuestions: ReadonlyArray<ReturnType<typeof nativeInputRequests>[number]>
   nativeInputDrafts: ConversationFlow['nativeInputDrafts']
-  currentRelayDecision?: RelayDecisionPresentation | undefined
   composer: string
   composerImages: readonly DraftImage[]
   choosingImages: boolean
@@ -383,7 +377,6 @@ export interface ComposerIslandProps {
   sessionSettingsSaving?: boolean | undefined
   queueDockRef: React.RefObject<HTMLDivElement | null>
   composerRef: React.RefObject<ComposerEditorHandle | null>
-  onOpenRelaySettings?: (() => void) | undefined
   onRebuildNativeContext: ConversationFlow['rebuildNativeContext']
   onCheckNativeContext: ConversationFlow['checkNativeContext']
   onReturnQueueMessageToComposer: (restore: boolean) => Promise<boolean>
@@ -444,6 +437,9 @@ export interface ComposerIslandProps {
     decision: NativePermissionDecision,
   ) => Promise<boolean>
   activeReviewDock?: ReactNode
+  delegationProposalBar?: ReactNode
+  collaborationActionBar?: ReactNode
+  planRecoveryCard?: ReactNode
   reviewRepairSelection?: ReviewRepairSelection | undefined
   onClearReviewRepairSelection?: (() => void) | undefined
   fixSubmitting?: boolean | undefined
@@ -458,7 +454,6 @@ export function ComposerIsland({
   platform,
   planPanelExpanded,
   nativePresentationSuspended,
-  schedulingState,
   visibleSessionIssues,
   queuedBackgroundAgent,
   stoppingBackgroundAgent,
@@ -467,9 +462,6 @@ export function ComposerIsland({
   activeRun,
   latestRun,
   runsById,
-  activePair,
-  primaryName,
-  secondaryName,
   respondingAgentId,
   responseInProgress,
   continuationBlocked,
@@ -506,10 +498,9 @@ export function ComposerIsland({
   incompleteCanAnswer,
   questionDisabled,
   planRecovery,
-  nativeRequests,
+  nativeRequests: _nativeRequests,
   nativeQuestions,
   nativeInputDrafts,
-  currentRelayDecision,
   composer,
   composerImages,
   choosingImages,
@@ -534,7 +525,6 @@ export function ComposerIsland({
   sessionSettingsSaving,
   queueDockRef,
   composerRef,
-  onOpenRelaySettings,
   onRebuildNativeContext,
   onCheckNativeContext,
   onReturnQueueMessageToComposer,
@@ -575,6 +565,9 @@ export function ComposerIsland({
   onJumpToSession,
   worktreeDelivery,
   activeReviewDock,
+  delegationProposalBar,
+  collaborationActionBar,
+  planRecoveryCard,
   reviewRepairSelection,
   onClearReviewRepairSelection,
   fixSubmitting = false,
@@ -809,18 +802,6 @@ export function ComposerIsland({
           />
         ) : null}
 
-        <div className="relay-indicator-slot">
-          {onOpenRelaySettings ? (
-            <RelayActivityIndicator
-              state={schedulingState}
-              sessionId={session.id}
-              visible={visible && !nativePresentationSuspended}
-              waitingForUser={inputTakeover || nativeRequests.length > 0}
-              onOpenSettings={onOpenRelaySettings}
-            />
-          ) : null}
-        </div>
-
         <div ref={queueDockRef} className="pact-queued-input flex min-h-0 flex-col">
           {queue && queueActions ? (
             <QueueMessageBar
@@ -891,16 +872,18 @@ export function ComposerIsland({
                           ? `question:${decisionKey}`
                           : `processing:${decisionKey}`,
                       content: planRecovery ? (
-                        <section
-                          aria-label="Plan recovery required"
-                          className="rounded-2xl border border-border-strong bg-surface-raised px-group py-panel text-caption shadow-island"
-                        >
-                          <p className="font-medium text-primary">Plan recovery required</p>
-                          <p className="mt-1 text-secondary">
-                            Restore the saved plan using the recovery action above. Your previous
-                            answers and message draft are kept.
-                          </p>
-                        </section>
+                        (planRecoveryCard ?? (
+                          <section
+                            aria-label="Plan recovery required"
+                            className="rounded-2xl border border-border-strong bg-surface-raised px-group py-panel text-caption shadow-island"
+                          >
+                            <p className="font-medium text-primary">Plan recovery required</p>
+                            <p className="mt-1 text-secondary">
+                              Restore the saved plan to continue. Your previous answers and message
+                              draft are kept.
+                            </p>
+                          </section>
+                        ))
                       ) : decisionReply ? (
                         <div className="space-y-2">
                           {inputGateState === 'incomplete' ? (
@@ -962,35 +945,17 @@ export function ComposerIsland({
                         </section>
                       ),
                     }
-                  : currentRelayDecision && !planRecovery && nativeRequests.length === 0
-                    ? {
-                        key: `relay:${currentRelayDecision.request.decisionId}`,
-                        content: (
-                          <RelayDecisionCard
-                            decision={currentRelayDecision}
-                            visible={visible && !nativePresentationSuspended}
-                          />
-                        ),
-                      }
-                    : undefined
+                  : undefined
             }
           >
             <div className="pact-ordinary-input-stack flex flex-col gap-2">
-              {snapshot?.preparedInputContinuation ? (
-                <PreparedInputCard
-                  key={`${session.id}:${snapshot.preparedInputContinuation.batchId}`}
-                  sessionId={session.id}
-                  input={snapshot.preparedInputContinuation}
-                  disabled={
-                    sending || stopping || nativeRequests.length > 0 || Boolean(planRecovery)
-                  }
-                  onChanged={() => history.retryRead()}
-                />
-              ) : null}
-
               {!planPanelExpanded ? commentEditorView : null}
 
               {!planPanelExpanded ? activeReviewDock : null}
+
+              {!planPanelExpanded ? delegationProposalBar : null}
+
+              {!planPanelExpanded && !delegationProposalBar ? collaborationActionBar : null}
 
               {skillComposer.warning ? (
                 <div
@@ -1541,6 +1506,7 @@ export function ComposerIsland({
                     {filteredMentionOptions.map((option, index) => {
                       const Icon = option.icon
                       const active = index === activeMentionIndex
+                      const isRoleOption = option.capability !== undefined
                       return (
                         <button
                           id={`${mentionListId}-${option.token.slice(1)}`}
@@ -1548,27 +1514,52 @@ export function ComposerIsland({
                           type="button"
                           role="option"
                           aria-selected={active}
-                          className={`flex min-h-9 w-full cursor-pointer items-center gap-2.5 rounded-control px-2.5 text-left text-caption ${active ? 'bg-surface-muted text-primary' : 'text-secondary hover:bg-surface-muted/70 hover:text-primary'}`}
+                          className={`flex min-h-9 w-full cursor-pointer items-start justify-between gap-2.5 rounded-control px-2.5 py-1.5 text-left text-caption ${active ? 'bg-surface-muted text-primary' : 'text-secondary hover:bg-surface-muted/70 hover:text-primary'}`}
                           onMouseEnter={() => onActiveMentionIndexChange(index)}
                           onMouseDown={(event) => event.preventDefault()}
                           onClick={() => onChooseMention(option)}
                         >
-                          <Icon
-                            aria-hidden="true"
-                            className="size-3.5 shrink-0"
-                            strokeWidth={1.75}
-                          />
-                          <span className="min-w-0 flex-1">
-                            <span className="font-medium text-primary">{option.label}</span>
-                            <span className="ml-2 text-caption text-tertiary">
-                              {option.token === '@all'
-                                ? `${primaryName}, then ${secondaryName}`
-                                : option.description}
-                            </span>
-                          </span>
-                          <span className="font-mono text-caption text-tertiary">
-                            {option.token}
-                          </span>
+                          {isRoleOption ? (
+                            <>
+                              <span className="min-w-0 flex-1">
+                                <span className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-mono font-medium text-primary">
+                                    {option.token}
+                                  </span>
+                                  <span className="text-caption text-tertiary">{option.label}</span>
+                                </span>
+                                <span className="mt-0.5 block truncate text-caption text-secondary">
+                                  {option.description}
+                                </span>
+                              </span>
+                              <span
+                                className={`mt-0.5 shrink-0 rounded-pill px-2 py-0.5 text-[11px] font-medium ${
+                                  option.capability === 'write'
+                                    ? 'bg-status-ready-muted text-status-ready-foreground'
+                                    : 'bg-status-info-muted text-status-info-foreground'
+                                }`}
+                              >
+                                {option.capability === 'write' ? 'Edit' : 'Read-only'}
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              <span className="flex min-w-0 flex-1 items-center gap-2">
+                                <Icon
+                                  aria-hidden="true"
+                                  className="size-3.5 shrink-0"
+                                  strokeWidth={1.75}
+                                />
+                                <span className="font-medium text-primary">{option.label}</span>
+                                <span className="truncate text-caption text-tertiary">
+                                  {option.description}
+                                </span>
+                              </span>
+                              <span className="shrink-0 font-mono text-caption text-tertiary">
+                                {option.token}
+                              </span>
+                            </>
+                          )}
                         </button>
                       )
                     })}
@@ -1703,42 +1694,50 @@ export function ComposerIsland({
               {!isSideChat ? (
                 <div className="pact-composer-controls flex min-w-0 items-center gap-2">
                   {onSaveSessionPermission ? (
-                    <>
-                      {activePair.map((agent) => (
-                        <div
-                          key={`${session.id}-${agent}`}
-                          role="group"
-                          aria-label={`${agentName(agent)} settings`}
-                          className="pact-agent-controls text-caption"
-                        >
-                          <PermissionMenu
+                    <div
+                      key={`${session.id}-${session.settings.lead.agentId}`}
+                      role="group"
+                      aria-label={`${agentName(session.settings.lead.agentId)} settings`}
+                      className="pact-agent-controls text-caption"
+                    >
+                      <PermissionMenu
+                        session={session}
+                        agent={session.settings.lead.agentId}
+                        run={
+                          activeRun && (activeRun.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID
+                            ? activeRun
+                            : latestRun && (latestRun.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID
+                              ? latestRun
+                              : undefined
+                        }
+                        busy={responseInProgress}
+                        disabled={sessionSettingsSaving}
+                        visible={visible && !nativePresentationSuspended && !inputTakeover}
+                        onSave={onSaveSessionPermission}
+                        onNotice={onNotice}
+                      />
+                      {onSaveSessionSpeed ? (
+                        <>
+                          <span className="pact-agent-divider" aria-hidden="true" />
+                          <SpeedMenu
                             session={session}
-                            agent={agent}
-                            run={activeRun ?? latestRun}
+                            agent={session.settings.lead.agentId}
+                            run={
+                              activeRun && (activeRun.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID
+                                ? activeRun
+                                : latestRun && (latestRun.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID
+                                  ? latestRun
+                                  : undefined
+                            }
                             busy={responseInProgress}
                             disabled={sessionSettingsSaving}
                             visible={visible && !nativePresentationSuspended && !inputTakeover}
-                            onSave={onSaveSessionPermission}
+                            onSave={onSaveSessionSpeed}
                             onNotice={onNotice}
                           />
-                          {onSaveSessionSpeed ? (
-                            <>
-                              <span className="pact-agent-divider" aria-hidden="true" />
-                              <SpeedMenu
-                                session={session}
-                                agent={agent}
-                                run={activeRun ?? latestRun}
-                                busy={responseInProgress}
-                                disabled={sessionSettingsSaving}
-                                visible={visible && !nativePresentationSuspended && !inputTakeover}
-                                onSave={onSaveSessionSpeed}
-                                onNotice={onNotice}
-                              />
-                            </>
-                          ) : null}
-                        </div>
-                      ))}
-                    </>
+                        </>
+                      ) : null}
+                    </div>
                   ) : null}
                   <ProjectContextMenu
                     key={`${session.id}-${session.projectId}`}

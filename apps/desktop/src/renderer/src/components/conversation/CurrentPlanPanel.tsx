@@ -1,7 +1,7 @@
 import { FileText, Maximize2, Minimize2, RotateCcw, X } from 'lucide-react'
 import { useLayoutEffect, useRef, type ReactNode } from 'react'
 
-import { agentDisplayName, type CollaborationDocument, type RuntimeAgentId } from '@pact/contracts'
+import type { CollaborationDocument, RuntimeAgentId } from '@pact/contracts'
 
 import type { PlanTextSelection } from './CollaborationReview'
 
@@ -26,12 +26,13 @@ export interface CurrentPlanDocument {
 
 function planStatusBadgeClasses(status: string): string {
   const normalized = status.trim().toLowerCase()
-  if (normalized === 'ready' || normalized === 'accepted')
+  if (normalized === 'ready' || normalized === 'accepted' || normalized === 'approved')
     return 'bg-status-ready-muted text-status-ready-foreground'
   if (
     normalized === 'needs update' ||
     normalized === 'changes requested' ||
-    normalized === 'needs restore'
+    normalized === 'needs restore' ||
+    normalized.startsWith('paused')
   )
     return 'bg-status-warning-muted text-status-warning-foreground'
   if (normalized === 'drafting' || normalized === 'in review')
@@ -124,9 +125,7 @@ export function CurrentPlanPanel({
                 className={`inline-flex items-center gap-1.5 rounded-pill px-2.5 py-0.5 font-medium ${planStatusBadgeClasses(plan.status)}`}
               >
                 <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />
-                <span>
-                  {agentDisplayName(plan.author)} · {plan.status}
-                </span>
+                <span>{plan.status}</span>
               </span>
             </div>
           ) : null}

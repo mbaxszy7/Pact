@@ -1,9 +1,10 @@
-// @vitest-environment jsdom
-
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+// @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { CollaborationSession, SideChatSummary } from '@pact/contracts'
+
+import { defaultBuiltInSessionAdvisorRole } from '@pact/contracts'
 
 import type { useSideChats } from './useSideChats'
 
@@ -95,16 +96,8 @@ function makeSession(overrides: Partial<CollaborationSession> = {}): Collaborati
     activity: { state: 'idle' },
     hasUnread: false,
     settings: {
-      primaryAgentId: 'codex',
-      secondaryAgentId: 'claude',
-      agents: {
-        claude: { model: null, effort: null },
-        codex: { model: null, effort: null },
-        agy: { model: null, effort: null },
-      },
-      maxDiscussionRounds: 3,
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: 'codex', model: null, effort: null },
+      roles: [defaultBuiltInSessionAdvisorRole('claude')],
     },
     settingsRevision: 1,
     createdAt: baseTimestamp,

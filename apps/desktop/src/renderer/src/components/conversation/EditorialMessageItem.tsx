@@ -1,11 +1,12 @@
 import {
   Check,
   ChevronDown,
+  ChevronRight,
   Copy,
+  CornerDownRight,
   CornerUpLeft,
   Info,
   LoaderCircle,
-  MessageSquarePlus,
   Split,
   TriangleAlert,
   X,
@@ -19,13 +20,12 @@ import type {
   CollaborationSession,
   ConversationRunContext,
   MessageCommentAnchor,
-  PeerRequestProposal,
   RuntimeAgentId,
   WorkspaceChangeSet,
 } from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
 
-import { isConversationBackgroundReport } from '@pact/contracts'
+import { BUILTIN_ADVISOR_SLUG, isConversationBackgroundReport, LEAD_ROLE_ID } from '@pact/contracts'
 
 import type { ConversationViewProjection } from './conversation-window'
 import type { MessageTextSelection } from './MessageSelectionSurface'
@@ -40,7 +40,6 @@ import {
 } from './CollaborationReview'
 import {
   agentName,
-  handoffSourceLabel,
   hasRecordingWarning,
   hasVisibleChanges,
   messageDateTimeFormatter,
@@ -65,6 +64,7 @@ export interface ConversationTranscriptRow {
 export interface EditorialMessageItemProps {
   row: ConversationTranscriptRow
   rows: readonly ConversationTranscriptRow[]
+  compactBottom?: boolean | undefined
   session: CollaborationSession
   snapshot?: ConversationViewProjection | undefined
   history: ConversationHistoryControls
@@ -80,15 +80,10 @@ export interface EditorialMessageItemProps {
   inputTakeover: boolean
   disabled: boolean
   responseInProgress: boolean
-  continuationBlocked: boolean
   feedbackDraft: boolean
-  nativePresentationSuspended: boolean
-  visible: boolean
   loading: boolean
   sending: boolean
   stopping: boolean
-  hasNativeQuestions: boolean
-  hasRelayDecision: boolean
   canFork: boolean
   copyFeedback?: { messageId: string; result: 'copying' | 'copied' | 'failed' } | undefined
   revealReport?: MessageCommentAnchor['report'] | undefined
@@ -108,11 +103,7 @@ export interface EditorialMessageItemProps {
   onOpenComment: (comment: AnchoredComment) => void
   onOpenGallery: (images: ConversationImage[], initialId: string) => void
   onOpenRecordedPlan: (source: { runId: string; messageId: string; version: number }) => void
-  onOpenSessionSettings?: (() => void) | undefined
-  onTaskChange: () => void
   onReportReady: (host: HTMLElement, onApplied?: () => void) => (() => void) | undefined
-  onAcceptPeerProposal: (proposalId: string) => Promise<boolean>
-  onDismissPeerProposal: (proposalId: string) => Promise<boolean>
   onViewSavedResponse: (messageId: string) => void
   onRequestRestoreCheckpoint?:
     | ((checkpointId: string, options?: { fromForkedDivider?: boolean }) => void)
@@ -122,30 +113,115 @@ export interface EditorialMessageItemProps {
   onReviewRepairSelectionChange?: ((next: ReviewRepairSelection | undefined) => void) | undefined
   draftComments?: readonly AnchoredComment[] | undefined
   activeDockVisible?: boolean | undefined
-  onFixWithDraft?: (() => Promise<boolean>) | undefined
   findingsRefreshKey?: string | undefined
-  suppressFixAction?: boolean | undefined
 }
 
 export function SpeakerCrest({
   agentId,
+  label,
+  compact = false,
 }: {
   agentId: RuntimeAgentId | undefined
+  label?: string | undefined
+  compact?: boolean | undefined
 }): React.JSX.Element {
   const resolved: RuntimeAgentId = agentId ?? 'codex'
   return (
     <span
-      className={`inline-flex shrink-0 items-center gap-1.5 rounded-pill px-2.5 py-0.5 text-caption font-medium ${speakerCrestClasses(resolved)}`}
+      className={`inline-flex shrink-0 items-center gap-1.5 rounded-pill font-medium ${
+        compact ? 'h-5 px-2 text-[11.5px]' : 'px-2.5 py-0.5 text-caption'
+      } ${speakerCrestClasses(resolved)}`}
     >
       <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />
-      <span>{agentName(resolved)}</span>
+      <span>{label ?? agentName(resolved)}</span>
     </span>
   )
+}
+
+function resolveDirectRoleCrestLabel(input: {
+  roleId?: string | undefined
+  roleDisplayName?: string | undefined
+  roleSlug?: string | undefined
+}): string {
+  if ((input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID) return 'Lead'
+  if (input.roleDisplayName) return input.roleDisplayName
+  if (input.roleSlug) return `@${input.roleSlug}`
+  return 'Specialist'
+}
+
+function formatDelegatedRoleCrestLabel(input: {
+  roleSlug?: string | undefined
+  roleDisplayName?: string | undefined
+  agentId?: RuntimeAgentId | undefined
+}): string {
+  if (input.roleSlug === BUILTIN_ADVISOR_SLUG) {
+    return input.roleDisplayName || 'Chief Advisor'
+  }
+  if (input.roleSlug) return `@${input.roleSlug}`
+  if (input.roleDisplayName) return input.roleDisplayName
+  return agentName(input.agentId ?? 'codex')
+}
+
+function formatElapsedDuration(createdAt: string, updatedAt: string): string | undefined {
+  const start = Date.parse(createdAt)
+  const end = Date.parse(updatedAt)
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return undefined
+  const seconds = Math.max(1, Math.round((end - start) / 1000))
+  if (seconds < 60) return `${seconds}s`
+  const minutes = Math.floor(seconds / 60)
+  const remaining = seconds % 60
+  return remaining > 0 ? `${minutes}m ${remaining}s` : `${minutes}m`
+}
+
+function extractExpertRowSummary(
+  delegationGoal: string | undefined,
+  content: string,
+  active: boolean,
+  status?: AgentRun['status'],
+): string {
+  if (delegationGoal?.trim()) return delegationGoal.trim()
+  const firstLine = content
+    .split(/\r?\n/u)
+    .map((line) =>
+      line
+        .replace(/^[#>*\-\s`]+/u, '')
+        .replace(/`([^`]+)`/gu, '$1')
+        .replace(/\*\*([^*]+)\*\*/gu, '$1')
+        .replace(/__([^_]+)__/gu, '$1')
+        .trim(),
+    )
+    .find((line) => line.length > 0)
+  if (firstLine) return firstLine.slice(0, 140)
+  if (active) return 'Working…'
+  if (status === 'failed') return 'Delegation failed'
+  if (status === 'interrupted') return 'Delegation stopped'
+  return 'Completed'
+}
+
+function formatExpertRowMeta(input: {
+  run?: AgentRun | undefined
+  capability?: 'read_only' | 'write' | undefined
+  active: boolean
+}): string {
+  if (input.active) return 'Working…'
+  const parts: string[] = []
+  if (hasVisibleChanges(input.run) && input.run?.workspaceChanges) {
+    const count = input.run.workspaceChanges.fileCount
+    parts.push(`${count} ${count === 1 ? 'file' : 'files'} edited`)
+  } else if (input.capability === 'read_only' || input.run?.turnWriteAccess === 'read_only') {
+    parts.push('Read-only')
+  }
+  if (input.run) {
+    const elapsed = formatElapsedDuration(input.run.createdAt, input.run.updatedAt)
+    if (elapsed) parts.push(elapsed)
+  }
+  return parts.join(' · ')
 }
 
 export function EditorialMessageItem({
   row,
   rows,
+  compactBottom = false,
   session,
   snapshot,
   history,
@@ -161,15 +237,10 @@ export function EditorialMessageItem({
   inputTakeover,
   disabled,
   responseInProgress,
-  continuationBlocked,
   feedbackDraft,
-  nativePresentationSuspended,
-  visible,
   loading,
   sending,
   stopping,
-  hasNativeQuestions,
-  hasRelayDecision,
   canFork,
   copyFeedback,
   revealReport,
@@ -189,11 +260,7 @@ export function EditorialMessageItem({
   onOpenComment,
   onOpenGallery,
   onOpenRecordedPlan,
-  onOpenSessionSettings,
-  onTaskChange,
   onReportReady,
-  onAcceptPeerProposal,
-  onDismissPeerProposal,
   onViewSavedResponse,
   onRequestRestoreCheckpoint,
   renderWorkspaceChanges,
@@ -201,28 +268,25 @@ export function EditorialMessageItem({
   onReviewRepairSelectionChange,
   draftComments,
   activeDockVisible = false,
-  onFixWithDraft,
   findingsRefreshKey,
-  suppressFixAction = false,
 }: EditorialMessageItemProps): React.JSX.Element | null {
   const { message } = row
   const placeholderRun = row.run ?? activeRun
-  const reviewPresentationSuspended =
-    nativePresentationSuspended || hasNativeQuestions || hasRelayDecision || !visible
 
   if (row.context && row.run) {
     const run = row.run
+    const contextCrestLabel = resolveDirectRoleCrestLabel({
+      roleId: run.roleId,
+      roleDisplayName: run.roleDisplayName,
+      roleSlug: run.roleSlug,
+    })
     return (
       <article className="flex w-full min-w-0 flex-col space-y-2" data-pact-run-context-id={run.id}>
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-caption">
-          <SpeakerCrest agentId={run.agentId} />
+          <SpeakerCrest agentId={run.agentId} label={contextCrestLabel} />
           <RunConfiguration run={run} />
           {run.handoffMessageCount ? (
-            <ContextReceipt
-              count={run.handoffMessageCount}
-              source={handoffSourceLabel(run)}
-              accepted={Boolean(run.nativeTurnId)}
-            />
+            <ContextReceipt count={run.handoffMessageCount} accepted={Boolean(run.nativeTurnId)} />
           ) : null}
         </div>
         <RunWorkLog
@@ -259,17 +323,12 @@ export function EditorialMessageItem({
             session={session}
             run={run}
             latestRunId={latestRun?.id}
-            disabled={disabled || responseInProgress}
-            continuationBlocked={continuationBlocked}
             onOpenPlan={onOpenRecordedPlan}
-            onOpenSessionSettings={isSideChat ? undefined : onOpenSessionSettings}
-            nativePresentationSuspended={reviewPresentationSuspended}
             onOpenProjectFile={onOpenProjectFile}
             onCreateReportComment={
               recoveryLocked || inputTakeover ? undefined : onCreatePlanComment
             }
             feedbackDraft={feedbackDraft}
-            onTaskChange={onTaskChange}
             revealReport={revealReport}
             revealReportRequestId={revealReportRequestId}
             revealReportBasis={revealReportBasis}
@@ -280,9 +339,8 @@ export function EditorialMessageItem({
             draftComments={draftComments}
             activeDockVisible={activeDockVisible}
             commentingDisabled={recoveryLocked || inputTakeover}
-            onFixWithDraft={onFixWithDraft}
             findingsRefreshKey={findingsRefreshKey}
-            suppressFixAction={suppressFixAction}
+            collaborationRevision={snapshot?.collaborationRevision}
           />
         ) : null}
       </article>
@@ -292,17 +350,73 @@ export function EditorialMessageItem({
   if (!message) {
     if (!placeholderRun) return null
     const runActive = ['starting', 'running', 'recovering'].includes(placeholderRun.status)
+    const isDelegatedPlaceholder =
+      Boolean(placeholderRun.delegationId) &&
+      (placeholderRun.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID
+    if (isDelegatedPlaceholder) {
+      const matchingDelegation = snapshot?.delegations?.find(
+        (entry) =>
+          entry.id === placeholderRun.delegationId || entry.specialistRunId === placeholderRun.id,
+      )
+      const crestLabel = formatDelegatedRoleCrestLabel({
+        roleSlug: placeholderRun.roleSlug ?? matchingDelegation?.targetRoleSlug,
+        roleDisplayName:
+          placeholderRun.roleDisplayName ?? matchingDelegation?.targetRoleDisplayName,
+        agentId: placeholderRun.agentId,
+      })
+      const summary = extractExpertRowSummary(
+        matchingDelegation?.goal,
+        '',
+        runActive,
+        placeholderRun.status,
+      )
+      const meta = formatExpertRowMeta({
+        run: placeholderRun,
+        capability: placeholderRun.roleCapability ?? matchingDelegation?.capability,
+        active: runActive,
+      })
+      return (
+        <article
+          className="flex w-full min-w-0 flex-col"
+          data-pact-speaker={placeholderRun.agentId}
+          data-pact-expert-row={placeholderRun.roleSlug ?? placeholderRun.roleId ?? 'specialist'}
+        >
+          <DelegatedExpertRow
+            crestLabel={crestLabel}
+            agentId={placeholderRun.agentId}
+            summary={summary}
+            meta={meta}
+            active={runActive}
+            defaultExpanded={false}
+          >
+            <RunWorkLog
+              runId={placeholderRun.id}
+              agentId={placeholderRun.agentId}
+              activities={activitiesByRun.get(placeholderRun.id) ?? []}
+              active={runActive}
+              available={Boolean(activitiesByRun.get(placeholderRun.id)?.length)}
+              history={history}
+              onRead={onBeginDetailRead}
+            />
+          </DelegatedExpertRow>
+        </article>
+      )
+    }
+    const placeholderRoleLabel = resolveDirectRoleCrestLabel({
+      roleId: placeholderRun.roleId,
+      roleDisplayName: placeholderRun.roleDisplayName,
+      roleSlug: placeholderRun.roleSlug,
+    })
     return (
       <article className="flex w-full min-w-0 flex-col" data-pact-speaker={placeholderRun.agentId}>
         <div className="min-w-0 w-full">
           <div className="rounded-message px-0.5 py-0.5" data-pact-message-bubble>
             <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-caption">
-              <SpeakerCrest agentId={placeholderRun.agentId} />
+              <SpeakerCrest agentId={placeholderRun.agentId} label={placeholderRoleLabel} />
               <RunConfiguration run={placeholderRun} />
               {placeholderRun.handoffMessageCount ? (
                 <ContextReceipt
                   count={placeholderRun.handoffMessageCount}
-                  source={handoffSourceLabel(placeholderRun)}
                   accepted={Boolean(placeholderRun.nativeTurnId)}
                 />
               ) : null}
@@ -317,24 +431,24 @@ export function EditorialMessageItem({
               onRead={onBeginDetailRead}
             />
           </div>
-          {runActive ? <MessageResponseIndicator agentId={placeholderRun.agentId} /> : null}
+          {runActive ? (
+            <MessageResponseIndicator
+              agentId={placeholderRun.agentId}
+              label={placeholderRoleLabel}
+            />
+          ) : null}
         </div>
         {placeholderRun.collaboration && !runActive ? (
           <CollaborationReview
             session={session}
             run={placeholderRun}
             latestRunId={latestRun?.id}
-            disabled={disabled || responseInProgress}
-            continuationBlocked={continuationBlocked}
             onOpenPlan={onOpenRecordedPlan}
-            onOpenSessionSettings={isSideChat ? undefined : onOpenSessionSettings}
-            nativePresentationSuspended={reviewPresentationSuspended}
             onOpenProjectFile={onOpenProjectFile}
             onCreateReportComment={
               recoveryLocked || inputTakeover ? undefined : onCreatePlanComment
             }
             feedbackDraft={feedbackDraft}
-            onTaskChange={onTaskChange}
             revealReport={revealReport}
             revealReportRequestId={revealReportRequestId}
             revealReportBasis={revealReportBasis}
@@ -345,9 +459,8 @@ export function EditorialMessageItem({
             draftComments={draftComments}
             activeDockVisible={activeDockVisible}
             commentingDisabled={recoveryLocked || inputTakeover}
-            onFixWithDraft={onFixWithDraft}
             findingsRefreshKey={findingsRefreshKey}
-            suppressFixAction={suppressFixAction}
+            collaborationRevision={snapshot?.collaborationRevision}
           />
         ) : null}
       </article>
@@ -424,12 +537,15 @@ export function EditorialMessageItem({
 
   const isUser = message.role === 'user'
   const backgroundReport = isConversationBackgroundReport(message)
-  const speaker = isUser ? 'You' : message.agentId ? agentName(message.agentId) : 'Codex'
   const retryInThisSlot =
     activeRun &&
     message.outputSnapshot?.canonical !== false &&
+    (message.runId === activeRun.id || message.state !== 'complete') &&
     message.replyToMessageId === activeRun.userMessageId &&
     message.agentId === activeRun.agentId &&
+    (message.roleId ?? LEAD_ROLE_ID) === (activeRun.roleId ?? LEAD_ROLE_ID) &&
+    !message.delegationId &&
+    !activeRun.delegationId &&
     history.window?.sourceMessageId !== message.id
   const messageRun = retryInThisSlot
     ? activeRun
@@ -482,7 +598,127 @@ export function EditorialMessageItem({
   const showUserSideChatBadge = Boolean(
     !isSideChat && isUser && message.originSideChat && onOpenSideChat,
   )
+  const workflowHandoff =
+    isUser &&
+    !messageMeta?.oversized &&
+    !messageMeta?.hasComments &&
+    !message.images?.length &&
+    !message.originSideChat
+      ? message.workflowHandoff
+      : undefined
+  if (workflowHandoff) {
+    return (
+      <WorkflowHandoffRow
+        messageId={message.id}
+        content={visibleContent}
+        createdAt={message.createdAt}
+        fromAgentId={workflowHandoff.fromAgentId}
+        fromLabel={workflowHandoff.fromLabel}
+        copyResult={copyFeedback?.messageId === message.id ? copyFeedback.result : undefined}
+        onCopy={onCopyMessage}
+        onRegisterElement={onRegisterMessageElement}
+      />
+    )
+  }
   const resolvedAgentId: RuntimeAgentId | undefined = message.agentId ?? messageRun?.agentId
+  const resolvedRoleId = message.roleId ?? messageRun?.roleId ?? LEAD_ROLE_ID
+  const resolvedDelegationId = message.delegationId ?? messageRun?.delegationId
+  const isDelegatedSpecialistMessage =
+    !isUser && !backgroundReport && Boolean(resolvedDelegationId) && resolvedRoleId !== LEAD_ROLE_ID
+
+  if (isDelegatedSpecialistMessage) {
+    const matchingDelegation = snapshot?.delegations?.find(
+      (entry) =>
+        entry.id === resolvedDelegationId ||
+        (messageRun && entry.specialistRunId === messageRun.id),
+    )
+    const crestLabel = formatDelegatedRoleCrestLabel({
+      roleSlug: message.roleSlug ?? messageRun?.roleSlug ?? matchingDelegation?.targetRoleSlug,
+      roleDisplayName:
+        message.roleDisplayName ??
+        messageRun?.roleDisplayName ??
+        matchingDelegation?.targetRoleDisplayName,
+      agentId: resolvedAgentId,
+    })
+    const summary = extractExpertRowSummary(
+      matchingDelegation?.goal,
+      visibleContent,
+      runActive,
+      messageRun?.status,
+    )
+    const meta = formatExpertRowMeta({
+      run: messageRun,
+      capability:
+        message.roleCapability ?? messageRun?.roleCapability ?? matchingDelegation?.capability,
+      active: runActive,
+    })
+    const pinnedOpen = history.window?.sourceMessageId === message.id
+    return (
+      <article
+        tabIndex={-1}
+        className="flex w-full min-w-0 flex-col"
+        data-pact-speaker={resolvedAgentId ?? 'codex'}
+        data-pact-message-id={message.id}
+        data-pact-expert-row={message.roleSlug ?? messageRun?.roleSlug ?? resolvedRoleId}
+        ref={(element) => onRegisterMessageElement(message.id, element)}
+      >
+        <DelegatedExpertRow
+          crestLabel={crestLabel}
+          agentId={resolvedAgentId}
+          summary={summary}
+          meta={meta}
+          active={runActive}
+          defaultExpanded={pinnedOpen}
+          expandOnSignal={pinnedOpen}
+        >
+          {ownsRunActivity && activityRunId ? (
+            <RunWorkLog
+              runId={activityRunId}
+              agentId={resolvedAgentId}
+              completed={isRunResponseComplete(messageRun)}
+              activities={activities}
+              active={runActive}
+              available={
+                retryInThisSlot ? activities.length > 0 : Boolean(messageMeta?.hasActivities)
+              }
+              history={history}
+              onRead={onBeginDetailRead}
+            />
+          ) : null}
+          {messageMeta?.oversized ? (
+            <LargeMessagePreview preview={messageMeta.oversized.preview} />
+          ) : visibleContent.trim() ? (
+            <MessageMarkdown
+              content={visibleContent}
+              onOpenProjectFile={onOpenProjectFile}
+              messageId={message.id}
+              onCreateComment={recoveryLocked || inputTakeover ? undefined : onCreateMessageComment}
+              onAskInSideChat={
+                !isSideChat && !messageMeta?.oversized && message.state !== 'streaming'
+                  ? onAskInSideChat
+                  : undefined
+              }
+            />
+          ) : null}
+          {messageRun && hasVisibleChanges(messageRun) && messageRun.workspaceChanges ? (
+            <div className="mt-2.5 border-t border-border pt-2.5">
+              {renderWorkspaceChanges(messageRun.workspaceChanges)}
+            </div>
+          ) : null}
+          {messageRun ? renderRecordingWarning(messageRun) : null}
+        </DelegatedExpertRow>
+      </article>
+    )
+  }
+
+  const directRoleCrestLabel = !isUser
+    ? resolveDirectRoleCrestLabel({
+        roleId: resolvedRoleId,
+        roleDisplayName: message.roleDisplayName ?? messageRun?.roleDisplayName,
+        roleSlug: message.roleSlug ?? messageRun?.roleSlug,
+      })
+    : undefined
+  const speaker = isUser ? 'You' : (directRoleCrestLabel ?? 'Lead')
 
   return (
     <article
@@ -546,7 +782,7 @@ export function EditorialMessageItem({
               </>
             ) : (
               <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-caption">
-                <SpeakerCrest agentId={resolvedAgentId} />
+                <SpeakerCrest agentId={resolvedAgentId} label={directRoleCrestLabel} />
                 {backgroundReport ? (
                   <span className="text-tertiary">
                     Background update{message.historicalBackgroundReport ? ' · Earlier task' : ''}
@@ -557,7 +793,6 @@ export function EditorialMessageItem({
                 {ownsRunActivity && messageRun?.handoffMessageCount ? (
                   <ContextReceipt
                     count={messageRun.handoffMessageCount}
-                    source={handoffSourceLabel(messageRun)}
                     accepted={Boolean(messageRun.nativeTurnId)}
                   />
                 ) : null}
@@ -645,6 +880,7 @@ export function EditorialMessageItem({
             createdAt={message.createdAt}
             speaker={speaker}
             isUser={isUser}
+            compact={compactBottom}
             copyResult={copyFeedback?.messageId === message.id ? copyFeedback.result : undefined}
             onCopy={onCopyMessage}
             onFork={
@@ -654,7 +890,7 @@ export function EditorialMessageItem({
               message.outputSnapshot?.canonical !== false &&
               message.state === 'complete' &&
               canFork
-                ? () => onRequestFork(message.id)
+                ? onRequestFork
                 : undefined
             }
             forkDisabled={
@@ -668,7 +904,7 @@ export function EditorialMessageItem({
         </div>
 
         {!isUser && runActive && messageRun ? (
-          <MessageResponseIndicator agentId={messageRun.agentId} />
+          <MessageResponseIndicator agentId={messageRun.agentId} label={directRoleCrestLabel} />
         ) : pendingPeerAgentId ? (
           <MessageResponseIndicator agentId={pendingPeerAgentId} />
         ) : null}
@@ -682,44 +918,23 @@ export function EditorialMessageItem({
           session={session}
           run={messageRun}
           latestRunId={latestRun?.id}
-          disabled={disabled || responseInProgress}
-          continuationBlocked={continuationBlocked}
           onOpenPlan={onOpenRecordedPlan}
-          onOpenSessionSettings={onOpenSessionSettings}
-          nativePresentationSuspended={reviewPresentationSuspended}
           onOpenProjectFile={onOpenProjectFile}
           onCreateReportComment={recoveryLocked || inputTakeover ? undefined : onCreatePlanComment}
           feedbackDraft={feedbackDraft}
-          onTaskChange={onTaskChange}
           revealReport={revealReport}
           revealReportRequestId={revealReportRequestId}
           revealReportBasis={revealReportBasis}
           revealReportOffset={revealReportOffset}
           onReportReady={onReportReady}
           renderedMessageId={message.id}
-          replyBodyComplete={message.state === 'complete'}
           reviewRepairSelection={reviewRepairSelection}
           onReviewRepairSelectionChange={onReviewRepairSelectionChange}
           draftComments={draftComments}
           activeDockVisible={activeDockVisible}
           commentingDisabled={recoveryLocked || inputTakeover}
-          onFixWithDraft={onFixWithDraft}
           findingsRefreshKey={findingsRefreshKey}
-          suppressFixAction={suppressFixAction}
-        />
-      ) : null}
-
-      {!isUser &&
-      message.outputSnapshot?.canonical !== false &&
-      messageRun?.peerProposal &&
-      messageRun.status === 'completed' &&
-      messageRun.peerProposal.state === 'pending' ? (
-        <PeerProposalAction
-          proposal={messageRun.peerProposal}
-          requester={messageRun.agentId}
-          disabled={disabled}
-          onAccept={onAcceptPeerProposal}
-          onDismiss={onDismissPeerProposal}
+          collaborationRevision={snapshot?.collaborationRevision}
         />
       ) : null}
     </article>
@@ -727,11 +942,17 @@ export function EditorialMessageItem({
 }
 
 function renderChangeMetadata(target: AgentRun): React.JSX.Element {
+  const actorLabel =
+    (target.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID
+      ? formatDelegatedRoleCrestLabel({
+          roleSlug: target.roleSlug,
+          roleDisplayName: target.roleDisplayName,
+          agentId: target.agentId,
+        })
+      : 'Lead'
   return (
     <p className="mb-1 flex flex-wrap items-center gap-1.5 px-0.5 text-caption text-tertiary">
-      <span className={`font-medium ${speakerForegroundClass(target.agentId)}`}>
-        {agentName(target.agentId)}
-      </span>
+      <span className={`font-medium ${speakerForegroundClass(target.agentId)}`}>{actorLabel}</span>
       <span aria-hidden="true">·</span>
       <time dateTime={target.createdAt}>
         {messageDateTimeFormatter.format(new Date(target.createdAt))}
@@ -780,15 +1001,30 @@ function EditorialChangeGroup({
   onViewSavedResponse: (messageId: string) => void
 }): React.JSX.Element {
   const group = history.window?.runArtifacts?.find((item) => item.latestRunId === run.id)
-  const previousCount = Math.max(0, (group?.totalCount ?? 1) - 1)
+  const runRoleId = run.roleId ?? LEAD_ROLE_ID
+  const visibleSiblingChangeRows = rows.filter(
+    (entry) =>
+      entry.key.startsWith('changes:') &&
+      entry.run &&
+      entry.run.id !== run.id &&
+      entry.run.userMessageId === run.userMessageId &&
+      entry.run.agentId === run.agentId &&
+      (entry.run.roleId ?? LEAD_ROLE_ID) === runRoleId,
+  ).length
+  const previousCount = Math.max(0, (group?.totalCount ?? 1) - 1 - visibleSiblingChangeRows)
   const opened = history.window?.artifactHistory
-  const sameGroup = opened?.userMessageId === run.userMessageId && opened.agentId === run.agentId
+  const sameGroup =
+    opened?.userMessageId === run.userMessageId &&
+    opened.agentId === run.agentId &&
+    (opened.roleId ?? LEAD_ROLE_ID) === runRoleId
   const loadingGroup =
     history.loadingArtifacts?.userMessageId === run.userMessageId &&
-    history.loadingArtifacts.agentId === run.agentId
+    history.loadingArtifacts.agentId === run.agentId &&
+    (history.loadingArtifacts.roleId ?? LEAD_ROLE_ID) === runRoleId
   const failure =
     history.artifactError?.userMessageId === run.userMessageId &&
-    history.artifactError.agentId === run.agentId
+    history.artifactError.agentId === run.agentId &&
+    (history.artifactError.roleId ?? LEAD_ROLE_ID) === runRoleId
       ? history.artifactError.message
       : undefined
   const expanded = sameGroup || loadingGroup || Boolean(failure)
@@ -829,7 +1065,12 @@ function EditorialChangeGroup({
             onClick={() =>
               expanded
                 ? history.closeRunArtifacts()
-                : void history.loadRunArtifacts(run.userMessageId, run.agentId)
+                : void history.loadRunArtifacts(
+                    run.userMessageId,
+                    run.agentId,
+                    undefined,
+                    runRoleId,
+                  )
             }
             className="pact-pressable inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-control px-2 text-caption text-secondary hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
           >
@@ -870,6 +1111,7 @@ function EditorialChangeGroup({
                       run.userMessageId,
                       run.agentId,
                       failure ? history.artifactError?.before : opened?.nextBefore,
+                      runRoleId,
                     )
                   }
                   className="pact-pressable min-h-8 w-fit cursor-pointer rounded-control px-2 text-caption font-medium text-primary hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
@@ -887,28 +1129,28 @@ function EditorialChangeGroup({
 
 function ContextReceipt({
   count,
-  source,
   accepted,
 }: {
   count: number
-  source?: string | undefined
   accepted: boolean
 }): React.JSX.Element {
   const unit = count === 1 ? 'message' : 'messages'
   return (
     <span className="text-caption text-tertiary">
       <span aria-hidden="true">· </span>
-      <span>
-        {source
-          ? `${accepted ? 'Shared' : 'Prepared'} ${count} earlier ${unit} from ${source}`
-          : `Included ${count} earlier ${unit}`}
-      </span>
+      <span>{`${accepted ? 'Included' : 'Prepared'} ${count} earlier ${unit}`}</span>
     </span>
   )
 }
 
-function MessageResponseIndicator({ agentId }: { agentId: RuntimeAgentId }): React.JSX.Element {
-  const name = agentName(agentId)
+function MessageResponseIndicator({
+  agentId,
+  label,
+}: {
+  agentId: RuntimeAgentId
+  label?: string | undefined
+}): React.JSX.Element {
+  const name = label ?? 'Lead'
   return (
     <div className="mt-2 flex justify-start">
       <output
@@ -924,67 +1166,6 @@ function MessageResponseIndicator({ agentId }: { agentId: RuntimeAgentId }): Rea
           />
         ))}
       </output>
-    </div>
-  )
-}
-
-function PeerProposalAction({
-  proposal,
-  requester,
-  disabled,
-  onAccept,
-  onDismiss,
-}: {
-  proposal: PeerRequestProposal
-  requester: RuntimeAgentId
-  disabled: boolean
-  onAccept: (proposalId: string) => Promise<boolean>
-  onDismiss: (proposalId: string) => Promise<boolean>
-}): React.JSX.Element {
-  const [working, setWorking] = useState<'accept' | 'dismiss' | undefined>()
-  const requesterName = agentName(requester)
-  const targetName = agentName(proposal.targetAgentId)
-  const action =
-    proposal.kind === 'fact_check'
-      ? 'fact-check'
-      : proposal.kind === 'supplement'
-        ? 'follow-up'
-        : proposal.kind
-  return (
-    <div className="mt-2.5 flex w-full min-w-0 flex-wrap items-center gap-2 rounded-2xl border border-status-info/25 bg-status-info-muted/45 px-3.5 py-2.5 text-caption">
-      <MessageSquarePlus
-        aria-hidden="true"
-        className="size-4 shrink-0 text-status-info-foreground"
-        strokeWidth={1.75}
-      />
-      <p className="min-w-48 flex-1 font-medium text-primary">
-        {requesterName} suggests a {targetName} {action}.
-      </p>
-      <div className="ml-auto flex shrink-0 items-center gap-1.5">
-        <button
-          className="pact-pressable h-7 cursor-pointer rounded-xl bg-surface-inverse px-3 font-medium text-inverse hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-50"
-          type="button"
-          disabled={disabled || Boolean(working)}
-          onClick={() => {
-            setWorking('accept')
-            void onAccept(proposal.id).finally(() => setWorking(undefined))
-          }}
-        >
-          {working === 'accept' ? 'Sending…' : `Ask ${targetName}`}
-        </button>
-        <button
-          className="pact-pressable h-7 cursor-pointer rounded-xl px-2.5 text-secondary hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-50"
-          type="button"
-          aria-label="Dismiss peer suggestion"
-          disabled={disabled || Boolean(working)}
-          onClick={() => {
-            setWorking('dismiss')
-            void onDismiss(proposal.id).finally(() => setWorking(undefined))
-          }}
-        >
-          {working === 'dismiss' ? 'Dismissing…' : 'Not now'}
-        </button>
-      </div>
     </div>
   )
 }
@@ -1093,6 +1274,7 @@ const MessageHoverActions = memo(function MessageHoverActions({
   createdAt,
   speaker,
   isUser,
+  compact = false,
   copyResult,
   onCopy,
   onFork,
@@ -1104,9 +1286,10 @@ const MessageHoverActions = memo(function MessageHoverActions({
   createdAt: string
   speaker: string
   isUser: boolean
+  compact?: boolean | undefined
   copyResult: 'copying' | 'copied' | 'failed' | undefined
   onCopy: (messageId: string, content: string) => Promise<void>
-  onFork?: (() => void) | undefined
+  onFork?: ((messageId: string) => void) | undefined
   forkDisabled: boolean
 }): React.JSX.Element {
   const date = new Date(createdAt)
@@ -1125,7 +1308,7 @@ const MessageHoverActions = memo(function MessageHoverActions({
 
   return (
     <div
-      className={`pointer-events-none mt-1 flex h-6 shrink-0 items-center gap-1 whitespace-nowrap text-caption text-tertiary opacity-0 transition-opacity delay-150 duration-[160ms] ease-out-pact group-hover/message:delay-0 group-hover/message:opacity-100 group-focus-within/message:delay-0 group-focus-within/message:opacity-100 [@media(hover:none)]:opacity-100 ${isUser ? 'self-end' : 'self-start'}`}
+      className={`pointer-events-none flex shrink-0 items-center gap-1 whitespace-nowrap text-caption text-tertiary opacity-0 transition-opacity delay-150 duration-[160ms] ease-out-pact group-hover/message:delay-0 group-hover/message:opacity-100 group-focus-within/message:delay-0 group-focus-within/message:opacity-100 [@media(hover:none)]:opacity-100 ${compact ? 'mt-0.5 h-5' : 'mt-1 h-6'} ${isUser ? 'self-end' : 'self-start'}`}
       data-pact-message-actions
     >
       <time dateTime={createdAt} title={fullDate} aria-label={fullDate} className="tabular-nums">
@@ -1160,7 +1343,7 @@ const MessageHoverActions = memo(function MessageHoverActions({
               : 'Fork conversation from this reply'
           }
           disabled={forkDisabled}
-          onClick={onFork}
+          onClick={() => onFork(messageId)}
         >
           <Split aria-hidden="true" className="size-3.5 rotate-90" strokeWidth={1.8} />
         </button>
@@ -1171,6 +1354,158 @@ const MessageHoverActions = memo(function MessageHoverActions({
     </div>
   )
 })
+
+const WorkflowHandoffRow = memo(function WorkflowHandoffRow({
+  messageId,
+  content,
+  createdAt,
+  fromAgentId,
+  fromLabel,
+  copyResult,
+  onCopy,
+  onRegisterElement,
+}: {
+  messageId: string
+  content: string
+  createdAt: string
+  fromAgentId: RuntimeAgentId
+  fromLabel: string
+  copyResult: 'copying' | 'copied' | 'failed' | undefined
+  onCopy: (messageId: string, content: string) => Promise<void>
+  onRegisterElement: (messageId: string, element: HTMLElement | null) => void
+}): React.JSX.Element {
+  const date = new Date(createdAt)
+  const fullDate = messageDateTimeFormatter.format(date)
+  const displayAction = content.trim().replace(/\.$/u, '')
+  const copyLabel =
+    copyResult === 'copying'
+      ? 'Copying handoff'
+      : copyResult === 'copied'
+        ? 'Handoff copied'
+        : copyResult === 'failed'
+          ? 'Couldn’t copy handoff'
+          : 'Copy handoff message'
+
+  return (
+    <article
+      tabIndex={-1}
+      data-pact-message-id={messageId}
+      data-pact-workflow-handoff={fromAgentId}
+      ref={(element) => onRegisterElement(messageId, element)}
+      className="group/handoff flex min-h-6 w-full min-w-0 items-center gap-2.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+    >
+      <span className="inline-flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-caption leading-5">
+        <CornerDownRight
+          aria-hidden="true"
+          className={`size-3.5 shrink-0 ${speakerForegroundClass(fromAgentId)}`}
+          strokeWidth={2}
+        />
+        <span className="font-medium text-secondary">{displayAction}</span>
+        <span className="text-tertiary">· from {fromLabel}</span>
+      </span>
+      <span
+        aria-hidden="true"
+        className="h-px min-w-6 flex-1 bg-border-strong/70 forced-colors:bg-[CanvasText]"
+      />
+      <div
+        className="pointer-events-none flex shrink-0 items-center gap-1 whitespace-nowrap text-caption text-tertiary opacity-0 transition-opacity delay-150 duration-[160ms] ease-out-pact group-hover/handoff:delay-0 group-hover/handoff:opacity-100 group-focus-within/handoff:delay-0 group-focus-within/handoff:opacity-100 [@media(hover:none)]:opacity-100"
+        data-pact-message-actions
+      >
+        <time dateTime={createdAt} title={fullDate} aria-label={fullDate} className="tabular-nums">
+          {messageTimeFormatter.format(date)}
+        </time>
+        <button
+          className="pointer-events-auto grid size-6 shrink-0 cursor-pointer place-items-center rounded-control text-secondary transition-colors duration-150 hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-40"
+          type="button"
+          disabled={!content || copyResult === 'copying'}
+          aria-label={copyLabel}
+          title={copyLabel}
+          onClick={() => void onCopy(messageId, content)}
+        >
+          {copyResult === 'copied' ? (
+            <Check aria-hidden="true" className="size-3.5" strokeWidth={1.8} />
+          ) : copyResult === 'failed' ? (
+            <X aria-hidden="true" className="size-3.5" strokeWidth={1.8} />
+          ) : copyResult === 'copying' ? (
+            <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" strokeWidth={1.8} />
+          ) : (
+            <Copy aria-hidden="true" className="size-3.5" strokeWidth={1.8} />
+          )}
+        </button>
+        <output className="sr-only">
+          {copyResult === 'copied'
+            ? 'Message copied'
+            : copyResult === 'failed'
+              ? 'Copy failed'
+              : ''}
+        </output>
+      </div>
+    </article>
+  )
+})
+
+function DelegatedExpertRow({
+  crestLabel,
+  agentId,
+  summary,
+  meta,
+  active,
+  defaultExpanded,
+  expandOnSignal = false,
+  children,
+}: {
+  crestLabel: string
+  agentId: RuntimeAgentId | undefined
+  summary: string
+  meta: string
+  active: boolean
+  defaultExpanded: boolean
+  expandOnSignal?: boolean | undefined
+  children: React.ReactNode
+}): React.JSX.Element {
+  const [expanded, setExpanded] = useState(defaultExpanded)
+  const [prevExpandSignal, setPrevExpandSignal] = useState(expandOnSignal)
+  if (expandOnSignal !== prevExpandSignal) {
+    setPrevExpandSignal(expandOnSignal)
+    if (expandOnSignal) setExpanded(true)
+  }
+  const isOpen = expanded
+  return (
+    <div className="overflow-hidden rounded-xl border border-border bg-surface-raised">
+      <button
+        type="button"
+        aria-expanded={isOpen}
+        onClick={() => setExpanded((current) => !current)}
+        className="flex w-full cursor-pointer items-center justify-between gap-3 px-3 py-2 text-left transition-colors hover:bg-row-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
+      >
+        <span className="flex min-w-0 items-center gap-2 text-caption">
+          <ChevronRight
+            aria-hidden="true"
+            className={`size-3.5 shrink-0 text-tertiary transition-transform duration-150 ${isOpen ? 'rotate-90' : ''}`}
+            strokeWidth={1.9}
+          />
+          <SpeakerCrest agentId={agentId} label={crestLabel} compact />
+          <span className="truncate text-secondary">{summary}</span>
+        </span>
+        {meta ? (
+          <span className="inline-flex shrink-0 items-center gap-1.5 text-caption tabular-nums text-tertiary">
+            {active ? (
+              <LoaderCircle
+                aria-hidden="true"
+                className="size-3 animate-spin motion-reduce:animate-none"
+                strokeWidth={2}
+              />
+            ) : null}
+            <span>{meta}</span>
+          </span>
+        ) : null}
+      </button>
+      {isOpen ? (
+        <div className="border-t border-border bg-surface px-3.5 py-3 text-body">{children}</div>
+      ) : null}
+    </div>
+  )
+}
 
 function RunConfiguration({ run }: { run: AgentRun }): React.JSX.Element | null {
   const tooltipId = useId()

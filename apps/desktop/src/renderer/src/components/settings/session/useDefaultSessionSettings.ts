@@ -2,7 +2,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 
 import {
-  resolveActiveAgentPair,
+  resolveConfiguredAgents,
   type DefaultSessionSettings,
   type DefaultSessionSettingsEditorState,
 } from '@pact/contracts'
@@ -47,8 +47,8 @@ export function useDefaultSessionSettings(enabled: boolean): DefaultSessionSetti
         defaultSessionSettingsQueryKeys.editor,
         (current) => {
           if (!current) return current
-          const nextPair = resolveActiveAgentPair(result.value.settings)
-          shouldRefetchCatalogs = nextPair.some((agentId) =>
+          const configuredAgents = resolveConfiguredAgents(result.value.settings)
+          shouldRefetchCatalogs = configuredAgents.some((agentId) =>
             isUnloadedPairCatalog(current.modelCatalogs[agentId]),
           )
           return { ...current, current: result.value }

@@ -1,21 +1,24 @@
 import { useState } from 'react'
 
 import {
-  resolveActiveAgentPair,
-  type ActiveAgentPairInput,
+  defaultBuiltInAdvisorRole,
+  resolveConfiguredAgents,
   type DefaultSessionSettings,
   type DefaultSessionSettingsEditorState,
+  type RequestedAgentsInput,
+  type RuntimeAgentId,
   type RuntimePreparation,
 } from '@pact/contracts'
 
 import {
   deriveAgentAvailability,
   initialSessionSettings,
-  preferredReadyPair,
+  preferredReadyLeadAndAdvisor,
   resolveMergedDefaultModelCatalogs,
   SessionSettingsFields,
   sessionSettingsEqual,
   useActivePairCatalogs,
+  type EditingRoleTarget,
 } from './SessionSettingsFields'
 
 interface DefaultSessionSettingsViewProps {
@@ -35,21 +38,30 @@ function resolveInitialDefaults(
   runtimePreparation?: RuntimePreparation,
 ): DefaultSessionSettings {
   if (editorState?.current?.settings) return editorState.current.settings
-  if (editorState?.recommendedPair) {
+  if (editorState?.recommendedLeadAgentId) {
+    const [, advisorAgentId] = preferredReadyLeadAndAdvisor(
+      runtimePreparation,
+      editorState.recommendedLeadAgentId,
+      editorState.recommendedLeadAgentId,
+    )
     return {
-      ...initialSessionSettings,
-      primaryAgentId: editorState.recommendedPair.primaryAgentId,
-      secondaryAgentId: editorState.recommendedPair.secondaryAgentId,
+      lead: {
+        agentId: editorState.recommendedLeadAgentId,
+        model: null,
+        effort: null,
+        speed: 'native',
+      },
+      roles: [defaultBuiltInAdvisorRole(advisorAgentId)],
     }
   }
-  const [primaryAgentId, secondaryAgentId] = preferredReadyPair(runtimePreparation, [
-    initialSessionSettings.primaryAgentId,
-    initialSessionSettings.secondaryAgentId,
-  ])
+  const [leadAgentId, advisorAgentId] = preferredReadyLeadAndAdvisor(
+    runtimePreparation,
+    initialSessionSettings.lead.agentId,
+    initialSessionSettings.roles[0]?.agentId ?? initialSessionSettings.lead.agentId,
+  )
   return {
-    ...initialSessionSettings,
-    primaryAgentId,
-    secondaryAgentId,
+    lead: { agentId: leadAgentId, model: null, effort: null, speed: 'native' },
+    roles: [defaultBuiltInAdvisorRole(advisorAgentId)],
   }
 }
 
@@ -77,42 +89,46 @@ export function DefaultSessionSettingsView({
   const [draft, setDraft] = useState<DefaultSessionSettings | undefined>(() =>
     editorState ? resolveInitialDefaults(editorState, runtimePreparation) : undefined,
   )
+  const [editingRole, setEditingRole] = useState<EditingRoleTarget>(null)
+  const [probeAgent, setProbeAgent] = useState<RuntimeAgentId | undefined>()
   const settings = draft ?? resolveInitialDefaults(editorState, runtimePreparation)
   const agentAvailability = deriveAgentAvailability(runtimePreparation)
-  const activePair = resolveActiveAgentPair(settings)
+  const configuredAgents = resolveConfiguredAgents(settings)
+  const requestedAgents =
+    probeAgent && !configuredAgents.includes(probeAgent)
+      ? [...configuredAgents, probeAgent]
+      : configuredAgents
   const bridgeLoader =
     typeof window !== 'undefined' &&
     typeof window.pact?.getDefaultSessionSettingsEditorState === 'function'
-      ? (pair: ActiveAgentPairInput) => window.pact.getDefaultSessionSettingsEditorState(pair)
+      ? (agents: RequestedAgentsInput) => window.pact.getDefaultSessionSettingsEditorState(agents)
       : undefined
   const { fetchedCatalogs, sameSource, pairCatalogLoading, refreshCatalogs } =
     useActivePairCatalogs({
       editorState,
       baseCatalogs: editorState?.modelCatalogs,
-      activePair,
+      requestedAgents,
       agentAvailability,
       enabled: Boolean(editorState),
-      loadForPair: bridgeLoader,
+      loadForAgents: bridgeLoader,
       onFallbackRefresh: onRetry,
     })
   const mergedCatalogs = editorState
     ? resolveMergedDefaultModelCatalogs(editorState.modelCatalogs, fetchedCatalogs, sameSource)
     : undefined
-  const pairReady =
-    !firstUse ||
-    !agentAvailability ||
-    activePair.every((agentId) => agentAvailability[agentId]?.available ?? true)
+  const leadReady =
+    !firstUse || !agentAvailability || (agentAvailability[settings.lead.agentId]?.available ?? true)
   const hasChanges =
     !editorState?.current || !sessionSettingsEqual(settings, editorState.current.settings)
 
   return (
-    <div className="mx-auto min-h-full w-full max-w-[64rem] px-section py-spacious sm:px-spacious">
+    <div className="mx-auto min-h-full w-full max-w-[48rem] px-section py-spacious sm:px-spacious">
       <header className="border-b border-border pb-section">
         <h1 className="text-title font-medium tracking-[-0.025em]">
-          {firstUse ? 'Set your collaboration defaults' : 'Default session settings'}
+          {firstUse ? 'Set your default session' : 'Default session settings'}
         </h1>
         <p className="mt-group max-w-[68ch] text-body leading-relaxed text-secondary">
-          Applied to new sessions. Existing sessions keep their own settings.
+          Inherited by new sessions. Existing sessions keep their own Lead Agent and custom roles.
         </p>
       </header>
 
@@ -155,44 +171,55 @@ export function DefaultSessionSettingsView({
       ) : null}
 
       {editorState && mergedCatalogs ? (
-        <form
-          onSubmit={(event) => {
-            event.preventDefault()
-            onSave(settings)
-          }}
-        >
+        <div>
           <SessionSettingsFields
             idPrefix="default-session"
+            scope="app"
             settings={settings}
             modelCatalogs={mergedCatalogs}
             agentAvailability={agentAvailability}
             disabled={saving}
             refreshing={loading || pairCatalogLoading}
             showRefresh={!firstUse}
+            editingRole={editingRole}
+            onEditingRoleChange={setEditingRole}
+            onProbeAgent={setProbeAgent}
             onChange={setDraft}
             onRefresh={refreshCatalogs}
           />
 
           <footer className="flex flex-wrap items-center justify-between gap-group border-t border-border py-section">
-            <div className="text-caption text-secondary">
+            <div className="text-caption text-tertiary">
               {saveError ? (
                 <p className="text-danger" role="alert">
                   {saveError}
                 </p>
-              ) : null}
+              ) : (
+                <p>
+                  Only 1 ready CLI is required — roles can share the same CLI with different models.
+                </p>
+              )}
             </div>
             <button
               className="primary-action-button"
-              type="submit"
-              disabled={saving || loading || pairCatalogLoading || !hasChanges || !pairReady}
+              type="button"
+              disabled={
+                saving ||
+                loading ||
+                pairCatalogLoading ||
+                editingRole !== null ||
+                !hasChanges ||
+                !leadReady
+              }
               data-busy={saving}
               aria-busy={saving}
+              onClick={() => onSave(settings)}
             >
               {saving ? <span className="primary-action-spinner" aria-hidden="true" /> : null}
               {saving ? 'Saving defaults' : firstUse ? 'Save and enter Pact' : 'Save defaults'}
             </button>
           </footer>
-        </form>
+        </div>
       ) : null}
     </div>
   )

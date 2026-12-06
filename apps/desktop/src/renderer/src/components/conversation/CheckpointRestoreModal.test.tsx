@@ -15,6 +15,8 @@ import type {
   SessionForkPrepared,
 } from '@pact/contracts'
 
+import { defaultBuiltInSessionAdvisorRole } from '@pact/contracts'
+
 import type { SessionForkOpening } from './SessionFork'
 
 import { CheckpointRestoreModal } from './CheckpointRestoreModal'
@@ -152,17 +154,13 @@ function makeModalFixture() {
       activity: { state: 'idle' },
       hasUnread: false,
       settings: {
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'codex',
-        agents: {
-          claude: { model: 'claude-opus-4-6', effort: 'high' },
-          codex: { model: 'gpt-5.4', effort: 'high' },
-          agy: { model: null, effort: null },
+        lead: {
+          agentId: 'claude',
+          model: 'claude-opus-4-6',
+          effort: 'high',
+          permissionMode: 'ask',
         },
-        permissionModes: { claude: 'ask', codex: 'full', agy: 'ask' },
-        maxDiscussionRounds: 3,
-        maxReviewCycles: 2,
-        maxRepairAttempts: 2,
+        roles: [defaultBuiltInSessionAdvisorRole('codex', { model: 'gpt-5.4', effort: 'high' })],
       },
       settingsRevision: 2,
       createdAt: timestamp,

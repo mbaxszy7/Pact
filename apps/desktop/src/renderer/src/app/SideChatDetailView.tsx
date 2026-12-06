@@ -5,7 +5,6 @@ import type {
   CollaborationSession,
   RuntimeAgentId,
   RuntimePreparation,
-  SchedulingState,
   SideChatSyncMainReceipt,
   SkillSelection,
 } from '@pact/contracts'
@@ -49,7 +48,6 @@ export interface SideChatDetailViewProps {
   readyAgentSet: Set<RuntimeAgentId>
   nativePresentationSuspended: boolean
   platform: string | undefined
-  schedulingState: SchedulingState | undefined
   messageNavigation: MessageNavigationState | undefined
   onViewMainMessage: (receipt: SideChatSyncMainReceipt) => void
   onOpenComment: (comment: AnchoredComment) => void
@@ -91,7 +89,6 @@ export function SideChatDetailView({
   readyAgentSet,
   nativePresentationSuspended,
   platform,
-  schedulingState,
   messageNavigation,
   onViewMainMessage,
   onOpenComment,
@@ -122,7 +119,6 @@ export function SideChatDetailView({
     sideSession.activity.state === 'recovering' ||
     Boolean(sideSnapshot?.runs.some((run) => run.status === 'recovering')) ||
     (sideSnapshot?.pendingNativeInteractions?.length ?? 0) > 0 ||
-    Boolean(sideSnapshot?.relaySchedulingDecision) ||
     Boolean(
       sideSnapshot?.rebuildOperations?.some((entry) =>
         ['preparing', 'creating', 'seeding', 'unconfirmed'].includes(entry.operation.stage),
@@ -200,7 +196,6 @@ export function SideChatDetailView({
             nativePresentationSuspended={nativePresentationSuspended}
             platform={platform}
             session={sideSession}
-            schedulingState={schedulingState}
             visible={sideChatVisible && sideChatId === activeSideChatId}
             snapshot={sideChatConversation.snapshot}
             history={sideChatConversation.history}
@@ -248,12 +243,6 @@ export function SideChatDetailView({
             }
             onCheckNativeContext={(agentId, runId) =>
               sideChatConversation.checkNativeContext(agentId, runId)
-            }
-            onAcceptPeerProposal={(proposalId) =>
-              sideChatConversation.acceptPeerProposal(proposalId)
-            }
-            onDismissPeerProposal={(proposalId) =>
-              sideChatConversation.dismissPeerProposal(proposalId)
             }
             onUndoWorkspaceChanges={onUndoWorkspaceChanges}
             onUndoWorkspaceFile={onUndoWorkspaceFile}

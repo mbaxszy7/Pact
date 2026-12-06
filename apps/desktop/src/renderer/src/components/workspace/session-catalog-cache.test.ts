@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest'
 
 import type { CollaborationSession, SessionCatalogCursor } from '@pact/contracts'
 
+import { defaultBuiltInSessionAdvisorRole } from '@pact/contracts'
+
 import { sessionWorkspaceQueryKeys } from '../../query-client'
 import {
   acceptSessionCatalogChange,
@@ -14,17 +16,8 @@ import {
 
 const projectId = '00000000-0000-4000-8000-000000000001'
 const settings: CollaborationSession['settings'] = {
-  primaryAgentId: 'codex',
-  secondaryAgentId: 'claude',
-  agents: {
-    claude: { model: null, effort: null },
-    codex: { model: null, effort: null },
-    agy: { model: null, effort: null },
-  },
-  maxDiscussionRounds: 6,
-
-  maxReviewCycles: 3,
-  maxRepairAttempts: 3,
+  lead: { agentId: 'codex', model: null, effort: null },
+  roles: [defaultBuiltInSessionAdvisorRole('claude')],
 }
 
 function session(index: number): CollaborationSession {

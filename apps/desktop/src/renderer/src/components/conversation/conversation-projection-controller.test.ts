@@ -8,6 +8,8 @@ import type {
   RpcResult,
 } from '@pact/contracts'
 
+import { defaultBuiltInSessionAdvisorRole } from '@pact/contracts'
+
 import { uploadLargeConversationInput } from './conversation-draft-helpers'
 import {
   ConversationProjectionController,
@@ -699,16 +701,8 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
             settingsRevision: 1,
             createdAt: timestamp,
             settings: {
-              primaryAgentId: 'codex',
-              secondaryAgentId: 'claude',
-              agents: {
-                codex: { model: null, effort: null },
-                claude: { model: null, effort: null },
-                agy: { model: null, effort: null },
-              },
-              maxDiscussionRounds: 6,
-              maxReviewCycles: 3,
-              maxRepairAttempts: 3,
+              lead: { agentId: 'codex', model: null, effort: null },
+              roles: [defaultBuiltInSessionAdvisorRole('claude')],
             },
           },
         },
@@ -1162,16 +1156,8 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
             settingsRevision: 1,
             createdAt: timestamp,
             settings: {
-              primaryAgentId: 'codex',
-              secondaryAgentId: 'claude',
-              agents: {
-                codex: { model: null, effort: null },
-                claude: { model: null, effort: null },
-                agy: { model: null, effort: null },
-              },
-              maxDiscussionRounds: 6,
-              maxReviewCycles: 3,
-              maxRepairAttempts: 3,
+              lead: { agentId: 'codex', model: null, effort: null },
+              roles: [defaultBuiltInSessionAdvisorRole('claude')],
             },
           },
         },

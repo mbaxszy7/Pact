@@ -2,10 +2,16 @@ import type {
   ConversationSendInput,
   PactComposerSkill,
   RuntimeAgentId,
+  SessionRole,
   SkillSelection,
 } from '@pact/contracts'
 
-import { defaultSecondaryAgent, parseComposerCommandPrefix } from '@pact/contracts'
+import {
+  defaultSecondaryAgent,
+  parseComposerCommandPrefix,
+  resolveActiveRoles,
+  resolveRoleBySlug,
+} from '@pact/contracts'
 
 import { assertComposerEditLengths, assertComposerReplacementCapacity } from './composer-capacity'
 
@@ -13,12 +19,16 @@ import { assertComposerEditLengths, assertComposerReplacementCapacity } from './
 export type ComposerRoute =
   | { type: 'primary'; agentId?: RuntimeAgentId }
   | { type: 'agent'; agentId: RuntimeAgentId }
+  | { type: 'role'; roleSlug: string; agentId?: RuntimeAgentId }
   | { type: 'all'; firstAgentId?: RuntimeAgentId; secondAgentId?: RuntimeAgentId }
   | { type: 'main' }
 
 export interface ComposerMention {
-  route: NonNullable<ConversationSendInput['route']> | { type: 'main' }
-  token: '@claude' | '@codex' | '@agy' | '@all' | '@Main'
+  route:
+    | NonNullable<ConversationSendInput['route']>
+    | { type: 'role'; roleSlug: string; agentId?: RuntimeAgentId }
+    | { type: 'main' }
+  token: `@${string}`
   start: number
   end: number
 }
@@ -56,7 +66,7 @@ export function composerPactCommand(value: ComposerDocument): ComposerPactComman
   }
   if (!prefix.pact) return undefined
   const leading = value.text.slice(0, prefix.argumentsStart)
-  for (const match of leading.matchAll(/(?:^|\s)\/(plan|review|build)(?=\s)/gu)) {
+  for (const match of leading.matchAll(/(?:^|\s)\/(plan|review)(?=\s)/gu)) {
     if (match[1] !== prefix.pact) continue
     const start = match.index + match[0].lastIndexOf('/')
     return { kind: 'pact', name: prefix.pact, start, end: start + prefix.pact.length + 1 }
@@ -65,9 +75,10 @@ export function composerPactCommand(value: ComposerDocument): ComposerPactComman
 }
 
 export function releaseComposerRoute(route: ComposerRoute | undefined): ComposerRoute | undefined {
-  return route?.type === 'primary'
+  if (!route || route.type === 'role' || route.type === 'main') return undefined
+  return route.type === 'primary'
     ? { type: 'primary' }
-    : route?.type === 'all'
+    : route.type === 'all'
       ? { type: 'all' }
       : route
 }
@@ -93,6 +104,7 @@ export function composerRouteIntent(
     prefix.pact ||
     prefix.btw ||
     prefix.route ||
+    prefix.roleSlug ||
     prefix.skills.length ||
     value.skills.length
     ? 'explicit'
@@ -143,7 +155,10 @@ export function extractBtwSideChatDraft(value: ComposerDocument): ComposerDocume
 
 /** Strips `@Main` (mention or leading token) and shifts skill offsets before syncing to the main chat. */
 export function extractMainSyncDraft(value: ComposerDocument): ComposerDocument {
-  if (value.mention?.route.type === 'main') {
+  if (
+    value.mention?.route.type === 'main' &&
+    !/\S/u.test(value.text.slice(0, value.mention.start))
+  ) {
     const start = value.mention.start
     const end = value.mention.end
     const hasTrailingSpace = /^[ \t]/u.test(value.text.slice(end))
@@ -207,30 +222,77 @@ export function resolveComposerRoute(
   options?: {
     allowMainRoute?: boolean | undefined
     secondaryAgentId?: RuntimeAgentId | undefined
+    roles?: readonly SessionRole[] | undefined
   },
 ): {
   route: ComposerRoute
   targets: RuntimeAgentId[]
   sendRoute: ConversationSendInput['route']
 } {
-  const prefixRoute = parseComposerCommandPrefix(value.text, value.skills).route
+  const prefix = parseComposerCommandPrefix(value.text, value.skills)
+  const prefixRoute = prefix.route
+  const matchedPrefixRole =
+    prefix.roleSlug && options?.roles
+      ? resolveRoleBySlug(resolveActiveRoles(options.roles), prefix.roleSlug)
+      : undefined
+  const prefixRoleRoute: ComposerRoute | undefined = prefix.roleSlug
+    ? {
+        type: 'role',
+        roleSlug: prefix.roleSlug,
+        ...(matchedPrefixRole ? { agentId: matchedPrefixRole.agentId } : {}),
+      }
+    : undefined
   const leadingMainRoute =
     options?.allowMainRoute && !prefixRoute && /^[ \t]*@Main(?=\s|$)/iu.test(value.text)
       ? ({ type: 'main' } as const)
       : undefined
-  const requested = value.mention?.route ?? prefixRoute ?? leadingMainRoute
-  const stored = value.returnedInputOperationId ? value.route : releaseComposerRoute(value.route)
+  const mentionRoute =
+    value.mention?.route.type === 'main'
+      ? leadingMainRoute
+      : value.mention?.route.type === 'role'
+        ? prefixRoleRoute && prefixRoleRoute.roleSlug === value.mention.route.roleSlug
+          ? value.mention.route
+          : undefined
+        : value.mention?.route
+  const requested = mentionRoute ?? prefixRoleRoute ?? prefixRoute ?? leadingMainRoute
+  const rawStored = value.returnedInputOperationId ? value.route : releaseComposerRoute(value.route)
+  const stored =
+    rawStored?.type === 'role'
+      ? prefixRoleRoute?.roleSlug === rawStored.roleSlug
+        ? rawStored
+        : undefined
+      : rawStored?.type === 'main'
+        ? leadingMainRoute
+          ? rawStored
+          : undefined
+        : rawStored
   const keepsStored =
     stored &&
     (!requested ||
       (stored.type === requested.type &&
         (stored.type !== 'agent' ||
-          (requested.type === 'agent' && stored.agentId === requested.agentId))))
+          (requested.type === 'agent' && stored.agentId === requested.agentId)) &&
+        (stored.type !== 'role' ||
+          (requested.type === 'role' && stored.roleSlug === requested.roleSlug))))
   const route: ComposerRoute = keepsStored ? stored : (requested ?? stored ?? { type: 'primary' })
   if (route.type === 'main') {
     return {
       route,
       targets: [primaryAgentId],
+      sendRoute: undefined,
+    }
+  }
+  if (route.type === 'role') {
+    const resolvedRole =
+      options?.roles && resolveRoleBySlug(resolveActiveRoles(options.roles), route.roleSlug)
+    const targetAgent =
+      prefix.pact === 'plan'
+        ? primaryAgentId
+        : (resolvedRole?.agentId ?? route.agentId ?? primaryAgentId)
+    return {
+      route: resolvedRole ? { ...route, agentId: resolvedRole.agentId } : route,
+      targets: [targetAgent],
+      // Leave sendRoute undefined so Utility authoritatively resolves `@<role_slug>` from input text.
       sendRoute: undefined,
     }
   }

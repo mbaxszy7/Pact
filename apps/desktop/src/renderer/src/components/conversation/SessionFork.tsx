@@ -2,7 +2,7 @@ import { Check, LoaderCircle, Split, TriangleAlert } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 import {
-  resolveActiveAgentPair,
+  defaultLeadPermissionMode,
   type NativeInputRespond,
   type NativePermissionDecision,
   type NativePermissionRequest,
@@ -259,15 +259,14 @@ export function SessionForkDialog({
             ) {
               const catalogs = settingsResult.value.value.modelCatalogs
               const labels: Partial<Record<RuntimeAgentId, string>> = {}
-              for (const agentId of resolveActiveAgentPair(snapshot.settings)) {
-                const selected = snapshot.settings.agents[agentId].model
-                const model = catalogs[agentId]?.models.find((entry) => entry.id === selected)
-                if (selected && model)
-                  labels[agentId] =
-                    model.displayName.toLowerCase() === selected.toLowerCase()
-                      ? model.displayName
-                      : `${model.displayName} — ${selected}`
-              }
+              const leadAgentId = snapshot.settings.lead.agentId
+              const selected = snapshot.settings.lead.model
+              const model = catalogs[leadAgentId]?.models.find((entry) => entry.id === selected)
+              if (selected && model)
+                labels[leadAgentId] =
+                  model.displayName.toLowerCase() === selected.toLowerCase()
+                    ? model.displayName
+                    : `${model.displayName} — ${selected}`
               setModelLabels(labels)
             }
           } else setError(result.ok ? 'Unexpected fork preparation.' : result.error.message)
@@ -307,9 +306,8 @@ export function SessionForkDialog({
     setCreating(true)
     setError(undefined)
     try {
-      const full = resolveActiveAgentPair(prepared.settings).filter(
-        (agentId) => prepared.settings.permissionModes?.[agentId] === 'full',
-      )
+      const leadAgentId = prepared.settings.lead.agentId
+      const full = prepared.settings.lead.permissionMode === 'full' ? [leadAgentId] : []
       const request: Extract<SessionForkInput, { action: 'create' }> = {
         action: 'create',
         operationId: operationId.current,
@@ -396,10 +394,9 @@ export function SessionForkDialog({
     [interactions],
   )
   const full =
-    prepared &&
-    resolveActiveAgentPair(prepared.settings).filter(
-      (agentId) => prepared.settings.permissionModes?.[agentId] === 'full',
-    )
+    prepared && prepared.settings.lead.permissionMode === 'full'
+      ? [prepared.settings.lead.agentId]
+      : []
   return (
     <dialog
       ref={dialog}
@@ -434,26 +431,21 @@ export function SessionForkDialog({
               {prepared.preview}
             </blockquote>
             <dl className="space-y-2 text-caption">
-              {resolveActiveAgentPair(prepared.settings).map((agentId) => (
-                <div key={agentId} className="flex flex-wrap justify-between gap-2">
-                  <dt className="font-medium">
-                    {names[agentId]}
-                    {prepared.settings.primaryAgentId === agentId ? ' · Primary' : ''}
-                  </dt>
-                  <dd className="min-w-0 max-w-full break-words text-right text-secondary">
-                    {modelLabels[agentId] ??
-                      prepared.settings.agents[agentId].model ??
-                      'Native model'}{' '}
-                    · {prepared.settings.agents[agentId].effort ?? 'Native effort'} ·{' '}
-                    {
-                      modeNames[
-                        prepared.settings.permissionModes?.[agentId] ??
-                          (agentId === 'codex' ? 'native' : 'ask')
-                      ]
-                    }
-                  </dd>
-                </div>
-              ))}
+              <div className="flex flex-wrap justify-between gap-2">
+                <dt className="font-medium">{names[prepared.settings.lead.agentId]} · Lead</dt>
+                <dd className="min-w-0 max-w-full break-words text-right text-secondary">
+                  {modelLabels[prepared.settings.lead.agentId] ??
+                    prepared.settings.lead.model ??
+                    'Native model'}{' '}
+                  · {prepared.settings.lead.effort ?? 'Native effort'} ·{' '}
+                  {
+                    modeNames[
+                      prepared.settings.lead.permissionMode ??
+                        defaultLeadPermissionMode(prepared.settings.lead.agentId)
+                    ]
+                  }
+                </dd>
+              </div>
             </dl>
           </>
         ) : null}

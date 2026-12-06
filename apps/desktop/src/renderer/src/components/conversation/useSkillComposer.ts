@@ -4,7 +4,9 @@ import {
   agentDisplayName,
   PACT_COMPOSER_SKILLS,
   parseComposerCommandPrefix,
-  resolveActiveAgentPair,
+  RETIRED_ALL_MENTION_ERROR,
+  resolveAdvisorRole,
+  resolveConfiguredAgents,
   type NativeSkill,
   type PactComposerSkill,
   type RuntimeAgentId,
@@ -105,12 +107,17 @@ export function useSkillComposer(input: {
     () => parseComposerCommandPrefix(input.text, input.selections),
     [input.text, input.selections],
   )
-  const [activePrimary, activeSecondary] = resolveActiveAgentPair(input.session.settings)
-  const activePair: readonly [Agent, Agent] = [activePrimary, activeSecondary]
+  const activePrimary = input.session.settings.lead.agentId
+  const activeSecondary = resolveAdvisorRole(input.session.settings.roles)?.agentId ?? activePrimary
+  const configuredAgents = resolveConfiguredAgents(input.session.settings)
   const { route, targets } = resolveComposerRoute(
     { ...input, skills: input.selections },
     activePrimary,
-    { allowMainRoute: isSideChat, secondaryAgentId: activeSecondary },
+    {
+      allowMainRoute: isSideChat,
+      secondaryAgentId: activeSecondary,
+      roles: input.session.settings.roles,
+    },
   )
   const btwHandoffActive = !isSideChat && Boolean(prefix.btw && !prefix.error)
   const btwDraft = useMemo(
@@ -142,11 +149,15 @@ export function useSkillComposer(input: {
           mention: btwDraft.mention,
         },
         activePrimary,
-        { allowMainRoute: false, secondaryAgentId: activeSecondary },
+        {
+          allowMainRoute: false,
+          secondaryAgentId: activeSecondary,
+          roles: input.session.settings.roles,
+        },
       ).targets
     : undefined
   const effectiveTargets: Agent[] =
-    route.type === 'main' ? [input.mainTargetAgentId ?? activePair[0]] : (btwTargets ?? targets)
+    route.type === 'main' ? [input.mainTargetAgentId ?? activePrimary] : (btwTargets ?? targets)
   const names = [
     ...new Set([
       ...prefix.skills.map((entry) => entry.name),
@@ -166,13 +177,11 @@ export function useSkillComposer(input: {
   const menuIdentity = JSON.stringify([input.session.id, input.session.settingsRevision])
   const menuKey = JSON.stringify([menuIdentity, query?.text])
   const paging = pagingOwner === menuKey
-  const preferredFirst = effectiveTargets[0] ?? activePair[0]
-  const agents: Agent[] =
-    preferredFirst === activePair[0]
-      ? [activePair[0], activePair[1]]
-      : activePair.includes(preferredFirst)
-        ? [activePair[1], activePair[0]]
-        : [preferredFirst, activePair[0], activePair[1]]
+  const preferredFirst = effectiveTargets[0] ?? activePrimary
+  const agents: Agent[] = [
+    preferredFirst,
+    ...configuredAgents.filter((agent) => agent !== preferredFirst),
+  ]
   const settled = menuReady === menuKey
   // Retain one bounded window while its replacement arrives; never blank it per keystroke.
   const currentPages = menuOwner === menuIdentity ? pages : {}
@@ -206,11 +215,9 @@ export function useSkillComposer(input: {
         description:
           name === 'plan'
             ? 'Clarify, plan and collaborate'
-            : name === 'build'
-              ? 'Implement code and collaborate on Review'
-              : name === 'review'
-                ? 'Review code and handle feedback'
-                : 'Ask a side question in a new side chat',
+            : name === 'review'
+              ? 'Review code and handle feedback'
+              : 'Ask a side question in a new side chat',
       }))
   const VISIBLE_SKILLS_PER_AGENT = pactOptions.length ? 18 : 20
   const options: ComposerSkillOption[] = [
@@ -271,16 +278,18 @@ export function useSkillComposer(input: {
     route.type === 'main'
       ? `the main chat target (${agentName(target)})`
       : route.type === 'primary'
-        ? `your primary Agent (${agentName(target)})`
-        : route.type === 'agent'
-          ? `your selected Agent @${target} (${agentName(target)})`
-          : `${agentName(target)} in @all`
+        ? `your Lead Agent (${agentName(target)})`
+        : route.type === 'role'
+          ? `@${route.roleSlug} (${agentName(target)})`
+          : route.type === 'agent'
+            ? `your selected Agent @${target} (${agentName(target)})`
+            : agentName(target)
   const inactiveTarget =
     !input.returnedInputOperationId && route.type !== 'main'
-      ? effectiveTargets.find((target) => !activePair.includes(target))
+      ? effectiveTargets.find((target) => !configuredAgents.includes(target))
       : undefined
   const inactiveTargetWarning = inactiveTarget
-    ? `@${inactiveTarget} (${agentName(inactiveTarget)}) is not active in this ${isSideChat ? 'side chat' : 'session'}.`
+    ? `${agentName(inactiveTarget)} is not configured in this ${isSideChat ? 'side chat' : 'session'}.`
     : undefined
   const wrong = btwHandoffActive
     ? undefined
@@ -288,9 +297,17 @@ export function useSkillComposer(input: {
   const sourceWarning = wrong
     ? `/${wrong.name} belongs to ${agentName(wrong.agentId)}. It does not match ${targetLabel(effectiveTargets[0]!)}.`
     : undefined
+  const retiredAllWarning =
+    route.type === 'all' ||
+    input.route?.type === 'all' ||
+    input.mention?.route.type === 'all' ||
+    btwDraft?.route?.type === 'all' ||
+    btwDraft?.mention?.route.type === 'all'
+      ? RETIRED_ALL_MENTION_ERROR
+      : undefined
   const sideChatCommandError =
     isSideChat && (prefix.pact || prefix.btw)
-      ? 'Pact commands (/plan, /build, /review, /btw) can only be used in the main chat.'
+      ? 'Pact commands (/plan, /review, /btw) can only be used in the main chat.'
       : undefined
 
   const loadMenu = useEffectEvent(async (expectedKey: string, alive: () => boolean) => {
@@ -557,6 +574,7 @@ export function useSkillComposer(input: {
     },
     warning:
       prefix.error ??
+      retiredAllWarning ??
       sideChatCommandError ??
       inactiveTargetWarning ??
       sourceWarning ??
@@ -564,6 +582,7 @@ export function useSkillComposer(input: {
     checking:
       !btwHandoffActive &&
       names.length > 0 &&
+      !retiredAllWarning &&
       !inactiveTargetWarning &&
       !sourceWarning &&
       !sideChatCommandError &&

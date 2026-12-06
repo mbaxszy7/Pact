@@ -2,13 +2,12 @@
 import { Check, ChevronDown, LoaderCircle } from 'lucide-react'
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
 
-import {
-  agentDisplayName,
-  type AgentRun,
-  type AgentSpeed,
-  type CollaborationSession,
-  type RuntimeAgentId,
-  type SessionSpeedSaveInput,
+import type {
+  AgentRun,
+  AgentSpeed,
+  CollaborationSession,
+  RuntimeAgentId,
+  SessionSpeedSaveInput,
 } from '@pact/contracts'
 
 const speeds = {
@@ -46,8 +45,12 @@ export function SpeedMenu({
   const returnFocus = useRef(false)
   const inFlight = useRef(false)
   const mounted = useRef(true)
-  const selected = session.settings.agents[agent].speed ?? 'native'
-  const name = agentDisplayName(agent)
+  const selected: AgentSpeed =
+    agent === session.settings.lead.agentId
+      ? (session.settings.lead.speed ?? 'native')
+      : (session.settings.roles.find((role) => !role.retiredAt && role.agentId === agent)?.speed ??
+        'native')
+  const roleLabel = 'Lead'
   const nativeOnly = agent === 'agy'
   const id = `speed-${session.id}-${agent}`
   const pending =
@@ -149,11 +152,11 @@ export function SpeedMenu({
         disabled={disabled || saving}
         className="pact-agent-trigger max-w-full"
         style={{ anchorName: `--${id}` }}
-        aria-label={`${name} speed: ${speeds[selected].label}`}
+        aria-label={`${roleLabel} speed: ${speeds[selected].label}`}
         aria-haspopup="menu"
         aria-expanded={expanded}
         aria-controls={id}
-        title={`${name} speed for the next run: ${speeds[selected].label}`}
+        title={`${roleLabel} speed for the next run: ${speeds[selected].label}`}
         onKeyDown={(event) => {
           if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
           event.preventDefault()
@@ -170,7 +173,7 @@ export function SpeedMenu({
         popover="auto"
         role="menu"
         tabIndex={-1}
-        aria-label={`${name} speed`}
+        aria-label={`${roleLabel} speed`}
         className="pact-agent-popover pact-composer-popover"
         style={{ positionAnchor: `--${id}` }}
         onBeforeToggle={(event) => {
@@ -182,7 +185,7 @@ export function SpeedMenu({
         }}
         onKeyDown={navigateChoices}
       >
-        <p className="pact-composer-menu-heading">{name} · Speed</p>
+        <p className="pact-composer-menu-heading">{roleLabel} · Speed</p>
         {(['native', 'standard', 'fast'] as const).map((speed) => (
           <button
             key={speed}
@@ -209,9 +212,7 @@ export function SpeedMenu({
             </>
           ) : (
             <>
-              <p>
-                {nativeOnly ? 'Antigravity uses its native CLI speed.' : 'Next run · This session'}
-              </p>
+              <p>{nativeOnly ? 'This CLI uses its native speed.' : 'Next run · This session'}</p>
               {pending ? <p className="mt-1">Current work keeps its original speed.</p> : null}
               {fallback ? <p className="mt-1 text-status-warning-foreground">{fallback}</p> : null}
             </>

@@ -3,9 +3,10 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 
-import type { DesktopBridge } from '@pact/contracts'
+import { DEFAULT_COLLABORATION_LIMITS, type DesktopBridge } from '@pact/contracts'
 
 import { collaborationFixture, reportPage, markdownPage } from './collaboration.test-helper'
+import { CollaborationActionBar, PlanRecoveryTakeoverCard } from './CollaborationActionBar'
 import { CollaborationReview } from './CollaborationReview'
 import { focusProjectionRange } from './message-selection'
 
@@ -203,86 +204,7 @@ function installRead(
   return bridge
 }
 
-it('opens Session settings instead of offering an ineffective Continue at the plan review limit', async () => {
-  const { props, task } = collaborationFixture()
-  task.discussionRounds = props.session.settings.maxDiscussionRounds
-  task.planInputSequence = task.inputSequence
-  task.pauseReason = 'limit'
-  task.notice = 'The Session discussion limit has been reached.'
-  const bridge = installRead(task)
-  bridge.getConversation.mockResolvedValue({
-    ok: true,
-    value: reportPage(task, { nextStep: 'Review the current plan with Claude Code' }),
-  })
-  const onOpenSessionSettings = vi.fn<() => void>()
-  render(<CollaborationReview {...props} onOpenSessionSettings={onOpenSessionSettings} />)
-  fireEvent.click(await screen.findByRole('button', { name: 'Session settings' }))
-  expect(onOpenSessionSettings).toHaveBeenCalledOnce()
-  expect(screen.queryByRole('button', { name: 'Continue collaboration' })).toBeNull()
-  expect(bridge.actOnCollaboration).not.toHaveBeenCalled()
-  expect(task.discussionRounds).toBe(props.session.settings.maxDiscussionRounds)
-})
-
-it('omits the generic restart reminder only for known settled work', async () => {
-  const { props, task } = collaborationFixture()
-  const notice = 'Application restarted. Check the original execution, then continue collaboration.'
-  task.pauseReason = 'restart'
-  task.notice = notice
-  installRead(task)
-  const view = render(<CollaborationReview {...props} />)
-  await screen.findByRole('button', { name: 'Update plan · Codex' })
-  expect(screen.queryByText(notice)).toBeNull()
-  view.rerender(
-    <CollaborationReview {...props} run={{ ...props.run, nativeEffectsState: 'unknown' }} />,
-  )
-  expect(screen.getByText(notice).textContent).toBe(notice)
-})
-
-it('requires explicit Continue after updated Session limits and refreshes the same Run projection', async () => {
-  const { props, task } = collaborationFixture()
-  task.planInputSequence = task.inputSequence
-  task.discussionRounds = props.session.settings.maxDiscussionRounds
-  task.pauseReason = 'limit'
-  task.notice = 'The Session discussion limit has been reached.'
-  const bridge = installRead(task)
-  bridge.getConversation.mockResolvedValue({
-    ok: true,
-    value: reportPage(task, { nextStep: 'Update the plan with Codex' }),
-  })
-  bridge.actOnCollaboration.mockResolvedValue({
-    ok: false,
-    error: { code: 'CONFLICT', message: 'A current action receipt is required.' },
-  })
-  const onOpenSessionSettings = vi.fn<() => void>()
-  const view = render(
-    <CollaborationReview {...props} onOpenSessionSettings={onOpenSessionSettings} />,
-  )
-  await screen.findByRole('button', { name: 'Session settings' })
-  view.rerender(
-    <CollaborationReview
-      {...props}
-      session={{
-        ...props.session,
-        settingsRevision: props.session.settingsRevision + 1,
-        settings: { ...props.session.settings, maxDiscussionRounds: task.discussionRounds + 1 },
-      }}
-      onOpenSessionSettings={onOpenSessionSettings}
-    />,
-  )
-  const resume = await screen.findByRole('button', { name: 'Update plan · Codex' })
-  expect(bridge.getConversation).toHaveBeenCalledTimes(2)
-  expect(bridge.actOnCollaboration).not.toHaveBeenCalled()
-  expect(screen.queryByText(/limit.*reached/i)).toBeNull()
-  fireEvent.click(resume)
-  await waitFor(() =>
-    expect(bridge.actOnCollaboration).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ taskId: task.id, revision: task.revision, action: 'resume' }),
-    ),
-  )
-  expect(task.discussionRounds).toBe(props.session.settings.maxDiscussionRounds)
-})
-
-it('opens the exact current plan without duplicating it in chat or offering historical actions', async () => {
+it('opens the exact current plan in chat provenance without rendering live workflow actions in the message stream', async () => {
   const { props, task } = collaborationFixture()
   const bridge = installRead(task)
   bridge.getConversation.mockResolvedValue({
@@ -290,34 +212,154 @@ it('opens the exact current plan without duplicating it in chat or offering hist
     value: reportPage(task, { planSource: { runId: task.runId, messageId: task.taskMessageId } }),
   })
   const onOpenPlan = vi.fn<NonNullable<Parameters<typeof CollaborationReview>[0]['onOpenPlan']>>()
-  const view = render(<CollaborationReview {...props} onOpenPlan={onOpenPlan} />)
+  render(<CollaborationReview {...props} onOpenPlan={onOpenPlan} />)
   fireEvent.click(await screen.findByRole('button', { name: 'Open plan' }))
   expect(onOpenPlan).toHaveBeenCalledWith({
     runId: task.runId,
     messageId: task.taskMessageId,
     version: 2,
   })
-  expect(screen.getAllByRole('button', { name: 'Update plan · Codex' })).toHaveLength(1)
-  view.rerender(
-    <CollaborationReview {...props} latestRunId={crypto.randomUUID()} onOpenPlan={onOpenPlan} />,
-  )
   expect(screen.queryByLabelText('Pact Proposal')).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Update plan' })).toBeNull()
   expect(bridge.actOnCollaboration).not.toHaveBeenCalled()
 })
 
-it('keeps failed action receipts visible after successful refresh and sends the revision once', async () => {
+it('refreshes the same Run report projection after settings revision updates', async () => {
+  const { props, task } = collaborationFixture()
+  const bridge = installRead(task)
+  const view = render(<CollaborationReview {...props} />)
+  await screen.findByText('Plan v2')
+  view.rerender(
+    <CollaborationReview
+      {...props}
+      session={{
+        ...props.session,
+        settingsRevision: props.session.settingsRevision + 1,
+      }}
+    />,
+  )
+  await waitFor(() => expect(bridge.getConversation).toHaveBeenCalledTimes(2))
+  expect(bridge.actOnCollaboration).not.toHaveBeenCalled()
+})
+
+it('offers Continue review at the plan review limit inside the docked CollaborationActionBar', async () => {
+  const { props, task } = collaborationFixture()
+  task.discussionRounds = DEFAULT_COLLABORATION_LIMITS.maxDiscussionRounds
+  task.planInputSequence = task.inputSequence
+  task.pauseReason = 'limit'
+  task.notice = 'The Session discussion limit has been reached.'
+  const bridge = installRead(task)
+  bridge.actOnCollaboration.mockResolvedValue({
+    ok: true,
+    value: {
+      version: 'conversation-patch-v1',
+      sessionId: props.session.id,
+      observation: { incarnation: crypto.randomUUID(), sequence: 2 },
+      session: {
+        id: props.session.id,
+        title: props.session.title,
+        titleSource: props.session.titleSource,
+        status: 'discussing',
+        activity: { state: 'agent_working', agentId: 'claude' },
+        hasUnread: false,
+        updatedAt: props.session.updatedAt,
+      },
+      messages: [],
+      runs: [],
+      activities: [],
+      activityStates: [],
+    },
+  })
+  const onRefresh = vi.fn<() => void>()
+  render(
+    <CollaborationActionBar
+      session={props.session}
+      latestRun={props.run}
+      task={task}
+      actionable
+      availableActions={['continue_plan_review']}
+      disabled={false}
+      onRefresh={onRefresh}
+    />,
+  )
+  expect(
+    screen.getByText(
+      `Plan review limit reached (${DEFAULT_COLLABORATION_LIMITS.maxDiscussionRounds}/${DEFAULT_COLLABORATION_LIMITS.maxDiscussionRounds})`,
+    ),
+  ).toBeDefined()
+  expect(screen.getByText(/guide Lead in chat or continue review\./)).toBeDefined()
+  fireEvent.click(screen.getByRole('button', { name: 'Continue review' }))
+  await waitFor(() =>
+    expect(bridge.actOnCollaboration).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        taskId: task.id,
+        revision: task.revision,
+        action: 'continue_plan_review',
+      }),
+    ),
+  )
+  expect(onRefresh).toHaveBeenCalledOnce()
+  expect(screen.queryByRole('button', { name: 'Continue collaboration' })).toBeNull()
+})
+
+it('omits the generic restart reminder only for known settled work in CollaborationActionBar', () => {
+  const { props, task } = collaborationFixture()
+  const notice = 'Application restarted. Check the original execution, then continue collaboration.'
+  task.pauseReason = 'restart'
+  task.notice = notice
+  installRead(task)
+  const onRefresh = vi.fn<() => void>()
+  const view = render(
+    <CollaborationActionBar
+      session={props.session}
+      latestRun={props.run}
+      task={task}
+      actionable
+      availableActions={['resume']}
+      disabled={false}
+      onRefresh={onRefresh}
+    />,
+  )
+  expect(screen.getByRole('button', { name: 'Update plan' })).toBeTruthy()
+  expect(screen.queryByText(new RegExp(notice))).toBeNull()
+  view.rerender(
+    <CollaborationActionBar
+      session={props.session}
+      latestRun={{ ...props.run, nativeEffectsState: 'unknown' }}
+      task={task}
+      actionable
+      availableActions={['resume']}
+      disabled={false}
+      onRefresh={onRefresh}
+    />,
+  )
+  expect(screen.getByText(new RegExp(notice))).toBeTruthy()
+})
+
+it('keeps failed action receipts visible after refresh and sends the revision once', async () => {
   const { props, task } = collaborationFixture()
   const bridge = installRead(task)
   bridge.actOnCollaboration.mockResolvedValue({
     ok: false,
     error: { code: 'CONFLICT', message: 'The action receipt changed.' },
   })
-  render(<CollaborationReview {...props} />)
-  fireEvent.click(await screen.findByRole('button', { name: 'Update plan · Codex' }))
+  const onRefresh = vi.fn<() => void>()
+  render(
+    <CollaborationActionBar
+      session={props.session}
+      latestRun={props.run}
+      task={task}
+      actionable
+      availableActions={['resume']}
+      disabled={false}
+      onRefresh={onRefresh}
+    />,
+  )
+  fireEvent.click(screen.getByRole('button', { name: 'Update plan' }))
   await screen.findByRole('alert')
-  await waitFor(() => expect(bridge.getConversation).toHaveBeenCalledTimes(2))
+  expect(onRefresh).toHaveBeenCalledTimes(1)
   fireEvent.click(screen.getByRole('button', { name: /^Try again$/ }))
-  await waitFor(() => expect(bridge.getConversation).toHaveBeenCalledTimes(3))
+  expect(onRefresh).toHaveBeenCalledTimes(2)
   expect(screen.getByRole('alert').textContent).toContain('The action receipt changed.')
   expect(bridge.actOnCollaboration).toHaveBeenCalledExactlyOnceWith(
     expect.objectContaining({ taskId: task.id, revision: task.revision, action: 'resume' }),
@@ -327,16 +369,22 @@ it('keeps failed action receipts visible after successful refresh and sends the 
 it('omits Pause while preserving the authorized next action and revision receipt', async () => {
   const { props, task } = collaborationFixture()
   const bridge = installRead(task)
-  bridge.getConversation.mockResolvedValue({
-    ok: true,
-    value: reportPage(task, { availableActions: ['resume'] }),
-  })
   bridge.actOnCollaboration.mockResolvedValue({
     ok: false,
     error: { code: 'CONFLICT', message: 'Revision changed' },
   })
-  render(<CollaborationReview {...props} />)
-  const resume = await screen.findByRole('button', { name: 'Update plan · Codex' })
+  render(
+    <CollaborationActionBar
+      session={props.session}
+      latestRun={props.run}
+      task={task}
+      actionable
+      availableActions={['resume']}
+      disabled={false}
+      onRefresh={() => {}}
+    />,
+  )
+  const resume = screen.getByRole('button', { name: 'Update plan' })
   expect(screen.queryByRole('button', { name: /Pause collaboration/i })).toBeNull()
   fireEvent.click(resume)
   await waitFor(() =>
@@ -347,11 +395,11 @@ it('omits Pause while preserving the authorized next action and revision receipt
 })
 
 it.each([
-  { primary: 'codex', secondary: 'claude', label: 'Claude Code', primaryLabel: 'Codex' },
-  { primary: 'claude', secondary: 'codex', label: 'Codex', primaryLabel: 'Claude Code' },
+  { primary: 'codex', secondary: 'claude' },
+  { primary: 'claude', secondary: 'codex' },
 ] as const)(
-  'labels writing actions with their exact target Agent when Primary is $primary',
-  async ({ primary, secondary, label, primaryLabel }) => {
+  'uses clean role-first action labels without CLI vendor suffixes when Lead is $primary',
+  ({ primary, secondary }) => {
     const { props, task, planReference } = collaborationFixture()
     Object.assign(task, {
       owner: primary,
@@ -372,31 +420,40 @@ it.each([
         document: planReference.document,
       },
     })
-    const bridge = installRead(task)
-    bridge.getConversation.mockResolvedValue({
-      ok: true,
-      value: reportPage(task, { availableActions: ['execute', 'fix'] }),
-    })
-    render(<CollaborationReview {...props} />)
-    expect(await screen.findByRole('button', { name: `Implement plan · ${label}` })).toBeDefined()
-    expect(screen.getByRole('button', { name: `Update plan · ${primaryLabel}` })).toBeDefined()
-    expect(
-      screen.queryByRole('button', {
-        name: `Implement plan · ${primaryLabel}`,
-      }),
-    ).toBeNull()
+    installRead(task)
+    render(
+      <CollaborationActionBar
+        session={props.session}
+        latestRun={props.run}
+        task={task}
+        actionable
+        availableActions={['execute', 'fix']}
+        disabled={false}
+        onRefresh={() => {}}
+      />,
+    )
+    expect(screen.getByRole('button', { name: 'Implement plan' })).toBeDefined()
+    expect(screen.getByRole('button', { name: 'Update plan' })).toBeDefined()
+    expect(screen.queryByRole('button', { name: /Codex|Claude Code/u })).toBeNull()
   },
 )
 
-it('ties the draft hint to the disabled advancing actions with aria-describedby', async () => {
+it('ties the draft hint to the disabled advancing actions with aria-describedby', () => {
   const { props, task } = collaborationFixture()
-  const bridge = installRead(task)
-  bridge.getConversation.mockResolvedValue({
-    ok: true,
-    value: reportPage(task, { availableActions: ['fix', 'review_code'] }),
-  })
-  render(<CollaborationReview {...props} feedbackDraft />)
-  const hint = await screen.findByText('Send or clear your draft before continuing this task.')
+  installRead(task)
+  render(
+    <CollaborationActionBar
+      session={props.session}
+      latestRun={props.run}
+      task={task}
+      actionable
+      availableActions={['fix', 'review_code']}
+      disabled={false}
+      feedbackDraft
+      onRefresh={() => {}}
+    />,
+  )
+  const hint = screen.getByText('Send or clear your draft before continuing this task.')
   expect(hint.id).not.toBe('')
   const fix = screen.getByRole('button', { name: /^Fix issues/ })
   const reviewCode = screen.getByRole('button', { name: /^Review code/ })
@@ -406,19 +463,7 @@ it('ties the draft hint to the disabled advancing actions with aria-describedby'
   }
 })
 
-it('renders historical legacy tasks without stageRoles where owner === reviewer without throwing', async () => {
-  Object.defineProperty(HTMLDialogElement.prototype, 'showModal', {
-    configurable: true,
-    value(this: HTMLDialogElement) {
-      this.open = true
-    },
-  })
-  Object.defineProperty(HTMLDialogElement.prototype, 'close', {
-    configurable: true,
-    value(this: HTMLDialogElement) {
-      this.open = false
-    },
-  })
+it('renders historical legacy tasks without stageRoles where owner === reviewer without throwing', () => {
   const { props, task, planReference } = collaborationFixture()
   Object.assign(task, {
     owner: 'claude',
@@ -439,43 +484,101 @@ it('renders historical legacy tasks without stageRoles where owner === reviewer 
       document: planReference.document,
     },
   })
-  const bridge = installRead(task)
-  bridge.getConversation.mockResolvedValue({
-    ok: true,
-    value: reportPage(task, { availableActions: ['execute', 'swap_code_roles'] }),
-  })
-  render(<CollaborationReview {...props} />)
-  expect(await screen.findByRole('button', { name: 'Implement plan · Claude Code' })).toBeTruthy()
-  const swapButton = screen.getByRole('button', { name: 'Swap implementer' })
-  fireEvent.click(swapButton)
-  expect(
-    await screen.findByText('Use Claude Code instead of Codex to implement this plan.'),
-  ).toBeTruthy()
+  installRead(task)
+  render(
+    <CollaborationActionBar
+      session={props.session}
+      latestRun={props.run}
+      task={task}
+      actionable
+      availableActions={['execute']}
+      disabled={false}
+      onRefresh={() => {}}
+    />,
+  )
+  expect(screen.getByRole('button', { name: 'Implement plan' })).toBeTruthy()
 })
 
-it('clears a stale actionError once a newer run makes the card historical', async () => {
+it('clears a stale actionError once a newer run starts', async () => {
   const { props, task } = collaborationFixture()
   task.stage = 'plan'
   task.actor = 'codex'
   task.nextStage = 'plan_review'
   const bridge = installRead(task)
-  bridge.getConversation.mockResolvedValue({
-    ok: true,
-    value: reportPage(task, { availableActions: ['review_plan'] }),
-  })
   bridge.actOnCollaboration.mockResolvedValue({
     ok: false,
     error: { code: 'TIMEOUT', message: 'Pact background service request timed out.' },
   })
-  const { rerender } = render(<CollaborationReview {...props} />)
-  const reviewButton = await screen.findByRole('button', { name: 'Review plan · Claude Code' })
-  fireEvent.click(reviewButton)
+  const { rerender } = render(
+    <CollaborationActionBar
+      session={props.session}
+      latestRun={props.run}
+      task={task}
+      actionable
+      availableActions={['review_plan']}
+      disabled={false}
+      onRefresh={() => {}}
+    />,
+  )
+  fireEvent.click(screen.getByRole('button', { name: 'Review plan · Chief Advisor' }))
   expect(await screen.findByRole('alert')).toBeTruthy()
   expect(screen.getByText('Pact background service request timed out.')).toBeTruthy()
 
-  rerender(<CollaborationReview {...props} latestRunId="run-newer-agy" />)
+  rerender(
+    <CollaborationActionBar
+      session={props.session}
+      latestRun={{ ...props.run, id: 'run-newer-agy' }}
+      task={task}
+      actionable
+      availableActions={['review_plan']}
+      disabled={false}
+      onRefresh={() => {}}
+    />,
+  )
   await waitFor(() => {
     expect(screen.queryByText('Pact background service request timed out.')).toBeNull()
   })
   expect(screen.queryByRole('alert')).toBeNull()
+})
+
+it('embeds Restore saved plan directly inside PlanRecoveryTakeoverCard and reports recovery errors inline', async () => {
+  const { props, task } = collaborationFixture()
+  const bridge = installRead(task)
+  bridge.actOnCollaboration.mockResolvedValue({
+    ok: false,
+    error: { code: 'INTERNAL', message: 'disk read failed' },
+  })
+  const onRefresh = vi.fn<() => void>()
+  render(
+    <PlanRecoveryTakeoverCard
+      sessionId={props.session.id}
+      task={task}
+      latestRunId={props.run.id}
+      planSync={{
+        state: 'recovery_required',
+        kind: 'plan',
+        runId: props.run.id,
+        retainedVersion: 2,
+      }}
+      actionable
+      availableActions={['recover_plan']}
+      disabled={false}
+      onRefresh={onRefresh}
+    />,
+  )
+  const restoreButton = screen.getByRole('button', { name: 'Restore saved plan' })
+  fireEvent.click(restoreButton)
+  await waitFor(() =>
+    expect(bridge.actOnCollaboration).toHaveBeenCalledWith(
+      expect.objectContaining({
+        taskId: task.id,
+        revision: task.revision,
+        action: 'recover_plan',
+      }),
+    ),
+  )
+  expect(await screen.findByRole('alert')).toBeTruthy()
+  expect(screen.getByText('Couldn’t restore that version. Your saved plan is intact.')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Restore saved plan' })).toBeNull()
+  expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy()
 })

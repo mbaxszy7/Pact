@@ -14,6 +14,8 @@ import type {
   SessionForkResult,
 } from '@pact/contracts'
 
+import { defaultBuiltInSessionAdvisorRole } from '@pact/contracts'
+
 import { createRendererQueryClient, sessionWorkspaceQueryKeys } from '../../query-client'
 import {
   acceptSessionCatalogChange,
@@ -82,18 +84,10 @@ function fixture() {
     sequence: 4,
     preview: 'Selected completed reply',
     settings: {
-      primaryAgentId: 'claude',
-      secondaryAgentId: 'codex',
-      agents: {
-        claude: { model: 'claude-opus', effort: 'high' },
-        codex: { model: 'gpt-6.1-sol', effort: 'medium' },
-        agy: { model: null, effort: null },
-      },
-      permissionModes: { claude: 'full', codex: 'ask', agy: 'ask' },
-      maxDiscussionRounds: 3,
-
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: 'claude', model: 'claude-opus', effort: 'high', permissionMode: 'full' },
+      roles: [
+        defaultBuiltInSessionAdvisorRole('codex', { model: 'gpt-6.1-sol', effort: 'medium' }),
+      ],
     },
   }
   const timestamp = new Date().toISOString()
@@ -230,8 +224,7 @@ it('shows inherited choices and confirms Full access through the creation comman
   const f = fixture()
   render(<SessionForkDialog {...f.props} />)
   await screen.findByText('resolved-custom-model — claude-opus · high · Full access')
-  expect(screen.getByText('gpt-6.1-sol · medium · Ask')).toBeDefined()
-  expect(screen.getByText('Claude Code · Primary')).toBeDefined()
+  expect(screen.getByText('Claude Code · Lead')).toBeDefined()
   expect(screen.queryByText(/Creating this fork confirms Full access/u)).toBeNull()
   fireEvent.click(screen.getByRole('button', { name: 'Create fork with Full access' }))
   expect(f.forkSession).toHaveBeenLastCalledWith(
@@ -546,8 +539,6 @@ it('keeps the actual recovered conversation Composer read-only until both native
     onStop: complete,
     onRebuildNativeContext: complete,
     onCheckNativeContext: complete,
-    onAcceptPeerProposal: complete,
-    onDismissPeerProposal: complete,
     onUndoWorkspaceChanges: complete,
     onRespondNativeInput: complete,
     nativeInputDrafts: {},

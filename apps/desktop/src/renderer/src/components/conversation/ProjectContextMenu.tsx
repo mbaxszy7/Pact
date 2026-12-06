@@ -387,17 +387,15 @@ export function ProjectContextMenu({
               <button
                 ref={branchTrigger}
                 type="button"
-                popoverTarget={showWorktreeSwitcher ? folderId : branchId}
+                popoverTarget={branchId}
                 className="pact-project-trigger pact-project-branch"
-                style={showWorktreeSwitcher ? undefined : { anchorName: `--${branchId}` }}
+                style={{ anchorName: `--${branchId}` }}
                 title={branchLabel}
                 aria-label={`Git branch: ${branchLabel}`}
                 aria-haspopup="menu"
-                aria-expanded={open === (showWorktreeSwitcher ? 'folder' : 'branch')}
-                aria-controls={showWorktreeSwitcher ? folderId : branchId}
-                onKeyDown={(event) =>
-                  triggerKeyDown(event, showWorktreeSwitcher ? 'folder' : 'branch')
-                }
+                aria-expanded={open === 'branch'}
+                aria-controls={branchId}
+                onKeyDown={(event) => triggerKeyDown(event, 'branch')}
               >
                 <BranchIcon
                   key={copied ?? 'branch'}
@@ -505,7 +503,6 @@ export function ProjectContextMenu({
 
             <button
               type="button"
-              role="menuitem"
               className={`flex w-full items-center justify-between rounded-control px-2.5 py-1.5 text-left transition-colors ${
                 !worktree
                   ? 'bg-navigation-selected text-primary'
@@ -593,7 +590,6 @@ export function ProjectContextMenu({
                   <button
                     key={item.id}
                     type="button"
-                    role="menuitem"
                     onClick={() =>
                       void applyWorkspaceSwitch({ mode: 'reuse', worktreeId: item.id })
                     }

@@ -62,28 +62,21 @@ const STATUS_DOT_CLASS: Record<StatusTone, string> = {
   info: 'bg-status-info',
 }
 
-function agentDisplayName(agentId: SessionActivity['agentId']): string {
-  if (agentId === 'claude') return 'Claude Code'
-  if (agentId === 'codex') return 'Codex'
-  if (agentId === 'agy') return 'Antigravity'
-  return 'Agent'
-}
-
 function deriveQuietStatus(
   activity: SessionActivity,
   collaborationTask?: CollaborationTask | null,
 ): QuietStatusPill | null {
   switch (activity.state) {
     case 'agent_working':
-      return { label: `${agentDisplayName(activity.agentId)} working`, tone: 'ready' }
+      return { label: 'Working', tone: 'ready' }
     case 'recovering':
-      return { label: `Recovering ${agentDisplayName(activity.agentId)}`, tone: 'warning' }
+      return { label: 'Recovering', tone: 'warning' }
     case 'waiting_for_user':
       return { label: 'Waiting for reply', tone: 'info' }
     case 'error':
-      return { label: `${agentDisplayName(activity.agentId)} error`, tone: 'danger' }
+      return { label: 'Needs attention', tone: 'danger' }
     case 'interrupted':
-      return { label: `${agentDisplayName(activity.agentId)} interrupted`, tone: 'warning' }
+      return { label: 'Interrupted', tone: 'warning' }
     case 'paused':
       return { label: 'Paused', tone: 'warning' }
     case 'idle':

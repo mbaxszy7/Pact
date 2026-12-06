@@ -4,6 +4,8 @@ import { afterEach, expect, it, vi } from 'vitest'
 
 import type { CollaborationSession, NativeSkill, SkillSelection } from '@pact/contracts'
 
+import { defaultBuiltInSessionAdvisorRole } from '@pact/contracts'
+
 import { composerBridgeFixture } from './composer.test-helper'
 import { useSkillComposer } from './useSkillComposer'
 
@@ -23,17 +25,8 @@ const session: CollaborationSession = {
   createdAt: '2026-10-07T00:00:00.000Z',
   updatedAt: '2026-10-07T00:00:00.000Z',
   settings: {
-    primaryAgentId: 'codex',
-    secondaryAgentId: 'claude',
-    agents: {
-      codex: { model: null, effort: null },
-      claude: { model: null, effort: null },
-      agy: { model: null, effort: null },
-    },
-    maxDiscussionRounds: 3,
-
-    maxReviewCycles: 3,
-    maxRepairAttempts: 3,
+    lead: { agentId: 'codex', model: null, effort: null },
+    roles: [defaultBuiltInSessionAdvisorRole('claude')],
   },
 }
 
@@ -98,7 +91,6 @@ it('More Skills advances the visible window, crosses native pages and permits re
   )
   expect(hook.result.current.pactOptions.map((entry) => entry.name)).toEqual([
     'plan',
-    'build',
     'review',
     'btw',
   ])
@@ -134,7 +126,7 @@ it('More Skills advances the visible window, crosses native pages and permits re
   expect(bridge.cancelSkillCatalog).toHaveBeenCalledWith(session.id)
 })
 
-it('distinguishes a primary mismatch from an explicit target even when the Agent is unchanged', async () => {
+it('distinguishes a Lead mismatch from an explicit role target even when the Agent is unchanged', async () => {
   vi.stubGlobal('pact', composerBridgeFixture())
   const selection: SkillSelection = {
     id: 'a'.repeat(64),
@@ -143,13 +135,21 @@ it('distinguishes a primary mismatch from an explicit target even when the Agent
     start: 0,
     end: 2,
   }
+  const sameCliSession: CollaborationSession = {
+    ...session,
+    settings: {
+      lead: { agentId: 'codex', model: null, effort: null },
+      roles: [defaultBuiltInSessionAdvisorRole('codex')],
+    },
+  }
   const hook = renderHook(
-    ({ text }) => useSkillComposer({ session, text, selections: [selection], disabled: false }),
+    ({ text }) =>
+      useSkillComposer({ session: sameCliSession, text, selections: [selection], disabled: false }),
     { initialProps: { text: '/x' } },
   )
-  expect(hook.result.current.warning).toContain('your primary Agent (Codex)')
-  hook.rerender({ text: '/x @codex task' })
-  expect(hook.result.current.warning).toContain('your selected Agent @codex (Codex)')
+  expect(hook.result.current.warning).toContain('your Lead Agent (Codex)')
+  hook.rerender({ text: '/x @advisor task' })
+  expect(hook.result.current.warning).toContain('@advisor (Codex)')
 })
 
 it('hides Pact slash options and rejects /plan, /build, /review, and /btw in a side chat', () => {
@@ -175,13 +175,16 @@ it('hides Pact slash options and rejects /plan, /build, /review, and /btw in a s
   act(() => hook.result.current.update('/', 1, []))
   expect(hook.result.current.pactOptions).toEqual([])
 
-  for (const command of ['/plan ', '/build ', '/review ', '/btw ']) {
+  for (const command of ['/plan ', '/review ', '/btw ']) {
     hook.rerender({ text: `${command}follow up` })
     expect(hook.result.current.warning).toBe(
-      'Pact commands (/plan, /build, /review, /btw) can only be used in the main chat.',
+      'Pact commands (/plan, /review, /btw) can only be used in the main chat.',
     )
     expect(hook.result.current.checking).toBe(false)
   }
+  hook.rerender({ text: '/build follow up' })
+  expect(hook.result.current.warning).toContain('/build has been retired.')
+  expect(hook.result.current.checking).toBe(false)
 })
 
 it('keeps main-chat /btw handoff unblocked and routes side-chat @Main validation to mainTargetAgentId', () => {
@@ -231,21 +234,20 @@ it('keeps main-chat /btw handoff unblocked and routes side-chat @Main validation
   )
 })
 
-it('orders skill catalog groups by the active 2-of-3 pair and warns when mentioning the inactive 3rd agent', () => {
+it('orders skill catalog groups by Lead + active roles and rejects retired agent mentions', () => {
   vi.stubGlobal('pact', composerBridgeFixture())
   const claudeAgySession: CollaborationSession = {
     ...session,
     settings: {
-      ...session.settings,
-      primaryAgentId: 'claude',
-      secondaryAgentId: 'agy',
+      lead: { agentId: 'claude', model: null, effort: null },
+      roles: [defaultBuiltInSessionAdvisorRole('agy')],
     },
   }
 
   const activeHook = renderHook(() =>
     useSkillComposer({
       session: claudeAgySession,
-      text: '@agy /',
+      text: '@advisor /',
       selections: [],
       disabled: false,
     }),
@@ -253,7 +255,7 @@ it('orders skill catalog groups by the active 2-of-3 pair and warns when mention
   expect(activeHook.result.current.agents).toEqual(['agy', 'claude'])
   expect(activeHook.result.current.warning).toBeUndefined()
 
-  const inactiveHook = renderHook(() =>
+  const retiredHook = renderHook(() =>
     useSkillComposer({
       session: claudeAgySession,
       text: '@codex check status',
@@ -261,5 +263,5 @@ it('orders skill catalog groups by the active 2-of-3 pair and warns when mention
       disabled: false,
     }),
   )
-  expect(inactiveHook.result.current.warning).toBe('@codex (Codex) is not active in this session.')
+  expect(retiredHook.result.current.warning).toContain('@codex')
 })

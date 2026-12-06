@@ -1,5 +1,5 @@
 import { ArrowLeft, ArrowRight, CircleAlert, LoaderCircle, MessageSquare } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import type { NativeAttentionCursor, NativeAttentionPage, NativeVersion } from '@pact/contracts'
 
@@ -31,10 +31,17 @@ export function NativeAttentionView({
   const openingRef = useRef(false)
   const activeRef = useRef(true)
 
-  useEffect(() => {
-    activeRef.current = true
+  useLayoutEffect(() => {
     const trigger = document.activeElement
     backRef.current?.focus({ preventScroll: true })
+    return () => {
+      if (trigger instanceof HTMLElement && trigger.isConnected && !trigger.closest('[inert]'))
+        trigger.focus({ preventScroll: true })
+    }
+  }, [])
+
+  useEffect(() => {
+    activeRef.current = true
     let active = true
     let inFlight = false
     let generation = 0
@@ -97,8 +104,6 @@ export function NativeAttentionView({
       latest = undefined
       queueReadRef.current = undefined
       remove()
-      if (trigger instanceof HTMLElement && trigger.isConnected && !trigger.closest('[inert]'))
-        trigger.focus({ preventScroll: true })
     }
   }, [])
 

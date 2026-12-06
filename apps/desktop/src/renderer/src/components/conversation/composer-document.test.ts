@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
+import { defaultBuiltInSessionAdvisorRole } from '@pact/contracts'
+
 import {
   composerHasContent,
   composerListCommand,
@@ -26,15 +28,16 @@ function command(
 }
 
 describe('Pact command projection ranges', () => {
-  it.each(['plan', 'review', 'build'])('projects completed /%s without native metadata', (name) => {
-    expect(composerPactCommand(document(`  @codex /${name} task`))).toEqual({
+  it.each(['plan', 'review'])('projects completed /%s without native metadata', (name) => {
+    expect(composerPactCommand(document(`  /${name} task`))).toEqual({
       kind: 'pact',
       name,
-      start: 9,
-      end: 10 + name.length,
+      start: 2,
+      end: 3 + name.length,
     })
     expect(composerPactCommand(document(`/${name}`))).toBeUndefined()
     expect(composerPactCommand(document(`body /${name} task`))).toBeUndefined()
+    expect(composerPactCommand(document(`@codex /${name} task`))).toBeUndefined()
   })
 
   it('keeps explicit native names and conflicting command syntax as their original facts', () => {
@@ -150,20 +153,26 @@ describe('canonical list editing', () => {
 })
 
 describe('routing current and returned drafts', () => {
-  it('uses current explicit syntax on a new Send of returned input', () => {
+  it('uses current explicit role syntax on a new Send of returned input', () => {
+    const advisor = defaultBuiltInSessionAdvisorRole('claude')
     expect(
       resolveComposerRoute(
         {
-          ...document('/check @claude task'),
+          ...document('/check @advisor task'),
           route: { type: 'primary', agentId: 'codex' },
           returnedInputOperationId: '094bfd68-9cc5-44b2-b26e-b5da8569d6d7',
         },
         'codex',
+        { roles: [advisor] },
       ),
     ).toEqual({
-      route: { type: 'agent', agentId: 'claude' },
+      route: {
+        type: 'role',
+        roleSlug: 'advisor',
+        agentId: 'claude',
+      },
       targets: ['claude'],
-      sendRoute: { type: 'agent', agentId: 'claude' },
+      sendRoute: undefined,
     })
   })
 
@@ -228,38 +237,38 @@ describe('routing current and returned drafts', () => {
     })
   })
 
-  it('resolves @agy, /btw @agy /skill handoff, and @all against an explicit secondaryAgentId', () => {
+  it('resolves @advisor backed by agy and /btw @advisor /skill handoff cleanly', () => {
+    const agyAdvisor = defaultBuiltInSessionAdvisorRole('agy')
     expect(
-      resolveComposerRoute(document('@agy inspect trajectory'), 'claude', {
-        secondaryAgentId: 'agy',
+      resolveComposerRoute(document('@advisor inspect trajectory'), 'claude', {
+        roles: [agyAdvisor],
       }),
     ).toEqual({
-      route: { type: 'agent', agentId: 'agy' },
+      route: {
+        type: 'role',
+        roleSlug: 'advisor',
+        agentId: 'agy',
+      },
       targets: ['agy'],
-      sendRoute: { type: 'agent', agentId: 'agy' },
+      sendRoute: undefined,
     })
 
-    expect(
-      resolveComposerRoute(document('@all compare approaches'), 'claude', {
-        secondaryAgentId: 'agy',
-      }),
-    ).toEqual({
-      route: { type: 'all' },
-      targets: ['claude', 'agy'],
-      sendRoute: { type: 'all' },
-    })
-
+    const roleRoute = {
+      type: 'role' as const,
+      roleSlug: 'advisor',
+      agentId: 'agy' as const,
+    }
     const btwAgy = extractBtwSideChatDraft({
-      text: '/btw @agy /trace check latency',
-      mention: { route: { type: 'agent', agentId: 'agy' }, token: '@agy', start: 5, end: 9 },
-      route: { type: 'agent', agentId: 'agy' },
-      skills: [{ id: 'c'.repeat(64), agentId: 'agy', name: 'trace', start: 10, end: 16 }],
+      text: '/btw @advisor /trace check latency',
+      mention: { route: roleRoute, token: '@advisor', start: 5, end: 13 },
+      route: roleRoute,
+      skills: [{ id: 'c'.repeat(64), agentId: 'agy', name: 'trace', start: 14, end: 20 }],
     })
     expect(btwAgy).toEqual({
-      text: '@agy /trace check latency',
-      mention: { route: { type: 'agent', agentId: 'agy' }, token: '@agy', start: 0, end: 4 },
-      route: { type: 'agent', agentId: 'agy' },
-      skills: [{ id: 'c'.repeat(64), agentId: 'agy', name: 'trace', start: 5, end: 11 }],
+      text: '@advisor /trace check latency',
+      mention: { route: roleRoute, token: '@advisor', start: 0, end: 8 },
+      route: undefined,
+      skills: [{ id: 'c'.repeat(64), agentId: 'agy', name: 'trace', start: 9, end: 15 }],
       returnedInputOperationId: undefined,
     })
   })

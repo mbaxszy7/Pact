@@ -22,7 +22,9 @@ import type { AgentRun, ConversationPage, DesktopBridge, WorkspaceChangeSet } fr
 import {
   collaborationActor,
   collaborationTaskSchema,
+  DEFAULT_COLLABORATION_LIMITS,
   MESSAGE_ANCHOR_TEXT_BASIS,
+  defaultBuiltInSessionAdvisorRole,
 } from '@pact/contracts'
 
 import { collaborationFixture, reportPage, markdownPage } from './collaboration.test-helper'
@@ -170,15 +172,15 @@ it('does not reclaim Comment focus after the user moves to the Composer before i
   // Dispatch to the actual focused input; never refocus to conceal a pending focus transfer.
   const input = new InputEvent('beforeinput', {
     inputType: 'insertText',
-    data: '@codex',
+    data: '@advisor',
     bubbles: true,
     cancelable: true,
   })
   Object.defineProperty(input, 'getTargetRanges', { value: () => [] })
   fireEvent(document.activeElement!, input)
-  expect(composer.textContent).toBe('@codex')
+  expect(composer.textContent).toBe('@advisor')
   expect(comment.value).toBe('Keep this original Comment.')
-  expect(screen.getByRole('option', { name: /Codex/u })).toBeDefined()
+  expect(screen.getByRole('option', { name: /@advisor/u })).toBeDefined()
 })
 
 it.each(['opening', 'focus-return', 'window-blur', 'close', 'visible-return'] as const)(
@@ -406,7 +408,7 @@ it.each(['no-output', 'structured-only', 'changes-only', 'answered-changes'] as 
     )
     expect(
       screen.getAllByRole('button', {
-        name: mode === 'no-output' ? 'Retry · Codex' : 'Update plan · Codex',
+        name: mode === 'no-output' ? 'Retry' : 'Update plan',
       }),
     ).toHaveLength(1)
   },
@@ -845,7 +847,7 @@ it('keeps a previously accepted code review waiting when a newer input is Receiv
   await screen.findByRole('region', { name: 'Pact collaboration result' })
   expect(screen.queryByText('· Complete')).toBeNull()
   expect(screen.queryByText('Review complete')).toBeNull()
-  expect(screen.getAllByRole('button', { name: 'Review code · Claude Code' })).toHaveLength(1)
+  expect(screen.getAllByRole('button', { name: 'Review code · Chief Advisor' })).toHaveLength(1)
   expect(bridge.actOnCollaboration).not.toHaveBeenCalled()
   expect(task.status).toBe('waiting')
 })
@@ -1091,14 +1093,24 @@ it.each([
     ]
     props.snapshot!.runs = [run]
     props.history.window!.latestRun = run
-    props.composer = `@${actor} Address this review point.`
-    if (inferred) {
-      props.composerRoute = { type: 'agent', agentId: actor }
+    props.composer =
+      actor === 'claude' ? '@advisor Address this review point.' : 'Address this review point.'
+    const advisorMentionRoute =
+      actor === 'claude'
+        ? {
+            type: 'role' as const,
+            roleSlug: 'advisor',
+            agentId: 'claude' as const,
+          }
+        : undefined
+    const expectedSendRoute = actor === 'claude' ? undefined : ({ type: 'primary' } as const)
+    if (inferred && advisorMentionRoute) {
+      props.composerRoute = advisorMentionRoute
       props.composerMention = {
-        route: props.composerRoute,
-        token: `@${actor}`,
+        route: advisorMentionRoute,
+        token: '@advisor',
         start: 0,
-        end: actor.length + 1,
+        end: '@advisor'.length,
       }
     }
     const planRead = Promise.withResolvers<Awaited<ReturnType<DesktopBridge['getConversation']>>>()
@@ -1118,14 +1130,9 @@ it.each([
     await waitFor(() => expect(props.onPlanAvailable).toHaveBeenCalledWith(task.sessionId, task.id))
     fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
     await waitFor(() =>
-      expect(props.onSend).toHaveBeenCalledWith(
-        props.composer,
-        [],
-        { type: 'agent', agentId: actor },
-        [],
-      ),
+      expect(props.onSend).toHaveBeenCalledWith(props.composer, [], expectedSendRoute, []),
     )
-    expect(screen.queryByRole('button', { name: 'Review plan · Claude Code' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Review plan · Chief Advisor' })).toBeNull()
   },
 )
 
@@ -1188,8 +1195,10 @@ it.each([
     expect(collaborationActor(task, 'reply')).toBe(actor)
     const props = fixture()
     props.session.id = task.sessionId
-    props.session.settings.primaryAgentId = 'claude'
-    props.session.settings.secondaryAgentId = 'codex'
+    props.session.settings = {
+      lead: { agentId: 'claude', model: null, effort: null },
+      roles: [defaultBuiltInSessionAdvisorRole('codex')],
+    }
     props.snapshot!.sessionId = task.sessionId
     props.composer = 'Please use the relevant skills to read this information.'
     props.onPlanAvailable = vi.fn<NonNullable<typeof props.onPlanAvailable>>()
@@ -1243,17 +1252,8 @@ function fixture(): ComponentProps<typeof ConversationView> {
       settingsRevision: 1,
       createdAt: timestamp,
       settings: {
-        primaryAgentId: 'codex',
-        secondaryAgentId: 'claude',
-        agents: {
-          codex: { model: null, effort: null },
-          claude: { model: null, effort: null },
-          agy: { model: null, effort: null },
-        },
-        maxDiscussionRounds: 3,
-
-        maxReviewCycles: 3,
-        maxRepairAttempts: 3,
+        lead: { agentId: 'codex', model: null, effort: null },
+        roles: [defaultBuiltInSessionAdvisorRole('claude')],
       },
     },
     snapshot: window.view,
@@ -1316,12 +1316,6 @@ function fixture(): ComponentProps<typeof ConversationView> {
     onCheckNativeContext: vi
       .fn<ComponentProps<typeof ConversationView>['onCheckNativeContext']>()
       .mockResolvedValue(false),
-    onAcceptPeerProposal: vi
-      .fn<ComponentProps<typeof ConversationView>['onAcceptPeerProposal']>()
-      .mockResolvedValue(true),
-    onDismissPeerProposal: vi
-      .fn<ComponentProps<typeof ConversationView>['onDismissPeerProposal']>()
-      .mockResolvedValue(true),
     onUndoWorkspaceChanges: vi
       .fn<ComponentProps<typeof ConversationView>['onUndoWorkspaceChanges']>()
       .mockResolvedValue(true),
@@ -1984,8 +1978,10 @@ it.each([true, false])(
   'labels decision replies with their actual Codex recipient despite a Claude primary (route recorded: %s)',
   async (recorded) => {
     const { props, run } = recordingFixture()
-    props.session.settings.primaryAgentId = 'claude'
-    props.session.settings.secondaryAgentId = 'codex'
+    props.session.settings = {
+      lead: { agentId: 'claude', model: null, effort: null },
+      roles: [defaultBuiltInSessionAdvisorRole('codex')],
+    }
     run.collaboration = { taskId: crypto.randomUUID(), kind: 'plan', stage: 'reply' }
     delete run.workspaceChanges
     props.snapshot!.nativeContexts = []
@@ -2021,83 +2017,6 @@ it.each([true, false])(
     )
   },
 )
-
-it('keeps cancellation receipt recovery visible after the host card disappears, then masks the settled stale card', async () => {
-  const props = fixture(),
-    declaration = {
-      version: 'user-information-v1' as const,
-      id: crypto.randomUUID(),
-      kind: 'user_supplied_value' as const,
-      question: 'Which launch date?',
-      input: 'text' as const,
-      options: [],
-      state: { status: 'unanswered' as const },
-    },
-    card: import('@pact/contracts').RelaySchedulingDecision = {
-      version: 'relay-decision-v2',
-      sessionId: props.session.id,
-      decisionId: crypto.randomUUID(),
-      revision: 0,
-      handoffId: 'a'.repeat(64),
-      title: 'One detail before sending',
-      reason: 'You reserved this detail.',
-      consequence: 'Cancel returns to your draft.',
-      sources: [{ id: 'input', label: 'Current request' }],
-      request: {
-        category: 'necessary_information',
-        consumer: {
-          kind: 'prepared_input_clarification',
-          batchId: crypto.randomUUID(),
-          clientMessageId: crypto.randomUUID(),
-          requestFingerprint: 'b'.repeat(64),
-          sourceFingerprint: 'c'.repeat(64),
-          defaultAgentId: 'codex',
-        },
-        field: {
-          fieldId: declaration.id,
-          prompt: declaration.question,
-          input: { kind: 'text', maxLength: 1024 },
-        },
-      },
-    }
-  props.composer = 'Keep the current draft'
-  props.snapshot!.relaySchedulingDecision = card
-  const cancel = vi
-      .fn<NonNullable<typeof props.history.cancelPreparedInformation>>()
-      .mockResolvedValue(false),
-    check = vi
-      .fn<NonNullable<typeof props.history.checkInformationCancellation>>()
-      .mockResolvedValue(false)
-  props.history.cancelPreparedInformation = cancel
-  props.history.checkInformationCancellation = check
-  const mounted = render(<ConversationView {...props} />)
-  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
-  await waitFor(() => expect(cancel).toHaveBeenCalledExactlyOnceWith(card))
-  props.snapshot!.relaySchedulingDecision = null
-  props.history.informationCancellation = {
-    request: card,
-    status: 'receipt_unconfirmed',
-    error: 'Cancellation result not confirmed.',
-  }
-  mounted.rerender(<ConversationView {...props} />)
-  expect(screen.getByText('Cancellation pending', { exact: true })).toBeDefined()
-  expect(screen.queryByRole('button', { name: 'Send message' })).toBeNull()
-  expect(screen.queryByRole('textbox', { name: declaration.question })).toBeNull()
-  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Cancel requested' }).disabled).toBe(
-    true,
-  )
-  fireEvent.click(screen.getByRole('button', { name: 'Check status' }))
-  expect(check).toHaveBeenCalledTimes(1)
-  expect(cancel).toHaveBeenCalledTimes(1)
-  props.history.informationCancellation = undefined
-  props.history.cancelledInformationDecisionId = card.decisionId
-  props.snapshot!.relaySchedulingDecision = card
-  mounted.rerender(<ConversationView {...props} />)
-  expect(screen.getByRole('button', { name: 'Send message' })).toBeDefined()
-  expect(screen.getByRole('combobox', { name: 'Message' }).textContent).toBe(props.composer)
-  expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull()
-  expect(props.onSend).not.toHaveBeenCalled()
-})
 
 const sourcePlanFixture = (): CurrentPlanDocument => ({
   runId: crypto.randomUUID(),
@@ -2232,9 +2151,11 @@ it.each([
         })),
     })
     const { unmount } = render(<ConversationView {...props} />)
-    await waitFor(() => expect(host.textContent).toContain(`Codex · ${label}`))
+    const expectedStatus = label === 'Accepted' ? 'Approved' : label
+    await waitFor(() => expect(host.textContent).toContain(expectedStatus))
+    expect(host.textContent).not.toContain('Codex ·')
     expect(screen.getByRole('button', { name: 'Open plan' })).toBeDefined()
-    expect(screen.getByRole('button', { name: 'Review code · Codex' })).toBeDefined()
+    expect(screen.getByRole('button', { name: 'Review code · Chief Advisor' })).toBeDefined()
     unmount()
     host.remove()
   },
@@ -2246,14 +2167,16 @@ it('adapts the /review composer slash hint between new task and Open Mode in-tas
   const view = render(<ConversationView {...newTaskProps} />)
   expect(screen.queryByText(/reviews code\./)).toBeNull()
   view.rerender(
-    <ConversationView {...newTaskProps} composer="@claude /review Check cancellation" />,
+    <ConversationView {...newTaskProps} composer="/review @advisor Check cancellation" />,
   )
-  expect(await screen.findByText('Claude Code reviews code.')).toBeDefined()
+  expect(
+    await screen.findByText('Chief Advisor (@advisor) reviews code (read-only).'),
+  ).toBeDefined()
   cleanup()
 
   const { task, run } = collaborationFixture()
   task.openMode = true
-  task.kind = 'build'
+  task.kind = 'plan'
   task.stage = 'implement'
   task.lastCodeActor = 'claude'
   task.unreviewedCodeActor = 'claude'
@@ -2272,9 +2195,11 @@ it('adapts the /review composer slash hint between new task and Open Mode in-tas
   const openView = render(<ConversationView {...openProps} />)
   expect(await screen.findByText('Codex reviews code.')).toBeDefined()
   openView.rerender(
-    <ConversationView {...openProps} composer="@claude /review Audit the Open Mode fix" />,
+    <ConversationView {...openProps} composer="/review @advisor Audit the Open Mode fix" />,
   )
-  expect(await screen.findByText('Claude Code reviews code.')).toBeDefined()
+  expect(
+    await screen.findByText('Chief Advisor (@advisor) reviews code (read-only).'),
+  ).toBeDefined()
 })
 
 const sendMessage = () => fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
@@ -2554,9 +2479,8 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
       parentSessionId: parentId,
       sideChatOrigin: 'btw',
       settings: {
-        ...base.session.settings,
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'codex',
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [defaultBuiltInSessionAdvisorRole('codex')],
       },
     }
     base.snapshot!.messages = []
@@ -2618,14 +2542,12 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     const listbox = await screen.findByRole('listbox', { name: 'Message recipients' })
     const options = within(listbox).getAllByRole('option')
     expect(options.map((option) => option.textContent)).toEqual([
-      expect.stringContaining('@claude'),
-      expect.stringContaining('@codex'),
-      expect.stringContaining('@all'),
+      expect.stringContaining('@advisor'),
       expect.stringContaining('@Main'),
     ])
 
     // Choosing @Main switches Send button to "Send to main".
-    fireEvent.click(options[3]!)
+    fireEvent.click(options[1]!)
     const sendMainButton = await screen.findByRole<HTMLButtonElement>('button', {
       name: 'Send to main',
     })
@@ -2741,19 +2663,23 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     expect(screen.queryByRole('button', { name: /Project context/i })).toBeNull()
     expect(screen.queryByRole('button', { name: /Fork/i })).toBeNull()
 
-    // Pact commands (/plan, /build, /review, /btw) are never turned into chips and are rejected.
-    for (const command of ['/plan ', '/build ', '/review ', '/btw ']) {
+    // Pact commands (/plan, /review, /btw) are never turned into chips and are rejected.
+    for (const command of ['/plan ', '/review ', '/btw ']) {
       view.rerender(<ConversationView {...commonProps} composer={`${command}do work`} />)
       expect(document.querySelector('[data-pact-command]')).toBeNull()
       expect(
-        screen.getByText(
-          'Pact commands (/plan, /build, /review, /btw) can only be used in the main chat.',
-        ),
+        screen.getByText('Pact commands (/plan, /review, /btw) can only be used in the main chat.'),
       ).toBeTruthy()
       expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Send message' }).disabled).toBe(
         true,
       )
     }
+    view.rerender(<ConversationView {...commonProps} composer="/build do work" />)
+    expect(document.querySelector('[data-pact-command]')).toBeNull()
+    expect(screen.getByText(/\/build has been retired\./)).toBeTruthy()
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Send message' }).disabled).toBe(
+      true,
+    )
   })
 
   it('scopes main-chat @ mentions and footer controls to the active (claude, agy) pair and hands off /btw @agy', async () => {
@@ -2761,9 +2687,8 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     base.session = {
       ...base.session,
       settings: {
-        ...base.session.settings,
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'agy',
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [defaultBuiltInSessionAdvisorRole('agy')],
       },
     }
     base.snapshot!.messages = []
@@ -2797,8 +2722,9 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     }
 
     render(<MainPairHarness />)
+    // Module 1 exposes single Lead permission + speed group in composer footer (not secondary CLI).
     expect(screen.getByRole('group', { name: 'Claude Code settings' })).toBeTruthy()
-    expect(screen.getByRole('group', { name: 'Antigravity settings' })).toBeTruthy()
+    expect(screen.queryByRole('group', { name: 'Antigravity settings' })).toBeNull()
     expect(screen.queryByRole('group', { name: 'Codex settings' })).toBeNull()
 
     const editor = screen.getByRole('combobox', { name: 'Message' })
@@ -2815,23 +2741,21 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     const listbox = await screen.findByRole('listbox', { name: 'Message recipients' })
     const options = within(listbox).getAllByRole('option')
     expect(options.map((option) => option.textContent)).toEqual([
-      expect.stringContaining('@claude'),
-      expect.stringContaining('@agy'),
-      expect.stringContaining('@all'),
+      expect.stringContaining('@advisor'),
     ])
 
-    // Insert "/btw @agy quick question" and submit to verify side-chat draft handoff.
+    // Insert "/btw @advisor quick question" and submit to verify side-chat draft handoff.
     const replaceWithBtw = new InputEvent('beforeinput', {
       inputType: 'insertText',
-      data: 'agy',
+      data: 'advisor',
       bubbles: true,
       cancelable: true,
     })
     Object.defineProperty(replaceWithBtw, 'getTargetRanges', { value: () => [] })
     fireEvent(editor, replaceWithBtw)
-    fireEvent.click(within(listbox).getByRole('option', { name: /^Antigravity/u }))
+    fireEvent.click(within(listbox).getByRole('option', { name: /@advisor/u }))
 
-    // Prepend "/btw " before "@agy "
+    // Prepend "/btw " before "@advisor "
     editor.focus()
     const selection = window.getSelection()
     if (selection && editor.firstChild) {
@@ -2850,18 +2774,22 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     await waitFor(() => expect(onOpenBtwSideChat).toHaveBeenCalledTimes(1))
     expect(onOpenBtwSideChat).toHaveBeenCalledWith(
       expect.objectContaining({
-        text: '@agy ',
+        text: '@advisor ',
         mention: expect.objectContaining({
-          token: '@agy',
-          route: { type: 'agent', agentId: 'agy' },
+          token: '@advisor',
+          route: {
+            type: 'role',
+            roleSlug: 'advisor',
+            agentId: 'agy',
+          },
           start: 0,
-          end: 4,
+          end: 8,
         }),
       }),
     )
   })
 
-  it('renders /plan, /build, and /review explicit @mention command hints across all 6 ordered active pairs without throwing', () => {
+  it('renders /plan, /build, and /review role-first @advisor command hints across all 6 ordered active pairs without throwing', () => {
     const orderedPairs: ReadonlyArray<
       readonly ['claude' | 'codex' | 'agy', 'claude' | 'codex' | 'agy']
     > = [
@@ -2872,11 +2800,6 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
       ['codex', 'agy'],
       ['agy', 'codex'],
     ]
-    const labels: Record<'claude' | 'codex' | 'agy', string> = {
-      claude: 'Claude Code',
-      codex: 'Codex',
-      agy: 'Antigravity',
-    }
     const base = fixture()
     base.snapshot!.messages = []
     const view = render(<ConversationView {...base} />)
@@ -2886,42 +2809,62 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
         ...base.session,
         settings: {
           ...base.session.settings,
-          primaryAgentId: primary,
-          secondaryAgentId: secondary,
+          lead: {
+            ...base.session.settings.lead,
+            agentId: primary,
+          },
+          roles: [defaultBuiltInSessionAdvisorRole(secondary)],
         },
       }
-      for (const actor of [primary, secondary] as const) {
-        const other = actor === primary ? secondary : primary
-        view.rerender(
-          <ConversationView
-            {...base}
-            session={sessionForPair}
-            composer={`/plan @${actor} design parity`}
-          />,
-        )
-        expect(
-          screen.getByText(`${labels[actor]} drafts plan · ${labels[other]} reviews plan.`),
-        ).toBeTruthy()
+      view.rerender(
+        <ConversationView
+          {...base}
+          session={sessionForPair}
+          composer="/plan @advisor design parity"
+        />,
+      )
+      expect(
+        screen.getByText('Lead drafts plan · Chief Advisor (@advisor) reviews plan.'),
+      ).toBeTruthy()
 
-        view.rerender(
-          <ConversationView
-            {...base}
-            session={sessionForPair}
-            composer={`/build @${actor} ship parity`}
-          />,
-        )
-        expect(screen.getByText(`${labels[actor]} implements.`)).toBeTruthy()
+      view.rerender(
+        <ConversationView
+          {...base}
+          session={sessionForPair}
+          composer="/build @advisor ship parity"
+        />,
+      )
+      expect(screen.getByText(/\/build has been retired\./)).toBeTruthy()
 
-        view.rerender(
-          <ConversationView
-            {...base}
-            session={sessionForPair}
-            composer={`/review @${actor} audit parity`}
-          />,
-        )
-        expect(screen.getByText(`${labels[actor]} reviews code.`)).toBeTruthy()
-      }
+      view.rerender(
+        <ConversationView
+          {...base}
+          session={sessionForPair}
+          composer="/review @advisor audit parity"
+        />,
+      )
+      expect(screen.getByText('Chief Advisor (@advisor) reviews code (read-only).')).toBeTruthy()
     }
+
+    for (const retiredDraft of [
+      '@all compare options',
+      '@all',
+      '/btw @all compare options',
+    ] as const) {
+      view.rerender(<ConversationView {...base} composer={retiredDraft} />)
+      expect(screen.getByText(/@all has been retired\./u)).toBeTruthy()
+      expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Send message' }).disabled).toBe(
+        true,
+      )
+      expect(screen.getByRole('combobox', { name: 'Message' }).textContent).toContain(retiredDraft)
+    }
+    view.rerender(
+      <ConversationView {...base} composer="Check this message" composerRoute={{ type: 'all' }} />,
+    )
+    expect(screen.getByText(/@all has been retired\./u)).toBeTruthy()
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Send message' }).disabled).toBe(
+      true,
+    )
   })
 
   it('renders ContextReceipt from frozen run.handoffSourceAgents across pagination + 3rd-agent swap, and neutral count copy for legacy runs', () => {
@@ -2931,9 +2874,8 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     base.session = {
       ...base.session,
       settings: {
-        ...base.session.settings,
-        primaryAgentId: 'codex',
-        secondaryAgentId: 'agy',
+        lead: { agentId: 'codex', model: null, effort: null },
+        roles: [defaultBuiltInSessionAdvisorRole('agy')],
       },
     }
     const frozenUserId = crypto.randomUUID()
@@ -3038,12 +2980,12 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     ]
 
     render(<ConversationView {...base} />)
-    expect(screen.getByText('Shared 4 earlier messages from Claude Code and Codex')).toBeTruthy()
+    expect(screen.getByText('Included 4 earlier messages')).toBeTruthy()
     expect(screen.getByText('Included 3 earlier messages')).toBeTruthy()
-    expect(screen.queryByText('Shared 3 earlier messages from Antigravity')).toBeNull()
+    expect(screen.queryByText(/from Claude Code|from Codex|from Antigravity/u)).toBeNull()
   })
 
-  it('renders all frozen handoffSourceAgents in order without filtering run.agentId (including forked ancestor 3-agent lineage)', () => {
+  it('renders clean role-first ContextReceipt without vendor names for forked multi-agent lineage', () => {
     const base = fixture()
     const createdAt = base.session.createdAt
     const userId = crypto.randomUUID()
@@ -3054,7 +2996,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
         id: userId,
         sessionId: base.session.id,
         role: 'user',
-        content: '@agy Continue forked child session',
+        content: 'Continue forked child session',
         contentRevision: 0,
         state: 'complete',
         sequence: 1,
@@ -3100,9 +3042,8 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     ]
 
     render(<ConversationView {...base} />)
-    expect(
-      screen.getByText('Shared 5 earlier messages from Antigravity, Claude Code, and Codex'),
-    ).toBeTruthy()
+    expect(screen.getByText('Included 5 earlier messages')).toBeTruthy()
+    expect(screen.queryByText(/from Antigravity/u)).toBeNull()
   })
 
   it('gates Side Chat ordinary Send and @Main sync independently in both directions via button and Enter key', async () => {
@@ -3112,9 +3053,8 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
       parentSessionId: crypto.randomUUID(),
       sideChatOrigin: 'btw',
       settings: {
-        ...base.session.settings,
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'agy',
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [defaultBuiltInSessionAdvisorRole('agy')],
       },
     }
     base.snapshot!.messages = []
@@ -3198,7 +3138,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
         mainTargetAgentId="codex"
         onSend={onSend}
         onSyncToMain={onSyncToMain}
-        composer="@agy Ask ready Antigravity in side chat"
+        composer="@advisor Ask ready Chief Advisor in side chat"
       />,
     )
     const enabledNormalBtn = screen.getByRole<HTMLButtonElement>('button', {
@@ -3554,7 +3494,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     view.rerender(
       <ConversationView
         {...base}
-        composer="@codex"
+        composer="Tighten cancellation boundary"
         onComposerChange={onComposerChange}
         planPanelExpanded
       />,
@@ -3566,14 +3506,14 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     view.rerender(
       <ConversationView
         {...base}
-        composer="@codex"
+        composer="Tighten cancellation boundary"
         onComposerChange={onComposerChange}
         planPanelExpanded={false}
       />,
     )
     expect(screen.getByText('Update plan · f1 · Codex')).toBeTruthy()
 
-    // Submitting with pure "@codex" dispatches targeted fix with NO redundant note AND clears Composer text (A2).
+    // Submitting with a user note dispatches targeted fix with that note AND clears Composer text (A2).
     fireEvent.click(screen.getByRole('button', { name: 'Update plan (1) with Codex' }))
     await waitFor(() => expect(actOnCollaboration).toHaveBeenCalledTimes(1))
     expect(actOnCollaboration).toHaveBeenCalledWith(
@@ -3586,7 +3526,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
       }),
     )
     const callArg = actOnCollaboration.mock.calls[0]![0]
-    expect(callArg.note).toBeUndefined()
+    expect(callArg.note).toBe('Tighten cancellation boundary')
     expect(onComposerChange).toHaveBeenCalledWith('')
   })
 
@@ -3710,7 +3650,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     })
 
     render(<ConversationView {...base} />)
-    const fixButton = await screen.findByRole('button', { name: 'Fix issues · Codex' })
+    const fixButton = await screen.findByRole('button', { name: 'Fix issues' })
     fireEvent.click(fixButton)
 
     await waitFor(() => expect(actOnCollaboration).toHaveBeenCalledTimes(1))
@@ -3897,7 +3837,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
       await waitFor(() => {
         expect(within(host).getByRole('heading', { name: 'Plan v2' })).toBeDefined()
       })
-      expect(host.textContent).toContain('Accepted')
+      expect(host.textContent).toContain('Approved')
       expect(host.textContent).not.toContain('Earlier version')
       expect(host.textContent).not.toContain('Original version')
       expect(onOpenPlan).toHaveBeenCalled()
@@ -4285,5 +4225,261 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     })
     expect(result.current.planSourceKey).toBeUndefined()
     expect(hookOpenPlan).not.toHaveBeenCalled()
+  })
+
+  it('renders automatic workflowHandoff prompts as a left-anchored divider row and falls back to a user bubble when attachments exist', async () => {
+    const base = fixture()
+    const sessionId = base.session.id
+    const createdAt = base.session.createdAt
+    const handoffId = crypto.randomUUID()
+    const attachedHandoffId = crypto.randomUUID()
+    const handoffRunId = crypto.randomUUID()
+    const handoffReplyId = crypto.randomUUID()
+    const writeText = vi.fn<(content: string) => Promise<void>>().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+
+    base.snapshot!.messages = [
+      {
+        id: handoffId,
+        sessionId,
+        role: 'user',
+        content: 'Review Plan v1.',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 1,
+        workflowHandoff: { fromAgentId: 'codex', fromLabel: 'Lead' },
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: handoffReplyId,
+        sessionId,
+        role: 'assistant',
+        agentId: 'claude',
+        runId: handoffRunId,
+        content: 'Reviewing Plan v1 now.',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 2,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: attachedHandoffId,
+        sessionId,
+        role: 'user',
+        content: 'Update Plan v1 based on the review.',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 3,
+        workflowHandoff: { fromAgentId: 'claude', fromLabel: 'Chief Advisor' },
+        images: [
+          {
+            id: crypto.randomUUID(),
+            name: 'diagram.png',
+            mediaType: 'image/png',
+            bytes: 1024,
+            width: 320,
+            height: 180,
+            sha256: 'a'.repeat(64),
+          },
+        ],
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+    base.snapshot!.runs = [
+      {
+        id: handoffRunId,
+        sessionId,
+        userMessageId: handoffId,
+        responseMessageId: handoffReplyId,
+        agentId: 'claude',
+        status: 'completed',
+        dispatchPhase: 'ended',
+        nativeOutcome: 'completed',
+        nativeEffectsState: 'settled',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+
+    const { container } = render(<ConversationView {...base} />)
+    const handoffRows = container.querySelectorAll<HTMLElement>('[data-pact-workflow-handoff]')
+    expect(handoffRows).toHaveLength(1)
+    const row = handoffRows[0]!
+    expect(row.getAttribute('data-pact-workflow-handoff')).toBe('codex')
+    expect(row.textContent).toContain('Review Plan v1')
+    expect(row.textContent).not.toContain('Review Plan v1.')
+    expect(row.textContent).toContain('from Lead')
+
+    // Copy button on the handoff row copies the exact raw message content (including trailing period).
+    const copyButton = within(row).getByRole('button', {
+      name: 'Copy handoff message',
+    })
+    fireEvent.click(copyButton)
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('Review Plan v1.'))
+
+    // Attached handoff message falls back to an ordinary user bubble rather than a handoff divider row.
+    expect(screen.getByText('Update Plan v1 based on the review.')).toBeTruthy()
+  })
+
+  it('docks live workflow actions in CollaborationActionBar above Composer, keeps transcript provenance clean, and yields to DelegationProposalBar or expanded Plan panel', async () => {
+    const base = fixture()
+    const sessionId = base.session.id
+    const createdAt = base.session.createdAt
+    const userMessageId = crypto.randomUUID()
+    const replyMessageId = crypto.randomUUID()
+    const planRunId = crypto.randomUUID()
+    const taskId = crypto.randomUUID()
+    const planDoc = { id: crypto.randomUUID(), sha256: 'd'.repeat(64), bytes: 64, chars: 64 }
+    const task = collaborationTaskSchema.parse({
+      protocol: 'native-workflow-v1',
+      id: taskId,
+      sessionId,
+      kind: 'plan',
+      revision: 4,
+      owner: 'codex',
+      reviewer: 'claude',
+      task: 'Multi-language design',
+      taskMessageId: userMessageId,
+      stage: 'plan',
+      actor: 'codex',
+      status: 'waiting',
+      automation: 'paused',
+      pauseReason: 'limit',
+      notice: 'The Session discussion limit has been reached.',
+      runId: planRunId,
+      inputSequence: 1,
+      handledInputSequence: 1,
+      planInputSequence: 1,
+      planVersion: 4,
+      discussionRounds: DEFAULT_COLLABORATION_LIMITS.maxDiscussionRounds,
+      reviewCycles: 0,
+      repairAttempts: 0,
+      planReference: {
+        version: 4,
+        author: 'codex',
+        sourceRunId: planRunId,
+        sourceMessageId: replyMessageId,
+        document: planDoc,
+      },
+    })
+    base.snapshot!.collaborationTask = task
+    base.snapshot!.messages = [
+      {
+        id: userMessageId,
+        sessionId,
+        role: 'user',
+        content: '/plan Multi-language design',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 1,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: replyMessageId,
+        sessionId,
+        role: 'assistant',
+        agentId: 'codex',
+        runId: planRunId,
+        replyToMessageId: userMessageId,
+        content: 'Updated Plan v4.',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 2,
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+    const planRun: AgentRun = {
+      id: planRunId,
+      sessionId,
+      userMessageId,
+      responseMessageId: replyMessageId,
+      agentId: 'codex',
+      status: 'completed',
+      dispatchPhase: 'ended',
+      nativeOutcome: 'completed',
+      nativeEffectsState: 'settled',
+      attemptCount: 1,
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      collaboration: { taskId, kind: 'plan', stage: 'plan', planVersion: 4 },
+      createdAt,
+      updatedAt: createdAt,
+    }
+    base.snapshot!.runs = [planRun]
+    base.history.window!.latestRun = planRun
+
+    vi.stubGlobal('pact', {
+      ...composerBridgeFixture(),
+      getConversation: vi.fn<DesktopBridge['getConversation']>().mockResolvedValue({
+        ok: true,
+        value: reportPage(task, {
+          availableActions: ['continue_plan_review'],
+          planSource: { runId: planRunId, messageId: replyMessageId },
+        }),
+      }),
+    })
+
+    const view = render(<ConversationView {...base} />)
+    const dockBar = await view.findByRole('region', { name: 'Workflow next step' })
+    expect(dockBar.getAttribute('data-pact-workflow-action-bar')).toBe('continue_plan_review')
+    expect(within(dockBar).getByRole('button', { name: 'Continue review' })).toBeTruthy()
+
+    // Message provenance keeps Plan v4 + Open plan, with zero live workflow action buttons.
+    const transcriptResult = await view.findByRole('region', {
+      name: 'Pact collaboration result',
+    })
+    expect(within(transcriptResult).getByRole('button', { name: 'Open plan' })).toBeTruthy()
+    expect(within(transcriptResult).queryByRole('button', { name: 'Continue review' })).toBeNull()
+    expect(within(transcriptResult).queryByLabelText('Pact Proposal')).toBeNull()
+
+    // Expanding the Plan panel hides the docked workflow action bar cleanly.
+    view.rerender(<ConversationView {...base} planPanelExpanded />)
+    expect(view.queryByRole('region', { name: 'Workflow next step' })).toBeNull()
+
+    // When a DelegationProposalBar is active, CollaborationActionBar yields so only one bar docks above Composer.
+    view.rerender(
+      <ConversationView
+        {...base}
+        planPanelExpanded={false}
+        onRespondRoleDelegation={vi.fn<() => Promise<boolean>>().mockResolvedValue(true)}
+        snapshot={{
+          ...base.snapshot!,
+          delegations: [
+            {
+              id: crypto.randomUUID(),
+              sessionId,
+              rootUserMessageId: userMessageId,
+              parentRunId: planRunId,
+              turnSequenceOrdinal: 1,
+              targetRoleId: 'role-reviewer',
+              targetRoleSlug: 'reviewer',
+              targetRoleDisplayName: 'Reviewer',
+              targetRoleRevision: 1,
+              targetAgentId: 'claude',
+              capability: 'read_only',
+              turnWriteAccess: 'read_only',
+              goal: 'Check edge cases',
+              doneCriteria: 'Return verified summary.',
+              status: 'awaiting_approval',
+              approvalKind: 'read_only_ask',
+              createdAt,
+              updatedAt: createdAt,
+            },
+          ],
+        }}
+      />,
+    )
+    expect(view.getByRole('region', { name: 'Role delegation approval' })).toBeTruthy()
+    expect(view.queryByRole('region', { name: 'Workflow next step' })).toBeNull()
   })
 })

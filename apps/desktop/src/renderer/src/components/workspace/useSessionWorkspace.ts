@@ -162,6 +162,7 @@ export interface SessionWorkspaceFlow {
   saveSettings(
     sessionId: string,
     settings: DefaultSessionSettings,
+    expectedRevision?: number,
   ): Promise<SessionSettingsEditorState | undefined>
 }
 
@@ -960,31 +961,71 @@ export function useSessionWorkspace(
   const saveSettings = async (
     sessionId: string,
     settings: DefaultSessionSettings,
+    expectedRevision?: number,
   ): Promise<SessionSettingsEditorState | undefined> => {
     if (settingsMutationPending.current) return undefined
     settingsMutationPending.current = true
     setSavingSettings(true)
     setActionError(undefined)
     try {
-      // Session projections also carry permissions; only this operation's model/workflow fields cross its contract.
-      const {
-        primaryAgentId,
-        secondaryAgentId,
-        agents,
-        maxDiscussionRounds,
-        maxReviewCycles,
-        maxRepairAttempts,
-      } = settings
+      const cachedEditor = queryClient.getQueryData<SessionSettingsEditorState>(
+        sessionWorkspaceQueryKeys.settings(sessionId),
+      )
+      const resolvedExpectedRevision =
+        expectedRevision ??
+        (cachedEditor?.session.id === sessionId ? cachedEditor.session.settingsRevision : undefined)
+      // Session projections also carry permissions; only Lead model/effort/speed and active roles cross this contract.
       const saved = unwrapRpcResult(
         await window.pact.saveSessionSettings({
           sessionId,
+          ...(resolvedExpectedRevision !== undefined
+            ? { expectedRevision: resolvedExpectedRevision }
+            : {}),
           settings: {
-            primaryAgentId,
-            secondaryAgentId,
-            agents,
-            maxDiscussionRounds,
-            maxReviewCycles,
-            maxRepairAttempts,
+            lead: {
+              agentId: settings.lead.agentId,
+              model: settings.lead.model,
+              effort: settings.lead.effort,
+            },
+            roles: settings.roles
+              .filter((role) => !('retiredAt' in role && role.retiredAt))
+              .map((role) => {
+                const base = {
+                  id: role.id,
+                  slug: role.slug,
+                  isBuiltin: role.isBuiltin,
+                  displayName: role.displayName,
+                  specialty: role.specialty,
+                  capability: role.capability,
+                  agentId: role.agentId,
+                  model: role.model,
+                  effort: role.effort,
+                  instructions: role.instructions,
+                  position: role.position,
+                }
+                const next: {
+                  id: string
+                  slug: string
+                  isBuiltin: boolean
+                  displayName: string
+                  specialty: string
+                  capability: typeof role.capability
+                  writeScope?: typeof role.writeScope
+                  agentId: typeof role.agentId
+                  model: string | null
+                  effort: typeof role.effort
+                  speed?: typeof role.speed
+                  instructions: string
+                  position: number
+                  definitionRevision?: number
+                } = base
+                if (role.writeScope !== undefined) next.writeScope = role.writeScope
+                if (role.speed !== undefined) next.speed = role.speed
+                if ('definitionRevision' in role && typeof role.definitionRevision === 'number') {
+                  next.definitionRevision = role.definitionRevision
+                }
+                return next
+              }),
           },
         }),
       )

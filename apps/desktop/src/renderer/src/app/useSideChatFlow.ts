@@ -18,7 +18,6 @@ import type { AppToastTone } from '../components/workspace/AppToast'
 import type { SessionWorkspaceFlow } from '../components/workspace/useSessionWorkspace'
 
 import { useConversation } from '../components/conversation/useConversation'
-import { initialSessionSettings } from '../components/settings/session/SessionSettingsFields'
 import { useSideChats } from '../components/workspace/useSideChats'
 import { unwrapRpcResult } from '../query-client'
 
@@ -279,7 +278,7 @@ export function useSideChatFlow({
       ? undefined
       : (mainCollaborationQuery.data ?? undefined)
   const mainTargetAgentId = selectedMainSession
-    ? resolveMainChatSyncTarget(selectedMainSession.settings.primaryAgentId, activeParentTask)
+    ? resolveMainChatSyncTarget(selectedMainSession.settings.lead.agentId, activeParentTask)
     : undefined
 
   const updateSideChatFromSession = sideChats.updateSideChatFromSession
@@ -903,7 +902,7 @@ export function useSideChatFlow({
             : 'idle',
       },
       hasUnread: false,
-      settings: initialSessionSettings,
+      settings: selectedMainSession.settings,
       settingsRevision: 1,
       createdAt: summary?.createdAt ?? selectedMainSession.createdAt,
       updatedAt: summary?.updatedAt ?? selectedMainSession.updatedAt,

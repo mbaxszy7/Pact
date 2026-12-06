@@ -1,6 +1,5 @@
-// @vitest-environment jsdom
-
 import type { ComponentProps } from 'react'
+// @vitest-environment jsdom
 
 import { QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
@@ -15,7 +14,7 @@ import type {
   UpdateState,
 } from '@pact/contracts'
 
-import { OPENAI_DECISION_MODEL } from '@pact/contracts'
+import { defaultBuiltInSessionAdvisorRole } from '@pact/contracts'
 
 import type { WorkspaceView } from './components/workspace/WorkspaceView'
 
@@ -93,16 +92,8 @@ function setup(options?: { updateAvailable?: boolean }) {
     activity: { state: 'idle' },
     hasUnread: false,
     settings: {
-      primaryAgentId: 'codex',
-      secondaryAgentId: 'claude',
-      agents: {
-        claude: { model: null, effort: null },
-        codex: { model: null, effort: null },
-        agy: { model: null, effort: null },
-      },
-      maxDiscussionRounds: 3,
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: 'codex', model: null, effort: null },
+      roles: [defaultBuiltInSessionAdvisorRole('claude')],
     },
     settingsRevision: 1,
     createdAt: timestamp,
@@ -148,25 +139,6 @@ function setup(options?: { updateAvailable?: boolean }) {
   }))
 
   const bridge = {
-    onSchedulingChanged: vi.fn<DesktopBridge['onSchedulingChanged']>(() => () => undefined),
-    getSchedulingState: vi.fn<DesktopBridge['getSchedulingState']>(async (input) => ({
-      ok: true,
-      value: {
-        settings: {
-          enabled: false,
-          provider: 'openai',
-          model: OPENAI_DECISION_MODEL,
-          credential: { configured: false, revision: 0 },
-          showIndicator: true,
-          revision: 0,
-          updatedAt: timestamp,
-        },
-        configurationGeneration: 0,
-        connection: { status: 'unconfirmed', checkedAt: null, expiresAt: null },
-        context: input?.sessionId ? { sessionId: input.sessionId, eligibility: 'disabled' } : null,
-        activity: { decision: { status: 'idle' }, check: { status: 'idle' } },
-      },
-    })),
     getUpdateState: vi.fn<DesktopBridge['getUpdateState']>(async () => ({
       ok: true,
       value: updateState,

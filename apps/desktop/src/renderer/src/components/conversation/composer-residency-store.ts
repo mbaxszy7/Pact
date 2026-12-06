@@ -55,8 +55,6 @@ export interface PinnedSubmittedDraft {
 
 function isEmptySessionOperationState(state: SessionOperationState): boolean {
   return (
-    !state.informationCancellation &&
-    !state.cancelledInformationDecisionId &&
     !state.choosingImages &&
     !state.sendingOperationId &&
     !state.stoppingOperationId &&
@@ -69,8 +67,6 @@ function isEmptySessionOperationState(state: SessionOperationState): boolean {
 function isDismissibleSessionOperationErrorOnly(state: SessionOperationState): boolean {
   return (
     Boolean(state.error) &&
-    !state.informationCancellation &&
-    !state.cancelledInformationDecisionId &&
     !state.choosingImages &&
     !state.sendingOperationId &&
     !state.stoppingOperationId &&
@@ -1100,26 +1096,6 @@ export class ComposerResidencyStore {
     if (this.disposed) return
     const nextOp = update(this.operationsBySession[ownerSessionId] ?? {})
     this.commitSessionOperations(ownerSessionId, nextOp)
-  }
-
-  clearOtherCancelledInformation(exceptSessionId: string): void {
-    let changed = false
-    const states = { ...this.operationsBySession }
-    for (const [id, state] of Object.entries(states)) {
-      if (id !== exceptSessionId && state.cancelledInformationDecisionId) {
-        const nextOp: SessionOperationState = {
-          ...state,
-          cancelledInformationDecisionId: undefined,
-        }
-        if (isEmptySessionOperationState(nextOp)) {
-          delete states[id]
-        } else {
-          states[id] = nextOp
-        }
-        changed = true
-      }
-    }
-    if (changed) this.operationsBySession = states
   }
 
   settleSubmission(ownerSessionId: string, clientMessageId: string): void {

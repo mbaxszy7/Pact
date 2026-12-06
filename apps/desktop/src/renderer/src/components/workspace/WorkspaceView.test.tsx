@@ -15,7 +15,7 @@ import type {
   SessionPageInput,
 } from '@pact/contracts'
 
-import { SESSION_CATALOG_PAGE_ITEMS } from '@pact/contracts'
+import { SESSION_CATALOG_PAGE_ITEMS, defaultBuiltInSessionAdvisorRole } from '@pact/contracts'
 
 import type { DecisionAnswerDraft } from '../conversation/useConversation'
 import type { SessionWorkspaceFlow } from './useSessionWorkspace'
@@ -140,16 +140,8 @@ function fixture(): Props {
         activity: { state: 'idle' },
         hasUnread: false,
         settings: {
-          primaryAgentId: 'codex',
-          secondaryAgentId: 'claude',
-          agents: {
-            claude: { model: null, effort: null },
-            codex: { model: null, effort: null },
-            agy: { model: null, effort: null },
-          },
-          maxDiscussionRounds: 3,
-          maxReviewCycles: 3,
-          maxRepairAttempts: 3,
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInSessionAdvisorRole('claude')],
         },
         settingsRevision: 1,
         createdAt: timestamp,
@@ -234,8 +226,6 @@ function fixture(): Props {
     onStopRun: succeeds,
     onRebuildNativeContext: succeeds,
     onCheckNativeContext: succeeds,
-    onAcceptPeerProposal: succeeds,
-    onDismissPeerProposal: succeeds,
     onUndoWorkspaceChanges: succeeds,
     onRespondNativeInput: succeeds,
     onNativeInputDraftChange: noop,
@@ -273,12 +263,7 @@ it('hides pending input on every settings page and preserves both drafts when re
   const messagePane = message.closest<HTMLElement>('.input-replacement-pane')!
   fireEvent.change(reply, { target: { value: 'Unsent reply' } })
   expect(isPainted(replyPane)).toBe(true)
-  for (const settingsPage of [
-    'decision-scheduling',
-    'appearance',
-    'session-defaults',
-    'updates',
-  ] as const) {
+  for (const settingsPage of ['appearance', 'session-defaults', 'updates'] as const) {
     view.rerender(
       <WorkspaceFixture
         {...props}
@@ -438,16 +423,8 @@ it('rebases loadPage after CONFLICT on explicit older page to load five unseen s
     createdAt: '2026-10-23T00:00:00.000Z',
   }
   const baseSettings: CollaborationSession['settings'] = {
-    primaryAgentId: 'codex',
-    secondaryAgentId: 'claude',
-    agents: {
-      claude: { model: null, effort: null },
-      codex: { model: null, effort: null },
-      agy: { model: null, effort: null },
-    },
-    maxDiscussionRounds: 6,
-    maxReviewCycles: 3,
-    maxRepairAttempts: 3,
+    lead: { agentId: 'codex', model: null, effort: null },
+    roles: [defaultBuiltInSessionAdvisorRole('claude')],
   }
   const makeSession = (index: number): CollaborationSession => {
     const createdAt = new Date(Date.parse('2026-10-23T00:00:00.000Z') + index).toISOString()

@@ -29,7 +29,6 @@ import type {
   SessionCreateWorktreeInput,
   ProjectNameChange,
   RpcResult,
-  SchedulingState,
   WorkspaceSearchHit,
 } from '@pact/contracts'
 
@@ -50,7 +49,6 @@ import type {
   ConversationHistoryControls,
   ConversationFlow,
 } from '../conversation/useConversation'
-import type { RelayDecisionPresentation } from '../scheduling/RelayDecisionCard'
 import type { NavigationIntent } from './ProjectNavigation'
 import type { SessionWorkspaceFlow } from './useSessionWorkspace'
 
@@ -134,8 +132,6 @@ interface WorkspaceViewProps {
   sessionError?: string | undefined
   updateAvailable?: boolean
   settingsPage: SettingsPage
-  schedulingState?: SchedulingState | undefined
-  relayDecision?: RelayDecisionPresentation | undefined
   settingsView?: ReactNode
   runtimeNotice?: ReactNode
   archiveNotice?: ReactNode
@@ -267,8 +263,6 @@ interface WorkspaceViewProps {
   onStopRun: ConversationFlow['stop']
   onRebuildNativeContext: ConversationFlow['rebuildNativeContext']
   onCheckNativeContext: ConversationFlow['checkNativeContext']
-  onAcceptPeerProposal: (proposalId: string) => Promise<boolean>
-  onDismissPeerProposal: (proposalId: string) => Promise<boolean>
   onUndoWorkspaceChanges: (changeSetId: string) => Promise<boolean>
   onUndoWorkspaceFile?: ((changeSetId: string, path: string) => Promise<boolean>) | undefined
   activeWorkspaceDiff?: ActiveWorkspaceDiffTarget | undefined
@@ -281,6 +275,18 @@ interface WorkspaceViewProps {
     permissionId: string,
     decision: import('@pact/contracts').NativePermissionDecision,
   ) => Promise<boolean>
+  onRespondRoleDelegation?:
+    | ((
+        delegationId: string,
+        decision: import('@pact/contracts').RoleDelegationDecision,
+        expectedApprovalKind?: import('@pact/contracts').RoleDelegationApprovalKind,
+      ) => Promise<boolean>)
+    | undefined
+  onRevokeDelegationPolicy?:
+    | ((
+        input: Omit<import('@pact/contracts').RevokeDelegationPolicyInput, 'sessionId'>,
+      ) => Promise<boolean>)
+    | undefined
   onOpenWorkspaceChanges: (
     changeSetId: string,
     path: string,
@@ -1094,6 +1100,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
         onClose={closeInspector}
         onRetry={() => props.onRetrySessionSettings(selectedSession.id)}
         onSave={(settings) => props.onSaveSessionSettings(selectedSession.id, settings)}
+        onRevokeDelegationPolicy={props.onRevokeDelegationPolicy}
       />
     ) : undefined
 
@@ -1703,9 +1710,6 @@ function WorkspaceContent({
               onSaveSessionSpeed={props.onSaveSessionSpeed}
               sessionSettingsSaving={props.savingSessionSettings}
               session={selectedSession}
-              schedulingState={props.schedulingState}
-              relayDecision={props.relayDecision}
-              onOpenRelaySettings={() => props.onOpenSettings('decision-scheduling')}
               onOpenSessionSettings={() => props.onOpenSessionSettings(selectedSession.id)}
               visible={props.conversationVisible && !terminalMaximized}
               snapshot={props.conversation}
@@ -1743,8 +1747,6 @@ function WorkspaceContent({
               onStop={props.onStopRun}
               onRebuildNativeContext={props.onRebuildNativeContext}
               onCheckNativeContext={props.onCheckNativeContext}
-              onAcceptPeerProposal={props.onAcceptPeerProposal}
-              onDismissPeerProposal={props.onDismissPeerProposal}
               onUndoWorkspaceChanges={onUndoWorkspaceChanges}
               onUndoWorkspaceFile={onUndoWorkspaceFile}
               onRequestRestoreCheckpoint={onRequestRestoreCheckpoint}
@@ -1759,6 +1761,7 @@ function WorkspaceContent({
               }
               onRespondNativePermission={props.onRespondNativePermission}
               onRespondNativeInput={props.onRespondNativeInput}
+              onRespondRoleDelegation={props.onRespondRoleDelegation}
               nativeInputDrafts={props.nativeInputDrafts}
               onNativeInputDraftChange={props.onNativeInputDraftChange}
               onOpenWorkspaceChanges={props.onOpenWorkspaceChanges}
