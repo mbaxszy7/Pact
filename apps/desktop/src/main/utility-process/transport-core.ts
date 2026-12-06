@@ -164,7 +164,6 @@ export class UtilityTransportCore {
     (event: SessionNotificationEvent) => void
   >()
   private readonly nativePresenceListeners = new Set<(version: NativePresenceVersion) => void>()
-  private readonly schedulingListeners = new Set<() => void>()
   private readonly nativeQuitRecentListeners = new Set<
     (version: NativePresenceVersion, sessions: NativeSessionRow[]) => void
   >()
@@ -640,15 +639,6 @@ export class UtilityTransportCore {
       : healthResult
   }
 
-  subscribeSchedulingChanges(listener: () => void): () => void {
-    if (this.schedulingListeners.size >= 1)
-      throw new Error('Scheduling already has its Main subscriber.')
-    this.schedulingListeners.add(listener)
-    return () => {
-      this.schedulingListeners.delete(listener)
-    }
-  }
-
   subscribeNativePresence(listener: (version: NativePresenceVersion) => void): () => void {
     this.nativePresenceListeners.add(listener)
     return () => this.nativePresenceListeners.delete(listener)
@@ -782,8 +772,6 @@ export class UtilityTransportCore {
     if (this.shutdownTask) return this.shutdownTask
     const deadline = performance.now() + SHUTDOWN_TIMEOUT_MS
     const flushDeadlineAt = Date.now() + SHUTDOWN_TIMEOUT_MS - 1_000
-    this.reverseChannels.disposeRelayCrypto()
-    const cryptoJoined = this.reverseChannels.relayCryptoSettlement(deadline)
     this.shutdownActive = true
     this.shutdownTask = this.request(
       { type: 'runtime.shutdown.request', flushDeadlineAt },
@@ -812,14 +800,6 @@ export class UtilityTransportCore {
                     error: { code: 'INTERNAL', message: 'Unexpected shutdown acknowledgement.' },
                   }
           this.disposeForTarget(target)
-          if (!(await cryptoJoined))
-            return {
-              ok: false,
-              error: {
-                code: 'UNCERTAIN',
-                message: 'Couldn’t confirm that background tasks exited cleanly.',
-              },
-            }
           if (!(await this.reverseChannels.directorySettlement(deadline)))
             return {
               ok: false,
@@ -869,7 +849,6 @@ export class UtilityTransportCore {
     this.conversationListeners.clear()
     this.sessionNotificationListeners.clear()
     this.nativePresenceListeners.clear()
-    this.schedulingListeners.clear()
     this.nativeQuitRecentListeners.clear()
     this.terminalOutputListeners.clear()
     this.terminalStateListeners.clear()
@@ -1084,9 +1063,6 @@ export class UtilityTransportCore {
       }
       if (event.data.type === 'native-presence.changed.event') {
         for (const listener of this.nativePresenceListeners) listener(event.data.version)
-      }
-      if (event.data.type === 'scheduling.changed.event') {
-        for (const listener of this.schedulingListeners) listener()
       }
       if (event.data.type === 'conversation.patch.event') {
         for (const listener of this.conversationListeners)

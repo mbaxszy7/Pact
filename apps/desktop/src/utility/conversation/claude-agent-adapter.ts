@@ -23,7 +23,6 @@ import type {
   NativeContextRebuildChunk,
   NativeProbeResult,
   NormalizedAgentEvent,
-  RuntimeAgentId,
   SkillBinding,
 } from '@pact/contracts'
 
@@ -62,7 +61,6 @@ export class ClaudeAgentAdapter implements AgentAdapter {
     executablePath: string,
     dependencies: ClaudeAgentDependencies = defaultClaudeAgentDependencies,
     ipcTraffic?: LogicalIpcWorkerTraffic,
-    resolvePeerTarget?: (sessionId: string) => RuntimeAgentId | undefined,
   ) {
     const evidenceCacheWork = new NativeWorkingMemory().reserve(0)
     const nativeEvidence = new Map<string, NativeProbeResult>()
@@ -72,7 +70,6 @@ export class ClaudeAgentAdapter implements AgentAdapter {
     const backgroundDrains = new Set<Promise<void>>()
     const backgroundRuns = new Map<string, ClaudeBackgroundRunOwner>()
     const forkInitializing = new Set<string>()
-    const peerServerName = `pact_peer_${randomUUID().replaceAll('-', '')}`
 
     let disposed = false
     const nativeCheck = new NativeCheckOperation(() => !disposed)
@@ -84,8 +81,6 @@ export class ClaudeAgentAdapter implements AgentAdapter {
       id: 'claude',
       executablePath,
       dependencies,
-      resolvePeerTarget,
-      peerServerName,
       evidenceCacheWork,
       nativeEvidence,
       nativeRebuildReceipts,

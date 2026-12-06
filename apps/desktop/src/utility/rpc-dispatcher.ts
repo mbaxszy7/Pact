@@ -4,7 +4,6 @@ import { utilityResponseSchema, type UtilityRequest, type UtilityResponse } from
 
 import type { AppUpdates } from './app-updates/app-updates'
 import type { Conversation } from './conversation/conversation'
-import type { UtilityRelayCredentialClient } from './conversation/relay-credential-client'
 import type { DefaultSessionSettings } from './default-session-settings/default-session-settings'
 import type { ProjectCatalog } from './project-catalog/project-catalog'
 import type { ProjectFileReader } from './project-file/project-file-reader'
@@ -29,7 +28,6 @@ export type DispatchedUtilityRequest = Exclude<
 export interface UtilityRpcDispatcherContext {
   readonly openedDatabase: PactDatabase
   readonly conversation: Conversation
-  readonly relayCredentialClient: UtilityRelayCredentialClient
   readonly appUpdates: AppUpdates
   readonly runtimePreparation: RuntimePreparation
   readonly defaultSessionSettings: DefaultSessionSettings
@@ -201,7 +199,6 @@ export function dispatchUtilityRpcRequest(
   const {
     openedDatabase,
     conversation,
-    relayCredentialClient,
     appUpdates,
     runtimePreparation,
     defaultSessionSettings,
@@ -216,56 +213,6 @@ export function dispatchUtilityRpcRequest(
   } = ctx
 
   switch (request.type) {
-    // ── Scheduling & Relay Credentials ────────────────────────────────────
-    case 'scheduling.state.get.request':
-      replyTrackedSync('scheduling.state.response', request.requestId, () =>
-        conversation.getSchedulingState(request.input),
-      )
-      return
-    case 'scheduling.settings.get.request':
-      replyTrackedSync('scheduling.settings.response', request.requestId, () =>
-        conversation.getSchedulingSettings(),
-      )
-      return
-    case 'scheduling.settings.save.request':
-      replyAsync('scheduling.settings.response', request.requestId, () =>
-        conversation.saveSchedulingSettings(request.input),
-      )
-      return
-    case 'scheduling.activity.read.request':
-      replySync('scheduling.activity.response', request.requestId, () =>
-        conversation.readSchedulingActivity(request.input),
-      )
-      return
-    case 'relay.credential.write.request':
-      replyAsync('relay.credential.write.response', request.requestId, () =>
-        conversation.writeRelayCredential(request.input),
-      )
-      return
-    case 'relay.credential.receipt.read.request':
-      replySync('relay.credential.receipt.read.response', request.requestId, () =>
-        relayCredentialClient.readReceipt(
-          openedDatabase.conversationRepository,
-          request.input.nonce,
-        ),
-      )
-      return
-    case 'relay.credential.read.request':
-      replySync('relay.credential.read.response', request.requestId, () =>
-        relayCredentialClient.readStored(openedDatabase.conversationRepository, request.input),
-      )
-      return
-    case 'relay.decision.answer.request':
-      replyAsync('relay.decision.receipt.response', request.requestId, () =>
-        conversation.answerRelayDecision(request.input),
-      )
-      return
-    case 'relay.decision.receipt.request':
-      replyTrackedSync('relay.decision.receipt.response', request.requestId, () =>
-        conversation.getRelayDecisionReceipt(request.input),
-      )
-      return
-
     // ── Updates & Appearance ──────────────────────────────────────────────
     case 'updates.check.request':
       replyAsync('updates.state.response', request.requestId, () => appUpdates.check())
@@ -365,7 +312,7 @@ export function dispatchUtilityRpcRequest(
       return
     case 'default-session-settings.get.request':
       replyAsync('default-session-settings.get.response', request.requestId, () =>
-        defaultSessionSettings.loadEditorState(undefined, request.input?.activePair),
+        defaultSessionSettings.loadEditorState(undefined, request.input?.requestedAgents),
       )
       return
     case 'default-session-settings.save.request':
@@ -510,7 +457,7 @@ export function dispatchUtilityRpcRequest(
       return
     case 'session-creation.prepare.request':
       replyAsync('session-creation.prepare.response', request.requestId, () =>
-        sessionWorkspace.prepareCreation(request.input.projectId, request.input.activePair),
+        sessionWorkspace.prepareCreation(request.input.projectId, request.input.requestedAgents),
       )
       return
     case 'session.create.request':
@@ -656,11 +603,6 @@ export function dispatchUtilityRpcRequest(
         return { ok: true, value: { ready: true } }
       })
       return
-    case 'conversation.prepared-input.continue.request':
-      replyAsync('conversation.prepared-input.continue.response', request.requestId, () =>
-        conversation.continuePreparedInput(request.input),
-      )
-      return
     case 'conversation.send.request':
       replyAsync('conversation.patch.response', request.requestId, () =>
         conversation.send(request.input, request.ownerKey),
@@ -701,14 +643,14 @@ export function dispatchUtilityRpcRequest(
         conversation.actOnCollaboration(request.input),
       )
       return
-    case 'peer-proposal.accept.request':
+    case 'delegation.respond.request':
       replyAsync('conversation.patch.response', request.requestId, () =>
-        conversation.acceptPeerProposal(request.input),
+        conversation.respondRoleDelegation(request.input),
       )
       return
-    case 'peer-proposal.dismiss.request':
-      replyTrackedSync('conversation.patch.response', request.requestId, () =>
-        conversation.dismissPeerProposal(request.input),
+    case 'delegation.policy.revoke.request':
+      replySync('conversation.patch.response', request.requestId, () =>
+        conversation.revokeDelegationPolicy(request.input),
       )
       return
     case 'native-input.read.request':

@@ -351,11 +351,11 @@ export function registerWorkspaceIpcHandlers(
 
   ipcMain.handle(
     IPC_CHANNELS.sessionCreationPrepare,
-    (event, projectIdInput: unknown, activePairInput?: unknown) => {
+    (event, projectIdInput: unknown, requestedAgentsInput?: unknown) => {
       trust.assertTrustedMainFrame(event)
       const input = sessionCreationPrepareInputSchema.safeParse({
         projectId: projectIdInput,
-        ...(activePairInput !== undefined ? { activePair: activePairInput } : {}),
+        ...(requestedAgentsInput !== undefined ? { requestedAgents: requestedAgentsInput } : {}),
       })
       return input.success
         ? utilityClient.prepareSessionCreation(input.data)
@@ -438,11 +438,11 @@ export function registerWorkspaceIpcHandlers(
 
   ipcMain.handle(
     IPC_CHANNELS.sessionSettingsGet,
-    (event, sessionIdInput: unknown, activePairInput?: unknown) => {
+    (event, sessionIdInput: unknown, requestedAgentsInput?: unknown) => {
       trust.assertTrustedMainFrame(event)
       const input = sessionSettingsInputSchema.safeParse({
         sessionId: sessionIdInput,
-        ...(activePairInput !== undefined ? { activePair: activePairInput } : {}),
+        ...(requestedAgentsInput !== undefined ? { requestedAgents: requestedAgentsInput } : {}),
       })
       return input.success
         ? utilityClient.getSessionSettings(input.data)

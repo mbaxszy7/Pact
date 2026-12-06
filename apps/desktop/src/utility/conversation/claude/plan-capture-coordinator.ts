@@ -1,17 +1,25 @@
 import type { HookCallbackMatcher, HookEvent } from '@anthropic-ai/claude-agent-sdk'
 
+import { isDeepStrictEqual } from 'node:util'
+
 import type { AgentRunInput } from '@pact/agent-runtime'
 import type {
+  CollaborationInputObservation,
   CollaborationRetainedPlan,
   CollaborationTask,
   CollaborationTurnAuthorization,
+  DelegateRoleInput,
 } from '@pact/contracts'
 import type { DiagnosticEvent } from '@pact/contracts/diagnostics'
 
 import {
+  COLLABORATION_PLAN_CHUNK_BYTES,
+  COLLABORATION_PUBLISHED_PLAN_MAX_BYTES,
   collaborationInputOutcomeAllowed,
   collaborationPlanRetentionInputSchema,
+  collaborationPublishPlanInputSchema,
   collaborationReviewObservationSchema,
+  delegateRoleInputSchema,
 } from '@pact/contracts'
 
 import type { NativePermissionWait } from '../native-permission-wait'
@@ -51,13 +59,15 @@ export interface ClaudePlanCaptureHost {
   readonly nativeReview: boolean
   readonly nativeInputResult: boolean
   readonly readOnlyStage: boolean
+  readonly effectiveReadOnly: boolean
+  readonly delegateRoleAllowed: boolean
   readonly peerServerName: string
   readonly titleToolName: string
-  readonly peerToolName: string
   readonly reviewToolName: string
   readonly inputResultToolName: string
   readonly retentionToolName: string
   readonly publishPlanToolName: string
+  readonly delegateRoleToolName: string
   readonly queryMemory: NativeWorkingMemory
   readonly permissionWait: NativePermissionWait
   readonly signal: AbortSignal
@@ -80,6 +90,7 @@ export interface ClaudeRetentionCallState {
 export type ClaudeWorkflowCallEntry =
   | { kind: 'review'; bytes: Buffer; confirmed: boolean; conflict: boolean }
   | { kind: 'input'; value: import('@pact/contracts').CollaborationInputObservation }
+  | { kind: 'delegate_role'; args: DelegateRoleInput; confirmed: boolean }
 
 function workflowCallEntryBytes(key: string, value: ClaudeWorkflowCallEntry): number {
   const keyBytes = Math.max(Buffer.byteLength(key, 'utf8'), key.length * 2)
@@ -101,6 +112,7 @@ export class ClaudePlanCaptureCoordinator {
     chunks: Buffer[]
     byteLength: number
     completedMarkdown?: string
+    completedFinalToolUseId?: string
   } = { chunks: [], byteLength: 0 }
   readonly planExitIds = new Set<string>()
   readonly retentionCalls = new Map<string, ClaudeRetentionCallState>()
@@ -130,6 +142,19 @@ export class ClaudePlanCaptureCoordinator {
   reviewResult: import('@pact/contracts').CollaborationReviewObservation | undefined
   reviewConflict = false
   inputResult: import('@pact/contracts').CollaborationInputObservation | undefined
+  private validatedDelegation:
+    | { args: DelegateRoleInput; toolUseId?: string | undefined }
+    | undefined
+  private delegationCommitted = false
+  private readonly pendingDelegationCommits: Promise<void>[] = []
+  private readonly validatedInputResults = new Map<string, CollaborationInputObservation>()
+  private readonly stagedOpenPlanChunks: Array<{
+    readonly toolUseId?: string | undefined
+    readonly offset: number
+    readonly chunk: Buffer
+    readonly final: boolean
+    confirmed: boolean
+  }> = []
 
   constructor(private readonly host: ClaudePlanCaptureHost) {
     this.planMemory = host.queryMemory.reserve(0)
@@ -142,10 +167,320 @@ export class ClaudePlanCaptureCoordinator {
       this.host.nativePlanning ||
         this.host.nativeReview ||
         this.host.nativeInputResult ||
-        this.host.nativeOpenPlanPublish
+        this.host.nativeOpenPlanPublish ||
+        this.host.delegateRoleAllowed
         ? 256 * 1024
         : 0,
     )
+  }
+
+  isDelegationSlotTaken(): boolean {
+    return this.delegationCommitted || this.validatedDelegation !== undefined
+  }
+
+  recordValidatedDelegation(args: DelegateRoleInput, toolUseId?: string): boolean {
+    if (this.delegationCommitted || this.validatedDelegation !== undefined) {
+      return false
+    }
+    this.validatedDelegation = { args, ...(toolUseId ? { toolUseId } : {}) }
+    return true
+  }
+
+  releaseValidatedDelegation(toolUseId?: string): void {
+    if (!this.validatedDelegation) return
+    if (
+      !toolUseId ||
+      !this.validatedDelegation.toolUseId ||
+      this.validatedDelegation.toolUseId === toolUseId
+    ) {
+      this.validatedDelegation = undefined
+    }
+  }
+
+  recordValidatedInputResult(outcome: CollaborationInputObservation, toolUseId?: string): void {
+    if (!toolUseId) return
+    if (this.validatedInputResults.size >= 64 && !this.validatedInputResults.has(toolUseId)) {
+      return
+    }
+    this.validatedInputResults.set(toolUseId, outcome)
+  }
+
+  consumeValidatedInputResult(toolUseId: string): CollaborationInputObservation | undefined {
+    const keyed = this.validatedInputResults.get(toolUseId)
+    if (keyed) {
+      this.validatedInputResults.delete(toolUseId)
+      return keyed
+    }
+    return undefined
+  }
+
+  discardValidatedInputResult(toolUseId: string): void {
+    this.validatedInputResults.delete(toolUseId)
+  }
+
+  hasStagedOpenPlanChunks(): boolean {
+    return this.stagedOpenPlanChunks.length > 0
+  }
+
+  stageOpenPlanChunk(
+    raw: unknown,
+    toolUseId?: string,
+  ):
+    | { readonly ok: true; readonly final: boolean; readonly byteLength: number }
+    | { readonly ok: false; readonly error: string } {
+    if (
+      this.openPlanPublish.completedMarkdown !== undefined ||
+      this.stagedOpenPlanChunks.some((entry) => entry.final)
+    ) {
+      return {
+        ok: false,
+        error: 'A published Plan has already been finalized in this root turn.',
+      }
+    }
+    if (this.stagedOpenPlanChunks.length >= 64) {
+      return { ok: false, error: 'Too many pending publish_plan chunks in flight.' }
+    }
+    const parsed = collaborationPublishPlanInputSchema.safeParse(raw)
+    if (!parsed.success) {
+      return {
+        ok: false,
+        error: parsed.error.issues[0]?.message ?? 'Invalid publish_plan arguments.',
+      }
+    }
+    const stagedBytes = this.stagedOpenPlanChunks.reduce(
+      (total, entry) => total + entry.chunk.byteLength,
+      0,
+    )
+    const expectedOffset = this.openPlanPublish.byteLength + stagedBytes
+    const offset = parsed.data.offset ?? expectedOffset
+    if (offset !== expectedOffset) {
+      return { ok: false, error: `Expected Plan byte offset ${expectedOffset}, got ${offset}.` }
+    }
+    const chunk = Buffer.from(parsed.data.text, 'utf8')
+    const nextByteLength = expectedOffset + chunk.byteLength
+    if (chunk.byteLength > COLLABORATION_PLAN_CHUNK_BYTES) {
+      return { ok: false, error: 'Plan chunk exceeds 48 KiB.' }
+    }
+    if (nextByteLength > COLLABORATION_PUBLISHED_PLAN_MAX_BYTES) {
+      return { ok: false, error: 'Published Plan exceeds the 2 MiB size limit.' }
+    }
+    const final = parsed.data.complete ?? true
+    if (chunk.byteLength === 0 && !final) {
+      return { ok: false, error: 'Non-final plan chunks must contain non-empty text.' }
+    }
+    if (final) {
+      const candidateMarkdown = Buffer.concat([
+        ...this.openPlanPublish.chunks,
+        ...this.stagedOpenPlanChunks.map((entry) => entry.chunk),
+        chunk,
+      ]).toString('utf8')
+      if (!candidateMarkdown.trim()) {
+        return { ok: false, error: 'Provide non-empty plan text.' }
+      }
+    }
+    this.stagedOpenPlanChunks.push({
+      ...(toolUseId ? { toolUseId } : {}),
+      offset,
+      chunk,
+      final,
+      confirmed: false,
+    })
+    return { ok: true, final, byteLength: nextByteLength }
+  }
+
+  commitOpenPlanChunk(
+    toolUseId: string,
+  ): { readonly markdown: string; readonly finalToolUseId: string } | undefined {
+    if (this.openPlanPublish.completedMarkdown !== undefined) return undefined
+    let entry = this.stagedOpenPlanChunks.find((candidate) => candidate.toolUseId === toolUseId)
+    if (!entry) {
+      entry = this.stagedOpenPlanChunks.find(
+        (candidate) => candidate.toolUseId === undefined && !candidate.confirmed,
+      )
+    }
+    if (!entry) return undefined
+    entry.confirmed = true
+    while (this.stagedOpenPlanChunks.length > 0) {
+      const head = this.stagedOpenPlanChunks[0]!
+      if (!head.confirmed || head.offset !== this.openPlanPublish.byteLength) break
+      this.stagedOpenPlanChunks.shift()
+      this.openPlanPublish.chunks.push(head.chunk)
+      this.openPlanPublish.byteLength += head.chunk.byteLength
+      if (head.final) {
+        const markdown = Buffer.concat(this.openPlanPublish.chunks).toString('utf8')
+        if (!markdown.trim()) {
+          this.openPlanPublish.chunks.pop()
+          this.openPlanPublish.byteLength = head.offset
+          return undefined
+        }
+        const finalToolUseId = head.toolUseId ?? toolUseId
+        this.openPlanPublish.completedMarkdown = markdown
+        this.openPlanPublish.completedFinalToolUseId = finalToolUseId
+        this.openPlanPublish.chunks = []
+        this.stagedOpenPlanChunks.length = 0
+        return { markdown, finalToolUseId }
+      }
+    }
+    return undefined
+  }
+
+  discardOpenPlanChunk(toolUseId: string): void {
+    let index = this.stagedOpenPlanChunks.findIndex((entry) => entry.toolUseId === toolUseId)
+    if (index === -1) {
+      index = this.stagedOpenPlanChunks.findIndex((entry) => entry.toolUseId === undefined)
+    }
+    if (index === -1) return
+    // Remove the failed chunk and invalidate any later staged chunks whose offsets depended on it.
+    this.stagedOpenPlanChunks.splice(index)
+  }
+
+  confirmDelegationToolReceipt(hook: {
+    tool_use_id: string
+    tool_input: unknown
+    tool_response?: unknown
+  }): void {
+    const id = hook.tool_use_id
+    if (!id || id.length > 1024) return
+    const response = hook.tool_response
+    const isErrorResponse =
+      response !== null &&
+      response !== undefined &&
+      typeof response === 'object' &&
+      (Reflect.get(response, 'isError') === true || Reflect.get(response, 'is_error') === true)
+    if (isErrorResponse) {
+      this.workflowCalls.delete(id)
+      this.releaseValidatedDelegation(id)
+      return
+    }
+    const structured: unknown =
+      response && typeof response === 'object' ? Reflect.get(response, 'structuredContent') : null
+    const rawReceipt: unknown =
+      structured && typeof structured === 'object'
+        ? Reflect.get(structured, 'pactDelegation')
+        : null
+    let confirmedArgs: DelegateRoleInput | undefined
+    if (rawReceipt !== null && rawReceipt !== undefined) {
+      const receiptOk =
+        typeof rawReceipt === 'object' &&
+        Reflect.get(rawReceipt, 'ok') === true &&
+        Reflect.get(rawReceipt, 'staged') === true
+      const parsedArgs = receiptOk
+        ? delegateRoleInputSchema.safeParse(Reflect.get(rawReceipt, 'args') ?? hook.tool_input)
+        : undefined
+      if (!parsedArgs?.success) {
+        this.workflowCalls.delete(id)
+        this.releaseValidatedDelegation(id)
+        return
+      }
+      confirmedArgs = parsedArgs.data
+    } else {
+      // Claude SDK 0.3.319 may pass plain rendered content in PostToolUse without structuredContent.
+      // Preserve handler-validated staging instead of discarding it when the call succeeded.
+      const staged = this.validatedDelegation
+      if (!staged || (staged.toolUseId && staged.toolUseId !== id)) {
+        return
+      }
+      const parsedHookInput = delegateRoleInputSchema.safeParse(hook.tool_input)
+      if (
+        !staged.toolUseId &&
+        (!parsedHookInput.success || !isDeepStrictEqual(staged.args, parsedHookInput.data))
+      ) {
+        return
+      }
+      confirmedArgs = staged.args
+    }
+    if (!this.workflowCalls.has(id) && this.workflowCalls.size >= 64) {
+      this.workflowProjectionFailed = true
+      this.host.failProjection(
+        new AgentExecutionError(
+          'response_too_large',
+          'Native delegation activity exceeded its bounded owner.',
+          false,
+        ),
+      )
+      return
+    }
+    try {
+      this.rememberWorkflowCall(id, {
+        kind: 'delegate_role',
+        args: confirmedArgs,
+        confirmed: true,
+      })
+    } catch (error) {
+      this.host.failProjection(error)
+    }
+  }
+
+  commitDelegationIfValidated(
+    toolUseId: string,
+    args: DelegateRoleInput,
+    confirmedByHook: boolean,
+  ): void {
+    const staged = this.validatedDelegation
+    if (this.delegationCommitted) return
+    if (!staged) {
+      return
+    }
+    if (staged.toolUseId && staged.toolUseId !== toolUseId) {
+      return
+    }
+    if (!confirmedByHook && !staged.toolUseId && !isDeepStrictEqual(staged.args, args)) {
+      return
+    }
+    const enqueue = this.host.input.host?.workflow?.enqueueDelegation
+    if (typeof enqueue !== 'function') return
+    this.validatedDelegation = undefined
+    this.delegationCommitted = true
+    const commitArgs = staged.args
+    const pending = Promise.resolve()
+      .then(() =>
+        enqueue({
+          nativeCallId: `claude:${toolUseId.slice(0, 200)}`,
+          roleSlug: commitArgs.roleSlug,
+          goal: commitArgs.goal,
+          doneCriteria: commitArgs.doneCriteria,
+          ...(commitArgs.contextRefs !== undefined ? { contextRefs: commitArgs.contextRefs } : {}),
+          ...(commitArgs.suggestedPaths !== undefined
+            ? { suggestedPaths: commitArgs.suggestedPaths }
+            : {}),
+        }),
+      )
+      .then((result) => {
+        if (!result.ok) {
+          recordDiagnostic({
+            operation: 'native_check',
+            phase: 'blocked',
+            level: 'warn',
+            scope: 'run',
+            sessionId: this.host.input.sessionId,
+            runId: this.host.input.runId,
+            agentId: 'claude',
+            runtimeBoundary: 'workflow_reconcile',
+            code: 'CONFLICT',
+          })
+        }
+        return undefined
+      })
+      .catch((error: unknown) => {
+        const classified = classifyAgentError(error)
+        recordDiagnostic({
+          operation: 'native_check',
+          phase: 'failed',
+          level: 'error',
+          scope: 'run',
+          sessionId: this.host.input.sessionId,
+          runId: this.host.input.runId,
+          agentId: 'claude',
+          runtimeBoundary: 'workflow_reconcile',
+          code: classified.kind,
+        })
+      })
+    this.pendingDelegationCommits.push(pending)
+  }
+
+  async flushPendingDelegationCommits(): Promise<void> {
+    if (this.pendingDelegationCommits.length === 0) return
+    await Promise.allSettled(this.pendingDelegationCommits.splice(0))
   }
 
   invalidateTerminalPlanIntent(): void {
@@ -573,7 +908,7 @@ export class ClaudePlanCaptureCoordinator {
       tool_response?: unknown
     },
     phase: 'begin' | 'success' | 'failure',
-  ): Promise<void> {
+  ): Promise<boolean> {
     let failureRecorded = false
     const failed = (code: PlanCaptureFailureCode): void => {
       failureRecorded = true
@@ -603,7 +938,7 @@ export class ClaudePlanCaptureCoordinator {
           this.nativePlan.fail()
           this.captureUnavailable()
         }
-        return
+        return false
       }
       if (
         !hook.prompt_id &&
@@ -614,7 +949,7 @@ export class ClaudePlanCaptureCoordinator {
         this.nativePlan?.fail()
         this.captureUnavailable()
         failed('hook_prompt_missing')
-        return
+        return false
       }
       if (phase === 'begin' && !hook.agent_id && hook.session_id === this.host.resolvedSessionId) {
         if (
@@ -643,7 +978,7 @@ export class ClaudePlanCaptureCoordinator {
         } else this.invalidateTerminalPlanIntent()
       }
       const artifact = await this.nativePlanForHook(hook, failed)
-      if (!artifact || this.host.signal.aborted) return
+      if (!artifact || this.host.signal.aborted) return false
       if (hook.tool_name === 'ExitPlanMode') {
         if (
           phase === 'begin' &&
@@ -655,33 +990,47 @@ export class ClaudePlanCaptureCoordinator {
           this.planExitIds.add(hook.tool_use_id)
         }
         if (artifact.unavailable) this.captureUnavailable()
-        return
+        return false
       }
       if (!artifact.begin(hook.tool_name, hook.tool_use_id, hook.tool_input)) {
         if (artifact.unavailable) this.captureUnavailable()
-        return
+        return false
       }
       if (phase === 'begin' && !artifact.isPending(hook.tool_use_id)) {
         if (artifact.unavailable) this.captureUnavailable()
-        return
+        return false
       }
-      if (phase === 'begin') this.captureUnavailable(false, true)
+      if (phase === 'begin') {
+        if (artifact.unavailable) {
+          // Preserve unavailable until acknowledge verifies the recovery full Write,
+          // while still authorizing the verified bound-plan Write in PreToolUse (F6-F5).
+          this.captureUnavailable()
+        } else {
+          this.captureUnavailable(false, true)
+        }
+        return artifact.isPending(hook.tool_use_id)
+      }
       if (phase === 'failure') artifact.reject(hook.tool_use_id)
       else if (phase === 'success')
         artifact.acknowledge(hook.tool_name, hook.tool_use_id, hook.tool_input, hook.tool_response)
-      if (this.host.signal.aborted) return
-      if (artifact.unavailable) this.captureUnavailable()
-      else if (phase === 'success' && artifact.plan) {
+      if (this.host.signal.aborted) return false
+      if (artifact.unavailable) {
+        this.captureUnavailable()
+        return false
+      }
+      if (phase === 'success' && artifact.plan) {
         this.capturePlan(artifact.plan)
       }
+      return false
     } catch (error) {
-      if (this.host.signal.aborted) return
+      if (this.host.signal.aborted) return false
       this.captureUnavailable()
       if (!failureRecorded) failed('plan_capture_failed')
       if (error instanceof NativeCapacityError) {
         this.workflowProjectionFailed = true
         this.host.failProjection(error)
       }
+      return false
     }
   }
 
@@ -748,6 +1097,8 @@ export class ClaudePlanCaptureCoordinator {
       nativePlanning,
       nativeRetention,
       readOnlyStage,
+      effectiveReadOnly,
+      delegateRoleAllowed,
       peerServerName,
       retentionToolName,
       resolvedSessionId,
@@ -759,7 +1110,39 @@ export class ClaudePlanCaptureCoordinator {
           hooks: [
             async (hook) => {
               if (hook.hook_event_name !== 'PreToolUse') return {}
-              if (!workflow) return {}
+              // Invariant I5: strictly deny subagent or unauthorized delegate_role invocations even in full mode.
+              const isDelegateRoleTool =
+                hook.tool_name === `mcp__${peerServerName}__delegate_role` ||
+                /^mcp__pact_[^_]+__delegate_role$/u.test(hook.tool_name)
+              if (isDelegateRoleTool && (Boolean(hook.agent_id) || !delegateRoleAllowed)) {
+                return {
+                  hookSpecificOutput: {
+                    hookEventName: 'PreToolUse' as const,
+                    permissionDecision: 'deny' as const,
+                    permissionDecisionReason: hook.agent_id
+                      ? 'Subagents are not permitted to invoke delegate_role.'
+                      : 'delegate_role is not enabled for this turn.',
+                  },
+                }
+              }
+              if (!workflow) {
+                if (!effectiveReadOnly) return {}
+                const allowed =
+                  !['Agent', 'Task', 'EnterPlanMode', 'ExitPlanMode'].includes(hook.tool_name) &&
+                  collaborationToolAllowed(hook.tool_name, peerServerName, {
+                    allowDelegateRole: delegateRoleAllowed,
+                    allowWorkflowInteraction: false,
+                  })
+                if (allowed) return {}
+                return {
+                  hookSpecificOutput: {
+                    hookEventName: 'PreToolUse' as const,
+                    permissionDecision: 'deny' as const,
+                    permissionDecisionReason:
+                      'This turn is physically read-only. Only read-only inspection and authorized Pact tools are permitted.',
+                  },
+                }
+              }
               if (nativePlanning && hook.tool_name === 'AskUserQuestion') {
                 this.invalidateTerminalPlanIntent()
                 if (!hook.agent_id && hook.session_id === resolvedSessionId)
@@ -778,8 +1161,46 @@ export class ClaudePlanCaptureCoordinator {
                       },
                     }
               }
-              if (nativePlanning && ['Write', 'Edit', 'ExitPlanMode'].includes(hook.tool_name))
-                await this.observePlanHook(hook, 'begin')
+              let verifiedPlanWrite = false
+              let deferredPlanWriteFlush = false
+              if (nativePlanning && ['Write', 'Edit', 'ExitPlanMode'].includes(hook.tool_name)) {
+                try {
+                  verifiedPlanWrite = await this.observePlanHook(hook, 'begin')
+                } catch {
+                  return {
+                    hookSpecificOutput: {
+                      hookEventName: 'PreToolUse' as const,
+                      permissionDecision: 'deny' as const,
+                      permissionDecisionReason:
+                        'Plan write verification failed; denying unverified write.',
+                    },
+                  }
+                }
+                // Real Claude CLI can fire PreToolUse before flushing the in-flight Write/Edit
+                // tool_use entry into its .jsonl transcript (history_operation_missing). When
+                // the target matches an authenticated plan binding (or no binding exists yet),
+                // let native permissionMode:'plan' + canUseTool(readOnly) enforce plan-file-only
+                // writes and capture the flushed operation in PostToolUse.
+                const targetFilePath =
+                  hook.tool_input && typeof hook.tool_input === 'object'
+                    ? Reflect.get(hook.tool_input, 'file_path')
+                    : undefined
+                const matchesKnownBindingOrUnbound =
+                  typeof targetFilePath === 'string' &&
+                  (!this.nativePlan || this.nativePlan.binding.path === targetFilePath)
+                deferredPlanWriteFlush =
+                  !verifiedPlanWrite &&
+                  (hook.tool_name === 'Write' || hook.tool_name === 'Edit') &&
+                  !hook.agent_id &&
+                  hook.session_id === resolvedSessionId &&
+                  matchesKnownBindingOrUnbound &&
+                  this.planCaptureFailure?.operationId === hook.tool_use_id &&
+                  this.planCaptureFailure.tool === hook.tool_name &&
+                  this.planCaptureFailure.phase === 'begin' &&
+                  (this.planCaptureFailure.code === 'history_operation_missing' ||
+                    this.planCaptureFailure.code === 'history_lookup_failed' ||
+                    this.planCaptureFailure.code === 'history_binding_missing')
+              }
               if (nativePlanning && hook.tool_name === 'ExitPlanMode')
                 return {
                   hookSpecificOutput: {
@@ -789,9 +1210,14 @@ export class ClaudePlanCaptureCoordinator {
                 }
               const allowed =
                 !['Agent', 'Task', 'EnterPlanMode', 'ExitPlanMode'].includes(hook.tool_name) &&
-                (!readOnlyStage ||
-                  nativePlanning ||
-                  collaborationToolAllowed(hook.tool_name, peerServerName))
+                (!(readOnlyStage || effectiveReadOnly) ||
+                  (nativePlanning &&
+                    (hook.tool_name === 'Write' || hook.tool_name === 'Edit') &&
+                    (verifiedPlanWrite || deferredPlanWriteFlush)) ||
+                  collaborationToolAllowed(hook.tool_name, peerServerName, {
+                    allowDelegateRole: delegateRoleAllowed,
+                    allowWorkflowInteraction: Boolean(workflow),
+                  }))
               if (allowed) return {}
               return {
                 hookSpecificOutput: {
@@ -819,6 +1245,15 @@ export class ClaudePlanCaptureCoordinator {
                 this.confirmReviewToolReceipt(hook)
                 return {}
               }
+              if (
+                hook.tool_name === this.host.delegateRoleToolName &&
+                this.host.delegateRoleAllowed &&
+                !hook.agent_id &&
+                hook.session_id === resolvedSessionId
+              ) {
+                this.confirmDelegationToolReceipt(hook)
+                return {}
+              }
               if (hook.tool_name === retentionToolName && nativeRetention) {
                 this.authenticateRetention(hook)
                 return {}
@@ -844,6 +1279,17 @@ export class ClaudePlanCaptureCoordinator {
                 hook.session_id === resolvedSessionId
               ) {
                 this.workflowCalls.delete(hook.tool_use_id)
+                return {}
+              }
+              if (
+                hook.hook_event_name === 'PostToolUseFailure' &&
+                hook.tool_name === this.host.delegateRoleToolName &&
+                this.host.delegateRoleAllowed &&
+                !hook.agent_id &&
+                hook.session_id === resolvedSessionId
+              ) {
+                this.workflowCalls.delete(hook.tool_use_id)
+                this.releaseValidatedDelegation(hook.tool_use_id)
                 return {}
               }
               if (
@@ -1046,5 +1492,10 @@ export class ClaudePlanCaptureCoordinator {
     this.planCaptureFailure = undefined
     this.workflowCalls.clear()
     this.planCalls.clear()
+    this.validatedDelegation = undefined
+    this.delegationCommitted = false
+    this.pendingDelegationCommits.length = 0
+    this.validatedInputResults.clear()
+    this.stagedOpenPlanChunks.length = 0
   }
 }

@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { DefaultSessionSettings, RpcResult } from '@pact/contracts'
 
+import { defaultBuiltInAdvisorRole } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
@@ -14,17 +15,8 @@ import { runDirectoryWorker } from '../workspace-changes/directory-worker.test-s
 import { Conversation, type ConversationTerminalCoordinator } from './conversation.js'
 
 const settings: DefaultSessionSettings = {
-  primaryAgentId: 'codex',
-  secondaryAgentId: 'claude',
-  agents: {
-    claude: { model: null, effort: null },
-    codex: { model: null, effort: null },
-    agy: { model: null, effort: null },
-  },
-
-  maxDiscussionRounds: 3,
-  maxReviewCycles: 3,
-  maxRepairAttempts: 3,
+  lead: { agentId: 'codex', model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude')],
 }
 const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle')
 const owners: Array<{ db: PactDatabase; flow: Conversation }> = []
@@ -60,7 +52,6 @@ async function fixture(
     db.projectCatalogRepository,
     new RuntimePreparation(db.runtimePreparationRepository),
     new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository, runDirectoryWorker),
-    undefined,
     undefined,
     undefined,
     undefined,

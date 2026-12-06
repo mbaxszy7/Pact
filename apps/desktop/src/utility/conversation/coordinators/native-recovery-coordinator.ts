@@ -19,7 +19,7 @@ import {
   type AgentNativeCheckContext,
   type AgentNativeCheckOperation,
 } from '@pact/agent-runtime'
-import { NATIVE_PERMISSION_REQUESTS } from '@pact/contracts'
+import { LEAD_ROLE_ID, NATIVE_PERMISSION_REQUESTS } from '@pact/contracts'
 import {
   HANDOFF_READ_DEADLINE_MS,
   HANDOFF_SAFETY_BYTES,
@@ -36,6 +36,7 @@ import {
   BACKGROUND_STOP_TIMEOUT_MS,
   DELIVERY_RECONCILIATION_TIMEOUT_MS,
   MAX_AGENT_OPERATIONS,
+  resolveSessionRoleConfig,
 } from '../conversation-types'
 import { safeNativePermissionText } from '../native-permission-wait'
 
@@ -46,11 +47,6 @@ export class NativeRecoveryCoordinator {
     sessionId: string,
     queueReason = 'The execution was stopped. Resume the queued message when ready.',
   ): void {
-    this.core.conversations.cancelSchedulingRecoveryFaults(sessionId)
-    if (this.core.conversations.pausePreparedInputForStop(sessionId))
-      this.core.publish(this.core.conversations.metadataPatch(sessionId, { draftsChanged: true }))
-    for (const [key, check] of this.core.nativeChecks)
-      if (check.automaticAttemptId && key.startsWith(`${sessionId}:`)) check.controller.abort()
     if (this.core.conversations.receivedCollaborationInput(sessionId))
       this.core.publish(this.core.conversations.pauseConversationQueue(sessionId, queueReason))
     this.core.conversations.pauseCollaboration(sessionId, 'stopped')
@@ -91,6 +87,7 @@ export class NativeRecoveryCoordinator {
       )
 
     this.pauseSessionForStop(sessionId, '')
+    this.core.delegations.cancelForRunStop(sessionId, runId)
     this.core.publish(this.core.conversations.cancelPendingRoutedContinuation(sessionId))
     const controller = new AbortController()
     const unconfirmed = (): void => {
@@ -133,6 +130,7 @@ export class NativeRecoveryCoordinator {
           beforeStop?.dispatchPhase === 'ended' &&
           beforeStop.nativeOutcome === 'completed'
         ) {
+          this.core.delegations.cancelOnUserStop(input.sessionId)
           const patch = this.core.conversations.cancelPendingRoutedContinuation(input.sessionId)
           this.core.publish(patch)
           return { ok: true, value: patch }
@@ -147,6 +145,7 @@ export class NativeRecoveryCoordinator {
           } else {
             execution.abortController.abort(createRunStopAbortReason('user_stop'))
           }
+          this.core.delegations.cancelOnUserStop(input.sessionId)
           const patch = this.core.conversations.cancelPendingRoutedContinuation(input.sessionId)
           this.core.publish(patch)
           return { ok: true, value: patch }
@@ -167,6 +166,7 @@ export class NativeRecoveryCoordinator {
           // while preserving independent Codex sub-turn interactions on their background signal.
           execution.abortController.abort(createRunStopAbortReason('user_stop'))
         }
+        this.core.delegations.cancelOnUserStop(input.sessionId)
         const current = this.core.conversations.findRun(execution.run.id)
         if (!streamSaved) {
           if (current && ['starting', 'running', 'recovering'].includes(current.status)) {
@@ -236,6 +236,7 @@ export class NativeRecoveryCoordinator {
               'Pact has no foreground Stop handle for this native task. Check its state or explicitly rebuild; it was not stopped.',
           },
         }
+      this.core.delegations.cancelOnUserStop(input.sessionId)
       const patch = this.core.conversations.cancelPendingRoutedContinuation(input.sessionId)
       this.core.publish(patch)
       return { ok: true, value: patch }
@@ -274,7 +275,10 @@ export class NativeRecoveryCoordinator {
         ok: false,
         error: { code: 'CONFLICT', message: 'This Check does not match its original execution.' },
       }
-    const binding = this.core.conversations.nativeContext(sessionId, agentId)
+    if (original?.rolePersistence === 'ephemeral_cold') {
+      return this.inspectPreviousRun(original)
+    }
+    const binding = this.core.conversations.nativeContext(sessionId, agentId, original?.roleId)
     const receiptCheck =
       original && this.core.nativeChecks.get(`${sessionId}:${agentId}:${original.id}`)
     if (receiptCheck?.receiptSessionId)
@@ -292,7 +296,7 @@ export class NativeRecoveryCoordinator {
     const background = original
       ? { runId: original.id, owner: this.core.gate.ownedBackground(original) }
       : undefined
-    return this.checkNativeBinding(sessionId, agentId, original?.id, undefined, background)
+    return this.checkNativeBinding(sessionId, agentId, original?.id, background, original?.roleId)
   }
 
   scheduleSteerReceiptCheck(
@@ -383,11 +387,7 @@ export class NativeRecoveryCoordinator {
     )
   }
 
-  inspectPreviousRun(
-    run: AgentRun,
-    receiptsOnly = false,
-    automaticAttemptId?: string,
-  ): Promise<RpcResult<ConversationPatch>> {
+  inspectPreviousRun(run: AgentRun, receiptsOnly = false): Promise<RpcResult<ConversationPatch>> {
     const key = `${run.sessionId}:${run.agentId}:${run.id}`
     const pending = this.core.nativeChecks.get(key)
     if (pending)
@@ -527,7 +527,7 @@ export class NativeRecoveryCoordinator {
           }
         }
       },
-      { ...(receiptsOnly ? { receiptSessionId: run.sessionId } : {}), automaticAttemptId },
+      receiptsOnly ? { receiptSessionId: run.sessionId } : {},
     )
   }
 
@@ -535,15 +535,41 @@ export class NativeRecoveryCoordinator {
     sessionId: string,
     agentId: RuntimeAgentId,
     expectedRunId?: string,
-    automaticAttemptId?: string,
     background?: { runId: string; owner?: NativeObservation | undefined },
+    expectedRoleId?: string,
   ): Promise<RpcResult<ConversationPatch>> {
+    const explicitRun = expectedRunId ? this.core.conversations.findRun(expectedRunId) : undefined
+    const coldTarget =
+      explicitRun?.rolePersistence === 'ephemeral_cold'
+        ? explicitRun
+        : !explicitRun
+          ? (() => {
+              const candidate = this.core.conversations.unacknowledgedNativeRun(sessionId)
+              return candidate?.rolePersistence === 'ephemeral_cold' &&
+                candidate.agentId === agentId
+                ? candidate
+                : undefined
+            })()
+          : undefined
+    if (coldTarget) {
+      if (coldTarget.sessionId !== sessionId || coldTarget.agentId !== agentId) {
+        return Promise.resolve({
+          ok: false,
+          error: {
+            code: 'CONFLICT',
+            message: 'This Check does not match its original execution.',
+          },
+        })
+      }
+      return this.inspectPreviousRun(coldTarget)
+    }
+    const checkedRoleId = expectedRoleId ?? explicitRun?.roleId
     const backgroundOwner = background?.owner
     const fork = this.core.conversations.forkOperation(sessionId)
-    const forkBinding = this.core.conversations.nativeContext(sessionId, agentId)
+    const forkBinding = this.core.conversations.nativeContext(sessionId, agentId, checkedRoleId)
     if (
       fork &&
-      !this.core.conversations.latestAgentRun(sessionId, agentId) &&
+      !this.core.conversations.latestAgentRun(sessionId, agentId, undefined, checkedRoleId) &&
       (!forkBinding || forkBinding.bindingGeneration === 1)
     )
       return this.core.fork
@@ -553,7 +579,11 @@ export class NativeRecoveryCoordinator {
             ? { ok: true, value: this.core.conversations.metadataPatch(sessionId) }
             : result,
         )
-    const key = `${sessionId}:${agentId}`
+    const adapterKey = `${sessionId}:${agentId}`
+    const key =
+      checkedRoleId && checkedRoleId !== LEAD_ROLE_ID
+        ? `${adapterKey}:${checkedRoleId}`
+        : adapterKey
     const pending = this.core.nativeChecks.get(key)
     if (pending)
       return pending.targetRunId === expectedRunId
@@ -575,10 +605,11 @@ export class NativeRecoveryCoordinator {
       key,
       controller,
       async () => {
-        const context = this.core.conversations.nativeContext(sessionId, agentId)
+        const context = this.core.conversations.nativeContext(sessionId, agentId, checkedRoleId)
+        const resolvedRoleId = checkedRoleId ?? context?.roleId
         const candidate = context?.lastRunId
           ? this.core.conversations.findRun(context.lastRunId)
-          : this.core.conversations.latestAgentRun(sessionId, agentId)
+          : this.core.conversations.latestAgentRun(sessionId, agentId, undefined, resolvedRoleId)
         const run =
           candidate?.bindingGeneration === context?.bindingGeneration &&
           candidate?.nativeSessionId === context?.nativeSessionId
@@ -603,7 +634,7 @@ export class NativeRecoveryCoordinator {
           }
         const generation = context.bindingGeneration ?? 1
         const currentTarget = (): boolean => {
-          const current = this.core.conversations.nativeContext(sessionId, agentId)
+          const current = this.core.conversations.nativeContext(sessionId, agentId, resolvedRoleId)
           return (
             !this.core.disposed &&
             !controller.signal.aborted &&
@@ -611,7 +642,7 @@ export class NativeRecoveryCoordinator {
             current?.bindingGeneration === generation &&
             current.nativeSessionId === context.nativeSessionId &&
             current.lastRunId === context.lastRunId &&
-            !this.core.conversations.pendingNativeRebuild(sessionId, agentId) &&
+            !this.core.conversations.pendingNativeRebuild(sessionId, agentId, resolvedRoleId) &&
             (!run ||
               context.lastRunId !== run.id ||
               this.core.conversations.isCurrentBackgroundCursor(run.id))
@@ -636,6 +667,7 @@ export class NativeRecoveryCoordinator {
               message,
               generation,
               { kind: 'transient_transport', message, action: 'rebuild' },
+              resolvedRoleId,
             ),
           )
         }
@@ -647,6 +679,8 @@ export class NativeRecoveryCoordinator {
             'checking',
             undefined,
             generation,
+            undefined,
+            resolvedRoleId,
           ),
         )
         try {
@@ -695,10 +729,14 @@ export class NativeRecoveryCoordinator {
             }
           }
           const observeCheckedTitle = (nativeSessionId: string, logicalTitle?: string): void => {
-            const current = this.core.conversations.nativeContext(sessionId, agentId)
+            const current = this.core.conversations.nativeContext(
+              sessionId,
+              agentId,
+              resolvedRoleId,
+            )
             if (
               !currentTarget() ||
-              this.core.adapters.get(key)?.adapter !== adapter ||
+              this.core.adapters.get(adapterKey)?.adapter !== adapter ||
               current?.nativeSessionId !== nativeSessionId ||
               current.bindingGeneration !== generation
             )
@@ -730,10 +768,17 @@ export class NativeRecoveryCoordinator {
             const initialized = this.core.conversations.confirmedNativeInitialization(
               sessionId,
               agentId,
+              resolvedRoleId,
             )
             if (!initialized || !adapter.beginNativeStatusCheck)
               throw new Error('There is no confirmed current initialization to check.')
             const chunks = this.core.conversations.readNativeRebuildSource(initialized.rebuildId)
+            const initializedRoleConfig = resolveSessionRoleConfig(
+              session.settings,
+              agentId,
+              context?.roleId,
+              { allowLegacyFallback: true },
+            )
             const evidence = await this.runNativeCheck(controller, (checkContext, checkSignal) =>
               adapter.beginNativeStatusCheck!(
                 {
@@ -745,8 +790,8 @@ export class NativeRecoveryCoordinator {
                   nativeSessionId: initialized.nativeSessionId,
                   bindingGeneration: initialized.bindingGeneration,
                   cwd: effectiveCwd,
-                  model: session.settings.agents[agentId].model,
-                  effort: session.settings.agents[agentId].effort,
+                  model: initializedRoleConfig.model,
+                  effort: initializedRoleConfig.effort,
                   confirmedInitialization: {
                     rebuildId: initialized.rebuildId,
                     sourceHash: initialized.sourceHash,
@@ -769,6 +814,16 @@ export class NativeRecoveryCoordinator {
             this.core.interactions.scheduleNativeTitleSync(sessionId)
             return { ok: true, value: this.core.conversations.contextPatch(sessionId) }
           }
+          const targetNativeSessionId = context.nativeSessionId
+          if (!targetNativeSessionId) {
+            throw new Error('There is no native session binding to check yet.')
+          }
+          const checkedRoleConfig = resolveSessionRoleConfig(
+            session.settings,
+            agentId,
+            run?.roleId ?? context.roleId,
+            { allowLegacyFallback: true },
+          )
           const evidence = await this.runNativeCheck(controller, (checkContext, checkSignal) => {
             if (!adapter.beginNativeStatusCheck)
               throw new AgentExecutionError(
@@ -782,7 +837,7 @@ export class NativeRecoveryCoordinator {
                 agentId,
                 requestId: run?.id ?? sessionId,
                 ...(run ? { runId: run.id } : {}),
-                nativeSessionId: context.nativeSessionId,
+                nativeSessionId: targetNativeSessionId,
                 ...(run?.nativeTurnId ? { nativeTurnId: run.nativeTurnId } : {}),
                 ...(run
                   ? {
@@ -790,7 +845,7 @@ export class NativeRecoveryCoordinator {
                       planSource: this.core.conversations.workflowPlanSourceExpected(run.id),
                       planCheckpoint: this.core.conversations.workflowPlanCheckpoint(
                         run.id,
-                        context.nativeSessionId,
+                        targetNativeSessionId,
                       ),
                     }
                   : {}),
@@ -805,7 +860,7 @@ export class NativeRecoveryCoordinator {
                 ...(agentId === 'claude' &&
                 run?.dispatchPhase === 'ended' &&
                 run.controlDisposition !== 'abandoned' &&
-                run.nativeSessionId === context.nativeSessionId &&
+                run.nativeSessionId === targetNativeSessionId &&
                 run.bindingGeneration === generation &&
                 run.nativeTurnId
                   ? {
@@ -817,7 +872,7 @@ export class NativeRecoveryCoordinator {
                           agentId,
                           requestId: run.id,
                           runId: run.id,
-                          nativeSessionId: context.nativeSessionId,
+                          nativeSessionId: targetNativeSessionId,
                           nativeTurnId: run.nativeTurnId,
                           bindingGeneration: generation,
                           ...(run.executorId ? { executorId: run.executorId } : {}),
@@ -827,8 +882,8 @@ export class NativeRecoveryCoordinator {
                     }
                   : {}),
                 cwd: effectiveCwd,
-                model: session.settings.agents[agentId].model,
-                effort: session.settings.agents[agentId].effort,
+                model: checkedRoleConfig.model,
+                effort: checkedRoleConfig.effort,
                 observeNativeTitle: observeCheckedTitle,
               },
               checkSignal,
@@ -936,6 +991,7 @@ export class NativeRecoveryCoordinator {
                 ? 'retry'
                 : 'rebuild',
             },
+            resolvedRoleId,
           )
           this.core.publish(patch)
           return {
@@ -949,7 +1005,6 @@ export class NativeRecoveryCoordinator {
         }
       },
       {
-        automaticAttemptId,
         targetRunId: expectedRunId,
         onLogicalTimeout: () => markLogicalTimeout?.(),
       },
@@ -991,27 +1046,108 @@ export class NativeRecoveryCoordinator {
             'Confirm the original native fork candidates first. Rebuild cannot replace this fork.',
         },
       }
+    const operationRoleId = input.clientOperationId
+      ? this.core.conversations.nativeRebuildOperationRoleId(input.clientOperationId)
+      : undefined
+    const existingOperation = input.clientOperationId
+      ? this.core.conversations.nativeRebuildOperation(input.clientOperationId)
+      : undefined
+    const explicitRun = input.expectedRunId
+      ? this.core.conversations.findRun(input.expectedRunId)
+      : undefined
+    const unackRun =
+      this.core.conversations.unacknowledgedNativeRun(input.sessionId, input.agentId) ??
+      this.core.conversations.unsettledColdNativeRun(input.sessionId, input.agentId)
+    // Only fall back to session-wide unacknowledged cold run when there is NO existing rebuild
+    // receipt, NO explicit roleId, and expectedRunId was omitted (not explicit null).
+    const coldRecoveryRun =
+      explicitRun?.rolePersistence === 'ephemeral_cold'
+        ? explicitRun
+        : input.expectedRunId === undefined &&
+            !existingOperation &&
+            !input.roleId &&
+            unackRun?.rolePersistence === 'ephemeral_cold' &&
+            unackRun.agentId === input.agentId
+          ? unackRun
+          : undefined
+    if (coldRecoveryRun) {
+      if (
+        coldRecoveryRun.sessionId !== input.sessionId ||
+        coldRecoveryRun.agentId !== input.agentId ||
+        (input.roleId && coldRecoveryRun.roleId && input.roleId !== coldRecoveryRun.roleId)
+      ) {
+        return {
+          ok: false,
+          error: {
+            code: 'CONFLICT',
+            message:
+              'The session changed since this recovery card was shown. Review the refreshed card before continuing.',
+          },
+        }
+      }
+      if (input.intent === 'inspect') {
+        return this.inspectPreviousRun(coldRecoveryRun)
+      }
+      if (this.core.gate.hasSessionOperation(input.sessionId)) {
+        return {
+          ok: false,
+          error: {
+            code: 'CONFLICT',
+            message:
+              'The current foreground task is still observed. Stop it or check its state first.',
+          },
+        }
+      }
+      try {
+        const patch = this.core.conversations.abandonColdUnacknowledgedRun({
+          sessionId: input.sessionId,
+          runId: coldRecoveryRun.id,
+          agentId: input.agentId,
+          abandon: input.abandon === true,
+        })
+        this.core.publish(patch)
+        return { ok: true, value: patch }
+      } catch (error) {
+        return this.core.sendFailure(error)
+      }
+    }
     if (
-      input.intent === 'create' &&
-      input.clientOperationId &&
-      this.core.conversations.nativeRebuildOperation(input.clientOperationId)
+      (input.roleId && explicitRun?.roleId && input.roleId !== explicitRun.roleId) ||
+      (input.roleId && operationRoleId && input.roleId !== operationRoleId)
     ) {
+      return {
+        ok: false,
+        error: {
+          code: 'CONFLICT',
+          message: 'The requested role does not match the recovery target.',
+        },
+      }
+    }
+    const targetRoleId = explicitRun?.roleId ?? operationRoleId ?? input.roleId
+    if (input.intent === 'create' && input.clientOperationId && existingOperation) {
       try {
         this.core.conversations.verifyRebuildReceipt(
           input.clientOperationId,
           input.sessionId,
           input.agentId,
           input.expectedRunId,
+          targetRoleId,
         )
         return this.core.recoveryResult(input.sessionId)
       } catch (error) {
         return this.core.sendFailure(error)
       }
     }
-    const context = this.core.conversations.nativeContext(input.sessionId, input.agentId)
+    const context = this.core.conversations.nativeContext(
+      input.sessionId,
+      input.agentId,
+      targetRoleId,
+    )
+    const resolvedRoleId = targetRoleId ?? context?.roleId
     const currentOperation = this.core.conversations.lastNativeRebuild(
       input.sessionId,
       input.agentId,
+      resolvedRoleId,
     )
     const currentOperationId =
       currentOperation && !['completed', 'superseded'].includes(currentOperation.stage)
@@ -1021,8 +1157,8 @@ export class NativeRecoveryCoordinator {
       (input.expectedNativeSessionId !== undefined &&
         context?.nativeSessionId !== input.expectedNativeSessionId) ||
       (input.expectedRunId !== undefined &&
-        this.core.conversations.nativeRecoveryRun(input.sessionId, input.agentId)?.id !==
-          (input.expectedRunId ?? undefined)) ||
+        this.core.conversations.nativeRecoveryRun(input.sessionId, input.agentId, resolvedRoleId)
+          ?.id !== (input.expectedRunId ?? undefined)) ||
       (input.expectedRebuildId !== undefined && currentOperationId !== input.expectedRebuildId)
     )
       return {
@@ -1036,7 +1172,7 @@ export class NativeRecoveryCoordinator {
 
     const last = input.clientOperationId
       ? this.core.conversations.nativeRebuildOperation(input.clientOperationId)
-      : this.core.conversations.lastNativeRebuild(input.sessionId, input.agentId)
+      : this.core.conversations.lastNativeRebuild(input.sessionId, input.agentId, resolvedRoleId)
     if (input.intent === 'inspect') {
       if (input.clientOperationId) {
         try {
@@ -1045,6 +1181,7 @@ export class NativeRecoveryCoordinator {
             input.sessionId,
             input.agentId,
             input.expectedRunId,
+            resolvedRoleId,
           )
           if (
             input.expectedGeneration !== undefined &&
@@ -1068,7 +1205,7 @@ export class NativeRecoveryCoordinator {
               'Native creation returned no identity. It cannot be confirmed by retrying creation. Create another only as a new explicit operation.',
           },
         }
-      return this.checkNativeRebuild(input.sessionId, input.agentId, last)
+      return this.checkNativeRebuild(input.sessionId, input.agentId, last, resolvedRoleId)
     }
     if (!input.clientOperationId)
       return {
@@ -1104,22 +1241,36 @@ export class NativeRecoveryCoordinator {
         id: input.clientOperationId,
         sessionId: input.sessionId,
         agentId: input.agentId,
+        ...(resolvedRoleId ? { roleId: resolvedRoleId } : {}),
         expectedGeneration: input.expectedGeneration ?? context?.bindingGeneration ?? 1,
         ...(input.expectedRunId !== undefined ? { expectedRunId: input.expectedRunId } : {}),
         abandon: input.abandon === true,
         ...(input.agentId === 'claude' ? { reservedNativeSessionId: randomUUID() } : {}),
       })
       this.core.publish(patch)
-      this.startNativeRebuildOperation(input.sessionId, input.agentId, input.clientOperationId)
+      this.startNativeRebuildOperation(
+        input.sessionId,
+        input.agentId,
+        input.clientOperationId,
+        this.core.conversations.nativeRebuildOperationRoleId(input.clientOperationId) ??
+          resolvedRoleId,
+      )
       return { ok: true, value: patch }
     } catch (error) {
       return this.core.sendFailure(error)
     }
   }
 
-  startNativeRebuildOperation(sessionId: string, agentId: RuntimeAgentId, rebuildId: string): void {
+  startNativeRebuildOperation(
+    sessionId: string,
+    agentId: RuntimeAgentId,
+    rebuildId: string,
+    roleId?: string,
+  ): void {
+    const resolvedRoleId = roleId ?? this.core.conversations.nativeRebuildOperationRoleId(rebuildId)
     const rebuild: ActiveNativeRebuild = {
       agentId,
+      ...(resolvedRoleId ? { roleId: resolvedRoleId } : {}),
       rebuildId,
       abortController: new AbortController(),
     }
@@ -1136,9 +1287,11 @@ export class NativeRecoveryCoordinator {
     sessionId: string,
     agentId: RuntimeAgentId,
     operation: NonNullable<ReturnType<ConversationRepository['nativeRebuildOperation']>>,
-    automaticAttemptId?: string,
+    roleId?: string,
   ): Promise<RpcResult<ConversationPatch>> {
-    const key = `${sessionId}:${agentId}:rebuild`
+    const resolvedRoleId =
+      roleId ?? this.core.conversations.nativeRebuildOperationRoleId(operation.id)
+    const key = `${sessionId}:${agentId}:rebuild:${operation.id}`
     const pending = this.core.nativeChecks.get(key)
     if (pending) return pending.task
     if (this.core.gate.operationCount() >= MAX_AGENT_OPERATIONS)
@@ -1149,13 +1302,20 @@ export class NativeRecoveryCoordinator {
     const expectedNativeSessionId = this.core.conversations.nativeContext(
       sessionId,
       agentId,
+      resolvedRoleId,
     )?.nativeSessionId
     return this.startNativeCheck(
       key,
       controller,
       async () => {
         try {
-          this.core.conversations.verifyRebuildReceipt(operation.id, sessionId, agentId)
+          this.core.conversations.verifyRebuildReceipt(
+            operation.id,
+            sessionId,
+            agentId,
+            undefined,
+            resolvedRoleId,
+          )
           const session = this.core.sessions.find(sessionId)
           const project = session && this.core.projects.find(session.projectId)
           if (!session || !project) throw new Error('The Session project is unavailable.')
@@ -1180,6 +1340,12 @@ export class NativeRecoveryCoordinator {
             },
           )
           const chunks = this.core.conversations.readNativeRebuildSource(operation.id)
+          const rebuildCheckConfig = resolveSessionRoleConfig(
+            session.settings,
+            agentId,
+            resolvedRoleId,
+            { allowLegacyFallback: true },
+          )
 
           const result = await this.runNativeCheck(controller, (checkContext, checkSignal) => {
             if (!adapter.beginNativeRebuildCheck)
@@ -1190,8 +1356,8 @@ export class NativeRecoveryCoordinator {
                 sessionId,
                 resolveImage: (id, _signal) => this.core.resolveRebuildImage(sessionId, id),
                 cwd: effectiveCwd,
-                model: session.settings.agents[agentId].model,
-                effort: session.settings.agents[agentId].effort,
+                model: rebuildCheckConfig.model,
+                effort: rebuildCheckConfig.effort,
                 ...(operation.provisionalNativeSessionId
                   ? { nativeSessionId: operation.provisionalNativeSessionId }
                   : {}),
@@ -1221,6 +1387,7 @@ export class NativeRecoveryCoordinator {
                 agentId,
                 operation,
                 expectedNativeSessionId,
+                resolvedRoleId,
               ),
             )
             return {
@@ -1238,9 +1405,18 @@ export class NativeRecoveryCoordinator {
             result.initializationWitness,
           )
           this.core.executor.retireChangedSourceGrants(sessionId, agentId)
-          for (const interaction of this.core.permissions.values())
-            if (interaction.sessionId === sessionId && interaction.agentId === agentId)
+          const checkedRoleId = this.core.conversations.nativeRebuildOperationRoleId(operation.id)
+          for (const interaction of this.core.permissions.values()) {
+            if (
+              interaction.sessionId === sessionId &&
+              interaction.agentId === agentId &&
+              (!checkedRoleId ||
+                interaction.roleId === checkedRoleId ||
+                interaction.operationId === operation.id)
+            ) {
               interaction.visible = false
+            }
+          }
           this.core.publish(patch)
           this.core.interactions.scheduleNativeTitleSync(sessionId)
           return { ok: true, value: patch }
@@ -1249,7 +1425,6 @@ export class NativeRecoveryCoordinator {
         }
       },
       {
-        automaticAttemptId,
         onPhysicalCompletion: () => {
           if (!this.core.disposed) this.core.recoveryResult(sessionId)
         },
@@ -1266,7 +1441,12 @@ export class NativeRecoveryCoordinator {
         rebuild.agentId,
       ])
       if (!prepared.ok) throw new Error(prepared.error.message)
-      const settings = prepared.value.session.settings.agents[rebuild.agentId]
+      const roleConfig = resolveSessionRoleConfig(
+        prepared.value.session.settings,
+        rebuild.agentId,
+        rebuild.roleId,
+        { allowLegacyFallback: true },
+      )
       // The existing slot owner reserves a compatible Adapter or refuses before native creation.
       const adapter = await this.core.adapterFor(
         sessionId,
@@ -1316,8 +1496,8 @@ export class NativeRecoveryCoordinator {
           !this.core.disposed &&
           saved !== undefined &&
           !['completed', 'failed', 'superseded'].includes(saved.stage) &&
-          (this.core.conversations.nativeContext(sessionId, rebuild.agentId)?.bindingGeneration ??
-            1) === operation.oldGeneration &&
+          (this.core.conversations.nativeContext(sessionId, rebuild.agentId, rebuild.roleId)
+            ?.bindingGeneration ?? 1) === operation.oldGeneration &&
           (this.core.nativeRebuilds.get(sessionId) === rebuild ||
             adapter.hasActiveBackgroundWork?.(rebuild.rebuildId) === true)
         )
@@ -1326,6 +1506,7 @@ export class NativeRecoveryCoordinator {
         id: rebuild.rebuildId,
         sessionId,
         agentId: rebuild.agentId,
+        roleId: rebuild.roleId,
         bindingGeneration: operation.oldGeneration + 1,
         executorId: dispatchedExecutorId,
         valid: () => current(),
@@ -1334,13 +1515,15 @@ export class NativeRecoveryCoordinator {
         {
           rebuildId: rebuild.rebuildId,
           sessionId,
+          roleId: rebuild.roleId,
+          isSideChat: Boolean(prepared.value.session.parentSessionId),
           resolveImage: (id, _signal) => this.core.resolveRebuildImage(sessionId, id),
           cwd: prepared.value.projectDirectory,
-          model: settings.model,
-          effort: settings.effort,
+          model: roleConfig.model,
+          effort: roleConfig.effort,
           sourceHash,
 
-          permissionMode: prepared.value.session.settings.permissionModes?.[rebuild.agentId],
+          permissionMode: roleConfig.permissionMode,
           ...(operation.provisionalNativeSessionId
             ? { nativeSessionId: operation.provisionalNativeSessionId }
             : {}),
@@ -1401,6 +1584,7 @@ export class NativeRecoveryCoordinator {
         if (
           pending.sessionId === sessionId &&
           pending.agentId === rebuild.agentId &&
+          (pending.roleId ?? LEAD_ROLE_ID) === rebuild.roleId &&
           pending.operationId !== rebuild.rebuildId
         )
           pending.visible = false
@@ -1418,136 +1602,6 @@ export class NativeRecoveryCoordinator {
     }
   }
 
-  async resumeAutomaticRecovery(): Promise<void> {
-    if (this.core.disposed || this.core.gate.nativeQuitSealed()) return
-    for (;;) {
-      const candidates = this.core.conversations.takeSchedulingRecoveryFaults()
-      if (!candidates.length) return
-      for (const { fault, node } of candidates) {
-        try {
-          const settings = this.core.conversations.schedulingSettings()
-          if (
-            !settings.enabled ||
-            this.core.decisionRuntime ||
-            this.core.decisionRecovery ||
-            this.core.conversations.activeSchedulingRuntimeOwner() ||
-            [...this.core.nativeChecks.keys()].some((key) =>
-              key.startsWith(`${node.sessionId}:`),
-            ) ||
-            this.core.gate.operationCount() >= MAX_AGENT_OPERATIONS ||
-            this.core.gate.hasSessionOperation(node.sessionId, false, undefined, true) ||
-            this.core.conversations.archives.blocksSession(node.sessionId) ||
-            this.core.interactions.pendingNativeInteractions(node.sessionId).length
-          )
-            continue
-          const session = this.core.sessions.find(node.sessionId),
-            task = this.core.conversations.collaboration(node.sessionId)
-          if (
-            !session ||
-            session.status === 'archived' ||
-            this.core.projects.find(session.projectId)?.archivedAt ||
-            (task?.automation === 'paused' && task.pauseReason !== 'failure')
-          )
-            continue
-          const run =
-              node.freshnessGuard.runId &&
-              this.core.conversations.findRun(node.freshnessGuard.runId),
-            binding = this.core.conversations.nativeContext(node.sessionId, fault.agentId)
-          if (
-            !run ||
-            run.forkSourceRunId ||
-            run.controlDisposition === 'abandoned' ||
-            !run.nativeSessionId ||
-            this.core.conversations.latestAgentRun(node.sessionId, fault.agentId)?.id !== run.id ||
-            (binding &&
-              (binding.bindingGeneration !== run.bindingGeneration ||
-                binding.nativeSessionId !== run.nativeSessionId)) ||
-            [
-              'user_stopped',
-              'authentication_required',
-              'quota_or_rate_limit',
-              'permission_blocked',
-              'runtime_incompatible',
-            ].includes(run.failureKind ?? '')
-          )
-            continue
-          if (
-            fault.faultKind === 'run' &&
-            run.dispatchPhase === 'ended' &&
-            this.core.conversations.hasCompleteResponse(run.id) &&
-            run.nativeEffectsState === 'settled'
-          )
-            continue
-          const generation = this.core.conversations.schedulingConfigurationGeneration()
-          if (
-            !this.core.conversations.schedulingSettings().enabled ||
-            this.core.disposed ||
-            this.core.gate.nativeQuitSealed() ||
-            this.core.conversations.schedulingConfigurationGeneration() !== generation ||
-            this.core.decisionRuntime ||
-            this.core.decisionRecovery ||
-            this.core.conversations.activeSchedulingRuntimeOwner() ||
-            this.core.gate.hasSessionOperation(node.sessionId, false, undefined, true) ||
-            this.core.interactions.pendingNativeInteractions(node.sessionId).length ||
-            this.core.conversations.archives.blocksSession(node.sessionId)
-          )
-            continue
-          if (
-            fault.faultKind === 'run' &&
-            !run.reexecutedFromRunId &&
-            this.core.conversations.executionInput(run.id)?.proof &&
-            ['not_dispatched', 'settled'].includes(run.nativeEffectsState ?? '') &&
-            !this.core.gate.hasSessionOperation(node.sessionId, true)
-          ) {
-            this.core.executor.launchConfirmedUnsentReexecution(fault.id, node)
-            continue
-          }
-          if (
-            fault.faultKind === 'run' &&
-            ['not_sent', 'rejected'].includes(run.dispatchPhase ?? '')
-          )
-            continue
-          const rebuild =
-            fault.faultKind === 'rebuild'
-              ? this.core.conversations.nativeRebuildOperation(fault.faultId)
-              : undefined
-          if (
-            fault.faultKind === 'rebuild' &&
-            (!rebuild ||
-              rebuild.stage !== 'unconfirmed' ||
-              !rebuild.provisionalNativeSessionId ||
-              !rebuild.sourceHash)
-          )
-            continue
-          const attempt = this.core.conversations.reserveSchedulingRecoveryCheck(
-            fault.id,
-            node,
-            process.pid,
-          )
-          if (!attempt) continue
-          const checking =
-            fault.faultKind === 'rebuild'
-              ? this.checkNativeRebuild(node.sessionId, fault.agentId, rebuild!, attempt.id)
-              : fault.faultKind === 'queue'
-                ? this.inspectPreviousRun(run, true, attempt.id)
-                : this.checkNativeBinding(node.sessionId, fault.agentId, run.id, attempt.id)
-          if (
-            ![...this.core.nativeChecks.values()].some(
-              (entry) => entry.automaticAttemptId === attempt.id,
-            )
-          )
-            this.core.conversations.settleSchedulingRecoveryCheck(attempt.id, {
-              ok: false,
-              physicalReleased: true,
-            })
-          void checking.catch(() => undefined)
-        } catch {
-          // Unavailable/stale facts keep their original manual recovery path; no new card or retry.
-        }
-      }
-    }
-  }
-
   private startNativeCheck(
     key: string,
     controller: AbortController,
@@ -1555,7 +1609,6 @@ export class NativeRecoveryCoordinator {
     options: {
       receiptSessionId?: string
       onPhysicalCompletion?: () => void
-      automaticAttemptId?: string | undefined
       onLogicalTimeout?: () => void
       targetRunId?: string | undefined
     } = {},
@@ -1585,65 +1638,22 @@ export class NativeRecoveryCoordinator {
         }
       },
       phase: 'checking',
-      automaticAttemptId: options.automaticAttemptId,
       targetRunId: options.targetRunId,
-      configurationGeneration: options.automaticAttemptId
-        ? this.core.conversations.schedulingConfigurationGeneration()
-        : undefined,
       ...(options.receiptSessionId ? { receiptSessionId: options.receiptSessionId } : {}),
     }
     this.core.nativeChecks.set(key, owner)
     controller.signal.addEventListener('abort', aborted, { once: true })
-    const timer = options.automaticAttemptId
-      ? setTimeout(
-          () => controller.abort(),
-          Math.max(
-            0,
-            Date.parse(
-              this.core.conversations.schedulingRecoveryAttempt(options.automaticAttemptId)!
-                .deadline,
-            ) - Date.now(),
-          ),
-        )
-      : undefined
-    let workSucceeded = false
-    const work = Promise.resolve()
-      .then(() => {
-        if (
-          options.automaticAttemptId &&
-          Date.now() >=
-            Date.parse(
-              this.core.conversations.schedulingRecoveryAttempt(options.automaticAttemptId)!
-                .deadline,
-            )
-        )
-          controller.abort()
-        controller.signal.throwIfAborted()
-        if (options.automaticAttemptId)
-          this.core.conversations.startSchedulingRecoveryCheck(options.automaticAttemptId)
-        return operation()
-      })
-      .then((result) => {
-        workSucceeded = result.ok
-        return result
-      })
-    owner.task = Promise.race([work, interruption.promise])
-      .then((result) => {
-        if (options.automaticAttemptId)
-          this.core.conversations.settleSchedulingRecoveryCheck(options.automaticAttemptId, {
-            ok: result.ok,
-            physicalReleased: false,
-          })
-        return result
-      })
-      .finally(() => {
-        clearTimeout(timer)
-        controller.signal.removeEventListener('abort', aborted)
-        if (this.core.nativeChecks.get(key) === owner) {
-          owner.phase = 'cleanup_unconfirmed'
-          this.core.archiveAndQuit.nativeMetadataChanged()
-        }
-      })
+    const work = Promise.resolve().then(() => {
+      controller.signal.throwIfAborted()
+      return operation()
+    })
+    owner.task = Promise.race([work, interruption.promise]).finally(() => {
+      controller.signal.removeEventListener('abort', aborted)
+      if (this.core.nativeChecks.get(key) === owner) {
+        owner.phase = 'cleanup_unconfirmed'
+        this.core.archiveAndQuit.nativeMetadataChanged()
+      }
+    })
     void work
       .then(
         () => undefined,
@@ -1651,37 +1661,11 @@ export class NativeRecoveryCoordinator {
       )
       .then(async () => {
         await Promise.all(owner.physicalOperations)
-        if (options.automaticAttemptId)
-          this.core.conversations.settleSchedulingRecoveryCheck(options.automaticAttemptId, {
-            ok: workSucceeded,
-            physicalReleased: true,
-          })
         if (this.core.nativeChecks.get(key) === owner) {
           owner.adapter = undefined
           this.core.nativeChecks.delete(key)
           physical.resolve()
           this.core.archiveAndQuit.nativeMetadataChanged()
-          if (
-            options.automaticAttemptId &&
-            !this.core.disposed &&
-            owner.configurationGeneration ===
-              this.core.conversations.schedulingConfigurationGeneration()
-          ) {
-            const [sessionId, agentId] = key.split(':')
-            if (
-              sessionId &&
-              (agentId === 'codex' || agentId === 'claude' || agentId === 'agy') &&
-              !this.core.interactions.pendingNativeInteractions(sessionId).length &&
-              this.core.conversations.schedulingSettings().credential.configured &&
-              this.core.conversations.proposeRelayNativeRecovery(
-                sessionId,
-                agentId,
-                this.core.conversations.schedulingRecoveryAttempt(options.automaticAttemptId)
-                  ?.faultId,
-              )
-            )
-              this.core.publish(this.core.conversations.metadataPatch(sessionId))
-          }
           this.core.collaboration.schedulePendingRoutedContinuations()
           options.onPhysicalCompletion?.()
         }
@@ -1706,20 +1690,10 @@ export class NativeRecoveryCoordinator {
     const owner = [...this.core.nativeChecks.values()].find(
       (entry) => entry.controller === controller,
     )
-    if (
-      owner?.automaticAttemptId &&
-      Date.now() >=
-        Date.parse(
-          this.core.conversations.schedulingRecoveryAttempt(owner.automaticAttemptId)!.deadline,
-        )
-    )
-      controller.abort()
     if (!owner || controller.signal.aborted)
       throw new Error('The native check is no longer current.')
-    const child = owner.automaticAttemptId ? undefined : new AbortController()
-    const checkSignal = child
-      ? AbortSignal.any([controller.signal, child.signal])
-      : controller.signal
+    const child = new AbortController()
+    const checkSignal = AbortSignal.any([controller.signal, child.signal])
     const interruption = Promise.withResolvers<never>(),
       ownerInterruption = Promise.withResolvers<never>()
     const interrupted = () => interruption.reject(new Error('The native check was interrupted.'))
@@ -1730,29 +1704,15 @@ export class NativeRecoveryCoordinator {
     // Both rejections are also observed while the result/physical branch is awaiting its peer.
     void interruption.promise.catch(() => undefined)
     void ownerInterruption.promise.catch(() => undefined)
-    const timer = child
-      ? setTimeout(() => {
-          try {
-            if (!receiptStage) owner.logicalTimeout()
-          } finally {
-            child.abort()
-          }
-        }, DELIVERY_RECONCILIATION_TIMEOUT_MS)
-      : undefined
+    const timer = setTimeout(() => {
+      try {
+        if (!receiptStage) owner.logicalTimeout()
+      } finally {
+        child.abort()
+      }
+    }, DELIVERY_RECONCILIATION_TIMEOUT_MS)
     try {
-      const operation = begin(
-        owner.automaticAttemptId
-          ? {
-              operationId: owner.automaticAttemptId,
-              recordPhysicalOwner: (physicalOwner) =>
-                this.core.conversations.recordSchedulingCheckPhysicalOwner(
-                  owner.automaticAttemptId!,
-                  physicalOwner,
-                ),
-            }
-          : undefined,
-        checkSignal,
-      )
+      const operation = begin(undefined, checkSignal)
       owner.physicalOperations.add(operation.physicalCompletion)
       void operation.physicalCompletion.then(
         () => owner.physicalOperations.delete(operation.physicalCompletion),
@@ -1772,7 +1732,7 @@ export class NativeRecoveryCoordinator {
         if (!result.ok) throw result.error
         return result.value
       } catch (error) {
-        if (child?.signal.aborted && !controller.signal.aborted)
+        if (child.signal.aborted && !controller.signal.aborted)
           await Promise.race([operation.physicalCompletion, ownerInterruption.promise])
         throw error
       }

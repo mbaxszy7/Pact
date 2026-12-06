@@ -1,35 +1,44 @@
 import type { AgentAdapter, AgentPromptEnvelope } from '@pact/agent-runtime'
 import type {
   AgentRun,
+  AgentSpeed,
   AnchoredComment,
   CollaborationTask,
   ConversationMessageRoute,
   ConversationPatch,
   ConversationSendInput,
   ConversationStreamTrace,
-  DecisionConnection,
   FrozenSkillInvocation,
-  InitialTaskRolesProposal,
-  InputRoutingProposal,
   NativeInteractionDetails,
   NativePermissionDecision,
   NativePermissionRequest,
   NativeQuitPreparation,
   NativeUserInputResult,
   OriginSideChat,
+  RoleCapability,
+  RolePersistence,
   RpcResult,
   RuntimeAgentId,
-  SchedulingHandoff,
   SessionForkResult,
+  SessionPermissionMode,
+  SessionSettings,
   SkillBinding,
   SkillDocument,
   TerminalQuitSummaryRow,
 } from '@pact/contracts'
-import type { PreparedInputDispatch, SessionRepository } from '@pact/persistence'
+import type { SessionRepository } from '@pact/persistence'
+
+import {
+  BUILTIN_ADVISOR_ROLE_ID,
+  defaultLeadPermissionMode,
+  LEAD_ROLE_ID,
+  resolveActiveRoles,
+  resolveAdvisorRole,
+} from '@pact/contracts'
+import { RunOperationConflictError } from '@pact/persistence'
 
 import type { AgentStreamBuffer } from './agent-stream-buffer'
 import type { AgyAcpConnectionPool } from './agy-acp-connection'
-import type { DecisionRuntime } from './decision-runtime'
 import type { FrozenSourceReader } from './frozen-source-reader'
 import type { NativeMemoryReservation } from './native-working-memory'
 import type { RunOutputArchiver } from './run-output-archiver'
@@ -86,6 +95,7 @@ export interface ActiveTitleEnrichment {
 export interface ActiveNativeRebuild {
   adapter?: AgentAdapter | undefined
   agentId: RuntimeAgentId
+  roleId?: string | undefined
   rebuildId: string
   abortController: AbortController
   completion?: Promise<void> | undefined
@@ -99,7 +109,6 @@ export interface CachedAdapter {
   cwd: string
   adapter: AgentAdapter
   appDataDir?: string | undefined
-  peerTargetAgentId?: Exclude<RuntimeAgentId, 'agy'> | undefined
   poolKey?: string | undefined
   connectionPool?: AgyAcpConnectionPool | undefined
   disposeExtra?: (() => Promise<void>) | undefined
@@ -129,31 +138,11 @@ export interface PreparingSend {
   task: Promise<RpcResult<ConversationPatch>>
 }
 
-export interface DecisionInvocationOwner {
-  kind: 'evaluation'
-  operationId: string
-  runtime?: DecisionRuntime | undefined
-  sessionId: string
-  handoff: SchedulingHandoff | undefined
-  controller: AbortController
-  current: () => boolean
-  consulting: boolean
-  reserved?: boolean
-  settling?: boolean
-}
-
 export interface SendOptions {
   collaborationActionReceiptId?: string | undefined
-  preparedInput?: PreparedInputDispatch | undefined
-  inputRouting?: InputRoutingProposal | undefined
-  initialTaskRoles?: InitialTaskRolesProposal | undefined
-  initialRolesConsidered?: boolean
-  preparedSelectionCurrent?: (() => boolean) | undefined
   preparationDeadlineAt?: number | undefined
-  schedulingHandoff?: SchedulingHandoff | undefined
   imageOwnerKey?: string
   preserveDraftComments?: boolean
-  sourceProposalId?: string
   sourceMessageId?: string
   expectedSettingsRevision?: number | undefined
   collaboration?: CollaborationTask | undefined
@@ -161,7 +150,11 @@ export interface SendOptions {
   receivedInputId?: string | undefined
   receivedComments?: AnchoredComment[] | undefined
   queuedRoute?: ConversationMessageRoute | undefined
-  queuedRolePolicy?: CollaborationTask['rolePolicy'] | undefined
+  queuedRoleId?: string | undefined
+  queuedRoleCapability?: RoleCapability | undefined
+  queuedPlanReviewerRoleId?: string | undefined
+  retryOriginalRoleId?: string | undefined
+  retryOriginalTurnWriteAccess?: 'read_only' | 'write' | undefined
   originSideChat?: OriginSideChat | undefined
   syncMainOperationId?: string | undefined
 }
@@ -221,6 +214,8 @@ export interface NativeInteractionOwner {
   id: string
   sessionId: string
   agentId: RuntimeAgentId
+  roleId?: string | undefined
+  rolePersistence?: RolePersistence | undefined
   bindingGeneration?: number
   executorId?: string | undefined
   valid: () => boolean
@@ -230,6 +225,8 @@ export interface PendingPermissionEntry {
   operationId: string
   sessionId: string
   agentId: RuntimeAgentId
+  roleId?: string | undefined
+  rolePersistence?: RolePersistence | undefined
   bindingGeneration: number
   executorId?: string
   visible: boolean
@@ -247,8 +244,6 @@ export interface ActiveNativeCheck {
   physicalOperations: Set<Promise<void>>
   logicalTimeout: () => void
   phase: 'checking' | 'cleanup_unconfirmed'
-  automaticAttemptId?: string | undefined
-  configurationGeneration?: number | undefined
   adapter?: AgentAdapter | undefined
   receiptSessionId?: string | undefined
   targetRunId?: string | undefined
@@ -302,8 +297,6 @@ export interface ForkPreparationEntry {
   task: Promise<RpcResult<SessionForkResult>>
 }
 
-export type DecisionConnectionState = DecisionConnection & { generation: number }
-
 export interface ConversationTerminalCoordinator {
   listBlockingProjectSummaries(projectId: string): TerminalQuitSummaryRow[]
   acquireProjectArchiveLock(projectId: string): () => void
@@ -311,4 +304,93 @@ export interface ConversationTerminalCoordinator {
   listBlockingWorktreeSummaries?(worktreeId: string): TerminalQuitSummaryRow[]
   acquireWorktreeArchiveLock?(worktreeId: string): () => void
   closeWorktreeTerminals?(worktreeId: string): Promise<{ closedAll: boolean }>
+}
+
+export interface ResolvedSessionRoleConfig {
+  readonly roleId: string
+  readonly roleSlug: string
+  readonly roleDisplayName: string
+  readonly roleCapability: RoleCapability
+  readonly model: string | null
+  readonly effort: string | null
+  readonly speed: AgentSpeed
+  readonly permissionMode: SessionPermissionMode
+  readonly instructions: string
+}
+
+export function resolveSessionLeadAndAdvisor(
+  settings: SessionSettings,
+): [RuntimeAgentId, RuntimeAgentId] {
+  const advisor = resolveAdvisorRole(settings.roles)
+  return [settings.lead.agentId, advisor?.agentId ?? settings.lead.agentId]
+}
+
+export function resolveSessionRoleConfig(
+  settings: SessionSettings,
+  agentId: RuntimeAgentId,
+  roleId?: string,
+  options?: { readonly allowLegacyFallback?: boolean | undefined },
+): ResolvedSessionRoleConfig {
+  if (
+    (roleId === LEAD_ROLE_ID && settings.lead.agentId === agentId) ||
+    (!roleId && settings.lead.agentId === agentId)
+  ) {
+    return {
+      roleId: LEAD_ROLE_ID,
+      roleSlug: LEAD_ROLE_ID,
+      roleDisplayName: 'Lead',
+      roleCapability: 'write',
+      model: settings.lead.model,
+      effort: settings.lead.effort,
+      speed: settings.lead.speed ?? 'native',
+      permissionMode:
+        settings.lead.permissionMode ?? defaultLeadPermissionMode(settings.lead.agentId),
+      instructions: '',
+    }
+  }
+  const activeRoles = resolveActiveRoles(settings.roles)
+  const matchedRole = roleId
+    ? (activeRoles.find((role) => role.id === roleId && role.agentId === agentId) ??
+      (options?.allowLegacyFallback
+        ? settings.roles.find((role) => role.id === roleId && role.agentId === agentId)
+        : undefined))
+    : (activeRoles.find(
+        (role) => role.id === BUILTIN_ADVISOR_ROLE_ID && role.agentId === agentId,
+      ) ??
+      activeRoles.find((role) => role.agentId === agentId) ??
+      (options?.allowLegacyFallback
+        ? settings.roles.find((role) => role.agentId === agentId)
+        : undefined))
+  if (matchedRole) {
+    return {
+      roleId: matchedRole.id,
+      roleSlug: matchedRole.slug,
+      roleDisplayName: matchedRole.displayName,
+      roleCapability: matchedRole.capability,
+      model: matchedRole.model,
+      effort: matchedRole.effort,
+      speed: matchedRole.speed ?? 'native',
+      permissionMode: 'ask',
+      instructions: matchedRole.instructions,
+    }
+  }
+  if (options?.allowLegacyFallback) {
+    const fallbackRoleId = roleId ?? `legacy:${agentId}`
+    return {
+      roleId: fallbackRoleId,
+      roleSlug: fallbackRoleId,
+      roleDisplayName: agentId,
+      roleCapability: 'read_only',
+      model: null,
+      effort: null,
+      speed: 'native',
+      permissionMode: defaultLeadPermissionMode(agentId),
+      instructions: '',
+    }
+  }
+  throw new RunOperationConflictError(
+    roleId
+      ? 'The target role is no longer configured in this Session.'
+      : `Agent ${agentId} is no longer configured for any active role in this Session.`,
+  )
 }

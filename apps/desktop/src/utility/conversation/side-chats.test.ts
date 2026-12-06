@@ -17,7 +17,7 @@ import type {
   RuntimeAgentId,
 } from '@pact/contracts'
 
-import { COLLABORATION_PAGE_BYTES } from '@pact/contracts'
+import { COLLABORATION_PAGE_BYTES, defaultBuiltInAdvisorRole } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
@@ -207,16 +207,8 @@ vi.mock('./agy-agent-adapter.js', () => ({ AgyAgentAdapter: createMockAdapter('a
 
 const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle')
 const defaultSettings: DefaultSessionSettings = {
-  primaryAgentId: 'codex',
-  secondaryAgentId: 'claude',
-  agents: {
-    claude: { model: null, effort: null },
-    codex: { model: null, effort: null },
-    agy: { model: null, effort: null },
-  },
-  maxDiscussionRounds: 4,
-  maxReviewCycles: 2,
-  maxRepairAttempts: 2,
+  lead: { agentId: 'codex', model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude')],
 }
 
 const cleanups: Array<() => Promise<void>> = []

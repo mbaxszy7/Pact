@@ -1,6 +1,6 @@
-import type { AgentRun, ConversationPatch, SessionIssues } from '@pact/contracts'
+import type { AgentRun, ConversationPatch, RuntimeAgentId, SessionIssues } from '@pact/contracts'
 
-import { AGENTS, agentDisplayName, resolveActiveAgentPair } from '@pact/contracts'
+import { AGENTS, agentDisplayName, LEAD_ROLE_ID, resolveActiveRoles } from '@pact/contracts'
 import { projectSessionIssues } from '@pact/persistence'
 
 import type { ConversationRuntimeCore } from './conversation-runtime-core'
@@ -21,6 +21,10 @@ import { presentSessionIssues } from './session-issues'
 export class ConversationAdmissionGate {
   constructor(private readonly core: ConversationRuntimeCore) {}
 
+  private get delegations(): ConversationRuntimeCore['delegations'] | undefined {
+    return this.core.delegations
+  }
+
   operationCount(): number {
     return (
       this.core.activeExecutions.size +
@@ -30,6 +34,7 @@ export class ConversationAdmissionGate {
       this.core.nativeRebuilds.size +
       this.core.nativeChecks.size +
       this.core.nativeForks.size +
+      (this.delegations?.activePreparationCount() ?? 0) +
       [...this.core.skillDiscoveries.values()].filter(
         (owner) => ![...owner.readers].some((reader) => reader.reserved),
       ).length
@@ -54,6 +59,11 @@ export class ConversationAdmissionGate {
       ) ||
       this.core.activeExecutions.has(sessionId) ||
       this.core.preparingContinuations.has(sessionId) ||
+      Boolean(
+        allowUnresolvedArchive
+          ? this.delegations?.isAdvancingOrPreparing(sessionId)
+          : this.delegations?.hasPendingDelegation(sessionId),
+      ) ||
       this.core.routingOpenInputs.has(sessionId) ||
       this.core.nativeRebuilds.has(sessionId) ||
       (includeBackground &&
@@ -83,6 +93,7 @@ export class ConversationAdmissionGate {
         sessionId,
         binding.agentId,
         binding.bindingGeneration,
+        binding.roleId,
       )
       if (
         latest &&
@@ -108,6 +119,24 @@ export class ConversationAdmissionGate {
       )
     })
     if (hasBlockedContext) return true
+    const unsettledCold = this.core.conversations.unsettledColdNativeRun(sessionId)
+    if (unsettledCold && unsettledCold.id !== activeExecution?.run.id) {
+      const owner = this.core.nativeObservations.get(unsettledCold.id)
+      const activeColdWork = Boolean(
+        owner?.adapter.hasActiveBackgroundWork?.(unsettledCold.id) &&
+        unsettledCold.executorId &&
+        owner.adapter.backgroundWork?.(unsettledCold.id, unsettledCold.executorId),
+      )
+      if (
+        !owner ||
+        owner.backgroundStop ||
+        owner.backgroundStopUnconfirmed ||
+        unsettledCold.nativeEffectsState === 'unknown' ||
+        !activeColdWork
+      ) {
+        return true
+      }
+    }
     return AGENTS.some((agentId) => {
       if (contexts.some((binding) => binding.agentId === agentId)) return false
       const latest =
@@ -167,6 +196,7 @@ export class ConversationAdmissionGate {
     return (
       [...this.core.preparingSends.values()].some((entry) => belongs(entry.input.sessionId)) ||
       [...this.core.preparingContinuations.values()].some((entry) => belongs(entry.sessionId)) ||
+      (this.delegations?.activeSessionIds().some(belongs) ?? false) ||
       [...this.core.activeExecutions.values()].some((entry) => belongs(entry.run.sessionId)) ||
       [...this.core.nativeRebuilds.keys()].some(belongs) ||
       [...this.core.forkPreparations.keys()].some(belongs) ||
@@ -216,6 +246,7 @@ export class ConversationAdmissionGate {
       [...this.core.preparingContinuations.values()].some((entry) =>
         sessionOverlapsTarget(entry.sessionId),
       ) ||
+      (this.delegations?.activeSessionIds().some(sessionOverlapsTarget) ?? false) ||
       [...this.core.activeExecutions.values()].some((entry) =>
         sessionOverlapsTarget(entry.run.sessionId),
       ) ||
@@ -239,6 +270,7 @@ export class ConversationAdmissionGate {
     return (
       [...this.core.preparingSends.values()].some((owner) => owner.input.sessionId === sessionId) ||
       this.core.preparingContinuations.has(sessionId) ||
+      Boolean(this.delegations?.isAdvancingOrPreparing(sessionId)) ||
       this.core.routingOpenInputs.has(sessionId) ||
       this.core.nativeRebuilds.has(sessionId) ||
       [...this.core.nativeChecks.keys()].some((key) => key.startsWith(`${sessionId}:`)) ||
@@ -258,6 +290,7 @@ export class ConversationAdmissionGate {
       this.core.activeExecutions.size ||
       this.core.preparingSends.size ||
       this.core.preparingContinuations.size ||
+      (this.delegations?.activeSessionIds().length ?? 0) ||
       this.core.routingOpenInputs.size ||
       this.core.nativeRebuilds.size ||
       this.core.nativeChecks.size ||
@@ -298,15 +331,59 @@ export class ConversationAdmissionGate {
     ) {
       return { sessionId, inputGate: 'send_blocked', agents: [] }
     }
-    const runs = AGENTS.map((agentId) => {
-      const context = contexts.find((item) => item.agentId === agentId)
-      return (
-        (!context
-          ? this.core.conversations.unacknowledgedNativeRun(sessionId, agentId)
-          : undefined) ??
-        this.core.conversations.latestAgentRun(sessionId, agentId, context?.bindingGeneration)
+    const session = this.core.sessions.find(sessionId)
+    const activeRoles = session ? resolveActiveRoles(session.settings.roles) : []
+    const activeRoleIds = session
+      ? [LEAD_ROLE_ID, ...activeRoles.map((role) => role.id)]
+      : undefined
+    const roleDisplayNames = session
+      ? new Map<string, string>([
+          [LEAD_ROLE_ID, 'Lead'],
+          ...session.settings.roles.map((role) => [role.id, role.displayName] as const),
+        ])
+      : undefined
+    const rebuildOperations = this.core.conversations.rebuildOperations(sessionId)
+    const runById = new Map<string, AgentRun>()
+    const addRun = (candidate: AgentRun | undefined): void => {
+      if (candidate && !runById.has(candidate.id)) runById.set(candidate.id, candidate)
+    }
+    const roleTargets = new Map<string, RuntimeAgentId>()
+    if (session) {
+      roleTargets.set(LEAD_ROLE_ID, session.settings.lead.agentId)
+      for (const role of session.settings.roles) {
+        if (!role.retiredAt) roleTargets.set(role.id, role.agentId)
+      }
+    }
+    for (const ctx of contexts) {
+      if (ctx.roleId) roleTargets.set(ctx.roleId, ctx.agentId)
+    }
+    for (const entry of rebuildOperations) {
+      if (entry.roleId) roleTargets.set(entry.roleId, entry.agentId)
+    }
+    for (const [roleId, agentId] of roleTargets) {
+      const context = contexts.find((item) => (item.roleId ?? LEAD_ROLE_ID) === roleId)
+      addRun(this.core.conversations.unacknowledgedNativeRun(sessionId, agentId, roleId))
+      addRun(
+        this.core.conversations.latestAgentRun(
+          sessionId,
+          agentId,
+          context?.bindingGeneration,
+          roleId,
+        ),
       )
-    })
+    }
+    for (const agentId of AGENTS) {
+      const context = contexts.find((item) => item.agentId === agentId)
+      addRun(this.core.conversations.unacknowledgedNativeRun(sessionId, agentId))
+      addRun(this.core.conversations.latestAgentRun(sessionId, agentId, context?.bindingGeneration))
+    }
+    addRun(this.core.conversations.unacknowledgedNativeRun(sessionId))
+    addRun(this.core.conversations.unsettledColdNativeRun(sessionId))
+    const activeExecution = this.core.activeExecutions.get(sessionId)
+    if (activeExecution) {
+      addRun(this.core.conversations.findRun(activeExecution.run.id) ?? activeExecution.run)
+    }
+    const runs: Array<AgentRun | undefined> = [...runById.values()]
     const cursors = contexts.map((context) =>
       context.lastRunId ? this.core.conversations.findRun(context.lastRunId) : undefined,
     )
@@ -317,16 +394,13 @@ export class ConversationAdmissionGate {
       }
       return !this.core.conversations.hasCompleteResponse(run.id) ? [run.id] : []
     })
-    const session = this.core.sessions.find(sessionId)
-    const activeAgents = session ? resolveActiveAgentPair(session.settings) : undefined
-    const rebuildOperations = this.core.conversations.rebuildOperations(sessionId)
-    const activeExecution = this.core.activeExecutions.get(sessionId)
     const stoppingRunId = activeExecution?.cancelledByUser ? activeExecution.run.id : undefined
-    const projection = activeAgents
+    const projection = activeRoleIds
       ? projectSessionIssues(sessionId, contexts, runs, cursors, incomplete, rebuildOperations, {
           isArchivedRejection: isCodexArchivedSessionRejection,
           sanitize: safeNativePermissionText,
-          activeAgents,
+          activeRoleIds,
+          roleDisplayNames,
           ...(stoppingRunId ? { stoppingRunId } : {}),
         })
       : presentSessionIssues(
@@ -375,16 +449,23 @@ export class ConversationAdmissionGate {
           }
         }
       }
-      if (this.core.nativeChecks.has(`${sessionId}:${issue.agentId}:rebuild`)) {
+      if (
+        issue.rebuildId &&
+        this.core.nativeChecks.has(`${sessionId}:${issue.agentId}:rebuild:${issue.rebuildId}`)
+      ) {
         issue.phase = 'checking'
         issue.action = 'none'
         issue.title = `Checking ${agentDisplayName(issue.agentId)} session`
         issue.reason = ''
       }
+      if (activeExecution && issue.runId === activeExecution.run.id && issue.action !== 'none') {
+        issue.action = 'none'
+      }
       issue.abandon ||= this.core.conversations.bindingHasUnsettledWork(
         sessionId,
         issue.agentId,
         issue.generation,
+        issue.roleId,
       )
     }
     if (activeExecution?.cancelledByUser) {

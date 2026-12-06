@@ -43,6 +43,12 @@ import {
   type WorkspaceFileChange,
   type WorktreeDeliveryStatus,
   type UtilityResponse,
+  MAX_COMPACT_ROSTER_BYTES,
+  MAX_DELEGATION_MICRO_LEDGER_BYTES,
+  buildLeadCompactRosterPrompt,
+  defaultBuiltInAdvisorRole,
+  roleDelegationRespondInputSchema,
+  revokeDelegationPolicyInputSchema,
 } from '@pact/contracts'
 import { PactDatabase, paginateWorkspaceFileList } from '@pact/persistence'
 import { agentEventJournal, nativeAgentContexts, sessions } from '@pact/persistence/schema'
@@ -236,16 +242,8 @@ describe('Wire-protocol byte budgets (Iteration A M5 gate)', () => {
       db.sessionRepository.create(
         { id: sessionId, projectId, title: 'Wire Budget Session', createdAt: fixedTimestamp },
         {
-          primaryAgentId: 'codex',
-          secondaryAgentId: 'claude',
-          agents: {
-            claude: { model: null, effort: null },
-            codex: { model: null, effort: null },
-            agy: { model: null, effort: null },
-          },
-          maxDiscussionRounds: 3,
-          maxReviewCycles: 2,
-          maxRepairAttempts: 2,
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('claude')],
         },
       )
 
@@ -706,16 +704,8 @@ describe('Wire-protocol byte budgets (Iteration A M5 gate)', () => {
       db.sessionRepository.create(
         { id: sessionId, projectId, title: 'Sync Budget Session', createdAt: fixedTimestamp },
         {
-          primaryAgentId: 'codex',
-          secondaryAgentId: 'claude',
-          agents: {
-            claude: { model: null, effort: null },
-            codex: { model: null, effort: null },
-            agy: { model: null, effort: null },
-          },
-          maxDiscussionRounds: 3,
-          maxReviewCycles: 2,
-          maxRepairAttempts: 2,
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('claude')],
         },
       )
       for (let seq = 0; seq < 6; seq += 1) {
@@ -1005,7 +995,6 @@ describe('Wire-protocol byte budgets (Iteration A M5 gate)', () => {
       ],
       activities: [],
       activityStates: [],
-      relaySchedulingDecision: null,
       rebuildInputRecovery: null,
       pendingNativeInteractions: [],
       nativeContexts: [
@@ -1022,7 +1011,6 @@ describe('Wire-protocol byte budgets (Iteration A M5 gate)', () => {
     }
     const bounded = boundConversationPatchToBudget(structuredClone(oversizedPatch))
     expect(bounded.receivedInputIds).toEqual([userMessageId])
-    expect(bounded.relaySchedulingDecision).toBeNull()
     expect(bounded.rebuildInputRecovery).toBeNull()
     expect(bounded.pendingNativeInteractions).toEqual([])
     expect(bounded.runs[0]?.nativeSessionId).toBeUndefined()
@@ -1045,22 +1033,15 @@ describe('Wire-protocol byte budgets (Iteration A M5 gate)', () => {
       db.sessionRepository.create(
         { id: sessionId, projectId, title: 'Patch Budget Session', createdAt: fixedTimestamp },
         {
-          primaryAgentId: 'codex',
-          secondaryAgentId: 'claude',
-          agents: {
-            claude: { model: null, effort: null },
-            codex: { model: null, effort: null },
-            agy: { model: null, effort: null },
-          },
-          maxDiscussionRounds: 3,
-          maxReviewCycles: 2,
-          maxRepairAttempts: 2,
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('claude')],
         },
       )
       db.drizzle
         .insert(nativeAgentContexts)
         .values({
           sessionId,
+          roleId: 'lead',
           agentId: 'codex',
           nativeSessionId: 'S'.repeat(70_000),
           bindingGeneration: 1,
@@ -1154,16 +1135,8 @@ describe('Wire-protocol byte budgets (Iteration A M5 gate)', () => {
         input: {
           sessionId: randomUUID(),
           settings: {
-            primaryAgentId: 'codex',
-            secondaryAgentId: 'claude',
-            agents: {
-              claude: { model: null, effort: null },
-              codex: { model: null, effort: null },
-              agy: { model: null, effort: null },
-            },
-            maxDiscussionRounds: 3,
-            maxReviewCycles: 2,
-            maxRepairAttempts: 2,
+            lead: { agentId: 'codex', model: null, effort: null },
+            roles: [defaultBuiltInAdvisorRole('claude')],
           },
         },
       },
@@ -1207,5 +1180,116 @@ describe('Wire-protocol byte budgets (Iteration A M5 gate)', () => {
         'session-settings.save.response',
       ].toSorted(),
     )
+  })
+
+  it('keeps worst-case combined ConversationPatch (8 nativeContexts + 4 delegations + 4 message deltas) strictly within 64 KiB', () => {
+    const sessionId = randomUUID()
+    const rootMessageId = randomUUID()
+    const parentRunId = randomUUID()
+    const combined: ConversationPatch = {
+      ...makeBasePatch(sessionId, ''),
+      nativeContexts: Array.from({ length: 8 }, (_, idx) => ({
+        sessionId,
+        roleId: idx === 0 ? 'lead' : randomUUID(),
+        agentId: (['claude', 'codex', 'agy'] as const)[idx % 3]!,
+        nativeSessionId: `native-session-${idx}-${randomUUID()}`,
+        bindingGeneration: idx + 1,
+        state: 'active' as const,
+        continuationState: 'recovery_required' as const,
+        recoveryReason: 'x'.repeat(200),
+        recoveryAction: 'rebuild' as const,
+        recoveryFailureKind: 'transient_transport' as const,
+        recoveryFailureMessage: 'y'.repeat(256),
+        lastRunId: randomUUID(),
+        executorId: randomUUID(),
+        updatedAt: fixedTimestamp,
+      })),
+      delegations: Array.from({ length: 4 }, (_, idx) => ({
+        id: randomUUID(),
+        sessionId,
+        rootUserMessageId: rootMessageId,
+        parentRunId,
+        turnSequenceOrdinal: idx + 1,
+        targetRoleId: randomUUID(),
+        targetRoleSlug: `specialist-${idx + 1}`,
+        targetRoleDisplayName: `Specialist Role ${idx + 1}`,
+        targetRoleRevision: idx + 1,
+        targetAgentId: (['claude', 'codex', 'agy'] as const)[idx % 3]!,
+        capability: idx % 2 === 0 ? ('write' as const) : ('read_only' as const),
+        turnWriteAccess: idx % 2 === 0 ? ('write' as const) : ('read_only' as const),
+        status: 'awaiting_approval' as const,
+        approvalKind: idx % 2 === 0 ? ('write_git' as const) : ('limit_read_only' as const),
+        goal: 'g'.repeat(240),
+        doneCriteria: 'c'.repeat(240),
+        createdAt: fixedTimestamp,
+        updatedAt: fixedTimestamp,
+      })),
+      messages: Array.from({ length: 4 }, (_, idx) => ({
+        message: {
+          id: randomUUID(),
+          sessionId,
+          role: 'assistant' as const,
+          agentId: 'codex' as const,
+          state: 'streaming' as const,
+          sequence: 50 + idx,
+          createdAt: fixedTimestamp,
+          updatedAt: fixedTimestamp,
+          contentRevision: 4,
+        },
+        mode: 'append' as const,
+        previousRevision: 3,
+        text: 'd'.repeat(8 * 1024),
+        hasActivities: true,
+        hasComments: false,
+      })),
+    }
+
+    const parsed = conversationPatchSchema.parse(combined)
+    expect(parsed.nativeContexts).toHaveLength(8)
+    expect(parsed.delegations).toHaveLength(4)
+    expect(parsed.messages).toHaveLength(4)
+    assertFitsBudget(
+      'Worst-case combined ConversationPatch (8 nativeContexts + 4 delegations + 4 deltas)',
+      parsed,
+      CONVERSATION_PATCH_BYTES,
+    )
+  })
+
+  it('keeps Lead compact roster (<= 4 KiB) and delegation control RPC payloads strictly bounded', () => {
+    const roles = [
+      defaultBuiltInAdvisorRole('claude'),
+      ...Array.from({ length: 12 }, (_, idx) => ({
+        id: randomUUID(),
+        slug: `role-${idx + 1}`,
+        isBuiltin: false,
+        displayName: `Specialist ${idx + 1}`,
+        specialty: 'Focused domain expertise for Pact modules and architecture checks.',
+        capability: idx % 2 === 0 ? ('read_only' as const) : ('write' as const),
+        ...(idx % 2 === 1 ? { writeScope: ['apps/desktop/src/**'] } : {}),
+        agentId: (['claude', 'codex', 'agy'] as const)[idx % 3]!,
+        model: null,
+        effort: null,
+        speed: 'native' as const,
+        instructions: '',
+        position: idx + 1,
+      })),
+    ]
+    const roster = buildLeadCompactRosterPrompt(roles)
+    expect(Buffer.byteLength(roster, 'utf8')).toBeLessThanOrEqual(MAX_COMPACT_ROSTER_BYTES)
+    expect(MAX_DELEGATION_MICRO_LEDGER_BYTES).toBe(2 * 1024)
+
+    const respondInput = roleDelegationRespondInputSchema.parse({
+      sessionId: randomUUID(),
+      delegationId: randomUUID(),
+      decision: 'disable_limit_and_allow',
+    })
+    assertFitsBudget('delegation.respond.request input', respondInput, 1024)
+
+    const revokeInput = revokeDelegationPolicyInputSchema.parse({
+      sessionId: randomUUID(),
+      kind: 'write_role_grant',
+      roleId: randomUUID(),
+    })
+    assertFitsBudget('delegation.policy.revoke.request input', revokeInput, 1024)
   })
 })

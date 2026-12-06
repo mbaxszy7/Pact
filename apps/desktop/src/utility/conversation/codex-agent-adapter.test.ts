@@ -80,7 +80,6 @@ import {
   type AgentSteerInput,
 } from '@pact/agent-runtime'
 
-import { planRevisionFixture } from '../../../../../packages/persistence/src/plan-revision-guidance.test-support.js'
 import {
   CODEX_TURN_ACCEPT_TIMEOUT_MS,
   CODEX_THREAD_RPC_TIMEOUT_MS,
@@ -95,6 +94,7 @@ import { codexProcessEnvironment } from './codex-process-environment.js'
 import { cleanTitle } from './codex/types'
 import { phase1ReplyInput, planRunInput } from './collaboration-fixture.test-support.js'
 import { nativeWorkerFixture } from './native-workers-fixture.test-support.js'
+import { planRevisionFixture } from './plan-revision-fixture.test-support.js'
 
 describe('owned Codex loopback environment', () => {
   it('adds only local hosts while preserving external proxy configuration and its source', () => {
@@ -2936,99 +2936,6 @@ describe('Codex Agent lifecycle', () => {
     },
   )
 
-  it('projects a peer Proposal only after the App Server returns the loopback structured receipt', async () => {
-    let peerUrl: string | undefined
-    let peerServer: string | undefined
-    const child = fakeCodexProcess((request, respond, notify) => {
-      const id = Reflect.get(request, 'id')
-      const method = Reflect.get(request, 'method')
-      if (method === 'initialize') respond({ id, result: {} })
-      else if (method === 'thread/start') {
-        const params = Reflect.get(request, 'params') as object
-        const config = Reflect.get(params, 'config') as object
-        const [key, pact] = Object.entries(config).find(([name]) =>
-          name.startsWith('mcp_servers.'),
-        )!
-        peerServer = key.slice('mcp_servers.'.length)
-        peerUrl = Reflect.get(pact, 'url') as string
-        respond({ id, result: { thread: { id: 'thread-1' } } })
-      } else if (method === 'turn/start') {
-        respond({ id, result: { turn: { id: 'turn-1' } } })
-        void (async () => {
-          if (!peerUrl) throw new Error('Missing Pact peer Tool URL.')
-          const rpc = (await fetch(peerUrl, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({
-              jsonrpc: '2.0',
-              id: 1,
-              method: 'tools/call',
-              params: {
-                name: 'request_peer_assistance',
-                arguments: { target: 'claude', kind: 'review', reason: 'Review this answer.' },
-              },
-            }),
-          }).then((response) => response.json())) as object
-          notify({
-            method: 'item/completed',
-            params: {
-              threadId: 'thread-1',
-              turnId: 'turn-1',
-              item: {
-                id: 'peer-call',
-                type: 'mcpToolCall',
-                server: peerServer,
-                tool: 'request_peer_assistance',
-                status: 'completed',
-                arguments: { target: 'claude', kind: 'review', reason: 'Review this answer.' },
-                result: Reflect.get(rpc, 'result'),
-                error: null,
-              },
-            },
-          })
-          notify({
-            method: 'turn/completed',
-            params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } },
-          })
-        })()
-      }
-    })
-    const adapter = new CodexAgentAdapter('/fake/codex', forkingFactory(child))
-    const events = []
-    try {
-      for await (const event of adapter.run(
-        {
-          runId: 'run-peer',
-          sessionId: 'session-1',
-          peerAssistanceAllowed: true,
-          cwd: '/project',
-          model: null,
-          effort: null,
-          promptEnvelope: {
-            version: 'pact-agent-prompt-v1',
-            sessionId: 'session-1',
-            message: { id: 'message-1', content: 'Review this change' },
-            comments: [],
-          },
-        },
-        new AbortController().signal,
-      )) {
-        events.push(event)
-        if (event.type === 'turn.completed') break
-      }
-      expect(events.filter((event) => event.type === 'peer.assistance.requested')).toMatchObject([
-        {
-          agentId: 'codex',
-          targetAgentId: 'claude',
-          kind: 'review',
-          reason: 'Review this answer.',
-        },
-      ])
-    } finally {
-      await adapter.dispose()
-    }
-  })
-
   it('publishes terminal completion without waiting for title enrichment', async () => {
     const child = fakeCodexProcess((request, respond, notify) => {
       const id = Reflect.get(request, 'id')
@@ -5512,9 +5419,7 @@ it.each(['cold', 'loaded'] as const)(
       expect(blocks.some((block) => block.text?.includes('For legacy calls'))).toBe(true)
       expect(
         blocks.some((block) =>
-          /tools\["mcp__pact_peer_[a-f0-9]{32}__read_collaboration_source"\]/u.test(
-            block.text ?? '',
-          ),
+          block.text?.includes('tools["mcp__pact_lead__read_collaboration_source"]'),
         ),
       ).toBe(true)
     } finally {
@@ -5677,6 +5582,8 @@ it.each([
   'codex_cli_rs/0.163.0',
   'pact/0.167.0',
   'codex_cli_rs/0.167.0',
+  'pact/0.171.0',
+  'codex_cli_rs/0.171.0',
   'pact/0.162.1',
   'pact/0.164.0',
   'unknown',
@@ -5688,7 +5595,7 @@ it.each([
       collaborationAuthorization: _authorization,
       ...prompt
     } = planRunInput('codex').promptEnvelope
-    const supported = /^(?:pact|codex_cli_rs)\/0\.(?:163|167)\.0$/u.test(version)
+    const supported = /^(?:pact|codex_cli_rs)\/0\.(?:163|167|171)\.0$/u.test(version)
     const runId = randomUUID(),
       grant = randomUUID(),
       batchId = randomUUID(),
@@ -5773,241 +5680,6 @@ it.each([
     }
   },
 )
-
-it('replaces an idle loaded-thread connection when the Session active peer swaps from claude to agy so tools/list reloads target=[agy] while preserving nativeSessionId', async () => {
-  const {
-    collaboration: _workflow,
-    collaborationAuthorization: _authorization,
-    ...prompt
-  } = planRunInput('codex').promptEnvelope
-
-  let currentPeer: 'claude' | 'agy' = 'claude'
-  const spawnedProcessIds: number[] = []
-  const observedServerNames: string[] = []
-  const cachedTargetEnumsByProcess: Array<string[]> = []
-  let nextProcessId = 0
-
-  const adapter = new CodexAgentAdapter(
-    '/fake/codex',
-    () => {
-      const processId = ++nextProcessId
-      spawnedProcessIds.push(processId)
-      // Simulate real Codex App Server behavior: once a thread is loaded in this process,
-      // subsequent thread/resume calls in the SAME process keep the initial MCP tools/list schema!
-      const loadedThreadEnums = new Map<string, string[]>()
-      let loadedServerName = ''
-      let loadedUrl = ''
-
-      const handleThreadOpen = (
-        request: object,
-        respond: (payload: object) => void,
-        isResume: boolean,
-      ): void => {
-        const id = Reflect.get(request, 'id')
-        const params = (Reflect.get(request, 'params') ?? {}) as Record<string, unknown>
-        const threadId = isResume ? String(params['threadId']) : 'peer-swap-thread'
-        const config = (params['config'] ?? {}) as Record<string, unknown>
-        const [mcpKey, mcpVal] = Object.entries(config).find(([k]) => k.startsWith('mcp_servers.'))!
-        const serverName = mcpKey.slice('mcp_servers.'.length)
-        const url = String((mcpVal as Record<string, unknown>)['url'])
-        observedServerNames.push(serverName)
-
-        void (async () => {
-          if (!loadedThreadEnums.has(threadId)) {
-            loadedServerName = serverName
-            loadedUrl = url
-            const listRpc = (await fetch(url, {
-              method: 'POST',
-              headers: { 'content-type': 'application/json', connection: 'close' },
-              body: JSON.stringify({
-                jsonrpc: '2.0',
-                id: 1,
-                method: 'tools/list',
-                params: {},
-              }),
-            }).then((r) => r.json())) as Record<string, unknown>
-            const tools = ((listRpc['result'] as Record<string, unknown>)['tools'] ?? []) as Array<
-              Record<string, unknown>
-            >
-            const peerTool = tools.find((t) => t['name'] === 'request_peer_assistance')!
-            const inputSchema = peerTool['inputSchema'] as Record<string, unknown>
-            const props = inputSchema['properties'] as Record<string, Record<string, unknown>>
-            const targetEnum = (props['target']?.['enum'] ?? []) as string[]
-            loadedThreadEnums.set(threadId, targetEnum)
-            cachedTargetEnumsByProcess.push(targetEnum)
-          }
-          respond({
-            id,
-            result: {
-              model: 'gpt-5.4',
-              reasoningEffort: 'high',
-              thread: { id: threadId },
-            },
-          })
-        })()
-      }
-
-      const child = fakeCodexProcess(
-        (request, respond, notify) => {
-          const id = Reflect.get(request, 'id')
-          const method = String(Reflect.get(request, 'method'))
-          const params = (Reflect.get(request, 'params') ?? {}) as Record<string, unknown>
-          if (method === 'initialize') {
-            respond({ id, result: { userAgent: 'codex_cli_rs/0.163.0' } })
-          } else if (method === 'thread/start') {
-            handleThreadOpen(request, respond, false)
-          } else if (method === 'turn/start') {
-            const threadId = String(params['threadId'])
-            const turnId = `turn-${processId}-${randomUUID().slice(0, 8)}`
-            respond({ id, result: { turn: { id: turnId } } })
-            void (async () => {
-              const targetEnum = loadedThreadEnums.get(threadId) ?? []
-              const target = targetEnum[0]
-              const callRpc = (await fetch(loadedUrl, {
-                method: 'POST',
-                headers: { 'content-type': 'application/json', connection: 'close' },
-                body: JSON.stringify({
-                  jsonrpc: '2.0',
-                  id: 2,
-                  method: 'tools/call',
-                  params: {
-                    name: 'request_peer_assistance',
-                    arguments: {
-                      target,
-                      kind: 'review',
-                      reason: `Consult ${target}`,
-                    },
-                  },
-                }),
-              }).then((r) => r.json())) as Record<string, unknown>
-              const toolResult = callRpc['result'] as Record<string, unknown>
-              notify({
-                method: 'item/completed',
-                params: {
-                  threadId,
-                  turnId,
-                  item: {
-                    id: `peer-call-${processId}`,
-                    type: 'mcpToolCall',
-                    server: loadedServerName,
-                    tool: 'request_peer_assistance',
-                    status: 'completed',
-                    error: null,
-                    arguments: {
-                      target,
-                      kind: 'review',
-                      reason: `Consult ${target}`,
-                    },
-                    result: toolResult,
-                  },
-                },
-              })
-              notify({
-                method: 'turn/completed',
-                params: { threadId, turn: { id: turnId, status: 'completed' } },
-              })
-            })()
-          }
-        },
-        (request, respond) => {
-          if (Reflect.get(request, 'method') === 'thread/resume') {
-            handleThreadOpen(request, respond, true)
-            return true
-          }
-          return false
-        },
-      )
-      return {
-        child,
-        close: async () => {
-          child.emit('exit', 0, null)
-          child.emit('close', 0, null)
-        },
-      }
-    },
-    {},
-    undefined,
-    () => currentPeer,
-  )
-
-  const runEvents = async (runInput: AgentRunInput): Promise<NormalizedAgentEvent[]> => {
-    const events: NormalizedAgentEvent[] = []
-    for await (const event of adapter.run(runInput, new AbortController().signal)) {
-      events.push(event)
-    }
-    return events
-  }
-
-  try {
-    // Turn 1: Session pair is (codex, claude) -> starts thread-1 with target=['claude']
-    const turn1Events = await runEvents({
-      runId: randomUUID(),
-      sessionId: prompt.sessionId,
-      cwd: '/project',
-      model: 'gpt-5.4',
-      effort: 'high',
-      peerAssistanceAllowed: true,
-      promptEnvelope: { ...prompt },
-    })
-    expect(spawnedProcessIds).toEqual([1])
-    expect(cachedTargetEnumsByProcess).toEqual([['claude']])
-    expect(turn1Events).toContainEqual(
-      expect.objectContaining({
-        type: 'peer.assistance.requested',
-        targetAgentId: 'claude',
-      }),
-    )
-
-    // Turn 2: Same pair (codex, claude) on existing thread -> reuses Process 1 without restarting!
-    const turn2Events = await runEvents({
-      runId: randomUUID(),
-      sessionId: prompt.sessionId,
-      nativeSessionId: 'peer-swap-thread',
-      cwd: '/project',
-      model: 'gpt-5.4',
-      effort: 'high',
-      peerAssistanceAllowed: true,
-      promptEnvelope: { ...prompt },
-    })
-    expect(spawnedProcessIds).toEqual([1])
-    expect(turn2Events).toContainEqual(
-      expect.objectContaining({
-        type: 'peer.assistance.requested',
-        targetAgentId: 'claude',
-      }),
-    )
-
-    // Turn 3: Session replaces claude with agy -> replaces idle Process 1 with Process 2,
-    // rotates peerServerName, resumes 'peer-swap-thread' with preserved history, and reloads tools/list with target=['agy']!
-    currentPeer = 'agy'
-    const turn3Events = await runEvents({
-      runId: randomUUID(),
-      sessionId: prompt.sessionId,
-      nativeSessionId: 'peer-swap-thread',
-      cwd: '/project',
-      model: 'gpt-5.4',
-      effort: 'high',
-      peerAssistanceAllowed: true,
-      promptEnvelope: { ...prompt },
-    })
-    expect(spawnedProcessIds).toEqual([1, 2])
-    expect(observedServerNames[2]).not.toBe(observedServerNames[0])
-    expect(cachedTargetEnumsByProcess).toEqual([['claude'], ['agy']])
-    expect(turn3Events).toContainEqual({
-      agentId: 'codex',
-      type: 'session.started',
-      nativeSessionId: 'peer-swap-thread',
-    })
-    expect(turn3Events).toContainEqual(
-      expect.objectContaining({
-        type: 'peer.assistance.requested',
-        targetAgentId: 'agy',
-      }),
-    )
-  } finally {
-    await adapter.dispose()
-  }
-})
 
 describe('Wave 6A Codex TurnSession adversarial regressions', () => {
   it('Shard 3 #1/#3: records accepted/running before run.speed.resolved, skips turn/interrupt after rootTerminal, and persists paused root fileChange before settling', async () => {
@@ -6258,18 +5930,19 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
     })
 
     try {
+      const sessionId = randomUUID()
       const runAId = randomUUID()
       const runAEvents: NormalizedAgentEvent[] = []
       for await (const ev of adapter.run(
         {
           runId: runAId,
-          sessionId: randomUUID(),
+          sessionId,
           cwd: '/project',
           model: 'gpt-5.4',
           effort: 'high',
           promptEnvelope: {
             version: 'pact-agent-prompt-v1',
-            sessionId: randomUUID(),
+            sessionId,
             message: { id: randomUUID(), content: 'Run A' },
             comments: [],
           },
@@ -6293,14 +5966,14 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
       for await (const ev of adapter.run(
         {
           runId: randomUUID(),
-          sessionId: randomUUID(),
+          sessionId,
           nativeSessionId: 'th-shared-hook',
           cwd: '/project',
           model: 'gpt-5.4',
           effort: 'high',
           promptEnvelope: {
             version: 'pact-agent-prompt-v1',
-            sessionId: randomUUID(),
+            sessionId,
             message: { id: randomUUID(), content: 'Run B' },
             comments: [],
           },
@@ -6512,6 +6185,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
       expect(errMsg).not.toContain('SENSITIVE_MARKER_DATA')
 
       // 3. Cancelled thread/settings/update holds physical barrier blocking next Run on same thread (Shard 3 #5).
+      const barrierSessionId = randomUUID()
       const barrierRun1Id = randomUUID()
       const abort1 = new AbortController()
       const run1Promise = (async () => {
@@ -6519,7 +6193,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
         for await (const ev of adapter.run(
           {
             runId: barrierRun1Id,
-            sessionId: randomUUID(),
+            sessionId: barrierSessionId,
             nativeSessionId: 'th-barrier',
             cwd: '/project',
             model: 'gpt-5.4',
@@ -6527,7 +6201,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
             permissionMode: 'full',
             promptEnvelope: {
               version: 'pact-agent-prompt-v1',
-              sessionId: randomUUID(),
+              sessionId: barrierSessionId,
               message: { id: randomUUID(), content: 'Update perms' },
               comments: [],
             },
@@ -6549,7 +6223,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
         for await (const ev of adapter.run(
           {
             runId: randomUUID(),
-            sessionId: randomUUID(),
+            sessionId: barrierSessionId,
             nativeSessionId: 'th-barrier',
             cwd: '/project',
             model: 'gpt-5.4',
@@ -6557,7 +6231,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
             permissionMode: 'full',
             promptEnvelope: {
               version: 'pact-agent-prompt-v1',
-              sessionId: randomUUID(),
+              sessionId: barrierSessionId,
               message: { id: randomUUID(), content: 'After barrier' },
               comments: [],
             },
@@ -6686,6 +6360,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
     })
 
     try {
+      const sessionId = randomUUID()
       const abortA = new AbortController()
       const runAId = randomUUID()
       const runAPromise = (async () => {
@@ -6693,13 +6368,13 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
         for await (const ev of adapter.run(
           {
             runId: runAId,
-            sessionId: randomUUID(),
+            sessionId,
             cwd: '/project',
             model: 'gpt-5.4',
             effort: 'high',
             promptEnvelope: {
               version: 'pact-agent-prompt-v1',
-              sessionId: randomUUID(),
+              sessionId,
               message: { id: randomUUID(), content: 'Run A pre-ACK stop' },
               comments: [],
             },
@@ -6727,14 +6402,14 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
       for await (const ev of adapter.run(
         {
           runId: randomUUID(),
-          sessionId: randomUUID(),
+          sessionId,
           nativeSessionId: 'th-preack-iso',
           cwd: '/project',
           model: 'gpt-5.4',
           effort: 'high',
           promptEnvelope: {
             version: 'pact-agent-prompt-v1',
-            sessionId: randomUUID(),
+            sessionId,
             message: { id: randomUUID(), content: 'Run B on same thread' },
             comments: [],
           },

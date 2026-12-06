@@ -77,7 +77,7 @@ function postPayload(url: string, payload: string, chunked = false): Promise<Rpc
 
 let callId = 0
 
-function callTool(url: string, args: unknown, name = 'request_peer_assistance'): Promise<RpcReply> {
+function callTool(url: string, args: unknown, name = 'publish_session_title'): Promise<RpcReply> {
   callId += 1
   return postJson(url, {
     jsonrpc: '2.0',
@@ -101,12 +101,12 @@ function resultText(reply: RpcReply): string | undefined {
   return typeof text === 'string' ? text : undefined
 }
 
-function proposalReceipt(reply: RpcReply): { accepted?: boolean; receipt?: string } | undefined {
+function titleReceipt(reply: RpcReply): { accepted?: boolean; receipt?: string } | undefined {
   const structured = resultOf(reply).structuredContent
   if (!structured || typeof structured !== 'object') return undefined
-  const proposal = Reflect.get(structured, 'pactPeerProposal')
-  if (!isRecord(proposal)) return undefined
-  const { accepted, receipt } = proposal
+  const title = Reflect.get(structured, 'pactSessionTitle')
+  if (!isRecord(title)) return undefined
+  const { accepted, receipt } = title
   if (typeof accepted !== 'boolean' || typeof receipt !== 'string') return undefined
   return { accepted, receipt }
 }
@@ -114,12 +114,12 @@ function proposalReceipt(reply: RpcReply): { accepted?: boolean; receipt?: strin
 const started: PactPeerToolServer[] = []
 
 async function startServer(
-  allowed = true,
+  requestTitle = true,
 ): Promise<{ server: PactPeerToolServer; url: string; receipt: string }> {
   const server = new PactPeerToolServer()
   started.push(server)
   const url = await server.start()
-  const receipt = server.beginTurn('claude', allowed)
+  const receipt = server.beginTurn('claude', false, undefined, requestTitle)
   return { server, url, receipt }
 }
 
@@ -169,60 +169,57 @@ describe('PactPeerToolServer transport and admission', () => {
     expect(Array.isArray(tools)).toBe(true)
     if (!Array.isArray(tools)) throw new Error('Expected a tools array.')
     const tool: unknown = tools.find(
-      (entry: unknown) => isRecord(entry) && entry.name === 'request_peer_assistance',
+      (entry: unknown) => isRecord(entry) && entry.name === 'publish_session_title',
     )
-    if (!isRecord(tool)) throw new Error('Peer Tool was not listed.')
+    if (!isRecord(tool)) throw new Error('Session title Tool was not listed.')
     expect(tool.annotations).toMatchObject({
       readOnlyHint: true,
       destructiveHint: false,
-      idempotentHint: true,
     })
 
-    const accepted = await callTool(url, { target: 'claude', kind: 'review', reason: 'probe' })
+    const accepted = await callTool(url, { title: 'Audit transport safety' })
     expect(accepted.status).toBe(200)
     expect(resultOf(accepted).isError).toBe(false)
-    expect(resultText(accepted)).toContain('Arguments validated')
-    expect(proposalReceipt(accepted)).toEqual({ accepted: true, receipt: server.capabilityReceipt })
-    expect(
-      server.acceptCompleted({ target: 'claude', kind: 'review', reason: 'probe' }, receipt),
-    ).toBe(true)
+    expect(resultText(accepted)).toContain('Title validated')
+    expect(titleReceipt(accepted)).toEqual({ accepted: true, receipt: server.capabilityReceipt })
+    expect(server.acceptSessionTitle({ title: 'Audit transport safety' }, receipt)).toBe(
+      'Audit transport safety',
+    )
   })
 
   it('rejects duplicate root completion, not validated HTTP requests', async () => {
     const { server, url, receipt } = await startServer()
-    const first = await callTool(url, { target: 'claude', kind: 'review' })
-    expect(proposalReceipt(first)).toEqual({ accepted: true, receipt: server.capabilityReceipt })
-    const second = await callTool(url, { target: 'claude', kind: 'review' })
+    const first = await callTool(url, { title: 'First title' })
+    expect(titleReceipt(first)).toEqual({ accepted: true, receipt: server.capabilityReceipt })
+    const second = await callTool(url, { title: 'Second title' })
     expect(resultOf(second).isError).toBe(false)
-    expect(server.acceptCompleted({ target: 'claude', kind: 'review' }, receipt)).toBe(true)
-    expect(server.acceptCompleted({ target: 'claude', kind: 'review' }, receipt)).toBe(false)
+    expect(server.acceptSessionTitle({ title: 'First title' }, receipt)).toBe('First title')
+    expect(server.acceptSessionTitle({ title: 'First title' }, receipt)).toBeUndefined()
   })
 
   it('mints a fresh receipt for each new Turn', async () => {
     const { server, url, receipt: first } = await startServer()
-    await callTool(url, { target: 'claude', kind: 'fact_check' })
-    const second = server.beginTurn('claude', true)
+    await callTool(url, { title: 'Initial title' })
+    const second = server.beginTurn('claude', false, undefined, true)
     expect(second).not.toBe(first)
-    const call = await callTool(url, { target: 'claude', kind: 'review' })
-    expect(proposalReceipt(call)).toEqual({ accepted: true, receipt: server.capabilityReceipt })
-    expect(server.acceptCompleted({ target: 'claude', kind: 'review' }, first)).toBe(false)
-    expect(server.acceptCompleted({ target: 'claude', kind: 'review' }, second)).toBe(true)
+    const call = await callTool(url, { title: 'Next title' })
+    expect(titleReceipt(call)).toEqual({ accepted: true, receipt: server.capabilityReceipt })
+    expect(server.acceptSessionTitle({ title: 'Next title' }, first)).toBeUndefined()
+    expect(server.acceptSessionTitle({ title: 'Next title' }, second)).toBe('Next title')
   })
 
-  it('rejects wrong targets, disallowed Turns, unknown tools and missing Turns', async () => {
+  it('rejects disallowed Turns, unknown tools and missing Turns', async () => {
     const { server, url } = await startServer()
-    const wrongTarget = await callTool(url, { target: 'codex', kind: 'review' })
-    expect(resultText(wrongTarget)).toContain('only request the other Pact Agent')
-    server.beginTurn('claude', false)
-    const disallowed = await callTool(url, { target: 'claude', kind: 'review' })
-    expect(resultText(disallowed)).toContain('unavailable for this routed request')
-    const unknown = await callTool(url, { target: 'claude', kind: 'review' }, 'other_tool')
+    server.beginTurn('claude', false, undefined, false)
+    const disallowed = await callTool(url, { title: 'Not allowed' })
+    expect(resultText(disallowed)).toContain('Invalid or unavailable Session title')
+    const unknown = await callTool(url, { title: 'Not allowed' }, 'other_tool')
     expect(resultText(unknown)).toContain('Unsupported Pact Tool')
     const bare = new PactPeerToolServer()
     started.push(bare)
     const bareUrl = await bare.start()
-    const none = await callTool(bareUrl, { target: 'claude', kind: 'review' })
-    expect(resultText(none)).toContain('No active Agent Turn')
+    const none = await callTool(bareUrl, { title: 'Missing turn' })
+    expect(resultText(none)).toContain('Invalid or unavailable Session title')
   })
 
   it('recovers concurrency slots when held connections close', async () => {
@@ -236,9 +233,9 @@ describe('PactPeerToolServer transport and admission', () => {
     await expectHttpStatus(url, 429)
     for (const request of held) request.destroy()
     await expectHttpStatus(url, 200)
-    const accepted = await callTool(url, { target: 'claude', kind: 'review' })
+    const accepted = await callTool(url, { title: 'Recovered slot' })
     expect(accepted.status).toBe(200)
-    expect(proposalReceipt(accepted)?.accepted).toBe(true)
+    expect(titleReceipt(accepted)?.accepted).toBe(true)
   })
 
   it('accepts exactly 64 KiB and refuses a declared body one byte larger', async () => {
@@ -261,9 +258,9 @@ describe('PactPeerToolServer transport and admission', () => {
         postPayload(url, paddedListRequest(REQUEST_BYTES + 1), true),
       ).rejects.toMatchObject({ code: 'ECONNRESET' })
     await expectHttpStatus(url, 200)
-    const accepted = await callTool(url, { target: 'claude', kind: 'review' })
+    const accepted = await callTool(url, { title: 'Post chunked rejection' })
     expect(accepted.status).toBe(200)
-    expect(proposalReceipt(accepted)?.accepted).toBe(true)
+    expect(titleReceipt(accepted)?.accepted).toBe(true)
   })
 
   it('reclaims all four slots after the real server timeout', async () => {
@@ -281,18 +278,16 @@ describe('PactPeerToolServer transport and admission', () => {
     await Promise.all(closed)
     expect(Date.now() - began).toBeGreaterThanOrEqual(9_500)
     await expectHttpStatus(url, 200)
-    const accepted = await callTool(url, { target: 'claude', kind: 'review' })
-    expect(proposalReceipt(accepted)?.accepted).toBe(true)
+    const accepted = await callTool(url, { title: 'Reclaimed slot' })
+    expect(titleReceipt(accepted)?.accepted).toBe(true)
   }, 15_000)
 
   it('closes the endpoint with dispose', async () => {
     const server = new PactPeerToolServer()
     started.push(server)
     const url = await server.start()
-    expect(server.beginTurn('claude', true)).toBeTruthy()
+    expect(server.beginTurn('claude', false, undefined, true)).toBeTruthy()
     await server.dispose()
-    await expect(callTool(url, { target: 'claude', kind: 'review' })).rejects.toThrow(
-      /ECONNREFUSED/u,
-    )
+    await expect(callTool(url, { title: 'Closed endpoint' })).rejects.toThrow(/ECONNREFUSED/u)
   })
 })

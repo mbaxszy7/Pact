@@ -1,19 +1,23 @@
 import type { ModelInfo } from '@anthropic-ai/claude-agent-sdk'
 
-import type {
-  AgentModelCatalog,
-  AgentModelOption,
-  DefaultSessionSettings as DefaultSessionSettingsValue,
-  DefaultSessionSettingsEditorState,
-  DefaultSessionSettingsSaveInput,
-  DefaultSessionSettingsState,
-  RpcResult,
-  RuntimeAgentId,
-  RuntimeAgentReadiness,
-  RuntimePreparation as RuntimePreparationSnapshot,
-} from '@pact/contracts'
 import type { DiagnosticEvent } from '@pact/contracts/diagnostics'
 
+import {
+  defaultBuiltInAdvisorRole,
+  resolveConfiguredAgents,
+  type AgentModelCatalog,
+  type AgentModelOption,
+  type DefaultSessionSettings as DefaultSessionSettingsValue,
+  type DefaultSessionSettingsEditorState,
+  type DefaultSessionSettingsSaveInput,
+  type DefaultSessionSettingsState,
+  type RequestedAgentsInput,
+  type RpcResult,
+  type RuntimeAgentId,
+  type RuntimeAgentReadiness,
+  type RuntimePreparation as RuntimePreparationSnapshot,
+  type SessionSettingsSavePayload,
+} from '@pact/contracts'
 import { DefaultSessionSettingsRepository } from '@pact/persistence'
 
 import { recordDiagnostic } from '../../diagnostics/utility-log'
@@ -50,12 +54,10 @@ const OPERATION_TIMEOUT_MS = 42_000
 const CLEANUP_RESERVE_MS = 4_000
 const MAX_UNCONFIRMED_AGY_PROBE_DIRS = 16
 
-export interface ActiveAgentPair {
-  readonly primaryAgentId: RuntimeAgentId
-  readonly secondaryAgentId: RuntimeAgentId
+interface CatalogOperation {
+  readonly controller: AbortController
+  readonly done: Promise<void>
 }
-
-type CatalogOperation = { controller: AbortController; done: Promise<void> }
 
 interface InFlightCatalogRead {
   readonly key: string
@@ -65,7 +67,7 @@ interface InFlightCatalogRead {
 }
 
 interface ScopedCatalogState {
-  pairKey: string
+  agentsKey: string
   generation: number
   generationController: AbortController
   subscription: { readonly read: InFlightCatalogRead; readonly token: string } | undefined
@@ -109,7 +111,8 @@ interface AgyConfigOption {
 interface CollectedEditorState {
   readonly editorState: DefaultSessionSettingsEditorState
   readonly preparation: RuntimePreparationSnapshot
-  readonly activePair: ActiveAgentPair
+  readonly requestedAgents: readonly RuntimeAgentId[]
+  readonly recommendedLeadAgentId: RuntimeAgentId
 }
 
 interface CachedEditorStateEntry {
@@ -120,8 +123,13 @@ interface CachedEditorStateEntry {
 
 const CATALOG_CACHE_TTL_MS = 30_000
 
-function normalizePairKey(pair: ActiveAgentPair): string {
-  return [pair.primaryAgentId, pair.secondaryAgentId].toSorted().join(':')
+function normalizeRequestedAgents(agents: readonly RuntimeAgentId[]): RuntimeAgentId[] {
+  const unique = new Set<RuntimeAgentId>(agents)
+  return ALL_RUNTIME_AGENTS.filter((agentId) => unique.has(agentId))
+}
+
+function normalizeAgentsKey(agents: readonly RuntimeAgentId[]): string {
+  return normalizeRequestedAgents(agents).join(':')
 }
 
 export class DefaultSessionSettings {
@@ -147,68 +155,55 @@ export class DefaultSessionSettings {
     private readonly options: { env?: NodeJS.ProcessEnv } = {},
   ) {}
 
-  static selectInitialPair(
+  static selectInitialLeadAgent(
     agents: readonly Pick<RuntimeAgentReadiness, 'agentId' | 'state'>[],
-  ): ActiveAgentPair {
+  ): RuntimeAgentId {
+    const byId = new Map(agents.map((agent) => [agent.agentId, agent]))
+    return ALL_RUNTIME_AGENTS.find((agentId) => byId.get(agentId)?.state === 'ready') ?? 'claude'
+  }
+
+  static selectInitialAdvisorAgent(
+    agents: readonly Pick<RuntimeAgentReadiness, 'agentId' | 'state'>[],
+    leadAgentId: RuntimeAgentId,
+  ): RuntimeAgentId {
     const byId = new Map(agents.map((agent) => [agent.agentId, agent]))
     const ready = ALL_RUNTIME_AGENTS.filter((agentId) => byId.get(agentId)?.state === 'ready')
-    const remaining = ALL_RUNTIME_AGENTS.filter((agentId) => byId.get(agentId)?.state !== 'ready')
-    const ordered = [...ready, ...remaining]
-    return {
-      primaryAgentId: ordered[0] ?? 'claude',
-      secondaryAgentId: ordered[1] ?? 'codex',
-    }
+    return ready.find((agentId) => agentId !== leadAgentId) ?? leadAgentId
   }
 
   static createInitialSettings(
     agents: readonly Pick<RuntimeAgentReadiness, 'agentId' | 'state'>[],
   ): DefaultSessionSettingsValue {
-    const { primaryAgentId, secondaryAgentId } = DefaultSessionSettings.selectInitialPair(agents)
+    const leadAgentId = DefaultSessionSettings.selectInitialLeadAgent(agents)
+    const advisorAgentId = DefaultSessionSettings.selectInitialAdvisorAgent(agents, leadAgentId)
     return {
-      primaryAgentId,
-      secondaryAgentId,
-      agents: {
-        claude: { model: null, effort: null, speed: 'native' },
-        codex: { model: null, effort: null, speed: 'native' },
-        agy: { model: null, effort: null, speed: 'native' },
-      },
-      maxDiscussionRounds: 6,
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: leadAgentId, model: null, effort: null, speed: 'native' },
+      roles: [defaultBuiltInAdvisorRole(advisorAgentId)],
     }
   }
 
   async loadEditorState(
     workingDirectory = process.cwd(),
-    activePair?: ActiveAgentPair,
+    requestedAgents?: RequestedAgentsInput,
   ): Promise<RpcResult<DefaultSessionSettingsEditorState>> {
-    return this.loadScopedEditorState(workingDirectory, workingDirectory, activePair)
+    return this.loadScopedEditorState(workingDirectory, workingDirectory, requestedAgents)
   }
 
   async loadSessionEditorState(
     sessionId: string,
     workingDirectory: string,
-    activePair?: ActiveAgentPair,
+    requestedAgents?: RequestedAgentsInput,
   ): Promise<RpcResult<DefaultSessionSettingsEditorState>> {
-    return this.loadScopedEditorState(`session:${sessionId}`, workingDirectory, activePair)
+    return this.loadScopedEditorState(`session:${sessionId}`, workingDirectory, requestedAgents)
   }
 
   private async loadScopedEditorState(
     scopeKey: string,
     workingDirectory: string,
-    activePair?: ActiveAgentPair,
+    requestedAgents?: RequestedAgentsInput,
   ): Promise<RpcResult<DefaultSessionSettingsEditorState>> {
-    if (activePair && activePair.primaryAgentId === activePair.secondaryAgentId) {
-      return {
-        ok: false,
-        error: {
-          code: 'VALIDATION',
-          message: 'Primary and secondary Agents must be different.',
-        },
-      }
-    }
     try {
-      const { editorState } = await this.collectEditorState(workingDirectory, activePair, {
+      const { editorState } = await this.collectEditorState(workingDirectory, requestedAgents, {
         scopeKey,
         allowCache: true,
       })
@@ -224,62 +219,20 @@ export class DefaultSessionSettings {
   async saveDefaults(
     input: DefaultSessionSettingsSaveInput,
   ): Promise<RpcResult<DefaultSessionSettingsState>> {
-    if (input.settings.primaryAgentId === input.settings.secondaryAgentId) {
-      return {
-        ok: false,
-        error: {
-          code: 'VALIDATION',
-          message: 'Primary and secondary Agents must be different.',
-        },
-      }
-    }
     try {
       const saveDeadlineAt = Date.now() + OPERATION_TIMEOUT_MS
-      const pair: ActiveAgentPair = {
-        primaryAgentId: input.settings.primaryAgentId,
-        secondaryAgentId: input.settings.secondaryAgentId,
-      }
-      const { editorState, preparation } = await this.collectEditorState(process.cwd(), pair, {
-        allowCache: false,
-        deadlineAt: saveDeadlineAt,
-      })
-      let readinessForValidation = preparation
-      if (
-        preparation.firstUse &&
-        preparation.agents.length < 3 &&
-        preparation.agents.filter((agent) => agent.state === 'ready').length === 1
-      ) {
-        const unselectedAgentId = ALL_RUNTIME_AGENTS.find(
-          (agentId) => agentId !== pair.primaryAgentId && agentId !== pair.secondaryAgentId,
-        )
-        const remainingMs = saveDeadlineAt - Date.now()
-        if (unselectedAgentId && remainingMs > CLEANUP_RESERVE_MS) {
-          const extraAbort = new AbortController()
-          const extraTimer = setTimeout(() => extraAbort.abort(), remainingMs)
-          try {
-            const extra = await this.runtimePreparation.inspectReadiness(
-              extraAbort.signal,
-              [unselectedAgentId],
-              saveDeadlineAt,
-            )
-            if (extra.ok) {
-              readinessForValidation = {
-                firstUse: preparation.firstUse,
-                agents: [
-                  ...preparation.agents,
-                  ...extra.value.agents.filter((agent) => agent.agentId === unselectedAgentId),
-                ],
-              }
-            }
-          } finally {
-            clearTimeout(extraTimer)
-          }
-        }
-      }
-      const readinessCheck = RuntimePreparation.validateActivePairReadiness(
-        readinessForValidation,
-        pair.primaryAgentId,
-        pair.secondaryAgentId,
+      const configuredAgents = resolveConfiguredAgents(input.settings)
+      const { editorState, preparation } = await this.collectEditorState(
+        process.cwd(),
+        configuredAgents,
+        {
+          allowCache: false,
+          deadlineAt: saveDeadlineAt,
+        },
+      )
+      const readinessCheck = RuntimePreparation.validateLeadReadiness(
+        preparation,
+        input.settings.lead.agentId,
       )
       if (!readinessCheck.ok) {
         return {
@@ -291,42 +244,19 @@ export class DefaultSessionSettings {
         }
       }
 
-      const validationError =
-        DefaultSessionSettings.validateAgentSelection(
-          pair.primaryAgentId,
-          input.settings,
-          editorState.modelCatalogs[pair.primaryAgentId],
-        ) ??
-        DefaultSessionSettings.validateAgentSelection(
-          pair.secondaryAgentId,
-          input.settings,
-          editorState.modelCatalogs[pair.secondaryAgentId],
-        )
+      const validationError = DefaultSessionSettings.validateSettingsSelections(
+        input.settings,
+        editorState.modelCatalogs,
+      )
       if (validationError) {
         return { ok: false, error: { code: 'VALIDATION', message: validationError } }
       }
       if (this.disposed) throw new Error('Settings are shutting down.')
-
-      const existing = this.repository.read()?.settings
-      const unselectedAgentId = ALL_RUNTIME_AGENTS.find(
-        (agentId) => agentId !== pair.primaryAgentId && agentId !== pair.secondaryAgentId,
-      )
-      const settingsToSave: DefaultSessionSettingsValue =
-        existing && unselectedAgentId
-          ? {
-              ...input.settings,
-              agents: {
-                ...input.settings.agents,
-                [unselectedAgentId]: existing.agents[unselectedAgentId],
-              },
-            }
-          : input.settings
-
       if (Date.now() >= saveDeadlineAt) {
         throw new Error('Default session settings save deadline was reached.')
       }
 
-      const savedState = this.repository.save(settingsToSave)
+      const savedState = this.repository.save(input.settings)
       for (const [cacheKey, entry] of this.completedCatalogs) {
         if (entry.isAuto) {
           this.completedCatalogs.delete(cacheKey)
@@ -342,48 +272,31 @@ export class DefaultSessionSettings {
   }
 
   async validateSettings(
-    settings: DefaultSessionSettingsValue,
+    settings: DefaultSessionSettingsValue | SessionSettingsSavePayload,
     workingDirectory: string,
   ): Promise<RpcResult<DefaultSessionSettingsEditorState>> {
-    if (settings.primaryAgentId === settings.secondaryAgentId) {
-      return {
-        ok: false,
-        error: {
-          code: 'VALIDATION',
-          message: 'Primary and secondary Agents must be different.',
-        },
-      }
-    }
     try {
-      const pair: ActiveAgentPair = {
-        primaryAgentId: settings.primaryAgentId,
-        secondaryAgentId: settings.secondaryAgentId,
-      }
-      const { editorState, preparation } = await this.collectEditorState(workingDirectory, pair, {
-        allowCache: false,
-      })
+      const configuredAgents = resolveConfiguredAgents(settings)
+      const { editorState, preparation } = await this.collectEditorState(
+        workingDirectory,
+        configuredAgents,
+        { allowCache: false },
+      )
       const byId = new Map(preparation.agents.map((agent) => [agent.agentId, agent]))
-      if (
-        byId.get(pair.primaryAgentId)?.state !== 'ready' ||
-        byId.get(pair.secondaryAgentId)?.state !== 'ready'
-      ) {
+      if (byId.get(settings.lead.agentId)?.state !== 'ready') {
         return {
           ok: false,
-          error: { code: 'RUNTIME_UNAVAILABLE', message: 'Both selected Agents must be ready.' },
+          error: {
+            code: 'RUNTIME_UNAVAILABLE',
+            message: `${runtimeAgentDisplayName(settings.lead.agentId)} must be ready.`,
+          },
         }
       }
 
-      const validationError =
-        DefaultSessionSettings.validateAgentSelection(
-          pair.primaryAgentId,
-          settings,
-          editorState.modelCatalogs[pair.primaryAgentId],
-        ) ??
-        DefaultSessionSettings.validateAgentSelection(
-          pair.secondaryAgentId,
-          settings,
-          editorState.modelCatalogs[pair.secondaryAgentId],
-        )
+      const validationError = DefaultSessionSettings.validateSettingsSelections(
+        settings,
+        editorState.modelCatalogs,
+      )
       return validationError
         ? { ok: false, error: { code: 'VALIDATION', message: validationError } }
         : { ok: true, value: editorState }
@@ -395,65 +308,30 @@ export class DefaultSessionSettings {
     }
   }
 
-  readCachedOrFallbackModelCatalogs(
-    workingDirectory: string,
-    activePair: ActiveAgentPair,
-  ): DefaultSessionSettingsEditorState['modelCatalogs'] {
-    const key = this.runtimePreparation.catalogIdentity(
-      workingDirectory,
-      normalizePairKey(activePair),
-    )
-    const cached = this.readCompletedCatalogCache(key, activePair)
-    if (cached) {
-      return cached.editorState.modelCatalogs
-    }
-    const activeMembers = new Set<RuntimeAgentId>([
-      activePair.primaryAgentId,
-      activePair.secondaryAgentId,
-    ])
-    const buildCatalog = (agentId: RuntimeAgentId): AgentModelCatalog =>
-      activeMembers.has(agentId)
-        ? DefaultSessionSettings.unavailableCatalog(
-            agentId,
-            'Model list was not reloaded during role swap. Saved model selection is preserved.',
-          )
-        : DefaultSessionSettings.unavailableCatalog(
-            agentId,
-            `Select ${runtimeAgentDisplayName(agentId)} in the active pair to load its models.`,
-          )
-    return {
-      claude: buildCatalog('claude'),
-      codex: buildCatalog('codex'),
-      agy: buildCatalog('agy'),
-    }
-  }
-
   async loadModelCatalogs(
-    activePair?: ActiveAgentPair,
+    requestedAgents?: RequestedAgentsInput,
   ): Promise<DefaultSessionSettingsEditorState['modelCatalogs']> {
-    return (await this.collectEditorState(process.cwd(), activePair, { allowCache: true }))
+    return (await this.collectEditorState(process.cwd(), requestedAgents, { allowCache: true }))
       .editorState.modelCatalogs
   }
 
-  private resolveEffectivePairKey(requestedPair?: ActiveAgentPair): {
-    pairKey: string
-    effectivePair: ActiveAgentPair | undefined
+  private resolveEffectiveAgentsKey(requestedAgents?: RequestedAgentsInput): {
+    agentsKey: string
+    effectiveAgents: RuntimeAgentId[] | undefined
   } {
-    if (requestedPair) {
-      return { pairKey: normalizePairKey(requestedPair), effectivePair: requestedPair }
+    if (requestedAgents && requestedAgents.length > 0) {
+      const normalized = normalizeRequestedAgents(requestedAgents)
+      return { agentsKey: normalizeAgentsKey(normalized), effectiveAgents: normalized }
     }
     const saved = this.repository.read()
     if (saved) {
-      const pair: ActiveAgentPair = {
-        primaryAgentId: saved.settings.primaryAgentId,
-        secondaryAgentId: saved.settings.secondaryAgentId,
-      }
+      const configured = normalizeRequestedAgents(resolveConfiguredAgents(saved.settings))
       return {
-        pairKey: `auto:${normalizePairKey(pair)}:at:${saved.updatedAt}`,
-        effectivePair: pair,
+        agentsKey: `auto:${normalizeAgentsKey(configured)}:at:${saved.updatedAt}`,
+        effectiveAgents: configured,
       }
     }
-    return { pairKey: 'auto:first-use', effectivePair: undefined }
+    return { agentsKey: 'auto:first-use', effectiveAgents: undefined }
   }
 
   private unsubscribeScopeFromRead(scopeState: ScopedCatalogState): CatalogOperation | undefined {
@@ -473,7 +351,7 @@ export class DefaultSessionSettings {
 
   private async collectEditorState(
     workingDirectory: string,
-    requestedPair?: ActiveAgentPair,
+    requestedAgents?: RequestedAgentsInput,
     options?: { scopeKey?: string; allowCache?: boolean; deadlineAt?: number },
   ): Promise<CollectedEditorState> {
     const deadline =
@@ -483,19 +361,19 @@ export class DefaultSessionSettings {
     if (this.disposed) throw new Error('Settings are shutting down.')
 
     const scopeKey = options?.scopeKey ?? workingDirectory
-    const { pairKey, effectivePair } = this.resolveEffectivePairKey(requestedPair)
+    const { agentsKey, effectiveAgents } = this.resolveEffectiveAgentsKey(requestedAgents)
     let scopeState = this.activeScopeStates.get(scopeKey)
     let expectedGeneration: number
 
     // Claim or supersede scopeState BEFORE awaiting prepareEnvironment or checking caches so a
-    // newer pair request detaches its subscription immediately (and aborts the physical probe iff
+    // newer selection detaches its subscription immediately (and aborts the physical probe iff
     // zero subscribers remain).
     if (!scopeState) {
       if (this.activeScopeStates.size >= 4) {
         throw new Error('Catalog capacity is unavailable.')
       }
       scopeState = {
-        pairKey,
+        agentsKey,
         generation: 1,
         generationController: new AbortController(),
         subscription: undefined,
@@ -503,8 +381,8 @@ export class DefaultSessionSettings {
       }
       this.activeScopeStates.set(scopeKey, scopeState)
       expectedGeneration = 1
-    } else if (scopeState.pairKey !== pairKey) {
-      scopeState.pairKey = pairKey
+    } else if (scopeState.agentsKey !== agentsKey) {
+      scopeState.agentsKey = agentsKey
       scopeState.generation += 1
       scopeState.generationController.abort()
       scopeState.generationController = new AbortController()
@@ -526,7 +404,7 @@ export class DefaultSessionSettings {
       if (this.disposed) throw new Error('Settings are shutting down.')
       if (scopeState.generation !== expectedGeneration) {
         this.pruneScopeState(scopeKey, scopeState)
-        const aborted = new Error('The settings pair selection was superseded.')
+        const aborted = new Error('The settings selection was superseded.')
         aborted.name = 'AbortError'
         throw aborted
       }
@@ -550,14 +428,14 @@ export class DefaultSessionSettings {
     }
     if (scopeState.generation !== expectedGeneration) {
       this.pruneScopeState(scopeKey, scopeState)
-      const aborted = new Error('The settings pair selection was superseded.')
+      const aborted = new Error('The settings selection was superseded.')
       aborted.name = 'AbortError'
       throw aborted
     }
 
-    const key = this.runtimePreparation.catalogIdentity(workingDirectory, pairKey)
+    const key = this.runtimePreparation.catalogIdentity(workingDirectory, agentsKey)
     if (options?.allowCache) {
-      const cached = this.readCompletedCatalogCache(key, effectivePair)
+      const cached = this.readCompletedCatalogCache(key)
       if (cached) {
         this.pruneScopeState(scopeKey, scopeState)
         return cached
@@ -596,12 +474,12 @@ export class DefaultSessionSettings {
         deadline,
         operation,
         resolveDone,
-        effectivePair,
+        effectiveAgents,
       ).then((result) => {
-        if (this.runtimePreparation.catalogIdentity(workingDirectory, pairKey) !== key) {
+        if (this.runtimePreparation.catalogIdentity(workingDirectory, agentsKey) !== key) {
           throw new Error('The native model catalog configuration changed during discovery.')
         }
-        this.writeCompletedCatalogCache(key, result, requestedPair === undefined)
+        this.writeCompletedCatalogCache(key, result, requestedAgents === undefined)
         return result
       })
       const createdRead: InFlightCatalogRead = {
@@ -620,7 +498,7 @@ export class DefaultSessionSettings {
       inFlight = createdRead
     }
 
-    // Detach any stale subscription on the same pairKey before attaching this generation's token.
+    // Detach any stale subscription on the same agentsKey before attaching this generation's token.
     const staleOrphan = this.unsubscribeScopeFromRead(scopeState)
     void staleOrphan
     const generationSignal = scopeState.generationController.signal
@@ -633,7 +511,7 @@ export class DefaultSessionSettings {
         inFlight.promise,
         new Promise<never>((_, reject) => {
           onGenAbort = () => {
-            const aborted = new Error('The settings pair selection was superseded.')
+            const aborted = new Error('The settings selection was superseded.')
             aborted.name = 'AbortError'
             reject(aborted)
           }
@@ -654,11 +532,11 @@ export class DefaultSessionSettings {
       }
       const shared = await Promise.race(waiters)
       if (scopeState.generation !== expectedGeneration) {
-        const aborted = new Error('The settings pair selection was superseded.')
+        const aborted = new Error('The settings selection was superseded.')
         aborted.name = 'AbortError'
         throw aborted
       }
-      return this.rebindCollectedState(shared, effectivePair)
+      return this.rebindCollectedState(shared)
     } finally {
       clearTimeout(deadlineTimer)
       if (onGenAbort) generationSignal.removeEventListener('abort', onGenAbort)
@@ -675,31 +553,20 @@ export class DefaultSessionSettings {
     }
   }
 
-  private rebindCollectedState(
-    source: CollectedEditorState,
-    requestedPair?: ActiveAgentPair,
-  ): CollectedEditorState {
+  private rebindCollectedState(source: CollectedEditorState): CollectedEditorState {
     const current = this.repository.read()
-    const effectivePair = requestedPair ?? source.activePair
     const { current: _previousCurrent, ...restEditorState } = source.editorState
     return {
       ...source,
-      activePair: effectivePair,
       editorState: {
         ...restEditorState,
-        recommendedPair: {
-          primaryAgentId: effectivePair.primaryAgentId,
-          secondaryAgentId: effectivePair.secondaryAgentId,
-        },
+        recommendedLeadAgentId: current?.settings.lead.agentId ?? source.recommendedLeadAgentId,
         ...(current ? { current } : {}),
       },
     }
   }
 
-  private readCompletedCatalogCache(
-    key: string,
-    requestedPair?: ActiveAgentPair,
-  ): CollectedEditorState | undefined {
+  private readCompletedCatalogCache(key: string): CollectedEditorState | undefined {
     const nowMs = Date.now()
     for (const [entryKey, entry] of this.completedCatalogs) {
       if (entry.expiresAtMs <= nowMs) this.completedCatalogs.delete(entryKey)
@@ -709,7 +576,7 @@ export class DefaultSessionSettings {
     // Refresh LRU order.
     this.completedCatalogs.delete(key)
     this.completedCatalogs.set(key, hit)
-    return this.rebindCollectedState(hit.state, requestedPair)
+    return this.rebindCollectedState(hit.state)
   }
 
   private writeCompletedCatalogCache(
@@ -717,9 +584,10 @@ export class DefaultSessionSettings {
     state: CollectedEditorState,
     isAuto = false,
   ): void {
-    const primaryCatalog = state.editorState.modelCatalogs[state.activePair.primaryAgentId]
-    const secondaryCatalog = state.editorState.modelCatalogs[state.activePair.secondaryAgentId]
-    if (primaryCatalog.status !== 'available' || secondaryCatalog.status !== 'available') {
+    const allAvailable = state.requestedAgents.every(
+      (agentId) => state.editorState.modelCatalogs[agentId]?.status === 'available',
+    )
+    if (!allAvailable) {
       return
     }
     this.completedCatalogs.delete(key)
@@ -750,7 +618,7 @@ export class DefaultSessionSettings {
     deadline: number,
     operation: CatalogOperation,
     resolveDone: () => void,
-    requestedPair?: ActiveAgentPair,
+    requestedAgents?: readonly RuntimeAgentId[],
   ): Promise<CollectedEditorState> {
     if (this.disposed) {
       this.operations.delete(operation)
@@ -764,18 +632,13 @@ export class DefaultSessionSettings {
     let phase: DiagnosticEvent['settingsCatalogPhase'] = 'readiness'
     try {
       const savedBefore = this.repository.read()
-      const knownPair: ActiveAgentPair | undefined =
-        requestedPair ??
-        (savedBefore
-          ? {
-              primaryAgentId: savedBefore.settings.primaryAgentId,
-              secondaryAgentId: savedBefore.settings.secondaryAgentId,
-            }
-          : undefined)
-      const wantsAgyCatalog =
-        knownPair === undefined ||
-        knownPair.primaryAgentId === 'agy' ||
-        knownPair.secondaryAgentId === 'agy'
+      const knownAgents: RuntimeAgentId[] | undefined =
+        requestedAgents && requestedAgents.length > 0
+          ? normalizeRequestedAgents(requestedAgents)
+          : savedBefore
+            ? normalizeRequestedAgents(resolveConfiguredAgents(savedBefore.settings))
+            : undefined
+      const wantsAgyCatalog = knownAgents === undefined || knownAgents.includes('agy')
       let hookLatestNotified: AgyConfigOption[] | undefined
       let coalescedAgyCatalog: AgentModelCatalog | undefined
       let coalescedAgyTimedOut = false
@@ -831,10 +694,10 @@ export class DefaultSessionSettings {
         : undefined
       // Runtime Preparation remains the single source of truth for executable selection and
       // readiness. This Module consumes that result instead of rediscovering any CLI.
-      const preparation = knownPair
+      const preparation = knownAgents
         ? await this.runtimePreparation.inspectReadiness(
             controller.signal,
-            [knownPair.primaryAgentId, knownPair.secondaryAgentId],
+            knownAgents,
             deadline,
             agySessionHook ? { agySessionHook } : undefined,
           )
@@ -847,12 +710,17 @@ export class DefaultSessionSettings {
         throw new Error(preparation.error.message)
       }
 
-      const activePair: ActiveAgentPair =
-        knownPair ?? DefaultSessionSettings.selectInitialPair(preparation.value.agents)
-      const activeMembers = new Set<RuntimeAgentId>([
-        activePair.primaryAgentId,
-        activePair.secondaryAgentId,
-      ])
+      const recommendedLeadAgentId =
+        savedBefore?.settings.lead.agentId ??
+        DefaultSessionSettings.selectInitialLeadAgent(preparation.value.agents)
+      const effectiveAgents =
+        knownAgents ??
+        normalizeRequestedAgents(
+          resolveConfiguredAgents(
+            DefaultSessionSettings.createInitialSettings(preparation.value.agents),
+          ),
+        )
+      const activeMembers = new Set<RuntimeAgentId>(effectiveAgents)
 
       const byId = new Map(preparation.value.agents.map((agent) => [agent.agentId, agent]))
       const remainingCatalogBudget = deadline - Date.now() - CLEANUP_RESERVE_MS
@@ -955,14 +823,12 @@ export class DefaultSessionSettings {
             codex: codexResult.value,
             agy: agyResult.value,
           },
-          recommendedPair: {
-            primaryAgentId: activePair.primaryAgentId,
-            secondaryAgentId: activePair.secondaryAgentId,
-          },
+          recommendedLeadAgentId,
           ...(current ? { current } : {}),
         },
         preparation: preparation.value,
-        activePair,
+        requestedAgents: effectiveAgents,
+        recommendedLeadAgentId,
       }
     } catch (error) {
       DefaultSessionSettings.recordFailure(phase, error)
@@ -1716,20 +1582,52 @@ export class DefaultSessionSettings {
     }
   }
 
-  private static validateAgentSelection(
-    agentId: RuntimeAgentId,
-    settings: DefaultSessionSettingsValue,
-    catalog: AgentModelCatalog,
+  private static validateSettingsSelections(
+    settings: DefaultSessionSettingsValue | SessionSettingsSavePayload,
+    catalogs: DefaultSessionSettingsEditorState['modelCatalogs'],
   ): string | undefined {
-    const selection = settings.agents[agentId]
-    if (selection.model === null) return undefined
-    const agentName = runtimeAgentDisplayName(agentId)
-    const model = catalog.models.find((option) => option.id === selection.model)
-    if (!model) {
-      return `${agentName} model is unavailable.`
+    const leadError = DefaultSessionSettings.validateModelAndEffort(
+      settings.lead.agentId,
+      settings.lead.model,
+      settings.lead.effort,
+      catalogs[settings.lead.agentId],
+      'Lead Agent',
+    )
+    if (leadError) return leadError
+    for (const role of settings.roles) {
+      const catalog = catalogs[role.agentId]
+      // Offline/unready non-Lead roles preserve their saved selection and do not block saving Lead.
+      if (!catalog || catalog.status !== 'available') continue
+      const roleError = DefaultSessionSettings.validateModelAndEffort(
+        role.agentId,
+        role.model,
+        role.effort,
+        catalog,
+        role.displayName || `@${role.slug}`,
+      )
+      if (roleError) return roleError
     }
-    if (selection.effort !== null && !model.supportedEfforts.includes(selection.effort)) {
-      return `${agentName} effort is unavailable for this model.`
+    return undefined
+  }
+
+  private static validateModelAndEffort(
+    agentId: RuntimeAgentId,
+    modelId: string | null,
+    effort: string | null,
+    catalog: AgentModelCatalog | undefined,
+    label: string,
+  ): string | undefined {
+    if (modelId === null) return undefined
+    const agentName = runtimeAgentDisplayName(agentId)
+    if (!catalog || catalog.status !== 'available') {
+      return `${label} (${agentName}) model catalog is unavailable.`
+    }
+    const model = catalog.models.find((option) => option.id === modelId)
+    if (!model) {
+      return `${label} (${agentName}) model is unavailable.`
+    }
+    if (effort !== null && !model.supportedEfforts.includes(effort)) {
+      return `${label} (${agentName}) effort is unavailable for this model.`
     }
     return undefined
   }
@@ -1741,7 +1639,7 @@ export class DefaultSessionSettings {
     const agentName = runtimeAgentDisplayName(agentId)
     const detail =
       readiness?.state === 'ready'
-        ? `Select ${agentName} in the active pair to load its models.`
+        ? `Select ${agentName} to load its models.`
         : `${agentName} must be ready before models can be loaded.`
     return DefaultSessionSettings.unavailableCatalog(agentId, detail, readiness?.version)
   }

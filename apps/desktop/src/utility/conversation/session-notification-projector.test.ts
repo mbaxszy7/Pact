@@ -17,7 +17,6 @@ function makePatch(overrides: {
   latestRunId?: string
   messages?: ConversationPatch['messages']
   pendingNativeInteractions?: ConversationPatch['pendingNativeInteractions']
-  relaySchedulingDecision?: ConversationPatch['relaySchedulingDecision']
   collaborationNotification?: ConversationPatch['collaborationNotification']
   pendingRoutedContinuation?: boolean
 }): ConversationPatch {
@@ -42,9 +41,6 @@ function makePatch(overrides: {
     activityStates: [],
     ...(overrides.pendingNativeInteractions !== undefined
       ? { pendingNativeInteractions: overrides.pendingNativeInteractions }
-      : {}),
-    ...(overrides.relaySchedulingDecision !== undefined
-      ? { relaySchedulingDecision: overrides.relaySchedulingDecision }
       : {}),
     ...(overrides.collaborationNotification !== undefined
       ? { collaborationNotification: overrides.collaborationNotification }
@@ -77,7 +73,7 @@ function makeRun(
 
 function makePendingInteraction(
   requestId: string,
-  agentId: 'codex' | 'claude' = 'codex',
+  agentId: 'codex' | 'claude' | 'agy' = 'codex',
 ): NonNullable<ConversationPatch['pendingNativeInteractions']>[number] {
   return {
     agentId,
@@ -88,36 +84,6 @@ function makePendingInteraction(
       title: 'Approve command',
       detail: 'Run pnpm test',
       createdAt: BASE_TIME,
-    },
-  }
-}
-
-function makeRelayDecision(
-  sessionId: string,
-  decisionId: string,
-  revision = 1,
-): NonNullable<ConversationPatch['relaySchedulingDecision']> {
-  return {
-    version: 'relay-decision-v2',
-    sessionId,
-    decisionId,
-    revision,
-    handoffId: 'a'.repeat(64),
-    title: 'Choose reviewer',
-    reason: 'Needs input before continuing.',
-    consequence: 'Holds turn until confirmed.',
-    sources: [{ id: 'src-1', label: 'Session' }],
-    request: {
-      category: 'arrangement_change',
-      operation: {
-        kind: 'rebuild_native_context',
-        agentId: 'codex',
-        expectedGeneration: 1,
-        expectedNativeSessionId: null,
-        expectedRunId: null,
-        expectedRebuildId: null,
-        abandonOldWork: false,
-      },
     },
   }
 }
@@ -183,32 +149,28 @@ describe('SessionNotificationProjector', () => {
       ),
     ).toEqual([])
 
-    // Live native interaction and Relay decision on first observation raise immediately.
+    // Live native interaction on first observation raises immediately.
     const sessionB = randomUUID()
     const requestId = randomUUID()
-    const decisionId = randomUUID()
     const events = projector.observe(
       makePatch({
         sessionId: sessionB,
         status: 'waiting_for_user',
         activity: { state: 'waiting_for_user', agentId: 'claude' },
         pendingNativeInteractions: [makePendingInteraction(requestId, 'claude')],
-        relaySchedulingDecision: makeRelayDecision(sessionB, decisionId, 2),
       }),
       false,
     )
-    expect(events).toHaveLength(2)
+    expect(events).toHaveLength(1)
     expect(events.map((event) => ({ kind: event.kind, id: event.id }))).toEqual([
       { kind: 'raise', id: `native:${sessionB}:${requestId}` },
-      { kind: 'raise', id: `relay:${sessionB}:${decisionId}:2` },
     ])
   })
 
-  it('raises and revokes needs_input for native interactions, Relay decisions, collaboration needs, and waiting_for_user/plan_ready', () => {
+  it('raises and revokes needs_input for native interactions, collaboration needs, and waiting_for_user/plan_ready', () => {
     const projector = new SessionNotificationProjector()
     const sessionId = randomUUID()
     const requestId = randomUUID()
-    const decisionId = randomUUID()
     const taskId = randomUUID()
     const runId = randomUUID()
 
@@ -247,39 +209,7 @@ describe('SessionNotificationProjector', () => {
       { kind: 'revoke', id: `native:${sessionId}:${requestId}`, sessionId },
     ])
 
-    // 2. Relay decision raise -> revoke
-    const relayRaised = projector.observe(
-      makePatch({
-        sessionId,
-        status: 'waiting_for_user',
-        activity: { state: 'waiting_for_user', agentId: 'claude' },
-        relaySchedulingDecision: makeRelayDecision(sessionId, decisionId, 1),
-      }),
-      false,
-    )
-    expect(relayRaised).toMatchObject([
-      {
-        kind: 'raise',
-        id: `relay:${sessionId}:${decisionId}:1`,
-        category: 'needs_input',
-        priority: 3,
-      },
-    ])
-
-    const relayRevoked = projector.observe(
-      makePatch({
-        sessionId,
-        status: 'idle',
-        activity: { state: 'idle' },
-        relaySchedulingDecision: null,
-      }),
-      false,
-    )
-    expect(relayRevoked).toEqual([
-      { kind: 'revoke', id: `relay:${sessionId}:${decisionId}:1`, sessionId },
-    ])
-
-    // 3. Collaboration needs_user -> revoke
+    // 2. Collaboration needs_user -> revoke
     const collabRaised = projector.observe(
       makePatch({
         sessionId,
@@ -777,5 +707,60 @@ describe('SessionNotificationProjector', () => {
         }),
       ]),
     )
+  })
+
+  it('deduplicates waiting_for_user session status while pendingNativeInteractions owns the live prompt', () => {
+    const projector = new SessionNotificationProjector()
+    const sessionId = randomUUID()
+    const runId = randomUUID()
+    const requestId = randomUUID()
+
+    expect(
+      projector.observe(
+        makePatch({
+          sessionId,
+          status: 'discussing',
+          activity: { state: 'agent_working', agentId: 'agy' },
+          latestRunId: runId,
+          runs: [makeRun(sessionId, { id: runId, agentId: 'agy', status: 'running' })],
+          pendingNativeInteractions: [],
+        }),
+        false,
+      ),
+    ).toEqual([])
+
+    const raised = projector.observe(
+      makePatch({
+        sessionId,
+        status: 'waiting_for_user',
+        updatedAt: '2026-12-06T06:11:24.707Z',
+        activity: { state: 'waiting_for_user', agentId: 'agy' },
+        latestRunId: runId,
+        pendingNativeInteractions: [makePendingInteraction(requestId, 'agy')],
+      }),
+      false,
+    )
+    expect(raised).toHaveLength(1)
+    expect(raised).toMatchObject([
+      {
+        kind: 'raise',
+        id: `native:${sessionId}:${requestId}`,
+        category: 'needs_input',
+        agentId: 'agy',
+      },
+    ])
+
+    const revoked = projector.observe(
+      makePatch({
+        sessionId,
+        status: 'discussing',
+        updatedAt: '2026-12-06T06:12:01.116Z',
+        activity: { state: 'agent_working', agentId: 'agy' },
+        latestRunId: runId,
+        pendingNativeInteractions: [],
+      }),
+      false,
+    )
+    expect(revoked).toEqual([{ kind: 'revoke', id: `native:${sessionId}:${requestId}`, sessionId }])
   })
 })

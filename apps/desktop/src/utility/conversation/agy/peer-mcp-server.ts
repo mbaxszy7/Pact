@@ -8,14 +8,17 @@ import {
   type AgentCollaborationSourceCapability,
   type AgentCollaborationSourceReader,
   type AgentOpenPlanFinalIntent,
+  type RunWorkflowSink,
 } from '@pact/agent-runtime'
 import {
   COLLABORATION_PAGE_BYTES,
   COLLABORATION_PLAN_CHUNK_BYTES,
   COLLABORATION_PUBLISHED_PLAN_MAX_BYTES,
+  LEAD_ROLE_ID,
+  PACT_MCP_SERVER_NAMES,
+  type PactMcpServerName,
   buildBoundedNativePlanId,
   codexCollaborationSourceWireReadSchema,
-  collaborationActor,
   collaborationInputOutcomeAllowed,
   collaborationInputResultSchema,
   collaborationOpenPlanPublishAllowed,
@@ -27,13 +30,13 @@ import {
   collaborationSourceAnyReadSchema,
   collaborationSourceNativeReadSchema,
   collaborationSourceWireReadSchema,
+  delegateRoleInputSchema,
   encodeBoundedOpenPlanCallKey,
   encodeBoundedOpenPlanProgressToken,
-  peerRequestToolInputSchema,
+  resolvePactMcpServerName,
   sessionTitleInputSchema,
   type CollaborationTask,
   type CollaborationTurnAuthorization,
-  type RuntimeAgentId,
 } from '@pact/contracts'
 
 import { AgentExecutionError } from '../agent-execution-error'
@@ -52,10 +55,6 @@ import {
 } from '../frozen-source-reader'
 import { safeNativePermissionText } from '../native-permission-wait'
 import {
-  PEER_ASSISTANCE_RECORDED_RESULT,
-  PEER_ASSISTANCE_TOOL_DESCRIPTION,
-} from '../peer-assistance-policy'
-import {
   buildCompactArgsFingerprint,
   canonicalizeProgressToken,
   parseRootProgressToken,
@@ -73,7 +72,7 @@ import {
   AGY_MCP_REQUEST_BYTES,
   AGY_MCP_REQUEST_TIMEOUT_MS,
   asString,
-  buildAgyPactMcpServerName,
+  buildAgyTieredMcpServerName,
   isPlainObject,
   type CompactArgsFingerprint,
   type McpJsonRpcRequest,
@@ -81,6 +80,9 @@ import {
 
 export interface AgyMcpServerConfig {
   runId: string
+  isSideChat?: boolean | undefined
+  roleId?: string | undefined
+  subagentDepth?: number | undefined
   getNativeSessionId: () => string | undefined
   getExecutorId: () => string
   getExecutionId?: () => string | undefined
@@ -95,17 +97,19 @@ export interface AgyMcpServerConfig {
   workflow: CollaborationTask | undefined
   authorization: CollaborationTurnAuthorization | undefined
   requestSessionTitle: boolean
-  peerAssistanceAllowed: boolean
-  peerTargetAgentId: Exclude<RuntimeAgentId, 'agy'> | undefined
   sourceGrant: { runId: string; grant: string } | undefined
   sourceReader: AgentCollaborationSourceReader | undefined
   isPlanRetentionCurrent: () => boolean
   recordOpenPlanFinalIntent?: ((intent: AgentOpenPlanFinalIntent) => boolean | void) | undefined
+  validateDelegation?: RunWorkflowSink['validateDelegation'] | undefined
+  enqueueDelegation?: RunWorkflowSink['enqueueDelegation'] | undefined
   reserveCorrelationBytes?: (nextBytes: number) => boolean
 }
 
 /**
- * Per-Run loopback Streamable HTTP MCP server enforcing Antigravity's four-tuple root verification:
+ * Capability-scoped per-Run loopback Streamable HTTP MCP server (`pact_lead` vs
+ * `pact_specialist_review` / `pact_specialist_source`) enforcing Antigravity's four-tuple
+ * root verification:
  * 1. `_meta['antigravity.google/root_conversation_id'] === activeRoot.nativeSessionId` AND
  *    `_meta['antigravity.google/conversation_id'] === activeRoot.nativeSessionId`
  * 2. Valid monotonic one-shot `_meta.progressToken` strictly owned 1-to-1 by one root trajectory/step & call
@@ -113,7 +117,9 @@ export interface AgyMcpServerConfig {
  * 4. Exact owner-keyed `tool_call` completion in `session/update` with matching args before promoting state.
  */
 export class AgyRunMcpServer {
+  readonly serverTier: PactMcpServerName
   readonly serverName: string
+  private readonly isLeadRoot: boolean
   private readonly token = randomUUID().replaceAll('-', '')
   private http: HttpServer | undefined
   private readonly activeSockets = new Set<NetSocket>()
@@ -125,7 +131,20 @@ export class AgyRunMcpServer {
   readonly allowedToolNames = new Set<string>()
 
   constructor(private readonly config: AgyMcpServerConfig) {
-    this.serverName = buildAgyPactMcpServerName(config.runId)
+    const roleId = config.roleId ?? LEAD_ROLE_ID
+    const subagentDepth = config.subagentDepth ?? 0
+    const isReviewMode = collaborationReviewMode(config.workflow, config.authorization)
+    const isInputResultMode = collaborationInputResultAllowed(config.workflow, config.authorization)
+    this.serverTier = resolvePactMcpServerName({
+      roleId,
+      subagentDepth,
+      hasReviewTool: isReviewMode || isInputResultMode,
+    })
+    this.serverName = buildAgyTieredMcpServerName(this.serverTier, config.runId)
+    this.isLeadRoot =
+      this.serverTier === PACT_MCP_SERVER_NAMES.lead &&
+      roleId === LEAD_ROLE_ID &&
+      subagentDepth === 0
     this.correlator = new McpCallCorrelator(
       config.reserveCorrelationBytes,
       () => config.getRootStepIdx() ?? (config.hasZeroTurnStepBoundary() ? 0 : undefined),
@@ -136,26 +155,41 @@ export class AgyRunMcpServer {
     if (this.sourceCapability.tier !== 'none') {
       this.allowedToolNames.add('read_collaboration_source')
     }
-    if (config.requestSessionTitle) {
+    if (subagentDepth === 0 && config.requestSessionTitle) {
       this.allowedToolNames.add('publish_session_title')
     }
-    if (config.peerAssistanceAllowed && !config.workflow) {
-      this.allowedToolNames.add('request_peer_assistance')
-    }
-    if (collaborationReviewMode(config.workflow, config.authorization)) {
+    if (
+      isReviewMode &&
+      (this.isLeadRoot || this.serverTier === PACT_MCP_SERVER_NAMES.specialistReview)
+    ) {
       this.allowedToolNames.add('submit_review')
     }
-    if (collaborationInputResultAllowed(config.workflow, config.authorization)) {
+    if (
+      isInputResultMode &&
+      (this.isLeadRoot || this.serverTier === PACT_MCP_SERVER_NAMES.specialistReview)
+    ) {
       this.allowedToolNames.add('submit_input_result')
     }
-    if (collaborationPlanRetentionAllowed(config.workflow, config.authorization)) {
+    if (
+      this.isLeadRoot &&
+      collaborationPlanRetentionAllowed(config.workflow, config.authorization)
+    ) {
       this.allowedToolNames.add('retain_current_plan')
     }
     if (
+      this.isLeadRoot &&
       collaborationOpenPlanPublishAllowed(config.workflow, config.authorization) &&
       typeof config.recordOpenPlanFinalIntent === 'function'
     ) {
       this.allowedToolNames.add('publish_plan')
+    }
+    if (
+      this.isLeadRoot &&
+      !config.isSideChat &&
+      typeof config.validateDelegation === 'function' &&
+      typeof config.enqueueDelegation === 'function'
+    ) {
+      this.allowedToolNames.add('delegate_role')
     }
   }
 
@@ -343,10 +377,6 @@ export class AgyRunMcpServer {
     })
   }
 
-  private peerTargetEnum(): ReadonlyArray<Exclude<RuntimeAgentId, 'agy'>> {
-    return this.config.peerTargetAgentId ? [this.config.peerTargetAgentId] : ['claude', 'codex']
-  }
-
   formatToolUsageInstructions(): string {
     const contracts: string[] = []
     const prefix = `mcp_${this.serverName}_`
@@ -364,14 +394,6 @@ export class AgyRunMcpServer {
     }
     if (this.allowedToolNames.has('publish_session_title')) {
       contracts.push(`${prefix}publish_session_title({ title: string(1..120) })`)
-    }
-    if (this.allowedToolNames.has('request_peer_assistance')) {
-      const targetUnion = this.peerTargetEnum()
-        .map((target) => JSON.stringify(target))
-        .join('|')
-      contracts.push(
-        `${prefix}request_peer_assistance({ target: ${targetUnion}, kind: "supplement"|"fact_check"|"challenge"|"review", reason? })`,
-      )
     }
     if (this.allowedToolNames.has('submit_review')) {
       contracts.push(
@@ -391,7 +413,12 @@ export class AgyRunMcpServer {
         `${prefix}publish_plan({ text: string, offset?: integer, complete?: boolean })`,
       )
     }
-    return `Registered Pact MCP tools on "${this.serverName}": ${contracts.join('; ')}. Call these MCP tools directly using the contracts above; never call read_file on <appDataDir>/mcp paths or run shell commands to inspect MCP directories.`
+    if (this.allowedToolNames.has('delegate_role')) {
+      contracts.push(
+        `${prefix}delegate_role({ roleSlug: string, goal: string, doneCriteria: string, contextRefs?: string[], suggestedPaths?: string[] })`,
+      )
+    }
+    return `Registered Pact MCP tools on "${this.serverName}": ${contracts.join('; ')}. Call ONLY this turn's "${prefix}*" MCP tools directly using the contracts above (ignore any closed mcp_pact_* tools from earlier turns); never call read_file on <appDataDir>/mcp paths or run shell commands to inspect MCP directories.`
   }
 
   isAuthorizedMcpToolCallName(rawToolName: string): { tool: string } | undefined {
@@ -692,26 +719,6 @@ export class AgyRunMcpServer {
         },
       })
     }
-    if (this.allowedToolNames.has('request_peer_assistance')) {
-      const targetEnum = [...this.peerTargetEnum()]
-      tools.push({
-        name: 'request_peer_assistance',
-        description: PEER_ASSISTANCE_TOOL_DESCRIPTION,
-        inputSchema: {
-          type: 'object',
-          properties: {
-            target: { type: 'string', enum: targetEnum },
-            kind: {
-              type: 'string',
-              enum: ['supplement', 'fact_check', 'challenge', 'review'],
-            },
-            reason: { type: 'string', maxLength: 240 },
-          },
-          required: ['target', 'kind'],
-          additionalProperties: false,
-        },
-      })
-    }
     if (this.allowedToolNames.has('submit_review')) {
       tools.push({
         name: 'submit_review',
@@ -750,6 +757,14 @@ export class AgyRunMcpServer {
           required: ['text'],
           additionalProperties: false,
         },
+      })
+    }
+    if (this.allowedToolNames.has('delegate_role')) {
+      tools.push({
+        name: 'delegate_role',
+        description:
+          'Delegate a focused deliverable to one active custom role (such as @advisor or another configured role). Provide roleSlug, goal, and verifiable doneCriteria, then end this short Lead turn so Pact can enforce policy/approval, run the specialist, and resume you.',
+        inputSchema: delegateRoleInputSchema.toJSONSchema(),
       })
     }
     return tools
@@ -1026,49 +1041,10 @@ export class AgyRunMcpServer {
       }
     }
 
-    if (toolName === 'request_peer_assistance') {
-      if (this.correlator.isPeerSlotTaken) {
-        return rejectClaimedTool('This answer already has a peer request.')
-      }
-      const parsed = peerRequestToolInputSchema.safeParse(rawArgs)
-      if (!parsed.success) {
-        return rejectClaimedTool('Peer request arguments are invalid.')
-      }
-      const target = parsed.data.target
-      if (target === 'agy') {
-        return rejectClaimedTool('An Agent can only request the other Pact Agent.')
-      }
-      if (this.config.peerTargetAgentId && target !== this.config.peerTargetAgentId) {
-        return rejectClaimedTool('An Agent can only request the active peer Agent in this session.')
-      }
-      const staged = this.correlator.stageOutcome(
-        auth,
-        toolName,
-        {
-          type: 'peer',
-          targetAgentId: target,
-          proposalKind: parsed.data.kind,
-          ...(parsed.data.reason ? { reason: parsed.data.reason } : {}),
-        },
-        isCurrent,
-      )
-      if (!staged.ok) {
-        return rejectClaimedTool(staged.error)
-      }
-      return { content: [{ type: 'text', text: PEER_ASSISTANCE_RECORDED_RESULT }] }
-    }
-
     if (toolName === 'submit_review') {
       const task = this.config.workflow
       const authorization = this.config.authorization
-      const stage = authorization?.stage ?? task?.stage
-      const actor = authorization?.actor ?? task?.actor
-      if (
-        !task ||
-        !stage ||
-        !['plan_review', 'code_review'].includes(stage) ||
-        actor !== collaborationActor(task, stage)
-      ) {
+      if (!task || !collaborationReviewMode(task, authorization)) {
         return rejectClaimedTool('This turn is not authorized to submit a review verdict.')
       }
       const parsed = admitCollaborationReviewInput(rawArgs)
@@ -1238,6 +1214,66 @@ export class AgyRunMcpServer {
               : `Accepted Plan chunk (${nextTotalBytes} bytes).`,
           },
         ],
+      }
+    }
+
+    if (toolName === 'delegate_role') {
+      if (
+        !this.isLeadRoot ||
+        this.config.isSideChat ||
+        typeof this.config.validateDelegation !== 'function' ||
+        typeof this.config.enqueueDelegation !== 'function'
+      ) {
+        return rejectClaimedTool('delegate_role is restricted to the active Lead root turn.')
+      }
+      if (this.correlator.isDelegationSlotTaken) {
+        return rejectClaimedTool('Only one delegation may be queued per Lead turn.')
+      }
+      const parsed = delegateRoleInputSchema.safeParse(rawArgs)
+      if (!parsed.success) {
+        return rejectClaimedTool(
+          parsed.error.issues[0]?.message ?? 'Invalid delegate_role arguments.',
+        )
+      }
+      const precheck = this.config.validateDelegation({
+        roleSlug: parsed.data.roleSlug,
+        goal: parsed.data.goal,
+        doneCriteria: parsed.data.doneCriteria,
+        ...(parsed.data.contextRefs !== undefined ? { contextRefs: parsed.data.contextRefs } : {}),
+        ...(parsed.data.suggestedPaths !== undefined
+          ? { suggestedPaths: parsed.data.suggestedPaths }
+          : {}),
+      })
+      if (!precheck.ok) {
+        this.correlator.consumeRejectedClaim(auth.progressToken)
+        return {
+          content: [{ type: 'text', text: JSON.stringify(precheck) }],
+          isError: true,
+          structuredContent: { pactDelegation: precheck },
+        }
+      }
+      // S3-F1: Never commit a SQLite delegation row during HTTP callTool. Stage the validated
+      // payload in the correlator and enqueue ONLY when the matching ACP tool_call transitions
+      // to `completed` with verified args/progressToken.
+      const staged = this.correlator.stageOutcome(
+        auth,
+        toolName,
+        { type: 'delegate_role', args: parsed.data },
+        isCurrent,
+      )
+      if (!staged.ok) {
+        return rejectClaimedTool(staged.error)
+      }
+      const receipt = {
+        ok: true as const,
+        status: 'staged_pending_completion' as const,
+        targetRoleSlug: parsed.data.roleSlug,
+        staged: true,
+      }
+      return {
+        content: [{ type: 'text', text: JSON.stringify(receipt) }],
+        isError: false,
+        structuredContent: { pactDelegation: receipt },
       }
     }
 

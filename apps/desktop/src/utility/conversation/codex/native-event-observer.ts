@@ -1,5 +1,9 @@
 import type { AgentRunInput, RunLifecycleKernel } from '@pact/agent-runtime'
-import type { CollaborationInputObservation, CollaborationReviewObservation } from '@pact/contracts'
+import type {
+  CollaborationInputObservation,
+  CollaborationReviewObservation,
+  PactMcpServerName,
+} from '@pact/contracts'
 
 import type { AgentAnswerAssembler } from '../agent-answer-assembler'
 import type { CodexAppServerConnection } from '../codex-app-server-connection'
@@ -28,6 +32,7 @@ export interface CodexTurnNativeObserverHost {
   readonly runtime: CodexAdapterRuntime
   readonly kernel: RunLifecycleKernel
   readonly input: AgentRunInput
+  readonly mcpServerName: PactMcpServerName
   readonly signal: AbortSignal
   readonly foregroundInteractionSignal: AbortSignal
   readonly sourceGrant: NativeBackground['sourceGrant']
@@ -51,6 +56,9 @@ export interface CodexTurnNativeObserverHost {
   readonly captureRetainedPlan: (nativeId: unknown) => void
   readonly captureReview: (verdict: CollaborationReviewObservation) => void
   readonly captureInputResult: (outcome: CollaborationInputObservation) => void
+  readonly captureDelegation?:
+    | ((nativeCallId: string, args: import('@pact/contracts').DelegateRoleInput) => void)
+    | undefined
   readonly getWorkflowArtifacts: () => {
     readonly submittedPlan: { nativeId: string; text: string } | undefined
     readonly reviewResult: CollaborationReviewObservation | undefined
@@ -695,9 +703,13 @@ export class CodexTurnNativeObserver {
       Reflect.get(eventParams, 'turnId') ??
       (eventTurn && typeof eventTurn === 'object' ? Reflect.get(eventTurn, 'id') : undefined)
     // S3-F2: A root userMessage carrying our exact clientUserMessageId (input.runId) is
-    // cryptographic/ID proof of root Turn ownership even before turn/start ACK arrives.
+    // cryptographic/ID proof of root Turn ownership after foreground Stop releases before
+    // turn/start ACK arrives (so background interruption can target the exact turn without
+    // half-binding a still-waiting foreground turn/start and dropping its assistant text).
     if (
       root &&
+      background.foregroundReleased &&
+      background.stopRequested &&
       !background.primaryTurnId &&
       delivery.phase === 'possibly_delivered' &&
       typeof eventTurnId === 'string' &&
@@ -890,13 +902,14 @@ export class CodexTurnNativeObserver {
           applyCodexWorkflowMcpToolCall({
             item,
             runId: input.runId,
-            peerServerName: runtime.peerServerName,
+            peerServerName: this.host.mcpServerName,
             peerToolServer: runtime.peerToolServer,
             peerReceipt: this.host.getPeerReceipt(),
             capturePlan: this.host.capturePlan,
             captureRetainedPlan: this.host.captureRetainedPlan,
             captureInputResult: this.host.captureInputResult,
             captureReview: this.host.captureReview,
+            captureDelegation: this.host.captureDelegation,
           })
         }
       }

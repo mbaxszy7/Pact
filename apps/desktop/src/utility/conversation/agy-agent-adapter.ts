@@ -54,6 +54,7 @@ import {
   asString,
   awaitPhysicalCompletionBounded,
   buildAgyPactMcpServerName,
+  buildAgyTieredMcpServerName,
   isPlainObject,
   type ActiveAgyRun,
   type AgyAgentAdapterOptions,
@@ -79,6 +80,7 @@ import { NativeWorkingMemory, type NativeMemoryReservation } from './native-work
 export {
   agyElicitationRequest,
   buildAgyPactMcpServerName,
+  buildAgyTieredMcpServerName,
   type AgyAgentAdapterOptions,
   type AgyCompletedPactPublishPlanCall,
   type AgyNativeStorageClient,

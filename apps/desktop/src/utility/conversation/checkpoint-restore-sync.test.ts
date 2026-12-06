@@ -17,7 +17,11 @@ import type {
   RuntimeAgentId,
 } from '@pact/contracts'
 
-import { WORKSPACE_STATE_SYNC_MAX_BYTES, WORKSPACE_STATE_SYNC_MAX_EVENTS } from '@pact/contracts'
+import {
+  WORKSPACE_STATE_SYNC_MAX_BYTES,
+  WORKSPACE_STATE_SYNC_MAX_EVENTS,
+  defaultBuiltInAdvisorRole,
+} from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 import { agentEventJournal, agentRuns, conversationMessages } from '@pact/persistence/schema'
 
@@ -165,16 +169,8 @@ function git(cwd: string, args: string[]): string {
 }
 
 const defaultSettings: DefaultSessionSettings = {
-  primaryAgentId: 'codex',
-  secondaryAgentId: 'claude',
-  agents: {
-    claude: { model: null, effort: null },
-    codex: { model: null, effort: null },
-    agy: { model: null, effort: null },
-  },
-  maxDiscussionRounds: 3,
-  maxReviewCycles: 2,
-  maxRepairAttempts: 2,
+  lead: { agentId: 'codex', model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude')],
 }
 
 async function createEndToEndFixture(options: { claudeFullAccess?: boolean } = {}) {
@@ -202,18 +198,24 @@ async function createEndToEndFixture(options: { claudeFullAccess?: boolean } = {
     kind: 'git',
     createdAt: now,
   })
+  const sessionSettings: DefaultSessionSettings = options.claudeFullAccess
+    ? {
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('codex')],
+      }
+    : defaultSettings
   db.sessionRepository.create(
     { id: sessionId, projectId, title: 'Restore & Fork Session', createdAt: now },
-    defaultSettings,
+    sessionSettings,
   )
   if (options.claudeFullAccess) {
-    db.sessionRepository.saveSettings(sessionId, {
-      ...defaultSettings,
-      permissionModes: {
-        claude: 'full',
-        codex: 'native',
-        agy: 'ask',
-      },
+    const created = db.sessionRepository.find(sessionId)!
+    db.sessionRepository.savePermission({
+      sessionId,
+      agentId: 'claude',
+      mode: 'full',
+      confirmedFullAccess: true,
+      expectedRevision: created.settingsRevision,
     })
   }
   const activeSettingsRevision = db.sessionRepository.find(sessionId)!.settingsRevision
@@ -314,6 +316,7 @@ async function createEndToEndFixture(options: { claudeFullAccess?: boolean } = {
         sessionId,
         userMessageId: turn.userMsgId,
         agentId: turn.agentId,
+        roleId: turn.agentId === sessionSettings.lead.agentId ? 'lead' : 'builtin:advisor',
         status: 'completed',
         attemptCount: 1,
         settingsRevision: activeSettingsRevision,

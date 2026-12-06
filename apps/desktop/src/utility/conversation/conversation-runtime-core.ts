@@ -16,6 +16,7 @@ import type {
   NativeLoopDeltaObservation,
   NativePresenceVersion,
   NormalizedAgentEvent,
+  RolePersistence,
   RpcResult,
   RuntimeAgentId,
   SessionCheckpointForkEligibility,
@@ -58,9 +59,8 @@ import {
   conversationStreamTraceSchema,
   encodeBoundedOpenPlanCallKey,
   encodeBoundedOpenPlanProgressToken,
-  isAgentInPair,
-  otherAgent,
-  resolveActiveAgentPair,
+  PACT_MCP_SERVER_NAMES,
+  resolveConfiguredAgents,
   STREAM_TRACE_TTL_MS,
 } from '@pact/contracts'
 import {
@@ -90,8 +90,6 @@ import type {
   ActiveTitleEnrichment,
   CachedAdapter,
   ConversationTerminalCoordinator,
-  DecisionConnectionState,
-  DecisionInvocationOwner,
   ForkPreparationEntry,
   NativeObservation,
   NativeQuitPreparationState,
@@ -109,8 +107,8 @@ import type { CollaborationAndHandoffCoordinator } from './coordinators/collabor
 import type { ForkCoordinator } from './coordinators/fork-coordinator'
 import type { InteractionAndTitleCoordinator } from './coordinators/interaction-and-title-coordinator'
 import type { NativeRecoveryCoordinator } from './coordinators/native-recovery-coordinator'
+import type { RoleDelegationCoordinator } from './coordinators/role-delegation-coordinator'
 import type { RunExecutor } from './coordinators/run-executor'
-import type { SchedulingDecisionCoordinator } from './coordinators/scheduling-decision-coordinator'
 import type { SendAndSteerCoordinator } from './coordinators/send-and-steer-coordinator'
 import type { SideChatCoordinator } from './coordinators/side-chat-coordinator'
 import type { SkillsCoordinator } from './coordinators/skills-coordinator'
@@ -130,7 +128,11 @@ import { WorkspaceChangeError } from '../workspace-changes/workspace-changes'
 import { isPathInsideRoot } from '../workspace-changes/workspace-git'
 import { AgentExecutionError } from './agent-execution-error'
 import { AgyAcpConnectionPool } from './agy-acp-connection'
-import { AgyAgentAdapter, buildAgyPactMcpServerName } from './agy-agent-adapter'
+import {
+  AgyAgentAdapter,
+  buildAgyPactMcpServerName,
+  buildAgyTieredMcpServerName,
+} from './agy-agent-adapter'
 import {
   createAgyNativeStorageClient,
   resolveEffectiveAgyAppDataDir,
@@ -151,7 +153,6 @@ import { SessionNotificationProjector } from './session-notification-projector'
 
 export interface ConversationCoordinatorRegistry {
   readonly gate: ConversationAdmissionGate
-  readonly scheduling: SchedulingDecisionCoordinator
   readonly archiveAndQuit: ArchiveAndQuitCoordinator
   readonly fork: ForkCoordinator
   readonly interactions: InteractionAndTitleCoordinator
@@ -160,6 +161,7 @@ export interface ConversationCoordinatorRegistry {
   readonly sendAndSteer: SendAndSteerCoordinator
   readonly executor: RunExecutor
   readonly collaboration: CollaborationAndHandoffCoordinator
+  readonly delegations: RoleDelegationCoordinator
   readonly sideChats: SideChatCoordinator
   /** Invokes the public `Conversation.stop({ sessionId })` entry so test spies observe it. */
   readonly stopSession: (sessionId: string) => RpcResult<ConversationPatch>
@@ -229,19 +231,12 @@ export class ConversationRuntimeCore {
   baseShutdownDone = false
   shutdownDeadlineAt: number | undefined
   permanentShutdownFailure: Error | undefined
-  decisionRuntime: DecisionInvocationOwner | undefined
-  decisionRecovery: Promise<void> | undefined
-  decisionRecoveryOwner: { operationId: string; sessionId: string | null } | undefined
-  readonly utilityEpoch = randomUUID()
-  decisionConnection: DecisionConnectionState | undefined
-  schedulingListener: (() => void) | undefined
   readonly agyConnectionPools = new Map<string, AgyAcpConnectionPool>()
   readonly retiringAgyPools = new Set<AgyAcpConnectionPool>()
   agyForkFiles: NativeForkFiles | undefined
   readonly contextBroker: CrossAgentContextBroker
 
   gate!: ConversationAdmissionGate
-  scheduling!: SchedulingDecisionCoordinator
   archiveAndQuit!: ArchiveAndQuitCoordinator
   fork!: ForkCoordinator
   interactions!: InteractionAndTitleCoordinator
@@ -250,6 +245,7 @@ export class ConversationRuntimeCore {
   sendAndSteer!: SendAndSteerCoordinator
   executor!: RunExecutor
   collaboration!: CollaborationAndHandoffCoordinator
+  delegations!: RoleDelegationCoordinator
   sideChats!: SideChatCoordinator
   stopSession!: (sessionId: string) => RpcResult<ConversationPatch>
 
@@ -262,10 +258,6 @@ export class ConversationRuntimeCore {
     readonly workspaceChanges?: WorkspaceChanges,
     readonly images?: ConversationImages,
     readonly ipcTraffic?: LogicalIpcWorkerTraffic,
-    readonly loadDecisionCredential?: (context: {
-      signal: AbortSignal
-      deadlineAt: number
-    }) => Promise<string | null> | string | null,
     readonly terminalCoordinator?: ConversationTerminalCoordinator,
     readonly resolveSessionWorkspaceRoot: SessionWorkspaceRootResolver = defaultResolveSessionWorkspaceRoot,
     readonly sessionWorktrees?: SessionWorktreeManager,
@@ -292,7 +284,6 @@ export class ConversationRuntimeCore {
 
   bindCoordinators(registry: ConversationCoordinatorRegistry): void {
     this.gate = registry.gate
-    this.scheduling = registry.scheduling
     this.archiveAndQuit = registry.archiveAndQuit
     this.fork = registry.fork
     this.interactions = registry.interactions
@@ -301,6 +292,7 @@ export class ConversationRuntimeCore {
     this.sendAndSteer = registry.sendAndSteer
     this.executor = registry.executor
     this.collaboration = registry.collaboration
+    this.delegations = registry.delegations
     this.sideChats = registry.sideChats
     this.stopSession = registry.stopSession
   }
@@ -446,21 +438,28 @@ export class ConversationRuntimeCore {
       parentSession?.archivedAt ||
       project?.archivedAt,
     )
-    const activePair = session ? resolveActiveAgentPair(session.settings) : undefined
-    const agyInPair = Boolean(!isArchived && activePair && isAgentInPair('agy', activePair))
-    const agyFullAccess = agyInPair && (session?.settings.permissionModes?.agy ?? 'ask') === 'full'
-    if (agyFullAccess) return
-
-    const retireTasks: Promise<void>[] = []
-    const cached = this.adapters.get(`${sessionId}:agy`)
-    if (cached?.retireFullAccess) {
-      retireTasks.push(cached.retireFullAccess({ cwd: cached.cwd, sessionId }))
+    const agyFullAccess =
+      !isArchived &&
+      session?.settings.lead.agentId === 'agy' &&
+      (session.settings.lead.permissionMode ?? 'ask') === 'full'
+    if (!agyFullAccess) {
+      const retireTasks: Promise<void>[] = []
+      const cached = this.adapters.get(`${sessionId}:agy`)
+      if (cached?.retireFullAccess) {
+        retireTasks.push(cached.retireFullAccess({ cwd: cached.cwd, sessionId }))
+      }
+      for (const pool of new Set([...this.agyConnectionPools.values(), ...this.retiringAgyPools])) {
+        retireTasks.push(pool.retireFullAccess({ sessionId }))
+      }
+      if (retireTasks.length) {
+        await Promise.all(retireTasks)
+      }
     }
-    for (const pool of new Set([...this.agyConnectionPools.values(), ...this.retiringAgyPools])) {
-      retireTasks.push(pool.retireFullAccess({ sessionId }))
-    }
-    if (retireTasks.length) {
-      await Promise.all(retireTasks)
+    // Always publish metadataPatch for non-archived sessions so role edits/retirements
+    // immediately push invalidated Proposal Bars, write-grant revocations, and rebind_plan_reviewer (B2).
+    if (!isArchived && !this.disposed) {
+      this.publish(this.conversations.metadataPatch(sessionId))
+      this.collaboration.schedulePendingRoutedContinuations()
     }
   }
 
@@ -471,6 +470,8 @@ export class ConversationRuntimeCore {
     excludeMessageId?: string,
     throughSequence?: number,
     workflow = false,
+    targetRoleId?: string,
+    targetRolePersistence?: RolePersistence,
   ): Promise<CollectedHandoff> {
     return this.contextBroker.collectHandoff({
       sessionId,
@@ -479,6 +480,8 @@ export class ConversationRuntimeCore {
       excludeMessageId,
       throughSequence,
       workflow,
+      targetRoleId,
+      targetRolePersistence,
     })
   }
 
@@ -488,7 +491,7 @@ export class ConversationRuntimeCore {
   ): number {
     if (extraAgents.includes('agy')) return AGY_PREPARATION_TIMEOUT_MS
     const session = this.sessions.find(sessionId)
-    if (session && resolveActiveAgentPair(session.settings).includes('agy')) {
+    if (session && resolveConfiguredAgents(session.settings).includes('agy')) {
       return AGY_PREPARATION_TIMEOUT_MS
     }
     return PREPARATION_TIMEOUT_MS
@@ -509,10 +512,11 @@ export class ConversationRuntimeCore {
     if (!project || project.archivedAt) {
       return { ok: false, error: { code: 'VALIDATION', message: 'Project is unavailable.' } }
     }
-    const requiredAgents = new Set<RuntimeAgentId>([
-      ...resolveActiveAgentPair(session.settings),
-      ...extraRequiredAgents,
-    ])
+    const requiredAgents = new Set<RuntimeAgentId>(
+      extraRequiredAgents.length > 0
+        ? [session.settings.lead.agentId, ...extraRequiredAgents]
+        : [session.settings.lead.agentId],
+    )
     const readiness = await this.runtimePreparation.inspectReadiness(signal, [...requiredAgents])
     if (!readiness.ok) return readiness
     if (this.conversations.archives.blocksSession(sessionId)) return this.archiveBusy()
@@ -526,7 +530,10 @@ export class ConversationRuntimeCore {
       if (!discoveredPaths[requiredAgent]) {
         return {
           ok: false,
-          error: { code: 'RUNTIME_UNAVAILABLE', message: 'Both Agents must be ready.' },
+          error: {
+            code: 'RUNTIME_UNAVAILABLE',
+            message: `${agentDisplayName(requiredAgent)} must be ready.`,
+          },
         }
       }
     }
@@ -769,19 +776,6 @@ export class ConversationRuntimeCore {
       if (!executablePath) {
         throw new RunOperationConflictError(`${agentDisplayName(agentId)} is not ready.`)
       }
-      const resolvePeerTarget = (targetSessionId: string): RuntimeAgentId | undefined => {
-        const currentSession = this.sessions.find(targetSessionId)
-        if (!currentSession) return undefined
-        const pair = resolveActiveAgentPair(currentSession.settings)
-        return isAgentInPair(agentId, pair) ? otherAgent(agentId, pair) : undefined
-      }
-      const peerCandidate = agentId === 'agy' ? resolvePeerTarget(sessionId) : undefined
-      const expectedAgyPeer: Exclude<RuntimeAgentId, 'agy'> | undefined =
-        agentId === 'agy'
-          ? peerCandidate && peerCandidate !== 'agy'
-            ? peerCandidate
-            : 'codex'
-          : undefined
       const agyAppDataDir = agentId === 'agy' ? resolveEffectiveAgyAppDataDir() : undefined
       const key = `${sessionId}:${agentId}`
       const cached = this.adapters.get(key)
@@ -789,8 +783,7 @@ export class ConversationRuntimeCore {
         cached?.executablePath === executablePath &&
         cached.cwd === cwd &&
         (agentId !== 'agy' ||
-          (cached.peerTargetAgentId === expectedAgyPeer &&
-            cached.appDataDir === agyAppDataDir &&
+          (cached.appDataDir === agyAppDataDir &&
             cached.connectionPool !== undefined &&
             cached.poolKey !== undefined &&
             !this.retiringAgyPools.has(cached.connectionPool) &&
@@ -854,20 +847,9 @@ export class ConversationRuntimeCore {
       let assignedPoolKey: string | undefined
       let assignedPool: AgyAcpConnectionPool | undefined
       if (agentId === 'claude') {
-        adapter = new ClaudeAgentAdapter(
-          executablePath,
-          undefined,
-          this.ipcTraffic,
-          resolvePeerTarget,
-        )
+        adapter = new ClaudeAgentAdapter(executablePath, undefined, this.ipcTraffic)
       } else if (agentId === 'codex') {
-        adapter = new CodexAgentAdapter(
-          executablePath,
-          undefined,
-          {},
-          this.ipcTraffic,
-          resolvePeerTarget,
-        )
+        adapter = new CodexAgentAdapter(executablePath, undefined, {}, this.ipcTraffic)
       } else {
         const resolvedAppDataDir = agyAppDataDir ?? resolveEffectiveAgyAppDataDir()
         const poolKey = JSON.stringify([executablePath, resolvedAppDataDir])
@@ -994,7 +976,6 @@ export class ConversationRuntimeCore {
           appDataDir: resolvedAppDataDir,
           connectionPool,
           ...(this.ipcTraffic ? { ipcTraffic: this.ipcTraffic } : {}),
-          ...(expectedAgyPeer ? { peerTargetAgentId: expectedAgyPeer } : {}),
           storageClient: createAgyNativeStorageClient(
             sharedForkFiles,
             resolvedAppDataDir,
@@ -1015,7 +996,6 @@ export class ConversationRuntimeCore {
         cwd,
         adapter,
         ...(agyAppDataDir ? { appDataDir: agyAppDataDir } : {}),
-        ...(expectedAgyPeer ? { peerTargetAgentId: expectedAgyPeer } : {}),
         ...(assignedPoolKey ? { poolKey: assignedPoolKey } : {}),
         ...(assignedPool ? { connectionPool: assignedPool } : {}),
         ...(retireFullAccess ? { retireFullAccess } : {}),
@@ -1066,10 +1046,16 @@ export class ConversationRuntimeCore {
       nativeSessionId ?? this.conversations.findRun(runId)?.nativeSessionId ?? runId
 
     if (terminalState.completedPactPublishPlanCalls !== undefined) {
-      const expectedServerName = buildAgyPactMcpServerName(runId)
-      const serverCalls = terminalState.completedPactPublishPlanCalls.filter(
-        (call) => call.serverName.trim() === expectedServerName,
-      )
+      const expectedRunServerName = buildAgyTieredMcpServerName(PACT_MCP_SERVER_NAMES.lead, runId)
+      const legacyServerName = buildAgyPactMcpServerName(runId)
+      const serverCalls = terminalState.completedPactPublishPlanCalls.filter((call) => {
+        const trimmed = call.serverName.trim()
+        return (
+          trimmed === expectedRunServerName ||
+          trimmed === PACT_MCP_SERVER_NAMES.lead ||
+          trimmed === legacyServerName
+        )
+      })
       if (serverCalls.length === 0) {
         return { planUnavailable: true }
       }
@@ -1403,16 +1389,9 @@ export class ConversationRuntimeCore {
           input.sessionId,
           page.header.nativeContexts ?? [],
         )
-        page.header.relaySchedulingDecision = this.scheduling.projectRelaySchedulingDecision(
-          input.sessionId,
-          page.header.sessionIssues,
-        )
         if (input.scope === 'messages') {
           this.recovery.scheduleSteerReceiptCheck(page, input)
         }
-        page.header.preparedInputContinuation = this.conversations.preparedInputContinuation(
-          input.sessionId,
-        )
       }
       return { ok: true, value: page }
     } catch (error) {
@@ -1976,16 +1955,7 @@ export class ConversationRuntimeCore {
   publish(patch: ConversationPatch, progress = false, streamOwner?: NativeObservation): void {
     const streamTrace = progress && streamOwner ? this.currentStreamTrace(streamOwner) : undefined
     if (streamTrace) this.bumpStreamTrace(streamTrace, streamTrace.data.publication, 'attempts')
-    const decision = this.decisionRuntime
-    if (!progress && decision?.sessionId === patch.sessionId && !decision.current()) {
-      decision.controller.abort()
-      void decision.runtime?.dispose()
-    }
     if (!progress) {
-      this.conversations.refreshSchedulingRecoveryFacts(patch.sessionId)
-      if (!this.gate.hasSessionOperation(patch.sessionId, false, undefined, true)) {
-        this.conversations.armSchedulingRecoveryFaults(patch.sessionId)
-      }
       this.archiveAndQuit.nativeMetadataChanged()
       this.collaboration.schedulePendingRoutedContinuations()
     }
@@ -2002,17 +1972,6 @@ export class ConversationRuntimeCore {
     }
     if (!progress) {
       patch.pendingNativeInteractions = this.interactions.pendingNativeInteractions(patch.sessionId)
-    }
-    if (!progress) {
-      patch.preparedInputContinuation = this.conversations.preparedInputContinuation(
-        patch.sessionId,
-      )
-    }
-    if (!progress) {
-      patch.relaySchedulingDecision = this.scheduling.projectRelaySchedulingDecision(
-        patch.sessionId,
-        patch.sessionIssues,
-      )
     }
     if (!progress) {
       patch.pendingRoutedContinuation = this.conversations.hasPendingRoutedContinuation(
@@ -2129,9 +2088,8 @@ export function boundConversationPatchToBudget(patch: ConversationPatch): Conver
     'documentProjection',
     'runContexts',
     'comments',
+    'delegations',
     'collaborationNotification',
-    'preparedInputContinuation',
-    'relaySchedulingDecision',
     'queue',
     'rebuildInputRecovery',
     'pendingNativeInteractions',

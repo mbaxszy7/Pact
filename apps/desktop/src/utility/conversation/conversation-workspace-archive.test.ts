@@ -21,7 +21,11 @@ import type {
   WorkspaceArchiveScope,
 } from '@pact/contracts'
 
-import { WORKSPACE_ARCHIVE_PREVIEW_MS, WORKSPACE_ARCHIVE_STOP_MS } from '@pact/contracts'
+import {
+  WORKSPACE_ARCHIVE_PREVIEW_MS,
+  WORKSPACE_ARCHIVE_STOP_MS,
+  defaultBuiltInAdvisorRole,
+} from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
@@ -172,16 +176,8 @@ vi.mock('./claude-agent-adapter.js', () => ({ ClaudeAgentAdapter: adapter('claud
 
 const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle')
 const settings: DefaultSessionSettings = {
-  primaryAgentId: 'codex',
-  secondaryAgentId: 'claude',
-  agents: {
-    claude: { model: null, effort: null },
-    codex: { model: null, effort: null },
-    agy: { model: null, effort: null },
-  },
-  maxDiscussionRounds: 3,
-  maxReviewCycles: 3,
-  maxRepairAttempts: 3,
+  lead: { agentId: 'codex', model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude')],
 }
 const owners: Array<{
   db: PactDatabase
@@ -831,11 +827,16 @@ describe('Conversation workspace archive', () => {
     expect(f.db.conversationRepository.findRun(sibling.input.runId)?.status).toBe('running')
   })
 
-  it('retires pending @all stages before Stop and never dispatches the second Agent after archive', async () => {
+  it('retires legacy pending @all stages before Stop and never dispatches the second Agent after archive', async () => {
     const f = await fixture()
     const sessionId = f.sessionIds[0]
-    const sent = value(await f.owner.flow.send({ ...f.input(sessionId), route: { type: 'all' } }))
+    const sent = value(await f.owner.flow.send(f.input(sessionId)))
     const runId = sent.runs[0]!.id
+    const userMessageId = sent.runs[0]!.userMessageId
+    // Seed a legacy pending secondary route on the persisted user message (pre-0115 history).
+    f.db.drizzle.run(
+      sql`UPDATE conversation_messages SET route_pending_agent_id = 'claude' WHERE id = ${userMessageId}`,
+    )
     await vi.waitFor(() => expect(native.runs.has(runId)).toBe(true))
     await flush()
     const run = native.runs.get(runId)!

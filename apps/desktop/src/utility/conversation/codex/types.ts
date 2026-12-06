@@ -1,6 +1,6 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import { basename } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 
@@ -17,11 +17,12 @@ import type {
 import type {
   CollaborationInputObservation,
   CollaborationReviewObservation,
+  DelegateRoleInput,
   NativeEvidenceIdentity,
   NativeProbeResult,
   NormalizedAgentEvent,
+  PactMcpServerName,
   RunEffectiveExecutionSettings,
-  RuntimeAgentId,
   SessionPermissionMode,
 } from '@pact/contracts'
 
@@ -30,7 +31,7 @@ import {
   NATIVE_TERMINAL_FAILURE_MAX_CHARS,
   sanitizeNativeTerminalFailure,
 } from '@pact/agent-runtime'
-import { peerRequestToolInputSchema, type NativePermissionRequest } from '@pact/contracts'
+import { delegateRoleInputSchema, type NativePermissionRequest } from '@pact/contracts'
 
 import type { LogicalIpcWorkerTraffic } from '../../../shared/logical-ipc-traffic'
 import type {
@@ -54,11 +55,21 @@ import {
 import {
   collaborationInstructions,
   collaborationPlanMode,
+  collaborationReadOnly,
   frozenSourceInstructions,
 } from '../collaboration-prompt'
 import { cutoffSourceNavigator } from '../frozen-source-reader'
 import { codexPromptInput } from '../native-image-content'
 import { freezeNativeJsonFrame } from '../native-json-encoder'
+
+export interface CodexLoadedThreadOwner {
+  readonly sessionId: string
+  readonly roleId: string
+  readonly mcpServerName: PactMcpServerName
+  readonly externalMcpDisabled: boolean
+  readonly loadedWithExternalMcpServers: boolean
+  readonly sideChat: boolean
+}
 
 export interface CodexSettingsBarrier {
   readonly executorId: string
@@ -71,6 +82,7 @@ export interface CodexRelayPermissionInput {
   readonly requestPermission?: NativePermissionRequester | undefined
   readonly requestUserInput?: NativeUserInputRequester | undefined
   readonly permissionMode?: SessionPermissionMode | undefined
+  readonly readOnly?: boolean | undefined
   readonly promptEnvelope?: AgentRunInput['promptEnvelope'] | undefined
 }
 
@@ -80,7 +92,6 @@ export interface CodexAdapterRuntime {
   readonly processFactory?: CodexProcessFactory | undefined
   readonly nativeReadOptions: { storageRoot?: string }
   readonly ipcTraffic?: LogicalIpcWorkerTraffic | undefined
-  readonly resolvePeerTarget?: ((sessionId: string) => RuntimeAgentId | undefined) | undefined
   latestExecutorId: string
   readonly evidenceCacheWork: NativeMemoryReservation
   readonly terminalEvidence: Map<string, Extract<NativeProbeResult, { kind: 'ended' }>>
@@ -109,11 +120,10 @@ export interface CodexAdapterRuntime {
   shutdownDeadlineAt: number | undefined
   readonly loadedThreadIds: Set<string>
   readonly loadedThreadConfigurations: Map<string, CodexRunConfiguration>
-  connectionPeerTarget: RuntimeAgentId | undefined
-  currentPeerTarget: RuntimeAgentId
+  readonly loadedThreadOwners: Map<string, CodexLoadedThreadOwner>
+  loadedThreadOwnersEvicted: boolean
   skillCatalogChanged: (() => void) | undefined
   readonly peerToolServer: PactPeerToolServer
-  peerServerName: string
   readonly nativeBackground: Set<NativeBackground>
   readonly pendingSettingsBarriers: Map<string, CodexSettingsBarrier>
   readonly retiredNativeTurns: Set<string>
@@ -124,7 +134,7 @@ export interface CodexAdapterRuntime {
   readonly nativeCheck: NativeCheckOperation
   readonly nativeForkOwners: Map<string, CodexNativeForkOwner>
   readonly executorId: string
-  withSourceCallable(instructions: string): string
+  withSourceCallable(instructions: string, serverName?: PactMcpServerName): string
   beginNativeCheck<T>(
     signal: AbortSignal,
     operation: (signal: AbortSignal) => Promise<T>,
@@ -168,6 +178,7 @@ export interface CodexAdapterRuntime {
 
 export interface CodexConnectionManagerPort {
   rememberThread(threadId: string, configuration?: CodexRunConfiguration): void
+  rememberThreadOwner(threadId: string, owner: CodexLoadedThreadOwner): void
   diagnostics(): CodexConnectionDiagnostics
   closeAdapter(shutdown?: AgentShutdownSettlement): Promise<void>
   relayPermission(
@@ -182,11 +193,7 @@ export interface CodexConnectionManagerPort {
     handled: Set<string>,
     items: Map<string, ApprovalItem>,
   ): Promise<void>
-  ensureConnection(
-    cwd: string,
-    peerTarget?: RuntimeAgentId,
-    preserveThreadId?: string,
-  ): Promise<CodexAppServerConnection>
+  ensureConnection(cwd: string): Promise<CodexAppServerConnection>
   resolveTurnSpeed(
     connection: CodexAppServerConnection,
     requested: AgentRunInput['speed'],
@@ -217,10 +224,15 @@ export interface CodexConnectionManagerPort {
     cwd: string,
     signal: AbortSignal,
     permissionMode?: SessionPermissionMode,
+    options?: {
+      readonly serverName?: PactMcpServerName | undefined
+      readonly readOnly?: boolean | undefined
+    },
   ): Promise<{
     config: object
     nativePolicy: object
     settingsPolicy?: object | undefined
+    hasExternalMcpServers: boolean
   }>
   injectedProcess(cwd: string): Promise<{
     child: ChildProcessWithoutNullStreams
@@ -325,10 +337,17 @@ export interface CodexLifecycleCoordinatorPort {
 }
 
 export function relayPermissionInputFromRun(input: AgentRunInput): CodexRelayPermissionInput {
+  const effectiveReadOnly =
+    input.turnWriteAccess === 'read_only' ||
+    collaborationReadOnly(
+      input.promptEnvelope.collaboration,
+      input.promptEnvelope.collaborationAuthorization,
+    )
   return {
     requestPermission: input.host?.interactions?.requestPermission,
     requestUserInput: input.host?.interactions?.requestUserInput,
-    permissionMode: input.permissionMode,
+    permissionMode: effectiveReadOnly ? 'ask' : input.permissionMode,
+    readOnly: effectiveReadOnly,
     promptEnvelope: input.promptEnvelope,
   }
 }
@@ -357,7 +376,9 @@ export function codexCapabilityError(message: string): AgentExecutionError {
 export interface CodexRunConfiguration {
   model: string
   effort: string | null
-  peerTargetAgentId?: RuntimeAgentId | undefined
+  sessionId?: string | undefined
+  roleId?: string | undefined
+  mcpServerName?: PactMcpServerName | undefined
 }
 
 export type OwnedCodexProcess = {
@@ -1015,55 +1036,6 @@ export function normalizeSandboxPolicy(value: unknown): unknown {
   return { ...value, writableRoots: [...new Set(roots)].toSorted() }
 }
 
-export function isPeerTool(item: object, serverName: string): boolean {
-  return (
-    Reflect.get(item, 'type') === 'mcpToolCall' &&
-    Reflect.get(item, 'server') === serverName &&
-    Reflect.get(item, 'tool') === 'request_peer_assistance'
-  )
-}
-
-export function peerProposal(
-  item: object,
-  turnId: string,
-  expectedReceipt: string,
-  serverName: string,
-  expectedTarget: RuntimeAgentId = 'claude',
-): Extract<NormalizedAgentEvent, { type: 'peer.assistance.requested' }> | undefined {
-  if (
-    Reflect.get(item, 'status') !== 'completed' ||
-    Reflect.get(item, 'error') !== null ||
-    !isPeerTool(item, serverName)
-  )
-    return undefined
-  const input = Reflect.get(item, 'arguments')
-  const parsed = peerRequestToolInputSchema.safeParse(input)
-  if (!parsed.success || parsed.data.target !== expectedTarget) return undefined
-  const result = Reflect.get(item, 'result')
-  const structured =
-    result && typeof result === 'object' ? Reflect.get(result, 'structuredContent') : undefined
-  const receipt =
-    structured && typeof structured === 'object'
-      ? Reflect.get(structured, 'pactPeerProposal')
-      : undefined
-  if (
-    !receipt ||
-    typeof receipt !== 'object' ||
-    Reflect.get(receipt, 'accepted') !== true ||
-    Reflect.get(receipt, 'receipt') !== expectedReceipt
-  )
-    return undefined
-  return {
-    agentId: 'codex',
-    type: 'peer.assistance.requested',
-    turnId,
-    proposalId: randomUUID(),
-    targetAgentId: parsed.data.target,
-    kind: parsed.data.kind,
-    ...(parsed.data.reason ? { reason: parsed.data.reason } : {}),
-  }
-}
-
 export function probeIdentity(input: AgentNativeProbeInput): NativeEvidenceIdentity {
   const {
     sessionId,
@@ -1390,6 +1362,7 @@ export class CodexReasoningSummaryTracker {
 export function buildCodexStartupRequest(
   input: AgentRunInput,
   toolConfig: { config: object; nativePolicy: object },
+  readOnly = false,
 ): { method: 'thread/resume' | 'thread/start'; params: Record<string, unknown> } {
   if (input.nativeSessionId) {
     return {
@@ -1399,6 +1372,7 @@ export function buildCodexStartupRequest(
         excludeTurns: true,
         cwd: input.cwd,
         config: toolConfig.config,
+        ...(readOnly ? toolConfig.nativePolicy : {}),
         ...(input.model ? { model: input.model } : {}),
       },
     }
@@ -1410,7 +1384,9 @@ export function buildCodexStartupRequest(
       ephemeral: false,
       allowProviderModelFallback: false,
       config: toolConfig.config,
-      ...(input.permissionMode && input.permissionMode !== 'native' ? toolConfig.nativePolicy : {}),
+      ...(readOnly || (input.permissionMode && input.permissionMode !== 'native')
+        ? toolConfig.nativePolicy
+        : {}),
       ...(input.model ? { model: input.model } : {}),
     },
   }
@@ -1554,6 +1530,7 @@ export function buildCodexTurnStartParams(params: {
   sourceReadForm: AgentSourceReadForm
   withSourceCallable: (text: string) => string
   phasePolicy: object | undefined
+  readOnly?: boolean | undefined
   modeModel: string
   modeEffort: string | null | undefined
   serviceTier: 'fast' | 'priority' | 'default' | undefined
@@ -1567,10 +1544,12 @@ export function buildCodexTurnStartParams(params: {
     sourceReadForm,
     withSourceCallable,
     phasePolicy,
+    readOnly = false,
     modeModel,
     modeEffort,
     serviceTier,
   } = params
+  const roleInstructions = input.roleInstructions?.trim()
   return {
     threadId,
     clientUserMessageId: input.runId,
@@ -1587,13 +1566,21 @@ export function buildCodexTurnStartParams(params: {
             },
           ]
         : []),
+      ...(roleInstructions
+        ? [
+            {
+              type: 'text',
+              text: `Role instructions:\n${roleInstructions}`,
+            },
+          ]
+        : []),
       ...codexPromptInput(
         input.promptEnvelope,
         sourceReader ? (target) => sourceReader.navigation(target, sourceReadForm) : undefined,
         cutoffSourceNavigator(sourceReader, sourceReadForm),
       ),
     ],
-    ...(workflow ? phasePolicy : {}),
+    ...(workflow || readOnly ? phasePolicy : {}),
     ...(input.model ? { model: input.model } : {}),
     ...(input.effort ? { effort: input.effort } : {}),
     collaborationMode: {
@@ -1618,6 +1605,7 @@ export function applyCodexWorkflowMcpToolCall(params: {
   captureRetainedPlan: (nativeId: unknown) => void
   captureInputResult: (outcome: CollaborationInputObservation) => void
   captureReview: (verdict: CollaborationReviewObservation) => void
+  captureDelegation?: ((nativeCallId: string, args: DelegateRoleInput) => void) | undefined
 }): void {
   const {
     item,
@@ -1629,37 +1617,75 @@ export function applyCodexWorkflowMcpToolCall(params: {
     captureRetainedPlan,
     captureInputResult,
     captureReview,
+    captureDelegation,
   } = params
   if (
     Reflect.get(item, 'type') !== 'mcpToolCall' ||
-    Reflect.get(item, 'server') !== peerServerName ||
-    !['submit_review', 'submit_input_result', 'retain_current_plan', 'publish_plan'].includes(
-      String(Reflect.get(item, 'tool')),
-    ) ||
-    Reflect.get(item, 'status') !== 'completed' ||
-    Reflect.get(item, 'error') !== null
+    Reflect.get(item, 'server') !== peerServerName
   ) {
     return
   }
+  const tool = String(Reflect.get(item, 'tool'))
+  if (
+    ![
+      'submit_review',
+      'submit_input_result',
+      'retain_current_plan',
+      'publish_plan',
+      'delegate_role',
+    ].includes(tool)
+  ) {
+    return
+  }
+  const status = Reflect.get(item, 'status')
+  const callError = Reflect.get(item, 'error')
   const result = Reflect.get(item, 'result')
   const structured =
     result && typeof result === 'object' ? Reflect.get(result, 'structuredContent') : undefined
-  const inputResultCall = Reflect.get(item, 'tool') === 'submit_input_result'
-  const retentionCall = Reflect.get(item, 'tool') === 'retain_current_plan'
-  const publishPlanCall = Reflect.get(item, 'tool') === 'publish_plan'
+  const isErrorResult =
+    result && typeof result === 'object' && Reflect.get(result, 'isError') === true
+  const inputResultCall = tool === 'submit_input_result'
+  const retentionCall = tool === 'retain_current_plan'
+  const publishPlanCall = tool === 'publish_plan'
+  const delegateRoleCall = tool === 'delegate_role'
   const receipt =
     structured && typeof structured === 'object'
       ? Reflect.get(
           structured,
-          publishPlanCall
-            ? 'pactPublishedPlan'
-            : retentionCall
-              ? 'pactPlanRetention'
-              : inputResultCall
-                ? 'pactInputResult'
-                : 'pactReview',
+          delegateRoleCall
+            ? 'pactDelegation'
+            : publishPlanCall
+              ? 'pactPublishedPlan'
+              : retentionCall
+                ? 'pactPlanRetention'
+                : inputResultCall
+                  ? 'pactInputResult'
+                  : 'pactReview',
         )
       : undefined
+  const rawStageToken: unknown =
+    receipt && typeof receipt === 'object' ? Reflect.get(receipt, 'stageToken') : undefined
+  const stageToken = typeof rawStageToken === 'string' ? rawStageToken : undefined
+  const failedTerminal =
+    status === 'failed' ||
+    status === 'cancelled' ||
+    callError !== null ||
+    (status === 'completed' && isErrorResult)
+  if (failedTerminal) {
+    if (peerReceipt) {
+      if (delegateRoleCall) {
+        const transportLevelFailure =
+          callError !== null && (result === null || result === undefined)
+        peerToolServer.releaseStagedDelegation(peerReceipt, stageToken, transportLevelFailure)
+      } else if (publishPlanCall && stageToken !== undefined) {
+        peerToolServer.discardStagedPlanChunk(peerReceipt, stageToken)
+      }
+    }
+    return
+  }
+  if (status !== 'completed') {
+    return
+  }
   if (
     !receipt ||
     typeof receipt !== 'object' ||
@@ -1668,12 +1694,32 @@ export function applyCodexWorkflowMcpToolCall(params: {
   ) {
     return
   }
-  if (publishPlanCall) {
+  if (delegateRoleCall) {
+    const rawId = Reflect.get(item, 'id')
     if (
-      result &&
-      typeof result === 'object' &&
-      Reflect.get(result, 'isError') !== true &&
-      Reflect.get(receipt, 'final') === true
+      captureDelegation &&
+      typeof rawId === 'string' &&
+      rawId.trim().length > 0 &&
+      Reflect.get(receipt, 'ok') === true &&
+      Reflect.get(receipt, 'staged') === true
+    ) {
+      const committedArgs = peerToolServer.commitStagedDelegation(peerReceipt, stageToken)
+      if (committedArgs) {
+        captureDelegation(`codex:${rawId.trim().slice(0, 200)}`, committedArgs)
+      } else if (stageToken === undefined) {
+        const parsed = delegateRoleInputSchema.safeParse(Reflect.get(item, 'arguments'))
+        if (parsed.success) {
+          captureDelegation(`codex:${rawId.trim().slice(0, 200)}`, parsed.data)
+        }
+      }
+    }
+  } else if (publishPlanCall) {
+    if (
+      peerToolServer.commitPublishedPlanChunk(
+        Reflect.get(item, 'arguments'),
+        peerReceipt,
+        stageToken,
+      )
     ) {
       const markdown = peerToolServer.acceptPublishedPlan(peerReceipt)
       if (markdown) capturePlan(`pact-plan-${runId}`, markdown)

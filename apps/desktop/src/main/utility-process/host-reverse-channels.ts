@@ -2,21 +2,10 @@ import type { UtilityProcess } from 'electron'
 
 import { dirname, join } from 'node:path'
 
-import {
-  directoryFileOperationMessageSchema,
-  RELAY_CREDENTIAL_TIMEOUT_MS,
-  type RelayCredentialReceipt,
-  type RelayCredentialReveal,
-  type RelayCredentialRevealed,
-  type RelayCredentialSave,
-  type RelayCredentialStored,
-  type RelayCredentialWrite,
-  type RpcResult,
-} from '@pact/contracts'
+import { directoryFileOperationMessageSchema } from '@pact/contracts'
 
 import type { LogicalIpcTrafficCollector } from '../../shared/logical-ipc-traffic'
 
-import { RelayCredentialCrypto } from '../modules/settings/relay-credential-crypto'
 import { AgyStorageOperations } from './agy-storage-operations'
 import { DirectoryFileOperations } from './directory-file-operations'
 
@@ -25,13 +14,11 @@ const DIRECTORY_REQUEST_LIMIT = 20
 /**
  * Owns Utility→Main reverse host channels:
  * - Bounded 20-slot directory file operations with per-child cancellation
- * - OS-backed Relay credential encryption/decryption bridge
  * - Antigravity local SQLite storage helper child bridge
  */
 export class HostReverseChannels {
   private readonly directoryOperations: DirectoryFileOperations
   private readonly agyStorageOperations: AgyStorageOperations
-  private readonly relayCrypto = new RelayCredentialCrypto()
   private readonly directoryRequests = new Map<
     string,
     { child: UtilityProcess; controller: AbortController }
@@ -60,7 +47,6 @@ export class HostReverseChannels {
     message: unknown,
     isActiveChild: () => boolean,
   ): boolean {
-    if (this.relayCrypto.receive(source, message, isActiveChild)) return true
     if (this.agyStorageOperations.receive(source, message, isActiveChild)) return true
     return false
   }
@@ -136,59 +122,16 @@ export class HostReverseChannels {
     return true
   }
 
-  saveRelayApiKey(
-    input: RelayCredentialSave,
-    context: {
-      readonly source: UtilityProcess
-      readonly isCurrent: () => boolean
-      readonly write: (
-        encrypted: RelayCredentialWrite,
-      ) => Promise<RpcResult<RelayCredentialReceipt>>
-    },
-  ): Promise<RpcResult<RelayCredentialReceipt>> {
-    return this.relayCrypto.save(input, {
-      source: context.source,
-      deadlineAt: Math.min(input.deadlineAt, Date.now() + RELAY_CREDENTIAL_TIMEOUT_MS),
-      isCurrent: context.isCurrent,
-      write: context.write,
-    })
-  }
-
-  revealRelayApiKey(
-    input: RelayCredentialReveal,
-    context: {
-      readonly source: UtilityProcess
-      readonly isCurrent: () => boolean
-      readonly read: (request: RelayCredentialReveal) => Promise<RpcResult<RelayCredentialStored>>
-    },
-  ): Promise<RpcResult<RelayCredentialRevealed>> {
-    return this.relayCrypto.reveal(input, {
-      source: context.source,
-      isCurrent: context.isCurrent,
-      read: context.read,
-    })
-  }
-
   cancelSource(source: UtilityProcess): void {
     for (const request of this.directoryRequests.values()) {
       if (request.child === source) request.controller.abort()
     }
-    this.relayCrypto.cancelSource(source)
     this.agyStorageOperations.cancelSource(source)
   }
 
   reopenForStart(): void {
-    this.relayCrypto.reopen()
     this.directoryOperations.reopen()
     this.agyStorageOperations.reopen()
-  }
-
-  disposeRelayCrypto(): void {
-    this.relayCrypto.dispose()
-  }
-
-  relayCryptoSettlement(deadline?: number): Promise<boolean> {
-    return this.relayCrypto.settlement(deadline)
   }
 
   async directorySettlement(deadline?: number): Promise<boolean> {
@@ -210,7 +153,6 @@ export class HostReverseChannels {
   }
 
   disposeAll(): void {
-    this.relayCrypto.dispose()
     for (const request of this.directoryRequests.values()) request.controller.abort()
     void this.directoryOperations.dispose().catch(() => undefined)
     void this.agyStorageOperations.dispose().catch(() => undefined)
@@ -218,7 +160,6 @@ export class HostReverseChannels {
 
   async settlement(): Promise<void> {
     await Promise.all([
-      this.relayCrypto.settlement(),
       this.directoryOperations.settlement(),
       this.agyStorageOperations.settlement().then(() => undefined),
     ])

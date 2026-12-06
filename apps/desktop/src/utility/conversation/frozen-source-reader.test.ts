@@ -13,6 +13,7 @@ import {
   sourceReadCallIdentity,
   sourceReadDiagnosticSchema,
   COLLABORATION_PAGE_BYTES,
+  defaultBuiltInAdvisorRole,
 } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 
@@ -50,16 +51,8 @@ async function fixture(
   db.sessionRepository.create(
     { id: sessionId, projectId, title: 'Source reader', createdAt },
     {
-      primaryAgentId: 'codex',
-      secondaryAgentId: 'claude',
-      agents: {
-        codex: { model: null, effort: null },
-        claude: { model: null, effort: null },
-        agy: { model: null, effort: null },
-      },
-      maxDiscussionRounds: 6,
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: 'codex', model: null, effort: null },
+      roles: [defaultBuiltInAdvisorRole('claude')],
     },
   )
   const repo = db.conversationRepository

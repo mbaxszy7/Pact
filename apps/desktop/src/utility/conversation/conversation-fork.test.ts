@@ -12,6 +12,7 @@ import type {
   RuntimeAgentId,
 } from '@pact/contracts'
 
+import { defaultBuiltInAdvisorRole } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 import { agentRuns, conversationMessages } from '@pact/persistence/schema'
 
@@ -149,17 +150,8 @@ afterEach(async () => {
   vi.restoreAllMocks()
 })
 const settings: DefaultSessionSettings = {
-  primaryAgentId: 'codex',
-  secondaryAgentId: 'claude',
-  agents: {
-    claude: { model: null, effort: null },
-    codex: { model: null, effort: null },
-    agy: { model: null, effort: null },
-  },
-  maxDiscussionRounds: 3,
-
-  maxReviewCycles: 2,
-  maxRepairAttempts: 2,
+  lead: { agentId: 'codex', model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude')],
 }
 async function fixture(filePath = ':memory:') {
   const db = await PactDatabase.open({
@@ -289,7 +281,7 @@ it('rejects a missing peer before any native preparation, dispatch or Pact commi
     f.db.sessionRepository.readPage(f.db.sessionRepository.find(f.sourceId)!.projectId).sessions,
   ).toHaveLength(1)
 })
-it('commits before native dispatch, returns one durable receipt, and gates Send until both native bindings exist', async () => {
+it('commits before native dispatch, returns one durable receipt, and gates Send until Lead native binding exists', async () => {
   const f = await fixture()
   native.hold = true
   native.beforeDispatch = (input) => {
@@ -297,13 +289,13 @@ it('commits before native dispatch, returns one durable receipt, and gates Send 
     expect(f.db.conversationRepository.read(input.sessionId).messages).toHaveLength(4)
   }
   const { operation, input } = await f.create()
-  await vi.waitFor(() => expect(native.pending.size).toBe(2))
+  await vi.waitFor(() => expect(native.pending.size).toBe(1))
   const duplicate = await f.flow.forkSession(input)
   expect(duplicate).toMatchObject({
     ok: true,
     value: { kind: 'created', operation: { sessionId: operation.sessionId } },
   })
-  expect(native.forking).toHaveLength(2)
+  expect(native.forking).toHaveLength(1)
   const blocked = await f.flow.send({
     sessionId: operation.sessionId,
     clientMessageId: randomUUID(),
@@ -314,14 +306,6 @@ it('commits before native dispatch, returns one durable receipt, and gates Send 
   })
   expect(blocked.ok).toBe(false)
   expect(native.modelCalls).toBe(0)
-  native.pending.get('claude')!()
-  await vi.waitFor(() =>
-    expect(
-      f.db.conversationRepository
-        .forkOperation(operation.sessionId)!
-        .sides.find((side) => side.agentId === 'claude')!.state,
-    ).toBe('ready'),
-  )
   expect(f.db.conversationRepository.nativeRecoveryBlocksInput(operation.sessionId)).toBe(true)
   native.pending.get('codex')!()
   await vi.waitFor(() =>
@@ -331,7 +315,7 @@ it('commits before native dispatch, returns one durable receipt, and gates Send 
   expect(native.modelCalls).toBe(0)
   expect(f.db.conversationRepository.read(f.sourceId).messages).toHaveLength(4)
 })
-it('preserves a successful side and refuses blind replacement after a lost native identity', async () => {
+it('refuses blind replacement after a lost Lead native identity', async () => {
   const f = await fixture()
   native.failCodex = true
   const { operation } = await f.create()
@@ -343,7 +327,7 @@ it('preserves a successful side and refuses blind replacement after a lost nativ
     ).toBe('unconfirmed'),
   )
   const state = f.db.conversationRepository.forkOperation(operation.sessionId)!
-  expect(state.sides.find((side) => side.agentId === 'claude')!.state).toBe('ready')
+  expect(state.sides.map((side) => side.agentId)).toEqual(['codex'])
   expect(state.sides.find((side) => side.agentId === 'codex')!.canContinue).toBe(false)
   const beforeRecoveryInitialization = native.initializeCalls
   await f.flow.forkSession({
@@ -358,7 +342,7 @@ it('preserves a successful side and refuses blind replacement after a lost nativ
     operationId: operation.id,
     agentId: 'codex',
   })
-  expect(native.forking).toHaveLength(2)
+  expect(native.forking).toHaveLength(1)
   expect(native.initializeCalls).toBe(beforeRecoveryInitialization)
   expect(native.modelCalls).toBe(0)
   expect(f.db.sessionRepository.find(operation.sessionId)!.activity.state).toBe('error')

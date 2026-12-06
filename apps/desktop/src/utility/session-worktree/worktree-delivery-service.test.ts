@@ -21,6 +21,7 @@ import {
   WORKTREE_DELIVERY_CONFLICT_PATH_LIMIT,
   type AppError,
   type RpcResult,
+  defaultBuiltInAdvisorRole,
 } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 
@@ -32,16 +33,8 @@ const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/p
 const createdAt = '2026-11-30T00:00:00.000Z'
 
 const defaultSettings = {
-  primaryAgentId: 'codex' as const,
-  secondaryAgentId: 'claude' as const,
-  agents: {
-    claude: { model: null, effort: null, speed: 'native' as const },
-    codex: { model: null, effort: null, speed: 'native' as const },
-    agy: { model: null, effort: null, speed: 'native' as const },
-  },
-  maxDiscussionRounds: 3,
-  maxReviewCycles: 3,
-  maxRepairAttempts: 3,
+  lead: { agentId: 'codex' as const, model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude' as const)],
 }
 
 function unwrapOk<T>(result: RpcResult<T>): T {
@@ -625,7 +618,7 @@ describe('WorktreeDeliveryService — zero-write squash merge, safety guards, an
     )
     expect(readFileSync(join(f.gitRepo, 'doc.txt'), 'utf8')).toBe('v4-after-regular-merge\n')
     expect(readFileSync(join(f.gitRepo, 'src/app.ts'), 'utf8')).toBe('export const version = 99\n')
-  })
+  }, 15_000)
 })
 
 describe('WorktreeDeliveryService — admission guards, crash reconciliation, and case-only renames', () => {

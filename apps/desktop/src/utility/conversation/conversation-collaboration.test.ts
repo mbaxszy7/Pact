@@ -1,4 +1,4 @@
-import { eq, sql } from 'drizzle-orm'
+import { eq } from 'drizzle-orm'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -14,22 +14,15 @@ import type {
   NormalizedAgentEvent,
   RuntimeAgentId,
   MessageCommentAnchor,
-  DecisionInput,
-  DecisionRemoteOutcome,
-  DecisionSelectionOutcome,
-  RelayDecisionAnswer,
-  RelaySchedulingDecision,
 } from '@pact/contracts'
 
 import {
-  OPENAI_DECISION_MODEL,
   collaborationAvailableActions,
   collaborationInputGate,
   collaborationNextStage,
-  handoffGuidanceSchema,
-  initialTaskRoleCandidates,
   otherAgent,
   targetedReviewRepairDocumentSchema,
+  defaultBuiltInAdvisorRole,
 } from '@pact/contracts'
 import { NON_GIT_RECORDING_UNAVAILABLE_REASON, PactDatabase } from '@pact/persistence'
 
@@ -59,7 +52,6 @@ import {
 import { Conversation } from './conversation.js'
 import { claudePromptContent } from './native-image-content.js'
 import { nativeWorkerFixture } from './native-workers-fixture.test-support.js'
-import { DecisionMemoryLease, decisionWorkingMemoryDiagnostics } from './native-working-memory.js'
 const markdownWorker = vi.hoisted(() => ({ path: '' }))
 vi.mock('node:worker_threads', async (original) => {
   const actual = await original<typeof import('node:worker_threads')>()
@@ -116,12 +108,6 @@ const native = vi.hoisted(() => ({
     sha256: string
     largestReply: number
   }>,
-  decisions: [] as DecisionInput[],
-  decisionStarted: undefined as ((input: DecisionInput) => void) | undefined,
-  decisionHold: undefined as Promise<void> | undefined,
-  decisionCandidate: undefined as string | null | undefined,
-  decisionFailure: undefined as 'timeout' | 'invalid_output' | undefined,
-  decisionPhysicalHold: undefined as Promise<void> | undefined,
   guidanceBodies: [] as string[],
   noCodeChanges: false,
   recordCodeChange: undefined as ((input: AgentRunInput) => void) | undefined,
@@ -135,101 +121,6 @@ const native = vi.hoisted(() => ({
         | undefined)
     | undefined,
   deferredRuns: new Map<string, { executorId: string; backgroundWork?: 'working' | 'stoppable' }>(),
-}))
-vi.mock('./openai-decision-runtime.js', () => ({
-  OpenAIDecisionRuntime: class {
-    readonly provider = 'openai'
-    readonly modelId = OPENAI_DECISION_MODEL
-    invoked = false
-    usage = { inputTokens: 31, outputTokens: 7 }
-    private remoteOutcome: DecisionRemoteOutcome = 'not_sent'
-    private work: Promise<DecisionSelectionOutcome> | undefined
-    private closeTask: Promise<boolean> | undefined
-    private readonly controller = new AbortController()
-    private readonly memory = new DecisionMemoryLease()
-    constructor(
-      readonly context: ConstructorParameters<
-        typeof import('./openai-decision-runtime.js').OpenAIDecisionRuntime
-      >[0],
-    ) {}
-    evaluateDecision(
-      value: import('./decision-runtime.js').DecisionInputLoader,
-      signal: AbortSignal,
-    ) {
-      const observed = AbortSignal.any([signal, this.controller.signal])
-      this.work = (async (): Promise<DecisionSelectionOutcome> => {
-        try {
-          const deadlineAt = this.context.deadlineAt
-          const input = await value({ signal: observed, deadlineAt })
-          const reserved = this.context.reserve(input, { deadlineAt })
-          if (reserved !== 'reserved') return { kind: 'unavailable', reason: reserved }
-          observed.throwIfAborted()
-          if (!this.context.current()) return { kind: 'unavailable', reason: 'stale' }
-          if (!(await this.context.credential({ signal: observed, deadlineAt })))
-            return { kind: 'unavailable', reason: 'runtime_unavailable' }
-          observed.throwIfAborted()
-          if (!this.context.current()) return { kind: 'unavailable', reason: 'stale' }
-          this.context.dispatch()
-          this.invoked = true
-          this.remoteOutcome = 'unknown'
-          native.decisions.push(input)
-          native.decisionStarted?.(input)
-          if (native.decisionHold)
-            await Promise.race([
-              native.decisionHold,
-              new Promise<void>((done) => {
-                observed.addEventListener('abort', () => done(), { once: true })
-                if (observed.aborted) done()
-              }),
-            ])
-          observed.throwIfAborted()
-          if (!this.context.current()) return { kind: 'unavailable', reason: 'stale' }
-          if (native.decisionFailure) return { kind: 'unavailable', reason: native.decisionFailure }
-          const roleChoice = input.candidates.some(
-            (candidate) => candidate.id === 'propose_reassign_roles',
-          )
-          const candidateId =
-            roleChoice && native.decisionCandidate !== 'propose_reassign_roles'
-              ? null
-              : native.decisionCandidate === undefined
-                ? input.handoff.slot === 'workflow_next'
-                  ? null
-                  : (input.candidates[0]?.id ?? null)
-                : native.decisionCandidate
-          if (candidateId !== null && !input.candidates.some((c) => c.id === candidateId))
-            return { kind: 'unavailable', reason: 'invalid_output' }
-          this.remoteOutcome = 'responded'
-          return { kind: 'selection', selection: { candidateId } }
-        } catch {
-          return {
-            kind: 'unavailable',
-            reason: observed.aborted ? 'cancelled' : 'runtime_unavailable',
-          }
-        }
-      })()
-      return this.work.then(async (outcome) =>
-        outcome.kind === 'selection' && !(await this.settlement())
-          ? { kind: 'unavailable' as const, reason: 'runtime_unavailable' as const }
-          : outcome,
-      )
-    }
-    diagnostics() {
-      return { remoteOutcome: this.remoteOutcome, working: this.memory.diagnostics() }
-    }
-    settlement() {
-      this.closeTask ??= (async () => {
-        await this.work
-        await native.decisionPhysicalHold
-        this.memory.release()
-        return true
-      })().catch(() => false)
-      return this.closeTask
-    }
-    dispose() {
-      this.controller.abort()
-      return this.settlement()
-    }
-  },
 }))
 function adapter(agentId: RuntimeAgentId) {
   return class {
@@ -384,7 +275,6 @@ function adapter(agentId: RuntimeAgentId) {
             throw Error('Source continuation skipped or repeated text')
         }
         if (document.id === manifest?.id) {
-          handoffGuidanceSchema.parse(JSON.parse(manifestText))
           native.guidanceBodies.push(manifestText)
         }
         native.sources.push({
@@ -487,12 +377,6 @@ afterEach(async () => {
   native.hold = undefined
   native.fail = false
   native.sources = []
-  native.decisions = []
-  native.decisionStarted = undefined
-  native.decisionHold = undefined
-  native.decisionCandidate = undefined
-  native.decisionFailure = undefined
-  native.decisionPhysicalHold = undefined
   native.guidanceBodies = []
   native.noCodeChanges = false
   native.recordCodeChange = undefined
@@ -529,16 +413,8 @@ async function fixture(
   db.sessionRepository.create(
     { id: sessionId, projectId, title: 'Collaboration', createdAt },
     {
-      primaryAgentId,
-      secondaryAgentId: primaryAgentId === 'claude' ? 'codex' : 'claude',
-      agents: {
-        codex: { model: null, effort: null },
-        claude: { model: null, effort: null },
-        agy: { model: null, effort: null },
-      },
-      maxDiscussionRounds: 6,
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: primaryAgentId, model: null, effort: null },
+      roles: [defaultBuiltInAdvisorRole(primaryAgentId === 'claude' ? 'codex' : 'claude')],
     },
   )
   const launch = (database: PactDatabase) => {
@@ -598,10 +474,6 @@ async function fixture(
         database.projectCatalogRepository,
         runDirectoryWorker,
       ),
-      undefined,
-      undefined,
-      undefined,
-      () => 'OWNED_COLLABORATION_CREDENTIAL',
     )
     const owner = { db: database, flow, directory }
     owners.push(owner)
@@ -693,632 +565,7 @@ it('routes bare /plan to default Claude and preserves the exact user message thr
   )
 })
 
-function enableRelaySettings(f: Awaited<ReturnType<typeof fixture>>) {
-  const repository = f.db.conversationRepository
-  repository.saveSchedulingSettings({
-    expectedRevision: repository.schedulingSettings().revision,
-    enabled: true,
-  })
-  const credential = repository.writeRelayCredential({
-    operation: 'save',
-    nonce: randomUUID(),
-    expectedRevision: repository.readRelayCredential().revision,
-    deadlineAt: Date.now() + 5000,
-    ciphertext: Buffer.from('owned collaboration ciphertext').toString('base64'),
-  })
-  if (!credential.configured) throw Error('Owned collaboration ciphertext must be saved')
-}
-
-function enableRelay(f: Awaited<ReturnType<typeof fixture>>, requestedRevisions = 2) {
-  enableRelaySettings(f)
-  native.reviews = Array.from({ length: requestedRevisions }, () => ({
-    verdict: 'changes_requested' as const,
-  }))
-  native.plans = Array.from(
-    { length: requestedRevisions + 1 },
-    (_, revision) =>
-      `Plan iteration ${revision + 1}: implement the complete scope and verify cancellation.`,
-  )
-}
-
-async function completedPlanRevision(
-  f: Awaited<ReturnType<typeof fixture>>,
-  requestedRevisions = 2,
-) {
-  const expectedInputs = 2 + requestedRevisions * 2
-  const isReady = () =>
-    native.inputs.length >= expectedInputs &&
-    f.db.conversationRepository.collaboration(f.sessionId)?.status === 'ready'
-  if (!isReady()) {
-    const ready = Promise.withResolvers<void>()
-    const unsubscribe = f.flow.subscribe((patch, progress) => {
-      if (!progress && patch.sessionId === f.sessionId && isReady()) ready.resolve()
-    })
-    try {
-      await ready.promise
-    } finally {
-      unsubscribe()
-    }
-  }
-  const task = await f.settled()
-  expect(native.inputs).toHaveLength(expectedInputs)
-  expect(task.status).toBe('ready')
-  return task
-}
-
-function decisionsForProducer(runId: string) {
-  return native.decisions.filter((decision) => decision.handoff.freshnessGuard.runId === runId)
-}
-
-function expectNoRepeatedConsultation(
-  handoffId: string,
-  expectedCandidate = 'propose_reassign_roles',
-) {
-  const forHandoff = native.decisions.filter((decision) => decision.handoff.id === handoffId)
-  expect(forHandoff).toHaveLength(1)
-  expect(forHandoff[0]!.candidates.map((candidate) => candidate.id)).toEqual([expectedCandidate])
-}
-
-describe('Decisions choices through the original workflow owner', () => {
-  it('keeps repeated revisions on the original workflow while Relay is disabled', async () => {
-    const f = await fixture()
-    enableRelay(f)
-    expect(
-      await f.flow.saveSchedulingSettings({
-        expectedRevision: f.db.conversationRepository.schedulingSettings().revision,
-        enabled: false,
-      }),
-    ).toMatchObject({ ok: true, value: { enabled: false } })
-    expect((await f.flow.send(f.input('/plan Keep disabled Relay free of inference.'))).ok).toBe(
-      true,
-    )
-    await completedPlanRevision(f)
-    expect(native.decisions).toEqual([])
-    expect(native.guidanceBodies).toEqual([])
-    expect(f.db.drizzle.get(sql`SELECT count(*) AS count FROM scheduling_evaluations`)).toEqual({
-      count: 0,
-    })
-  })
-
-  it('consults once at plan_review_limit and keeps paused state on a null selection', async () => {
-    const f = await fixture()
-    const session = f.db.sessionRepository.find(f.sessionId)!
-    f.db.sessionRepository.saveSettings(f.sessionId, {
-      ...session.settings,
-      maxDiscussionRounds: 1,
-    })
-    enableRelay(f, 1)
-    native.decisionCandidate = null
-    expect((await f.flow.send(f.input('/plan Preserve the complete original goal.'))).ok).toBe(true)
-    await vi.waitFor(() => expect(native.inputs).toHaveLength(3))
-    await vi.waitFor(() => expect(native.decisions).toHaveLength(1))
-    await vi.waitFor(() => expect(f.db.conversationRepository.activeEvaluation()).toBeUndefined())
-    const paused = await f.settled()
-    expect(paused).toMatchObject({
-      stage: 'plan',
-      status: 'waiting',
-      automation: 'paused',
-      pauseReason: 'limit',
-      discussionRounds: 1,
-    })
-    expect(f.flow.getSchedulingSettings()).toMatchObject({
-      ok: true,
-      value: {
-        enabled: true,
-        provider: 'openai',
-        model: OPENAI_DECISION_MODEL,
-        credential: { configured: true },
-      },
-    })
-    expect(native.decisions[0]!.candidates.map((candidate) => candidate.id)).toEqual([
-      'propose_extend_plan_review',
-    ])
-    expect(native.guidanceBodies).toEqual([])
-    expect(f.db.conversationRepository.relaySchedulingDecision(f.sessionId)).toBeNull()
-    expect(f.db.drizzle.get(sql`SELECT count(*) AS count FROM scheduling_evaluations`)).toEqual({
-      count: 1,
-    })
-  })
-
-  it('consults only a real alternative and keeps the complete default workflow without generated focus', async () => {
-    const f = await fixture()
-    const session = f.db.sessionRepository.find(f.sessionId)!
-    f.db.sessionRepository.saveSettings(f.sessionId, {
-      ...session.settings,
-      maxDiscussionRounds: 2,
-    })
-    enableRelay(f)
-    expect(f.flow.getSchedulingSettings()).toMatchObject({
-      ok: true,
-      value: {
-        enabled: true,
-        provider: 'openai',
-        model: OPENAI_DECISION_MODEL,
-        credential: { configured: true },
-      },
-    })
-    const consultation = Promise.withResolvers<void>()
-    const limitConsulted = Promise.withResolvers<void>()
-    const roleConsulted = Promise.withResolvers<void>()
-    native.decisionHold = consultation.promise
-    native.decisionStarted = (input) => {
-      if (input.candidates.some((candidate) => candidate.id === 'propose_extend_plan_review'))
-        limitConsulted.resolve()
-      if (input.candidates.some((candidate) => candidate.id === 'propose_reassign_roles'))
-        roleConsulted.resolve()
-    }
-    const goal = 'Keep the complete original goal and final acceptance.\n'.repeat(120)
-    expect((await f.flow.send(f.input(`/plan ${goal}`))).ok).toBe(true)
-    await limitConsulted.promise
-    expect(native.inputs).toHaveLength(5)
-    expect(decisionsForProducer(native.inputs[4]!.runId)).toHaveLength(1)
-    expect(decisionsForProducer(native.inputs[4]!.runId)[0]!.candidates.map((c) => c.id)).toEqual([
-      'propose_extend_plan_review',
-    ])
-    consultation.resolve()
-    await vi.waitFor(() => expect(f.db.conversationRepository.activeEvaluation()).toBeUndefined())
-    const paused = await f.settled()
-    expect(paused).toMatchObject({ pauseReason: 'limit', discussionRounds: 2 })
-    f.db.sessionRepository.saveSettings(f.sessionId, {
-      ...f.db.sessionRepository.find(f.sessionId)!.settings,
-      maxDiscussionRounds: 6,
-    })
-    native.reviews = [{ verdict: 'accepted' }]
-    await f.act('review_plan')
-    await roleConsulted.promise
-    await vi.waitFor(() => expect(f.db.conversationRepository.activeEvaluation()).toBeUndefined())
-    expect(
-      native.decisions.map((input) => input.candidates.map((candidate) => candidate.id)),
-    ).toEqual([['propose_extend_plan_review'], ['propose_reassign_roles']])
-    expect(native.inputs).toHaveLength(6)
-    expect(
-      f.db.drizzle.get(
-        sql`SELECT count(*) AS count FROM collaboration_action_receipts WHERE action='extend_plan_review'`,
-      ),
-    ).toEqual({ count: 0 })
-    expect(f.db.conversationRepository.relaySchedulingDecision(f.sessionId)).toBeNull()
-    expect(native.decisions[0]!.sources.some((source) => source.text.includes(goal.trim()))).toBe(
-      true,
-    )
-    expect(native.inputs.map((input) => input.promptEnvelope.collaboration?.stage)).toEqual([
-      'plan',
-      'plan_review',
-      'plan',
-      'plan_review',
-      'plan',
-      'plan_review',
-    ])
-    expect(native.inputs.map((input) => input.promptEnvelope.collaboration?.actor)).toEqual([
-      'codex',
-      'claude',
-      'codex',
-      'claude',
-      'codex',
-      'claude',
-    ])
-    expect(native.guidanceBodies).toEqual([])
-    for (const input of native.inputs)
-      expect(input.promptEnvelope.collaborationAuthorization?.sourceManifestRef).toBeUndefined()
-    expect(f.db.drizzle.get(sql`SELECT count(*) AS count FROM scheduling_evaluations`)).toEqual({
-      count: 2,
-    })
-    expect(f.db.drizzle.get(sql`SELECT count(*) AS count FROM agent_runs`)).toEqual({ count: 6 })
-    expect(f.db.conversationRepository.schedulingBudget(`task:${paused.id}`)?.extraPlanTurns).toBe(
-      0,
-    )
-  })
-
-  it.each([null, 'unsupported_candidate'] as const)(
-    'keeps recommendation %s separate from the original revision Run',
-    async (candidate) => {
-      const f = await fixture()
-      enableRelay(f, 0)
-      native.reviews = [{ verdict: 'accepted' }]
-      native.decisionCandidate = candidate
-      expect(
-        (await f.flow.send(f.input('/plan Continue after an undecided auxiliary result.'))).ok,
-      ).toBe(true)
-      await vi.waitFor(() => expect(native.inputs).toHaveLength(2))
-      await f.settled()
-      await vi.waitFor(() => expect(native.decisions).toHaveLength(1))
-      expect(native.decisions[0]!.candidates.map((c) => c.id)).toEqual(['propose_reassign_roles'])
-      expect(native.guidanceBodies).toEqual([])
-      for (const input of native.inputs)
-        expect(input.promptEnvelope.collaborationAuthorization?.sourceManifestRef).toBeUndefined()
-      expect(f.db.drizzle.all(sql`SELECT called,outcome FROM scheduling_evaluations`)).toEqual([
-        { called: 1, outcome: 'completed' },
-      ])
-    },
-  )
-
-  it('lets manual Execute claim the same handoff while consultation is pending and discards late advice', async () => {
-    const f = await fixture()
-    enableRelay(f, 0)
-    native.reviews = [{ verdict: 'accepted' }]
-    const hold = Promise.withResolvers<void>()
-    native.decisionHold = hold.promise
-    expect((await f.flow.send(f.input('/plan Keep the manual continuation responsive.'))).ok).toBe(
-      true,
-    )
-    await vi.waitFor(() => expect(native.decisions).toHaveLength(1), { timeout: 5_000 })
-    const task = f.db.conversationRepository.collaboration(f.sessionId)!
-    const handoffId = native.decisions[0]!.handoff.id
-    expect(native.inputs).toHaveLength(2)
-    expect(native.decisions[0]!.handoff.freshnessGuard.runId).toBe(native.inputs[1]!.runId)
-    const result = await f.flow.actOnCollaboration({
-      sessionId: f.sessionId,
-      taskId: task.id,
-      revision: task.revision,
-      clientMessageId: randomUUID(),
-      action: 'execute',
-    })
-    expect(result.ok).toBe(true)
-    hold.resolve()
-    await vi.waitFor(() => expect(native.inputs).toHaveLength(3))
-    await f.settled()
-    expectNoRepeatedConsultation(handoffId)
-    expect(native.guidanceBodies).toEqual([])
-    expect(
-      native.inputs[2]!.promptEnvelope.collaborationAuthorization?.sourceManifestRef,
-    ).toBeUndefined()
-    expect(
-      f.db.drizzle.get(sql`SELECT run_id FROM scheduling_handoffs WHERE id = ${handoffId}`),
-    ).toEqual({ run_id: native.inputs[2]!.runId })
-    expect(f.db.drizzle.get(sql`SELECT count(*) AS count FROM agent_runs`)).toEqual({ count: 3 })
-    expect(
-      f.db.drizzle.get(
-        sql`SELECT count(*) AS count FROM scheduling_evaluations WHERE handoff_id = ${handoffId}`,
-      ),
-    ).toEqual({
-      count: 1,
-    })
-  })
-
-  it('does not start another owner Run while automatic wakes share a pending consultation', async () => {
-    const f = await fixture()
-    enableRelay(f, 0)
-    native.reviews = [{ verdict: 'accepted' }]
-    const hold = Promise.withResolvers<void>()
-    native.decisionHold = hold.promise
-    expect((await f.flow.send(f.input('/plan Keep one consultation per handoff.'))).ok).toBe(true)
-    await vi.waitFor(() => expect(native.decisions).toHaveLength(1))
-    await new Promise<void>((done) => setTimeout(done, 30))
-    const handoffId = native.decisions[0]!.handoff.id
-    expect(native.inputs).toHaveLength(2)
-    expect(native.decisions).toHaveLength(1)
-    hold.resolve()
-    await f.settled()
-    expectNoRepeatedConsultation(handoffId)
-    expect(native.guidanceBodies).toEqual([])
-  })
-
-  it.each(['succeeds', 'fails', 'is cancelled'] as const)(
-    'yields to manual Execute whose preparation %s after consultation ends',
-    async (outcome) => {
-      const f = await fixture()
-      enableRelay(f, 0)
-      native.reviews = [{ verdict: 'accepted' }]
-      const decision = Promise.withResolvers<void>()
-      native.decisionHold = decision.promise
-      expect((await f.flow.send(f.input('/plan Preserve the manual Execute claim.'))).ok).toBe(true)
-      await vi.waitFor(() => expect(native.decisions).toHaveLength(1))
-      const handoffId = native.decisions[0]!.handoff.id
-      const task = f.db.conversationRepository.collaboration(f.sessionId)!
-      const entered = Promise.withResolvers<void>(),
-        preparation = Promise.withResolvers<void>()
-      const ready = await f.preparation.inspectReadiness()
-      vi.spyOn(f.preparation, 'inspectReadiness').mockImplementationOnce(async () => {
-        entered.resolve()
-        await preparation.promise
-        return outcome === 'fails'
-          ? {
-              ok: false,
-              error: { code: 'RUNTIME_UNAVAILABLE', message: 'Controlled readiness failure.' },
-            }
-          : ready
-      })
-      const manual = f.flow.actOnCollaboration({
-        sessionId: f.sessionId,
-        taskId: task.id,
-        revision: task.revision,
-        clientMessageId: randomUUID(),
-        action: 'execute',
-      })
-      try {
-        await entered.promise
-        decision.resolve()
-        await vi.waitFor(() =>
-          expect(
-            f.db.drizzle.get(
-              sql`SELECT outcome FROM scheduling_evaluations WHERE handoff_id = ${handoffId}`,
-            ),
-          ).toEqual({
-            outcome: 'completed',
-          }),
-        )
-        await new Promise<void>((done) => setImmediate(done))
-        expect(f.db.conversationRepository.collaboration(f.sessionId)).toMatchObject({
-          revision: task.revision,
-          automation: 'active',
-        })
-        expect(native.inputs).toHaveLength(2)
-        const cancellation =
-          outcome === 'is cancelled' ? f.flow.stop({ sessionId: f.sessionId }) : undefined
-        expect(cancellation?.ok ?? true).toBe(true)
-        preparation.resolve()
-        const result = await manual
-        expect(result.ok).toBe(outcome === 'succeeds')
-        const settled = await f.settled()
-        expect(settled).toMatchObject(
-          outcome === 'is cancelled'
-            ? { automation: 'paused', pauseReason: 'stopped', status: 'ready' }
-            : outcome === 'succeeds'
-              ? { openMode: true, stage: 'implement', status: 'waiting' }
-              : { status: 'ready', stage: 'plan_review' },
-        )
-        expect(native.inputs.map((input) => input.promptEnvelope.collaboration?.stage)).toEqual(
-          outcome === 'succeeds' ? ['plan', 'plan_review', 'implement'] : ['plan', 'plan_review'],
-        )
-        expect(f.db.drizzle.get(sql`SELECT count(*) AS count FROM agent_runs`)).toEqual({
-          count: outcome === 'succeeds' ? 3 : 2,
-        })
-        expectNoRepeatedConsultation(handoffId)
-        expect(native.guidanceBodies).toEqual([])
-        expect(
-          native.inputs[2]?.promptEnvelope.collaborationAuthorization?.sourceManifestRef,
-        ).toBeUndefined()
-        expect(
-          f.db.drizzle.get(sql`SELECT run_id FROM scheduling_handoffs WHERE id = ${handoffId}`),
-        ).toEqual({
-          run_id: outcome === 'succeeds' ? (native.inputs[2]?.runId ?? null) : null,
-        })
-        expect(
-          f.db.drizzle.get(
-            sql`SELECT count(*) AS count FROM scheduling_evaluations WHERE handoff_id = ${handoffId}`,
-          ),
-        ).toEqual({
-          count: 1,
-        })
-        expect(f.db.conversationRepository.activeEvaluation()).toBeUndefined()
-      } finally {
-        decision.resolve()
-        preparation.resolve()
-        await manual
-      }
-    },
-  )
-
-  it('skips excessive complete auxiliary input while keeping the original plan revision available', async () => {
-    const f = await fixture()
-    enableRelay(f)
-    const goal = 'The durable original objective remains complete.\n'.repeat(3200)
-    expect((await f.flow.send(f.input(`/plan ${goal}`))).ok).toBe(true)
-    // All six full-source stages share the test's existing five-second total deadline.
-    await completedPlanRevision(f)
-    expect(native.decisions).toEqual([])
-    expect(native.guidanceBodies).toEqual([])
-    expect(f.db.drizzle.get(sql`SELECT count(*) AS count FROM scheduling_evaluations`)).toEqual({
-      count: 0,
-    })
-    expect(
-      native.sources.some(
-        (source) => source.sha256 === createHash('sha256').update(`/plan ${goal}`).digest('hex'),
-      ),
-    ).toBe(true)
-  })
-
-  it('keeps the frozen Comment target with its original recipient without new manifest grants', async () => {
-    const f = await fixture()
-    const oldPlan = 'Frozen original v1 Plan.'
-    native.next = { plan: oldPlan }
-    expect((await f.flow.send(f.input('/plan Preserve the original source grant.'))).ok).toBe(true)
-    const original = (await f.settled()).planReference!
-    const commentId = randomUUID()
-    expect(
-      (
-        await f.flow.saveCommentDraft({
-          mode: 'create',
-          sessionId: f.sessionId,
-          commentId,
-          expectedCommentsRevision: f.input('').expectedCommentsRevision,
-          body: 'Check this frozen v1 Plan.',
-          anchor: {
-            type: 'message',
-            messageId: original.sourceMessageId,
-            plan: { runId: original.sourceRunId, version: original.version },
-            contentHash: original.document.sha256,
-            textBasis: 'markdown-visible-v2',
-            startOffset: 0,
-            endOffset: 6,
-            quote: 'Frozen',
-          },
-        })
-      ).ok,
-    ).toBe(true)
-    native.next = { plan: 'Current v2 Plan.' }
-    enableRelay(f)
-    expect(
-      (await f.flow.send({ ...f.input('Revise after this Comment.'), commentIds: [commentId] })).ok,
-    ).toBe(true)
-    await completedPlanRevision(f, 3)
-    expect(native.inputs[6]!.promptEnvelope.collaboration?.actor).toBe('codex')
-    expect(native.inputs[6]!.promptEnvelope.collaboration?.stage).toBe('plan')
-    expect(
-      f.db.conversationRepository.sourceDocumentAuthorized(
-        native.inputs[6]!.runId,
-        original.document,
-      ),
-    ).toBe(false)
-    // The sole processed-input handoff has no real alternative; no consult runs at all.
-    expect(native.decisions).toHaveLength(0)
-    expect(native.guidanceBodies).toEqual([])
-    // The frozen v1 remains authorized only for its original recipient, not the later review.
-    expect(
-      f.db.conversationRepository.sourceDocumentAuthorized(
-        native.inputs[2]!.runId,
-        original.document,
-      ),
-    ).toBe(true)
-    expect(
-      f.db.conversationRepository.sourceDocumentAuthorized(
-        native.inputs[3]!.runId,
-        original.document,
-      ),
-    ).toBe(false)
-    expect(
-      native.inputs[3]!.promptEnvelope.collaborationAuthorization?.sourceManifestRef,
-    ).toBeUndefined()
-    expect(
-      native.inputs[6]!.promptEnvelope.collaborationAuthorization?.sourceManifestRef,
-    ).toBeUndefined()
-    expect(f.db.drizzle.get(sql`SELECT count(*) AS count FROM scheduling_evaluations`)).toEqual({
-      count: 0,
-    })
-    expect(f.db.drizzle.get(sql`SELECT count(*) AS count FROM agent_runs`)).toEqual({ count: 8 })
-  })
-
-  it('cancels a pending consultation on Stop without starting the old continuation or refunding its call', async () => {
-    const f = await fixture()
-    enableRelay(f, 0)
-    native.reviews = [{ verdict: 'accepted' }]
-    const hold = Promise.withResolvers<void>()
-    native.decisionHold = hold.promise
-    expect((await f.flow.send(f.input('/plan Stop must invalidate pending focus.'))).ok).toBe(true)
-    await vi.waitFor(() => expect(native.decisions).toHaveLength(1))
-    expect(f.flow.stop({ sessionId: f.sessionId })).toMatchObject({ ok: true })
-    hold.resolve()
-    await vi.waitFor(() => expect(f.db.conversationRepository.activeEvaluation()).toBeUndefined())
-    expect(f.db.conversationRepository.collaboration(f.sessionId)?.automation).toBe('paused')
-    expect(native.inputs).toHaveLength(2)
-    expect(native.guidanceBodies).toEqual([])
-    expect(f.db.drizzle.get(sql`SELECT called,outcome FROM scheduling_evaluations`)).toEqual({
-      called: 1,
-      outcome: 'failed',
-    })
-  })
-
-  it('drops enable ABA advice and recomputes the original workflow without replaying that handoff', async () => {
-    const f = await fixture()
-    enableRelay(f, 0)
-    native.reviews = [{ verdict: 'accepted' }]
-    const hold = Promise.withResolvers<void>()
-    native.decisionHold = hold.promise
-    const decisionStarted = Promise.withResolvers<DecisionInput>()
-    native.decisionStarted = decisionStarted.resolve
-    try {
-      expect(
-        (await f.flow.send(f.input('/plan Retain semantic configuration generation.'))).ok,
-      ).toBe(true)
-      // Observe the consultation itself; preceding workflow Turns share the test's deadline.
-      const decision = await decisionStarted.promise
-      expect(native.decisions).toHaveLength(1)
-      const handoffId = decision.handoff.id
-      const repository = f.db.conversationRepository
-      let settings = repository.schedulingSettings()
-      settings = repository.saveSchedulingSettings({
-        expectedRevision: settings.revision,
-        enabled: false,
-      })
-      repository.saveSchedulingSettings({ expectedRevision: settings.revision, enabled: true })
-      hold.resolve()
-      await f.settled()
-      expectNoRepeatedConsultation(handoffId)
-      expect(native.guidanceBodies).toEqual([])
-      expect(native.inputs).toHaveLength(2)
-      expect(
-        f.db.drizzle.get(
-          sql`SELECT count(*) AS count FROM scheduling_evaluations WHERE handoff_id = ${handoffId}`,
-        ),
-      ).toEqual({
-        count: 1,
-      })
-    } finally {
-      hold.resolve()
-    }
-  })
-})
-
 describe('Open Mode collaboration, routing, and notification invariants', () => {
-  it('routes implicit Open Mode messages via Relay route_message and falls back to lastCodeActor on abstention', async () => {
-    const f = await fixture('codex')
-    expect(await f.flow.send(f.input('/build Implement cancellation safety.'))).toMatchObject({
-      ok: true,
-    })
-    await vi.waitFor(() => expect(native.inputs).toHaveLength(1))
-    expect(await f.settled()).toMatchObject({
-      openMode: true,
-      stage: 'implement',
-      status: 'waiting',
-      lastCodeActor: 'claude',
-      unreviewedCodeActor: 'claude',
-    })
-
-    enableRelaySettings(f)
-    native.decisionCandidate = 'route_codex'
-    expect(
-      await f.flow.send({
-        ...f.input('Double check edge cases and update tests if needed.'),
-        routeIntent: 'implicit',
-        composerRevision: 0,
-      }),
-    ).toMatchObject({ ok: true })
-    await vi.waitFor(() => expect(native.inputs).toHaveLength(2))
-    await f.settled()
-    expect(native.inputs[1]!.promptEnvelope.collaboration).toMatchObject({
-      stage: 'collaborate',
-      actor: 'codex',
-    })
-    expect(collaborationReadOnly(native.inputs[1]!.promptEnvelope.collaboration)).toBe(false)
-
-    native.decisionCandidate = null
-    expect(
-      await f.flow.send({
-        ...f.input('Follow up again with the same team.'),
-        routeIntent: 'implicit',
-        composerRevision: 0,
-      }),
-    ).toMatchObject({ ok: true })
-    await vi.waitFor(() => expect(native.inputs).toHaveLength(3))
-    await f.settled()
-    expect(native.inputs[2]!.promptEnvelope.collaboration).toMatchObject({
-      stage: 'collaborate',
-      actor: 'codex',
-    })
-  })
-
-  it('aborts in-flight routingOpenInputs cleanly on Stop so no stale routed turn starts', async () => {
-    const f = await fixture('codex')
-    expect(await f.flow.send(f.input('/build Prepare Open Mode session.'))).toMatchObject({
-      ok: true,
-    })
-    await vi.waitFor(() => expect(native.inputs).toHaveLength(1))
-    await f.settled()
-
-    enableRelaySettings(f)
-    const hold = Promise.withResolvers<void>()
-    native.decisionHold = hold.promise
-    const started = Promise.withResolvers<DecisionInput>()
-    native.decisionStarted = started.resolve
-    try {
-      expect(
-        await f.flow.send({
-          ...f.input('Route this open-mode message while Stop arrives.'),
-          routeIntent: 'implicit',
-          composerRevision: 0,
-        }),
-      ).toMatchObject({ ok: true })
-      const evalInput = await started.promise
-      expect(evalInput.candidates.map((c) => c.id)).toEqual(['route_codex', 'route_claude'])
-      expect(f.flow.stop({ sessionId: f.sessionId })).toMatchObject({ ok: true })
-      hold.resolve()
-      await vi.waitFor(() => expect(f.flow.diagnostics().activeExecutions).toBe(0))
-      await vi.waitFor(() => expect(f.db.conversationRepository.activeEvaluation()).toBeUndefined())
-      expect(native.inputs).toHaveLength(1)
-    } finally {
-      hold.resolve()
-    }
-  })
-
   it('keeps Open Mode collaborate writable on /review tasks while keeping review stages read-only', async () => {
     const f = await fixture('codex')
     native.reviews = [{ verdict: 'changes_requested' }, { verdict: 'accepted' }]
@@ -1356,10 +603,15 @@ describe('Open Mode collaboration, routing, and notification invariants', () => 
         events.push({ sessionId: event.sessionId, category: event.category })
     })
     try {
-      expect(await f.flow.send(f.input('/build Finish first Open Mode turn.'))).toMatchObject({
+      native.nextReview = { verdict: 'changes_requested' }
+      expect(await f.flow.send(f.input('/review Finish first Open Mode turn.'))).toMatchObject({
         ok: true,
       })
       await vi.waitFor(() => expect(native.inputs).toHaveLength(1))
+      await f.settled()
+      events.length = 0
+      await f.act('fix')
+      await vi.waitFor(() => expect(native.inputs).toHaveLength(2))
       await f.settled()
       expect(events.map((e) => e.category)).toContain('completed')
 
@@ -1376,7 +628,7 @@ describe('Open Mode collaboration, routing, and notification invariants', () => 
           ok: true,
         },
       )
-      await vi.waitFor(() => expect(native.inputs).toHaveLength(2))
+      await vi.waitFor(() => expect(native.inputs).toHaveLength(3))
       await f.settled()
       expect(events.map((e) => e.category)).toContain('completed')
 
@@ -1385,7 +637,7 @@ describe('Open Mode collaboration, routing, and notification invariants', () => 
       native.hold = hold.promise
       try {
         expect(await f.flow.send(f.input('Follow-up stopped by user.'))).toMatchObject({ ok: true })
-        await vi.waitFor(() => expect(native.inputs).toHaveLength(3))
+        await vi.waitFor(() => expect(native.inputs).toHaveLength(4))
         expect(f.flow.stop({ sessionId: f.sessionId })).toMatchObject({ ok: true })
       } finally {
         native.hold = undefined
@@ -1403,146 +655,58 @@ describe('Open Mode collaboration, routing, and notification invariants', () => 
 })
 
 describe('Native workflow admission and durable dispatch', () => {
-  it.each(['codex', 'claude'] as const)(
-    'dispatches a legacy queued build with its original %s actor after Primary changes',
-    async (primary) => {
-      const f = await fixture(primary),
-        hold = Promise.withResolvers<void>()
-      native.hold = hold.promise
-      try {
-        expect(await f.flow.send(f.input('Finish the original request.'))).toMatchObject({
-          ok: true,
-        })
-        await vi.waitFor(() => expect(native.inputs).toHaveLength(1))
-        const request = f.input('/build Preserve the already accepted legacy scope.'),
-          owner = randomUUID()
-        const body = f.db.conversationRepository.writeConversationInput(
-          { type: 'begin', sessionId: f.sessionId, clientMessageId: request.clientMessageId },
-          owner,
-        )
-        f.db.conversationRepository.writeConversationInput(
-          {
-            type: 'append',
-            sessionId: f.sessionId,
-            inputId: body.inputId,
-            offset: 0,
-            text: request.content,
-          },
-          owner,
-        )
-        f.db.conversationRepository.writeConversationInput(
-          { type: 'seal', sessionId: f.sessionId, inputId: body.inputId },
-          owner,
-        )
-        f.db.conversationRepository.receiveQueuedInput(
-          request,
-          body.inputId,
-          primary,
-          owner,
-          native.inputs[0]!.runId,
-        )
-        expect(
-          f.db.conversationRepository.readReceivedInput(f.sessionId)?.metadata.rolePolicy,
-        ).toBeUndefined()
-        f.db.sessionRepository.saveSettings(f.sessionId, {
-          ...f.db.sessionRepository.find(f.sessionId)!.settings,
-          primaryAgentId: primary === 'codex' ? 'claude' : 'codex',
-          secondaryAgentId: primary,
-        })
-        native.hold = undefined
-        hold.resolve()
-        await vi.waitFor(() => expect(native.inputs).toHaveLength(2))
-        const implemented = await f.settled()
-        expect(implemented.rolePolicy).toBeUndefined()
-        expect(implemented.owner).toBe(primary)
-        expect(implemented.stage).toBe('implement')
-        expect(implemented.status).toBe('waiting')
-        expect(f.db.conversationRepository.findRun(native.inputs[1]!.runId)?.agentId).toBe(primary)
-        await f.act('review_code')
-        await f.settled()
-        expect(f.db.conversationRepository.findRun(native.inputs[2]!.runId)?.agentId).toBe(
-          primary === 'codex' ? 'claude' : 'codex',
-        )
-      } finally {
-        native.hold = undefined
-        hold.resolve()
-      }
-    },
-  )
-
   it.each([
     {
       primary: 'codex',
       kind: 'plan',
-      first: 'codex',
       stages: ['plan', 'plan_review'],
-      actors: ['codex', 'claude'],
     },
     {
       primary: 'claude',
       kind: 'plan',
-      first: 'claude',
       stages: ['plan', 'plan_review'],
-      actors: ['claude', 'codex'],
-    },
-    {
-      primary: 'codex',
-      kind: 'build',
-      first: 'claude',
-      stages: ['implement'],
-      actors: ['claude'],
-    },
-    {
-      primary: 'claude',
-      kind: 'build',
-      first: 'codex',
-      stages: ['implement'],
-      actors: ['codex'],
     },
     {
       primary: 'codex',
       kind: 'review',
-      first: 'codex',
       stages: ['code_review'],
-      actors: ['codex'],
     },
     {
       primary: 'claude',
       kind: 'review',
-      first: 'claude',
       stages: ['code_review'],
-      actors: ['claude'],
     },
   ] as const)(
-    'admits an explicit /$kind agent and rejects a conflicting route when Primary is $primary',
-    async ({ primary, kind, first, stages }) => {
-      const chosen = otherAgent(first),
-        owner = kind === 'build' ? otherAgent(chosen) : chosen,
-        expectedActors = stages.length === 1 ? [chosen] : [chosen, otherAgent(chosen)]
+    'admits explicit @advisor /$kind entry and rejects retired @agent mentions when Lead is $primary',
+    async ({ primary, kind, stages }) => {
+      const advisorAgent = otherAgent(primary),
+        expectedActors = stages.length === 1 ? [advisorAgent] : [primary, advisorAgent]
       const f = await fixture(primary)
       expect(
         await f.flow.send({
-          ...f.input(`@${chosen} /${kind} Verify cancellation`),
-          route: { type: 'agent', agentId: otherAgent(chosen) },
+          ...f.input(`@${advisorAgent} /${kind} Verify cancellation`),
         }),
       ).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
       expect(native.inputs).toHaveLength(0)
       expect(f.db.conversationRepository.read(f.sessionId).runs).toHaveLength(0)
       expect(
         await f.flow.send({
-          ...f.input(`@${chosen} /${kind} Verify cancellation`),
-          route: { type: 'agent', agentId: chosen },
+          ...f.input(`/${kind} @advisor Verify cancellation`),
         }),
       ).toMatchObject({ ok: true })
       const task = await f.settled()
-      expect(task).toMatchObject({ owner, rolePolicy: 'split-stages-v1' })
+      expect(task).toMatchObject({
+        owner: primary,
+        reviewer: advisorAgent,
+        reviewerRoleSlug: 'advisor',
+      })
       expect(native.inputs.map((input) => input.promptEnvelope.collaboration?.stage)).toEqual(
         stages,
       )
       expect(
         native.inputs.map((input) => f.db.conversationRepository.findRun(input.runId)?.agentId),
       ).toEqual(expectedActors)
-      expect(f.db.sessionRepository.find(f.sessionId)?.settings.primaryAgentId).toBe(primary)
+      expect(f.db.sessionRepository.find(f.sessionId)?.settings.lead.agentId).toBe(primary)
     },
   )
 
@@ -1550,71 +714,60 @@ describe('Native workflow admission and durable dispatch', () => {
     {
       primary: 'codex',
       kind: 'plan',
-      first: 'codex',
       stages: ['plan', 'plan_review'],
     },
     {
       primary: 'claude',
       kind: 'plan',
-      first: 'claude',
       stages: ['plan', 'plan_review'],
     },
     {
       primary: 'codex',
-      kind: 'build',
-      first: 'claude',
-      stages: ['implement'],
-    },
-    {
-      primary: 'claude',
-      kind: 'build',
-      first: 'codex',
-      stages: ['implement'],
-    },
-    {
-      primary: 'codex',
       kind: 'review',
-      first: 'codex',
       stages: ['code_review'],
     },
     {
       primary: 'claude',
       kind: 'review',
-      first: 'claude',
       stages: ['code_review'],
     },
   ] as const)(
-    'admits route-only /$kind entry when Primary is $primary',
-    async ({ primary, kind, first, stages }) => {
-      const chosen = otherAgent(first),
-        owner = kind === 'build' ? otherAgent(chosen) : chosen,
-        expectedActors = stages.length === 1 ? [chosen] : [chosen, otherAgent(chosen)]
+    'rejects conflicting route-only /$kind override and admits matching Lead/Advisor entry when Lead is $primary',
+    async ({ primary, kind, stages }) => {
+      const advisorAgent = otherAgent(primary),
+        expectedEntryActor = kind === 'review' ? advisorAgent : primary,
+        conflictingActor = otherAgent(expectedEntryActor),
+        expectedActors = stages.length === 1 ? [advisorAgent] : [primary, advisorAgent]
       const f = await fixture(primary)
       expect(
         await f.flow.send({
           ...f.input(`/${kind} Verify cancellation`),
-          route: { type: 'agent', agentId: chosen },
+          route: { type: 'agent', agentId: conflictingActor },
+        }),
+      ).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
+      expect(
+        await f.flow.send({
+          ...f.input(`/${kind} Verify cancellation`),
+          route: { type: 'agent', agentId: expectedEntryActor },
         }),
       ).toMatchObject({ ok: true })
       const task = await f.settled()
-      expect(task).toMatchObject({ owner, rolePolicy: 'split-stages-v1' })
+      expect(task).toMatchObject({ owner: primary, reviewer: advisorAgent })
       expect(native.inputs.map((input) => input.promptEnvelope.collaboration?.stage)).toEqual(
         stages,
       )
       expect(
         native.inputs.map((input) => f.db.conversationRepository.findRun(input.runId)?.agentId),
       ).toEqual(expectedActors)
-      expect(f.db.sessionRepository.find(f.sessionId)?.settings.primaryAgentId).toBe(primary)
+      expect(f.db.sessionRepository.find(f.sessionId)?.settings.lead.agentId).toBe(primary)
     },
   )
 
   it.each([
     { primary: 'codex', kind: 'plan', actor: 'codex', count: 2 },
     { primary: 'claude', kind: 'plan', actor: 'claude', count: 2 },
-    { primary: 'codex', kind: 'build', actor: 'claude', count: 1 },
-    { primary: 'claude', kind: 'build', actor: 'codex', count: 1 },
-    { primary: 'codex', kind: 'review', actor: 'codex', count: 1 },
-    { primary: 'claude', kind: 'review', actor: 'claude', count: 1 },
+    { primary: 'codex', kind: 'review', actor: 'claude', count: 1 },
+    { primary: 'claude', kind: 'review', actor: 'codex', count: 1 },
   ] as const)(
     'preserves accepted queued /$kind roles after Primary $primary changes',
     async ({ primary, kind, actor, count }) => {
@@ -1631,18 +784,42 @@ describe('Native workflow admission and durable dispatch', () => {
         ).toMatchObject({ ok: true })
         expect(f.db.conversationRepository.readReceivedInput(f.sessionId)).toMatchObject({
           actor,
-          metadata: { rolePolicy: 'split-stages-v1', workflowCommand: true },
+          metadata: { workflowCommand: true },
         })
+        expect(() =>
+          f.db.sessionRepository.saveSettings(f.sessionId, {
+            lead: { agentId: primary === 'codex' ? 'claude' : 'codex', model: null, effort: null },
+            roles: [defaultBuiltInAdvisorRole(primary)],
+          }),
+        ).toThrow(/Wait until the current Agent turn finishes before replacing an Agent/u)
+        const liveSettings = f.db.sessionRepository.find(f.sessionId)!.settings
         f.db.sessionRepository.saveSettings(f.sessionId, {
-          ...f.db.sessionRepository.find(f.sessionId)!.settings,
-          primaryAgentId: primary === 'codex' ? 'claude' : 'codex',
-          secondaryAgentId: primary,
+          lead: {
+            ...liveSettings.lead,
+            model: primary === 'codex' ? 'gpt-6.1-sol' : 'claude-sonnet-4-6',
+            effort: 'high',
+          },
+          roles: liveSettings.roles
+            .filter((r) => !r.retiredAt)
+            .map((r) => ({
+              id: r.id,
+              slug: r.slug,
+              isBuiltin: r.isBuiltin,
+              displayName: r.displayName,
+              specialty: r.specialty,
+              capability: r.capability,
+              agentId: r.agentId,
+              model: r.model,
+              effort: r.effort,
+              instructions: r.instructions,
+              position: r.position,
+            })),
         })
         native.hold = undefined
         hold.resolve()
         await vi.waitFor(() => expect(native.inputs).toHaveLength(count + 1))
         const task = await f.settled()
-        expect(task).toMatchObject({ owner: primary, rolePolicy: 'split-stages-v1' })
+        expect(task).toMatchObject({ owner: primary })
         expect(f.db.conversationRepository.findRun(native.inputs[1]!.runId)?.agentId).toBe(actor)
         expect(f.db.conversationRepository.readReceivedInput(f.sessionId)).toBeUndefined()
       } finally {
@@ -1731,14 +908,14 @@ describe('Native workflow admission and durable dispatch', () => {
   })
 
   it.each(['codex', 'claude'] as const)(
-    'plans with Primary %s, reviews with Secondary, then explicitly implements with Secondary and reviews code with Primary',
+    'plans with Primary %s, reviews with Secondary, then explicitly implements with Primary and reviews code with Secondary',
     async (primary) => {
+      const secondary = primary === 'codex' ? 'claude' : 'codex'
       const f = await fixture(primary, true)
       expect((await f.flow.send(f.input('/plan Implement cancellation'))).ok).toBe(true)
       expect(await f.settled()).toMatchObject({
         status: 'ready',
         owner: primary,
-        rolePolicy: 'split-stages-v1',
         stage: 'plan_review',
       })
       expect(native.inputs.map((input) => input.promptEnvelope.collaboration?.stage)).toEqual([
@@ -1757,7 +934,7 @@ describe('Native workflow admission and durable dispatch', () => {
         openMode: true,
         status: 'waiting',
         stage: 'implement',
-        unreviewedCodeActor: primary === 'codex' ? 'claude' : 'codex',
+        unreviewedCodeActor: primary,
       })
       expect(await f.act('review_code')).toMatchObject({
         status: 'waiting',
@@ -1772,9 +949,9 @@ describe('Native workflow admission and durable dispatch', () => {
       ])
       expect(native.inputs.map((input) => input.promptEnvelope.collaboration?.actor)).toEqual([
         primary,
-        primary === 'codex' ? 'claude' : 'codex',
-        primary === 'codex' ? 'claude' : 'codex',
+        secondary,
         primary,
+        secondary,
       ])
       expect(collaborationReadOnly(native.inputs[2]!.promptEnvelope.collaboration)).toBe(false)
     },
@@ -1957,11 +1134,22 @@ describe('Native workflow admission and durable dispatch', () => {
     },
   )
   it('receives a user message during an Open Mode native turn once and allows explicit review_code after collaboration', async () => {
-    const f = await fixture(),
-      held = Promise.withResolvers<void>()
+    const f = await fixture()
+    native.nextReview = { verdict: 'changes_requested' }
+    expect((await f.flow.send(f.input('/review Implement cancellation'))).ok).toBe(true)
+    const reviewed = await f.settled()
+    const held = Promise.withResolvers<void>()
     native.hold = held.promise
-    expect((await f.flow.send(f.input('/build Implement cancellation'))).ok).toBe(true)
-    await vi.waitFor(() => expect(native.inputs).toHaveLength(1))
+    expect(
+      await f.flow.actOnCollaboration({
+        sessionId: f.sessionId,
+        taskId: reviewed.id,
+        revision: reviewed.revision,
+        clientMessageId: randomUUID(),
+        action: 'fix',
+      }),
+    ).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(native.inputs).toHaveLength(2))
     const send = f.input('Include restart handling')
     expect(await f.flow.send(send)).toMatchObject({
       ok: true,
@@ -1970,9 +1158,9 @@ describe('Native workflow admission and durable dispatch', () => {
     expect(await f.flow.send(send)).toMatchObject({ ok: true })
     native.hold = undefined
     held.resolve()
-    await vi.waitFor(() => expect(native.inputs).toHaveLength(2))
+    await vi.waitFor(() => expect(native.inputs).toHaveLength(3))
     const waiting = await f.settled()
-    expect(native.inputs[1]!.promptEnvelope.message).toMatchObject({
+    expect(native.inputs[2]!.promptEnvelope.message).toMatchObject({
       id: send.clientMessageId,
       content: send.content,
     })
@@ -1981,15 +1169,15 @@ describe('Native workflow admission and durable dispatch', () => {
       automation: 'active',
       stage: 'collaborate',
       status: 'waiting',
-      unreviewedCodeActor: 'claude',
+      unreviewedCodeActor: 'codex',
     })
-    expect(collaborationReadOnly(native.inputs[1]!.promptEnvelope.collaboration)).toBe(false)
+    expect(collaborationReadOnly(native.inputs[2]!.promptEnvelope.collaboration)).toBe(false)
     expect(await f.act('review_code')).toMatchObject({
       status: 'complete',
       stage: 'code_review',
       review: { verdict: 'accepted' },
     })
-    expect(native.inputs).toHaveLength(3)
+    expect(native.inputs).toHaveLength(4)
   })
   it('rejects stale actions and keeps missing native plans failed without inventing questions or a document', async () => {
     const f = await fixture()
@@ -2191,393 +1379,6 @@ describe('Native workflow admission and durable dispatch', () => {
   })
 })
 
-describe('Ordinary input routing through the original Send owner', () => {
-  async function ordinaryFixture() {
-    const f = await fixture()
-    expect(
-      (
-        await f.flow.send({
-          ...f.input('Original reference'),
-          route: { type: 'agent', agentId: 'claude' },
-          routeIntent: 'explicit' as const,
-        })
-      ).ok,
-    ).toBe(true)
-    await f.settled()
-    const message = f.db.drizzle.get<{ id: string; content: string }>(
-      sql`SELECT id,content FROM conversation_messages WHERE session_id=${f.sessionId} AND role='assistant' ORDER BY sequence DESC LIMIT 1`,
-    )
-    const anchor: MessageCommentAnchor = {
-      type: 'message',
-      messageId: message.id,
-      contentHash: createHash('sha256').update(message.content).digest('hex'),
-      textBasis: 'markdown-visible-v2',
-      startOffset: 0,
-      endOffset: 6,
-      quote: 'claude',
-    }
-    const commentId = randomUUID()
-    expect(
-      await f.flow.saveCommentDraft({
-        mode: 'create',
-        sessionId: f.sessionId,
-        commentId,
-        expectedCommentsRevision: f.input('').expectedCommentsRevision,
-        body: 'Please clarify this response.',
-        anchor,
-      }),
-    ).toMatchObject({ ok: true })
-    enableRelay(f, 0)
-    const input: ConversationSendInput = {
-      ...f.input('Follow up on the complete referenced response.'),
-      commentIds: [commentId],
-      route: { type: 'primary' },
-      routeIntent: 'implicit' as const,
-      composerRevision: 17,
-    }
-    return { ...f, input, anchor, commentId }
-  }
-
-  it('routes implicit input once, preserves Primary and joins duplicate Send while keeping newer drafts', async () => {
-    const f = await ordinaryFixture()
-    const held = Promise.withResolvers<void>()
-    native.decisionHold = held.promise
-    native.decisionCandidate = 'route_claude'
-    const first = f.flow.send(f.input)
-    await vi.waitFor(() => expect(native.decisions).toHaveLength(1))
-    const duplicate = f.flow.send(f.input)
-    const laterId = randomUUID()
-    const drafts = f.db.conversationRepository.readPage({ scope: 'drafts', sessionId: f.sessionId })
-    if (drafts.scope !== 'drafts') throw Error('Missing draft page')
-    const revision = drafts.commentsRevision
-    expect(
-      await f.flow.saveCommentDraft({
-        mode: 'create',
-        sessionId: f.sessionId,
-        commentId: laterId,
-        expectedCommentsRevision: revision,
-        body: 'A later independent draft.',
-        anchor: f.anchor,
-      }),
-    ).toMatchObject({ ok: true })
-    expect(f.db.drizzle.get(sql`SELECT count(*) AS count FROM agent_runs`)).toEqual({ count: 1 })
-    held.resolve()
-    expect(await first).toMatchObject({ ok: true })
-    expect(await duplicate).toMatchObject({ ok: true })
-    await f.settled()
-    expect(native.inputs).toHaveLength(2)
-    expect(f.db.conversationRepository.findRun(native.inputs[1]!.runId)?.agentId).toBe('claude')
-    expect(f.db.sessionRepository.find(f.sessionId)!.settings.primaryAgentId).toBe('codex')
-    expect(f.drafts().map((comment) => comment.id)).toEqual([laterId])
-    expect(await f.flow.send(f.input)).toMatchObject({ ok: true })
-    expect(native.decisions).toHaveLength(1)
-    expect(f.db.drizzle.get(sql`SELECT count(*) AS count FROM agent_runs`)).toEqual({ count: 2 })
-    expect(
-      f.db.drizzle.get(
-        sql`SELECT count(*) AS count FROM agent_event_journal WHERE event_type='scheduling.evaluation_called'`,
-      ),
-    ).toEqual({ count: 0 })
-    expect(
-      f.db.drizzle.get(
-        sql`SELECT count(*) AS count FROM agent_event_journal WHERE event_type='scheduling.input_dispatch_adopted'`,
-      ),
-    ).toEqual({ count: 1 })
-  })
-
-  it.each(['explicit', 'legacy'] as const)(
-    'preserves %s Primary routing without an auxiliary call',
-    async (mode) => {
-      const f = await ordinaryFixture()
-      const input = {
-        ...f.input,
-        ...(mode === 'explicit' ? { routeIntent: 'explicit' as const } : {}),
-      }
-      if (mode === 'legacy') delete input.routeIntent
-      expect(await f.flow.send(input)).toMatchObject({ ok: true })
-      await f.settled()
-      expect(native.decisions).toEqual([])
-      expect(f.db.conversationRepository.findRun(native.inputs[1]!.runId)?.agentId).toBe('codex')
-    },
-  )
-
-  it('continues the original default Send when advice returns null', async () => {
-    const f = await ordinaryFixture()
-    native.decisionCandidate = null
-    expect(await f.flow.send(f.input)).toMatchObject({ ok: true })
-    await f.settled()
-    expect(native.decisions).toHaveLength(1)
-    expect(f.db.conversationRepository.findRun(native.inputs[1]!.runId)?.agentId).toBe('codex')
-  })
-
-  it('owns the auxiliary memory before freezing complete ordinary Comment material', async () => {
-    const f = await ordinaryFixture()
-    const observed: Array<number | null> = []
-    const prepare = f.db.conversationRepository.prepareInputDispatch.bind(
-      f.db.conversationRepository,
-    )
-    vi.spyOn(f.db.conversationRepository, 'prepareInputDispatch').mockImplementation((...args) => {
-      observed.push(decisionWorkingMemoryDiagnostics().chargedBytes)
-      expect(args[3]?.signal.aborted).toBe(false)
-      expect(args[3]?.deadlineAt).toBeGreaterThan(Date.now())
-      return prepare(...args)
-    })
-    expect(await f.flow.send(f.input)).toMatchObject({ ok: true })
-    await f.settled()
-    expect(observed[0]).toBe(16 * 1024 * 1024)
-  })
-
-  it('keeps the auxiliary lease until physical settlement while the default business Send finishes', async () => {
-    const f = await ordinaryFixture()
-    const released = Promise.withResolvers<void>()
-    native.decisionPhysicalHold = released.promise
-    native.decisionFailure = 'timeout'
-    try {
-      expect(await f.flow.send(f.input)).toMatchObject({ ok: true })
-      await f.settled()
-      expect(native.inputs).toHaveLength(2)
-      expect(f.db.conversationRepository.findRun(native.inputs[1]!.runId)?.agentId).toBe('codex')
-      expect(f.db.conversationRepository.activeEvaluation()).toMatchObject({
-        called: true,
-        outcome: 'failed',
-      })
-      expect(decisionWorkingMemoryDiagnostics().chargedBytes).toBe(16 * 1024 * 1024)
-    } finally {
-      released.resolve()
-    }
-    await vi.waitFor(() => expect(decisionWorkingMemoryDiagnostics().chargedBytes).toBe(0))
-  })
-
-  it('drops advice when new queued input arrives after recommendation but before business admission', async () => {
-    const f = await ordinaryFixture()
-    native.decisionCandidate = 'route_claude'
-    const readiness = await f.preparation.inspectReadiness()
-    const entered = Promise.withResolvers<void>(),
-      proceed = Promise.withResolvers<void>()
-    vi.spyOn(f.preparation, 'inspectReadiness').mockImplementationOnce(async () => {
-      entered.resolve()
-      await proceed.promise
-      return readiness
-    })
-    const sent = f.flow.send(f.input)
-    await entered.promise
-    expect(f.db.drizzle.get(sql`SELECT outcome FROM scheduling_evaluations`)).toEqual({
-      outcome: 'completed',
-    })
-    const page = f.db.conversationRepository.readPage({ scope: 'drafts', sessionId: f.sessionId })
-    if (page.scope !== 'drafts') throw Error('Missing draft page')
-    const newer = {
-      sessionId: f.sessionId,
-      clientMessageId: randomUUID(),
-      content: 'New input after the recommendation.',
-      route: { type: 'primary' as const },
-      routeIntent: 'explicit' as const,
-      freezeDrafts: false,
-      commentIds: [],
-      expectedCommentsRevision: page.commentsRevision,
-    }
-    try {
-      expect(await f.flow.send(newer)).toMatchObject({ ok: true })
-    } finally {
-      proceed.resolve()
-    }
-    expect(await sent).toMatchObject({ ok: true })
-    await vi.waitFor(() => expect(native.inputs).toHaveLength(3))
-    await f.settled()
-    expect(f.db.conversationRepository.findRun(native.inputs[1]!.runId)?.agentId).toBe('codex')
-    expect(native.inputs[2]!.promptEnvelope.message.content).toBe(newer.content)
-    expect(
-      f.db.drizzle.get(
-        sql`SELECT json_extract(payload,'$.evaluationId') AS evaluationId FROM agent_event_journal WHERE event_type='scheduling.input_dispatch_adopted'`,
-      ),
-    ).toEqual({ evaluationId: null })
-  })
-
-  it('invalidates old recipient advice when a newer complete input is queued', async () => {
-    const f = await ordinaryFixture()
-    const held = Promise.withResolvers<void>()
-    native.decisionHold = held.promise
-    native.decisionCandidate = 'route_claude'
-    const sent = f.flow.send(f.input)
-    await vi.waitFor(() => expect(native.decisions).toHaveLength(1))
-    const draftPage = f.db.conversationRepository.readPage({
-      scope: 'drafts',
-      sessionId: f.sessionId,
-    })
-    if (draftPage.scope !== 'drafts') throw Error('Missing draft page')
-    const newer = {
-      sessionId: f.sessionId,
-      clientMessageId: randomUUID(),
-      content: 'A newer complete message. Preserve the final line.',
-      route: { type: 'primary' as const },
-      routeIntent: 'explicit' as const,
-      composerRevision: 18,
-      freezeDrafts: false,
-      commentIds: [],
-      expectedCommentsRevision: draftPage.commentsRevision,
-    }
-    expect(await f.flow.send(newer)).toMatchObject({ ok: true })
-    expect(f.db.conversationRepository.receivedCollaborationInput(f.sessionId)?.id).toBe(
-      newer.clientMessageId,
-    )
-    held.resolve()
-    expect(await sent).toMatchObject({ ok: true })
-    await vi.waitFor(() => expect(native.inputs).toHaveLength(3))
-    await f.settled()
-    expect.soft(f.db.conversationRepository.findRun(native.inputs[1]!.runId)?.agentId).toBe('codex')
-    expect(native.inputs[2]!.promptEnvelope.message.content).toBe(newer.content)
-    expect
-      .soft(
-        f.db.drizzle.get(
-          sql`SELECT json_extract(payload,'$.evaluationId') AS evaluationId FROM agent_event_journal WHERE event_type='scheduling.input_dispatch_adopted'`,
-        ),
-      )
-      .toEqual({ evaluationId: null })
-    expect(f.db.drizzle.get(sql`SELECT count(*) AS count FROM agent_runs`)).toEqual({ count: 3 })
-  })
-
-  it('invalidates the draft projection when cancelling a prepared ordinary Comment set', async () => {
-    const f = await ordinaryFixture()
-    const held = Promise.withResolvers<void>()
-    native.decisionHold = held.promise
-    const sent = f.flow.send(f.input)
-    await vi.waitFor(() => expect(native.decisions).toHaveLength(1))
-    const hidden = f.db.conversationRepository.readPage({ scope: 'drafts', sessionId: f.sessionId })
-    if (hidden.scope !== 'drafts') throw Error('Missing draft page')
-    expect(hidden.comments).toEqual([])
-    const patches: import('@pact/contracts').ConversationPatch[] = []
-    const unsubscribe = f.flow.subscribe((patch) => {
-      patches.push(patch)
-    })
-    try {
-      expect(f.flow.stop({ sessionId: f.sessionId })).toMatchObject({ ok: true })
-      held.resolve()
-      expect(await sent).toMatchObject({ ok: false })
-      const restored = f.db.conversationRepository.readPage({
-        scope: 'drafts',
-        sessionId: f.sessionId,
-      })
-      if (restored.scope !== 'drafts') throw Error('Missing draft page')
-      expect(restored.comments.map((comment) => comment.id)).toEqual([f.commentId])
-      expect.soft(restored.commentsRevision).toBeGreaterThan(hidden.commentsRevision)
-      expect
-        .soft(
-          patches.some(
-            (patch) =>
-              patch.resync?.drafts ||
-              (patch.comments && patch.comments.revision > hidden.commentsRevision),
-          ),
-        )
-        .toBe(true)
-    } finally {
-      unsubscribe()
-    }
-  })
-
-  it('includes frozen input preparation in the original auxiliary deadline without renewing it', async () => {
-    const f = await ordinaryFixture()
-    let clock = Date.now()
-    vi.spyOn(Date, 'now').mockImplementation(() => clock)
-    const prepare = f.db.conversationRepository.prepareInputDispatch.bind(
-      f.db.conversationRepository,
-    )
-    vi.spyOn(f.db.conversationRepository, 'prepareInputDispatch').mockImplementation((...args) => {
-      const result = prepare(...args)
-      clock += 16_000
-      return result
-    })
-    expect(await f.flow.send(f.input)).toMatchObject({ ok: true })
-    await f.settled()
-    expect(native.decisions).toHaveLength(0)
-    expect(f.db.conversationRepository.findRun(native.inputs[1]!.runId)?.agentId).toBe('codex')
-  })
-
-  it.each(['timeout', 'invalid_output'] as const)(
-    'uses the frozen default after %s advice without another evaluation',
-    async (failure) => {
-      const f = await ordinaryFixture()
-      native.decisionFailure = failure
-      expect(await f.flow.send(f.input)).toMatchObject({ ok: true })
-      await f.settled()
-      expect(native.decisions).toHaveLength(1)
-      expect(f.db.conversationRepository.findRun(native.inputs[1]!.runId)?.agentId).toBe('codex')
-      expect(f.db.drizzle.get(sql`SELECT outcome,called FROM scheduling_evaluations`)).toEqual({
-        outcome: 'failed',
-        called: 1,
-      })
-    },
-  )
-
-  it('disabling Relay cancels advice while the original frozen Send continues to Primary', async () => {
-    const f = await ordinaryFixture()
-    const held = Promise.withResolvers<void>()
-    native.decisionHold = held.promise
-    native.decisionCandidate = 'route_claude'
-    const sent = f.flow.send(f.input)
-    await vi.waitFor(() => expect(native.decisions).toHaveLength(1))
-    expect(
-      await f.flow.saveSchedulingSettings({
-        expectedRevision: f.db.conversationRepository.schedulingSettings().revision,
-        enabled: false,
-      }),
-    ).toMatchObject({ ok: true })
-    held.resolve()
-    expect(await sent).toMatchObject({ ok: true })
-    await f.settled()
-    expect(native.inputs).toHaveLength(2)
-    expect(f.db.conversationRepository.findRun(native.inputs[1]!.runId)?.agentId).toBe('codex')
-    expect(
-      f.db.drizzle.get(
-        sql`SELECT dispatch_state FROM conversation_input_batches WHERE client_message_id=${f.input.clientMessageId}`,
-      ),
-    ).toEqual({ dispatch_state: 'dispatched' })
-  })
-
-  it('keeps the full business preparation deadline after advice and drops an expired recommendation', async () => {
-    const f = await ordinaryFixture()
-    const readiness = await f.preparation.inspectReadiness()
-    let clock = Date.now()
-    const start = clock
-    vi.spyOn(Date, 'now').mockImplementation(() => clock)
-    vi.spyOn(f.preparation, 'inspectReadiness').mockImplementationOnce(async () => {
-      clock += 9_000
-      return readiness
-    })
-    const held = Promise.withResolvers<void>()
-    native.decisionHold = held.promise
-    native.decisionCandidate = 'route_claude'
-    const sent = f.flow.send(f.input)
-    await vi.waitFor(() => expect(native.decisions).toHaveLength(1))
-    clock += 14_000
-    held.resolve()
-    expect(await sent).toMatchObject({ ok: true })
-    expect(clock - start).toBe(23_000)
-    await f.settled()
-    expect(native.inputs).toHaveLength(2)
-    expect(f.db.conversationRepository.findRun(native.inputs[1]!.runId)?.agentId).toBe('codex')
-    expect(
-      f.db.drizzle.get(
-        sql`SELECT json_extract(payload,'$.evaluationId') AS evaluationId FROM agent_event_journal WHERE event_type='scheduling.input_dispatch_adopted'`,
-      ),
-    ).toEqual({ evaluationId: null })
-  })
-
-  it('cancels the prepared Send on Stop, preserves its draft and never revives the same nonce', async () => {
-    const f = await ordinaryFixture()
-    const held = Promise.withResolvers<void>()
-    native.decisionHold = held.promise
-    native.decisionCandidate = 'route_claude'
-    const sent = f.flow.send(f.input)
-    await vi.waitFor(() => expect(native.decisions).toHaveLength(1))
-    expect(f.flow.stop({ sessionId: f.sessionId })).toMatchObject({ ok: true })
-    held.resolve()
-    expect(await sent).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
-    expect(f.drafts().map((comment) => comment.id)).toContain(f.commentId)
-    expect(await f.flow.send(f.input)).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
-    expect(native.inputs).toHaveLength(1)
-    expect(native.decisions).toHaveLength(1)
-  })
-})
-
 it('prepares a cold plan outside page RPCs and publishes readiness without dispatching work', async () => {
   const f = await fixture()
   expect((await f.flow.send(f.input('/plan Read the original plan.'))).ok).toBe(true)
@@ -2617,445 +1418,6 @@ it('prepares a cold plan outside page RPCs and publishes readiness without dispa
     unsubscribe()
   }
 })
-
-describe('Initial stage-role assignment through the modern Composer', () => {
-  it.each(['codex', 'claude'] as const)(
-    'assigns roles_claude_claude when Primary is %s without changing Session Primary',
-    async (primary) => {
-      const f = await fixture(primary)
-      enableRelaySettings(f)
-      native.decisionCandidate = 'roles_claude_claude'
-      native.reviews = [{ verdict: 'accepted' }]
-      const roles = {
-        planAuthor: 'claude',
-        planReviewer: 'codex',
-        codeAuthor: 'claude',
-        codeReviewer: 'codex',
-      }
-      expect(
-        (
-          await f.flow.send({
-            ...f.input('/plan Preserve the original cancellation boundary.'),
-            routeIntent: 'implicit' as const,
-            composerRevision: 0,
-          })
-        ).ok,
-      ).toBe(true)
-      await vi.waitFor(() => expect(native.inputs).toHaveLength(2))
-      const planTask = await f.settled()
-      await vi.waitFor(() => expect(native.decisions).toHaveLength(2))
-      expect(native.decisions[0]!.handoff.slot).toBe('input_dispatch')
-      expect(native.decisions[0]!.candidates.map((candidate) => candidate.id)).toEqual(
-        initialTaskRoleCandidates('plan', primary).map((candidate) => candidate.id),
-      )
-      expect(native.decisions[1]!.handoff.slot).toBe('workflow_next')
-      expect(native.decisions[1]!.candidates.map((candidate) => candidate.id)).toEqual([
-        'propose_reassign_roles',
-      ])
-      expect(f.db.conversationRepository.relaySchedulingDecision(f.sessionId)).toBeNull()
-      expect(native.inputs.map((input) => input.promptEnvelope.collaboration)).toMatchObject([
-        { stage: 'plan', actor: roles.planAuthor, owner: primary },
-        { stage: 'plan_review', actor: roles.planReviewer },
-      ])
-      for (const input of native.inputs)
-        expect(input.promptEnvelope.collaboration?.stageRoles).toMatchObject(roles)
-      expect(planTask.stageRoles).toMatchObject(roles)
-      expect(f.db.sessionRepository.find(f.sessionId)!.settings.primaryAgentId).toBe(primary)
-      expect(f.db.conversationRepository.relaySchedulingDecision(f.sessionId)).toBeNull()
-      await f.act('execute')
-      await vi.waitFor(() =>
-        expect(f.db.conversationRepository.collaboration(f.sessionId)).toMatchObject({
-          openMode: true,
-          stage: 'implement',
-          status: 'waiting',
-        }),
-      )
-      await f.act('review_code')
-      await vi.waitFor(() =>
-        expect(f.db.conversationRepository.collaboration(f.sessionId)).toMatchObject({
-          stage: 'code_review',
-          status: 'waiting',
-          review: { verdict: 'accepted' },
-        }),
-      )
-      await f.settled()
-      expect(native.inputs).toHaveLength(4)
-      expect(native.inputs.map((input) => input.promptEnvelope.collaboration?.actor)).toEqual([
-        roles.planAuthor,
-        roles.planReviewer,
-        roles.codeAuthor,
-        roles.codeReviewer,
-      ])
-      expect(native.decisions).toHaveLength(2)
-    },
-  )
-
-  it('runs the default assignment for a send without modern Composer metadata', async () => {
-    const f = await fixture('codex')
-    enableRelaySettings(f)
-    native.reviews = [{ verdict: 'accepted' }]
-    expect((await f.flow.send(f.input('/plan Keep the frozen default.'))).ok).toBe(true)
-    await vi.waitFor(() => expect(native.inputs).toHaveLength(2))
-    const task = await f.settled()
-    await vi.waitFor(() => expect(native.decisions).toHaveLength(1))
-    expect(native.decisions[0]!.handoff.slot).toBe('workflow_next')
-    expect(native.decisions[0]!.candidates.map((candidate) => candidate.id)).toEqual([
-      'propose_reassign_roles',
-    ])
-    expect(f.db.conversationRepository.relaySchedulingDecision(f.sessionId)).toBeNull()
-    expect(task.stageRoles).toMatchObject({
-      planAuthor: 'codex',
-      planReviewer: 'claude',
-      codeAuthor: 'claude',
-      codeReviewer: 'codex',
-    })
-    expect(native.inputs[0]!.promptEnvelope.collaboration?.actor).toBe('codex')
-  })
-})
-
-describe('Initial role assignment boundaries', () => {
-  it('assigns roles_codex_codex for /build through implement and explicit review_code with exact write authority', async () => {
-    const f = await fixture('codex')
-    enableRelaySettings(f)
-    native.decisionCandidate = 'roles_codex_codex'
-    const input = {
-      ...f.input('/build Keep the original write authority.'),
-      routeIntent: 'implicit' as const,
-      composerRevision: 0,
-    }
-    expect((await f.flow.send(input)).ok).toBe(true)
-    await vi.waitFor(() => expect(native.inputs).toHaveLength(1))
-    const implemented = await f.settled()
-    expect(implemented).toMatchObject({
-      openMode: true,
-      status: 'waiting',
-      stage: 'implement',
-      unreviewedCodeActor: 'codex',
-    })
-    await f.act('review_code')
-    await vi.waitFor(() => expect(native.inputs).toHaveLength(2))
-    const task = await f.settled()
-    expect(
-      native.inputs.map((x) => ({
-        stage: x.promptEnvelope.collaboration?.stage,
-        actor: x.promptEnvelope.collaboration?.actor,
-      })),
-    ).toEqual([
-      { stage: 'implement', actor: 'codex' },
-      { stage: 'code_review', actor: 'claude' },
-    ])
-    expect(task).toMatchObject({ status: 'complete', stage: 'code_review' })
-    expect(native.inputs[0]!.promptEnvelope.message.content).toBe(input.content)
-    expect(native.decisions).toHaveLength(1)
-    expect(native.decisions[0]!.handoff.slot).toBe('input_dispatch')
-    const runs = f.db.conversationRepository.read(f.sessionId).runs
-    const writeAuth = f.db.conversationRepository.collaborationTurnAuthorization(runs[0]!.id)!
-    const reviewAuth = f.db.conversationRepository.collaborationTurnAuthorization(runs[1]!.id)!
-    expect(collaborationReadOnly(task, writeAuth)).toBe(false)
-    expect(collaborationReadOnly(task, reviewAuth)).toBe(true)
-    expect(writeAuth.stageRoles).toEqual(task.stageRoles)
-    expect(reviewAuth.stageRoles).toEqual(task.stageRoles)
-    expect(writeAuth.userAuthority?.purpose).toBe('action')
-    const receipts = f.db.drizzle.select().from(collaborationActionReceipts).all()
-    expect(receipts).toHaveLength(2)
-    expect(receipts[0]).toMatchObject({ action: 'build', actor: 'codex', boundRunId: runs[0]!.id })
-    expect(receipts[1]).toMatchObject({
-      action: 'review_code',
-      actor: 'claude',
-      boundRunId: runs[1]!.id,
-    })
-    expect(JSON.parse(receipts[0]!.basisJson).stageRoles).toEqual(task.stageRoles)
-    expect(f.db.sessionRepository.find(f.sessionId)!.settings.primaryAgentId).toBe('codex')
-  })
-
-  it('assigns roles_codex_codex for /review as a read-only turn then fixes in collaborate and reviews again', async () => {
-    const f = await fixture('codex')
-    enableRelaySettings(f)
-    native.decisionStarted = (decision) => {
-      native.decisionCandidate =
-        decision.handoff.slot === 'input_dispatch' ? 'roles_codex_codex' : null
-    }
-    native.reviews = [{ verdict: 'changes_requested' }, { verdict: 'accepted' }]
-    expect(
-      (
-        await f.flow.send({
-          ...f.input('/review Keep the original write authority.'),
-          routeIntent: 'implicit' as const,
-          composerRevision: 0,
-        })
-      ).ok,
-    ).toBe(true)
-    await vi.waitFor(() => expect(native.inputs).toHaveLength(1))
-    const waiting = await f.settled()
-    expect(waiting).toMatchObject({
-      stage: 'code_review',
-      status: 'waiting',
-      actor: 'claude',
-      review: { verdict: 'changes_requested' },
-    })
-    const firstRun = f.db.conversationRepository.read(f.sessionId).runs[0]!
-    const reviewAuth = f.db.conversationRepository.collaborationTurnAuthorization(firstRun.id)!
-    expect(collaborationReadOnly(waiting, reviewAuth)).toBe(true)
-    expect(reviewAuth.userAuthority).toBeUndefined()
-    expect(f.db.drizzle.select().from(collaborationActionReceipts).all()).toHaveLength(0)
-    expect(f.db.conversationRepository.relaySchedulingDecision(f.sessionId)).toBeNull()
-    await f.act('fix')
-    await vi.waitFor(() => expect(native.inputs).toHaveLength(2))
-    await f.settled()
-    await f.act('review_code')
-    await vi.waitFor(() =>
-      expect(f.db.conversationRepository.collaboration(f.sessionId)).toMatchObject({
-        stage: 'code_review',
-        status: 'complete',
-      }),
-    )
-    await vi.waitFor(() => expect(native.inputs).toHaveLength(3))
-    const task = await f.settled()
-    expect(
-      native.inputs.map((x) => ({
-        stage: x.promptEnvelope.collaboration?.stage,
-        actor: x.promptEnvelope.collaboration?.actor,
-      })),
-    ).toEqual([
-      { stage: 'code_review', actor: 'claude' },
-      { stage: 'collaborate', actor: 'codex' },
-      { stage: 'code_review', actor: 'claude' },
-    ])
-    const runs = f.db.conversationRepository.read(f.sessionId).runs
-    const fixAuth = f.db.conversationRepository.collaborationTurnAuthorization(runs[1]!.id)!
-    expect(collaborationReadOnly(task, fixAuth)).toBe(false)
-    expect(fixAuth.userAuthority?.purpose).toBe('action')
-    const receipts = f.db.drizzle.select().from(collaborationActionReceipts).all()
-    expect(receipts).toHaveLength(2)
-    expect(receipts[0]).toMatchObject({ action: 'fix', actor: 'codex', boundRunId: runs[1]!.id })
-    expect(receipts[1]).toMatchObject({
-      action: 'review_code',
-      actor: 'claude',
-      boundRunId: runs[2]!.id,
-    })
-    // The initial-role consult is the only input_dispatch evaluation; workflow consults return null.
-    expect(native.decisions.filter((d) => d.handoff.slot === 'input_dispatch')).toHaveLength(1)
-    expect(task.stageRoles).toMatchObject({
-      planAuthor: 'codex',
-      planReviewer: 'claude',
-      codeAuthor: 'codex',
-      codeReviewer: 'claude',
-    })
-    expect(f.db.sessionRepository.find(f.sessionId)!.settings.primaryAgentId).toBe('codex')
-  })
-
-  it.each([null, 'unsupported_role_id'] as const)(
-    'keeps the default map for selection %s and starts the original command once',
-    async (candidate) => {
-      const f = await fixture('codex')
-      enableRelaySettings(f)
-      native.decisionCandidate = candidate
-      native.reviews = [{ verdict: 'accepted' }]
-      expect(
-        (
-          await f.flow.send({
-            ...f.input('/plan Keep the default assignment.'),
-            routeIntent: 'implicit' as const,
-            composerRevision: 0,
-          })
-        ).ok,
-      ).toBe(true)
-      await vi.waitFor(() => expect(native.inputs).toHaveLength(2))
-      const task = await f.settled()
-      // The distinct plan_ready handoff remains eligible after abstention or invalid output.
-      await vi.waitFor(() => expect(native.decisions).toHaveLength(2))
-      expect(new Set(native.decisions.map((input) => input.handoff.id)).size).toBe(2)
-      expect(
-        native.decisions.filter((input) => input.candidates[0]?.id === 'propose_reassign_roles'),
-      ).toHaveLength(1)
-      expect(f.db.conversationRepository.relaySchedulingDecision(f.sessionId)).toBeNull()
-      expect(task.stageRoles).toMatchObject({
-        planAuthor: 'codex',
-        planReviewer: 'claude',
-        codeAuthor: 'claude',
-        codeReviewer: 'codex',
-      })
-      expect(native.inputs[0]!.promptEnvelope.collaboration?.actor).toBe('codex')
-      expect(f.db.conversationRepository.relaySchedulingDecision(f.sessionId)).toBeNull()
-    },
-  )
-
-  it('keeps the default map when the decision fails', async () => {
-    const f = await fixture('codex')
-    enableRelaySettings(f)
-    native.decisionFailure = 'timeout'
-    native.reviews = [{ verdict: 'accepted' }]
-    expect(
-      (
-        await f.flow.send({
-          ...f.input('/plan Keep the default assignment.'),
-          routeIntent: 'implicit' as const,
-          composerRevision: 0,
-        })
-      ).ok,
-    ).toBe(true)
-    await vi.waitFor(() => expect(native.inputs).toHaveLength(2))
-    const task = await f.settled()
-    expect(task.stageRoles).toMatchObject({ planAuthor: 'codex', planReviewer: 'claude' })
-    await vi.waitFor(() => expect(native.decisions).toHaveLength(2))
-    expect(new Set(native.decisions.map((input) => input.handoff.id)).size).toBe(2)
-  })
-
-  it.each(['agent', 'all'] as const)(
-    'skips role consult for explicit %s recipients',
-    async (routeType) => {
-      const f = await fixture('codex')
-      enableRelaySettings(f)
-      native.reviews = [{ verdict: 'accepted' }]
-      const route =
-        routeType === 'agent'
-          ? { type: 'agent' as const, agentId: 'codex' as const }
-          : {
-              type: 'all' as const,
-              firstAgentId: 'codex' as const,
-              secondAgentId: 'claude' as const,
-            }
-      const result = await f.flow.send({
-        ...f.input('/plan Keep the explicit recipient.'),
-        route,
-        routeIntent: 'explicit' as const,
-      })
-      expect(result.ok).toBe(routeType === 'agent')
-      expect(native.decisions).toEqual([])
-    },
-  )
-
-  it('stops before the first Run without creating a task or dispatching native input', async () => {
-    const f = await fixture('codex')
-    enableRelaySettings(f)
-    const hold = Promise.withResolvers<void>()
-    native.decisionHold = hold.promise
-    const input = {
-      ...f.input('/plan Stop before the task exists.'),
-      routeIntent: 'implicit' as const,
-      composerRevision: 0,
-    }
-    const pending = f.flow.send(input)
-    await vi.waitFor(() => expect(native.decisions).toHaveLength(1))
-    expect(native.inputs).toEqual([])
-    expect(f.db.conversationRepository.collaboration(f.sessionId)).toBeUndefined()
-    const stopped = f.flow.stop({ sessionId: f.sessionId })
-    expect(stopped.ok).toBe(true)
-    hold.resolve()
-    const result = await pending
-    expect(result.ok).toBe(false)
-    expect(native.inputs).toEqual([])
-    expect(f.db.conversationRepository.collaboration(f.sessionId)).toBeUndefined()
-    const retry = await f.flow.send(input)
-    expect(retry.ok).toBe(false)
-  })
-})
-
-describe('Initial role staleness and mutation boundaries', () => {
-  it('falls back to the default map when durable config changes after selection', async () => {
-    const f = await fixture('claude'),
-      repo = f.db.conversationRepository
-    enableRelaySettings(f)
-    native.decisionCandidate = 'roles_claude_claude'
-    native.reviews = [{ verdict: 'accepted' }]
-    const readRoles = repo.preparedInitialTaskRoles.bind(repo)
-    vi.spyOn(repo, 'preparedInitialTaskRoles').mockImplementationOnce((...args) => {
-      const value = readRoles(...args)
-      const settings = repo.schedulingSettings()
-      repo.saveSchedulingSettings({ expectedRevision: settings.revision, enabled: false })
-      return value
-    })
-    expect(
-      (
-        await f.flow.send({
-          ...f.input('/plan Keep the exact original scope.'),
-          routeIntent: 'implicit' as const,
-          composerRevision: 0,
-        })
-      ).ok,
-    ).toBe(true)
-    await vi.waitFor(() => expect(native.inputs).toHaveLength(2))
-    const task = await f.settled()
-    // The disabled Relay invalidates the prepared receipt; the default map still runs once.
-    expect(task.stageRoles).toMatchObject({
-      planAuthor: 'claude',
-      planReviewer: 'codex',
-      codeAuthor: 'codex',
-      codeReviewer: 'claude',
-    })
-    expect(native.decisions).toHaveLength(1)
-    expect(native.inputs[0]!.promptEnvelope.collaboration?.actor).toBe('claude')
-  })
-
-  it('refuses a task whose future roles mutated while its first actor stayed the same', async () => {
-    const f = await fixture('codex'),
-      repo = f.db.conversationRepository
-    enableRelaySettings(f)
-    native.decisionCandidate = 'roles_claude_claude'
-    native.reviews = [{ verdict: 'accepted' }]
-    expect(
-      (
-        await f.flow.send({
-          ...f.input('/plan Preserve the map.'),
-          routeIntent: 'implicit' as const,
-          composerRevision: 0,
-        })
-      ).ok,
-    ).toBe(true)
-    await vi.waitFor(() => expect(native.inputs).toHaveLength(2))
-    const task = await f.settled()
-    expect(task.stageRoles).toMatchObject({ planAuthor: 'claude', codeAuthor: 'claude' })
-    // Intercept the real continuation beginRun and inject a mutated plan pair; the code pair
-    // and first actor stay identical, so only the stageRoles guard can refuse it.
-    const begin = repo.beginRun.bind(repo)
-    vi.spyOn(repo, 'beginRun').mockImplementationOnce((input) => {
-      if (!input.collaboration) throw Error('Expected real collaboration continuation.')
-      return begin({
-        ...input,
-        collaboration: {
-          ...input.collaboration,
-          stageRoles: {
-            ...input.collaboration.stageRoles!,
-            planAuthor: 'codex',
-            planReviewer: 'claude',
-          },
-        },
-      })
-    })
-    const before = repo.collaboration(f.sessionId)!
-    const result = await f.flow.actOnCollaboration({
-      sessionId: f.sessionId,
-      taskId: before.id,
-      revision: before.revision,
-      clientMessageId: randomUUID(),
-      action: 'execute',
-    })
-    expect(result).toMatchObject({
-      ok: false,
-      error: {
-        code: 'CONFLICT',
-        message: 'The collaboration changed before this Turn was admitted.',
-      },
-    })
-    expect(native.inputs).toHaveLength(2)
-    expect(repo.collaboration(f.sessionId)!.stageRoles).toEqual(before.stageRoles)
-  })
-})
-
-function actionForCard(
-  card: RelaySchedulingDecision,
-  answer: 'cancel' | 'confirm',
-): RelayDecisionAnswer {
-  return {
-    reference: {
-      sessionId: card.sessionId,
-      decisionId: card.decisionId,
-      revision: card.revision,
-    },
-    clientOperationId: randomUUID(),
-    answer: { kind: answer },
-  }
-}
 
 function pactRepairActions(
   f:
@@ -3307,20 +1669,25 @@ describe('Explicit Plan questions', () => {
 
   it('preserves an Ask background report in Rebuild but excludes its next workflow grant', async () => {
     const f = await backgroundQuestion()
-    const rebuilt = await rebuildNative(f)
+    const rebuilt = await rebuildNative(f, 'claude')
     expect(rebuilt.chunks.map((chunk) => chunk.messageId)).toContain(f.report.id)
     const current = f.repo.collaboration(f.sessionId)!
     expect(
       await f.flow.send({
-        ...f.input('/review Check cancellation ownership.'),
+        ...f.input('/plan Check cancellation ownership.'),
         replaceTask: { taskId: current.id, revision: current.revision },
       }),
     ).toMatchObject({ ok: true })
-    await vi.waitFor(() => expect(f.repo.collaboration(f.sessionId)?.status).toBe('complete'))
-    const review = native.inputs.at(-1)!
-    expect(review.nativeSessionId).toBe(rebuilt.nativeSessionId)
+    await vi.waitFor(() => expect(f.repo.collaboration(f.sessionId)?.id).not.toBe(current.id))
+    await f.settled()
+    const planTurn = native.inputs.find(
+      (entry) =>
+        entry.promptEnvelope.collaboration?.id === f.repo.collaboration(f.sessionId)?.id &&
+        entry.promptEnvelope.collaboration?.stage === 'plan',
+    )!
+    expect(planTurn.nativeSessionId).toBe(rebuilt.nativeSessionId)
     expect(
-      f.repo.readRunSources(review.runId).items.map((source) => source.messageId),
+      f.repo.readRunSources(planTurn.runId).items.map((source) => source.messageId),
     ).not.toContain(f.report.id)
   })
 
@@ -3435,7 +1802,7 @@ describe('Explicit Plan questions', () => {
     const implementation = native.inputs[3]!
     expect(implementation.promptEnvelope.collaboration).toMatchObject({
       stage: 'implement',
-      actor: 'claude',
+      actor: 'codex',
     })
     const sources = f.repo
       .readRunSources(implementation.runId)
@@ -3481,7 +1848,7 @@ describe('Explicit Plan questions', () => {
   })
 
   it('retains the complete Rebuild history without inheriting Ask as business source grants', async () => {
-    const f = await acceptedPlan()
+    const f = await acceptedPlan('claude')
     const answered = await answer(f)
     const ask = f.repo.findRun(answered.runId)!
     const id = randomUUID(),
@@ -3599,11 +1966,7 @@ describe('Explicit Plan questions', () => {
     expect(workflowIds).not.toContain(inheritedIds[0])
     expect(workflowIds).not.toContain(inheritedIds[1])
 
-    for (const [agentId, source] of [
-      ['codex', boundary(ask)],
-      ['claude', boundary(priorReviewer)],
-    ] as const) {
-      const settings = session.settings.agents[agentId]
+    for (const [agentId, source] of [['codex', boundary(ask)]] as const) {
       const evidence = {
         version: 'pact-native-fork-v1' as const,
         sourceNativeSessionId: source.nativeSessionId,
@@ -3612,8 +1975,8 @@ describe('Explicit Plan questions', () => {
         sourcePrefixHash: source.prefixHash,
         candidatePrefixHash: source.prefixHash,
         idMap: [[source.nativeTurnId, source.nativeTurnId] as [string, string]],
-        model: settings.model,
-        effort: settings.effort,
+        model: session.settings.lead.model,
+        effort: session.settings.lead.effort,
         permissionMode: 'ask' as const,
         initializedAt: new Date().toISOString(),
         initializedPrefixHash: 'b'.repeat(64),
@@ -3634,15 +1997,14 @@ describe('Explicit Plan questions', () => {
       )
     }
     f.db.sessionRepository.saveSettings(child.sessionId, {
-      ...session.settings,
-      primaryAgentId: 'claude',
-      secondaryAgentId: 'codex',
+      lead: { agentId: 'codex', model: null, effort: null },
+      roles: [defaultBuiltInAdvisorRole('claude')],
     })
     const drafts = f.repo.readPage({ scope: 'drafts', sessionId: child.sessionId })
     if (drafts.scope !== 'drafts') throw Error('Missing Fork drafts.')
     expect(
       await f.flow.send({
-        ...f.input('/review Check the current cancellation implementation.'),
+        ...f.input('/review @advisor Check the current cancellation implementation.'),
         sessionId: child.sessionId,
         expectedCommentsRevision: drafts.commentsRevision,
       }),
@@ -3782,19 +2144,15 @@ describe('Explicit Plan questions', () => {
   })
 })
 
-describe('Open Mode actions, swap_code_roles, and failure recovery', () => {
-  async function reviewedCode(priorFix = false, command: '/build' | '/review' = '/build') {
+describe('Open Mode actions and failure recovery', () => {
+  async function reviewedCode(priorFix = false) {
     const f = await fixture('codex', true)
     const repo = f.db.conversationRepository
     native.nextReview = { verdict: 'changes_requested' }
-    expect(await f.flow.send(f.input(command + ' Preserve cancellation ownership.'))).toMatchObject(
-      { ok: true },
-    )
+    expect(await f.flow.send(f.input('/review Preserve cancellation ownership.'))).toMatchObject({
+      ok: true,
+    })
     await vi.waitFor(() => expect(native.inputs).toHaveLength(1))
-    if (command === '/build') {
-      await f.settled()
-      await f.act('review_code')
-    }
     await vi.waitFor(() =>
       expect(repo.collaboration(f.sessionId)).toMatchObject({
         stage: 'code_review',
@@ -3815,18 +2173,13 @@ describe('Open Mode actions, swap_code_roles, and failure recovery', () => {
   it('classifies an exhausted workflow allowance by its typed transition reason', async () => {
     const f = await fixture('codex')
     const repo = f.db.conversationRepository
-    const session = f.db.sessionRepository.find(f.sessionId)!
-    f.db.sessionRepository.saveSettings(f.sessionId, {
-      ...session.settings,
-      maxDiscussionRounds: 0,
-    })
     const contracts = await import('@pact/contracts')
     const originalAdvance = contracts.advanceAutomaticCollaboration
     const advance = vi
       .spyOn(contracts, 'advanceAutomaticCollaboration')
       .mockImplementation((task, limits) => {
         try {
-          return originalAdvance(task, limits)
+          return originalAdvance(task, { ...limits, maxDiscussionRounds: 0 })
         } catch (error) {
           if (
             error instanceof contracts.CollaborationTransitionError &&
@@ -3862,68 +2215,8 @@ describe('Open Mode actions, swap_code_roles, and failure recovery', () => {
     }
   })
 
-  it('supersedes an unused reassign_roles card with direct swap_code_roles and uses the swapped implementer', async () => {
-    const f = await fixture('codex')
-    const repo = f.db.conversationRepository
-    enableRelaySettings(f)
-    native.decisionCandidate = 'propose_reassign_roles'
-    native.reviews = [{ verdict: 'accepted' }]
-    expect((await f.flow.send(f.input('/plan Preserve the accepted scope.'))).ok).toBe(true)
-    await vi.waitFor(() =>
-      expect(repo.relaySchedulingDecision(f.sessionId)?.request).toMatchObject({
-        category: 'arrangement_change',
-        operation: { kind: 'reassign_roles' },
-      }),
-    )
-    const oldCard = repo.relaySchedulingDecision(f.sessionId)!
-    const ready = await f.settled()
-    expect(pactRepairActions(f)).toContain('swap_code_roles')
-    expect(
-      await f.flow.actOnCollaboration({
-        sessionId: f.sessionId,
-        taskId: ready.id,
-        revision: ready.revision,
-        clientMessageId: randomUUID(),
-        action: 'swap_code_roles',
-      }),
-    ).toMatchObject({ ok: true })
-    expect(repo.relaySchedulingDecision(f.sessionId)).toBeNull()
-    expect(await f.flow.answerRelayDecision(actionForCard(oldCard, 'confirm'))).toMatchObject({
-      ok: false,
-    })
-    const swapped = repo.collaboration(f.sessionId)!
-    expect(swapped.stageRoles).toMatchObject({
-      planAuthor: 'codex',
-      planReviewer: 'claude',
-      codeAuthor: 'codex',
-      codeReviewer: 'claude',
-      revision: 1,
-    })
-    native.decisionCandidate = null
-    await f.act('execute')
-    expect(native.inputs[2]!.promptEnvelope.collaboration).toMatchObject({
-      stage: 'implement',
-      actor: 'codex',
-    })
-    const started = repo.collaboration(f.sessionId)!
-    expect(
-      await f.flow.actOnCollaboration({
-        sessionId: f.sessionId,
-        taskId: started.id,
-        revision: started.revision,
-        clientMessageId: randomUUID(),
-        action: 'swap_code_roles',
-      }),
-    ).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
-    await f.act('review_code')
-    expect(native.inputs[3]!.promptEnvelope.collaboration).toMatchObject({
-      stage: 'code_review',
-      actor: 'claude',
-    })
-  })
-
   it('records an Open Mode fix as not_sent on stopBeforeDispatch and retries cleanly', async () => {
-    const f = await reviewedCode(false, '/review')
+    const f = await reviewedCode(false)
     native.next = { stopBeforeDispatch: true }
     const task = f.repo.collaboration(f.sessionId)!
     expect(
@@ -3953,7 +2246,7 @@ describe('Open Mode actions, swap_code_roles, and failure recovery', () => {
   })
 
   it('keeps an Open Mode fix unresolved across cold restart on rejectedWithUncertainEffects', async () => {
-    const f = await reviewedCode(false, '/review')
+    const f = await reviewedCode(false)
     native.next = { rejectedWithUncertainEffects: true }
     const task = f.repo.collaboration(f.sessionId)!
     expect(
@@ -3996,7 +2289,7 @@ describe('Open Mode actions, swap_code_roles, and failure recovery', () => {
           action: 'fix',
         }),
       ).toMatchObject({ ok: true })
-      await vi.waitFor(() => expect(native.inputs).toHaveLength(3))
+      await vi.waitFor(() => expect(native.inputs).toHaveLength(2))
       expect(f.flow.stop({ sessionId: f.sessionId })).toMatchObject({ ok: true })
       hold.resolve()
     } finally {
@@ -4006,7 +2299,9 @@ describe('Open Mode actions, swap_code_roles, and failure recovery', () => {
     await vi.waitFor(() => expect(f.repo.collaboration(f.sessionId)?.status).not.toBe('running'))
     await vi.waitFor(() => expect(f.repo.nativeRecoveryBlocksInput(f.sessionId)).toBe(true))
     await rebuildNative({ repo: f.repo, sessionId: f.sessionId }, 'codex', true)
-    await rebuildNative({ repo: f.repo, sessionId: f.sessionId }, 'claude', true)
+    if (f.repo.nativeContext(f.sessionId, 'claude')) {
+      await rebuildNative({ repo: f.repo, sessionId: f.sessionId }, 'claude', true)
+    }
     await vi.waitFor(() => expect(f.repo.nativeRecoveryBlocksInput(f.sessionId)).toBe(false))
     const interrupted = f.repo.collaboration(f.sessionId)!
     expect(interrupted).toMatchObject({ stage: 'collaborate', status: 'failed', openMode: true })
@@ -4019,172 +2314,12 @@ describe('Open Mode actions, swap_code_roles, and failure recovery', () => {
       reviewCycles: 2,
     })
     expect(native.inputs.map((input) => input.promptEnvelope.collaboration?.stage)).toEqual([
-      'implement',
       'code_review',
       'collaborate',
       'collaborate',
       'code_review',
     ])
   })
-})
-
-describe('Future code-role change through the real Conversation owner', () => {
-  it('proposes, confirms and starts implementation with the new code pair', async () => {
-    const f = await fixture('codex')
-    enableRelaySettings(f)
-    native.decisionCandidate = 'propose_reassign_roles'
-    native.reviews = [{ verdict: 'accepted' }]
-    expect((await f.flow.send(f.input('/plan Preserve the accepted scope.'))).ok).toBe(true)
-    const repo = f.db.conversationRepository
-    await vi.waitFor(() =>
-      expect(repo.relaySchedulingDecision(f.sessionId)?.request).toMatchObject({
-        category: 'arrangement_change',
-        operation: { kind: 'reassign_roles' },
-      }),
-    )
-    const before = repo.collaboration(f.sessionId)!
-    const card = repo.relaySchedulingDecision(f.sessionId)!
-    const result = await f.flow.answerRelayDecision({
-      reference: { sessionId: f.sessionId, decisionId: card.decisionId, revision: card.revision },
-      clientOperationId: randomUUID(),
-      answer: { kind: 'confirm' },
-    })
-    expect(result).toMatchObject({
-      ok: true,
-      value: { disposition: 'confirmed', runId: null, rebuildId: null },
-    })
-    expect(native.inputs).toHaveLength(2)
-    const task = repo.collaboration(f.sessionId)!
-    expect(task.stageRoles).toMatchObject({
-      planAuthor: 'codex',
-      planReviewer: 'claude',
-      codeAuthor: 'codex',
-      codeReviewer: 'claude',
-      revision: 1,
-    })
-    expect(task.revision).toBe(before.revision + 1)
-    // Confirmation created no Run and no action receipt.
-    expect(repo.read(f.sessionId).runs).toHaveLength(2)
-    expect(f.db.drizzle.select().from(collaborationActionReceipts).all()).toHaveLength(0)
-    // Explicit Implement plan uses the confirmed map.
-    native.decisionCandidate = null
-    await f.act('execute')
-    await vi.waitFor(() => expect(repo.read(f.sessionId).runs).toHaveLength(3))
-    await f.settled()
-    await f.act('review_code')
-    await vi.waitFor(() => expect(repo.read(f.sessionId).runs).toHaveLength(4))
-    await f.settled()
-    const executed = repo.read(f.sessionId).runs
-    expect(executed.length).toBe(4)
-    expect(native.inputs.map((input) => input.promptEnvelope.collaboration?.actor)).toEqual([
-      'codex',
-      'claude',
-      'codex',
-      'claude',
-    ])
-    const implementRun = repo.read(f.sessionId).runs[2]!
-    expect(implementRun.agentId).toBe('codex')
-    const reviewRun = repo.read(f.sessionId).runs[3]!
-    expect(reviewRun.agentId).toBe('claude')
-  })
-
-  it('cancellation preserves the whole ready task and uses the original code pair', async () => {
-    const f = await fixture('codex')
-    enableRelaySettings(f)
-    native.decisionCandidate = 'propose_reassign_roles'
-    native.reviews = [{ verdict: 'accepted' }]
-    expect((await f.flow.send(f.input('/plan Preserve the accepted scope.'))).ok).toBe(true)
-    const repo = f.db.conversationRepository
-    await vi.waitFor(() => expect(repo.relaySchedulingDecision(f.sessionId)).not.toBeNull())
-    const before = repo.collaboration(f.sessionId)!
-    const card = repo.relaySchedulingDecision(f.sessionId)!
-    const result = await f.flow.answerRelayDecision({
-      reference: { sessionId: f.sessionId, decisionId: card.decisionId, revision: card.revision },
-      clientOperationId: randomUUID(),
-      answer: { kind: 'cancel' },
-    })
-    expect(result).toMatchObject({ ok: true, value: { disposition: 'cancelled', runId: null } })
-    expect(repo.collaboration(f.sessionId)).toEqual(before)
-    native.decisionCandidate = null
-    await f.act('execute')
-    await vi.waitFor(() => expect(repo.read(f.sessionId).runs).toHaveLength(3))
-    await f.settled()
-    await f.act('review_code')
-    await vi.waitFor(() => expect(repo.read(f.sessionId).runs).toHaveLength(4))
-    await f.settled()
-    const runs = repo.read(f.sessionId).runs
-    expect(runs.length).toBe(4)
-    expect(runs[2]!.agentId).toBe('claude')
-    expect(runs[3]!.agentId).toBe('codex')
-  })
-
-  it.each([null, 'invalid_output', 'timeout'] as const)(
-    'a %s role selection leaves the ready task and produces no card',
-    async (failure) => {
-      const f = await fixture('codex')
-      enableRelaySettings(f)
-      if (failure === null) native.decisionCandidate = null
-      else native.decisionFailure = failure === 'timeout' ? 'timeout' : 'invalid_output'
-      native.reviews = [{ verdict: 'accepted' }]
-      expect((await f.flow.send(f.input('/plan Preserve the accepted scope.'))).ok).toBe(true)
-      const repo = f.db.conversationRepository
-      await f.settled()
-      await vi.waitFor(() => expect(native.decisions).toHaveLength(1))
-      expect(native.decisions[0]!.candidates.map((candidate) => candidate.id)).toEqual([
-        'propose_reassign_roles',
-      ])
-      await vi.waitFor(() =>
-        expect(
-          f.db.drizzle.all<{ active: number }>(sql`SELECT active FROM scheduling_evaluations`),
-        ).toEqual([{ active: 0 }]),
-      )
-      expect(repo.relaySchedulingDecision(f.sessionId)).toBeNull()
-      expect(repo.collaboration(f.sessionId)!.status).toBe('ready')
-      expect(repo.read(f.sessionId).runs).toHaveLength(2)
-    },
-  )
-
-  it.each(['stop', 'disable'] as const)(
-    'a held role consultation cannot resurrect a card after %s',
-    async (cancellation) => {
-      const f = await fixture('codex')
-      enableRelaySettings(f)
-      native.decisionCandidate = 'propose_reassign_roles'
-      const hold = Promise.withResolvers<void>()
-      native.decisionHold = hold.promise
-      native.reviews = [{ verdict: 'accepted' }]
-      const sent = await f.flow.send(f.input('/plan Preserve the accepted scope.'))
-      expect(sent.ok).toBe(true)
-      const repo = f.db.conversationRepository
-      await vi.waitFor(() =>
-        expect(
-          native.decisions.some((input) => input.candidates[0]?.id === 'propose_reassign_roles'),
-        ).toBe(true),
-      )
-      const before = repo.collaboration(f.sessionId)!
-      const runsBefore = repo.read(f.sessionId).runs.length
-      const cancelled =
-        cancellation === 'stop'
-          ? f.flow.stop({ sessionId: f.sessionId })
-          : await f.flow.saveSchedulingSettings({
-              expectedRevision: repo.schedulingSettings().revision,
-              enabled: false,
-            })
-      expect(cancelled).toMatchObject({ ok: true })
-      hold.resolve()
-      await vi.waitFor(() => expect(repo.relaySchedulingDecision(f.sessionId)).toBeNull())
-      await vi.waitFor(() =>
-        expect(
-          f.db.drizzle
-            .all<{ active: number }>(sql`SELECT active FROM scheduling_evaluations`)
-            .every((row) => row.active === 0),
-        ).toBe(true),
-      )
-      expect(repo.relaySchedulingDecision(f.sessionId)).toBeNull()
-      expect(repo.collaboration(f.sessionId)!.stageRoles).toEqual(before.stageRoles)
-      expect(repo.read(f.sessionId).runs).toHaveLength(runsBefore)
-    },
-  )
 })
 
 describe('confirmed task replacement', () => {
@@ -4192,12 +2327,10 @@ describe('confirmed task replacement', () => {
     const f = await fixture('codex', true)
     const repo = f.db.conversationRepository
     native.nextReview = { verdict: 'changes_requested' }
-    expect(await f.flow.send(f.input('/build Preserve cancellation ownership.'))).toMatchObject({
+    expect(await f.flow.send(f.input('/review Preserve cancellation ownership.'))).toMatchObject({
       ok: true,
     })
     await vi.waitFor(() => expect(native.inputs).toHaveLength(1))
-    await f.settled()
-    await f.act('review_code')
     await vi.waitFor(() =>
       expect(repo.collaboration(f.sessionId)).toMatchObject({
         stage: 'code_review',
@@ -4243,7 +2376,7 @@ describe('confirmed task replacement', () => {
     })
     const before = await f.settled()
     expect(before.status).not.toBe('complete')
-    const next = f.input('/build Implement the replacement scope.')
+    const next = f.input('/review Review the replacement scope.')
     expect(await f.flow.send(next)).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
     expect(repo.collaboration(f.sessionId)?.id).toBe(before.id)
     const confirmed = { ...next, replaceTask: { taskId: before.id, revision: before.revision } }
@@ -4264,12 +2397,12 @@ describe('confirmed task replacement', () => {
     const hold = Promise.withResolvers<void>()
     native.hold = hold.promise
     try {
-      expect(await f.flow.send(f.input('/build Implement the original scope.'))).toMatchObject({
+      expect(await f.flow.send(f.input('/plan Plan the original scope.'))).toMatchObject({
         ok: true,
       })
       await vi.waitFor(() => expect(native.inputs).toHaveLength(1))
       const before = repo.collaboration(f.sessionId)!
-      const next = f.input('/plan Plan the replacement scope.')
+      const next = f.input('/review Review the replacement scope.')
       const confirmed = {
         ...next,
         replaceTask: { taskId: before.id, revision: before.revision },
@@ -4323,7 +2456,7 @@ describe('confirmed task replacement', () => {
     native.hold = hold.promise
     native.nextReview = { verdict: 'changes_requested' }
     try {
-      expect(await f.flow.send(f.input('/build Implement the original scope.'))).toMatchObject({
+      expect(await f.flow.send(f.input('/review Review the original scope.'))).toMatchObject({
         ok: true,
       })
       await vi.waitFor(() => expect(native.inputs).toHaveLength(1))
@@ -4339,7 +2472,7 @@ describe('confirmed task replacement', () => {
       expect(queued.input).toMatchObject({
         id: next.clientMessageId,
         workflowCommand: true,
-        replacesTask: { kind: 'build' },
+        replacesTask: { kind: 'review' },
       })
       // A queued command owns no input state on the task it would replace.
       const held = repo.collaboration(f.sessionId)!
@@ -4365,19 +2498,6 @@ describe('confirmed task replacement', () => {
       expect(queue.returnedInput).toBeNull()
       native.hold = undefined
       hold.resolve()
-      // The original Open Mode implementation settles to waiting without auto-reviewing.
-      await vi.waitFor(() =>
-        expect(repo.collaboration(f.sessionId)).toMatchObject({
-          stage: 'implement',
-          status: 'waiting',
-          openMode: true,
-          unreviewedCodeActor: 'claude',
-        }),
-      )
-      await f.settled()
-      await f.act('review_code')
-      await vi.waitFor(() => expect(native.inputs).toHaveLength(2))
-      expect(repo.findRun(native.inputs[1]!.runId)?.collaboration?.taskId).toBe(before.id)
       await vi.waitFor(() =>
         expect(repo.collaboration(f.sessionId)).toMatchObject({
           stage: 'code_review',
@@ -4406,7 +2526,7 @@ describe('confirmed task replacement', () => {
       })
       await vi.waitFor(() => expect(native.inputs).toHaveLength(1))
       const before = repo.collaboration(f.sessionId)!
-      const next = f.input('/build Implement the replacement scope.')
+      const next = f.input('/review Review the replacement scope.')
       expect(
         await f.flow.send({
           ...next,
@@ -4470,12 +2590,12 @@ describe('confirmed task replacement', () => {
     const hold = Promise.withResolvers<void>()
     native.hold = hold.promise
     try {
-      expect(await f.flow.send(f.input('/build Implement the original scope.'))).toMatchObject({
+      expect(await f.flow.send(f.input('/plan Plan the original scope.'))).toMatchObject({
         ok: true,
       })
       await vi.waitFor(() => expect(native.inputs).toHaveLength(1))
       const before = repo.collaboration(f.sessionId)!
-      const next = f.input('/build Implement the replacement scope.')
+      const next = f.input('/review Review the replacement scope.')
       expect(
         await f.flow.send({
           ...next,
@@ -4486,13 +2606,12 @@ describe('confirmed task replacement', () => {
       hold.resolve()
       await vi.waitFor(() => expect(repo.collaboration(f.sessionId)?.id).not.toBe(before.id))
       const replaced = await f.settled()
-      expect(replaced.kind).toBe('build')
+      expect(replaced.kind).toBe('review')
       const old = repo.collaboration(f.sessionId, before.runId)!
       expect(old.id).toBe(before.id)
       expect(old.ending).toMatchObject({
         reason: 'replaced',
         replacementMessageId: next.clientMessageId,
-        unreviewedChanges: true,
       })
       expect(native.inputs).toHaveLength(2)
       expect(repo.findRun(native.inputs[1]!.runId)?.collaboration?.taskId).toBe(replaced.id)
@@ -4530,7 +2649,7 @@ describe('confirmed task replacement', () => {
     const hold = Promise.withResolvers<void>()
     native.hold = hold.promise
     try {
-      expect(await f.flow.send(f.input('/build Implement the original scope.'))).toMatchObject({
+      expect(await f.flow.send(f.input('/review Review the original scope.'))).toMatchObject({
         ok: true,
       })
       await vi.waitFor(() => expect(native.inputs).toHaveLength(1))
@@ -4583,7 +2702,7 @@ describe('confirmed task replacement', () => {
     const hold = Promise.withResolvers<void>()
     native.hold = hold.promise
     try {
-      expect(await f.flow.send(f.input('/build Implement the original scope.'))).toMatchObject({
+      expect(await f.flow.send(f.input('/review Review the original scope.'))).toMatchObject({
         ok: true,
       })
       await vi.waitFor(() => expect(native.inputs).toHaveLength(1))
@@ -4651,16 +2770,8 @@ it('waits for terminal workspace finalization before serving collaboration repor
   db.sessionRepository.create(
     { id: sessionId, projectId, title: 'Collaboration Settling', createdAt },
     {
-      primaryAgentId: 'codex',
-      secondaryAgentId: 'claude',
-      agents: {
-        codex: { model: null, effort: null },
-        claude: { model: null, effort: null },
-        agy: { model: null, effort: null },
-      },
-      maxDiscussionRounds: 6,
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: 'codex', model: null, effort: null },
+      roles: [defaultBuiltInAdvisorRole('claude')],
     },
   )
   native.recordCodeChange = (runInput) => {
@@ -4834,16 +2945,8 @@ it('drains post-result native observations and async workspace finalizations for
     createdAt,
   })
   const baseSettings = {
-    primaryAgentId: 'codex' as const,
-    secondaryAgentId: 'claude' as const,
-    agents: {
-      codex: { model: null, effort: null },
-      claude: { model: null, effort: null },
-      agy: { model: null, effort: null },
-    },
-    maxDiscussionRounds: 6,
-    maxReviewCycles: 3,
-    maxRepairAttempts: 3,
+    lead: { agentId: 'codex' as const, model: null, effort: null },
+    roles: [defaultBuiltInAdvisorRole('claude' as const)],
   }
   db.sessionRepository.create(
     { id: sessionId, projectId, title: 'Main Checkout Session', createdAt },
@@ -5055,7 +3158,7 @@ it('drains post-result native observations and async workspace finalizations for
         await flow.send({
           sessionId: sideChatId,
           clientMessageId: randomUUID(),
-          content: '@claude Edit src/shared.ts from side chat.',
+          content: '@advisor Edit src/shared.ts from side chat.',
           commentIds: [],
           expectedCommentsRevision: sideDrafts.commentsRevision,
         })
@@ -5129,7 +3232,7 @@ it('drains post-result native observations and async workspace finalizations for
         await flow.send({
           sessionId: isolatedSessionId,
           clientMessageId: randomUUID(),
-          content: '@claude Edit inside isolated worktree.',
+          content: '@advisor Edit inside isolated worktree.',
           commentIds: [],
           expectedCommentsRevision: isoDrafts.commentsRevision,
         })
@@ -5145,7 +3248,7 @@ it('drains post-result native observations and async workspace finalizations for
         await flow.send({
           sessionId: sideChatId,
           clientMessageId: randomUUID(),
-          content: '@claude Run detached background command.',
+          content: '@advisor Run detached background command.',
           commentIds: [],
           expectedCommentsRevision: sideDrafts2.commentsRevision,
         })
@@ -5170,20 +3273,23 @@ it('drains post-result native observations and async workspace finalizations for
     bgDrain.resolve()
     await vi.waitFor(() => expect(native.deferredRuns.size).toBe(0))
 
-    // 3. `@all` two-leg run on a same-checkout session: Leg 1 edits src/leg1.ts and completes
-    //    while Leg 2 stays actively `running` -> concurrent `load('collaboration-findings')`
-    //    must NOT block on Leg 2, yet must already include Leg 1's settled change to src/leg1.ts.
+    // 3. Queued follow-up run on a same-checkout session: Run 1 edits src/leg1.ts and completes
+    //    while queued Run 2 starts and stays actively `running` -> concurrent `load('collaboration-findings')`
+    //    must NOT block on Run 2, yet must already include Run 1's settled change to src/leg1.ts.
     native.deferEffectsForRun = undefined
     const siblingMainSessionId = randomUUID()
     db.sessionRepository.create(
       { id: siblingMainSessionId, projectId, title: 'Sibling Main Checkout Session', createdAt },
       baseSettings,
     )
+    const leg1Running = Promise.withResolvers<void>()
+    const leg1HoldGate = Promise.withResolvers<void>()
     const leg1FinishEntered = Promise.withResolvers<void>()
     const leg1FinishGate = Promise.withResolvers<void>()
     const leg2Started = Promise.withResolvers<void>()
     const leg2Gate = Promise.withResolvers<void>()
     drainReleases.push(
+      () => leg1HoldGate.resolve(),
       () => leg1FinishGate.resolve(),
       () => leg2Gate.resolve(),
     )
@@ -5199,7 +3305,8 @@ it('drains post-result native observations and async workspace finalizations for
           onFinish: () =>
             recordEditedFile(runInput.runId, siblingMainSessionId, directory, 'src/leg1.ts'),
         })
-        return undefined
+        leg1Running.resolve()
+        return leg1HoldGate.promise
       }
       leg2RunId = runInput.runId
       leg2Started.resolve()
@@ -5215,12 +3322,30 @@ it('drains post-result native observations and async workspace finalizations for
         await flow.send({
           sessionId: siblingMainSessionId,
           clientMessageId: randomUUID(),
-          content: '@all Update src/leg1.ts and follow up.',
+          content: 'Update src/leg1.ts first.',
           commentIds: [],
           expectedCommentsRevision: allDrafts.commentsRevision,
         })
       ).ok,
     ).toBe(true)
+    await leg1Running.promise
+    const queuedDrafts = db.conversationRepository.readPage({
+      scope: 'drafts',
+      sessionId: siblingMainSessionId,
+    })
+    if (queuedDrafts.scope !== 'drafts') throw Error('Missing sibling queued draft page')
+    expect(
+      (
+        await flow.send({
+          sessionId: siblingMainSessionId,
+          clientMessageId: randomUUID(),
+          content: '@advisor Follow up while findings load.',
+          commentIds: [],
+          expectedCommentsRevision: queuedDrafts.commentsRevision,
+        })
+      ).ok,
+    ).toBe(true)
+    leg1HoldGate.resolve()
 
     // Wait until Leg 1 is in finalizeWorkspaceChanges -> load waits ONLY for Leg 1, NOT Leg 2.
     await leg1FinishEntered.promise
@@ -5315,9 +3440,7 @@ it('executes targeted repair through actOnCollaboration without injecting review
   expect(fixResult.ok).toBe(true)
   await f.settled()
   const failedInput = native.inputs.at(-1)!
-  expect(failedInput.promptEnvelope.message.content).toBe(
-    '@claude Fix 1 selected review finding (f1).',
-  )
+  expect(failedInput.promptEnvelope.message.content).toBe('Fix 1 selected review finding (f1).')
   expect(failedInput.promptEnvelope.message.content).not.toContain(injectedTitle)
   expect(failedInput.promptEnvelope.collaborationAuthorization?.selectedFindingIds).toEqual(['f1'])
   const originalTargetedRef =
@@ -5359,9 +3482,7 @@ it('executes targeted repair through actOnCollaboration without injecting review
   ).toBe(true)
   await f.settled()
   const retryInput1 = native.inputs.at(-1)!
-  expect(retryInput1.promptEnvelope.message.content).toBe(
-    '@claude Fix 1 selected review finding (f1).',
-  )
+  expect(retryInput1.promptEnvelope.message.content).toBe('Fix 1 selected review finding (f1).')
   expect(retryInput1.promptEnvelope.collaborationAuthorization?.selectedFindingIds).toEqual(['f1'])
   expect(retryInput1.promptEnvelope.collaborationAuthorization?.targetedRepairRef).toEqual(
     originalTargetedRef,
@@ -5383,9 +3504,7 @@ it('executes targeted repair through actOnCollaboration without injecting review
   await f.settled()
   native.holdPerRun = undefined
   const retryInput2 = native.inputs.at(-1)!
-  expect(retryInput2.promptEnvelope.message.content).toBe(
-    '@claude Fix 1 selected review finding (f1).',
-  )
+  expect(retryInput2.promptEnvelope.message.content).toBe('Fix 1 selected review finding (f1).')
   expect(retryInput2.promptEnvelope.collaborationAuthorization?.selectedFindingIds).toEqual(['f1'])
   expect(retryInput2.promptEnvelope.collaborationAuthorization?.targetedRepairRef).toEqual(
     originalTargetedRef,
@@ -5612,7 +3731,7 @@ it('executes targeted repair through actOnCollaboration without injecting review
   await fPlan.settled()
   const openPlanFixInput = native.inputs.at(-1)!
   expect(openPlanFixInput.promptEnvelope.message.content).toBe(
-    `@${openPlanFixInput.promptEnvelope.collaboration!.actor} Update Plan v${openReviewedPlan.planVersion} for 1 selected review finding (f1).`,
+    `Update Plan v${openReviewedPlan.planVersion} for 1 selected review finding (f1).`,
   )
   expect(openPlanFixInput.promptEnvelope.message.content).not.toContain('Missing rollback step')
   expect(openPlanFixInput.promptEnvelope.collaborationAuthorization?.selectedFindingIds).toEqual([
@@ -5756,9 +3875,7 @@ it('preserves targeted Fix selection and exact targetedRepairRef across consecut
   native.noCodeChanges = false
 
   const retryInput = native.inputs.at(-1)!
-  expect(retryInput.promptEnvelope.message.content).toBe(
-    '@claude Fix 1 selected review finding (f1).',
-  )
+  expect(retryInput.promptEnvelope.message.content).toBe('Fix 1 selected review finding (f1).')
   const retryBatch = f.db.conversationRepository.inputBatchForRun(retryInput.runId)!
   const retryBatchPage = f.db.conversationRepository.readFrozenInputBatch(
     retryInput.runId,
@@ -5774,7 +3891,7 @@ it('preserves targeted Fix selection and exact targetedRepairRef across consecut
     }),
   ).toMatchObject({
     scope: 'collaboration-text',
-    text: '@claude Fix 1 selected review finding (f1).',
+    text: 'Fix 1 selected review finding (f1).',
   })
   expect(retryInput.promptEnvelope.collaborationAuthorization?.selectedFindingIds).toEqual(['f1'])
   expect(retryInput.promptEnvelope.collaborationAuthorization?.targetedRepairRef).toEqual(
@@ -5978,93 +4095,6 @@ it('preserves targeted Fix selection and exact targetedRepairRef across consecut
   expect(cRetryInput.promptEnvelope.collaborationAuthorization?.targetedRepairRef).toBeUndefined()
 })
 
-it('preserves an awaiting optional Relay suggestion when an unavailable Fix is rejected at Phase 1 plan_review_limit, while still letting a valid Execute supersede it', async () => {
-  const f = await fixture('codex')
-  const session = f.db.sessionRepository.find(f.sessionId)!
-  f.db.sessionRepository.saveSettings(f.sessionId, {
-    ...session.settings,
-    maxDiscussionRounds: 1,
-  })
-  enableRelay(f, 1)
-  native.reviews = [
-    {
-      verdict: 'changes_requested',
-      findings: [
-        {
-          id: 'f1',
-          severity: 'high',
-          blocking: true,
-          title: 'Missing timeout',
-          body: 'Add timeout.',
-        },
-        {
-          id: 'f2',
-          severity: 'low',
-          blocking: false,
-          title: 'Naming nit',
-          body: 'Rename helper.',
-        },
-      ],
-    },
-  ]
-  native.decisionCandidate = 'propose_extend_plan_review'
-  expect((await f.flow.send(f.input('/plan Build resilient worker.'))).ok).toBe(true)
-  await vi.waitFor(() => expect(native.inputs).toHaveLength(3))
-  await vi.waitFor(() =>
-    expect(f.db.conversationRepository.relaySchedulingDecision(f.sessionId)).not.toBeNull(),
-  )
-  const paused = await f.settled()
-  expect(paused).toMatchObject({ pauseReason: 'limit', discussionRounds: 1 })
-
-  const readRelayRow = () =>
-    f.db.drizzle.get<{ id: string; revision: number; state: string; active: number }>(
-      sql`SELECT id, revision, state, active FROM relay_decisions WHERE session_id = ${f.sessionId}`,
-    )
-  const beforeDecision = readRelayRow()
-  expect(beforeDecision).toMatchObject({ state: 'awaiting_answer', active: 1 })
-  const receiptsBefore = f.db.drizzle
-    .select()
-    .from(collaborationActionReceipts)
-    .where(eq(collaborationActionReceipts.sessionId, f.sessionId))
-    .all().length
-
-  // Submitting an unavailable targeted Fix must fail without discarding the awaiting Relay decision or adding receipts.
-  const rejected = await f.flow.actOnCollaboration({
-    sessionId: f.sessionId,
-    taskId: paused.id,
-    revision: paused.revision,
-    action: 'fix',
-    clientMessageId: randomUUID(),
-    selectedFindingIds: ['f1'],
-  })
-  expect(rejected.ok).toBe(false)
-  expect(readRelayRow()).toEqual(beforeDecision)
-  expect(
-    f.db.drizzle
-      .select()
-      .from(collaborationActionReceipts)
-      .where(eq(collaborationActionReceipts.sessionId, f.sessionId))
-      .all().length,
-  ).toBe(receiptsBefore)
-
-  // A lawful manual Execute still atomically supersedes the optional awaiting Relay suggestion.
-  const executed = await f.flow.actOnCollaboration({
-    sessionId: f.sessionId,
-    taskId: paused.id,
-    revision: paused.revision,
-    action: 'execute',
-    clientMessageId: randomUUID(),
-  })
-  expect(executed.ok).toBe(true)
-  await f.settled()
-  expect(readRelayRow()).toMatchObject({
-    id: beforeDecision.id,
-    state: 'invalid',
-    active: 0,
-    revision: beforeDecision.revision + 1,
-  })
-})
-
 it('executes unified Fix with note + frozen draft comments, rejects stale commentsRevision without side effects, and keeps Open Mode plan_review fixable across pure Q&A', async () => {
   // 1. Open Mode code_review: unified Fix with note + frozen draft comments + stale commentsRevision CONFLICT guard.
   const f = await fixture('codex')
@@ -6149,7 +4179,7 @@ it('executes unified Fix with note + frozen draft comments, rejects stale commen
       await f.flow.send({
         sessionId: f.sessionId,
         clientMessageId: randomUUID(),
-        content: '@claude Why is f1 critical?',
+        content: '@advisor Why is f1 critical?',
         commentIds: [],
         expectedCommentsRevision: draftsWithComment.commentsRevision,
         freezeDrafts: false,
@@ -6353,7 +4383,7 @@ it('executes unified Fix with note + frozen draft comments, rejects stale commen
       await fPlan.flow.send({
         sessionId: fPlan.sessionId,
         clientMessageId: randomUUID(),
-        content: '@claude Can rollback be automated?',
+        content: '@advisor Can rollback be automated?',
         commentIds: [],
         expectedCommentsRevision: planDrafts1.commentsRevision,
         freezeDrafts: false,

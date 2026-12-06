@@ -13,6 +13,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentAdapter } from '@pact/agent-runtime'
 import type { DefaultSessionSettings } from '@pact/contracts'
 
+import { defaultBuiltInAdvisorRole } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 
 import type { ProjectFileReader } from '../project-file/project-file-reader'
@@ -25,20 +26,11 @@ import {
 import { AgyAcpConnectionPool } from './agy-acp/connection-pool'
 import { ConversationAdmissionGate } from './conversation-admission-gate'
 import { ConversationRuntimeCore } from './conversation-runtime-core'
-import { CollaborationAndHandoffCoordinator } from './coordinators/collaboration-and-handoff-coordinator'
 
 const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle')
 const settings: DefaultSessionSettings = {
-  primaryAgentId: 'codex',
-  secondaryAgentId: 'claude',
-  agents: {
-    claude: { model: null, effort: null },
-    codex: { model: null, effort: null },
-    agy: { model: null, effort: null },
-  },
-  maxDiscussionRounds: 6,
-  maxReviewCycles: 3,
-  maxRepairAttempts: 3,
+  lead: { agentId: 'codex', model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude')],
 }
 
 const cleanups: Array<() => Promise<void>> = []
@@ -149,7 +141,6 @@ describe('Phase 0 admission checkout isolation and pool/adapter cwd retirement',
       db.projectCatalogRepository,
       {} as RuntimePreparation,
       {} as ProjectFileReader,
-      undefined,
       undefined,
       undefined,
       undefined,
@@ -431,7 +422,6 @@ describe('Phase 0 admission checkout isolation and pool/adapter cwd retirement',
       undefined,
       undefined,
       undefined,
-      undefined,
       resolveSessionWorkspaceRoot,
     )
     core.gate = new ConversationAdmissionGate(core)
@@ -518,141 +508,5 @@ describe('Phase 0 admission checkout isolation and pool/adapter cwd retirement',
     expect(core.adapters.has(`${sWtBusyId}:codex`)).toBe(false)
     expect(core.adapters.has(`${sMainId}:claude`)).toBe(true)
     expect(pool.poolSnapshot().map((entry) => entry.canonicalCwd)).toEqual([mainDir])
-  })
-
-  it('CollaborationAndHandoffCoordinator.consultInitialTaskRoles invalidates preparedSelectionCurrent when session effectiveCwd changes across await', async () => {
-    const base = await realpath(await mkdtemp(join(tmpdir(), 'pact-collab-cwd-')))
-    const mainDir = join(base, 'main')
-    const wtDir = join(base, 'wt-switched')
-    await mkdir(mainDir, { recursive: true })
-    await mkdir(wtDir, { recursive: true })
-
-    const db = await PactDatabase.open({ filePath: ':memory:', migrationsFolder })
-    cleanups.push(async () => {
-      db.close()
-      await rm(base, { recursive: true, force: true })
-    })
-
-    const projectId = randomUUID()
-    const sessionId = randomUUID()
-    const createdAt = new Date().toISOString()
-    db.projectCatalogRepository.add({
-      id: projectId,
-      name: 'Collab Repo',
-      directoryPath: mainDir,
-      kind: 'git',
-      createdAt,
-    })
-    db.sessionRepository.create({ id: sessionId, projectId, title: 'Collab', createdAt }, settings)
-    const session = db.sessionRepository.find(sessionId)!
-
-    let activeCwd = mainDir
-    const resolveSessionWorkspaceRoot: SessionWorkspaceRootResolver = (_s, project) => ({
-      projectId: project.id,
-      projectRoot: project.directoryPath,
-      effectiveCwd: activeCwd,
-      worktreeId: activeCwd === wtDir ? 'wt-switched' : null,
-      worktreeBranch: activeCwd === wtDir ? 'feat/switched' : null,
-      isIsolatedWorktree: activeCwd === wtDir,
-    })
-
-    const core = new ConversationRuntimeCore(
-      db.conversationRepository,
-      db.sessionRepository,
-      db.projectCatalogRepository,
-      { catalogIdentity: (dir: string) => `catalog:${dir}` } as unknown as RuntimePreparation,
-      {} as ProjectFileReader,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      resolveSessionWorkspaceRoot,
-    )
-    core.scheduling = {
-      decisionRuntimeAdmission: () => 'may_attempt',
-      evaluateDecision: vi.fn<
-        (req: { prepare: (ctx: object) => Promise<object> }) => Promise<{
-          kind: 'selection'
-          selection: { candidateId: null }
-          evaluationReceipt: { evaluationId: string; model: string; decidedAt: string }
-        }>
-      >(async (req) => {
-        await req.prepare({
-          deadlineAt: Date.now() + 10_000,
-          signal: new AbortController().signal,
-        })
-        return {
-          kind: 'selection' as const,
-          selection: { candidateId: null },
-          evaluationReceipt: {
-            evaluationId: randomUUID(),
-            model: 'test-model',
-            decidedAt: new Date().toISOString(),
-          },
-        }
-      }),
-    } as unknown as ConversationRuntimeCore['scheduling']
-    const conversationsStub = {
-      schedulingSettings: () => ({ enabled: true, credential: { configured: true } }),
-      initialTaskRoleOpportunity: () => ({
-        candidates: [{ id: 'codex_plan_claude_review' }],
-      }),
-      prepareInputDispatch: () => ({
-        batchId: randomUUID(),
-        metadata: {
-          taskRoles: {
-            candidates: [
-              {
-                id: 'codex_plan_claude_review',
-                roles: {
-                  planAuthor: 'codex',
-                  planReviewer: 'claude',
-                  codeAuthor: 'codex',
-                  codeReviewer: 'claude',
-                },
-              },
-            ],
-          },
-        },
-      }),
-      metadataPatch: () => ({ sessionId }),
-      readPreparedInputDecisionSources: async () => ({
-        input: {},
-        inputSha256: 'a'.repeat(64),
-        sourceFingerprint: 'b'.repeat(64),
-      }),
-    }
-    Reflect.set(core, 'conversations', conversationsStub)
-    vi.spyOn(core, 'publish').mockImplementation(() => undefined)
-
-    const coordinator = new CollaborationAndHandoffCoordinator(core)
-    const options: {
-      preparedSelectionCurrent?: () => boolean
-      preparedInput?: unknown
-    } = {}
-    await coordinator.consultInitialTaskRoles(
-      {
-        sessionId,
-        clientMessageId: randomUUID(),
-        content: '/plan design worktree flow',
-        expectedCommentsRevision: 0,
-        commentIds: [],
-      },
-      {
-        session,
-        projectDirectory: mainDir,
-        executablePaths: { claude: '/bin/claude', codex: '/bin/codex', agy: '' },
-      },
-      new AbortController(),
-      options as unknown as Parameters<
-        CollaborationAndHandoffCoordinator['consultInitialTaskRoles']
-      >[3],
-    )
-
-    expect(options.preparedSelectionCurrent?.()).toBe(true)
-    // Switching the session's effectiveCwd MUST invalidate the closure immediately!
-    activeCwd = wtDir
-    expect(options.preparedSelectionCurrent?.()).toBe(false)
   })
 })

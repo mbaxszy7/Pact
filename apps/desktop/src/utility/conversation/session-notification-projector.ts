@@ -16,7 +16,6 @@ interface SessionNotificationState {
   collaborationCompletedId: string | undefined
   collaborationCompletedRunId: string | undefined
   needsId: string | undefined
-  relayId: string | undefined
   lastSeenAt: number
 }
 
@@ -88,11 +87,6 @@ function notificationTitle(patch: ConversationPatch): string {
   return patch.session.title.slice(0, 120) || 'Session'
 }
 
-function relayNotificationId(patch: ConversationPatch): string | undefined {
-  const relay = patch.relaySchedulingDecision
-  return relay ? `relay:${patch.sessionId}:${relay.decisionId}:${relay.revision}` : undefined
-}
-
 function collaborationNeedsId(
   notification: NonNullable<ConversationPatch['collaborationNotification']>,
 ): string {
@@ -150,7 +144,6 @@ export class SessionNotificationProjector {
       const pendingInteractionIds = new Set(
         (patch.pendingNativeInteractions ?? []).map((interaction) => interaction.request.id),
       )
-      const relayId = relayNotificationId(patch)
       const collaboration = patch.collaborationNotification
       const collaborationNeeds = collaboration?.state === 'needs_user'
       const collaborationFailure = collaboration?.state === 'failure'
@@ -161,7 +154,7 @@ export class SessionNotificationProjector {
         patch.session.activity.state === 'waiting_for_user'
       const needsId =
         sessionNeedsPrompt &&
-        !relayId &&
+        pendingInteractionIds.size === 0 &&
         !collaborationNeeds &&
         !collaborationFailure &&
         !collaborationContinues
@@ -169,7 +162,7 @@ export class SessionNotificationProjector {
           : undefined
       const userStoppedRun = patch.runs.findLast((run) => run.failureKind === 'user_stopped')
       const events: SessionNotificationEvent[] = []
-      // On first observation of a Session, only live native/Relay prompts raise immediately;
+      // On first observation of a Session, only live native prompts raise immediately;
       // historical settled failure, completion and plan-ready states are recorded as baseline.
       for (const interaction of patch.pendingNativeInteractions ?? []) {
         events.push({
@@ -183,7 +176,6 @@ export class SessionNotificationProjector {
           createdAt: new Date().toISOString(),
         })
       }
-      if (relayId) events.push(raise(patch, relayId, 'needs_input', patch.session.activity.agentId))
       const collaborationNeedsEventId =
         collaboration?.state === 'needs_user' ? collaborationNeedsId(collaboration) : undefined
       const collaborationFailureEventId =
@@ -212,7 +204,6 @@ export class SessionNotificationProjector {
         collaborationCompletedRunId:
           collaboration?.state === 'complete' ? collaboration.runId : undefined,
         needsId,
-        relayId,
         lastSeenAt: Date.now(),
       })
       this.enforceBudget()
@@ -303,19 +294,8 @@ export class SessionNotificationProjector {
     const run = latestRun(patch)
     const sessionNeedsPrompt = NEEDS_STATUSES.has(status) || activity === 'waiting_for_user'
     let emittedNeeds = false
-    const relayId = relayNotificationId(patch)
-    let relayRaised = false
-    if (relayId !== previous.relayId) {
-      if (previous.relayId)
-        events.push({ kind: 'revoke', id: previous.relayId, sessionId: patch.sessionId })
-      if (relayId) {
-        events.push(raise(patch, relayId, 'needs_input', patch.session.activity.agentId))
-        relayRaised = true
-      }
-      previous.relayId = relayId
-    }
 
-    if (collaborationNeeds) {
+    if (collaborationNeeds || nextPending.size > 0) {
       if (previous.needsId) {
         events.push({ kind: 'revoke', id: previous.needsId, sessionId: patch.sessionId })
         previous.needsId = undefined
@@ -328,7 +308,6 @@ export class SessionNotificationProjector {
       }
     } else if (
       sessionNeedsPrompt &&
-      !relayRaised &&
       (previous.status !== status || previous.activity !== activity)
     ) {
       const id = `needs:${patch.sessionId}:${patch.session.updatedAt}`
@@ -350,8 +329,7 @@ export class SessionNotificationProjector {
     } else if (patch.latestRunId && patch.latestRunId !== previous.userStoppedRunId) {
       previous.userStoppedRunId = undefined
     }
-    const awaitingUser =
-      sessionNeedsPrompt || nextPending.size > 0 || Boolean(relayId) || collaborationNeeds
+    const awaitingUser = sessionNeedsPrompt || nextPending.size > 0 || collaborationNeeds
     const routedPending = hasRoutedContinuation(patch)
     const userStopped =
       Boolean(stoppedRunInPatch) ||
@@ -429,7 +407,6 @@ export class SessionNotificationProjector {
     if (
       !emittedCompleted &&
       !emittedNeeds &&
-      !relayRaised &&
       canEmitCompletion &&
       patch.runs.length === 0 &&
       (!collaborationComplete ||

@@ -5,6 +5,7 @@ import {
   type ProviderUsageSnapshot,
   type SessionNotificationEvent,
   utilityRequestSchema,
+  defaultBuiltInSessionAdvisorRole,
 } from '@pact/contracts'
 
 const harness = vi.hoisted(() => {
@@ -235,16 +236,8 @@ describe('ElectronUtilityProcessClient Module 1 & 2 transport', () => {
       projectId: randomUUID(),
       sessionId: randomUUID(),
       settings: {
-        primaryAgentId: 'codex',
-        secondaryAgentId: 'claude',
-        agents: {
-          codex: { model: null, effort: null },
-          claude: { model: null, effort: null },
-          agy: { model: null, effort: null },
-        },
-        maxDiscussionRounds: 6,
-        maxReviewCycles: 3,
-        maxRepairAttempts: 3,
+        lead: { agentId: 'codex', model: null, effort: null },
+        roles: [defaultBuiltInSessionAdvisorRole('claude')],
       },
     })
     client.dispose()
@@ -483,16 +476,8 @@ describe('ElectronUtilityProcessClient Module 1 & 2 transport', () => {
       projectId: randomUUID(),
       sessionId: randomUUID(),
       settings: {
-        primaryAgentId: 'codex',
-        secondaryAgentId: 'claude',
-        agents: {
-          codex: { model: null, effort: null },
-          claude: { model: null, effort: null },
-          agy: { model: null, effort: null },
-        },
-        maxDiscussionRounds: 6,
-        maxReviewCycles: 3,
-        maxRepairAttempts: 3,
+        lead: { agentId: 'codex', model: null, effort: null },
+        roles: [defaultBuiltInSessionAdvisorRole('claude')],
       },
     })
     client.dispose()

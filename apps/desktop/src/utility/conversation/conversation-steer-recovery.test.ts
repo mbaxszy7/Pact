@@ -20,7 +20,7 @@ import type {
   SkillBinding,
 } from '@pact/contracts'
 
-import { collaborationSourceWireReadSchema } from '@pact/contracts'
+import { collaborationSourceWireReadSchema, defaultBuiltInAdvisorRole } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
@@ -185,17 +185,8 @@ const migrationsFolder = resolvePath(
   '../../../../../packages/persistence/drizzle',
 )
 const settings: DefaultSessionSettings = {
-  primaryAgentId: 'codex',
-  secondaryAgentId: 'claude',
-  agents: {
-    codex: { model: null, effort: null },
-    claude: { model: null, effort: null },
-    agy: { model: null, effort: null },
-  },
-  maxDiscussionRounds: 3,
-
-  maxReviewCycles: 3,
-  maxRepairAttempts: 3,
+  lead: { agentId: 'codex', model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude')],
 }
 const frozenSkill: SkillBinding = {
   id: 'a'.repeat(64),

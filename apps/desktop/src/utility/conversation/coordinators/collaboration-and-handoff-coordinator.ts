@@ -1,83 +1,37 @@
 import { randomUUID } from 'node:crypto'
-import { isDeepStrictEqual } from 'node:util'
 
 import type { AgentPromptEnvelope } from '@pact/agent-runtime'
 import type {
-  AnchoredComment,
   CollaborationActionInput,
   CollaborationTask,
   ConversationPatch,
-  ConversationSendInput,
-  DefaultSessionSettings,
-  PeerProposalAcceptInput,
-  PeerProposalDismissInput,
-  PeerRequestKind,
-  RelayDecisionMaterial,
   RpcResult,
-  RuntimeAgentId,
-  SchedulingHandoff,
 } from '@pact/contracts'
 import type { ConversationRepository } from '@pact/persistence'
 
 import {
   advanceAutomaticCollaboration,
-  agentDisplayName,
-  agentIdForRouteCandidate,
+  BUILTIN_ADVISOR_ROLE_ID,
   collaborationActionPrompt,
-  collaborationActor,
   collaborationInputGate,
   CollaborationTransitionError,
-  decisionJsonBytes,
+  DEFAULT_COLLABORATION_LIMITS,
   deriveCollaborationDecision,
-  initialTaskRoleCandidateIdSchema,
-  isAgentInPair,
   isCollaborationOpenMode,
-  otherAgent,
+  LEAD_ROLE_ID,
   parseComposerCommandPrefix,
-  resolveActiveAgentPair,
-  routeCandidateIdSchema,
+  resolveActiveRoles,
+  resolveAdvisorRole,
+  resolveRoleById,
+  resolveRoleBySlug,
 } from '@pact/contracts'
 import { RunOperationConflictError } from '@pact/persistence'
 
 import type { ConversationImages } from '../conversation-images'
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
-import type {
-  ActiveExecution,
-  DecisionInvocationOwner,
-  PreparedSession,
-  PreparingContinuation,
-  SendOptions,
-} from '../conversation-types'
+import type { SendOptions } from '../conversation-types'
 
-import { AgentExecutionError } from '../agent-execution-error'
-import { MAX_AGENT_OPERATIONS } from '../conversation-types'
-import { evaluateRelayPolicy } from '../relay-policy'
-
-export interface PendingRoutedContinuation {
-  sessionId: string
-  userMessageId: string
-  agentId: RuntimeAgentId
-}
-
-export function pendingContinuationFailureCopy(agentId: RuntimeAgentId, error: unknown): string {
-  const name = agentDisplayName(agentId)
-  const detail = error instanceof Error ? error.message.trim() : ''
-  return `${name} could not start the second @all response.${detail ? ` ${detail.slice(0, 300)}` : ''}`
-}
-
-export function peerActionCopy(kind: PeerRequestKind, source: string): string {
-  switch (kind) {
-    case 'supplement':
-      return `Supplement ${source}’s previous response.`
-    case 'fact_check':
-      return `Verify the key facts in ${source}’s previous response.`
-    case 'challenge':
-      return `Challenge the assumptions and conclusions in ${source}’s previous response.`
-    case 'review':
-      return `Review ${source}’s previous response.`
-  }
-  throw new Error('Unsupported peer request kind.')
-}
+import { MAX_AGENT_OPERATIONS, resolveSessionLeadAndAdvisor } from '../conversation-types'
 
 export async function loadCollaborationBasis(
   conversations: ConversationRepository,
@@ -176,10 +130,8 @@ export function deriveCollaborationNotification(
 }
 
 /**
- * Autonomous deep coordinator owning collaboration workflow actions, Relay workflow
- * consultations, peer proposals, routed `@all` continuations, and the coalesced
- * continuation/recovery scheduler directly against `ConversationRuntimeCore`.
- * Replaces the former `ConversationCollaborationHost` and `ConversationHandoffHost` bags.
+ * Autonomous deep coordinator owning collaboration workflow actions, routed continuations,
+ * and the coalesced continuation scheduler directly against `ConversationRuntimeCore`.
  */
 export class CollaborationAndHandoffCoordinator {
   constructor(private readonly core: ConversationRuntimeCore) {}
@@ -246,7 +198,6 @@ export class CollaborationAndHandoffCoordinator {
     next: CollaborationTask,
     clientMessageId: string = randomUUID(),
     collaborationActionReceiptId?: string,
-    schedulingHandoff?: SchedulingHandoff,
     action?: CollaborationActionInput['action'],
     selectedFindingIds?: readonly string[],
     fixAttachments?: {
@@ -254,6 +205,10 @@ export class CollaborationAndHandoffCoordinator {
       commentIds?: readonly string[]
       expectedCommentsRevision?: number
       freezeDrafts?: boolean
+    },
+    retryRoleOrigin?: {
+      readonly roleId: string
+      readonly turnWriteAccess?: 'read_only' | 'write' | undefined
     },
   ): Promise<RpcResult<ConversationPatch>> {
     const attachComments =
@@ -265,233 +220,40 @@ export class CollaborationAndHandoffCoordinator {
       collaboration: next,
       expectedCollaborationRevision: task.revision,
       collaborationActionReceiptId,
+      ...(action === 'retry' && retryRoleOrigin
+        ? {
+            retryOriginalRoleId: retryRoleOrigin.roleId,
+            ...(retryRoleOrigin.turnWriteAccess
+              ? { retryOriginalTurnWriteAccess: retryRoleOrigin.turnWriteAccess }
+              : {}),
+          }
+        : {}),
     }
-    try {
-      options.schedulingHandoff =
-        schedulingHandoff ?? this.core.conversations.workflowHandoff(task, next.actor)
-      const drafts = this.core.conversations.readPage({
-        scope: 'drafts',
-        sessionId: task.sessionId,
-      })
-      if (drafts.scope !== 'drafts') {
-        return this.core.sendFailure(new Error('Comment drafts are unavailable.'))
-      }
-      const baseContent = `@${next.actor} ${collaborationActionPrompt(next, action, selectedFindingIds)}`
-      const trimmedNote = action === 'fix' ? fixAttachments?.note?.trim() : ''
-      const content = trimmedNote ? `${baseContent}\n\n${trimmedNote}` : baseContent
-      return await this.core.sendAndSteer.enqueueSend(
-        {
-          sessionId: task.sessionId,
-          clientMessageId,
-          content,
-          route: { type: 'agent', agentId: next.actor },
-          expectedCommentsRevision:
-            attachComments && fixAttachments?.expectedCommentsRevision !== undefined
-              ? fixAttachments.expectedCommentsRevision
-              : drafts.commentsRevision,
-          commentIds: attachComments ? [...(fixAttachments?.commentIds ?? [])] : [],
-          freezeDrafts: attachComments,
-        },
-        options,
-      )
-    } finally {
-      options.schedulingHandoff = undefined
+    const drafts = this.core.conversations.readPage({
+      scope: 'drafts',
+      sessionId: task.sessionId,
+    })
+    if (drafts.scope !== 'drafts') {
+      return this.core.sendFailure(new Error('Comment drafts are unavailable.'))
     }
-  }
-
-  /** Advisory-only initial-role consult: a choice is an ID only; the host metadata supplies roles. */
-  async consultInitialTaskRoles(
-    input: ConversationSendInput,
-    prepared: PreparedSession,
-    controller: AbortController,
-    options: SendOptions,
-  ): Promise<void> {
-    const settings = this.core.conversations.schedulingSettings()
-    if (!settings.enabled || !settings.credential.configured) return
-    if (this.core.scheduling.decisionRuntimeAdmission() !== 'may_attempt') return
-    const activePair = resolveActiveAgentPair(prepared.session.settings)
-    const orderedPair = (['codex', 'claude', 'agy'] as const).filter((actor) =>
-      isAgentInPair(actor, activePair),
-    )
-    const opportunity = this.core.conversations.initialTaskRoleOpportunity(input, orderedPair)
-    if (!opportunity) return
-    const currentEffectiveCwd = (): string | undefined => {
-      const liveSession = this.core.sessions.find(input.sessionId)
-      const liveProject = liveSession && this.core.projects.find(liveSession.projectId)
-      return liveSession && liveProject
-        ? this.core.resolveSessionWorkspaceRoot(liveSession, liveProject).effectiveCwd
-        : undefined
-    }
-    const initialEffectiveCwd = currentEffectiveCwd() ?? prepared.projectDirectory
-    const configurationKey = this.core.runtimePreparation.catalogIdentity(initialEffectiveCwd)
-    let material: { inputSha256: string; sourceFingerprint: string } | undefined
-    const outcome = await this.core.scheduling.evaluateDecision(
+    const baseContent = collaborationActionPrompt(next, action, selectedFindingIds)
+    const trimmedNote = action === 'fix' ? fixAttachments?.note?.trim() : ''
+    const content = trimmedNote ? `${baseContent}\n\n${trimmedNote}` : baseContent
+    return await this.core.sendAndSteer.enqueueSend(
       {
-        sessionId: input.sessionId,
-        prepare: async (decisionContext) => {
-          const receipt = this.core.conversations.prepareInputDispatch(
-            input,
-            randomUUID(),
-            orderedPair,
-            decisionContext,
-            'task_roles',
-          )
-          options.preparedInput = receipt
-          this.core.publish(
-            this.core.conversations.metadataPatch(input.sessionId, { draftsChanged: true }),
-          )
-          const frozen = receipt.metadata.taskRoles!
-          const candidates = frozen.candidates.map((candidate) => ({
-            id: candidate.id,
-            description: `Assign ${candidate.roles.planAuthor} to author plans and ${candidate.roles.planReviewer} to review plans; assign ${candidate.roles.codeAuthor} to implement, respond and repair, and ${candidate.roles.codeReviewer} to review code. Keep the original scope and permissions; implementation after planning and every new repair still require their existing user authorization.`,
-          }))
-          const read = await this.core.conversations.readPreparedInputDecisionSources(
-            receipt,
-            candidates,
-            decisionContext,
-          )
-          material = {
-            inputSha256: read.inputSha256,
-            sourceFingerprint: read.sourceFingerprint,
-          }
-          return read.input
-        },
+        sessionId: task.sessionId,
+        clientMessageId,
+        content,
+        route: { type: 'agent', agentId: next.actor },
+        expectedCommentsRevision:
+          attachComments && fixAttachments?.expectedCommentsRevision !== undefined
+            ? fixAttachments.expectedCommentsRevision
+            : drafts.commentsRevision,
+        commentIds: attachComments ? [...(fixAttachments?.commentIds ?? [])] : [],
+        freezeDrafts: attachComments,
       },
-      controller.signal,
+      options,
     )
-    if (outcome.kind === 'selection' && material) {
-      const candidateId = outcome.selection.candidateId
-      if (
-        candidateId === null ||
-        opportunity.candidates.some((candidate) => candidate.id === candidateId)
-      ) {
-        if (candidateId !== null) {
-          options.initialTaskRoles = {
-            version: 'initial-task-roles-v1',
-            ...material,
-            ...outcome.evaluationReceipt,
-            candidateId: initialTaskRoleCandidateIdSchema.parse(candidateId),
-          }
-        }
-        options.preparedSelectionCurrent = () => {
-          const liveCwd = currentEffectiveCwd()
-          return Boolean(
-            liveCwd && this.core.runtimePreparation.catalogIdentity(liveCwd) === configurationKey,
-          )
-        }
-      }
-    }
-  }
-
-  /** Advisory-only consult: proposals never execute; false keeps the lawful default step. */
-  async consultWorkflowAlternatives(
-    task: CollaborationTask,
-    handoff: SchedulingHandoff,
-  ): Promise<void> {
-    let material: Omit<RelayDecisionMaterial, 'input'> | undefined
-    let limitAttempt = false
-    try {
-      const preferences = this.core.conversations.schedulingSettings()
-      if (!preferences.enabled || !preferences.credential.configured) return
-      if (this.core.conversations.decisionEvaluationReceipt(handoff)) return
-      if (this.core.conversations.planReviewLimitAdviceConsidered(handoff)) return
-      const runtimeAdmission = this.core.scheduling.decisionRuntimeAdmission()
-      if (runtimeAdmission !== 'may_attempt') return
-      const session = this.core.sessions.find(task.sessionId)
-      const project = session && this.core.projects.find(session.projectId)
-      if (!project) return
-      const current = this.core.conversations.relayWorkflowAlternatives(handoff)
-      if (!current?.alternatives.length) return
-      const { alternatives } = current
-      limitAttempt = current.snapshot.node === 'plan_review_limit'
-      const candidates = alternatives.map((entry) =>
-        entry.kind === 'extend_plan_review'
-          ? {
-              id: 'propose_extend_plan_review',
-              description: `Propose one additional read-only review of the current plan by ${entry.actor} despite the exhausted plan-review limit. Recommend it only when the complete current plan, latest review and author response establish that another independent check is useful. User confirmation is required. This permits one review only, preserves all consumed counts and Session defaults, and grants no implementation or repair. Abstain when work is not ready for another review.`,
-            }
-          : {
-              id: 'propose_reassign_roles',
-              description: `Propose swapping future code responsibilities: ${entry.operation.proposedRoles.codeAuthor} implements, responds and repairs; ${entry.operation.proposedRoles.codeReviewer} reviews code. Propose only when the complete accepted Plan and review establish a clear benefit over the current assignment. Preserve the Plan authors, accepted artifacts, original scope and permissions. The user must confirm the role change; this does not start work or grant writing. Choose false when the current assignment remains suitable.`,
-            },
-      )
-      const outcome = await this.core.scheduling.evaluateDecision(
-        {
-          handoff,
-          retainHandoff: true,
-          load: async (context) => {
-            const read = await this.core.conversations.readRelayWorkflowDecisionSources(
-              handoff,
-              candidates,
-              context,
-            )
-            const fresh = this.core.conversations.relayWorkflowAlternatives(handoff)
-            if (
-              !fresh ||
-              read.sourceFingerprint !== current.snapshot.sourceFingerprint ||
-              fresh.snapshot.sourceFingerprint !== read.sourceFingerprint ||
-              !isDeepStrictEqual(fresh.alternatives, alternatives) ||
-              this.core.conversations.receivedCollaborationInput(task.sessionId) ||
-              collaborationInputGate(read.snapshot.task) ||
-              this.core.interactions.pendingNativeInteractions(task.sessionId).length > 0
-            ) {
-              throw new RunOperationConflictError(
-                'This workflow node does not need a decision request.',
-              )
-            }
-            material = {
-              basis: read.basis,
-              sources: read.sources,
-              inputSha256: read.inputSha256,
-              sourceFingerprint: read.sourceFingerprint,
-            }
-            return read.input
-          },
-        },
-        new AbortController().signal,
-      )
-      if (
-        outcome.kind === 'unavailable' &&
-        ['busy', 'duplicate', 'cancelled', 'stale'].includes(outcome.reason)
-      ) {
-        limitAttempt = false
-      }
-      if (outcome.kind !== 'selection' || !material || material.basis.kind !== 'workflow') return
-      const chosenProposal = alternatives.find(
-        (entry) => `propose_${entry.kind}` === outcome.selection.candidateId,
-      )
-      if (
-        !chosenProposal ||
-        this.core.interactions.pendingNativeInteractions(task.sessionId).length
-      ) {
-        return
-      }
-      const sourceIds = material.sources
-        .filter((source) =>
-          (['review', 'owner_response', 'plan'] as const).some((role) =>
-            source.roles.includes(role),
-          ),
-        )
-        .map((source) => source.id)
-      if (!sourceIds.length) return
-      this.core.conversations.proposeRelayWorkflowAction({
-        handoff,
-        kind: chosenProposal.kind,
-        evaluationId: outcome.evaluationReceipt.evaluationId,
-        configurationGeneration: outcome.evaluationReceipt.configurationGeneration,
-        configurationFingerprint: outcome.evaluationReceipt.configurationFingerprint,
-        deadlineAt: outcome.evaluationReceipt.deadlineAt,
-        inputSha256: material.inputSha256,
-        sourceFingerprint: material.sourceFingerprint,
-        sourceIds,
-      })
-      this.core.publish(this.core.conversations.metadataPatch(task.sessionId))
-    } catch {
-      // Advisory consultation never blocks the lawful default step.
-    } finally {
-      if (limitAttempt) this.core.conversations.recordPlanReviewLimitAdviceConsidered(handoff)
-      material = undefined
-    }
   }
 
   private async actOnCollaborationAdmitted(
@@ -509,15 +271,6 @@ export class CollaborationAndHandoffCoordinator {
       return this.core.archiveBusy()
     }
     try {
-      if (input.action === 'swap_code_roles') {
-        const patch = this.core.conversations.swapCodeRoles(
-          input,
-          this.core.gate.hasSessionOperation(input.sessionId, true) ||
-            this.core.interactions.pendingNativeInteractions(input.sessionId).length > 0,
-        )
-        this.core.publish(patch)
-        return { ok: true, value: patch }
-      }
       const context = this.core.sessions.find(input.sessionId)
       const task = this.core.conversations.collaboration(input.sessionId)
       const prior = this.core.conversations.collaborationActionReceipt(input)
@@ -552,8 +305,6 @@ export class CollaborationAndHandoffCoordinator {
         ) {
           throw new RunOperationConflictError('There is no paused native plan source to restore.')
         }
-        this.core.conversations.assertRelayDecisionResolved(input.sessionId, undefined, true)
-        this.core.conversations.discardUnansweredRelaySchedulingDecision(input.sessionId, false)
         const settled = this.core.conversations.reconcileCompletedCollaboration(task.runId)
         if (settled) this.core.publish(settled)
         if (!this.core.conversations.workflowPlanSettled(task.runId)) {
@@ -597,27 +348,22 @@ export class CollaborationAndHandoffCoordinator {
       if (this.core.conversations.nativeRecoveryBlocksInput(input.sessionId)) {
         return this.core.nativeRecoveryRequired()
       }
-      const prepared = this.core.conversations.prepareCollaborationAction(input, context.settings)
+      const prepared = this.core.conversations.prepareCollaborationAction(
+        input,
+        DEFAULT_COLLABORATION_LIMITS,
+      )
       if (prepared.receipt.boundRunId) {
         return { ok: true, value: this.core.conversations.runPatch(prepared.receipt.boundRunId) }
       }
-      if (!prepared.task || !prepared.next || !prepared.handoff) {
+      if (!prepared.task || !prepared.next) {
         throw new RunOperationConflictError('The original action preparation is unavailable.')
       }
-      let consultation: DecisionInvocationOwner | undefined
       try {
-        await this.consultWorkflowAlternatives(prepared.task, prepared.handoff)
-        const runtime = this.core.decisionRuntime
-        consultation =
-          runtime?.kind === 'evaluation' && runtime.handoff?.id === prepared.handoff.id
-            ? runtime
-            : undefined
-        const dispatched = this.startWorkflowTurn(
+        return await this.startWorkflowTurn(
           prepared.task,
           prepared.next,
           input.clientMessageId,
           prepared.receipt.id,
-          prepared.handoff,
           input.action,
           prepared.selectedFindingIds,
           input.action === 'fix' &&
@@ -633,11 +379,9 @@ export class CollaborationAndHandoffCoordinator {
                 ...(input.freezeDrafts !== undefined ? { freezeDrafts: input.freezeDrafts } : {}),
               }
             : undefined,
+          prepared.retryRoleOrigin,
         )
-        this.core.scheduling.releaseDecisionHandoff(consultation)
-        return await dispatched
       } finally {
-        this.core.scheduling.releaseDecisionHandoff(consultation)
         this.core.conversations.cancelPreparedCollaborationAction(prepared.receipt.id)
       }
     } catch (error) {
@@ -654,69 +398,62 @@ export class CollaborationAndHandoffCoordinator {
       !this.core.conversations.receivedCollaborationInput(sessionId) &&
       !this.core.conversations.nativeRecoveryBlocksInput(sessionId) &&
       !this.core.conversations.hasPendingRoutedContinuation(sessionId) &&
-      this.core.interactions.pendingNativeInteractions(sessionId).length === 0 &&
-      !this.core.conversations.hasRelayDecision(sessionId)
+      this.core.interactions.pendingNativeInteractions(sessionId).length === 0
     )
   }
 
   async dispatchWorkflowContinuation(sessionId: string): Promise<void> {
-    this.core.conversations.discardStaleRelaySchedulingDecision(sessionId)
     if (!this.canDispatchWorkflowContinuation(sessionId)) return
-    const task = this.core.conversations.collaboration(sessionId)
+    let task = this.core.conversations.collaboration(sessionId)
     const session = this.core.sessions.find(sessionId)
     if (
       !task ||
       !session ||
       session.status === 'archived' ||
-      (task.automation !== 'active' && task.pauseReason !== 'limit') ||
-      (task.status !== 'waiting' && task.status !== 'ready')
+      task.automation !== 'active' ||
+      task.status !== 'waiting'
     ) {
       return
     }
     if (isCollaborationOpenMode(task)) return
+    if (task.awaitingDelegationId) return
     const decision = deriveCollaborationDecision(task)
-    if (decision.inputGate) return
-    if (task.automation === 'paused') {
-      const handoff = this.core.conversations.workflowHandoff(
-        task,
-        collaborationActor(task, 'plan_review'),
+    if (decision.inputGate || !decision.nextStage) return
+    let activeReviewerAgentId: CollaborationTask['reviewer'] | undefined
+    if (decision.nextStage === 'plan_review') {
+      const reviewerRoleId = task.reviewerRoleId ?? BUILTIN_ADVISOR_ROLE_ID
+      const reviewerRole = resolveRoleById(
+        resolveActiveRoles(session.settings.roles),
+        reviewerRoleId,
       )
-      await this.consultWorkflowAlternatives(task, handoff)
-      const owner = this.core.decisionRuntime
-      if (owner?.kind === 'evaluation' && owner.handoff?.id === handoff.id) {
-        this.core.scheduling.releaseDecisionHandoff(owner)
+      if (!reviewerRole || reviewerRole.capability !== 'read_only') {
+        const advisorRole = resolveAdvisorRole(session.settings.roles)
+        if (!advisorRole) return
+        const reboundTask: CollaborationTask = {
+          ...task,
+          revision: task.revision + 1,
+          reviewer: advisorRole.agentId,
+          reviewerRoleId: BUILTIN_ADVISOR_ROLE_ID,
+          reviewerRoleSlug: advisorRole.slug,
+          reviewerRoleDisplayName: advisorRole.displayName,
+          reviewerRebindRequired: undefined,
+          review: task.review?.stage === 'plan_review' ? undefined : task.review,
+          reviewControlCoverage:
+            task.review?.stage === 'plan_review' ? undefined : task.reviewControlCoverage,
+        }
+        this.core.publish(this.core.conversations.setCollaborationState(reboundTask))
+        task = reboundTask
+        activeReviewerAgentId = advisorRole.agentId
+      } else if (!task.rolePolicy && reviewerRole.agentId !== task.reviewer) {
+        activeReviewerAgentId = reviewerRole.agentId
       }
-      return
-    }
-    if (task.status === 'ready') {
-      const handoff = this.core.conversations.workflowHandoff(
-        task,
-        collaborationActor(task, 'implement'),
-      )
-      await this.consultWorkflowAlternatives(task, handoff)
-      const owner = this.core.decisionRuntime
-      if (owner?.kind === 'evaluation' && owner.handoff?.id === handoff.id) {
-        this.core.scheduling.releaseDecisionHandoff(owner)
-      }
-      return
-    }
-    if (!decision.nextStage) {
-      if (!this.core.interactions.pendingNativeInteractions(sessionId).length) {
-        const handoff = this.core.conversations.workflowHandoff(
-          task,
-          collaborationActor(task, task.stage === 'code_review' ? 'respond' : 'plan'),
-        )
-        await this.consultWorkflowAlternatives(task, handoff)
-        const runtime = this.core.decisionRuntime
-        const consultation =
-          runtime?.kind === 'evaluation' && runtime.handoff?.id === handoff.id ? runtime : undefined
-        this.core.scheduling.releaseDecisionHandoff(consultation)
-      }
-      return
     }
     let next: CollaborationTask
     try {
-      next = advanceAutomaticCollaboration(task, session.settings)
+      next = advanceAutomaticCollaboration(task, DEFAULT_COLLABORATION_LIMITS)
+      if (activeReviewerAgentId && next.stage === 'plan_review') {
+        next = { ...next, reviewer: activeReviewerAgentId, actor: activeReviewerAgentId }
+      }
     } catch (error) {
       const current = this.core.conversations.collaboration(sessionId)
       if (current?.id !== task.id || current.revision !== task.revision) return
@@ -732,54 +469,9 @@ export class CollaborationAndHandoffCoordinator {
           notice: notice.slice(0, 512),
         }),
       )
-      if (limitReached) this.schedulePendingRoutedContinuations()
       return
     }
-    let consultation: DecisionInvocationOwner | undefined
-    const settings = this.core.conversations.schedulingSettings()
-    if (settings.enabled && settings.credential.configured) {
-      const handoff = this.core.conversations.workflowHandoff(task, next.actor)
-      const activeRuntime = this.core.decisionRuntime
-      if (
-        activeRuntime?.kind === 'evaluation' &&
-        activeRuntime.consulting &&
-        activeRuntime.current() &&
-        activeRuntime.handoff?.id === handoff.id
-      ) {
-        return
-      }
-      await this.consultWorkflowAlternatives(task, handoff)
-      const latestRuntime = this.core.decisionRuntime
-      consultation =
-        latestRuntime?.kind === 'evaluation' && latestRuntime.handoff?.id === handoff.id
-          ? latestRuntime
-          : undefined
-      if (this.core.disposed || this.core.gate.nativeQuitSealed()) {
-        this.core.scheduling.releaseDecisionHandoff(consultation)
-        return
-      }
-      if (this.core.conversations.hasRelayDecision(sessionId)) {
-        this.core.scheduling.releaseDecisionHandoff(consultation)
-        return
-      }
-      if (!this.core.conversations.evaluationIsCurrent(handoff)) {
-        this.core.scheduling.releaseDecisionHandoff(consultation)
-        this.schedulePendingRoutedContinuations()
-        return
-      }
-      const hasPreparingSendForHandoff = [...this.core.preparingSends.values()].some(
-        ({ options }) =>
-          options.schedulingHandoff?.id === handoff.id &&
-          options.schedulingHandoff.factFingerprint === handoff.factFingerprint,
-      )
-      if (hasPreparingSendForHandoff) {
-        this.core.scheduling.releaseDecisionHandoff(consultation)
-        return
-      }
-    }
-    const preparation = this.startWorkflowTurn(task, next)
-    this.core.scheduling.releaseDecisionHandoff(consultation)
-    const result = await preparation
+    const result = await this.startWorkflowTurn(task, next)
     if (!result.ok) {
       const current = this.core.conversations.collaboration(sessionId)
       if (current?.id !== task.id || current.revision !== task.revision) return
@@ -792,207 +484,6 @@ export class CollaborationAndHandoffCoordinator {
           notice: result.error.message.slice(0, 512),
         }),
       )
-    }
-  }
-
-  acceptPeerProposal(input: PeerProposalAcceptInput): Promise<RpcResult<ConversationPatch>> {
-    if (this.core.disposed) return Promise.resolve(this.core.shuttingDown())
-    if (this.core.gate.nativeQuitSealed()) return Promise.resolve(this.core.quitPrepared())
-    if (this.core.conversations.nativeRecoveryBlocksInput(input.sessionId)) {
-      return Promise.resolve(this.core.nativeRecoveryRequired())
-    }
-    const proposal = this.core.conversations.peerProposal(input.sessionId, input.proposalId)
-    if (!proposal?.run.peerProposal || proposal.run.peerProposal.state !== 'pending') {
-      return Promise.resolve({
-        ok: false,
-        error: { code: 'CONFLICT', message: 'This peer request is no longer available.' },
-      })
-    }
-    const targetAgentId = proposal.run.peerProposal.targetAgentId
-    const session = this.core.sessions.find(input.sessionId)
-    if (
-      !session ||
-      session.status === 'archived' ||
-      !isAgentInPair(targetAgentId, resolveActiveAgentPair(session.settings))
-    ) {
-      return Promise.resolve({
-        ok: false,
-        error: {
-          code: 'CONFLICT',
-          message: `${agentDisplayName(targetAgentId)} is no longer in this Session's active Agent pair.`,
-        },
-      })
-    }
-    const target = targetAgentId
-    const source = agentDisplayName(proposal.run.agentId)
-    const action = peerActionCopy(proposal.run.peerProposal.kind, source)
-    const drafts = this.core.conversations.readPage({
-      scope: 'drafts',
-      sessionId: input.sessionId,
-    })
-    if (drafts.scope !== 'drafts') {
-      return Promise.resolve({
-        ok: false,
-        error: { code: 'INTERNAL', message: 'Comment drafts are unavailable.' },
-      })
-    }
-    return this.core.sendAndSteer.enqueueSend(
-      {
-        sessionId: input.sessionId,
-        clientMessageId: input.clientMessageId,
-        content: `@${target} ${action}`,
-        expectedCommentsRevision: drafts.commentsRevision,
-        commentIds: [],
-        route: { type: 'agent', agentId: targetAgentId },
-      },
-      {
-        preserveDraftComments: true,
-        sourceProposalId: input.proposalId,
-        sourceMessageId: proposal.sourceMessageId,
-        expectedSettingsRevision: session.settingsRevision,
-      },
-    )
-  }
-
-  dismissPeerProposal(input: PeerProposalDismissInput): RpcResult<ConversationPatch> {
-    if (this.core.disposed) return this.core.shuttingDown()
-    if (this.core.conversations.nativeRecoveryBlocksInput(input.sessionId)) {
-      return this.core.nativeRecoveryRequired()
-    }
-    try {
-      const patch = this.core.conversations.dismissPeerProposal(input.sessionId, input.proposalId)
-      this.core.publish(patch)
-      return { ok: true, value: patch }
-    } catch (error) {
-      return {
-        ok: false,
-        error: {
-          code: error instanceof RunOperationConflictError ? 'CONFLICT' : 'INTERNAL',
-          message:
-            error instanceof Error ? error.message : 'The peer request could not be dismissed.',
-        },
-      }
-    }
-  }
-
-  private async consultOpenModeInputRouting(
-    sessionId: string,
-    task: CollaborationTask,
-    receivedId: string,
-    signal?: AbortSignal,
-  ): Promise<RuntimeAgentId> {
-    const fallbackActor: RuntimeAgentId =
-      task.lastCodeActor ?? collaborationActor(task, 'implement')
-    const settings = this.core.conversations.schedulingSettings()
-    const admission = this.core.scheduling.decisionRuntimeAdmission()
-    if (
-      !settings.enabled ||
-      !settings.credential.configured ||
-      admission !== 'may_attempt' ||
-      this.core.interactions.pendingNativeInteractions(sessionId).length > 0
-    ) {
-      return fallbackActor
-    }
-    const taskPair: readonly [RuntimeAgentId, RuntimeAgentId] = [task.owner, task.reviewer]
-    const orderedTaskActors = (['codex', 'claude', 'agy'] as const).filter((actor) =>
-      isAgentInPair(actor, taskPair),
-    )
-    const bothReady = orderedTaskActors.every((actor) => {
-      const ctx = this.core.conversations.nativeContext(sessionId, actor)
-      return !ctx || ctx.continuationState === 'ready'
-    })
-    if (!bothReady) return fallbackActor
-    const handoff = this.core.conversations.workflowHandoff(task, fallbackActor, receivedId)
-    if (this.core.conversations.decisionEvaluationReceipt(handoff)) return fallbackActor
-    const candidates = orderedTaskActors.map((actor) => ({
-      id: `route_${actor}`,
-      description: `Send this open-mode task message to ${actor}, preserving its current session permissions and task context.`,
-    }))
-    try {
-      const outcome = await this.core.scheduling.evaluateDecision(
-        {
-          handoff,
-          load: async (context) => {
-            const read = await this.core.conversations.readOpenModeRoutingSources(
-              sessionId,
-              task,
-              receivedId,
-              candidates,
-              context,
-            )
-            const policy = evaluateRelayPolicy({
-              node: 'send',
-              openMode: true,
-              ordinary: false,
-              handoffId: read.handoff.id,
-              budgetSubjectId: read.handoff.budgetSubjectId,
-              primary: fallbackActor,
-              activePair: taskPair,
-              route: 'implicit',
-              inputSourceId: 's0',
-              referencedSourceIds: read.sources
-                .filter((source) => source.actor !== null)
-                .map((source) => source.id),
-              materials: {
-                complete: true,
-                inputBytes: decisionJsonBytes(read.input),
-                sources: read.sources.map((source) => ({
-                  id: source.id,
-                  sha256: source.sha256,
-                  bytes: source.bytes,
-                  roles: source.roles,
-                  actor: source.actor,
-                  complete: true,
-                  settled: true,
-                  frozen: true,
-                })),
-              },
-              legalActions: orderedTaskActors.map((actor) => ({
-                action: 'route_send',
-                actor,
-                authorizationId: read.handoff.id,
-                authorizationCurrent: true,
-                businessBudgetAvailable: true,
-              })),
-              admission: {
-                enabled: settings.enabled,
-                keyConfigured: settings.credential.configured,
-                runtimeAdmission: admission,
-                evaluationResourcesAvailable: true,
-                factAlreadyEvaluated: false,
-                pendingUserInput: false,
-                nativeInteraction:
-                  this.core.interactions.pendingNativeInteractions(sessionId).length > 0,
-                newTaskDispatchProtected: false,
-              },
-            })
-            if (policy.kind !== 'eligible') {
-              throw new RunOperationConflictError(
-                'Open-mode input is not eligible for Relay routing.',
-              )
-            }
-            return read.input
-          },
-        },
-        signal
-          ? AbortSignal.any([AbortSignal.timeout(15_000), signal])
-          : AbortSignal.timeout(15_000),
-      )
-      if (outcome.kind === 'selection') {
-        const parsedRoute = routeCandidateIdSchema.safeParse(outcome.selection.candidateId)
-        if (parsedRoute.success) {
-          const selectedActor = agentIdForRouteCandidate(parsedRoute.data)
-          if (isAgentInPair(selectedActor, taskPair)) return selectedActor
-        }
-      }
-      return fallbackActor
-    } catch {
-      return fallbackActor
-    } finally {
-      const runtime = this.core.decisionRuntime
-      if (runtime?.kind === 'evaluation' && runtime.handoff?.id === handoff.id) {
-        this.core.scheduling.releaseDecisionHandoff(runtime)
-      }
     }
   }
 
@@ -1009,13 +500,6 @@ export class CollaborationAndHandoffCoordinator {
     }
     const queue = this.core.conversations.queueState(sessionId)
     if (queue.input?.state !== 'queued') return
-    if (
-      this.core.conversations
-        .pendingRoutedContinuations()
-        .some((pending) => pending.sessionId === sessionId)
-    ) {
-      return
-    }
     const input = this.core.conversations.readReceivedInput(sessionId)
     const task = this.core.conversations.collaboration(sessionId)
     const session = this.core.sessions.find(sessionId)
@@ -1048,7 +532,7 @@ export class CollaborationAndHandoffCoordinator {
             (prefix.btw
               ? '/btw opens a side chat instead of sending a regular message.'
               : session.parentSessionId && prefix.pact
-                ? 'Side chats cannot run /plan, /build, or /review commands.'
+                ? 'Side chats cannot run /plan or /review commands.'
                 : 'The queued message no longer matches its frozen task. Edit it before sending.'),
         ),
       )
@@ -1065,12 +549,51 @@ export class CollaborationAndHandoffCoordinator {
       return
     }
     if (['starting', 'running', 'recovering'].includes(anchor.status)) return
+    let effectiveAnchor = anchor
     if (
       !input.manuallyResumed &&
       !input.taskId &&
-      (anchor.status !== 'completed' ||
-        anchor.nativeOutcome !== 'completed' ||
-        !this.core.conversations.hasCompleteResponse(anchor.id))
+      anchor.status === 'completed' &&
+      anchor.nativeOutcome === 'completed' &&
+      !this.core.conversations.hasCompleteResponse(anchor.id)
+    ) {
+      // G3b-6: Follow delegation chain (parentRunId -> resumeLeadRunId) when Lead delegated
+      // without preamble text so M2 checks the final Lead response instead of falsely pausing.
+      let cursorRunId = anchor.id
+      for (let hop = 0; hop < 32; hop += 1) {
+        const delegation = this.core.conversations.listDelegationsForParentRun(cursorRunId)[0]
+        if (!delegation) break
+        if (
+          delegation.status === 'queued_on_turn' ||
+          delegation.status === 'awaiting_approval' ||
+          delegation.status === 'approved' ||
+          delegation.status === 'running'
+        ) {
+          return
+        }
+        if (!delegation.resumeLeadRunId) {
+          if (
+            delegation.status === 'completed' ||
+            delegation.status === 'declined' ||
+            delegation.status === 'failed'
+          ) {
+            return
+          }
+          break
+        }
+        const nextLead = this.core.conversations.findRun(delegation.resumeLeadRunId)
+        if (!nextLead) break
+        if (['starting', 'running', 'recovering'].includes(nextLead.status)) return
+        effectiveAnchor = nextLead
+        cursorRunId = nextLead.id
+      }
+    }
+    if (
+      !input.manuallyResumed &&
+      !input.taskId &&
+      (effectiveAnchor.status !== 'completed' ||
+        effectiveAnchor.nativeOutcome !== 'completed' ||
+        !this.core.conversations.hasCompleteResponse(effectiveAnchor.id))
     ) {
       this.core.publish(
         this.core.conversations.pauseConversationQueue(
@@ -1081,13 +604,14 @@ export class CollaborationAndHandoffCoordinator {
       return
     }
     if (
-      (anchor.dispatchPhase !== 'ended' &&
+      (effectiveAnchor.dispatchPhase !== 'ended' &&
         !(
           (input.manuallyResumed &&
-            ['not_sent', 'rejected'].includes(anchor.dispatchPhase ?? 'not_sent')) ||
-          (input.taskId && this.core.conversations.workflowInputWasNotSent(anchor))
+            ['not_sent', 'rejected'].includes(effectiveAnchor.dispatchPhase ?? 'not_sent')) ||
+          (input.taskId && this.core.conversations.workflowInputWasNotSent(effectiveAnchor))
         )) ||
-      (anchor.nativeEffectsState !== 'settled' && anchor.nativeEffectsState !== 'not_dispatched')
+      (effectiveAnchor.nativeEffectsState !== 'settled' &&
+        effectiveAnchor.nativeEffectsState !== 'not_dispatched')
     ) {
       return
     }
@@ -1129,62 +653,107 @@ export class CollaborationAndHandoffCoordinator {
     let targetActor = input.actor
     let next: CollaborationTask | undefined
     const requestedRoute = input.metadata.route ?? prefix.route
+    const activeRoles = resolveActiveRoles(session.settings.roles)
+    const replyDecisionRun = input.metadata.replyToDecision
+      ? this.core.conversations.findRun(input.metadata.replyToDecision.runId)
+      : undefined
+    const effectiveFrozenRoleCapability =
+      replyDecisionRun?.roleCapability ?? input.metadata.targetRoleCapability
+    const frozenTargetRoleId = input.metadata.targetRoleId
+    const frozenRole =
+      frozenTargetRoleId && frozenTargetRoleId !== LEAD_ROLE_ID
+        ? resolveRoleById(activeRoles, frozenTargetRoleId)
+        : undefined
+    if (frozenTargetRoleId && frozenTargetRoleId !== LEAD_ROLE_ID) {
+      if (!frozenRole) {
+        this.core.publish(
+          this.core.conversations.pauseConversationQueue(
+            sessionId,
+            'The target role for this queued message is no longer active in this Session. Edit or remove the queued message.',
+          ),
+        )
+        return
+      }
+      if (prefix.roleSlug && prefix.pact !== 'plan' && frozenRole.slug !== prefix.roleSlug) {
+        this.core.publish(
+          this.core.conversations.pauseConversationQueue(
+            sessionId,
+            `@${prefix.roleSlug} now refers to a different role than when this message was queued. Edit or remove the queued message.`,
+          ),
+        )
+        return
+      }
+      if (effectiveFrozenRoleCapability === 'read_only' && frozenRole.capability === 'write') {
+        this.core.publish(
+          this.core.conversations.pauseConversationQueue(
+            sessionId,
+            `@${frozenRole.slug} was upgraded to file-editing after this message was queued. Edit or re-send to confirm.`,
+          ),
+        )
+        return
+      }
+    }
+    if (prefix.pact === 'plan' && input.metadata.planReviewerRoleId) {
+      const frozenPlanReviewer = resolveRoleById(activeRoles, input.metadata.planReviewerRoleId)
+      if (
+        !frozenPlanReviewer ||
+        (prefix.roleSlug && frozenPlanReviewer.slug !== prefix.roleSlug) ||
+        frozenPlanReviewer.capability !== 'read_only'
+      ) {
+        this.core.publish(
+          this.core.conversations.pauseConversationQueue(
+            sessionId,
+            'The selected plan reviewer changed or was retired after this /plan was queued. Edit or remove the queued message.',
+          ),
+        )
+        return
+      }
+    }
+    const explicitRole =
+      frozenRole && prefix.pact !== 'plan'
+        ? frozenRole
+        : prefix.pact === 'plan' && input.metadata.planReviewerRoleId
+          ? resolveRoleById(activeRoles, input.metadata.planReviewerRoleId)
+          : prefix.roleSlug
+            ? resolveRoleBySlug(activeRoles, prefix.roleSlug)
+            : undefined
+    if (prefix.roleSlug && !explicitRole) {
+      this.core.publish(
+        this.core.conversations.pauseConversationQueue(
+          sessionId,
+          `@${prefix.roleSlug} is no longer an active role in this Session. Edit the queued message before sending.`,
+        ),
+      )
+      return
+    }
+    if (prefix.pact === 'plan' && explicitRole && explicitRole.capability !== 'read_only') {
+      this.core.publish(
+        this.core.conversations.pauseConversationQueue(
+          sessionId,
+          `Plan reviewer @${explicitRole.slug} must be a read-only role. Edit the queued message before sending.`,
+        ),
+      )
+      return
+    }
+    if (input.taskId && activeTask?.kind === 'build') {
+      this.core.publish(
+        this.core.conversations.pauseConversationQueue(
+          sessionId,
+          '/build has been retired; historical /build tasks are read-only. Edit or remove this queued message.',
+        ),
+      )
+      return
+    }
     if (expectedInTaskReview && input.taskId && activeTask) {
-      const explicitReviewer = requestedRoute?.type === 'agent' ? requestedRoute.agentId : undefined
-      next = this.core.conversations.workflowInTaskReview(activeTask, explicitReviewer)
+      const reviewRole = explicitRole ?? resolveAdvisorRole(activeRoles)
+      const explicitReviewer =
+        reviewRole?.agentId ??
+        (requestedRoute?.type === 'agent' ? requestedRoute.agentId : undefined)
+      next = this.core.conversations.workflowInTaskReview(activeTask, explicitReviewer, reviewRole)
       next.latestUserMessageId = input.id
       targetActor = next.actor
     } else if (input.taskId && activeTask) {
-      const isImplicitOpenMode =
-        isCollaborationOpenMode(activeTask) &&
-        !askOnly &&
-        !input.metadata.replyToDecision &&
-        input.metadata.routeIntent === 'implicit' &&
-        requestedRoute?.type !== 'agent'
-      if (isImplicitOpenMode) {
-        const routingController = new AbortController()
-        this.core.routingOpenInputs.set(sessionId, routingController)
-        let routingCompleted = false
-        try {
-          targetActor = await this.consultOpenModeInputRouting(
-            sessionId,
-            activeTask,
-            input.id,
-            routingController.signal,
-          )
-          routingCompleted = true
-        } finally {
-          if (this.core.routingOpenInputs.get(sessionId) === routingController) {
-            this.core.routingOpenInputs.delete(sessionId)
-          }
-        }
-        const freshInput = this.core.conversations.readReceivedInput(sessionId)
-        const freshTask = this.core.conversations.collaboration(sessionId)
-        if (
-          !routingCompleted ||
-          routingController.signal.aborted ||
-          this.core.disposed ||
-          this.core.gate.nativeQuitSealed() ||
-          this.core.gate.hasSessionOperation(sessionId, true) ||
-          !freshInput ||
-          freshInput.id !== input.id ||
-          freshInput.state !== 'accepted' ||
-          !freshTask ||
-          freshTask.id !== activeTask.id ||
-          freshTask.revision !== activeTask.revision ||
-          freshTask.status === 'running'
-        ) {
-          this.schedulePendingRoutedContinuations()
-          return
-        }
-        activeTask = freshTask
-        if (
-          targetActor !== freshInput.actor &&
-          isAgentInPair(targetActor, [freshTask.owner, freshTask.reviewer])
-        ) {
-          this.core.conversations.adoptOpenModeInputRecipient(sessionId, freshInput.id, targetActor)
-        }
-      }
+      if (explicitRole && prefix.pact !== 'plan') targetActor = explicitRole.agentId
       next = this.core.conversations.workflowReply(activeTask, targetActor, askOnly)
       if (askOnly && next.stage !== 'reply') {
         this.core.publish(
@@ -1196,11 +765,25 @@ export class CollaborationAndHandoffCoordinator {
         return
       }
       if (!askOnly) next.latestUserMessageId = input.id
+    } else if (explicitRole && prefix.pact !== 'plan') {
+      targetActor = explicitRole.agentId
+    } else if (frozenTargetRoleId === LEAD_ROLE_ID) {
+      targetActor = session.settings.lead.agentId
     }
+    const resolvedQueuedRoleId =
+      prefix.pact === 'plan'
+        ? LEAD_ROLE_ID
+        : frozenRole
+          ? frozenRole.id
+          : explicitRole
+            ? explicitRole.id
+            : frozenTargetRoleId
     const currentDrafts = this.core.conversations.readPage({ scope: 'drafts', sessionId })
     if (currentDrafts.scope !== 'drafts') return
     const queuedSession = this.core.sessions.find(sessionId)
-    const queuedPair = queuedSession ? resolveActiveAgentPair(queuedSession.settings) : undefined
+    const queuedLeadAndAdvisor = queuedSession
+      ? resolveSessionLeadAndAdvisor(queuedSession.settings)
+      : undefined
     const result = await this.core.sendAndSteer.enqueueSend(
       {
         sessionId,
@@ -1225,7 +808,6 @@ export class CollaborationAndHandoffCoordinator {
         ...(next
           ? { collaboration: next, expectedCollaborationRevision: activeTask!.revision }
           : {}),
-        queuedRolePolicy: input.metadata.rolePolicy,
         queuedRoute:
           input.metadata.route?.type === 'all'
             ? 'firstAgentId' in input.metadata.route && 'secondAgentId' in input.metadata.route
@@ -1233,9 +815,19 @@ export class CollaborationAndHandoffCoordinator {
               : {
                   type: 'all',
                   firstAgentId: targetActor,
-                  secondAgentId: otherAgent(targetActor, queuedPair),
+                  secondAgentId:
+                    queuedLeadAndAdvisor && queuedLeadAndAdvisor[0] === targetActor
+                      ? queuedLeadAndAdvisor[1]
+                      : (queuedLeadAndAdvisor?.[0] ?? targetActor),
                 }
             : { type: 'agent', agentId: targetActor },
+        ...(resolvedQueuedRoleId ? { queuedRoleId: resolvedQueuedRoleId } : {}),
+        ...(effectiveFrozenRoleCapability
+          ? { queuedRoleCapability: effectiveFrozenRoleCapability }
+          : {}),
+        ...(prefix.pact === 'plan' && input.metadata.planReviewerRoleId
+          ? { queuedPlanReviewerRoleId: input.metadata.planReviewerRoleId }
+          : {}),
         preserveDraftComments: true,
         receivedInputId: input.id,
         receivedComments: input.comments,
@@ -1248,240 +840,6 @@ export class CollaborationAndHandoffCoordinator {
       this.core.publish(
         this.core.conversations.pauseConversationQueue(sessionId, result.error.message),
       )
-    }
-  }
-
-  private async beginPendingRoutedContinuation(
-    pending: PendingRoutedContinuation,
-    context: {
-      cwd: string
-      settings: DefaultSessionSettings
-      settingsRevision: number
-      executablePaths: Record<RuntimeAgentId, string>
-    },
-    signal: AbortSignal,
-  ): Promise<
-    | {
-        started: ReturnType<ConversationRepository['beginRoutedContinuation']>
-        prompt: AgentPromptEnvelope
-      }
-    | undefined
-  > {
-    const message = this.core.conversations.internalMessage(
-      pending.userMessageId,
-      pending.sessionId,
-    )
-    if (message?.route?.type !== 'all') return undefined
-    const agentId = pending.agentId
-    const adapter = await this.core.adapterFor(
-      pending.sessionId,
-      agentId,
-      context.executablePaths[agentId],
-      signal,
-      context.cwd,
-    )
-    const nativeContext = this.core.conversations.nativeContext(pending.sessionId, agentId)
-    if (nativeContext && nativeContext.continuationState !== 'ready') {
-      return undefined
-    }
-    const frozen = this.core.conversations.skillInvocation(pending.userMessageId)
-    if (frozen) {
-      const current = await this.core.skills.skillBindings(
-        pending.sessionId,
-        agentId,
-        signal,
-        true,
-        true,
-      )
-      if (
-        frozen.bindings
-          .filter((entry) => entry.agentId === agentId)
-          .some((entry) => !current.some((item) => item.id === entry.id))
-      ) {
-        throw new RunOperationConflictError(
-          'The secondary Agent Skill catalog changed. Its stage was not sent; the first answer is preserved.',
-        )
-      }
-    }
-    const comments: AnchoredComment[] = []
-    const handoff = await this.core.contextBroker.collectHandoff({
-      sessionId: pending.sessionId,
-      targetAgentId: agentId,
-      signal,
-      excludeMessageId: pending.userMessageId,
-      throughSequence: message.sequence - 1,
-    })
-    const prompt = this.core.contextBroker.buildPromptEnvelope({
-      sessionId: pending.sessionId,
-      message: { id: message.id, content: message.content },
-      comments,
-      handoff,
-    })
-    this.core.contextBroker.assertPromptFitsBudget(prompt)
-    adapter.preflightPrompt?.({
-      runId: randomUUID(),
-      sessionId: pending.sessionId,
-      ...(nativeContext ? { nativeSessionId: nativeContext.nativeSessionId } : {}),
-      peerAssistanceAllowed: false,
-      cwd: context.cwd,
-      promptEnvelope: prompt,
-      model: context.settings.agents[agentId].model,
-      effort: context.settings.agents[agentId].effort,
-    })
-    if (this.core.gate.hasBlockingBackgroundWork(pending.sessionId)) return undefined
-    return {
-      started: this.core.conversations.beginRoutedContinuation({
-        sessionId: pending.sessionId,
-        userMessageId: pending.userMessageId,
-        agentId,
-        settingsRevision: context.settingsRevision,
-        model: context.settings.agents[agentId].model,
-        effort: context.settings.agents[agentId].effort,
-        handoffSourceRefs: handoff.sourceRefs,
-      }),
-      prompt,
-    }
-  }
-
-  async executeRoutedContinuation(
-    execution: ActiveExecution,
-    userMessageId: string,
-    cwd: string,
-    settings: DefaultSessionSettings,
-    executablePaths: Record<RuntimeAgentId, string>,
-  ): Promise<void> {
-    const message = this.core.conversations.internalMessage(userMessageId, execution.run.sessionId)
-    if (message?.route?.type !== 'all') return
-    const pending = this.core.conversations
-      .pendingRoutedContinuations()
-      .find((entry) => entry.userMessageId === userMessageId)
-    if (!pending) {
-      execution.protectedAgentId = undefined
-      return
-    }
-    execution.protectedAgentId = pending.agentId
-    const continuationAbort = new AbortController()
-    execution.continuationAbortController = continuationAbort
-    let prepared: Awaited<
-      ReturnType<CollaborationAndHandoffCoordinator['beginPendingRoutedContinuation']>
-    >
-    try {
-      prepared = await this.beginPendingRoutedContinuation(
-        pending,
-        {
-          cwd,
-          settings,
-          settingsRevision: execution.run.settingsRevision,
-          executablePaths,
-        },
-        continuationAbort.signal,
-      )
-    } finally {
-      if (execution.continuationAbortController === continuationAbort) {
-        execution.continuationAbortController = undefined
-      }
-    }
-    if (!prepared || execution.cancelledByUser || continuationAbort.signal.aborted) return
-    const { started, prompt } = prepared
-    execution.run = started.run
-    execution.currentRunSettled = undefined
-    execution.protectedAgentId = started.run.agentId
-    this.core.publish(started.patch)
-    await this.core.executor.executeAttempts(
-      execution,
-      started.run,
-      prompt,
-      cwd,
-      settings,
-      executablePaths,
-    )
-  }
-
-  async preparePendingRoutedContinuation(
-    pending: PendingRoutedContinuation,
-    continuation: PreparingContinuation,
-  ): Promise<void> {
-    try {
-      const preparedSession = await this.core.prepareSession(
-        pending.sessionId,
-        continuation.controller.signal,
-        [pending.agentId],
-      )
-      if (!preparedSession.ok) {
-        throw new AgentExecutionError('runtime_incompatible', preparedSession.error.message, false)
-      }
-      if (
-        this.core.disposed ||
-        continuation.controller.signal.aborted ||
-        this.core.preparingContinuations.get(pending.sessionId) !== continuation
-      ) {
-        return
-      }
-      const context = preparedSession.value
-      const source = this.core.conversations.internalMessage(
-        pending.userMessageId,
-        pending.sessionId,
-      )
-      const firstRun = source?.runId ? this.core.conversations.findRun(source.runId) : undefined
-      const frozenSettings =
-        firstRun &&
-        this.core.sessions.findSettingsRevision(pending.sessionId, firstRun.settingsRevision)
-      if (!firstRun || !frozenSettings) {
-        throw new RunOperationConflictError('The original routed task settings are unavailable.')
-      }
-      const prepared = await this.beginPendingRoutedContinuation(
-        pending,
-        {
-          cwd: context.projectDirectory,
-          settings: frozenSettings,
-          settingsRevision: firstRun.settingsRevision,
-          executablePaths: context.executablePaths,
-        },
-        continuation.controller.signal,
-      )
-      if (
-        !prepared ||
-        this.core.disposed ||
-        continuation.controller.signal.aborted ||
-        this.core.preparingContinuations.get(pending.sessionId) !== continuation
-      ) {
-        return
-      }
-      this.core.preparingContinuations.delete(pending.sessionId)
-      this.core.publish(prepared.started.patch)
-      void this.core.executor.trackExecution(prepared.started.run, (execution) =>
-        this.core.executor.executeAttempts(
-          execution,
-          prepared.started.run,
-          prepared.prompt,
-          context.projectDirectory,
-          frozenSettings,
-          context.executablePaths,
-        ),
-      )
-    } catch (error) {
-      if (
-        !this.core.disposed &&
-        !continuation.controller.signal.aborted &&
-        this.core.preparingContinuations.get(pending.sessionId) === continuation
-      ) {
-        this.core.publish(
-          this.core.conversations.failPendingRoutedContinuation(
-            pending.sessionId,
-            pending.userMessageId,
-            pending.agentId,
-            pendingContinuationFailureCopy(pending.agentId, error),
-          ),
-        )
-      }
-    } finally {
-      if (this.core.preparingContinuations.get(pending.sessionId) === continuation) {
-        this.core.preparingContinuations.delete(pending.sessionId)
-      }
-      if (!this.core.disposed) {
-        this.core.publish(this.core.conversations.metadataPatch(pending.sessionId))
-      }
-      this.schedulePendingRoutedContinuations()
     }
   }
 
@@ -1510,35 +868,7 @@ export class CollaborationAndHandoffCoordinator {
   }
 
   private async resumePendingRoutedContinuations(): Promise<void> {
-    for (const pending of this.core.conversations.pendingPreparedInformationDefaults()) {
-      if (this.core.disposed || this.core.gate.operationCount() >= MAX_AGENT_OPERATIONS) break
-      if (this.core.gate.hasSessionOperation(pending.sessionId)) continue
-      const prepared = this.core.conversations.takePreparedInformationDefault(pending.batchId)
-      if (!prepared || 'paused' in prepared) {
-        this.core.publish(
-          this.core.conversations.metadataPatch(pending.sessionId, {
-            draftsChanged: Boolean(prepared?.draftsChanged),
-          }),
-        )
-        continue
-      }
-      const sending = this.core.sendAndSteer.enqueueSend(prepared.input, {
-        preparedInput: prepared.receipt,
-      })
-      void sending
-        .finally(() => {
-          const draftsChanged = this.core.conversations.cancelPreparedInputDispatch(
-            prepared.receipt,
-            'preparation_failed',
-          )
-          if (!this.core.disposed) {
-            this.core.publish(
-              this.core.conversations.metadataPatch(pending.sessionId, { draftsChanged }),
-            )
-          }
-        })
-        .catch(() => undefined)
-    }
+    this.core.delegations?.reconcilePendingSessions()
     for (const pending of this.core.conversations.pendingCollaborationInputs()) {
       void this.dispatchReceivedInput(pending.sessionId).catch(() => {
         if (
@@ -1591,26 +921,5 @@ export class CollaborationAndHandoffCoordinator {
         this.core.pendingContinuationWakeAgain = true
       }
     }
-    for (const pending of this.core.conversations.pendingRoutedContinuations()) {
-      if (
-        this.core.disposed ||
-        this.core.gate.nativeQuitSealed() ||
-        this.core.conversations.nativeRecoveryBlocksInput(pending.sessionId) ||
-        this.core.gate.hasSessionOperation(pending.sessionId) ||
-        this.core.gate.operationCount() >= MAX_AGENT_OPERATIONS
-      ) {
-        continue
-      }
-      const continuation: PreparingContinuation = {
-        sessionId: pending.sessionId,
-        userMessageId: pending.userMessageId,
-        protectedAgentId: pending.agentId,
-        controller: new AbortController(),
-      }
-      this.core.preparingContinuations.set(pending.sessionId, continuation)
-      this.core.workspaceChanges?.cancelUndoForNativeSession(pending.sessionId)
-      continuation.completion = this.preparePendingRoutedContinuation(pending, continuation)
-    }
-    void this.core.recovery.resumeAutomaticRecovery().catch(() => undefined)
   }
 }

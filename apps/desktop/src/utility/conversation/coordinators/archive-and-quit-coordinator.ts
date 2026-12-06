@@ -282,15 +282,16 @@ export class ArchiveAndQuitCoordinator {
         quitOwner.sealed = false
         quitOwner.expired = true
         this.core.collaboration.schedulePendingRoutedContinuations()
+        this.core.delegations.reconcilePendingSessions()
       }
     }, NATIVE_QUIT_PREPARATION_MS)
     quitOwner.timer.unref()
     try {
       const rows = this.liveNativeRows()
       const identities = new Set([...rows.running, ...rows.attention].map((row) => row.sessionId))
-      for (const sessionId of this.core.scheduling.decisionSessionIds()) identities.add(sessionId)
       for (const owner of this.core.preparingSends.values()) identities.add(owner.input.sessionId)
       for (const owner of this.core.preparingContinuations.values()) identities.add(owner.sessionId)
+      for (const id of this.core.delegations.activeSessionIds()) identities.add(id)
       for (const sessionId of this.core.routingOpenInputs.keys()) identities.add(sessionId)
       for (const id of this.core.nativeRebuilds.keys()) identities.add(id)
       for (const key of this.core.nativeChecks.keys()) identities.add(key.split(':')[0]!)
@@ -320,11 +321,6 @@ export class ArchiveAndQuitCoordinator {
       const activeCount =
         identities.size +
         unsettled.count +
-        Number(
-          this.core.decisionRuntime?.sessionId === null ||
-            this.core.decisionRecoveryOwner?.sessionId === null ||
-            this.core.conversations.activeSchedulingRuntimeOwner()?.sessionId === null,
-        ) +
         Number(
           (otherPreparationActive || this.core.unrecordedArchiveFailureOverflow) &&
             identities.size === 0 &&
@@ -373,6 +369,7 @@ export class ArchiveAndQuitCoordinator {
     owner.sealed = false
     owner.expired = true
     this.core.collaboration.schedulePendingRoutedContinuations()
+    this.core.delegations.reconcilePendingSessions()
     return { ok: true, value: { operationId: input.operationId, cancelled: true } }
   }
 
@@ -556,6 +553,8 @@ export class ArchiveAndQuitCoordinator {
       add(entry.input.sessionId, `send:${entry.input.clientMessageId}`, 'preparing')
     for (const entry of this.core.preparingContinuations.values())
       add(entry.sessionId, `route:${entry.userMessageId}:${entry.protectedAgentId}`, 'continuing')
+    for (const { sessionId, identity } of this.core.delegations.activeSessionIdentities())
+      add(sessionId, identity, 'continuing')
     for (const entry of this.core.conversations.pendingRoutedContinuations(scope))
       add(entry.sessionId, `pending:${entry.userMessageId}:${entry.agentId}`, 'continuing')
     for (const entry of this.core.conversations.archives.pendingInputs(scope))
@@ -573,7 +572,6 @@ export class ArchiveAndQuitCoordinator {
       )
     const tasks = exceedsTaskLimit ? allTasks.slice(0, WORKSPACE_ARCHIVE_TASK_LIMIT) : allTasks
     const unsupported =
-      [...this.core.scheduling.decisionSessionIds()].some(belongs) ||
       [...this.core.nativeRebuilds.keys()].some(belongs) ||
       [...this.core.nativeForks.values()].some(
         (entry) =>
@@ -773,6 +771,7 @@ export class ArchiveAndQuitCoordinator {
           (sessionId) =>
             this.core.activeExecutions.has(sessionId) ||
             this.core.preparingContinuations.has(sessionId) ||
+            this.core.delegations.isAdvancingOrPreparing(sessionId) ||
             this.core.routingOpenInputs.has(sessionId) ||
             [...this.core.preparingSends.values()].some(
               (entry) => entry.input.sessionId === sessionId,
@@ -925,6 +924,7 @@ export class ArchiveAndQuitCoordinator {
                 (entry) => entry.input.sessionId === task.sessionId,
               ) ||
               this.core.preparingContinuations.has(task.sessionId) ||
+              this.core.delegations.isAdvancingOrPreparing(task.sessionId) ||
               this.core.routingOpenInputs.has(task.sessionId) ||
               this.core.workspaceChanges?.hasPendingFinalization({
                 kind: 'session',
@@ -1075,9 +1075,6 @@ export class ArchiveAndQuitCoordinator {
     this.core.pendingContinuationImmediate = undefined
     this.core.workflowCandidateCursor = undefined
     this.core.workflowCandidateRescan = false
-    this.core.decisionRuntime?.controller.abort()
-    const decisionCleanup = this.core.decisionRuntime?.runtime?.dispose().catch(() => false)
-    this.core.decisionConnection = undefined
     const markdownCleanup: Promise<unknown>[] = [this.core.markdownTail]
     if (this.core.markdownWorker) markdownCleanup.push(this.core.markdownWorker.terminate())
     const forkOwners = [...this.core.nativeForks.values()]
@@ -1195,6 +1192,7 @@ export class ArchiveAndQuitCoordinator {
     for (const execution of executions) execution.abortController.abort()
     for (const admission of preparing) admission.controller.abort()
     for (const continuation of preparingContinuations) continuation.controller.abort()
+    const delegationShutdownTasks = this.core.delegations.abortPreparationsForShutdown()
     for (const controller of this.core.routingOpenInputs.values()) controller.abort()
     for (const rebuild of nativeRebuilds) rebuild.abortController.abort()
     for (const enrichment of titleEnrichments) enrichment.abortController.abort()
@@ -1308,8 +1306,6 @@ export class ArchiveAndQuitCoordinator {
 
     const baseCleanupTasks: Promise<unknown>[] = [
       ...markdownCleanup,
-      ...(decisionCleanup ? [decisionCleanup] : []),
-      ...(this.core.decisionRecovery ? [this.core.decisionRecovery] : []),
       ...[...this.core.collaborationActions.values()].map((owner) => owner.task),
       ...adapters.map(async ({ adapter, disposeExtra }) => {
         await Promise.all([
@@ -1329,6 +1325,7 @@ export class ArchiveAndQuitCoordinator {
       ...preparingContinuations.flatMap((continuation) =>
         continuation.completion ? [continuation.completion] : [],
       ),
+      ...delegationShutdownTasks,
       ...nativeRebuilds.flatMap((rebuild) => (rebuild.completion ? [rebuild.completion] : [])),
     ]
     const retryablePhysicalTasks: Promise<unknown>[] = [
@@ -1383,8 +1380,7 @@ export class ArchiveAndQuitCoordinator {
     this.core.notificationListeners.clear()
     await this.core.images?.dispose()
     const baseRejected = baseCleanupResults.find((result) => result.status === 'rejected')
-    const decisionFailed = (await decisionCleanup) === false
-    if (!flushed || decisionFailed || baseRejected?.status === 'rejected') {
+    if (!flushed || baseRejected?.status === 'rejected') {
       this.core.permanentShutdownFailure = new Error(
         'Pact could not finish all output commits and resource cleanup before shutdown.',
         ...(baseRejected?.status === 'rejected' ? [{ cause: baseRejected.reason }] : []),

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import type { SchedulingCheckPhysicalOwner } from '@pact/contracts'
+import type { NativeCheckPhysicalOwner } from '@pact/contracts'
 
 import { NativeCheckOperation } from './native-check-operation'
 
@@ -50,7 +50,7 @@ describe('native readback physical scope', () => {
       physical = Promise.withResolvers<void>(),
       controller = new AbortController()
     let scopeSignal: AbortSignal | undefined
-    const report = vi.fn<(owner: SchedulingCheckPhysicalOwner) => void>()
+    const report = vi.fn<(owner: NativeCheckPhysicalOwner) => void>()
     const check = owner.begin(
       controller.signal,
       async (signal) => {

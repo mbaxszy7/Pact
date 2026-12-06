@@ -44,12 +44,15 @@ import {
 export interface ClaudePermissionHandlerInput {
   readonly cwd: string
   readonly permissionMode?: SessionPermissionMode | undefined
+  readonly readOnly?: boolean | undefined
+  readonly allowAskUserQuestion?: boolean | undefined
   readonly requestPermission?: NativePermissionRequester | undefined
   readonly requestUserInput?: NativeUserInputRequester | undefined
 }
 
 export interface ClaudeElicitationHandlerInput {
   readonly requestUserInput?: NativeUserInputRequester | undefined
+  readonly allowElicitation?: boolean | undefined
 }
 
 /** Custom SDK spawns leave stderr to this actor owner; never retain its contents. */
@@ -437,6 +440,13 @@ export function permissionHandler(
       }))
     }
     if (toolName === 'AskUserQuestion') {
+      if (input.readOnly && input.allowAskUserQuestion !== true) {
+        return Promise.resolve({
+          ...denied,
+          message:
+            'Interactive user questions are disabled during this read-only specialist turn. Finish with your read-only analysis.',
+        })
+      }
       if (
         !input.requestUserInput ||
         signal.aborted ||
@@ -475,6 +485,13 @@ export function permissionHandler(
       })()
       pending.set(key, task)
       return task
+    }
+    if (input.readOnly) {
+      return Promise.resolve({
+        ...denied,
+        message:
+          'This turn is physically read-only. Workspace edits, shell execution, and permission prompts are denied.',
+      })
     }
     if (fullAccess)
       return Promise.resolve({
@@ -614,6 +631,9 @@ export function elicitationHandler(
 ): OnElicitation {
   const pending = new Map<string, ReturnType<OnElicitation>>()
   return (request, options) => {
+    if (input.allowElicitation === false) {
+      return Promise.resolve({ action: 'decline' as const })
+    }
     const existing = pending.get(options.requestId)
     if (existing) return existing
     const signal = AbortSignal.any([providerSignal, options.signal])

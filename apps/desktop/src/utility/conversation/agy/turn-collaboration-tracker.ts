@@ -2,6 +2,7 @@ import type { AgentRunInput } from '@pact/agent-runtime'
 import type {
   CollaborationInputObservation,
   CollaborationReviewObservation,
+  DelegateRoleInput,
   NormalizedAgentEvent,
 } from '@pact/contracts'
 
@@ -12,6 +13,8 @@ import type { AgyAdapterRuntime } from './adapter-runtime'
 import type { AgyRunMcpServer } from './peer-mcp-server'
 import type { ActiveAgyRun } from './types'
 
+import { recordDiagnostic } from '../../../diagnostics/utility-log'
+import { classifyAgentError } from '../agent-execution-error'
 import { mergeWorkflowInput, mergeWorkflowReview } from '../collaboration-answer'
 import { computeRetainedPlanTextBytes } from './frame-validator'
 
@@ -44,6 +47,7 @@ export class AgyTurnCollaborationTracker {
   private publishedOpenPlan: { nativeId: string; text: string } | undefined
   private openPlanPublishFailed = false
   private openPlanUnavailableRecorded = false
+  private readonly pendingDelegationCommits: Promise<void>[] = []
 
   constructor(private readonly options: AgyTurnCollaborationTrackerOptions) {}
 
@@ -151,7 +155,64 @@ export class AgyTurnCollaborationTracker {
           input.host?.workflow?.recordPlanUnavailable?.()
         }
       },
+      onDelegationPromoted: ({
+        nativeCallId,
+        args,
+      }: {
+        readonly nativeCallId: string
+        readonly args: DelegateRoleInput
+      }) => {
+        const enqueue = input.host?.workflow?.enqueueDelegation
+        if (typeof enqueue !== 'function') return
+        const pending = Promise.resolve()
+          .then(() =>
+            enqueue({
+              nativeCallId,
+              roleSlug: args.roleSlug,
+              goal: args.goal,
+              doneCriteria: args.doneCriteria,
+              ...(args.contextRefs !== undefined ? { contextRefs: args.contextRefs } : {}),
+              ...(args.suggestedPaths !== undefined ? { suggestedPaths: args.suggestedPaths } : {}),
+            }),
+          )
+          .then((result) => {
+            if (!result.ok) {
+              recordDiagnostic({
+                operation: 'native_check',
+                phase: 'blocked',
+                level: 'warn',
+                scope: 'run',
+                sessionId: input.sessionId,
+                runId: input.runId,
+                agentId: 'agy',
+                runtimeBoundary: 'workflow_reconcile',
+                code: 'CONFLICT',
+              })
+            }
+            return undefined
+          })
+          .catch((error: unknown) => {
+            const classified = classifyAgentError(error)
+            recordDiagnostic({
+              operation: 'native_check',
+              phase: 'failed',
+              level: 'error',
+              scope: 'run',
+              sessionId: input.sessionId,
+              runId: input.runId,
+              agentId: 'agy',
+              runtimeBoundary: 'workflow_reconcile',
+              code: classified.kind,
+            })
+          })
+        this.pendingDelegationCommits.push(pending)
+      },
     }
+  }
+
+  async flushPendingDelegationCommits(): Promise<void> {
+    if (this.pendingDelegationCommits.length === 0) return
+    await Promise.allSettled(this.pendingDelegationCommits.splice(0))
   }
 
   /**

@@ -11,6 +11,7 @@ import {
   projectFileSchema,
   type AnchoredComment,
   type FileCommentAnchor,
+  defaultBuiltInAdvisorRole,
 } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 
@@ -51,17 +52,8 @@ beforeEach(async () => {
   database.sessionRepository.create(
     { id: sessionId, projectId, title: 'Reader fixture', createdAt },
     {
-      primaryAgentId: 'codex',
-      secondaryAgentId: 'claude',
-      agents: {
-        claude: { model: null, effort: null },
-        codex: { model: null, effort: null },
-        agy: { model: null, effort: null },
-      },
-      maxDiscussionRounds: 6,
-
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: 'codex', model: null, effort: null },
+      roles: [defaultBuiltInAdvisorRole('claude')],
     },
   )
   reader = new ProjectFileReader(

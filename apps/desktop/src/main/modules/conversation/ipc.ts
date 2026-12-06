@@ -5,11 +5,8 @@ import type { RpcResult } from '@pact/contracts'
 
 import {
   collaborationActionInputSchema,
-  relayDecisionAnswerSchema,
-  preparedInputContinueSchema,
-  relayDecisionReceiptReadSchema,
-  relayDecisionReceiptSchema,
-  rpcResultSchema,
+  revokeDelegationPolicyInputSchema,
+  roleDelegationRespondInputSchema,
 } from '@pact/contracts'
 import {
   imageWriteInputSchema,
@@ -41,8 +38,6 @@ import {
   readSideChatReceiptInputSchema,
   sessionForkInputSchema,
   sideChatSyncMainInputSchema,
-  peerProposalAcceptInputSchema,
-  peerProposalDismissInputSchema,
   utf8ByteLength,
   IPC_CHANNELS,
 } from '@pact/contracts'
@@ -59,24 +54,6 @@ export function registerConversationIpcHandlers(
   trust: RendererTrust,
   utilityClient: UtilityProcessClient,
 ): ConversationIpcRegistration {
-  ipcMain.handle(IPC_CHANNELS.preparedInputContinue, async (event, raw: unknown) => {
-    trust.assertTrustedMainFrame(event)
-    return rpcResultSchema(conversationPatchSchema).parse(
-      await utilityClient.continuePreparedConversationInput(preparedInputContinueSchema.parse(raw)),
-    )
-  })
-  ipcMain.handle(IPC_CHANNELS.relayDecisionAnswer, async (event, raw: unknown) => {
-    trust.assertTrustedMainFrame(event)
-    return rpcResultSchema(relayDecisionReceiptSchema).parse(
-      await utilityClient.answerRelayDecision(relayDecisionAnswerSchema.parse(raw)),
-    )
-  })
-  ipcMain.handle(IPC_CHANNELS.relayDecisionReceiptRead, async (event, raw: unknown) => {
-    trust.assertTrustedMainFrame(event)
-    return rpcResultSchema(relayDecisionReceiptSchema).parse(
-      await utilityClient.getRelayDecisionReceipt(relayDecisionReceiptReadSchema.parse(raw)),
-    )
-  })
   // Each trusted renderer document owns only its unsubmitted input parts.
   // A new UUID on navigation/restart prevents recycled WebContents IDs from taking ownership.
   const inputOwners = new Map<WebContents, { key: string; release: () => void }>()
@@ -178,6 +155,26 @@ export function registerConversationIpcHandlers(
       : {
           ok: false,
           error: { code: 'VALIDATION', message: 'Choose a current collaboration action.' },
+        }
+  })
+  ipcMain.handle(IPC_CHANNELS.delegationRespond, (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const parsed = roleDelegationRespondInputSchema.safeParse(raw)
+    return parsed.success
+      ? utilityClient.respondRoleDelegation(parsed.data)
+      : {
+          ok: false,
+          error: { code: 'VALIDATION', message: 'Choose a valid delegation decision.' },
+        }
+  })
+  ipcMain.handle(IPC_CHANNELS.delegationPolicyRevoke, (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const parsed = revokeDelegationPolicyInputSchema.safeParse(raw)
+    return parsed.success
+      ? utilityClient.revokeDelegationPolicy(parsed.data)
+      : {
+          ok: false,
+          error: { code: 'VALIDATION', message: 'Choose a valid delegation policy to revoke.' },
         }
   })
   ipcMain.handle(IPC_CHANNELS.skillCatalogRead, (event, input: unknown) => {
@@ -434,28 +431,6 @@ export function registerConversationIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.peerProposalAccept, (event, rawInput: unknown) => {
-    trust.assertTrustedMainFrame(event)
-    const input = peerProposalAcceptInputSchema.safeParse(rawInput)
-    return input.success
-      ? utilityClient.acceptPeerProposal(input.data)
-      : Promise.resolve({
-          ok: false as const,
-          error: { code: 'VALIDATION' as const, message: 'Choose a valid peer request.' },
-        })
-  })
-
-  ipcMain.handle(IPC_CHANNELS.peerProposalDismiss, (event, rawInput: unknown) => {
-    trust.assertTrustedMainFrame(event)
-    const input = peerProposalDismissInputSchema.safeParse(rawInput)
-    return input.success
-      ? utilityClient.dismissPeerProposal(input.data)
-      : Promise.resolve({
-          ok: false as const,
-          error: { code: 'VALIDATION' as const, message: 'Choose a valid peer request.' },
-        })
-  })
-
   ipcMain.handle(IPC_CHANNELS.nativeContextRebuild, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = nativeContextRebuildInputSchema.safeParse(rawInput)
@@ -642,6 +617,9 @@ export function registerConversationIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.skillCatalogRead)
     ipcMain.removeHandler(IPC_CHANNELS.skillDocumentRead)
     ipcMain.removeHandler(IPC_CHANNELS.skillDocumentCancel)
+    ipcMain.removeHandler(IPC_CHANNELS.collaborationAction)
+    ipcMain.removeHandler(IPC_CHANNELS.delegationRespond)
+    ipcMain.removeHandler(IPC_CHANNELS.delegationPolicyRevoke)
     ipcMain.removeHandler(IPC_CHANNELS.conversationGet)
     ipcMain.removeHandler(IPC_CHANNELS.conversationSend)
     ipcMain.removeHandler(IPC_CHANNELS.steerQueuedConversationMessage)
@@ -650,11 +628,6 @@ export function registerConversationIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.resumeConversationQueue)
     ipcMain.removeHandler(IPC_CHANNELS.setConversationQueueEnabled)
     ipcMain.removeHandler(IPC_CHANNELS.conversationStop)
-    ipcMain.removeHandler(IPC_CHANNELS.relayDecisionAnswer)
-    ipcMain.removeHandler(IPC_CHANNELS.preparedInputContinue)
-    ipcMain.removeHandler(IPC_CHANNELS.relayDecisionReceiptRead)
-    ipcMain.removeHandler(IPC_CHANNELS.peerProposalAccept)
-    ipcMain.removeHandler(IPC_CHANNELS.peerProposalDismiss)
     ipcMain.removeHandler(IPC_CHANNELS.conversationRetry)
     ipcMain.removeHandler(IPC_CHANNELS.nativeContextRebuild)
     ipcMain.removeHandler(IPC_CHANNELS.commentDraftSave)

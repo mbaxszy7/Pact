@@ -66,8 +66,8 @@ export class McpCallCorrelator {
 
   private titleConfirmed = false
   private pendingTitleOwner: string | undefined
-  private peerConfirmed = false
-  private pendingPeerOwner: string | undefined
+  private delegationConfirmed = false
+  private pendingDelegationOwner: string | undefined
   private openPlanFinalized = false
   private acknowledgedFinalOpenPlan = false
   private readonly confirmedPlanChunks: Buffer[] = []
@@ -114,8 +114,8 @@ export class McpCallCorrelator {
     return this.titleConfirmed || this.pendingTitleOwner !== undefined
   }
 
-  get isPeerSlotTaken(): boolean {
-    return this.peerConfirmed || this.pendingPeerOwner !== undefined
+  get isDelegationSlotTaken(): boolean {
+    return this.delegationConfirmed || this.pendingDelegationOwner !== undefined
   }
 
   get isOpenPlanFinalizedOrPendingFinal(): boolean {
@@ -267,6 +267,8 @@ export class McpCallCorrelator {
       bytes +=
         (entry.argsFingerprint?.approxBytes ?? 0) +
         (entry.claimedHttpArgsFingerprint?.approxBytes ?? 0)
+    } else if (entry.terminalArgsFingerprint) {
+      bytes += entry.terminalArgsFingerprint.approxBytes
     }
     return bytes
   }
@@ -542,8 +544,8 @@ export class McpCallCorrelator {
     if (this.pendingTitleOwner === ownerKey) {
       this.pendingTitleOwner = undefined
     }
-    if (this.pendingPeerOwner === ownerKey) {
-      this.pendingPeerOwner = undefined
+    if (this.pendingDelegationOwner === ownerKey) {
+      this.pendingDelegationOwner = undefined
     }
     this.markClaimedTokenConsumedForOwner(ownerKey, staged?.progressToken)
     const failedChunkIdx = this.pendingPlanChunks.findIndex(
@@ -635,8 +637,8 @@ export class McpCallCorrelator {
     if (this.pendingTitleOwner === oldOwnerKey) {
       this.pendingTitleOwner = newOwnerKey
     }
-    if (this.pendingPeerOwner === oldOwnerKey) {
-      this.pendingPeerOwner = newOwnerKey
+    if (this.pendingDelegationOwner === oldOwnerKey) {
+      this.pendingDelegationOwner = newOwnerKey
     }
     for (const chunk of this.pendingPlanChunks) {
       if (chunk.ownerKey === oldOwnerKey) {
@@ -1152,6 +1154,9 @@ export class McpCallCorrelator {
         ...(nextTrajectoryId !== undefined ? { trajectoryId: nextTrajectoryId } : {}),
         ...(nextStepIdx !== undefined ? { stepIdx: nextStepIdx } : {}),
         argsFingerprint: !isTerminal ? mergedFp : undefined,
+        ...(nextLifecycle === 'completed' && mergedFp !== undefined
+          ? { terminalArgsFingerprint: mergedFp }
+          : {}),
         explicitProgressToken: explicitToken,
         correlatedProgressToken: existing?.correlatedProgressToken,
         ...(existing?.claimedViaTokenless !== undefined
@@ -1317,7 +1322,11 @@ export class McpCallCorrelator {
         }
       }
       if (verdict === 'missing_acp_args') {
-        if (!allowExplicitMissingArgs || toolName === 'read_collaboration_source') {
+        if (
+          !allowExplicitMissingArgs ||
+          toolName === 'read_collaboration_source' ||
+          toolName === 'delegate_role'
+        ) {
           return { kind: 'wait' }
         }
       }
@@ -1466,7 +1475,7 @@ export class McpCallCorrelator {
             toolName,
             httpFingerprint,
             canonicalPt,
-            toolName !== 'read_collaboration_source',
+            toolName !== 'read_collaboration_source' && toolName !== 'delegate_role',
             checkRootProof,
           )
           finish(finalCheck, timer)
@@ -1694,8 +1703,8 @@ export class McpCallCorrelator {
     if (kind.type === 'title' && this.isTitleSlotTaken) {
       return { ok: false, error: 'A session title was already submitted in this turn.' }
     }
-    if (kind.type === 'peer' && this.isPeerSlotTaken) {
-      return { ok: false, error: 'This answer already has a peer request.' }
+    if (kind.type === 'delegate_role' && this.isDelegationSlotTaken) {
+      return { ok: false, error: 'Only one delegation may be queued per Lead turn.' }
     }
     if (kind.type === 'publish_plan_chunk' && this.isOpenPlanFinalizedOrPendingFinal) {
       return { ok: false, error: 'A published Plan has already been finalized in this root turn.' }
@@ -1753,8 +1762,8 @@ export class McpCallCorrelator {
     }
     if (kind.type === 'title') {
       this.pendingTitleOwner = ownerKey
-    } else if (kind.type === 'peer') {
-      this.pendingPeerOwner = ownerKey
+    } else if (kind.type === 'delegate_role') {
+      this.pendingDelegationOwner = ownerKey
     }
     return { ok: true, ownerKey }
   }
@@ -1917,8 +1926,10 @@ export class McpCallCorrelator {
     })
     if (!ownerKey) return undefined
     const entry = this.activeAcpToolCalls.get(info.toolCallId)
+    const accumulatedTerminalFp = entry?.terminalArgsFingerprint
     if (entry) {
       entry.promoted = true
+      entry.terminalArgsFingerprint = undefined
     }
     const staged = this.stagedOutcomes.get(ownerKey)
     this.stagedOutcomes.delete(ownerKey)
@@ -1928,17 +1939,43 @@ export class McpCallCorrelator {
       return undefined
     }
 
-    if (info.argsFingerprint !== undefined || info.args !== undefined) {
-      const incomingFp =
-        info.argsFingerprint ??
-        (info.args !== undefined ? buildCompactArgsFingerprint(info.args, true) : undefined)
-      if (
-        !incomingFp ||
-        compareArgsFingerprints(incomingFp, staged.httpFingerprint) === 'mismatch'
-      ) {
+    const incomingFp =
+      info.argsFingerprint ??
+      (info.args !== undefined ? buildCompactArgsFingerprint(info.args, true) : undefined)
+    let effectiveFp = accumulatedTerminalFp
+    if (incomingFp !== undefined) {
+      const merged = mergeArgsFingerprints(effectiveFp, incomingFp)
+      if (merged.kind === 'conflict') {
         this.cancelStagedOwner(ownerKey)
+        this.syncReservationAfterShrink()
         return undefined
       }
+      effectiveFp = merged.fingerprint
+    } else if (info.args !== undefined) {
+      this.cancelStagedOwner(ownerKey)
+      this.syncReservationAfterShrink()
+      return undefined
+    }
+
+    if (
+      staged.kind.type === 'delegate_role' &&
+      (!effectiveFp ||
+        effectiveFp.keyDigests.size === 0 ||
+        compareArgsFingerprints(effectiveFp, staged.httpFingerprint) === 'mismatch')
+    ) {
+      this.cancelStagedOwner(ownerKey)
+      this.syncReservationAfterShrink()
+      return undefined
+    }
+
+    if (
+      effectiveFp !== undefined &&
+      effectiveFp.keyDigests.size > 0 &&
+      compareArgsFingerprints(effectiveFp, staged.httpFingerprint) === 'mismatch'
+    ) {
+      this.cancelStagedOwner(ownerKey)
+      this.syncReservationAfterShrink()
+      return undefined
     }
 
     this.markClaimedTokenConsumedForOwner(ownerKey, staged.progressToken)
@@ -1950,18 +1987,22 @@ export class McpCallCorrelator {
         this.titleConfirmed = true
         promoted = kind
       }
-    } else if (kind.type === 'peer') {
-      if (this.pendingPeerOwner === ownerKey) this.pendingPeerOwner = undefined
-      if (!this.peerConfirmed && info.toolName === 'request_peer_assistance') {
-        this.peerConfirmed = true
-        promoted = kind
-      }
     } else if (kind.type === 'review') {
       promoted = info.toolName === 'submit_review' ? kind : undefined
     } else if (kind.type === 'input_result') {
       promoted = info.toolName === 'submit_input_result' ? kind : undefined
     } else if (kind.type === 'retain_plan') {
       promoted = info.toolName === 'retain_current_plan' ? kind : undefined
+    } else if (kind.type === 'delegate_role') {
+      if (this.pendingDelegationOwner === ownerKey) this.pendingDelegationOwner = undefined
+      if (!this.delegationConfirmed && info.toolName === 'delegate_role') {
+        this.delegationConfirmed = true
+        promoted = {
+          type: 'delegate_role',
+          nativeCallId: `agy:${info.toolCallId.slice(0, 220)}`,
+          args: kind.args,
+        }
+      }
     } else if (kind.type === 'publish_plan_chunk') {
       if (info.toolName === 'publish_plan') {
         const chunk = this.pendingPlanChunks.find((c) => c.ownerKey === ownerKey && !c.invalidated)
@@ -2087,7 +2128,7 @@ export class McpCallCorrelator {
   revokeRun(): void {
     this.revoked = true
     this.pendingTitleOwner = undefined
-    this.pendingPeerOwner = undefined
+    this.pendingDelegationOwner = undefined
     this.provisionalTokenOwners.clear()
     this.stagedOutcomes.clear()
     this.pendingPlanChunks.length = 0
@@ -2110,7 +2151,7 @@ export class McpCallCorrelator {
     this.provisionalTokenOwners.clear()
     this.stagedOutcomes.clear()
     this.pendingTitleOwner = undefined
-    this.pendingPeerOwner = undefined
+    this.pendingDelegationOwner = undefined
     this.pendingPlanChunks.length = 0
     this.confirmedPlanChunks.length = 0
     this.confirmedPlanBytes = 0

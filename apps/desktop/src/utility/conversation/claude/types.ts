@@ -14,7 +14,7 @@ import type {
   AgentSteerInput,
   AgentSteerResult,
 } from '@pact/agent-runtime'
-import type { NativeProbeResult, RuntimeAgentId } from '@pact/contracts'
+import type { NativeProbeResult } from '@pact/contracts'
 import type { DiagnosticEvent } from '@pact/contracts/diagnostics'
 
 import type { NativeCheckOperation } from '../native-check-operation'
@@ -107,8 +107,6 @@ export interface ClaudeAdapterRuntime {
   readonly id: 'claude'
   readonly executablePath: string
   readonly dependencies: ClaudeAgentDependencies
-  readonly resolvePeerTarget?: ((sessionId: string) => RuntimeAgentId | undefined) | undefined
-  readonly peerServerName: string
   readonly evidenceCacheWork: NativeMemoryReservation
   readonly nativeEvidence: Map<string, NativeProbeResult>
   readonly nativeRebuildReceipts: Map<string, ClaudeRebuildReceipt>

@@ -28,7 +28,6 @@ import {
   nativeWorkingMemoryCapacities,
   nativeWorkingMemoryDiagnostics,
 } from './conversation/native-working-memory'
-import { UtilityRelayCredentialClient } from './conversation/relay-credential-client'
 import { DefaultSessionSettings } from './default-session-settings/default-session-settings'
 import { configureOwnedProcessGroups } from './owned-process-group'
 import { ProjectCatalog } from './project-catalog/project-catalog'
@@ -303,7 +302,6 @@ async function bootstrap(
     workerTraffic,
   )
   await images.initialize()
-  const relayCredentialClient = new UtilityRelayCredentialClient(parentPort)
   const agyStorageTransport = new ElectronParentPortAgyStorageTransport(parentPort)
   agyStorageTransportOwner = agyStorageTransport
   configureDefaultAgyStorageTransport(agyStorageTransport)
@@ -378,15 +376,10 @@ async function bootstrap(
     runtimeDatabaseFile === ':memory:' ? undefined : workspaceOwner,
     images,
     workerTraffic,
-    (context) =>
-      relayCredentialClient.openActiveKey(openedDatabase.conversationRepository, context),
     terminalManager,
     resolveSessionWorkspaceRoot,
     sessionWorktrees,
   )
-  const unsubscribeScheduling = conversation.subscribeSchedulingChanges(() => {
-    parentPort.postMessage(utilityEventSchema.parse({ type: 'scheduling.changed.event' }))
-  })
   const unsubscribeNotifications = conversation.subscribeNotifications((event) => {
     parentPort.postMessage(utilityEventSchema.parse({ type: 'session.notification.event', event }))
   })
@@ -544,7 +537,6 @@ async function bootstrap(
       workspaceFileSearch.dispose()
       worktreeDelivery.cancelReadOperations()
       if (!shutdownBaseDone) {
-        unsubscribeScheduling()
         unsubscribeNotifications()
         await appUpdates.dispose()
         projectCatalog.dispose()
@@ -556,9 +548,6 @@ async function bootstrap(
               })
         // Await every request before closing its database, even if one owner's
         // cleanup fails. A failed owner never produces a successful flush ACK.
-        // Close credential admission before Conversation disposal; the private
-        // consume routes stay alive on parentPort through cleanup.
-        relayCredentialClient.dispose()
         const [
           runtimePrepResult,
           providerUsageResult,
@@ -732,7 +721,6 @@ async function bootstrap(
   const dispatcherContext = {
     openedDatabase,
     conversation: conversationOwner,
-    relayCredentialClient,
     appUpdates,
     runtimePreparation,
     defaultSessionSettings,
@@ -759,7 +747,6 @@ async function bootstrap(
   }
 
   parentPort.on('message', (event) => {
-    if (relayCredentialClient.consume(event.data)) return
     if (agyStorageTransport.consume(event.data, event.ports)) return
     if (terminalManager.consumeParentPortMessage(event.data, event.ports)) return
     if (receiveDiagnostic(event.data)) return

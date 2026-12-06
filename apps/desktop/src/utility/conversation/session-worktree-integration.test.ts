@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { ConversationPatch, DefaultSessionSettings } from '@pact/contracts'
 
+import { defaultBuiltInAdvisorRole } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 import { agentRuns, conversationMessages } from '@pact/persistence/schema'
 
@@ -25,16 +26,8 @@ const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/p
 const createdAt = '2026-11-30T00:00:00.000Z'
 
 const defaultSettings: DefaultSessionSettings = {
-  primaryAgentId: 'codex',
-  secondaryAgentId: 'claude',
-  agents: {
-    claude: { model: null, effort: null, speed: 'native' },
-    codex: { model: null, effort: null, speed: 'native' },
-    agy: { model: null, effort: null, speed: 'native' },
-  },
-  maxDiscussionRounds: 3,
-  maxReviewCycles: 2,
-  maxRepairAttempts: 2,
+  lead: { agentId: 'codex', model: null, effort: null, speed: 'native' },
+  roles: [defaultBuiltInAdvisorRole('claude')],
 }
 
 function git(cwd: string, args: string[]): string {
@@ -187,7 +180,6 @@ async function createIntegrationFixture(options?: { closeWorktreeTerminalsOk?: b
       runDirectoryWorker,
       resolveWorkspace,
     ),
-    undefined,
     undefined,
     undefined,
     undefined,

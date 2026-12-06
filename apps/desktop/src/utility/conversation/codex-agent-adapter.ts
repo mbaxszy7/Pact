@@ -29,11 +29,15 @@ import type {
   NativeEvidenceIdentity,
   NativeProbeResult,
   NormalizedAgentEvent,
-  RuntimeAgentId,
+  PactMcpServerName,
   SkillBinding,
 } from '@pact/contracts'
 
-import { nativeCodexSkillListSchema } from '@pact/contracts'
+import {
+  PACT_MCP_SERVER_NAMES,
+  nativeCodexSkillListSchema,
+  resolvePactMcpServerName,
+} from '@pact/contracts'
 
 import type { LogicalIpcWorkerTraffic } from '../../shared/logical-ipc-traffic'
 import type {
@@ -64,6 +68,7 @@ import {
 import {
   collaborationInstructions,
   collaborationPlanMode,
+  collaborationReviewMode,
   frozenSourceInstructions,
 } from './collaboration-prompt'
 import { cutoffSourceNavigator } from './frozen-source-reader'
@@ -102,13 +107,13 @@ export class CodexAgentAdapter implements AgentAdapter {
     processFactory?: CodexProcessFactory,
     nativeReadOptions: { storageRoot?: string } = {},
     ipcTraffic?: LogicalIpcWorkerTraffic,
-    resolvePeerTarget?: (sessionId: string) => RuntimeAgentId | undefined,
   ) {
     const evidenceCacheWork = new NativeWorkingMemory().reserve(0)
     const terminalEvidence = new Map<string, Extract<NativeProbeResult, { kind: 'ended' }>>()
     const nativeRebuildReceipts = new Map<string, NativeRebuildReceipt>()
     const loadedThreadIds = new Set<string>()
     const loadedThreadConfigurations = new Map<string, CodexRunConfiguration>()
+    const loadedThreadOwners = new Map<string, import('./codex/types').CodexLoadedThreadOwner>()
     const peerToolServer = new PactPeerToolServer()
     const nativeBackground = new Set<NativeBackground>()
     const pendingSettingsBarriers = new Map<string, CodexSettingsBarrier>()
@@ -128,7 +133,6 @@ export class CodexAgentAdapter implements AgentAdapter {
       processFactory,
       nativeReadOptions,
       ipcTraffic,
-      resolvePeerTarget,
       latestExecutorId: randomUUID(),
       evidenceCacheWork,
       terminalEvidence,
@@ -156,11 +160,10 @@ export class CodexAgentAdapter implements AgentAdapter {
       shutdownDeadlineAt: undefined,
       loadedThreadIds,
       loadedThreadConfigurations,
-      connectionPeerTarget: undefined,
-      currentPeerTarget: 'claude',
+      loadedThreadOwners,
+      loadedThreadOwnersEvicted: false,
       skillCatalogChanged: undefined,
       peerToolServer,
-      peerServerName: `pact_peer_${randomUUID().replaceAll('-', '')}`,
       nativeBackground,
       pendingSettingsBarriers,
       retiredNativeTurns,
@@ -173,8 +176,11 @@ export class CodexAgentAdapter implements AgentAdapter {
       get executorId() {
         return runtime.connection?.executorId ?? runtime.latestExecutorId
       },
-      withSourceCallable: (instructions: string) => {
-        const name = `mcp__${runtime.peerServerName}__read_collaboration_source`
+      withSourceCallable: (
+        instructions: string,
+        serverName: PactMcpServerName = PACT_MCP_SERVER_NAMES.lead,
+      ) => {
+        const name = `mcp__${serverName}__read_collaboration_source`
         return `${instructions}\nFor permitted Source reads in this current native Root, the exact CodeMode callable is tools[${JSON.stringify(name)}]. Bind that exact function before using it; do not guess an unqualified name or reuse a callable from another Root. This binding does not require a tool call when the current task forbids tools.`
       },
       beginNativeCheck: (signal, operation, context) =>
@@ -321,6 +327,12 @@ export class CodexAgentAdapter implements AgentAdapter {
         'The frozen Pact duty authorization is missing or inconsistent. Nothing was sent.',
         false,
       )
+    const mcpServerName = resolvePactMcpServerName({
+      roleId: input.roleId,
+      subagentDepth: input.subagentDepth,
+      hasReviewTool: collaborationReviewMode(workflow, authorization),
+    })
+    const roleInstructions = input.roleInstructions?.trim()
     const request = {
       id: Number.MAX_SAFE_INTEGER,
       method: 'turn/start',
@@ -339,9 +351,13 @@ export class CodexAgentAdapter implements AgentAdapter {
                           input.promptEnvelope.collaborationAuthorization,
                         )
                       : frozenSourceInstructions,
+                    mcpServerName,
                   ),
                 },
               ]
+            : []),
+          ...(roleInstructions
+            ? [{ type: 'text', text: `Role instructions:\n${roleInstructions}` }]
             : []),
           ...codexPromptInput(input.promptEnvelope),
         ],
@@ -435,6 +451,14 @@ export class CodexAgentAdapter implements AgentAdapter {
         )
       owner.steerInputIds.add(input.inputId)
       const ownerSourceReader = owner.input.host?.workflow?.sourceReader
+      const ownerMcpServerName = resolvePactMcpServerName({
+        roleId: owner.input.roleId,
+        subagentDepth: owner.input.subagentDepth,
+        hasReviewTool: collaborationReviewMode(
+          workflow,
+          input.promptEnvelope.collaborationAuthorization,
+        ),
+      })
       const response = await owner.connection!.request(
         'turn/steer',
         {
@@ -453,6 +477,7 @@ export class CodexAgentAdapter implements AgentAdapter {
                             input.promptEnvelope.collaborationAuthorization,
                           )
                         : frozenSourceInstructions,
+                      ownerMcpServerName,
                     ),
                   },
                 ]

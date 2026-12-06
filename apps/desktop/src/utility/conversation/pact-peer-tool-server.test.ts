@@ -4,6 +4,8 @@ import { setImmediate as immediate } from 'node:timers/promises'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
+  LEAD_ROLE_ID,
+  PACT_MCP_SERVER_NAMES,
   collaborationSourceAnyReadSchema,
   collaborationSourceReadSchema,
   type CollaborationSourceReadResult,
@@ -333,12 +335,12 @@ describe('PactPeerToolServer', () => {
     const server = new PactPeerToolServer()
     servers.push(server)
     const url = await server.start()
-    server.beginTurn('claude', true)
+    server.beginTurn('claude', false, undefined, true)
     const body = JSON.stringify({
       jsonrpc: '2.0',
       id: 1,
       method: 'tools/call',
-      params: { name: 'request_peer_assistance', arguments: { target: 'claude', kind: 'review' } },
+      params: { name: 'publish_session_title', arguments: { title: 'Earlier title' } },
     })
     const requests: ClientRequest[] = []
     const replies = Array.from(
@@ -365,7 +367,7 @@ describe('PactPeerToolServer', () => {
     await immediate()
     const saturated = await fetch(url, { method: 'POST', body })
     expect(saturated.status).toBe(429)
-    const current = server.beginTurn('claude', true)
+    const current = server.beginTurn('claude', false, undefined, true)
     for (const request of requests) request.end(body.slice(8))
     const results = await Promise.all(replies)
     expect(results.map((value) => jsonRpcResult(value).result.isError)).toEqual([
@@ -374,7 +376,7 @@ describe('PactPeerToolServer', () => {
       true,
       true,
     ])
-    expect(server.acceptCompleted({ target: 'claude', kind: 'review' }, current)).toBe(true)
+    expect(server.acceptSessionTitle({ title: 'Current title' }, current)).toBe('Current title')
   })
 
   it.each(['abort', 'timeout'])(
@@ -420,14 +422,14 @@ describe('PactPeerToolServer', () => {
     const server = new PactPeerToolServer()
     servers.push(server)
     const url = await server.start()
-    const receipt = server.beginTurn('claude', true)
+    const receipt = server.beginTurn('claude', false, undefined, true)
     const request = {
       jsonrpc: '2.0',
       id: 1,
       method: 'tools/call',
       params: {
-        name: 'request_peer_assistance',
-        arguments: { target: 'claude', kind: 'review', reason: 'Check the design.' },
+        name: 'publish_session_title',
+        arguments: { title: 'Check the design' },
       },
     }
     const first = jsonRpcResult(
@@ -439,22 +441,12 @@ describe('PactPeerToolServer', () => {
     )
     expect(first.result.isError).toBe(false)
     expect(first.result.structuredContent).toEqual({
-      pactPeerProposal: { accepted: true, receipt: server.capabilityReceipt },
+      pactSessionTitle: { accepted: true, receipt: server.capabilityReceipt },
     })
-    expect(server.acceptCompleted(request.params.arguments, receipt)).toBe(true)
-    expect(server.acceptCompleted(request.params.arguments, receipt)).toBe(false)
+    expect(server.acceptSessionTitle(request.params.arguments, receipt)).toBe('Check the design')
+    expect(server.acceptSessionTitle(request.params.arguments, receipt)).toBeUndefined()
 
-    const duplicate = jsonRpcResult(
-      await fetch(url, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ ...request, id: 2 }),
-      }).then((response) => response.json()),
-    )
-    // Native child/background Tool validation does not consume the root quota.
-    expect(duplicate.result.isError).toBe(false)
-
-    server.beginTurn('claude', true)
+    server.beginTurn('claude', false, undefined, true)
     for (let id = 3; id < 8; id += 1) {
       // oxlint-disable-next-line no-await-in-loop -- Sequential requests verify that a settled slot is reusable.
       const response = await fetch(url, {
@@ -470,18 +462,18 @@ describe('PactPeerToolServer', () => {
     const server = new PactPeerToolServer()
     servers.push(server)
     const url = await server.start()
-    const first = server.beginTurn('claude', true)
-    const second = server.beginTurn('claude', true)
-    const proposal = { target: 'claude', kind: 'review' }
+    const first = server.beginTurn('claude', false, undefined, true)
+    const second = server.beginTurn('claude', false, undefined, true)
+    const payload = { title: 'Stable title' }
     expect(await server.start()).toBe(url)
-    expect(server.acceptCompleted(proposal, first)).toBe(false)
-    expect(server.acceptCompleted(proposal, second)).toBe(true)
-    expect(server.acceptCompleted(proposal, second)).toBe(false)
+    expect(server.acceptSessionTitle(payload, first)).toBeUndefined()
+    expect(server.acceptSessionTitle(payload, second)).toBe('Stable title')
+    expect(server.acceptSessionTitle(payload, second)).toBeUndefined()
     server.endTurn(second)
-    expect(server.acceptCompleted(proposal, second)).toBe(false)
+    expect(server.acceptSessionTitle(payload, second)).toBeUndefined()
   })
 
-  it('rejects proposals when the current route disallows peer assistance', async () => {
+  it('rejects retired request_peer_assistance tool calls', async () => {
     const server = new PactPeerToolServer()
     servers.push(server)
     const url = await server.start()
@@ -973,68 +965,6 @@ describe('workflow tool root capabilities', () => {
     },
   )
 
-  it.each(['agy', 'claude', 'codex'] as const)(
-    'binds dynamic request_peer_assistance target enum [%s] and rejects inactive 3rd-agent targets',
-    async (expectedTarget) => {
-      const server = new PactPeerToolServer()
-      servers.push(server)
-      const url = await server.start()
-      const receipt = server.beginTurn(expectedTarget, true)
-      const listRes: unknown = await fetch(url, {
-        method: 'POST',
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
-      }).then((r) => r.json())
-      const resultObj =
-        typeof listRes === 'object' && listRes !== null ? Reflect.get(listRes, 'result') : undefined
-      const rawTools =
-        typeof resultObj === 'object' && resultObj !== null
-          ? Reflect.get(resultObj, 'tools')
-          : undefined
-      const tools = Array.isArray(rawTools) ? rawTools : []
-      const peerTool: unknown = tools.find(
-        (t): t is Record<string, unknown> =>
-          typeof t === 'object' &&
-          t !== null &&
-          Reflect.get(t, 'name') === 'request_peer_assistance',
-      )
-      const schemaObj =
-        typeof peerTool === 'object' && peerTool !== null
-          ? Reflect.get(peerTool, 'inputSchema')
-          : undefined
-      const propsObj =
-        typeof schemaObj === 'object' && schemaObj !== null
-          ? Reflect.get(schemaObj, 'properties')
-          : undefined
-      const targetProp =
-        typeof propsObj === 'object' && propsObj !== null
-          ? Reflect.get(propsObj, 'target')
-          : undefined
-      const targetEnum =
-        typeof targetProp === 'object' && targetProp !== null
-          ? Reflect.get(targetProp, 'enum')
-          : undefined
-      expect(targetEnum).toEqual([expectedTarget])
-
-      const otherTargets = (['agy', 'claude', 'codex'] as const).filter((a) => a !== expectedTarget)
-      for (const badTarget of otherTargets) {
-        // oxlint-disable-next-line no-await-in-loop -- Sequential tool call validation per inactive target.
-        const rejected = await workflowCall(url, 'request_peer_assistance', {
-          target: badTarget,
-          kind: 'review',
-        })
-        expect(rejected.isError).toBe(true)
-        expect(server.acceptCompleted({ target: badTarget, kind: 'review' }, receipt)).toBe(false)
-      }
-
-      const accepted = await workflowCall(url, 'request_peer_assistance', {
-        target: expectedTarget,
-        kind: 'review',
-      })
-      expect(accepted.isError).toBe(false)
-      expect(server.acceptCompleted({ target: expectedTarget, kind: 'review' }, receipt)).toBe(true)
-    },
-  )
-
   it('supports all 4 cutoff source parts (catalog, message, comments, comment) over read_collaboration_source', async () => {
     const server = new PactPeerToolServer()
     servers.push(server)
@@ -1284,8 +1214,8 @@ describe('workflow tool root capabilities', () => {
     expect(
       (
         await callTool(
-          'request_peer_assistance',
-          { target: 'codex', kind: 'review', reason: 'Stale root' },
+          'publish_session_title',
+          { title: 'Stale root' },
           {
             'antigravity.google/root_conversation_id': 'sid-agy-stale',
             'antigravity.google/conversation_id': 'sid-agy-stale',
@@ -1299,8 +1229,8 @@ describe('workflow tool root capabilities', () => {
     expect(
       (
         await callTool(
-          'request_peer_assistance',
-          { target: 'codex', kind: 'review', reason: 'Legacy meta only' },
+          'publish_session_title',
+          { title: 'Legacy meta only' },
           {
             'antigravity.google/root_conversation_id': 'sid-agy-current',
             conversation_id: 'sid-agy-current',
@@ -1314,8 +1244,8 @@ describe('workflow tool root capabilities', () => {
     expect(
       (
         await callTool(
-          'request_peer_assistance',
-          { target: 'codex', kind: 'review', reason: 'Unformatted token' },
+          'publish_session_title',
+          { title: 'Unformatted token' },
           {
             'antigravity.google/root_conversation_id': 'sid-agy-current',
             'antigravity.google/conversation_id': 'sid-agy-current',
@@ -1325,30 +1255,24 @@ describe('workflow tool root capabilities', () => {
       ).result.isError,
     ).toBe(true)
 
-    // 4. Valid 4-tuple stages peer proposal, but missing completion token withholds acceptance
-    const stagedPeer = await callTool(
-      'request_peer_assistance',
-      { target: 'codex', kind: 'challenge', reason: 'Check concurrency invariants' },
+    // 4. Valid 4-tuple stages session title, but missing completion token withholds acceptance
+    const stagedTitle = await callTool(
+      'publish_session_title',
+      { title: 'Check concurrency invariants' },
       {
         'antigravity.google/root_conversation_id': 'sid-agy-current',
         'antigravity.google/conversation_id': 'sid-agy-current',
         progressToken: 'traj-current-2:5',
       },
     )
-    expect(stagedPeer.result.isError).toBe(false)
+    expect(stagedTitle.result.isError).toBe(false)
     expect(
-      server.acceptCompleted(
-        { target: 'codex', kind: 'challenge', reason: 'Check concurrency invariants' },
-        receipt,
-      ),
-    ).toBe(false)
+      server.acceptSessionTitle({ title: 'Check concurrency invariants' }, receipt),
+    ).toBeUndefined()
     expect(server.confirmAgyToolCallCompleted('traj-current-2:5', receipt)).toBe(true)
-    expect(
-      server.acceptCompleted(
-        { target: 'codex', kind: 'challenge', reason: 'Check concurrency invariants' },
-        receipt,
-      ),
-    ).toBe(true)
+    expect(server.acceptSessionTitle({ title: 'Check concurrency invariants' }, receipt)).toBe(
+      'Check concurrency invariants',
+    )
 
     // 5. Once root current() flips false, subsequent calls are rejected immediately
     current = false
@@ -1545,5 +1469,305 @@ describe('workflow tool root capabilities', () => {
     ).toBe(true)
 
     server.endTurn(receipt)
+  })
+
+  it('S3-F4 / S4-F4: isolates 4 independent endpoint tokens, hides Lead workflow/delegation tools on Side Chat, authenticates publish_plan native root, and accepts 3rd-CLI Open Mode code_review', async () => {
+    const server = new PactPeerToolServer()
+    servers.push(server)
+    const leadUrl = await server.start(PACT_MCP_SERVER_NAMES.lead)
+    const sideChatUrl = await server.start(PACT_MCP_SERVER_NAMES.lead, { sideChat: true })
+    const reviewUrl = await server.start(PACT_MCP_SERVER_NAMES.specialistReview)
+    const sourceUrl = await server.start(PACT_MCP_SERVER_NAMES.specialistSource)
+
+    // 1. All 4 endpoints must have distinct random tokens; swapping path suffix across tokens MUST return 404!
+    const leadToken = new URL(leadUrl).pathname.split('/')[1]!
+    const sideChatToken = new URL(sideChatUrl).pathname.split('/')[1]!
+    const reviewToken = new URL(reviewUrl).pathname.split('/')[1]!
+    const sourceToken = new URL(sourceUrl).pathname.split('/')[1]!
+    const origin = new URL(leadUrl).origin
+    expect(new Set([leadToken, sideChatToken, reviewToken, sourceToken]).size).toBe(4)
+
+    for (const crossUrl of [
+      `${origin}/${sourceToken}/${PACT_MCP_SERVER_NAMES.lead}`,
+      `${origin}/${reviewToken}/${PACT_MCP_SERVER_NAMES.lead}`,
+      `${origin}/${sideChatToken}/${PACT_MCP_SERVER_NAMES.specialistReview}`,
+      `${origin}/${leadToken}/${PACT_MCP_SERVER_NAMES.specialistSource}`,
+    ]) {
+      // oxlint-disable-next-line no-await-in-loop -- Verify each forged cross-tier URL sequentially.
+      const res = await fetch(crossUrl, {
+        method: 'POST',
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      })
+      expect(res.status).toBe(404)
+    }
+
+    // 2. Side Chat endpoint physically omits delegate_role & Lead workflow tools from tools/list,
+    //    while keeping read_collaboration_source and publish_session_title.
+    const sideReceipt = server.beginTurn(
+      'claude',
+      false,
+      undefined,
+      true,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        serverTier: PACT_MCP_SERVER_NAMES.lead,
+        sideChat: true,
+        roleId: LEAD_ROLE_ID,
+        subagentDepth: 0,
+        enqueueDelegation: () => ({
+          ok: true,
+          delegationId: randomUUID(),
+          targetRoleSlug: 'advisor',
+          status: 'queued_on_turn',
+          idempotentReplay: false,
+        }),
+      },
+    )
+    const sideListRaw: unknown = await fetch(sideChatUrl, {
+      method: 'POST',
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+    }).then((r) => r.json())
+    const sideResult =
+      typeof sideListRaw === 'object' && sideListRaw !== null
+        ? Reflect.get(sideListRaw, 'result')
+        : undefined
+    const sideTools =
+      typeof sideResult === 'object' && sideResult !== null
+        ? Reflect.get(sideResult, 'tools')
+        : undefined
+    const sideToolNames = (Array.isArray(sideTools) ? sideTools : []).flatMap((t) =>
+      typeof t === 'object' && t !== null && typeof Reflect.get(t, 'name') === 'string'
+        ? [String(Reflect.get(t, 'name'))]
+        : [],
+    )
+    expect(sideToolNames).toEqual(['read_collaboration_source', 'publish_session_title'])
+    expect(sideToolNames).not.toContain('delegate_role')
+    expect(sideToolNames).not.toContain('publish_plan')
+    server.endTurn(sideReceipt)
+
+    // 3. publish_plan requires verified Codex native turn root when requireNativeTurnRoot=true
+    const openTask = {
+      ...workflowTask({ stage: 'collaborate', owner: 'codex', reviewer: 'claude', actor: 'codex' }),
+      openMode: true as const,
+      planVersion: 1,
+    }
+    const openAuth = {
+      ...openTask.authorization!,
+      stage: 'collaborate' as const,
+      roleId: LEAD_ROLE_ID,
+    }
+    const planReceipt = server.beginTurn(
+      'claude',
+      false,
+      openTask,
+      false,
+      undefined,
+      undefined,
+      undefined,
+      openAuth,
+      undefined,
+      {
+        serverTier: PACT_MCP_SERVER_NAMES.lead,
+        sideChat: false,
+        roleId: LEAD_ROLE_ID,
+        subagentDepth: 0,
+        requireNativeTurnRoot: true,
+      },
+    )
+    server.bindNativeTurnRoot(
+      planReceipt,
+      { executorId: 'exec-1', threadId: 'th-lead-root', turnId: 'turn-root-1' },
+      () => true,
+    )
+    // Spoofed/missing native root metadata MUST be rejected
+    const spoofPlan = jsonRpcResult(
+      await fetch(leadUrl, {
+        method: 'POST',
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: {
+            name: 'publish_plan',
+            arguments: { text: '# Spoofed Plan', offset: 0, complete: true },
+            _meta: {
+              threadId: 'th-foreign-child',
+              'x-codex-turn-metadata': { thread_id: 'th-foreign-child', turn_id: 'turn-child' },
+            },
+          },
+        }),
+      }).then((r) => r.json()),
+    )
+    expect(spoofPlan.result.isError).toBe(true)
+    expect(server.acceptPublishedPlan(planReceipt)).toBeUndefined()
+
+    // Exact matching Codex root metadata succeeds
+    const validPlan = jsonRpcResult(
+      await fetch(leadUrl, {
+        method: 'POST',
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 4,
+          method: 'tools/call',
+          params: {
+            name: 'publish_plan',
+            arguments: { text: '# Verified Open Plan', offset: 0, complete: true },
+            _meta: {
+              threadId: 'th-lead-root',
+              'x-codex-turn-metadata': { thread_id: 'th-lead-root', turn_id: 'turn-root-1' },
+            },
+          },
+        }),
+      }).then((r) => r.json()),
+    )
+    expect(validPlan.result.isError).toBe(false)
+    // R6-F4: HTTP publish_plan only validates/stages; commitPublishedPlanChunk commits on item/completed.
+    expect(server.acceptPublishedPlan(planReceipt)).toBeUndefined()
+    expect(
+      server.commitPublishedPlanChunk(
+        { text: '# Verified Open Plan', offset: 0, complete: true },
+        planReceipt,
+      ),
+    ).toBe(true)
+    expect(server.acceptPublishedPlan(planReceipt)).toBe('# Verified Open Plan')
+    server.endTurn(planReceipt)
+
+    // R6-F1: Specialist review endpoint supports submit_input_result when Phase 1 stage='reply' routes to specialist reviewer.
+    const specialistReplyInputId = randomUUID()
+    const specialistReplyTask = workflowTask({
+      kind: 'plan',
+      stage: 'reply',
+      owner: 'codex',
+      reviewer: 'claude',
+      actor: 'claude',
+      inputSequence: 1,
+      inputProcessing: {
+        pending: {
+          inputId: specialistReplyInputId,
+          inputSequence: 1,
+        },
+      },
+    })
+    const specialistReplyAuth = {
+      runId: randomUUID(),
+      taskId: specialistReplyTask.id,
+      taskRevision: specialistReplyTask.revision,
+      stage: 'reply' as const,
+      actor: 'claude' as const,
+      inputSequence: 1,
+      inputProcessing: specialistReplyTask.inputProcessing,
+    }
+    const specialistReplyReceipt = server.beginTurn(
+      'claude',
+      false,
+      specialistReplyTask,
+      false,
+      undefined,
+      undefined,
+      undefined,
+      specialistReplyAuth,
+      undefined,
+      {
+        serverTier: PACT_MCP_SERVER_NAMES.specialistReview,
+        roleId: randomUUID(),
+        subagentDepth: 0,
+      },
+    )
+    const specialistInputListRaw: unknown = await fetch(reviewUrl, {
+      method: 'POST',
+      body: JSON.stringify({ jsonrpc: '2.0', id: 41, method: 'tools/list' }),
+    }).then((r) => r.json())
+    const specialistListResult =
+      specialistInputListRaw && typeof specialistInputListRaw === 'object'
+        ? Reflect.get(specialistInputListRaw, 'result')
+        : undefined
+    const specialistTools =
+      specialistListResult && typeof specialistListResult === 'object'
+        ? Reflect.get(specialistListResult, 'tools')
+        : undefined
+    const specialistListedNames = Array.isArray(specialistTools)
+      ? specialistTools.map((t) =>
+          t && typeof t === 'object' ? Reflect.get(t, 'name') : undefined,
+        )
+      : []
+    expect(specialistListedNames).toContain('submit_input_result')
+    const specialistInputRes = jsonRpcResult(
+      await fetch(reviewUrl, {
+        method: 'POST',
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 42,
+          method: 'tools/call',
+          params: {
+            name: 'submit_input_result',
+            arguments: { outcome: 'processed' },
+          },
+        }),
+      }).then((r) => r.json()),
+    )
+    expect(specialistInputRes.result.isError).toBe(false)
+    expect(server.acceptInputResult({ outcome: 'processed' }, specialistReplyReceipt)).toEqual({
+      outcome: 'processed',
+    })
+    server.endTurn(specialistReplyReceipt)
+
+    // 4. S4-F4: Open Mode code_review by a 3rd-CLI custom role (actor='agy', reviewer='claude') accepts submit_review
+    const thirdCliReviewBase = workflowTask({
+      kind: 'review',
+      stage: 'code_review',
+      owner: 'codex',
+      reviewer: 'claude',
+      actor: 'agy',
+    })
+    const thirdCliReviewTask = {
+      ...thirdCliReviewBase,
+      openMode: true as const,
+      reviewerRoleId: randomUUID(),
+      reviewerRoleSlug: 'sec-rev',
+      authorization: {
+        ...thirdCliReviewBase.authorization!,
+        stage: 'code_review' as const,
+        actor: 'agy' as const,
+      },
+    }
+    const reviewReceipt = server.beginTurn(
+      'claude',
+      false,
+      thirdCliReviewTask,
+      false,
+      undefined,
+      undefined,
+      undefined,
+      thirdCliReviewTask.authorization,
+      undefined,
+      {
+        serverTier: PACT_MCP_SERVER_NAMES.specialistReview,
+        roleId: thirdCliReviewTask.reviewerRoleId,
+        subagentDepth: 0,
+      },
+    )
+    const thirdCliVerdict = jsonRpcResult(
+      await fetch(reviewUrl, {
+        method: 'POST',
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 5,
+          method: 'tools/call',
+          params: {
+            name: 'submit_review',
+            arguments: { verdict: 'accepted' },
+          },
+        }),
+      }).then((r) => r.json()),
+    )
+    expect(thirdCliVerdict.result.isError).toBe(false)
+    expect(server.acceptReview({ verdict: 'accepted' }, reviewReceipt)).toMatchObject({
+      verdict: 'accepted',
+    })
+    server.endTurn(reviewReceipt)
   })
 })

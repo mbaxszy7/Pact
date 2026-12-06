@@ -13,7 +13,8 @@ import type {
 } from '@pact/contracts'
 
 import {
-  resolveActiveAgentPair,
+  defaultLeadPermissionMode,
+  LEAD_ROLE_ID,
   sessionCheckpointRestoreAndForkInputSchema,
   sessionCheckpointRestoreAndForkResultSchema,
 } from '@pact/contracts'
@@ -23,7 +24,7 @@ import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 import type { PreparedSession } from '../conversation-types'
 
 import { CHECKPOINT_RESTORE_NOTICE } from '../../workspace-changes/workspace-restore-engine'
-import { MAX_AGENT_OPERATIONS } from '../conversation-types'
+import { MAX_AGENT_OPERATIONS, resolveSessionRoleConfig } from '../conversation-types'
 import { safeNativePermissionText } from '../native-permission-wait'
 
 export class ForkCoordinator {
@@ -167,13 +168,13 @@ export class ForkCoordinator {
           throw new Error(
             'The source conversation or settings changed. Review the fork confirmation again.',
           )
-        const forkPair = selection.pair ?? resolveActiveAgentPair(session.settings)
+        const forkSides: readonly RuntimeAgentId[] = [selection.leadAgentId]
         const boundaries = await this.prepareForkBoundaries(
           owner,
           sourceSessionId,
           prepared.value,
           selection,
-          forkPair,
+          forkSides,
         )
         if (this.core.disposed || owner.controller.signal.aborted)
           throw new Error('Fork preparation was cancelled.')
@@ -203,7 +204,7 @@ export class ForkCoordinator {
         const change = this.core.sessions.change(operation.sessionId)
         // Commit receipt goes back immediately; progress/real native interactions use bounded Patches.
         continued = true
-        this.launchForkSides(owner, sourceSessionId, forkPair)
+        this.launchForkSides(owner, sourceSessionId, forkSides)
         return { ok: true, value: { kind: 'created', change, operation } }
       }
       const operation = this.core.conversations.forkOperation(input.sessionId)
@@ -431,10 +432,11 @@ export class ForkCoordinator {
           'The source conversation or settings changed. Review the restore confirmation again.',
         )
       }
-      const forkPair = selection.pair ?? resolveActiveAgentPair(session.settings)
-      for (const agentId of forkPair) {
+      const forkSides: readonly RuntimeAgentId[] = [selection.leadAgentId]
+      for (const agentId of forkSides) {
         const mode =
-          session.settings.permissionModes?.[agentId] ?? (agentId === 'codex' ? 'native' : 'ask')
+          session.settings.lead.permissionMode ??
+          defaultLeadPermissionMode(session.settings.lead.agentId)
         if (mode === 'full' && !input.confirmedFullAccessAgents.includes(agentId)) {
           throw new Error(
             `Full access for the new ${agentId} session must be explicitly confirmed.`,
@@ -446,7 +448,7 @@ export class ForkCoordinator {
         input.sessionId,
         prepared.value,
         selection,
-        forkPair,
+        forkSides,
       )
       if (this.core.disposed || owner.controller.signal.aborted) {
         throw new Error('Restore and fork preparation was cancelled.')
@@ -586,7 +588,7 @@ export class ForkCoordinator {
       }
       if (resolvedFork.status === 'created') {
         continued = true
-        this.launchForkSides(owner, input.sessionId, forkPair)
+        this.launchForkSides(owner, input.sessionId, forkSides)
       }
       return {
         ok: true,
@@ -612,11 +614,11 @@ export class ForkCoordinator {
     sourceSessionId: string,
     prepared: PreparedSession,
     selection: ReturnType<ConversationRuntimeCore['conversations']['selectForkSource']>,
-    forkPair: readonly [RuntimeAgentId, RuntimeAgentId],
+    forkSides: readonly RuntimeAgentId[],
   ): Promise<Partial<Record<RuntimeAgentId, AgentNativeForkBoundary>>> {
     const boundaries: Partial<Record<RuntimeAgentId, AgentNativeForkBoundary>> = {}
     const inspected = await Promise.allSettled(
-      forkPair.map(async (agentId) => {
+      forkSides.map(async (agentId) => {
         const run = selection.runs[agentId]
         if (!run) throw new Error('The selected Fork boundary is missing its native Agent run.')
         const adapter = await this.core.adapterFor(
@@ -664,10 +666,10 @@ export class ForkCoordinator {
       activeAdapters?: Set<AgentAdapter>
     },
     sourceSessionId: string,
-    forkPair: readonly [RuntimeAgentId, RuntimeAgentId],
+    forkSides: readonly RuntimeAgentId[],
   ): void {
     owner.completion = Promise.allSettled(
-      forkPair.map((agentId) => this.runForkSide(owner, agentId, 'continue')),
+      forkSides.map((agentId) => this.runForkSide(owner, agentId, 'continue')),
     )
       .then(() => undefined)
       .finally(() => {
@@ -741,15 +743,19 @@ export class ForkCoordinator {
         this.core.conversations.forkIntent(sessionId, operationId, agentId).executorId ?? undefined,
       valid: current,
     })
+    const roleConfig = resolveSessionRoleConfig(
+      prepared.session.settings,
+      agentId,
+      agentId === prepared.session.settings.lead.agentId ? LEAD_ROLE_ID : undefined,
+      { allowLegacyFallback: true },
+    )
     return {
       operationId,
       sessionId,
       cwd: prepared.projectDirectory,
-      model: prepared.session.settings.agents[agentId].model,
-      effort: prepared.session.settings.agents[agentId].effort,
-      permissionMode:
-        prepared.session.settings.permissionModes?.[agentId] ??
-        (agentId === 'codex' ? 'native' : 'ask'),
+      model: roleConfig.model,
+      effort: roleConfig.effort,
+      permissionMode: roleConfig.permissionMode,
       source: intent.source,
       lastDispatchedPhase: intent.phase,
       ...(intent.nativeSessionId && !(phase === 'fork' && intent.candidateMissing)

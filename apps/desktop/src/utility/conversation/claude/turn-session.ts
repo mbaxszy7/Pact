@@ -8,8 +8,9 @@ import type {
   CollaborationTask,
   CollaborationTurnAuthorization,
   NormalizedAgentEvent,
+  PactMcpServerName,
   RunEffectiveExecutionSettings,
-  RuntimeAgentId,
+  SessionPermissionMode,
 } from '@pact/contracts'
 
 import {
@@ -21,8 +22,12 @@ import {
   validateSourceGrant,
 } from '@pact/agent-runtime'
 import {
+  LEAD_ROLE_ID,
+  PACT_MCP_SERVER_NAMES,
+  collaborationAskMode,
   collaborationOpenPlanPublishAllowed,
   collaborationPlanRetentionAllowed,
+  resolvePactMcpServerName,
 } from '@pact/contracts'
 
 import {
@@ -35,6 +40,8 @@ import {
 } from '../agent-execution-error'
 import { ClaudeAnswerAssembler } from '../claude-answer-assembler'
 import {
+  CLAUDE_READ_ONLY_TOOLS,
+  CLAUDE_WORKFLOW_READ_ONLY_TOOLS,
   collaborationInputResultAllowed,
   collaborationInstructions,
   collaborationPlanMode,
@@ -47,7 +54,6 @@ import { nativeEffectsUncertain, nativeFileChangesSettled } from '../native-file
 import { NativePermissionWait } from '../native-permission-wait'
 import { nativeSkillCatalog } from '../native-skill-catalog'
 import { NativeWorkingMemory, type NativeMemoryReservation } from '../native-working-memory'
-import { PeerAssistanceTurn } from '../peer-assistance-policy'
 import { TurnResourceScope } from '../turn-resource-scope'
 import { ClaudeMessageProjector } from './message-projector'
 import {
@@ -116,6 +122,10 @@ export class ClaudeTurnSession {
   private readonly nativeReview: boolean
   private readonly nativeInputResult: boolean
   private readonly readOnlyStage: boolean
+  private readonly effectiveReadOnly: boolean
+  private readonly effectivePermissionMode: SessionPermissionMode | undefined
+  private readonly mcpServerName: PactMcpServerName
+  private readonly delegateRoleAllowed: boolean
   private readonly showReasoningSummaries: boolean
 
   private readonly sessionScope = new TurnResourceScope()
@@ -127,19 +137,13 @@ export class ClaudeTurnSession {
   private readonly permissionWait = new NativePermissionWait()
   private readonly planCapture: ClaudePlanCaptureCoordinator
   private readonly projector: ClaudeMessageProjector
-  private readonly peerAssistanceAllowed: boolean
-  private readonly peerTargetAgentId: RuntimeAgentId
-  private readonly peerAssistance: PeerAssistanceTurn
-  private readonly peerRequests: Array<
-    Extract<NormalizedAgentEvent, { type: 'peer.assistance.requested' }>
-  > = []
 
   private readonly titleToolName: string
-  private readonly peerToolName: string
   private readonly reviewToolName: string
   private readonly inputResultToolName: string
   private readonly retentionToolName: string
   private readonly publishPlanToolName: string
+  private readonly delegateRoleToolName: string
 
   private readonly actorExitWaiters = new Set<() => void>()
   private actorExitCode: number | null = null
@@ -265,24 +269,38 @@ export class ClaudeTurnSession {
       )
     }
 
+    const isLeadRoot =
+      (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID && (input.subagentDepth ?? 0) === 0
     this.resolvedSessionId = input.nativeSessionId ?? randomUUID()
     this.showReasoningSummaries = supportsReasoningSummaries(input.model)
-    this.nativePlanning = collaborationPlanMode(this.workflow, this.authorization)
-    this.nativeRetention = collaborationPlanRetentionAllowed(this.workflow, this.authorization)
-    this.nativeOpenPlanPublish = collaborationOpenPlanPublishAllowed(
-      this.workflow,
-      this.authorization,
-    )
+    this.nativePlanning = isLeadRoot && collaborationPlanMode(this.workflow, this.authorization)
+    this.nativeRetention =
+      isLeadRoot && collaborationPlanRetentionAllowed(this.workflow, this.authorization)
+    this.nativeOpenPlanPublish =
+      isLeadRoot && collaborationOpenPlanPublishAllowed(this.workflow, this.authorization)
     this.nativeReview = collaborationReviewMode(this.workflow, this.authorization)
     this.nativeInputResult = collaborationInputResultAllowed(this.workflow, this.authorization)
     this.readOnlyStage = collaborationReadOnly(this.workflow, this.authorization)
+    this.effectiveReadOnly = input.turnWriteAccess === 'read_only' || this.readOnlyStage
+    this.effectivePermissionMode = this.effectiveReadOnly ? 'ask' : input.permissionMode
+    this.mcpServerName = resolvePactMcpServerName({
+      roleId: input.roleId,
+      subagentDepth: input.subagentDepth,
+      hasReviewTool: this.nativeReview || this.nativeInputResult,
+    })
+    this.delegateRoleAllowed =
+      this.mcpServerName === PACT_MCP_SERVER_NAMES.lead &&
+      (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
+      (input.subagentDepth ?? 0) === 0 &&
+      typeof input.host?.workflow?.validateDelegation === 'function' &&
+      typeof input.host?.workflow?.enqueueDelegation === 'function'
 
-    this.titleToolName = `mcp__${runtime.peerServerName}__publish_session_title`
-    this.peerToolName = `mcp__${runtime.peerServerName}__request_peer_assistance`
-    this.reviewToolName = `mcp__${runtime.peerServerName}__submit_review`
-    this.inputResultToolName = `mcp__${runtime.peerServerName}__submit_input_result`
-    this.retentionToolName = `mcp__${runtime.peerServerName}__retain_current_plan`
-    this.publishPlanToolName = `mcp__${runtime.peerServerName}__publish_plan`
+    this.titleToolName = `mcp__${this.mcpServerName}__publish_session_title`
+    this.reviewToolName = `mcp__${this.mcpServerName}__submit_review`
+    this.inputResultToolName = `mcp__${this.mcpServerName}__submit_input_result`
+    this.retentionToolName = `mcp__${this.mcpServerName}__retain_current_plan`
+    this.publishPlanToolName = `mcp__${this.mcpServerName}__publish_plan`
+    this.delegateRoleToolName = `mcp__${this.mcpServerName}__delegate_role`
 
     // Register base teardowns bottom-to-top in LIFO order so controller cleanup always runs last.
     runtime.activeControllers.add(this.abortController)
@@ -298,12 +316,6 @@ export class ClaudeTurnSession {
       this.answer.dispose()
     })
 
-    this.peerAssistanceAllowed = !this.workflow && input.peerAssistanceAllowed !== false
-    const resolvedPeerCandidate = runtime.resolvePeerTarget?.(input.sessionId)
-    this.peerTargetAgentId =
-      resolvedPeerCandidate && resolvedPeerCandidate !== 'claude' ? resolvedPeerCandidate : 'codex'
-    this.peerAssistance = new PeerAssistanceTurn(this.peerTargetAgentId, this.peerAssistanceAllowed)
-
     this.speedInput = input.speed === 'fast' ? Promise.withResolvers<boolean>() : undefined
     this.recoveryInput = input.host?.recovery ? Promise.withResolvers<boolean>() : undefined
     this.skillInput = input.promptEnvelope.skillInvocation
@@ -311,8 +323,8 @@ export class ClaudeTurnSession {
       : undefined
     this.permissionInput =
       this.nativePlanning ||
-      input.permissionMode === 'auto' ||
-      (this.workflow && input.permissionMode === 'native')
+      this.effectivePermissionMode === 'auto' ||
+      (this.workflow && this.effectivePermissionMode === 'native')
         ? new Promise<boolean>((resolve) => {
             this.confirmPermissionInput = resolve
           })
@@ -344,13 +356,15 @@ export class ClaudeTurnSession {
       nativeReview: this.nativeReview,
       nativeInputResult: this.nativeInputResult,
       readOnlyStage: this.readOnlyStage,
-      peerServerName: runtime.peerServerName,
+      effectiveReadOnly: this.effectiveReadOnly,
+      delegateRoleAllowed: this.delegateRoleAllowed,
+      peerServerName: this.mcpServerName,
       titleToolName: this.titleToolName,
-      peerToolName: this.peerToolName,
       reviewToolName: this.reviewToolName,
       inputResultToolName: this.inputResultToolName,
       retentionToolName: this.retentionToolName,
       publishPlanToolName: this.publishPlanToolName,
+      delegateRoleToolName: this.delegateRoleToolName,
       queryMemory: this.queryMemory,
       permissionWait: this.permissionWait,
       signal,
@@ -384,12 +398,13 @@ export class ClaudeTurnSession {
       nativeOpenPlanPublish: this.nativeOpenPlanPublish,
       nativeReview: this.nativeReview,
       nativeInputResult: this.nativeInputResult,
+      delegateRoleAllowed: this.delegateRoleAllowed,
       titleToolName: this.titleToolName,
-      peerToolName: this.peerToolName,
       reviewToolName: this.reviewToolName,
       inputResultToolName: this.inputResultToolName,
       retentionToolName: this.retentionToolName,
       publishPlanToolName: this.publishPlanToolName,
+      delegateRoleToolName: this.delegateRoleToolName,
       isSessionStarted: () => this.sessionStarted,
       isTurnStarted: () => this.turnStarted,
       markTurnAccepted: () => {
@@ -432,7 +447,6 @@ export class ClaudeTurnSession {
         this.wakeInput?.()
         this.wakeInput = undefined
       },
-      shiftPeerRequest: () => this.peerRequests.shift(),
     })
 
     runtime.latestExecutorId = this.nativeExecutorId
@@ -855,7 +869,6 @@ export class ClaudeTurnSession {
         !this.nativeWork.pending &&
         this.projector.outstandingToolCount === 0 &&
         this.planCapture.workflowCalls.size === 0 &&
-        this.projector.outstandingPeerCallCount === 0 &&
         this.planCapture.planCalls.size === 0 &&
         !this.permissionWait.waiting
       const terminalPlanProjectionFailed =
@@ -1111,7 +1124,7 @@ export class ClaudeTurnSession {
       this.signal.removeEventListener('abort', this.onAbort)
     })
     const peerServer = createClaudeTurnMcpServer({
-      serverName: this.runtime.peerServerName,
+      serverName: this.mcpServerName,
       input: this.input,
       workflow: this.workflow,
       authorization: this.authorization,
@@ -1122,10 +1135,7 @@ export class ClaudeTurnSession {
       nativeReview: this.nativeReview,
       nativeOpenPlanPublish: this.nativeOpenPlanPublish,
       nativeRetention: this.nativeRetention,
-      peerAssistanceAllowed: this.peerAssistanceAllowed,
-      peerTargetAgentId: this.peerTargetAgentId,
-      peerAssistance: this.peerAssistance,
-      peerRequests: this.peerRequests,
+      delegateRoleAllowed: this.delegateRoleAllowed,
       openPlanPublish: this.planCapture.openPlanPublish,
       permissionWait: this.permissionWait,
       isRetired: () =>
@@ -1142,6 +1152,12 @@ export class ClaudeTurnSession {
         !this.planCapture.planPublication.plan &&
         !this.planCapture.inputResult &&
         !this.permissionWait.waiting,
+      isDelegationSlotTaken: () => this.planCapture.isDelegationSlotTaken(),
+      recordValidatedDelegation: (args, toolUseId) =>
+        this.planCapture.recordValidatedDelegation(args, toolUseId),
+      recordValidatedInputResult: (outcome, toolUseId) =>
+        this.planCapture.recordValidatedInputResult(outcome, toolUseId),
+      stageOpenPlanChunk: (raw, toolUseId) => this.planCapture.stageOpenPlanChunk(raw, toolUseId),
     })
 
     try {
@@ -1190,7 +1206,13 @@ export class ClaudeTurnSession {
           canUseTool: permissionHandler(
             {
               cwd: this.input.cwd,
-              permissionMode: this.input.permissionMode,
+              permissionMode: this.effectivePermissionMode,
+              readOnly: this.effectiveReadOnly,
+              allowAskUserQuestion: Boolean(
+                this.workflow &&
+                this.readOnlyStage &&
+                !collaborationAskMode(this.workflow, this.authorization),
+              ),
               requestPermission: this.input.host?.interactions?.requestPermission,
               requestUserInput: this.input.host?.interactions?.requestUserInput,
             },
@@ -1200,64 +1222,86 @@ export class ClaudeTurnSession {
               ? (id, toolInput) => this.planCapture.handlePlanSubmissionPermission(id, toolInput)
               : undefined,
           ),
-          ...(this.input.promptEnvelope.requestSessionTitle || this.workflow || this.hasSourceReader
+          ...(this.input.promptEnvelope.requestSessionTitle ||
+          this.workflow ||
+          this.hasSourceReader ||
+          this.delegateRoleAllowed
             ? {
                 allowedTools: [
-                  ...(this.input.promptEnvelope.requestSessionTitle ? [this.titleToolName] : []),
+                  ...(this.input.promptEnvelope.requestSessionTitle &&
+                  (this.input.subagentDepth ?? 0) === 0
+                    ? [this.titleToolName]
+                    : []),
                   ...(this.nativeReview ? [this.reviewToolName] : []),
-                  ...(this.nativeInputResult ? [this.inputResultToolName] : []),
-                  ...(this.nativeRetention ? [this.retentionToolName] : []),
-                  ...(this.nativeOpenPlanPublish ? [this.publishPlanToolName] : []),
+                  ...(this.nativeInputResult &&
+                  (this.mcpServerName === PACT_MCP_SERVER_NAMES.lead ||
+                    this.mcpServerName === PACT_MCP_SERVER_NAMES.specialistReview)
+                    ? [this.inputResultToolName]
+                    : []),
+                  ...(this.nativeRetention && this.mcpServerName === PACT_MCP_SERVER_NAMES.lead
+                    ? [this.retentionToolName]
+                    : []),
+                  ...(this.nativeOpenPlanPublish &&
+                  this.mcpServerName === PACT_MCP_SERVER_NAMES.lead
+                    ? [this.publishPlanToolName]
+                    : []),
+                  ...(this.delegateRoleAllowed ? [this.delegateRoleToolName] : []),
                   ...(this.hasSourceReader
-                    ? [`mcp__${this.runtime.peerServerName}__read_collaboration_source`]
+                    ? [`mcp__${this.mcpServerName}__read_collaboration_source`]
                     : []),
                 ],
               }
             : {}),
-          ...permissionOptions(this.input.permissionMode),
           ...(this.nativePlanning
             ? {
                 permissionMode: 'plan' as const,
                 planModeInstructions: collaborationPlanningInstructions,
-              }
-            : {}),
-          ...(this.readOnlyStage && !this.nativePlanning
-            ? {
-                tools: [
-                  'Read',
-                  'Grep',
-                  'Glob',
-                  'LS',
-                  'WebSearch',
-                  'WebFetch',
-                  'TodoWrite',
-                  'AskUserQuestion',
-                ],
+                tools: [...CLAUDE_WORKFLOW_READ_ONLY_TOOLS, 'Write', 'Edit', 'ExitPlanMode'],
                 strictMcpConfig: true,
               }
-            : {}),
+            : this.effectiveReadOnly
+              ? {
+                  permissionMode: 'default' as const,
+                  tools: this.workflow
+                    ? [...CLAUDE_WORKFLOW_READ_ONLY_TOOLS]
+                    : [...CLAUDE_READ_ONLY_TOOLS],
+                  strictMcpConfig: true,
+                }
+              : permissionOptions(this.input.permissionMode)),
           onElicitation: elicitationHandler(
-            { requestUserInput: this.input.host?.interactions?.requestUserInput },
+            {
+              requestUserInput: this.input.host?.interactions?.requestUserInput,
+              allowElicitation:
+                !this.effectiveReadOnly ||
+                Boolean(this.workflow && !collaborationAskMode(this.workflow, this.authorization)),
+            },
             this.signal,
             this.permissionWait,
           ),
-          systemPrompt: {
-            type: 'preset',
-            preset: 'claude_code',
-            ...(this.workflow
-              ? {
-                  append: collaborationInstructions(this.workflow, this.authorization),
-                }
-              : this.hasSourceReader
-                ? { append: frozenSourceInstructions }
-                : {}),
-          },
+          systemPrompt: (() => {
+            const appendParts: string[] = []
+            if (this.workflow) {
+              appendParts.push(collaborationInstructions(this.workflow, this.authorization))
+            } else if (this.hasSourceReader) {
+              appendParts.push(frozenSourceInstructions)
+            }
+            const roleInstructions = this.input.roleInstructions?.trim()
+            if (roleInstructions) {
+              appendParts.push(`Role instructions:\n${roleInstructions}`)
+            }
+            const append = appendParts.join('\n\n')
+            return {
+              type: 'preset' as const,
+              preset: 'claude_code' as const,
+              ...(append ? { append } : {}),
+            }
+          })(),
           hooks: this.planCapture.buildSdkHooks(),
-          ...(this.peerAssistanceAllowed ||
-          this.workflow ||
+          ...(this.workflow ||
           this.input.promptEnvelope.requestSessionTitle ||
-          this.hasSourceReader
-            ? { mcpServers: { [this.runtime.peerServerName]: peerServer } }
+          this.hasSourceReader ||
+          this.delegateRoleAllowed
+            ? { mcpServers: { [this.mcpServerName]: peerServer } }
             : {}),
           persistSession: true,
           includePartialMessages: true,
@@ -1336,7 +1380,7 @@ export class ClaudeTurnSession {
             Math.max(1, this.startupDeadline - Date.now()),
             true,
           )
-        else if (this.input.permissionMode === 'auto')
+        else if (this.effectivePermissionMode === 'auto')
           await confirmAutoMode(
             this.session,
             this.signal,
@@ -1459,11 +1503,23 @@ export class ClaudeTurnSession {
         if (next.done) {
           // oxlint-disable-next-line no-await-in-loop -- Native EOF must include the one bounded Stop receipt before settling queued inputs.
           await this.interruptTask
-          yield* this.projector.flushDeferredOnEof()
+          for (const event of this.projector.flushDeferredOnEof()) {
+            if (event.type === 'turn.completed') {
+              // oxlint-disable-next-line no-await-in-loop -- Flush staged delegation commits before settling the root turn.
+              await this.planCapture.flushPendingDelegationCommits()
+            }
+            yield event
+          }
           this.iteratorDone = true
           break
         }
-        yield* this.projector.projectMessage(next.value)
+        for (const event of this.projector.projectMessage(next.value)) {
+          if (event.type === 'turn.completed') {
+            // oxlint-disable-next-line no-await-in-loop -- Flush staged delegation commits before settling the root turn.
+            await this.planCapture.flushPendingDelegationCommits()
+          }
+          yield event
+        }
         if (this.terminalKnown) {
           break
         }
