@@ -335,16 +335,19 @@ export function resolveSessionRoleConfig(
     (roleId === LEAD_ROLE_ID && settings.lead.agentId === agentId) ||
     (!roleId && settings.lead.agentId === agentId)
   ) {
+    const leadCapability = settings.lead.capability ?? 'write'
     return {
       roleId: LEAD_ROLE_ID,
       roleSlug: LEAD_ROLE_ID,
       roleDisplayName: 'Lead',
-      roleCapability: 'write',
+      roleCapability: leadCapability,
       model: settings.lead.model,
       effort: settings.lead.effort,
       speed: settings.lead.speed ?? 'native',
       permissionMode:
-        settings.lead.permissionMode ?? defaultLeadPermissionMode(settings.lead.agentId),
+        leadCapability === 'read_only'
+          ? 'ask'
+          : (settings.lead.permissionMode ?? defaultLeadPermissionMode(settings.lead.agentId)),
       instructions: '',
     }
   }

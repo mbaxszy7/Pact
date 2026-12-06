@@ -692,6 +692,18 @@ export class CollaborationAndHandoffCoordinator {
         )
         return
       }
+    } else if (
+      frozenTargetRoleId === LEAD_ROLE_ID &&
+      effectiveFrozenRoleCapability === 'read_only' &&
+      (session.settings.lead.capability ?? 'write') === 'write'
+    ) {
+      this.core.publish(
+        this.core.conversations.pauseConversationQueue(
+          sessionId,
+          'Lead was upgraded to file-editing after this message was queued. Edit or re-send to confirm.',
+        ),
+      )
+      return
     }
     if (prefix.pact === 'plan' && input.metadata.planReviewerRoleId) {
       const frozenPlanReviewer = resolveRoleById(activeRoles, input.metadata.planReviewerRoleId)

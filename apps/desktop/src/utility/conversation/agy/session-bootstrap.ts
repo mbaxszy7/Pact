@@ -2089,6 +2089,7 @@ export class AgySessionBootstrapper {
     effort: string | null,
     effortKnown: boolean,
     permissionMode: SessionPermissionMode,
+    readOnly = false,
   ): RunEffectiveExecutionSettings | undefined {
     if (!effortKnown) {
       return undefined
@@ -2101,6 +2102,7 @@ export class AgySessionBootstrapper {
           effort,
           speed: 'native',
           permissionMode,
+          ...(readOnly ? { readOnly: true } : {}),
         }),
       )
       .digest('hex')

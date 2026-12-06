@@ -210,7 +210,11 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     }
     handled.add(key)
     if (method === 'item/tool/requestUserInput' || method === 'mcpServer/elicitation/request') {
-      if (input.readOnly && !input.promptEnvelope?.collaboration) {
+      if (
+        input.readOnly &&
+        (input.allowInteractiveQuestions === false ||
+          (input.allowInteractiveQuestions !== true && !input.promptEnvelope?.collaboration))
+      ) {
         await connection.respondError(
           id,
           'Interactive user questions and MCP elicitations are disabled during read-only specialist turns.',

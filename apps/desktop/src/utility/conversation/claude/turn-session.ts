@@ -123,6 +123,8 @@ export class ClaudeTurnSession {
   private readonly nativeInputResult: boolean
   private readonly readOnlyStage: boolean
   private readonly effectiveReadOnly: boolean
+  private readonly isLeadRoot: boolean
+  private readonly allowLeadInteractiveQuestions: boolean
   private readonly effectivePermissionMode: SessionPermissionMode | undefined
   private readonly mcpServerName: PactMcpServerName
   private readonly delegateRoleAllowed: boolean
@@ -271,6 +273,7 @@ export class ClaudeTurnSession {
 
     const isLeadRoot =
       (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID && (input.subagentDepth ?? 0) === 0
+    this.isLeadRoot = isLeadRoot
     this.resolvedSessionId = input.nativeSessionId ?? randomUUID()
     this.showReasoningSummaries = supportsReasoningSummaries(input.model)
     this.nativePlanning = isLeadRoot && collaborationPlanMode(this.workflow, this.authorization)
@@ -282,6 +285,10 @@ export class ClaudeTurnSession {
     this.nativeInputResult = collaborationInputResultAllowed(this.workflow, this.authorization)
     this.readOnlyStage = collaborationReadOnly(this.workflow, this.authorization)
     this.effectiveReadOnly = input.turnWriteAccess === 'read_only' || this.readOnlyStage
+    const askOnlyStage = Boolean(
+      this.workflow && collaborationAskMode(this.workflow, this.authorization),
+    )
+    this.allowLeadInteractiveQuestions = isLeadRoot && !askOnlyStage && !this.nativeReview
     this.effectivePermissionMode = this.effectiveReadOnly ? 'ask' : input.permissionMode
     this.mcpServerName = resolvePactMcpServerName({
       roleId: input.roleId,
@@ -357,6 +364,7 @@ export class ClaudeTurnSession {
       nativeInputResult: this.nativeInputResult,
       readOnlyStage: this.readOnlyStage,
       effectiveReadOnly: this.effectiveReadOnly,
+      allowLeadInteractiveQuestions: this.allowLeadInteractiveQuestions,
       delegateRoleAllowed: this.delegateRoleAllowed,
       peerServerName: this.mcpServerName,
       titleToolName: this.titleToolName,
@@ -802,6 +810,8 @@ export class ClaudeTurnSession {
               ? collaborationInstructions(
                   envelope.collaboration,
                   envelope.collaborationAuthorization,
+                  undefined,
+                  { leadReadOnly: this.effectiveReadOnly && this.isLeadRoot },
                 )
               : this.hasSourceReader
                 ? frozenSourceInstructions
@@ -1135,6 +1145,7 @@ export class ClaudeTurnSession {
       nativeReview: this.nativeReview,
       nativeOpenPlanPublish: this.nativeOpenPlanPublish,
       nativeRetention: this.nativeRetention,
+      leadReadOnly: this.effectiveReadOnly && this.isLeadRoot,
       delegateRoleAllowed: this.delegateRoleAllowed,
       openPlanPublish: this.planCapture.openPlanPublish,
       permissionWait: this.permissionWait,
@@ -1208,11 +1219,7 @@ export class ClaudeTurnSession {
               cwd: this.input.cwd,
               permissionMode: this.effectivePermissionMode,
               readOnly: this.effectiveReadOnly,
-              allowAskUserQuestion: Boolean(
-                this.workflow &&
-                this.readOnlyStage &&
-                !collaborationAskMode(this.workflow, this.authorization),
-              ),
+              allowAskUserQuestion: this.allowLeadInteractiveQuestions,
               requestPermission: this.input.host?.interactions?.requestPermission,
               requestUserInput: this.input.host?.interactions?.requestUserInput,
             },
@@ -1262,7 +1269,7 @@ export class ClaudeTurnSession {
             : this.effectiveReadOnly
               ? {
                   permissionMode: 'default' as const,
-                  tools: this.workflow
+                  tools: this.allowLeadInteractiveQuestions
                     ? [...CLAUDE_WORKFLOW_READ_ONLY_TOOLS]
                     : [...CLAUDE_READ_ONLY_TOOLS],
                   strictMcpConfig: true,
@@ -1271,9 +1278,7 @@ export class ClaudeTurnSession {
           onElicitation: elicitationHandler(
             {
               requestUserInput: this.input.host?.interactions?.requestUserInput,
-              allowElicitation:
-                !this.effectiveReadOnly ||
-                Boolean(this.workflow && !collaborationAskMode(this.workflow, this.authorization)),
+              allowElicitation: !this.effectiveReadOnly || this.allowLeadInteractiveQuestions,
             },
             this.signal,
             this.permissionWait,
@@ -1281,7 +1286,11 @@ export class ClaudeTurnSession {
           systemPrompt: (() => {
             const appendParts: string[] = []
             if (this.workflow) {
-              appendParts.push(collaborationInstructions(this.workflow, this.authorization))
+              appendParts.push(
+                collaborationInstructions(this.workflow, this.authorization, undefined, {
+                  leadReadOnly: this.effectiveReadOnly && this.isLeadRoot,
+                }),
+              )
             } else if (this.hasSourceReader) {
               appendParts.push(frozenSourceInstructions)
             }

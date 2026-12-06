@@ -462,28 +462,46 @@ export function buildAgyTurnSystemAppend(params: {
   readonly authorization: CollaborationTurnAuthorization | undefined
   readonly readOnlyStage: boolean
   readonly planModeStage: boolean
+  readonly leadReadOnly?: boolean | undefined
   readonly mcpServer: AgyRunMcpServer
   readonly roleInstructions?: string | undefined
 }): {
   readonly systemAppend: string
   readonly systemPromptMeta: Record<string, unknown>
 } {
-  const { workflow, authorization, readOnlyStage, planModeStage, mcpServer, roleInstructions } =
-    params
+  const {
+    workflow,
+    authorization,
+    readOnlyStage,
+    planModeStage,
+    leadReadOnly,
+    mcpServer,
+    roleInstructions,
+  } = params
   const systemAppendParts: string[] = []
+  const delegateRoleLine =
+    readOnlyStage && mcpServer.allowedToolNames.has('delegate_role')
+      ? '- When delegation is helpful or file edits are needed, invoke Pact’s MCP tool delegate_role (never native subagents) targeting a matching session role.'
+      : undefined
   if (workflow) {
     systemAppendParts.push(
-      collaborationInstructions(workflow, authorization, mcpServer.sourceCapability),
+      collaborationInstructions(workflow, authorization, mcpServer.sourceCapability, {
+        leadReadOnly,
+      }),
     )
     if (readOnlyStage) {
-      systemAppendParts.push(AGY_READ_ONLY_STAGE_INSTRUCTIONS)
+      systemAppendParts.push(
+        [AGY_READ_ONLY_STAGE_INSTRUCTIONS, delegateRoleLine].filter(Boolean).join('\n'),
+      )
     }
     if (planModeStage) {
       systemAppendParts.push(AGY_PLAN_SUBMISSION_INSTRUCTIONS)
     }
   } else {
     if (readOnlyStage) {
-      systemAppendParts.push(AGY_READ_ONLY_STAGE_INSTRUCTIONS)
+      systemAppendParts.push(
+        [AGY_READ_ONLY_STAGE_INSTRUCTIONS, delegateRoleLine].filter(Boolean).join('\n'),
+      )
     }
     if (mcpServer.allowedToolNames.has('read_collaboration_source')) {
       systemAppendParts.push(buildSourceInstructions(mcpServer.sourceCapability))

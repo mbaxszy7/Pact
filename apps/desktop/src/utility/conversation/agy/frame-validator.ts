@@ -55,6 +55,7 @@ export function verifyNonSymlinkBrainEntry(
     const st = lstatSync(targetPath)
     if (st.isSymbolicLink()) return 'invalid'
     if (expectedKind === 'dir' ? !st.isDirectory() : !st.isFile()) return 'invalid'
+    if (expectedKind === 'file' && st.nlink !== 1) return 'invalid'
     if (realpathSync(targetPath) !== targetPath) return 'invalid'
     return 'exists'
   } catch (error) {

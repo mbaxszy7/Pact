@@ -88,6 +88,7 @@ function buildSpecialistTaskPrompt(input: {
   readonly suggestedPaths: readonly string[]
   readonly writeScope?: readonly string[] | null | undefined
   readonly turnWriteAccess: 'read_only' | 'write'
+  readonly inheritedWorkflowRefs?: readonly string[] | undefined
 }): string {
   const lines: string[] = [
     `Delegated task for @${input.targetRoleSlug} (${input.targetRoleDisplayName}):`,
@@ -104,6 +105,12 @@ function buildSpecialistTaskPrompt(input: {
   }
   if (input.contextRefs.length > 0) {
     lines.push(`Context references: ${input.contextRefs.join(', ')}`)
+  }
+  if (input.inheritedWorkflowRefs && input.inheritedWorkflowRefs.length > 0) {
+    lines.push(
+      'Authorized frozen workflow sources (read completely via read_collaboration_source when needed):',
+      ...input.inheritedWorkflowRefs,
+    )
   }
   lines.push(
     'Complete only this deliverable and return a concise, evidence-backed result referencing exact file paths where applicable.',
@@ -935,9 +942,10 @@ export class RoleDelegationCoordinator {
       return this.core.conversations.metadataPatch(delegation.sessionId)
     }
 
-    const inheritWorkflowScope = Boolean(
-      this.core.conversations.collaborationTurnAuthorization(delegation.parentRunId),
+    const parentWorkflowAuth = this.core.conversations.collaborationTurnAuthorization(
+      delegation.parentRunId,
     )
+    const inheritWorkflowScope = Boolean(parentWorkflowAuth)
     const previousIdentity = this.activeDelegationIdentities.get(delegation.sessionId)
     this.activeDelegationIdentities.set(
       delegation.sessionId,
@@ -1102,6 +1110,29 @@ export class RoleDelegationCoordinator {
       latest.targetRoleId,
     )
 
+    const inheritedWorkflowRefs: string[] = []
+    if (parentWorkflowAuth) {
+      const parentTask = this.core.conversations.collaboration(latest.sessionId)
+      if (parentWorkflowAuth.planReference?.document) {
+        inheritedWorkflowRefs.push(
+          `- Current plan document: ${JSON.stringify(parentWorkflowAuth.planReference.document)}`,
+        )
+      }
+      if (parentWorkflowAuth.selectedFindingIds?.length && parentWorkflowAuth.targetedRepairRef) {
+        inheritedWorkflowRefs.push(
+          `- Targeted repair scope (${parentWorkflowAuth.selectedFindingIds.join(', ')}): ${JSON.stringify(parentWorkflowAuth.targetedRepairRef)}`,
+        )
+      }
+      if (
+        parentTask &&
+        parentTask.id === parentWorkflowAuth.taskId &&
+        parentTask.review?.document
+      ) {
+        inheritedWorkflowRefs.push(
+          `- Latest review document: ${JSON.stringify(parentTask.review.document)}`,
+        )
+      }
+    }
     const sanitizedPaths = sanitizeSuggestedPaths(prepared.projectDirectory, latest.suggestedPaths)
     const specialistPrompt = this.core.contextBroker.buildPromptEnvelope({
       sessionId: latest.sessionId,
@@ -1116,6 +1147,7 @@ export class RoleDelegationCoordinator {
           suggestedPaths: sanitizedPaths,
           writeScope: activeRole?.writeScope,
           turnWriteAccess: latest.turnWriteAccess,
+          ...(inheritedWorkflowRefs.length > 0 ? { inheritedWorkflowRefs } : {}),
         }),
       },
       comments: [],
@@ -1625,7 +1657,11 @@ export class RoleDelegationCoordinator {
         this.core.sessions.findSettingsRevision(run.sessionId, run.settingsRevision) ??
         prepResult.prepared.session.settings
       const activeRoles = resolveActiveRoles(frozenSettings.roles)
-      const compactRoster = buildLeadCompactRosterPrompt(activeRoles)
+      const leadIsReadOnly =
+        run.roleCapability === 'read_only' || run.turnWriteAccess === 'read_only'
+      const compactRoster = buildLeadCompactRosterPrompt(activeRoles, {
+        leadReadOnly: leadIsReadOnly,
+      })
       const specialistStarted = Boolean(settledDelegation.specialistRunId)
       const hasPartialChanges = Boolean(
         prepResult.workspaceChanges && prepResult.workspaceChanges.fileCount > 0,
@@ -1634,8 +1670,12 @@ export class RoleDelegationCoordinator {
         resolution.status === 'completed'
           ? `Your delegated @${settledDelegation.targetRoleSlug} task finished. Inspect the untrusted delegation resolution and workspace changes in Pact context (read full reportRef via read_collaboration_source if needed), then continue or finalize your response to the user.`
           : specialistStarted
-            ? `Your delegated @${settledDelegation.targetRoleSlug} task ran and ended without completing (${resolution.status}).${hasPartialChanges ? ' Partial workspace file changes were recorded — inspect them before proceeding.' : ''} Inspect any available untrusted declineReason, reportRef, and workspace changes in Pact context, then continue or ask the user.`
-            : `Your delegated @${settledDelegation.targetRoleSlug} task did not run (${resolution.status}). Inspect the untrusted declineReason in Pact context; do not re-request the same declined or unavailable role, and complete the work directly or ask the user.`
+            ? leadIsReadOnly
+              ? `Your delegated @${settledDelegation.targetRoleSlug} task ran and ended without completing (${resolution.status}).${hasPartialChanges ? ' Partial workspace file changes were recorded — inspect them before proceeding.' : ''} Inspect any available untrusted declineReason, reportRef, and workspace changes in Pact context. Because Lead is in Read-only mode, do not attempt direct file edits—delegate to a different matching role if appropriate, or summarize the blocker and guide the user.`
+              : `Your delegated @${settledDelegation.targetRoleSlug} task ran and ended without completing (${resolution.status}).${hasPartialChanges ? ' Partial workspace file changes were recorded — inspect them before proceeding.' : ''} Inspect any available untrusted declineReason, reportRef, and workspace changes in Pact context, then continue or ask the user.`
+            : leadIsReadOnly
+              ? `Your delegated @${settledDelegation.targetRoleSlug} task did not run (${resolution.status}). Inspect the untrusted declineReason in Pact context; do not re-request the same declined or unavailable role. Because Lead is in Read-only mode, do not attempt direct file edits—summarize the current state or guide the user to update roles or Lead access in Session settings.`
+              : `Your delegated @${settledDelegation.targetRoleSlug} task did not run (${resolution.status}). Inspect the untrusted declineReason in Pact context; do not re-request the same declined or unavailable role, and complete the work directly or ask the user.`
 
       const leadPrompt = this.core.contextBroker.buildPromptEnvelope({
         sessionId: settledDelegation.sessionId,

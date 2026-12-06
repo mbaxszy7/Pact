@@ -1426,23 +1426,29 @@ export interface CollaborationDecision {
  * In Open Mode, an unresolved `changes_requested` review stays actionable across
  * pure Q&A `collaborate` turns that produced neither code changes nor a newer plan.
  */
+type UnresolvedReviewTask = Pick<
+  CollaborationTask,
+  | 'openMode'
+  | 'kind'
+  | 'runId'
+  | 'review'
+  | 'codeRunId'
+  | 'unreviewedCodeActor'
+  | 'unreviewedPlanActor'
+  | 'planReference'
+  | 'planVersion'
+> & {
+  readonly stage?: CollaborationStage | undefined
+  readonly pauseReason?: CollaborationTask['pauseReason'] | undefined
+}
+
 export function activeUnresolvedReview(
-  task: Pick<
-    CollaborationTask,
-    | 'openMode'
-    | 'kind'
-    | 'runId'
-    | 'review'
-    | 'codeRunId'
-    | 'unreviewedCodeActor'
-    | 'unreviewedPlanActor'
-    | 'planReference'
-    | 'planVersion'
-  >,
+  task: UnresolvedReviewTask,
 ): CollaborationReview | undefined {
   if (!task.review) return undefined
   if (task.review.supersededByRestore || task.review.resolvedByRunId) return undefined
   if (task.review.runId === task.runId) return task.review
+  if (isUnimplementedAcceptedOpenPlanReview(task)) return task.review
   if (!isCollaborationOpenMode(task) || task.review.verdict !== 'changes_requested') {
     return undefined
   }
@@ -1470,6 +1476,23 @@ export function activeUnresolvedReview(
     return task.review
   }
   return undefined
+}
+
+function isUnimplementedAcceptedOpenPlanReview(task: UnresolvedReviewTask): boolean {
+  return Boolean(
+    isCollaborationOpenMode(task) &&
+    task.stage === 'implement' &&
+    task.pauseReason === 'user' &&
+    task.review &&
+    !task.review.supersededByRestore &&
+    !task.review.resolvedByRunId &&
+    task.review.stage === 'plan_review' &&
+    task.review.verdict === 'accepted' &&
+    !task.unreviewedCodeActor &&
+    !task.unreviewedPlanActor &&
+    task.codeRunId !== task.runId &&
+    (!task.review.planReference || task.review.planReference.version === task.planVersion),
+  )
 }
 
 function isLegacyPendingBuildWrite(task: CollaborationTask): boolean {
@@ -1796,8 +1819,8 @@ export function advanceCollaboration(
       open &&
       !next.awaitingDelegationId &&
       !next.reviewerRebindRequired &&
-      next.review?.runId === next.runId &&
-      next.review.stage === 'plan_review' &&
+      (next.review?.runId === next.runId || isUnimplementedAcceptedOpenPlanReview(next)) &&
+      next.review?.stage === 'plan_review' &&
       next.review.verdict === 'accepted' &&
       Boolean(next.review.document?.chars)
     if (!((!open && collaborationPlanAccepted(next)) || openPlanAccepted))

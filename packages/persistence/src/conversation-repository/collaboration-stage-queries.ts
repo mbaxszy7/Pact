@@ -53,7 +53,10 @@ function rootDelegationCodeChangeRunId(
   rootUserMessageId: string,
 ): string | undefined {
   const rows = repo.database
-    .select({ specialistRunId: roleDelegations.specialistRunId })
+    .select({
+      specialistRunId: roleDelegations.specialistRunId,
+      turnWriteAccess: roleDelegations.turnWriteAccess,
+    })
     .from(roleDelegations)
     .where(
       and(
@@ -66,14 +69,44 @@ function rootDelegationCodeChangeRunId(
     .orderBy(desc(roleDelegations.turnSequenceOrdinal), desc(roleDelegations.updatedAt))
     .all()
   for (const row of rows) {
-    if (
-      row.specialistRunId !== null &&
-      repo.runHasRecordedCodeChanges(sessionId, row.specialistRunId)
-    ) {
+    if (row.specialistRunId === null) continue
+    if (repo.runHasRecordedCodeChanges(sessionId, row.specialistRunId)) {
       return row.specialistRunId
+    }
+    if (row.turnWriteAccess === 'write') {
+      const specialistRun = repo.findRun(row.specialistRunId)
+      if (
+        specialistRun &&
+        isNonGitRecordingUnavailableReason(specialistRun.workspaceRecordingUnavailableReason)
+      ) {
+        return row.specialistRunId
+      }
     }
   }
   return undefined
+}
+
+function hasCompletedWriteDelegation(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  rootUserMessageId: string,
+): boolean {
+  return Boolean(
+    repo.database
+      .select({ id: roleDelegations.id })
+      .from(roleDelegations)
+      .where(
+        and(
+          eq(roleDelegations.sessionId, sessionId),
+          eq(roleDelegations.rootUserMessageId, rootUserMessageId),
+          eq(roleDelegations.capability, 'write'),
+          eq(roleDelegations.status, 'completed'),
+          isNotNull(roleDelegations.specialistRunId),
+        ),
+      )
+      .limit(1)
+      .get(),
+  )
 }
 
 export function withdrawInputBatch(repo: ConversationRepositoryHost, batchId: string): void {
@@ -883,10 +916,13 @@ export function finishCollaboration(
         syncReviewFindingsSearchDocTx(repo.database, runId)
       }
     } else if (auth.stage === 'collaborate') {
+      const isReadOnlyLeadRun = run.turnWriteAccess === 'read_only'
       const isBoundCodeFix =
+        !isReadOnlyLeadRun &&
         isNonGitRecordingUnavailableReason(run.workspaceRecordingUnavailableReason) &&
         isBoundNonGitCodeFixRun(repo, runId, task.review)
-      const leadHasCodeChanges = repo.runHasRecordedCodeChanges(run.sessionId, runId)
+      const leadHasCodeChanges =
+        !isReadOnlyLeadRun && repo.runHasRecordedCodeChanges(run.sessionId, runId)
       const delegatedCodeRunId = rootDelegationCodeChangeRunId(
         repo,
         run.sessionId,
@@ -895,7 +931,8 @@ export function finishCollaboration(
       const hasCodeChanges =
         leadHasCodeChanges ||
         Boolean(delegatedCodeRunId) ||
-        isLegacy0107CodeChangeRun(run.workspaceRecordingUnavailableReason) ||
+        (!isReadOnlyLeadRun &&
+          isLegacy0107CodeChangeRun(run.workspaceRecordingUnavailableReason)) ||
         isBoundCodeFix
       const hasPublishedPlan = Boolean(planSettled && turn.planBodyId)
       const planCaptureFailed = !hasPublishedPlan && repo.workflowPlanCaptureFailed(runId)
@@ -954,6 +991,11 @@ export function finishCollaboration(
       if (!leadHasCodeChanges && delegatedCodeRunId && task.codeRunId === runId) {
         task.codeRunId = delegatedCodeRunId
       }
+      const completedWriteDelegation = hasCompletedWriteDelegation(
+        repo,
+        run.sessionId,
+        run.userMessageId,
+      )
       if (openCollaborateAwaitingDelegation) {
         if (
           reviewBeforeSettle &&
@@ -968,9 +1010,27 @@ export function finishCollaboration(
         task.automation = 'paused'
         task.pauseReason = 'user'
         task.awaitingDelegationId = openCollaborateAwaitingDelegation
+      } else if (
+        isReadOnlyLeadRun &&
+        !unanswered &&
+        auth.repairReviewRunId &&
+        reviewBeforeSettle?.stage === 'code_review' &&
+        reviewBeforeSettle.resolvedByRunId === undefined &&
+        !hasCodeChanges &&
+        !completedWriteDelegation
+      ) {
+        // Read-only Lead cannot resolve code-review findings without a completed write delegation.
+        task.review = reviewBeforeSettle
+        task.status = 'waiting'
+        task.automation = 'paused'
+        task.pauseReason = 'user'
       }
     } else if (auth.stage === 'implement' || auth.stage === 'repair' || auth.stage === 'respond') {
-      const leadHasCodeChanges = repo.runHasRecordedCodeChanges(run.sessionId, runId)
+      const isReadOnlyLeadRun = run.turnWriteAccess === 'read_only'
+      const previousCodeRunId = task.codeRunId
+      const previousLastCodeActor = task.lastCodeActor
+      const leadHasCodeChanges =
+        !isReadOnlyLeadRun && repo.runHasRecordedCodeChanges(run.sessionId, runId)
       const delegatedCodeRunId = rootDelegationCodeChangeRunId(
         repo,
         run.sessionId,
@@ -979,14 +1039,16 @@ export function finishCollaboration(
       const hasCodeChanges =
         leadHasCodeChanges ||
         Boolean(delegatedCodeRunId) ||
-        isLegacy0107CodeChangeRun(run.workspaceRecordingUnavailableReason) ||
-        ((auth.stage === 'implement' || auth.stage === 'repair') &&
+        (!isReadOnlyLeadRun &&
+          isLegacy0107CodeChangeRun(run.workspaceRecordingUnavailableReason)) ||
+        (!isReadOnlyLeadRun &&
+          (auth.stage === 'implement' || auth.stage === 'repair') &&
           isNonGitRecordingUnavailableReason(run.workspaceRecordingUnavailableReason))
       const hasPublishedPlan = Boolean(planSettled && turn.planBodyId)
       const planCaptureFailed = !hasPublishedPlan && repo.workflowPlanCaptureFailed(runId)
       const unanswered = !supersededInput && repo.workflowPlanHasUnansweredInput(runId)
       const implementAwaitingDelegation =
-        auth.stage === 'implement' &&
+        (auth.stage === 'implement' || auth.stage === 'repair') &&
         queuedDelegation &&
         !hasPublishedPlan &&
         !planCaptureFailed &&
@@ -994,7 +1056,11 @@ export function finishCollaboration(
         !supersededInput
           ? queuedDelegation.id
           : undefined
-      if (auth.stage === 'implement' && queuedDelegation && !implementAwaitingDelegation) {
+      if (
+        (auth.stage === 'implement' || auth.stage === 'repair') &&
+        queuedDelegation &&
+        !implementAwaitingDelegation
+      ) {
         const now = new Date().toISOString()
         repo.database
           .update(roleDelegations)
@@ -1039,11 +1105,33 @@ export function finishCollaboration(
       if (!leadHasCodeChanges && delegatedCodeRunId && task.codeRunId === runId) {
         task.codeRunId = delegatedCodeRunId
       }
+      const completedWriteDelegation = hasCompletedWriteDelegation(
+        repo,
+        run.sessionId,
+        run.userMessageId,
+      )
       if (implementAwaitingDelegation) {
         task.status = 'waiting'
         task.automation = 'paused'
         task.pauseReason = 'user'
         task.awaitingDelegationId = implementAwaitingDelegation
+      } else if (
+        (auth.stage === 'implement' || auth.stage === 'repair') &&
+        isReadOnlyLeadRun &&
+        !hasCodeChanges &&
+        !completedWriteDelegation &&
+        !hasPublishedPlan &&
+        !unanswered &&
+        !planCaptureFailed
+      ) {
+        // Keep Implement plan / repair recoverable when Read-only Lead completed zero write delegations.
+        if (auth.stage === 'implement' && !previousCodeRunId) {
+          task.openMode = false
+        }
+        task.lastCodeActor = previousLastCodeActor
+        task.status = 'waiting'
+        task.automation = 'paused'
+        task.pauseReason = 'user'
       }
     }
     task.revision++

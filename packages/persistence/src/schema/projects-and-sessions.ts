@@ -274,6 +274,9 @@ export const sessionSettingsRevisions = sqliteTable(
     })
       .notNull()
       .default('ask'),
+    leadCapability: text('lead_capability', { enum: ['read_only', 'write'] })
+      .notNull()
+      .default('write'),
     runningMessagePolicy: text('running_message_policy', {
       enum: ['immediate_safe_point', 'next_round'],
     })
@@ -294,6 +297,10 @@ export const sessionSettingsRevisions = sqliteTable(
     check(
       'session_settings_revisions_lead_perm_check',
       sql.raw("lead_permission_mode IN ('native', 'ask', 'auto', 'full')"),
+    ),
+    check(
+      'session_settings_revisions_lead_capability_check',
+      sql.raw("lead_capability IN ('read_only', 'write')"),
     ),
   ],
 )

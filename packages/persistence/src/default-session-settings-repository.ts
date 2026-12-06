@@ -72,12 +72,19 @@ export class DefaultSessionSettingsRepository {
     const settings = defaultSessionSettingsSchema.parse(rawSettings)
     return this.database.transaction((transaction) => {
       const updatedAt = new Date().toISOString()
+      const existing = transaction
+        .select({ leadCapability: defaultSessionSettings.leadCapability })
+        .from(defaultSessionSettings)
+        .where(eq(defaultSessionSettings.id, DEFAULT_SESSION_SETTINGS_ID))
+        .get()
+      const leadCapability = settings.lead.capability ?? existing?.leadCapability ?? 'write'
       const values: DefaultSessionSettingsValues = {
         id: DEFAULT_SESSION_SETTINGS_ID,
         leadAgentId: settings.lead.agentId,
         leadModel: settings.lead.model,
         leadEffort: settings.lead.effort,
         leadSpeed: settings.lead.speed ?? 'native',
+        leadCapability,
         runningMessagePolicy: 'next_round',
         updatedAt,
       }
@@ -92,6 +99,7 @@ export class DefaultSessionSettingsRepository {
             leadModel: values.leadModel,
             leadEffort: values.leadEffort,
             leadSpeed: values.leadSpeed,
+            leadCapability: values.leadCapability,
             runningMessagePolicy: values.runningMessagePolicy,
             updatedAt: values.updatedAt,
           },
@@ -191,6 +199,7 @@ export class DefaultSessionSettingsRepository {
           model: row.leadModel,
           effort: row.leadEffort,
           speed: row.leadSpeed,
+          capability: row.leadCapability,
         },
         roles,
       },

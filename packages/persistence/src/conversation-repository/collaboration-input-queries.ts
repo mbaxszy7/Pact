@@ -478,7 +478,10 @@ export function receiveCollaborationInput(
     const inTaskReview = repo.isInTaskReviewCommand(candidate, prefix.pact)
     const workflowCommand = Boolean(prefix.pact) && !inTaskReview
     const settings = repo.database
-      .select({ leadAgentId: sessionSettingsRevisions.leadAgentId })
+      .select({
+        leadAgentId: sessionSettingsRevisions.leadAgentId,
+        leadCapability: sessionSettingsRevisions.leadCapability,
+      })
       .from(sessionSettingsRevisions)
       .where(
         and(
@@ -641,10 +644,10 @@ export function receiveCollaborationInput(
             ? (advisorRole?.id ?? BUILTIN_ADVISOR_ROLE_ID)
             : task?.kind === 'review' && !task.lastCodeActor
               ? (task.reviewerRoleId ?? BUILTIN_ADVISOR_ROLE_ID)
-              : lastCodeActiveRole
-                ? lastCodeActiveRole.id
-                : actor === settings.leadAgentId
-                  ? LEAD_ROLE_ID
+              : actor === settings.leadAgentId
+                ? LEAD_ROLE_ID
+                : lastCodeActiveRole
+                  ? lastCodeActiveRole.id
                   : (
                       activeRoles.find(
                         (role) => role.id === BUILTIN_ADVISOR_ROLE_ID && role.agentId === actor,
@@ -659,9 +662,11 @@ export function receiveCollaborationInput(
           : activeRoles.find((role) => role.id === frozenTargetRoleId)?.slug)
     const frozenTargetRoleCapability = replyDecisionRun
       ? replyDecisionRun.roleCapability
-      : frozenTargetRoleId && frozenTargetRoleId !== LEAD_ROLE_ID
-        ? activeRoles.find((role) => role.id === frozenTargetRoleId)?.capability
-        : undefined
+      : frozenTargetRoleId === LEAD_ROLE_ID
+        ? settings.leadCapability
+        : frozenTargetRoleId
+          ? activeRoles.find((role) => role.id === frozenTargetRoleId)?.capability
+          : undefined
     const frozenPlanReviewerRoleId =
       prefix.pact === 'plan' && explicitRole ? explicitRole.id : undefined
     const metadata = JSON.stringify({

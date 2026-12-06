@@ -50,6 +50,7 @@ function resolveInitialDefaults(
         model: null,
         effort: null,
         speed: 'native',
+        capability: 'write',
       },
       roles: [defaultBuiltInAdvisorRole(advisorAgentId)],
     }
@@ -60,7 +61,7 @@ function resolveInitialDefaults(
     initialSessionSettings.roles[0]?.agentId ?? initialSessionSettings.lead.agentId,
   )
   return {
-    lead: { agentId: leadAgentId, model: null, effort: null, speed: 'native' },
+    lead: { agentId: leadAgentId, model: null, effort: null, speed: 'native', capability: 'write' },
     roles: [defaultBuiltInAdvisorRole(advisorAgentId)],
   }
 }

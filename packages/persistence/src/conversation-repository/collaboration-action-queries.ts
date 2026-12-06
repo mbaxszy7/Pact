@@ -1014,6 +1014,62 @@ function inheritedRepairReviewRunIdForRetry(
   }
 }
 
+function assertWritableExecutorAvailableForAction(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  settingsRevision: number,
+  action: string,
+  task: CollaborationTask,
+  next: CollaborationTask,
+): void {
+  const requiresCodeEdit =
+    action === 'execute' ||
+    (action === 'fix' && activeUnresolvedReview(task)?.stage === 'code_review') ||
+    (action === 'retry' &&
+      (next.stage === 'implement' ||
+        next.stage === 'repair' ||
+        (task.review?.stage === 'code_review' &&
+          inheritedRepairReviewRunIdForRetry(repo, task) === task.review.runId)))
+  if (!requiresCodeEdit) return
+  const settingsRow = repo.database
+    .select({
+      leadAgentId: sessionSettingsRevisions.leadAgentId,
+      leadCapability: sessionSettingsRevisions.leadCapability,
+    })
+    .from(sessionSettingsRevisions)
+    .where(
+      and(
+        eq(sessionSettingsRevisions.sessionId, sessionId),
+        eq(sessionSettingsRevisions.revision, settingsRevision),
+      ),
+    )
+    .get()
+  if (
+    !settingsRow ||
+    settingsRow.leadAgentId !== next.actor ||
+    settingsRow.leadCapability !== 'read_only'
+  ) {
+    return
+  }
+  const activeWritableRole = repo.database
+    .select({ id: sessionRoles.id })
+    .from(sessionRoles)
+    .where(
+      and(
+        eq(sessionRoles.sessionId, sessionId),
+        isNull(sessionRoles.retiredAt),
+        eq(sessionRoles.capability, 'write'),
+      ),
+    )
+    .limit(1)
+    .get()
+  if (!activeWritableRole) {
+    throw new RunOperationConflictError(
+      'Lead is in Read-only mode and no writable role is configured. Add a role with file edit access or switch Lead to Can edit files in Session settings.',
+    )
+  }
+}
+
 /** Capture the exact user action synchronously, before any preparation await. */
 export function prepareCollaborationAction(
   repo: ConversationRepositoryHost,
@@ -1064,6 +1120,21 @@ export function prepareCollaborationAction(
       limits,
       resolveRebindReviewerOption(repo, input.sessionId, input.action),
     )
+    const currentSettingsRev = repo.database
+      .select({ settingsRevision: sessions.settingsRevision })
+      .from(sessions)
+      .where(eq(sessions.id, input.sessionId))
+      .get()?.settingsRevision
+    if (currentSettingsRev !== undefined) {
+      assertWritableExecutorAvailableForAction(
+        repo,
+        input.sessionId,
+        currentSettingsRev,
+        input.action,
+        task,
+        next,
+      )
+    }
     if (!isCollaborationOpenMode(next) && next.stage === 'plan_review') {
       const reviewerRoleId = next.reviewerRoleId ?? BUILTIN_ADVISOR_ROLE_ID
       const reviewerRow = repo.database
@@ -1364,6 +1435,19 @@ export function admitCollaborationAction(
     throw new RunOperationConflictError(
       'The Lead role does not match the target Agent in this settings revision.',
     )
+  const liveSettingsRev = repo.database
+    .select({ settingsRevision: sessions.settingsRevision })
+    .from(sessions)
+    .where(eq(sessions.id, input.sessionId))
+    .get()?.settingsRevision
+  assertWritableExecutorAvailableForAction(
+    repo,
+    input.sessionId,
+    liveSettingsRev ?? input.settingsRevision,
+    receipt.action,
+    current,
+    next,
+  )
   const expected = advanceCollaboration(
     current,
     collaborationActionSchema.parse(receipt.action),

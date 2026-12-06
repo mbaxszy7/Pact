@@ -582,3 +582,150 @@ it('embeds Restore saved plan directly inside PlanRecoveryTakeoverCard and repor
   expect(screen.queryByRole('button', { name: 'Restore saved plan' })).toBeNull()
   expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy()
 })
+
+it('disables Implement plan and code-review Fix issues under Read-only Lead with zero writers, keeps Update plan enabled, and enables once a writable role exists', () => {
+  const { props, task, planReference } = collaborationFixture()
+  const onOpenSessionSettings = vi.fn<() => void>()
+  const readOnlySession = {
+    ...props.session,
+    settings: {
+      ...props.session.settings,
+      lead: { ...props.session.settings.lead, capability: 'read_only' as const },
+    },
+  }
+  Object.assign(task, {
+    openMode: false,
+    stage: 'plan_review',
+    actor: 'claude',
+    status: 'waiting',
+    automation: 'active',
+    planInputSequence: 0,
+    review: {
+      runId: props.run.id,
+      actor: 'claude',
+      stage: 'plan_review',
+      verdict: 'accepted',
+      inputSequence: 0,
+      planReference,
+      document: planReference.document,
+    },
+  })
+  installRead(task)
+  const { container, rerender } = render(
+    <CollaborationActionBar
+      session={readOnlySession}
+      latestRun={props.run}
+      task={task}
+      actionable
+      availableActions={['execute']}
+      disabled={false}
+      onRefresh={() => {}}
+      onOpenSessionSettings={onOpenSessionSettings}
+    />,
+  )
+
+  const implButton = screen.getByRole<HTMLButtonElement>('button', { name: 'Implement plan' })
+  expect(implButton.disabled).toBe(true)
+  expect(container.querySelector('[data-pact-zero-writer-notice]')).not.toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Session settings' }))
+  expect(onOpenSessionSettings).toHaveBeenCalledTimes(1)
+
+  // Plan-review changes_requested -> Update plan (`fix`) remains enabled with zero writers!
+  const planChangesTask = {
+    ...task,
+    openMode: true,
+    review: {
+      ...task.review!,
+      stage: 'plan_review' as const,
+      verdict: 'changes_requested' as const,
+    },
+  }
+  rerender(
+    <CollaborationActionBar
+      session={readOnlySession}
+      latestRun={props.run}
+      task={planChangesTask}
+      actionable
+      availableActions={['fix']}
+      disabled={false}
+      onRefresh={() => {}}
+      onOpenSessionSettings={onOpenSessionSettings}
+    />,
+  )
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Update plan' }).disabled).toBe(
+    false,
+  )
+  expect(container.querySelector('[data-pact-zero-writer-notice]')).toBeNull()
+
+  // Code-review changes_requested -> Fix issues (`fix`) is disabled with zero writers!
+  const codeChangesTask = {
+    ...task,
+    openMode: true,
+    stage: 'code_review' as const,
+    review: {
+      ...task.review!,
+      stage: 'code_review' as const,
+      verdict: 'changes_requested' as const,
+    },
+  }
+  rerender(
+    <CollaborationActionBar
+      session={readOnlySession}
+      latestRun={props.run}
+      task={codeChangesTask}
+      actionable
+      availableActions={['fix']}
+      disabled={false}
+      onRefresh={() => {}}
+      onOpenSessionSettings={onOpenSessionSettings}
+    />,
+  )
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: /^Fix issues/u }).disabled).toBe(
+    true,
+  )
+  expect(container.querySelector('[data-pact-zero-writer-notice]')).not.toBeNull()
+
+  // Adding a writable @coder enables Implement plan and clears the zero-writer notice!
+  const sessionWithCoder = {
+    ...readOnlySession,
+    settings: {
+      ...readOnlySession.settings,
+      roles: [
+        ...readOnlySession.settings.roles,
+        {
+          id: crypto.randomUUID(),
+          slug: 'coder',
+          isBuiltin: false,
+          displayName: 'Coder',
+          specialty: 'Code implementation',
+          capability: 'write' as const,
+          writeScope: ['*'],
+          agentId: 'codex' as const,
+          model: null,
+          effort: null,
+          speed: 'native' as const,
+          instructions: '',
+          position: 1,
+          definitionRevision: 1,
+          retiredAt: null,
+        },
+      ],
+    },
+  }
+  rerender(
+    <CollaborationActionBar
+      session={sessionWithCoder}
+      latestRun={props.run}
+      task={task}
+      actionable
+      availableActions={['execute']}
+      disabled={false}
+      onRefresh={() => {}}
+      onOpenSessionSettings={onOpenSessionSettings}
+    />,
+  )
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Implement plan' }).disabled).toBe(
+    false,
+  )
+  expect(container.querySelector('[data-pact-zero-writer-notice]')).toBeNull()
+})

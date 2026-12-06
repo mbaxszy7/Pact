@@ -324,7 +324,7 @@ export function ConversationView({
   onSaveSessionPermission,
   onSaveSessionSpeed,
   visible,
-  onOpenSessionSettings: _onOpenSessionSettings,
+  onOpenSessionSettings,
   session,
   snapshot,
   history,
@@ -2176,6 +2176,7 @@ export function ConversationView({
         onDismissMainSync={() => setLastMainSync(undefined)}
         onSaveSessionPermission={onSaveSessionPermission}
         onSaveSessionSpeed={onSaveSessionSpeed}
+        onOpenSessionSettings={onOpenSessionSettings}
         onInputHeightDelta={handleInputHeightDelta}
         activeReviewDock={
           reviewRepair.showActiveReviewDock &&
@@ -2235,6 +2236,7 @@ export function ConversationView({
                   ? reviewRepair.dispatchFixAllWithDraft
                   : undefined
               }
+              onOpenSessionSettings={onOpenSessionSettings}
               onPatch={history.cachePatch}
               onRefresh={refreshTaskPlan}
             />

@@ -163,9 +163,11 @@ export function collaborationInstructions(
   task: CollaborationTask,
   authorization?: CollaborationTurnAuthorization,
   sourceCapability?: AgentCollaborationSourceCapability,
+  options?: { readonly leadReadOnly?: boolean | undefined },
 ): string {
   const stage = authorization?.stage ?? task.stage
   const askOnly = collaborationAskMode(task, authorization)
+  const leadReadOnly = options?.leadReadOnly === true
   const duty = {
     plan: collaborationPlanningInstructions,
     plan_review: [
@@ -174,8 +176,9 @@ export function collaborationInstructions(
       'Attack the plan, not only its wording. Test it against the requirements, constraints and current user decisions in the original goal, looking for anything missing, contradicted, or silently reduced or expanded. Check the repository, interface and existing-behavior claims the plan depends on against the actual files. Check that the steps, their order and their dependencies would really achieve the goal, and that the plan neither duplicates an existing mechanism nor touches unrelated scope. Ask whether its verification could still pass while the goal fails. Treat a materially simpler or safer approach as a suggestion unless the current approach has a blocking defect. An assumption that needs a user decision is a needs_user question, not accepted plan content.',
       'Check implementability, scope, evidence, acceptance and important user decisions. Report blockers, suggestions and reasons in natural language. Do not rewrite the plan. Submit exactly one submit_review verdict after the report: accepted, changes_requested, needs_user or incomplete. Optionally include up to 24 concise prioritized structured findings in submit_review.findings (severity, blocking, title, body with trigger and consequence, optional recommendation, optional confidence 0..1, and optional project-relative location { file, startLine, endLine } when anchored to existing code; omit location for plan-only or architecture findings; keep entries concise so the tool request stays well under 64 KiB). Always include a non-empty natural-language review report in your assistant response; a verdict without a report message cannot settle. Acceptance means the current plan is implementable with no unresolved blocker or necessary user decision; suggestions need not all be adopted.',
     ].join('\n'),
-    implement:
-      'Implement the explicitly authorized scope and accepted plan. Preserve unrelated work. Report actual changes and the checks you actually performed, including their observed results and failures. Disclose deviations from the accepted plan or request, known gaps and risks; the independent reviewer will check the changes instead of trusting this report. Label checks and platforms without confirmed results as Unverified, using the corresponding label in the user’s language. Do not review or accept your own implementation.',
+    implement: leadReadOnly
+      ? 'Coordinate implementation of the explicitly authorized scope and accepted plan in Read-only mode. You cannot edit files or run mutating commands directly: delegate code edits via Pact’s delegate_role tool (never a native subagent) only to a write-capable role whose declared specialty and scope genuinely cover the target files. Never force mismatched edits onto an unrelated write role; if no matching writable role exists, explain what is missing and guide the user to add a writable role or switch Lead to Can edit files in Session settings. Report actual delegated changes and the checks you actually verified; label unconfirmed checks and platforms as Unverified, using the corresponding label in the user’s language. Do not review or accept your own implementation.'
+      : 'Implement the explicitly authorized scope and accepted plan. Preserve unrelated work. Report actual changes and the checks you actually performed, including their observed results and failures. Disclose deviations from the accepted plan or request, known gaps and risks; the independent reviewer will check the changes instead of trusting this report. Label checks and platforms without confirmed results as Unverified, using the corresponding label in the user’s language. Do not review or accept your own implementation.',
     code_review: [
       'Independently review the supplied code scope and available evidence against the original goal.',
       adversarialReviewInstructions,
@@ -184,8 +187,9 @@ export function collaborationInstructions(
     ].join('\n'),
     respond:
       'Respond to the review using checked evidence. Test each finding against the actual code or plan instead of agreeing or defending by default: concede plainly where it is confirmed and say what must change, show the checked file and line or source evidence where it is refuted, and say which part holds where it is only partly right. Do not concede merely to end the review, defend merely to avoid rework, or claim a change that has not been made. Explain agreements and disagreements in natural language. Remain read-only; this response does not authorize a repair or accept your own work.',
-    repair:
-      'Repair the explicitly authorized reviewed scope. Preserve unrelated work. Fix the cause of each confirmed finding rather than only its cited example, and check the rest of the authorized scope for the same defect. Do not weaken, delete or skip tests or checks, or remove required behavior, to make a finding disappear; say plainly which findings you did not change and why. Explain changes and the checks you actually performed, including their observed results and failures, so the reviewer can reassess them; the reviewer will re-verify each finding independently. Label checks and platforms without confirmed results as Unverified, using the corresponding label in the user’s language. Do not accept your own repair.',
+    repair: leadReadOnly
+      ? 'Coordinate repair of the explicitly authorized reviewed scope in Read-only mode. You cannot edit files directly: delegate repairs via Pact’s delegate_role tool (never a native subagent) only to a write-capable role whose declared specialty and scope cover the affected files. Never force mismatched edits onto an unrelated write role; if no matching writable role exists, explain what is missing and guide the user to Session settings. Report actual delegated fixes and verified checks; label unconfirmed checks and platforms as Unverified, using the corresponding label in the user’s language. Do not accept your own repair.'
+      : 'Repair the explicitly authorized reviewed scope. Preserve unrelated work. Fix the cause of each confirmed finding rather than only its cited example, and check the rest of the authorized scope for the same defect. Do not weaken, delete or skip tests or checks, or remove required behavior, to make a finding disappear; say plainly which findings you did not change and why. Explain changes and the checks you actually performed, including their observed results and failures, so the reviewer can reassess them; the reviewer will re-verify each finding independently. Label checks and platforms without confirmed results as Unverified, using the corresponding label in the user’s language. Do not accept your own repair.',
     reply: askOnly
       ? 'Answer only the current question about the existing task in natural language. Keep its Plan, Review, requirements and stage responsibilities unchanged. Use the current question and their frozen sources. This question does not authorize code changes or advance the workflow. If you need more information, explain what is missing in your answer. Use no native form, Plan submission, Plan retention, review verdict or input result tool.'
       : 'Prioritize the latest user message. Answer or clarify it within this turn’s authority. Once the latest input and native work are confirmed complete, Pact automatically continues the authorized workflow unless the user paused or stopped it, or recovery is required. A reply does not authorize implementation or repair.',
@@ -194,7 +198,9 @@ export function collaborationInstructions(
       : [
           'Respond to the user in open collaboration mode anchored on the current Plan and latest review.',
           '- For questions, analysis or diagnostics: answer in natural language without modifying project files or calling publish_plan.',
-          '- For requests to implement features, continue staged work or fix issues: edit the repository files directly using your normal execution tools.',
+          leadReadOnly
+            ? '- For requests to implement features, continue staged work or fix issues: you are in Read-only mode and cannot edit files directly—delegate edits via Pact’s delegate_role tool (never a native subagent) only to a write-capable role whose declared specialty and scope cover the target files; if none matches, explain what is missing and guide the user to Session settings.'
+            : '- For requests to implement features, continue staged work or fix issues: edit the repository files directly using your normal execution tools.',
           '- Only when the user asks to revise or update the Plan itself: call publish_plan with the updated Markdown plan (you may pass full markdown with offset=0 and complete=true, or split UTF-8 chunks of at most 48 KiB using monotonic byte offsets ending with complete=true).',
           '- Never start an automatic review or invoke the other agent; Pact surfaces explicit user controls after your turn.',
         ].join('\n'),
@@ -210,7 +216,9 @@ export function collaborationInstructions(
     COLLABORATION_DISPLAY_TEXT_RULES,
     stage === 'plan'
       ? 'This root turn has one responsibility: draft or revise the official plan. You may consult read-only custom roles via delegate_role before submitting the plan (never write roles or native subagents), and never start implementation or manufacture user approval. Pact arranges the next turn and binds any result to its sources.'
-      : 'This root turn has one responsibility. Do not call another agent, delegate native subagents, start another stage or manufacture user approval. Pact arranges the next turn and binds any result to its sources.',
+      : leadReadOnly && ['implement', 'repair', 'collaborate'].includes(stage) && !askOnly
+        ? 'This root turn is in Read-only coordinator mode. You may delegate tasks via Pact’s delegate_role tool (at most once per turn, never native subagents) to matching roles; Pact arranges the next turn and binds any result to its sources.'
+        : 'This root turn has one responsibility. Do not call another agent, delegate native subagents, start another stage or manufacture user approval. Pact arranges the next turn and binds any result to its sources.',
     !openMode && task.kind === 'plan'
       ? `In initial planning phase: Lead authors the plan and /plan @<read_only_role> chooses the independent reviewer (default @advisor); implementation remains locked until the plan is accepted and explicitly approved.`
       : undefined,
@@ -218,9 +226,11 @@ export function collaborationInstructions(
       ? collaborationPlanMode(task, authorization)
         ? 'Remain in native planning mode. Its native plan document is permitted; project implementation changes are not authorized.'
         : 'Remain read-only. Do not edit files, execute mutating commands or change permissions.'
-      : stage === 'collaborate'
-        ? 'You operate under this session’s configured native permissions. Make workspace changes only when the user asks for code changes or fixes.'
-        : 'Only this implementation or repair turn permits project edits within its explicit scope.',
+      : leadReadOnly
+        ? 'You are in Read-only coordinator mode: do not edit files or run mutating commands directly. Delegate file edits only to a matching write-capable role via Pact’s delegate_role tool.'
+        : stage === 'collaborate'
+          ? 'You operate under this session’s configured native permissions. Make workspace changes only when the user asks for code changes or fixes.'
+          : 'Only this implementation or repair turn permits project edits within its explicit scope.',
     duty,
     openPublishPlan
       ? 'When updating the agreed Plan document in this turn, call publish_plan so Pact records the new Plan version in the Current Plan panel and makes Review plan available to the user.'

@@ -1405,6 +1405,7 @@ export class SessionRepository {
               lead: {
                 ...parsedSettings.lead,
                 speed: parsedSettings.lead.speed ?? 'native',
+                capability: parsedSettings.lead.capability ?? 'write',
                 permissionMode:
                   parsedSettings.lead.permissionMode ??
                   defaultLeadPermissionMode(parsedSettings.lead.agentId),
@@ -1523,6 +1524,8 @@ export class SessionRepository {
 
       const updatedAt = new Date().toISOString()
       const leadAgentChanged = currentSettingsRow.leadAgentId !== next.lead.agentId
+      const nextLeadCapability = next.lead.capability ?? currentSettingsRow.leadCapability
+      const leadCapabilityChanged = currentSettingsRow.leadCapability !== nextLeadCapability
       let nextLeadPermissionMode = options.allowPermissionMutation
         ? (next.lead.permissionMode ?? currentSettingsRow.leadPermissionMode)
         : currentSettingsRow.leadPermissionMode
@@ -1535,6 +1538,8 @@ export class SessionRepository {
       if (gatedRoleIds.length > 0) {
         topologyChanged = true
         SessionRepository.assertSafeRoleReplacement(transaction, sessionId, gatedRoleIds)
+      } else if (leadCapabilityChanged) {
+        SessionRepository.assertSafeLeadCapabilityChange(transaction, sessionId)
       }
 
       if (leadAgentChanged) {
@@ -1574,6 +1579,7 @@ export class SessionRepository {
                 speed: leadAgentChanged
                   ? 'native'
                   : (next.lead.speed ?? currentSettingsRow.leadSpeed ?? 'native'),
+                capability: nextLeadCapability,
                 permissionMode: nextLeadPermissionMode,
               },
             },
@@ -1692,6 +1698,51 @@ export class SessionRepository {
           LIMIT 1
         `,
       })),
+    }
+  }
+
+  private static assertSafeLeadCapabilityChange(
+    transaction: DrizzleTransaction,
+    sessionId: string,
+  ): void {
+    const activeLeadRun = transaction.get<{ id: string }>(sql`
+      SELECT id FROM ${agentRuns} INDEXED BY agent_runs_one_active_per_session
+      WHERE ${agentRuns.sessionId} = ${sessionId}
+        AND ${agentRuns.forkSourceRunId} IS NULL
+        AND ${agentRuns.controlDisposition} <> 'abandoned'
+        AND ${agentRuns.status} IN ('starting', 'running', 'recovering')
+        AND ${agentRuns.roleId} = ${LEAD_ROLE_ID}
+      LIMIT 1
+    `)
+    if (activeLeadRun) {
+      throw new SessionSettingsConflictError(
+        'Wait until the current Lead Agent turn finishes before changing Lead access level.',
+      )
+    }
+
+    const unsettledLeadWrite = transaction.get<{ id: string }>(sql`
+      SELECT id FROM ${agentRuns} INDEXED BY agent_runs_native_quit_unsettled_idx
+      WHERE ${agentRuns.sessionId} = ${sessionId}
+        AND ${agentRuns.forkSourceRunId} IS NULL
+        AND ((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned')
+          OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
+          OR (${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${agentRuns.nativeOutcome} IS NULL))
+        AND ${agentRuns.roleId} = ${LEAD_ROLE_ID}
+        AND ${agentRuns.turnWriteAccess} = 'write'
+        AND (
+          ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
+          OR (
+            ${agentRuns.controlDisposition} <> 'abandoned'
+            AND ${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted')
+            AND ${agentRuns.nativeOutcome} IS NULL
+          )
+        )
+      LIMIT 1
+    `)
+    if (unsettledLeadWrite) {
+      throw new SessionSettingsConflictError(
+        'Wait for the Lead Agent’s pending file-edit effects to settle before changing Lead access level.',
+      )
     }
   }
 
@@ -2206,6 +2257,7 @@ export class SessionRepository {
       leadModel: settings.lead.model,
       leadEffort: settings.lead.effort,
       leadSpeed: settings.lead.speed ?? 'native',
+      leadCapability: settings.lead.capability ?? 'write',
       leadPermissionMode:
         settings.lead.permissionMode ?? defaultLeadPermissionMode(settings.lead.agentId),
       runningMessagePolicy: 'next_round',
@@ -2290,6 +2342,7 @@ export class SessionRepository {
         model: settings.leadModel,
         effort: settings.leadEffort,
         speed: settings.leadSpeed,
+        capability: settings.leadCapability,
         permissionMode: settings.leadPermissionMode,
       },
       roles,

@@ -348,10 +348,14 @@ export class ClaudeLifecycleCoordinator {
           settingSources: ['user', 'project', 'local'],
           systemPrompt: { type: 'preset', preset: 'claude_code' },
           includeHookEvents: true,
-          ...permissionOptions(input.permissionMode),
+          ...permissionOptions(input.readOnly ? 'ask' : input.permissionMode),
           ...(input.model ? { model: input.model } : {}),
           ...explicitEffortOptions(input.effort),
-          canUseTool: permissionHandler(input, controller.signal, permissionWait),
+          canUseTool: permissionHandler(
+            input.readOnly ? { ...input, permissionMode: 'ask', readOnly: true } : input,
+            controller.signal,
+            permissionWait,
+          ),
           onElicitation: elicitationHandler(input, controller.signal, permissionWait),
           spawnClaudeCodeProcess: (specification) => {
             const spawned = (this.runtime.dependencies.spawn ?? spawn)(
@@ -417,10 +421,11 @@ export class ClaudeLifecycleCoordinator {
         let controlFailure: unknown
         try {
           const initialization = await owned.initializationResult()
-          if (input.permissionMode === 'auto') await confirmAutoMode(owned, observation.signal)
-          else if (input.permissionMode !== 'native')
+          const effectiveForkPerm = input.readOnly ? 'ask' : input.permissionMode
+          if (effectiveForkPerm === 'auto') await confirmAutoMode(owned, observation.signal)
+          else if (effectiveForkPerm !== 'native')
             await owned.setPermissionMode(
-              input.permissionMode === 'full' ? 'bypassPermissions' : 'default',
+              effectiveForkPerm === 'full' ? 'bypassPermissions' : 'default',
             )
           else if (typeof Reflect.get(initialization, 'current_permission_mode') !== 'string')
             throw new Error('Claude did not acknowledge its native permission mode.')
@@ -819,8 +824,9 @@ export class ClaudeLifecycleCoordinator {
     let workFinished = false
     let spawnFailed = false
     let confirmPermissionInput: ((confirmed: boolean) => void) | undefined
+    const effectiveRebuildPerm = input.readOnly ? 'ask' : input.permissionMode
     const permissionInput =
-      input.permissionMode === 'auto'
+      effectiveRebuildPerm === 'auto'
         ? new Promise<boolean>((resolve) => {
             confirmPermissionInput = resolve
           })
@@ -855,9 +861,13 @@ export class ClaudeLifecycleCoordinator {
           settingSources: ['user', 'project', 'local'],
           systemPrompt: { type: 'preset', preset: 'claude_code' },
           pathToClaudeCodeExecutable: this.runtime.executablePath,
-          ...permissionOptions(input.permissionMode),
+          ...permissionOptions(effectiveRebuildPerm),
           includeHookEvents: true,
-          canUseTool: permissionHandler(input, controller.signal, permissionWait),
+          canUseTool: permissionHandler(
+            input.readOnly ? { ...input, permissionMode: 'ask', readOnly: true } : input,
+            controller.signal,
+            permissionWait,
+          ),
           onElicitation: elicitationHandler(input, controller.signal, permissionWait),
           ...(input.model ? { model: input.model } : {}),
           ...explicitEffortOptions(input.effort),

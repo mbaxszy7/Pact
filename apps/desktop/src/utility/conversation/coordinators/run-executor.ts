@@ -14,6 +14,7 @@ import {
   deriveRolePersistence,
   nativeBackgroundReportIdentitySchema,
   nativeBackgroundReportSchema,
+  resolveLeadDelegationPolicy,
 } from '@pact/contracts'
 import { diagnosticEventSchema } from '@pact/contracts/diagnostics'
 import { RunOperationConflictError } from '@pact/persistence'
@@ -1424,89 +1425,97 @@ export class RunExecutor {
           recordInputResult: (outcome) => {
             if (stillOwned()) this.core.conversations.recordWorkflowInputResult(run.id, outcome)
           },
-          validateDelegation:
-            (run.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
-            !run.delegationId &&
-            !isSideChat &&
-            !promptEnvelope.collaborationAuthorization?.replyIntentBasis &&
-            !(
-              promptEnvelope.collaboration &&
-              !isCollaborationOpenMode(promptEnvelope.collaboration) &&
-              promptEnvelope.collaboration.stage === 'reply'
-            ) &&
-            !collaborationReviewMode(
-              promptEnvelope.collaboration,
-              promptEnvelope.collaborationAuthorization,
-            )
-              ? (req) => {
-                  if (!stillOwned()) {
-                    return {
-                      ok: false,
-                      code: 'unauthorized_caller',
-                      message: 'This delegation request belongs to a retired Lead turn.',
-                      nextStep: 'Finish this turn without delegating.',
-                    }
-                  }
-                  return this.core.conversations.validateRoleDelegation({
-                    sessionId: run.sessionId,
-                    parentRunId: run.id,
-                    rootUserMessageId: run.userMessageId,
-                    roleSlug: req.roleSlug,
-                    goal: req.goal,
-                    doneCriteria: req.doneCriteria,
-                    contextRefs: req.contextRefs,
-                    suggestedPaths: req.suggestedPaths,
-                    forbidWriteRoles:
-                      effectiveTurnWriteAccess === 'read_only' ||
-                      collaborationReadOnly(
-                        promptEnvelope.collaboration,
-                        promptEnvelope.collaborationAuthorization,
-                      ),
-                  })
+          validateDelegation: (() => {
+            const leadDelegationPolicy = resolveLeadDelegationPolicy({
+              roleId: run.roleId ?? LEAD_ROLE_ID,
+              subagentDepth: run.delegationId ? 1 : 0,
+              isSideChat,
+              stage:
+                promptEnvelope.collaborationAuthorization?.stage ??
+                promptEnvelope.collaboration?.stage,
+              openMode: promptEnvelope.collaboration
+                ? isCollaborationOpenMode(promptEnvelope.collaboration)
+                : undefined,
+              replyIntentKind: promptEnvelope.collaborationAuthorization?.replyIntentBasis?.kind,
+              isReviewCommand: collaborationReviewMode(
+                promptEnvelope.collaboration,
+                promptEnvelope.collaborationAuthorization,
+              ),
+            })
+            if (leadDelegationPolicy === 'none') return undefined
+            const forbidWriteRoles = leadDelegationPolicy === 'read_only_only'
+            return (
+              req: Parameters<
+                NonNullable<NonNullable<RunExecutionHost['workflow']>['validateDelegation']>
+              >[0],
+            ) => {
+              if (!stillOwned()) {
+                return {
+                  ok: false as const,
+                  code: 'unauthorized_caller' as const,
+                  message: 'This delegation request belongs to a retired Lead turn.',
+                  nextStep: 'Finish this turn without delegating.',
                 }
-              : undefined,
-          enqueueDelegation:
-            (run.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
-            !run.delegationId &&
-            !isSideChat &&
-            !promptEnvelope.collaborationAuthorization?.replyIntentBasis &&
-            !(
-              promptEnvelope.collaboration &&
-              !isCollaborationOpenMode(promptEnvelope.collaboration) &&
-              promptEnvelope.collaboration.stage === 'reply'
-            ) &&
-            !collaborationReviewMode(
-              promptEnvelope.collaboration,
-              promptEnvelope.collaborationAuthorization,
-            )
-              ? (req) => {
-                  if (!stillOwned()) {
-                    return {
-                      ok: false,
-                      code: 'unauthorized_caller',
-                      message: 'This delegation request belongs to a retired Lead turn.',
-                      nextStep: 'Finish this turn without delegating.',
-                    }
-                  }
-                  return this.core.conversations.enqueueRoleDelegation({
-                    sessionId: run.sessionId,
-                    parentRunId: run.id,
-                    rootUserMessageId: run.userMessageId,
-                    nativeCallId: req.nativeCallId,
-                    roleSlug: req.roleSlug,
-                    goal: req.goal,
-                    doneCriteria: req.doneCriteria,
-                    contextRefs: req.contextRefs,
-                    suggestedPaths: req.suggestedPaths,
-                    forbidWriteRoles:
-                      effectiveTurnWriteAccess === 'read_only' ||
-                      collaborationReadOnly(
-                        promptEnvelope.collaboration,
-                        promptEnvelope.collaborationAuthorization,
-                      ),
-                  })
+              }
+              return this.core.conversations.validateRoleDelegation({
+                sessionId: run.sessionId,
+                parentRunId: run.id,
+                rootUserMessageId: run.userMessageId,
+                roleSlug: req.roleSlug,
+                goal: req.goal,
+                doneCriteria: req.doneCriteria,
+                contextRefs: req.contextRefs,
+                suggestedPaths: req.suggestedPaths,
+                forbidWriteRoles,
+              })
+            }
+          })(),
+          enqueueDelegation: (() => {
+            const leadDelegationPolicy = resolveLeadDelegationPolicy({
+              roleId: run.roleId ?? LEAD_ROLE_ID,
+              subagentDepth: run.delegationId ? 1 : 0,
+              isSideChat,
+              stage:
+                promptEnvelope.collaborationAuthorization?.stage ??
+                promptEnvelope.collaboration?.stage,
+              openMode: promptEnvelope.collaboration
+                ? isCollaborationOpenMode(promptEnvelope.collaboration)
+                : undefined,
+              replyIntentKind: promptEnvelope.collaborationAuthorization?.replyIntentBasis?.kind,
+              isReviewCommand: collaborationReviewMode(
+                promptEnvelope.collaboration,
+                promptEnvelope.collaborationAuthorization,
+              ),
+            })
+            if (leadDelegationPolicy === 'none') return undefined
+            const forbidWriteRoles = leadDelegationPolicy === 'read_only_only'
+            return (
+              req: Parameters<
+                NonNullable<NonNullable<RunExecutionHost['workflow']>['enqueueDelegation']>
+              >[0],
+            ) => {
+              if (!stillOwned()) {
+                return {
+                  ok: false as const,
+                  code: 'unauthorized_caller' as const,
+                  message: 'This delegation request belongs to a retired Lead turn.',
+                  nextStep: 'Finish this turn without delegating.',
                 }
-              : undefined,
+              }
+              return this.core.conversations.enqueueRoleDelegation({
+                sessionId: run.sessionId,
+                parentRunId: run.id,
+                rootUserMessageId: run.userMessageId,
+                nativeCallId: req.nativeCallId,
+                roleSlug: req.roleSlug,
+                goal: req.goal,
+                doneCriteria: req.doneCriteria,
+                contextRefs: req.contextRefs,
+                suggestedPaths: req.suggestedPaths,
+                forbidWriteRoles,
+              })
+            }
+          })(),
         },
         interactions: {
           requestPermission: (request, ioSignal) =>

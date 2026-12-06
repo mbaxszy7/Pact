@@ -360,6 +360,7 @@ export function runSettingsAt(
       leadAgentId: sessionSettingsRevisions.leadAgentId,
       leadPermissionMode: sessionSettingsRevisions.leadPermissionMode,
       leadSpeed: sessionSettingsRevisions.leadSpeed,
+      leadCapability: sessionSettingsRevisions.leadCapability,
     })
     .from(sessionSettingsRevisions)
     .where(
@@ -376,7 +377,7 @@ export function runSettingsAt(
       'The Lead role does not match the target Agent in this settings revision.',
     )
   return {
-    permissionMode: settings.leadPermissionMode,
+    permissionMode: settings.leadCapability === 'read_only' ? 'ask' : settings.leadPermissionMode,
     speed: settings.leadSpeed,
   }
 }

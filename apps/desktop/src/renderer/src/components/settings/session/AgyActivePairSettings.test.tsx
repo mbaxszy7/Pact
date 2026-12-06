@@ -34,7 +34,11 @@ import {
   DefaultSessionOnboardingView,
   DefaultSessionSettingsView,
 } from './DefaultSessionSettingsView'
-import { initialSessionSettings, SessionSettingsFields } from './SessionSettingsFields'
+import {
+  initialSessionSettings,
+  SessionSettingsFields,
+  sessionSettingsEqual,
+} from './SessionSettingsFields'
 import { SessionSettingsPanel } from './SessionSettingsPanel'
 import { visibleModelOptions } from './SettingsSelect'
 
@@ -1001,5 +1005,55 @@ describe('Module 1 settings: Lead + Chief Advisor, 3-CLI catalog loading, and An
       'Fixed by model',
     )
     expect(roleEffortSelect.closest('label')?.title).toBe('This model uses a fixed effort level.')
+  })
+
+  it('toggles Lead Access level (Can edit files / Read-only), updates leadSummary & sessionSettingsEqual, and toggles zero-writer hint', () => {
+    const catalogs = {
+      claude: makeCatalog('claude'),
+      codex: makeCatalog('codex'),
+      agy: makeCatalog('agy'),
+    }
+    const base = makeDefaultSettings('codex', 'claude')
+    expect(
+      sessionSettingsEqual(base, { ...base, lead: { ...base.lead, capability: 'write' } }),
+    ).toBe(true)
+    expect(
+      sessionSettingsEqual(base, { ...base, lead: { ...base.lead, capability: 'read_only' } }),
+    ).toBe(false)
+
+    function Harness() {
+      const [settings, setSettings] = useState<DefaultSessionSettings>(base)
+      return (
+        <SessionSettingsFields
+          idPrefix="lead-ro"
+          settings={settings}
+          modelCatalogs={catalogs}
+          disabled={false}
+          onChange={setSettings}
+        />
+      )
+    }
+
+    const { container } = render(<Harness />)
+    expect(container.querySelector('[data-pact-lead-readonly-hint]')).toBeNull()
+
+    const readOnlyButton = screen.getByRole('button', { name: 'Read-only' })
+    fireEvent.click(readOnlyButton)
+    expect(readOnlyButton.getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByText(/Codex · CLI default · Default · Read-only/u)).toBeTruthy()
+    expect(container.querySelector('[data-pact-lead-readonly-hint]')).not.toBeNull()
+
+    // Adding a writable role clears the zero-writer hint while keeping Lead Read-only
+    fireEvent.click(screen.getByRole('button', { name: 'Add role' }))
+    fireEvent.change(screen.getByLabelText('Display name'), { target: { value: 'Coder' } })
+    fireEvent.change(screen.getByLabelText('@slug'), { target: { value: 'coder' } })
+    fireEvent.change(screen.getByLabelText('Specialty'), { target: { value: 'Writes code' } })
+    const editButtons = screen.getAllByRole('button', { name: 'Can edit files' })
+    fireEvent.click(editButtons.at(-1)!)
+    fireEvent.click(screen.getByRole('button', { name: 'Save role' }))
+    expect(container.querySelector('[data-pact-lead-readonly-hint]')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Read-only' }).getAttribute('aria-pressed')).toBe(
+      'true',
+    )
   })
 })

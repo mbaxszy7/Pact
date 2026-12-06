@@ -17,6 +17,7 @@ import {
   collaborationInputProcessing,
   collaborationPlanAccepted,
   DEFAULT_COLLABORATION_LIMITS,
+  hasActiveWritableRole,
   resolveAdvisorRole,
   resolveRoleById,
 } from '@pact/contracts'
@@ -234,6 +235,7 @@ export interface CollaborationActionBarProps {
   readonly activeDockVisible?: boolean | undefined
   readonly suppressFixAction?: boolean | undefined
   readonly onFixWithDraft?: (() => Promise<boolean>) | undefined
+  readonly onOpenSessionSettings?: (() => void) | undefined
   readonly onPatch?: ((patch: ConversationPatch) => void) | undefined
   readonly onRefresh: () => void
 }
@@ -257,6 +259,7 @@ export const CollaborationActionBar = memo(function CollaborationActionBar({
   activeDockVisible = false,
   suppressFixAction = false,
   onFixWithDraft,
+  onOpenSessionSettings,
   onPatch,
   onRefresh,
 }: CollaborationActionBarProps): React.JSX.Element | null {
@@ -320,6 +323,24 @@ export const CollaborationActionBar = memo(function CollaborationActionBar({
   const actions = rawActions.filter(
     (action) => !(action === 'fix' && (suppressFixAction || activeDockVisible)),
   )
+  const leadReadOnlyWithoutWriter =
+    session.settings.lead.capability === 'read_only' &&
+    !hasActiveWritableRole(session.settings.roles)
+  const isZeroWriterBlocked = (action: CollaborationAction): boolean => {
+    if (!leadReadOnlyWithoutWriter) return false
+    if (action === 'execute') return true
+    if (action === 'fix') {
+      const isPlanFix = unresolvedReview?.stage === 'plan_review' || stage === 'plan_review'
+      return !isPlanFix
+    }
+    if (action === 'retry') {
+      return (
+        stage === 'implement' || stage === 'repair' || unresolvedReview?.stage === 'code_review'
+      )
+    }
+    return false
+  }
+  const zeroWriterBlocksAnyAction = actions.some(isZeroWriterBlocked)
   const canSelectFindings =
     actionable && !activeDockVisible && rawActions.includes('fix') && reviewFindingsCount > 0
   const fixWithDraftActive = Boolean(
@@ -420,9 +441,13 @@ export const CollaborationActionBar = memo(function CollaborationActionBar({
     }
   } else if (primaryAction === 'execute') {
     const approved = collaborationPlanAccepted(task)
-    tone = approved ? 'ready' : 'neutral'
+    tone = zeroWriterBlocksAnyAction ? 'warning' : approved ? 'ready' : 'neutral'
     headline = approved ? `${planVersionTag} approved` : `${planVersionTag} ready`
-    detail = approved ? ' — ready to implement when you are.' : ' — implement when you are ready.'
+    detail = zeroWriterBlocksAnyAction
+      ? ' — implementation requires a writable role or Lead edit access.'
+      : approved
+        ? ' — ready to implement when you are.'
+        : ' — implement when you are ready.'
   } else if (primaryAction === 'review_plan') {
     tone = 'neutral'
     headline = `${planVersionTag} ready`
@@ -500,18 +525,25 @@ export const CollaborationActionBar = memo(function CollaborationActionBar({
               const actionText = actionLabel(action)
               const agentSeparator = actionText.lastIndexOf(' · ')
               const canFixWithDraft = Boolean(
-                action === 'fix' && feedbackDraft && !suppressFixAction && onFixWithDraft,
+                action === 'fix' &&
+                feedbackDraft &&
+                !suppressFixAction &&
+                onFixWithDraft &&
+                !isZeroWriterBlocked(action),
               )
+              const zeroWriterBlocked = isZeroWriterBlocked(action)
               const draftBlocked = feedbackDraft && action !== 'recover_plan' && !canFixWithDraft
-              const title = draftBlocked
-                ? `${actionText}. Send or clear your draft first.`
-                : actionText
+              const title = zeroWriterBlocked
+                ? `${actionText}. Lead is Read-only and no writable role is configured.`
+                : draftBlocked
+                  ? `${actionText}. Send or clear your draft first.`
+                  : actionText
               const isPrimaryStyle = index === 0 && !canFixWithDraft
               return (
                 <button
                   key={action}
                   type="button"
-                  disabled={disabled || busy || draftBlocked || !actionable}
+                  disabled={disabled || busy || draftBlocked || zeroWriterBlocked || !actionable}
                   aria-label={actionText}
                   title={title}
                   aria-describedby={draftBlocked ? draftHintId : undefined}
@@ -555,6 +587,30 @@ export const CollaborationActionBar = memo(function CollaborationActionBar({
 
       {blockedDeliveryNotice && headline !== blockedDeliveryNotice ? (
         <p className="pl-6.5 text-caption text-secondary">{blockedDeliveryNotice}</p>
+      ) : null}
+
+      {zeroWriterBlocksAnyAction ? (
+        <p
+          data-pact-zero-writer-notice
+          className="flex flex-wrap items-center gap-x-1.5 gap-y-1 pl-6.5 text-caption text-status-warning-foreground"
+        >
+          <span>
+            Lead is set to Read-only and no role can edit files. Switch Lead to Can edit files or
+            add a writable role in{' '}
+            {onOpenSessionSettings ? (
+              <button
+                type="button"
+                onClick={onOpenSessionSettings}
+                className="cursor-pointer font-medium underline underline-offset-2 hover:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+              >
+                Session settings
+              </button>
+            ) : (
+              'Session settings'
+            )}
+            .
+          </span>
+        </p>
       ) : null}
 
       {draftBlocksActions || fixWithDraftActive ? (

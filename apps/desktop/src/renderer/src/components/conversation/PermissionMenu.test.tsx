@@ -428,3 +428,45 @@ it.each([true, false])(
     client.clear()
   },
 )
+
+it('renders a quiet Read-only trigger opening Session settings when Lead is read_only, and reads turnWriteAccess for active runs', () => {
+  const props = menuProps()
+  props.session.settings.lead.capability = 'read_only'
+  const onOpenSessionSettings = vi.fn<() => void>()
+  const { rerender } = render(
+    <PermissionMenu {...props} onOpenSessionSettings={onOpenSessionSettings} />,
+  )
+
+  const trigger = screen.getByRole('button', { name: /Read-only/u })
+  expect(trigger.hasAttribute('data-pact-lead-readonly-trigger')).toBe(true)
+  expect(screen.queryByRole('button', { name: /^Lead permissions for the next task:/u })).toBeNull()
+  fireEvent.click(trigger)
+  expect(onOpenSessionSettings).toHaveBeenCalledTimes(1)
+
+  // When Lead is switched back to write while an in-flight read-only run is active, the menu
+  // reflects the current run's turnWriteAccess === 'read_only'.
+  const writeSession = session()
+  writeSession.settings.lead.capability = 'write'
+  const runningReadOnly: AgentRun = {
+    id: crypto.randomUUID(),
+    sessionId: writeSession.id,
+    userMessageId: crypto.randomUUID(),
+    agentId: 'codex',
+    roleId: 'lead',
+    roleSlug: 'lead',
+    roleDisplayName: 'Lead',
+    roleCapability: 'read_only',
+    rolePersistence: 'persistent',
+    turnWriteAccess: 'read_only',
+    status: 'running',
+    attemptCount: 1,
+    settingsRevision: 1,
+    model: null,
+    effort: null,
+    createdAt: writeSession.createdAt,
+    updatedAt: writeSession.updatedAt,
+  }
+  rerender(<PermissionMenu {...props} session={writeSession} run={runningReadOnly} />)
+  const panel = openMenu()
+  expect(panel.textContent).toMatch(/Project changes are blocked/iu)
+})

@@ -120,6 +120,7 @@ export function beginDelegationResumeLeadRun(
         leadModel: sessionSettingsRevisions.leadModel,
         leadEffort: sessionSettingsRevisions.leadEffort,
         leadSpeed: sessionSettingsRevisions.leadSpeed,
+        leadCapability: sessionSettingsRevisions.leadCapability,
         leadPermissionMode: sessionSettingsRevisions.leadPermissionMode,
       })
       .from(sessionSettingsRevisions)
@@ -183,7 +184,9 @@ export function beginDelegationResumeLeadRun(
     const resumingOpenWorkflow = Boolean(
       resumingAwaitingTask &&
       currentTask?.openMode &&
-      (currentTask.stage === 'collaborate' || currentTask.stage === 'implement'),
+      (currentTask.stage === 'collaborate' ||
+        currentTask.stage === 'implement' ||
+        currentTask.stage === 'repair'),
     )
     const parentAuth = resumingAwaitingTask
       ? host.collaborationTurnAuthorization(delegation.parentRunId)
@@ -232,15 +235,24 @@ export function beginDelegationResumeLeadRun(
         .run()
       return undefined
     }
-    // Fail-closed read-only guard (Invariant I3): never elevate Lead to 'write'/'full' while
+    // Fail-closed monotonic read-only guard (Invariant I3): never elevate Lead to 'write'/'full'
+    // if either the parent Lead Run or the current committed revision is read-only, or while
     // an unfinished non-Open Mode /plan or /review task is active on this session.
+    const parentRun = host.findRun(delegation.parentRunId)
     const forceReadOnly = Boolean(
+      revRow.leadCapability === 'read_only' ||
+      parentRun?.turnWriteAccess === 'read_only' ||
+      parentRun?.roleCapability === 'read_only' ||
       resumingPlanDraft ||
       (currentTask &&
         !currentTask.ending &&
         currentTask.status !== 'complete' &&
         !currentTask.openMode),
     )
+    const resumedRoleCapability =
+      revRow.leadCapability === 'read_only' || parentRun?.roleCapability === 'read_only'
+        ? 'read_only'
+        : 'write'
     const leadBindingGeneration =
       host.nativeContext(delegation.sessionId, revRow.leadAgentId, LEAD_ROLE_ID)
         ?.bindingGeneration ?? 1
@@ -310,6 +322,68 @@ export function beginDelegationResumeLeadRun(
       return undefined
     }
 
+    const resolvedWorkflowBatch =
+      nextTask && currentTask
+        ? (() => {
+            const batchRow =
+              (parentAuth?.inputBatchRef?.id
+                ? transaction
+                    .select()
+                    .from(conversationInputBatches)
+                    .where(
+                      and(
+                        eq(conversationInputBatches.sessionId, delegation.sessionId),
+                        eq(conversationInputBatches.id, parentAuth.inputBatchRef.id),
+                      ),
+                    )
+                    .get()
+                : undefined) ??
+              transaction
+                .select()
+                .from(conversationInputBatches)
+                .where(
+                  and(
+                    eq(conversationInputBatches.sessionId, delegation.sessionId),
+                    eq(conversationInputBatches.messageId, delegation.rootUserMessageId),
+                  ),
+                )
+                .get() ??
+              transaction
+                .select()
+                .from(conversationInputBatches)
+                .where(
+                  and(
+                    eq(conversationInputBatches.sessionId, delegation.sessionId),
+                    eq(conversationInputBatches.messageId, currentTask.taskMessageId),
+                  ),
+                )
+                .get()
+            return batchRow
+              ? {
+                  id: batchRow.id,
+                  sessionId: batchRow.sessionId,
+                  ...(batchRow.taskId ? { taskId: batchRow.taskId } : {}),
+                  sequence: batchRow.sequence,
+                  memberCount: batchRow.memberCount,
+                  commentsRevision: batchRow.commentsRevision,
+                  revision: batchRow.commentsRevision,
+                }
+              : undefined
+          })()
+        : undefined
+    if (nextTask && currentTask && !resolvedWorkflowBatch) {
+      saveCollaboration(host, {
+        ...currentTask,
+        awaitingDelegationId: undefined,
+        status: 'waiting',
+        automation: 'paused',
+        pauseReason: 'failure',
+        notice: 'The frozen workflow input batch for this task is unavailable.',
+        revision: currentTask.revision + 1,
+      })
+      return undefined
+    }
+
     transaction
       .insert(agentRuns)
       .values({
@@ -323,7 +397,7 @@ export function beginDelegationResumeLeadRun(
         roleId: LEAD_ROLE_ID,
         roleSlug: LEAD_ROLE_ID,
         roleDisplayName: 'Lead',
-        roleCapability: 'write',
+        roleCapability: resumedRoleCapability,
         rolePersistence: 'persistent',
         turnWriteAccess: forceReadOnly ? 'read_only' : 'write',
         delegationId: null,
@@ -351,105 +425,63 @@ export function beginDelegationResumeLeadRun(
       delegation.rootUserMessageId,
     )
 
-    if (nextTask && currentTask) {
-      const batchRow =
+    if (nextTask && currentTask && resolvedWorkflowBatch) {
+      const batch = resolvedWorkflowBatch
+      let resumeUserAuthority: CollaborationTurnAuthorization['userAuthority']
+      if (parentAuth?.userAuthority && parentReceipt) {
+        const resumeReceiptId = randomUUID()
         transaction
-          .select()
-          .from(conversationInputBatches)
-          .where(
-            and(
-              eq(conversationInputBatches.sessionId, delegation.sessionId),
-              eq(conversationInputBatches.messageId, delegation.rootUserMessageId),
-            ),
-          )
-          .get() ??
-        transaction
-          .select()
-          .from(conversationInputBatches)
-          .where(
-            and(
-              eq(conversationInputBatches.sessionId, delegation.sessionId),
-              eq(conversationInputBatches.messageId, currentTask.taskMessageId),
-            ),
-          )
-          .get() ??
-        transaction
-          .select()
-          .from(conversationInputBatches)
-          .where(eq(conversationInputBatches.sessionId, delegation.sessionId))
-          .orderBy(desc(conversationInputBatches.sequence))
-          .limit(1)
-          .get()
-      const batch = batchRow
-        ? {
-            id: batchRow.id,
-            sessionId: batchRow.sessionId,
-            ...(batchRow.taskId ? { taskId: batchRow.taskId } : {}),
-            sequence: batchRow.sequence,
-            memberCount: batchRow.memberCount,
-            commentsRevision: batchRow.commentsRevision,
-            revision: batchRow.commentsRevision,
-          }
-        : undefined
-      if (batch) {
-        let resumeUserAuthority: CollaborationTurnAuthorization['userAuthority']
-        if (parentAuth?.userAuthority && parentReceipt) {
-          const resumeReceiptId = randomUUID()
-          transaction
-            .insert(collaborationActionReceipts)
-            .values({
-              id: resumeReceiptId,
-              sessionId: delegation.sessionId,
-              taskId: nextTask.id,
-              clientNonce: `delegation-resume:${delegation.id}:${runId}`,
-              requestDigest: parentReceipt.requestDigest,
-              action: parentReceipt.action,
-              actor: revRow.leadAgentId,
-              handoffId: `${parentReceipt.handoffId}:resume:${delegation.id}`,
-              rootReceiptId: parentReceipt.rootReceiptId,
-              basisJson: parentReceipt.basisJson,
-              selectedFindingIdsJson: parentReceipt.selectedFindingIdsJson,
-              state: 'bound',
-              boundRunId: runId,
-              active: false,
-              createdAt: now,
-              updatedAt: now,
-            })
-            .run()
-          resumeUserAuthority = {
-            ...parentAuth.userAuthority,
-            receiptId: resumeReceiptId,
+          .insert(collaborationActionReceipts)
+          .values({
+            id: resumeReceiptId,
+            sessionId: delegation.sessionId,
+            taskId: nextTask.id,
+            clientNonce: `delegation-resume:${delegation.id}:${runId}`,
+            requestDigest: parentReceipt.requestDigest,
+            action: parentReceipt.action,
+            actor: revRow.leadAgentId,
+            handoffId: `${parentReceipt.handoffId}:resume:${delegation.id}`,
             rootReceiptId: parentReceipt.rootReceiptId,
-          }
+            basisJson: parentReceipt.basisJson,
+            selectedFindingIdsJson: parentReceipt.selectedFindingIdsJson,
+            state: 'bound',
+            boundRunId: runId,
+            active: false,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .run()
+        resumeUserAuthority = {
+          ...parentAuth.userAuthority,
+          receiptId: resumeReceiptId,
+          rootReceiptId: parentReceipt.rootReceiptId,
         }
-        const inheritedTargetedRepair =
-          parentAuth &&
-          (parentAuth.repairReviewRunId ||
-            parentAuth.selectedFindingIds?.length ||
-            parentAuth.targetedRepairRef)
-            ? {
-                ...(parentAuth.repairReviewRunId
-                  ? { repairReviewRunId: parentAuth.repairReviewRunId }
-                  : {}),
-                ...(parentAuth.selectedFindingIds?.length
-                  ? { selectedFindingIds: parentAuth.selectedFindingIds }
-                  : {}),
-                ...(parentAuth.targetedRepairRef
-                  ? { targetedRepairRef: parentAuth.targetedRepairRef }
-                  : {}),
-              }
-            : undefined
-        host.freezeCollaborationAuthorization(
-          nextTask,
-          runId,
-          batch,
-          resumeUserAuthority,
-          currentTask,
-          inheritedTargetedRepair,
-        )
-      } else {
-        saveCollaboration(host, nextTask)
       }
+      const inheritedTargetedRepair =
+        parentAuth &&
+        (parentAuth.repairReviewRunId ||
+          parentAuth.selectedFindingIds?.length ||
+          parentAuth.targetedRepairRef)
+          ? {
+              ...(parentAuth.repairReviewRunId
+                ? { repairReviewRunId: parentAuth.repairReviewRunId }
+                : {}),
+              ...(parentAuth.selectedFindingIds?.length
+                ? { selectedFindingIds: parentAuth.selectedFindingIds }
+                : {}),
+              ...(parentAuth.targetedRepairRef
+                ? { targetedRepairRef: parentAuth.targetedRepairRef }
+                : {}),
+            }
+          : undefined
+      host.freezeCollaborationAuthorization(
+        nextTask,
+        runId,
+        batch,
+        resumeUserAuthority,
+        currentTask,
+        inheritedTargetedRepair,
+      )
     }
 
     const updatedDelegation = transaction

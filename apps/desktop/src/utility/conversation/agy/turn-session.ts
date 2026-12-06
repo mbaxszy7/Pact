@@ -32,7 +32,7 @@ import {
   AGY_SESSION_LIFECYCLE_RPC_TIMEOUT_MS,
   createAgyRootFrameNotWrittenProof,
 } from '../agy-acp-connection'
-import { collaborationReadOnly } from '../collaboration-prompt'
+import { collaborationReadOnly, collaborationReviewMode } from '../collaboration-prompt'
 import { NativePermissionWait } from '../native-permission-wait'
 import { bindAgySkillSelections } from '../native-skill-catalog'
 import { TurnResourceScope } from '../turn-resource-scope'
@@ -139,7 +139,10 @@ export class AgyTurnSession {
     const effectiveReadOnly = input.turnWriteAccess === 'read_only' || readOnlyStage
     const planModeStage = isLeadRoot && collaborationPlanMode(workflow, authorization)
     const askOnlyStage = Boolean(workflow && collaborationAskMode(workflow, authorization))
-    const effectivePermissionMode: SessionPermissionMode = input.permissionMode ?? 'native'
+    const isReviewStage = collaborationReviewMode(workflow, authorization)
+    const effectivePermissionMode: SessionPermissionMode = effectiveReadOnly
+      ? 'ask'
+      : (input.permissionMode ?? 'native')
     const permissionScope =
       !effectiveReadOnly && effectivePermissionMode === 'full' ? 'full' : 'standard'
 
@@ -352,10 +355,7 @@ export class AgyTurnSession {
       readOnlyStage: effectiveReadOnly,
       planModeStage,
       askOnlyStage,
-      readOnlyNonInteractive:
-        effectiveReadOnly &&
-        !planModeStage &&
-        (authorization?.stage ?? workflow?.stage) !== 'reply',
+      readOnlyNonInteractive: effectiveReadOnly && (!isLeadRoot || askOnlyStage || isReviewStage),
       permissionMode: effectivePermissionMode,
       signal,
       getActiveRun: () => activeRun,
@@ -748,6 +748,7 @@ export class AgyTurnSession {
         authorization,
         readOnlyStage: effectiveReadOnly,
         planModeStage,
+        leadReadOnly: effectiveReadOnly && isLeadRoot,
         mcpServer,
         roleInstructions: input.roleInstructions,
       })
@@ -1119,6 +1120,7 @@ export class AgyTurnSession {
         appliedModelAndEffort.effort,
         appliedModelAndEffort.effortKnown,
         effectivePermissionMode,
+        effectiveReadOnly,
       )
 
       if (input.host?.recovery) {

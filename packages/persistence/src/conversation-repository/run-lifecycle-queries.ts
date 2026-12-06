@@ -166,7 +166,10 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         : input.settingsRevision
       const configuredAgents = new Set<RuntimeAgentId>()
       const revRowForAgents = transaction
-        .select({ leadAgentId: sessionSettingsRevisions.leadAgentId })
+        .select({
+          leadAgentId: sessionSettingsRevisions.leadAgentId,
+          leadCapability: sessionSettingsRevisions.leadCapability,
+        })
         .from(sessionSettingsRevisions)
         .where(
           and(
@@ -175,6 +178,19 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           ),
         )
         .get()
+      const liveLeadRevRow =
+        session.settingsRevision !== effectiveSettingsRevision
+          ? transaction
+              .select({ leadCapability: sessionSettingsRevisions.leadCapability })
+              .from(sessionSettingsRevisions)
+              .where(
+                and(
+                  eq(sessionSettingsRevisions.sessionId, input.sessionId),
+                  eq(sessionSettingsRevisions.revision, session.settingsRevision),
+                ),
+              )
+              .get()
+          : revRowForAgents
       if (revRowForAgents) configuredAgents.add(revRowForAgents.leadAgentId)
       const activeRoleAgents = transaction
         .select({ agentId: sessionRoles.agentId })
@@ -545,10 +561,20 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           ? LEAD_ROLE_ID
           : (resolvePersistentRoleId(transaction, input.sessionId, input.agentId) ??
             `legacy:${input.agentId}`))
-      const runRoleCapability = input.roleCapability ?? 'write'
+      const effectiveLeadCapability =
+        revRowForAgents?.leadCapability === 'read_only' ||
+        liveLeadRevRow?.leadCapability === 'read_only' ||
+        receivedMeta?.targetRoleCapability === 'read_only' ||
+        input.roleCapability === 'read_only'
+          ? 'read_only'
+          : 'write'
+      const runRoleCapability =
+        runRoleId === LEAD_ROLE_ID ? effectiveLeadCapability : (input.roleCapability ?? 'write')
       const runRolePersistence = input.rolePersistence ?? 'persistent'
       const runTurnWriteAccess =
-        input.turnWriteAccess ?? (runRoleCapability === 'read_only' ? 'read_only' : 'write')
+        input.turnWriteAccess === 'read_only' || runRoleCapability === 'read_only'
+          ? 'read_only'
+          : (input.turnWriteAccess ?? 'write')
       if (
         runRoleId === LEAD_ROLE_ID &&
         revRowForAgents &&
@@ -664,15 +690,23 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           settingsRevision: effectiveSettingsRevision,
           ...(legacyPendingOrigRun
             ? {
-                permissionMode: legacyPendingOrigRun.permissionMode,
+                permissionMode:
+                  runRoleCapability === 'read_only' ? 'ask' : legacyPendingOrigRun.permissionMode,
                 speed: legacyPendingOrigRun.speed ?? 'native',
               }
-            : repo.runSettingsAt(
-                input.sessionId,
-                input.agentId,
-                effectiveSettingsRevision,
-                runRoleId,
-              )),
+            : (() => {
+                const resolved = repo.runSettingsAt(
+                  input.sessionId,
+                  input.agentId,
+                  effectiveSettingsRevision,
+                  runRoleId,
+                )
+                return {
+                  permissionMode:
+                    runRoleCapability === 'read_only' ? 'ask' : resolved.permissionMode,
+                  speed: resolved.speed,
+                }
+              })()),
           model: liveAgentModelSettings ? liveAgentModelSettings.model : input.model,
           effort: liveAgentModelSettings ? liveAgentModelSettings.effort : input.effort,
           handoffSourceIds,
@@ -971,10 +1005,35 @@ export function beginRoutedContinuation(
       input.roleId ??
       resolvePersistentRoleId(transaction, input.sessionId, input.agentId) ??
       `legacy:${input.agentId}`
-    const continuationCapability = input.roleCapability ?? 'write'
+    const continuationLeadCap =
+      continuationRoleId === LEAD_ROLE_ID
+        ? transaction
+            .select({ leadCapability: sessionSettingsRevisions.leadCapability })
+            .from(sessionSettingsRevisions)
+            .where(
+              and(
+                eq(sessionSettingsRevisions.sessionId, input.sessionId),
+                eq(sessionSettingsRevisions.revision, input.settingsRevision),
+              ),
+            )
+            .get()?.leadCapability
+        : undefined
+    const continuationCapability =
+      continuationRoleId === LEAD_ROLE_ID &&
+      (continuationLeadCap === 'read_only' || input.roleCapability === 'read_only')
+        ? 'read_only'
+        : (input.roleCapability ?? 'write')
     const continuationPersistence = input.rolePersistence ?? 'persistent'
     const continuationWriteAccess =
-      input.turnWriteAccess ?? (continuationCapability === 'read_only' ? 'read_only' : 'write')
+      input.turnWriteAccess === 'read_only' || continuationCapability === 'read_only'
+        ? 'read_only'
+        : (input.turnWriteAccess ?? 'write')
+    const continuationSettings = repo.runSettingsAt(
+      input.sessionId,
+      input.agentId,
+      input.settingsRevision,
+      continuationRoleId,
+    )
     transaction
       .insert(agentRuns)
       .values({
@@ -998,12 +1057,9 @@ export function beginRoutedContinuation(
         nativeEffectsState: 'not_dispatched',
         attemptCount: 1,
         settingsRevision: input.settingsRevision,
-        ...repo.runSettingsAt(
-          input.sessionId,
-          input.agentId,
-          input.settingsRevision,
-          continuationRoleId,
-        ),
+        permissionMode:
+          continuationCapability === 'read_only' ? 'ask' : continuationSettings.permissionMode,
+        speed: continuationSettings.speed,
         model: input.model,
         effort: input.effort,
         handoffSourceIds,

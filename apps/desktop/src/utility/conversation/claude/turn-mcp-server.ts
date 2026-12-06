@@ -58,6 +58,7 @@ export interface ClaudeTurnMcpServerParams {
   readonly nativeReview: boolean
   readonly nativeOpenPlanPublish: boolean
   readonly nativeRetention: boolean
+  readonly leadReadOnly?: boolean | undefined
   readonly delegateRoleAllowed: boolean
   readonly openPlanPublish: ClaudeOpenPlanPublishState
   readonly permissionWait: NativePermissionWait
@@ -117,6 +118,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
     nativeReview,
     nativeOpenPlanPublish,
     nativeRetention,
+    leadReadOnly,
     delegateRoleAllowed,
     openPlanPublish,
     permissionWait,
@@ -151,7 +153,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
     alwaysLoad: true,
     timeout: 10_000,
     instructions: workflow
-      ? collaborationInstructions(workflow, authorization)
+      ? collaborationInstructions(workflow, authorization, undefined, { leadReadOnly })
       : hasSourceReader
         ? frozenSourceInstructions
         : 'Complete the current user request directly.',

@@ -5,6 +5,7 @@ import {
   AGENTS,
   agentDisplayName,
   defaultBuiltInAdvisorRole,
+  hasActiveWritableRole,
   MAX_ROLES_PER_SCOPE,
   type AgentModelCatalog,
   type DefaultRole,
@@ -514,6 +515,7 @@ export function sessionSettingsEqual(
     left.lead.agentId === right.lead.agentId &&
     left.lead.model === right.lead.model &&
     left.lead.effort === right.lead.effort &&
+    (left.lead.capability ?? 'write') === (right.lead.capability ?? 'write') &&
     rolesEqual(left.roles, right.roles)
   )
 }
@@ -665,7 +667,8 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
     )
   }
 
-  const leadSummary = `${agentDisplayName(settings.lead.agentId)} · ${formatModelLabel(settings.lead.model, leadCatalog)}${leadEffortFixed ? '' : ` · ${formatEffortLabel(settings.lead.effort)}`}`
+  const leadCapability = settings.lead.capability ?? 'write'
+  const leadSummary = `${agentDisplayName(settings.lead.agentId)} · ${formatModelLabel(settings.lead.model, leadCatalog)}${leadEffortFixed ? '' : ` · ${formatEffortLabel(settings.lead.effort)}`}${leadCapability === 'read_only' ? ' · Read-only' : ''}`
 
   const leadSectionClasses = compact
     ? 'py-panel border-b border-border flex flex-col gap-3'
@@ -829,6 +832,63 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
             </label>
           </div>
         </div>
+
+        <fieldset className="flex flex-col gap-1.5 border-0 p-0">
+          <legend className="text-caption font-medium text-secondary">Access level</legend>
+          <div className="inline-flex self-start rounded-control border border-border-strong bg-surface-muted p-0.5">
+            <button
+              type="button"
+              className={`rounded-md px-3 py-1 text-caption font-medium transition-colors ${
+                leadCapability === 'write'
+                  ? 'bg-surface-raised text-primary shadow-xs'
+                  : 'text-secondary hover:text-primary'
+              } disabled:cursor-not-allowed disabled:opacity-50`}
+              aria-pressed={leadCapability === 'write'}
+              disabled={disabled}
+              onClick={() =>
+                onChange({
+                  ...settings,
+                  lead: {
+                    ...settings.lead,
+                    capability: 'write',
+                  },
+                })
+              }
+            >
+              Can edit files
+            </button>
+            <button
+              type="button"
+              className={`rounded-md px-3 py-1 text-caption font-medium transition-colors ${
+                leadCapability === 'read_only'
+                  ? 'bg-surface-raised text-primary shadow-xs'
+                  : 'text-secondary hover:text-primary'
+              } disabled:cursor-not-allowed disabled:opacity-50`}
+              aria-pressed={leadCapability === 'read_only'}
+              disabled={disabled}
+              onClick={() =>
+                onChange({
+                  ...settings,
+                  lead: {
+                    ...settings.lead,
+                    capability: 'read_only',
+                  },
+                })
+              }
+            >
+              Read-only
+            </button>
+          </div>
+          {leadCapability === 'read_only' && !hasActiveWritableRole(activeRoles) ? (
+            <p
+              data-pact-lead-readonly-hint
+              className="mt-1 rounded-control bg-status-warning-muted px-3 py-2 text-caption leading-relaxed text-status-warning-foreground"
+            >
+              Lead won’t edit files directly. Add a role with file edit access to let Lead delegate
+              code changes.
+            </p>
+          ) : null}
+        </fieldset>
 
         {!leadLoading && leadCatalog.status === 'unavailable' && leadCatalog.detail ? (
           <p className="text-caption leading-relaxed text-status-warning-foreground">
