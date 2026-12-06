@@ -70,6 +70,16 @@ export type DecisionDarwinPhysicalWitness = z.infer<typeof darwinPhysicalWitness
 export type DecisionWindowsPhysicalWitness = z.infer<typeof windowsPhysicalWitnessSchema>
 export type DecisionPhysicalWitness = z.infer<typeof decisionPhysicalWitnessSchema>
 
+export const nativeCheckPhysicalOwnerSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('shared_rpc') }),
+  z.strictObject({ kind: z.literal('inspection_pending') }),
+  z.strictObject({
+    kind: z.literal('inspection_group'),
+    witness: decisionPhysicalWitnessSchema,
+  }),
+])
+export type NativeCheckPhysicalOwner = z.infer<typeof nativeCheckPhysicalOwnerSchema>
+
 /** Same physical invocation may add witnessed members or progress from suspended allocation. */
 export function decisionPhysicalWitnessExtends(
   previous: DecisionPhysicalWitness,

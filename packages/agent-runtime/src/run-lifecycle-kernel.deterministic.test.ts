@@ -44,7 +44,6 @@ const ALL_EFFECT_KINDS: readonly RunEffectKind[] = [
   'user_input_request',
   'in_turn_steer',
   'open_plan_publish',
-  'peer_assistance_request',
   'mcp_tool_call',
   'session_title_sync',
   'stream_delta',

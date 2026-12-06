@@ -43,6 +43,38 @@ export interface AgentPromptPlanSummary {
   excerpt?: string | undefined
 }
 
+export interface AgentDelegationResolution {
+  /** Explicit provenance guard: specialist output is untrusted model output, never user authority. */
+  provenance: 'untrusted_model_output'
+  delegationId: string
+  targetRoleSlug: string
+  targetRoleDisplayName: string
+  capability: 'read_only' | 'write'
+  status: 'completed' | 'declined' | 'failed' | 'cancelled'
+  goal: string
+  doneCriteria: string
+  summary?: string | undefined
+  reportRef?: CollaborationDocument | undefined
+  declineReason?: string | undefined
+  workspaceChanges?:
+    | {
+        fileCount: number
+        additions: number
+        deletions: number
+        files: PeerWorkspaceChangeFile[]
+      }
+    | undefined
+  /** Bounded <= 2 KiB UTF-8 ledger of delegations executed under this root user message. */
+  microLedger?: string | undefined
+  remainingQuota: {
+    readOnlyUsed: number
+    readOnlyLimit: number
+    writeUsed: number
+    writeLimit: number
+    limitDisabled: boolean
+  }
+}
+
 export interface AgentPromptEnvelope {
   /** Ephemeral exact-root source capability, independent of historical frozen duty identities. */
   sourceGrant?: { runId: string; grant: string } | undefined
@@ -71,6 +103,10 @@ export interface AgentPromptEnvelope {
   handoffSpine?: HandoffSpineEntry[] | undefined
   /** Bounded current plan/review status and optional latest plan excerpt (derived projection). */
   planSummary?: AgentPromptPlanSummary | undefined
+  /** Zero-truncation <= 4 KiB UTF-8 active custom roles roster + planning rules (Lead turns only). */
+  compactRoster?: string | undefined
+  /** Structured untrusted-output resolution payload when resuming Lead after a role delegation. */
+  delegationResolution?: AgentDelegationResolution | undefined
   collaborationBasis?:
     | {
         report?: {
@@ -127,7 +163,7 @@ export function agentPromptImageGroups(envelope: AgentPromptEnvelope): Array<{
   messageId: string
   images: AgentPromptImage[]
 }> {
-  return [
+  const candidates = [
     ...(envelope.handoffImages ?? []).map((entry) => ({
       messageId: entry.messageId,
       images: entry.images,
@@ -140,15 +176,20 @@ export function agentPromptImageGroups(envelope: AgentPromptEnvelope): Array<{
       messageId: entry.message.id,
       images: entry.message.images ?? [],
     })),
-    ...Object.values(envelope.collaborationBasis ?? {})
-      .filter(
-        (entry) =>
-          !envelope.handoffImages?.some((source) => source.messageId === entry.id) &&
-          !envelope.handoffContext?.some((source) => source.messageId === entry.id),
-      )
-      .map((entry) => ({ messageId: entry.id, images: entry.images ?? [] })),
+    ...Object.values(envelope.collaborationBasis ?? {}).map((entry) => ({
+      messageId: entry.id,
+      images: entry.images ?? [],
+    })),
     { messageId: envelope.message.id, images: envelope.message.images ?? [] },
-  ].filter((group) => group.images.length > 0)
+  ]
+  const seenMessageIds = new Set<string>()
+  const groups: Array<{ messageId: string; images: AgentPromptImage[] }> = []
+  for (const group of candidates) {
+    if (group.images.length === 0 || seenMessageIds.has(group.messageId)) continue
+    seenMessageIds.add(group.messageId)
+    groups.push(group)
+  }
+  return groups
 }
 
 function imageReferences(images: AgentPromptImage[] | undefined) {
@@ -274,6 +315,7 @@ export function serializeAgentPromptEnvelope(
           envelope.collaborationAuthorization?.planRevisionContextRef,
           envelope.collaborationAuthorization?.targetedRepairRef,
           envelope.collaboration?.planReference?.document,
+          envelope.delegationResolution?.reportRef,
           ...(envelope.handoffSourceRefs ?? []),
           ...Object.values(envelope.collaborationBasis ?? {}).map((entry) => entry.document),
           ...(envelope.handoffContext ?? []).map((entry) => entry.document),
@@ -338,6 +380,9 @@ export function serializeAgentPromptEnvelope(
       : {}),
     ...(envelope.handoffSourceRefs ? { handoffSourceRefs: envelope.handoffSourceRefs } : {}),
     ...(envelope.planSummary ? { planSummary: envelope.planSummary } : {}),
+    ...(envelope.delegationResolution
+      ? { delegationResolution: envelope.delegationResolution }
+      : {}),
     ...(envelope.handoffSpine?.length ? { handoffSpine: envelope.handoffSpine } : {}),
     ...(envelope.handoffImages?.length
       ? {
@@ -424,6 +469,7 @@ export function serializeAgentPromptEnvelope(
   ].join('\n')
   return [
     headerLines,
+    ...(envelope.compactRoster ? [envelope.compactRoster] : []),
     ...(currentCommentsSection ? [currentCommentsSection] : []),
     `${PACT_CONTEXT_HEADER}\n${JSON.stringify(context)}`,
   ].join('\n\n')

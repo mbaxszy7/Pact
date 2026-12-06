@@ -40,15 +40,6 @@ export const IPC_CHANNELS = {
   providerUsageGet: 'pact:provider-usage:get',
   providerUsageRefresh: 'pact:provider-usage:refresh',
   providerUsageCancel: 'pact:provider-usage:cancel',
-  schedulingSettingsGet: 'pact:scheduling:settings:get',
-  schedulingSettingsSave: 'pact:scheduling:settings:save',
-  schedulingStateGet: 'pact:scheduling:state:get',
-  schedulingActivityRead: 'pact:scheduling:activity:read',
-  relayCredentialSave: 'pact:relay:credential:save',
-  relayCredentialRemove: 'pact:relay:credential:remove',
-  relayCredentialReceiptRead: 'pact:relay:credential:receipt:read',
-  relayCredentialReveal: 'pact:relay:credential:reveal',
-  schedulingChanged: 'pact:scheduling:changed',
   defaultSessionSettingsSave: 'pact:default-session-settings:save',
   projectCatalogGet: 'pact:project-catalog:get',
   projectCatalogChooseAndAdd: 'pact:project-catalog:choose-and-add',
@@ -89,9 +80,8 @@ export const IPC_CHANNELS = {
   sessionPermissionSave: 'pact:session-permission:save',
   sessionSpeedSave: 'pact:session-speed:save',
   collaborationAction: 'pact:collaboration:action',
-  preparedInputContinue: 'pact:conversation:prepared-input:continue',
-  relayDecisionAnswer: 'pact:relay:decision:answer',
-  relayDecisionReceiptRead: 'pact:relay:decision:receipt',
+  delegationRespond: 'pact:delegation:respond',
+  delegationPolicyRevoke: 'pact:delegation:policy:revoke',
   conversationGet: 'pact:conversation:get',
   skillCatalogRead: 'pact:skills:read',
   skillCatalogCancel: 'pact:skills:cancel',
@@ -113,8 +103,6 @@ export const IPC_CHANNELS = {
   conversationImageChoose: 'pact:conversation:image-choose',
   conversationImageRead: 'pact:conversation:image-read',
   conversationStop: 'pact:conversation:stop',
-  peerProposalAccept: 'pact:peer-proposal:accept',
-  peerProposalDismiss: 'pact:peer-proposal:dismiss',
   conversationRetry: 'pact:conversation:retry',
   nativePermissionRespond: 'pact:native-permission:respond',
   nativeInputRead: 'pact:native-input:read',
@@ -504,10 +492,12 @@ export const nativeMemoryDiagnosticsSchema = z
   })
 export type NativeMemoryDiagnostics = z.infer<typeof nativeMemoryDiagnosticsSchema>
 
+export const DECISION_WORKING_BYTES = 16 * 1024 * 1024
+
 export const nativeMemoryCapacitiesSchema = z
   .strictObject({
     businessLimitBytes: z.literal(512 * 1024 * 1024),
-    decisionLimitBytes: z.literal(16 * 1024 * 1024),
+    decisionLimitBytes: z.literal(DECISION_WORKING_BYTES),
     combinedLimitBytes: z.literal(528 * 1024 * 1024),
     chargedBytes: z
       .number()

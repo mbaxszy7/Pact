@@ -7,6 +7,7 @@ import type {
   CollaborationRetainedPlan,
   CollaborationReviewObservation,
   ConfirmedUnsentBoundary,
+  DelegateRoleResult,
   NativeBackgroundReport,
   NativeBackgroundReportIdentity,
   NativeContextRebuildChunk,
@@ -19,10 +20,13 @@ import type {
   NativeUserInputRequest,
   NativeUserInputResult,
   NormalizedAgentEvent,
+  NativeCheckPhysicalOwner,
+  RoleCapability,
+  RolePersistence,
   RunEffectiveExecutionSettings,
-  SchedulingCheckPhysicalOwner,
   SessionPermissionMode,
   SkillBinding,
+  TurnWriteAccess,
 } from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
 
@@ -58,7 +62,7 @@ export interface AgentNativeCheckOperation<T> {
 
 export interface AgentNativeCheckContext {
   operationId: string
-  recordPhysicalOwner: (owner: SchedulingCheckPhysicalOwner) => void
+  recordPhysicalOwner: (owner: NativeCheckPhysicalOwner) => void
 }
 
 export interface AgentAdapter {
@@ -266,6 +270,8 @@ export interface AgentNativeInputProbeInput extends AgentNativeRunProbeInput {
 export interface AgentNativeContextRebuildInput {
   rebuildId: string
   sessionId: string
+  roleId?: string | undefined
+  isSideChat?: boolean | undefined
   cwd: string
   model: string | null
   effort: string | null
@@ -368,6 +374,20 @@ export interface RunEffectsSink {
     | undefined
 }
 
+export interface AgentDelegationEnqueueInput {
+  readonly nativeCallId: string
+  readonly roleSlug: string
+  readonly goal: string
+  readonly doneCriteria: string
+  readonly contextRefs?: readonly string[] | undefined
+  readonly suggestedPaths?: readonly string[] | undefined
+}
+
+export type AgentDelegationEnqueueResult = DelegateRoleResult
+export type AgentDelegationValidationResult =
+  | { readonly ok: true; readonly targetRoleSlug: string }
+  | Extract<DelegateRoleResult, { readonly ok: false }>
+
 export interface RunWorkflowSink {
   recordPlan?: ((plan: { nativeId: string; text: string }) => void) | undefined
   recordPlanUnavailable?: (() => void) | undefined
@@ -375,6 +395,16 @@ export interface RunWorkflowSink {
   recordPlanRetained?: ((plan: CollaborationRetainedPlan) => void) | undefined
   recordReview?: ((result: CollaborationReviewObservation) => void) | undefined
   recordInputResult?: ((result: CollaborationInputObservation) => void) | undefined
+  validateDelegation?:
+    | ((
+        input: Omit<AgentDelegationEnqueueInput, 'nativeCallId'>,
+      ) => AgentDelegationValidationResult)
+    | undefined
+  enqueueDelegation?:
+    | ((
+        input: AgentDelegationEnqueueInput,
+      ) => Promise<AgentDelegationEnqueueResult> | AgentDelegationEnqueueResult)
+    | undefined
   sourceReader?: AgentCollaborationSourceReader | undefined
   getPlanCheckpoint?:
     | ((nativeSessionId: string) => ClaudePlanCheckpointSource | undefined)
@@ -403,6 +433,20 @@ export interface AgentRunInput {
   host?: RunExecutionHost | undefined
   runId: string
   sessionId: string
+  /** True when executing inside a Side Chat (`sessions.parent_session_id IS NOT NULL`). */
+  isSideChat?: boolean | undefined
+  /** Frozen Pact role identity for this Run (defaults to `'lead'` when omitted). */
+  roleId?: string | undefined
+  roleSlug?: string | undefined
+  roleCapability?: RoleCapability | undefined
+  rolePersistence?: RolePersistence | undefined
+  /** Frozen effective write authority for this exact Turn (`'read_only'` physically locks down CLIs). */
+  turnWriteAccess?: TurnWriteAccess | undefined
+  /** Nesting depth (`0` for Lead root turns, `1` for delegated specialists). */
+  subagentDepth?: number | undefined
+  delegationId?: string | undefined
+  /** Bounded Markdown role instructions injected only when this role executes (<= 16 KiB UTF-8). */
+  roleInstructions?: string | undefined
   permissionMode?: SessionPermissionMode | undefined
   nativeSessionId?: string
   nativeGeneration?: string

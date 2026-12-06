@@ -1,0 +1,793 @@
+import { z } from 'zod'
+
+import { AGENTS } from './collaboration.js'
+import { agentSpeedSchema, sessionPermissionModeSchema } from './execution-settings.js'
+
+const utf8Encoder = new TextEncoder()
+const utf8ByteLength = (value: string): number => utf8Encoder.encode(value).byteLength
+
+const roleAgentSchema = z.enum(AGENTS)
+type RoleAgentId = z.infer<typeof roleAgentSchema>
+
+export const LEAD_ROLE_ID = 'lead' as const
+export const BUILTIN_ADVISOR_ROLE_ID = 'builtin:advisor' as const
+export const BUILTIN_ADVISOR_SLUG = 'advisor' as const
+export const BUILTIN_ADVISOR_DEFAULT_NAME = 'Chief Advisor' as const
+export const BUILTIN_ADVISOR_DEFAULT_SPECIALTY =
+  'Architecture, plan & code review, trade-off analysis' as const
+
+export const MAX_ROLES_PER_SCOPE = 32
+export const MAX_ROLE_DISPLAY_NAME_CHARS = 48
+export const MAX_ROLE_SPECIALTY_CHARS = 120
+export const MAX_ROLE_INSTRUCTIONS_BYTES = 16 * 1024
+export const MAX_COMPACT_ROSTER_BYTES = 4 * 1024
+export const MAX_WRITE_SCOPE_GLOBS = 4
+export const MAX_WRITE_SCOPE_CHARS = 240
+export const MAX_DELEGATION_SUMMARY_BYTES = 1_536
+export const MAX_DELEGATION_PATCH_ITEMS = 4
+export const MAX_NATIVE_CONTEXT_PATCH_ITEMS = 8
+export const DELEGATION_READ_ONLY_AUTO_LIMIT = 3
+export const DELEGATION_READ_ONLY_MAX_LIMIT = 10
+export const DELEGATION_WRITE_MAX_LIMIT = 6
+export const MAX_DELEGATION_MICRO_LEDGER_BYTES = 2 * 1024
+
+export const COMPACT_ROSTER_PLANNING_RULES = [
+  'Delegation guidelines:',
+  "1. Respect user-configured role ownership: when a task falls within a write-capable role's declared specialty and scope, delegate the edits to that role via delegate_role instead of doing them directly as Lead.",
+  '2. Handle edits directly as Lead when no write-capable role covers the task, or when the user explicitly asks Lead to edit directly.',
+  '3. For high-risk architecture, security, or protocol trade-offs, prefer consulting a matching read-only specialist first.',
+  '4. If the user skips/declines a delegation or a quota limit stops it, finish directly or ask the user instead of re-requesting the same role.',
+].join('\n')
+
+export function buildLeadCompactRosterPrompt(roles: readonly CompactRosterEntry[]): string {
+  const roster = serializeCompactRoster(roles)
+  if (!roster) return ''
+  return `Available session roles (invoke delegate_role at most once per turn when helpful):\n${roster}\n\n${COMPACT_ROSTER_PLANNING_RULES}`
+}
+
+export const ROLE_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/u
+
+export const RESERVED_ROLE_SLUGS = [
+  'lead',
+  'all',
+  'main',
+  'claude',
+  'codex',
+  'agy',
+  'user',
+  'system',
+  'pact',
+  'plan',
+  'review',
+  'build',
+  'btw',
+] as const
+
+const RESERVED_ROLE_SLUG_SET: ReadonlySet<string> = new Set(RESERVED_ROLE_SLUGS)
+
+export function isReservedRoleSlug(slug: string): boolean {
+  return RESERVED_ROLE_SLUG_SET.has(slug)
+}
+
+export const roleCapabilitySchema = z.enum(['read_only', 'write'])
+export type RoleCapability = z.infer<typeof roleCapabilitySchema>
+
+export const rolePersistenceSchema = z.enum(['persistent', 'ephemeral_cold'])
+export type RolePersistence = z.infer<typeof rolePersistenceSchema>
+
+export const turnWriteAccessSchema = z.enum(['read_only', 'write'])
+export type TurnWriteAccess = z.infer<typeof turnWriteAccessSchema>
+
+export const roleIdSchema = z
+  .string()
+  .min(1)
+  .max(64)
+  .refine(
+    (value) =>
+      value === LEAD_ROLE_ID ||
+      value === BUILTIN_ADVISOR_ROLE_ID ||
+      /^legacy:(claude|codex|agy)$/u.test(value) ||
+      z.string().uuid().safeParse(value).success,
+    'Role ID must be lead, builtin:advisor, or a valid UUID.',
+  )
+export type RoleId = z.infer<typeof roleIdSchema>
+
+export const roleSlugSchema = z
+  .string()
+  .regex(
+    ROLE_SLUG_PATTERN,
+    'Role @slug must start with a lowercase letter or digit and use only a-z, 0-9, or hyphens (max 32 chars).',
+  )
+export type RoleSlug = z.infer<typeof roleSlugSchema>
+
+export const roleWriteScopeSchema = z
+  .array(
+    z
+      .string()
+      .trim()
+      .min(1)
+      .max(120)
+      .regex(/^[^\p{Cc}]+$/u, 'Write scope glob cannot contain control characters.'),
+  )
+  .max(MAX_WRITE_SCOPE_GLOBS, `Write scope allows at most ${MAX_WRITE_SCOPE_GLOBS} globs.`)
+  .refine(
+    (globs) => globs.join(', ').length <= MAX_WRITE_SCOPE_CHARS,
+    `Write scope total length must not exceed ${MAX_WRITE_SCOPE_CHARS} characters.`,
+  )
+export type RoleWriteScope = z.infer<typeof roleWriteScopeSchema>
+
+export const roleInstructionsSchema = z
+  .string()
+  .refine(
+    (value) => utf8ByteLength(value) <= MAX_ROLE_INSTRUCTIONS_BYTES,
+    `Role instructions must not exceed ${MAX_ROLE_INSTRUCTIONS_BYTES} UTF-8 bytes.`,
+  )
+
+export const leadAgentSettingsSchema = z
+  .strictObject({
+    agentId: roleAgentSchema,
+    model: z.string().min(1).nullable(),
+    effort: z.string().min(1).nullable(),
+    speed: agentSpeedSchema.optional(),
+  })
+  .refine((selection) => selection.model !== null || selection.effort === null, {
+    message: 'A concrete effort requires a concrete model.',
+    path: ['effort'],
+  })
+export type LeadAgentSettings = z.infer<typeof leadAgentSettingsSchema>
+
+export const sessionLeadAgentSettingsSchema = z
+  .strictObject({
+    agentId: roleAgentSchema,
+    model: z.string().min(1).nullable(),
+    effort: z.string().min(1).nullable(),
+    speed: agentSpeedSchema.optional(),
+    permissionMode: sessionPermissionModeSchema.optional(),
+  })
+  .refine((selection) => selection.model !== null || selection.effort === null, {
+    message: 'A concrete effort requires a concrete model.',
+    path: ['effort'],
+  })
+export type SessionLeadAgentSettings = z.infer<typeof sessionLeadAgentSettingsSchema>
+
+const roleBaseFields = {
+  id: z.string().min(1).max(64),
+  slug: roleSlugSchema,
+  isBuiltin: z.boolean(),
+  displayName: z
+    .string()
+    .trim()
+    .min(1)
+    .max(MAX_ROLE_DISPLAY_NAME_CHARS)
+    .regex(/^[^\p{Cc}]+$/u, 'Role display name cannot contain control characters.'),
+  specialty: z
+    .string()
+    .trim()
+    .min(1)
+    .max(MAX_ROLE_SPECIALTY_CHARS)
+    .regex(/^[^\p{Cc}]+$/u, 'Role specialty cannot contain control characters.'),
+  capability: roleCapabilitySchema,
+  writeScope: roleWriteScopeSchema.nullable().optional(),
+  agentId: roleAgentSchema,
+  model: z.string().min(1).nullable(),
+  effort: z.string().min(1).nullable(),
+  speed: agentSpeedSchema.optional(),
+  instructions: roleInstructionsSchema,
+  position: z.number().int().nonnegative(),
+} as const
+
+function validateRoleRecord(
+  role: {
+    id: string
+    slug: string
+    isBuiltin: boolean
+    capability: RoleCapability
+    writeScope?: readonly string[] | null | undefined
+    model: string | null
+    effort: string | null
+    retiredAt?: string | null | undefined
+  },
+  ctx: z.RefinementCtx,
+): void {
+  if (role.model === null && role.effort !== null) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['effort'],
+      message: 'A concrete effort requires a concrete model.',
+    })
+  }
+  if (role.capability === 'read_only' && role.writeScope && role.writeScope.length > 0) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['writeScope'],
+      message: 'Read-only roles cannot declare a write scope.',
+    })
+  }
+  if (role.isBuiltin) {
+    if (role.id !== BUILTIN_ADVISOR_ROLE_ID) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['id'],
+        message: 'Built-in advisor role must retain id builtin:advisor.',
+      })
+    }
+    if (role.slug !== BUILTIN_ADVISOR_SLUG) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['slug'],
+        message: 'Built-in advisor role must retain slug advisor.',
+      })
+    }
+    if (role.capability !== 'read_only') {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['capability'],
+        message: 'Built-in advisor role must remain read-only.',
+      })
+    }
+    if (role.retiredAt) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['retiredAt'],
+        message: 'Built-in advisor role cannot be retired.',
+      })
+    }
+    return
+  }
+
+  if (
+    role.id === BUILTIN_ADVISOR_ROLE_ID ||
+    role.id === LEAD_ROLE_ID ||
+    !z.string().uuid().safeParse(role.id).success
+  ) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['id'],
+      message: 'Custom role ID must be a valid UUID.',
+    })
+  }
+  if (role.slug === BUILTIN_ADVISOR_SLUG || isReservedRoleSlug(role.slug)) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['slug'],
+      message: `Role slug @${role.slug} is reserved.`,
+    })
+  }
+}
+
+export const defaultRoleSchema = z.strictObject(roleBaseFields).superRefine(validateRoleRecord)
+export type DefaultRole = z.infer<typeof defaultRoleSchema>
+
+export const sessionRoleSchema = z
+  .strictObject({
+    ...roleBaseFields,
+    definitionRevision: z.number().int().positive(),
+    retiredAt: z.string().datetime().nullable().optional(),
+  })
+  .superRefine(validateRoleRecord)
+export type SessionRole = z.infer<typeof sessionRoleSchema>
+
+/** Input payload for saving session roles; omits server-managed definitionRevision/retiredAt. */
+export const sessionRoleInputSchema = z
+  .strictObject({
+    ...roleBaseFields,
+    definitionRevision: z.number().int().positive().optional(),
+    retiredAt: z.null().optional(),
+  })
+  .superRefine(validateRoleRecord)
+export type SessionRoleInput = z.infer<typeof sessionRoleInputSchema>
+
+export type CompactRosterEntry = Pick<
+  DefaultRole,
+  'slug' | 'displayName' | 'specialty' | 'capability' | 'writeScope'
+>
+
+/**
+ * Deterministic 1-line-per-role compact roster injected into Lead prompts and validated at save time
+ * so full active rosters (up to 32 roles) never silently truncate past 4 KiB UTF-8.
+ */
+export function serializeCompactRoster(roles: readonly CompactRosterEntry[]): string {
+  return roles
+    .map((role) => {
+      const cap = role.capability === 'write' ? 'write' : 'read-only'
+      const scope =
+        role.capability === 'write' && role.writeScope && role.writeScope.length > 0
+          ? ` | scope: ${role.writeScope.join(', ')}`
+          : ''
+      return `- @${role.slug} (${role.displayName}) [${cap}${scope}]: ${role.specialty}`
+    })
+    .join('\n')
+}
+
+export function validateRolesCollection(
+  roles: readonly (CompactRosterEntry & {
+    id: string
+    isBuiltin: boolean
+    retiredAt?: string | null | undefined
+  })[],
+  ctx: z.RefinementCtx,
+): void {
+  const activeRoles = roles.filter((role) => !role.retiredAt)
+  if (activeRoles.length > MAX_ROLES_PER_SCOPE) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['roles'],
+      message: `At most ${MAX_ROLES_PER_SCOPE} active roles are allowed.`,
+    })
+  }
+  const builtins = activeRoles.filter((role) => role.isBuiltin)
+  if (builtins.length !== 1 || builtins[0]?.id !== BUILTIN_ADVISOR_ROLE_ID) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['roles'],
+      message: 'The built-in Chief Advisor (@advisor) role is required and cannot be removed.',
+    })
+  }
+  const seenIds = new Set<string>()
+  const seenActiveSlugs = new Set<string>()
+  for (const [index, role] of roles.entries()) {
+    if (seenIds.has(role.id)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['roles', index, 'id'],
+        message: `Duplicate role id "${role.id}".`,
+      })
+    }
+    seenIds.add(role.id)
+    if (!role.retiredAt) {
+      if (seenActiveSlugs.has(role.slug)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['roles', index, 'slug'],
+          message: `Duplicate active role slug "@${role.slug}".`,
+        })
+      }
+      seenActiveSlugs.add(role.slug)
+    }
+  }
+  const rosterBytes = utf8ByteLength(buildLeadCompactRosterPrompt(activeRoles))
+  if (rosterBytes > MAX_COMPACT_ROSTER_BYTES) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['roles'],
+      message: `Active roles compact roster (${rosterBytes} bytes) exceeds the ${MAX_COMPACT_ROSTER_BYTES}-byte limit.`,
+    })
+  }
+}
+
+export const writeApprovalGrantSchema = z.strictObject({
+  roleId: roleIdSchema,
+  definitionRevision: z.number().int().positive(),
+  agentId: roleAgentSchema,
+})
+export type WriteApprovalGrant = z.infer<typeof writeApprovalGrantSchema>
+
+export const roleDelegationStatusSchema = z.enum([
+  'queued_on_turn',
+  'awaiting_approval',
+  'approved',
+  'running',
+  'completed',
+  'declined',
+  'failed',
+  'cancelled',
+])
+export type RoleDelegationStatus = z.infer<typeof roleDelegationStatusSchema>
+
+export const roleDelegationApprovalKindSchema = z.enum([
+  'read_only_ask',
+  'write_git',
+  'write_non_git',
+  'limit_read_only',
+  'limit_write',
+])
+export type RoleDelegationApprovalKind = z.infer<typeof roleDelegationApprovalKindSchema>
+
+export const roleDelegationSummarySchema = z
+  .strictObject({
+    id: z.string().uuid(),
+    sessionId: z.string().uuid(),
+    rootUserMessageId: z.string().uuid(),
+    parentRunId: z.string().uuid(),
+    turnSequenceOrdinal: z.number().int().positive(),
+    targetRoleId: roleIdSchema,
+    targetRoleSlug: roleSlugSchema,
+    targetRoleDisplayName: z.string().min(1).max(MAX_ROLE_DISPLAY_NAME_CHARS),
+    targetRoleRevision: z.number().int().positive(),
+    targetAgentId: roleAgentSchema,
+    capability: roleCapabilitySchema,
+    turnWriteAccess: turnWriteAccessSchema,
+    status: roleDelegationStatusSchema,
+    approvalKind: roleDelegationApprovalKindSchema.nullable().optional(),
+    goal: z.string().min(1).max(240),
+    doneCriteria: z.string().min(1).max(240),
+    specialistRunId: z.string().uuid().nullable().optional(),
+    resumeLeadRunId: z.string().uuid().nullable().optional(),
+    declineReason: z.string().max(160).nullable().optional(),
+    createdAt: z.string().datetime(),
+    updatedAt: z.string().datetime(),
+  })
+  .refine(
+    (value) => utf8ByteLength(JSON.stringify(value)) <= MAX_DELEGATION_SUMMARY_BYTES,
+    `Role delegation summary must not exceed ${MAX_DELEGATION_SUMMARY_BYTES} UTF-8 bytes.`,
+  )
+export type RoleDelegationSummary = z.infer<typeof roleDelegationSummarySchema>
+
+export function defaultBuiltInAdvisorRole(
+  agentId: RoleAgentId,
+  overrides: Partial<
+    Pick<
+      DefaultRole,
+      'displayName' | 'specialty' | 'model' | 'effort' | 'speed' | 'instructions' | 'position'
+    >
+  > = {},
+): DefaultRole {
+  return {
+    id: BUILTIN_ADVISOR_ROLE_ID,
+    slug: BUILTIN_ADVISOR_SLUG,
+    isBuiltin: true,
+    displayName: overrides.displayName ?? BUILTIN_ADVISOR_DEFAULT_NAME,
+    specialty: overrides.specialty ?? BUILTIN_ADVISOR_DEFAULT_SPECIALTY,
+    capability: 'read_only',
+    writeScope: null,
+    agentId,
+    model: overrides.model ?? null,
+    effort: overrides.effort ?? null,
+    speed: overrides.speed ?? 'native',
+    instructions: overrides.instructions ?? '',
+    position: overrides.position ?? 0,
+  }
+}
+
+export function defaultBuiltInSessionAdvisorRole(
+  agentId: RoleAgentId,
+  overrides: Partial<
+    Pick<
+      SessionRole,
+      | 'displayName'
+      | 'specialty'
+      | 'model'
+      | 'effort'
+      | 'speed'
+      | 'instructions'
+      | 'position'
+      | 'definitionRevision'
+    >
+  > = {},
+): SessionRole {
+  return {
+    ...defaultBuiltInAdvisorRole(agentId, overrides),
+    definitionRevision: overrides.definitionRevision ?? 1,
+    retiredAt: null,
+  }
+}
+
+export function resolveAdvisorRole<T extends { id: string; isBuiltin?: boolean }>(
+  roles: readonly T[],
+): T | undefined {
+  return roles.find((role) => role.id === BUILTIN_ADVISOR_ROLE_ID || role.isBuiltin)
+}
+
+export function resolveActiveRoles<T extends { retiredAt?: string | null | undefined }>(
+  roles: readonly T[],
+): T[] {
+  return roles.filter((role) => !role.retiredAt)
+}
+
+export function resolveRoleBySlug<
+  T extends { slug: string; retiredAt?: string | null | undefined },
+>(roles: readonly T[], slug: string): T | undefined {
+  return roles.find((role) => !role.retiredAt && role.slug === slug)
+}
+
+export function resolveRoleById<T extends { id: string }>(
+  roles: readonly T[],
+  roleId: string,
+): T | undefined {
+  return roles.find((role) => role.id === roleId)
+}
+
+export function defaultLeadPermissionMode(agentId: RoleAgentId): 'native' | 'ask' {
+  return agentId === 'codex' ? 'native' : 'ask'
+}
+
+export function resolveConfiguredAgents(settings: {
+  lead: { agentId: RoleAgentId }
+  roles: readonly { agentId: RoleAgentId; retiredAt?: string | null | undefined }[]
+}): RoleAgentId[] {
+  const unique = new Set<RoleAgentId>([settings.lead.agentId])
+  for (const role of settings.roles) {
+    if (!role.retiredAt) unique.add(role.agentId)
+  }
+  return [...unique]
+}
+
+export function deriveRolePersistence(
+  roleId: string,
+  capability: RoleCapability,
+  turnWriteAccess: TurnWriteAccess,
+): RolePersistence {
+  if (roleId === LEAD_ROLE_ID) return 'persistent'
+  if (capability === 'write' && turnWriteAccess === 'write') return 'persistent'
+  return 'ephemeral_cold'
+}
+
+export const PACT_MCP_SERVER_NAMES = {
+  lead: 'pact_lead',
+  specialistReview: 'pact_specialist_review',
+  specialistSource: 'pact_specialist_source',
+} as const
+
+export type PactMcpServerName = (typeof PACT_MCP_SERVER_NAMES)[keyof typeof PACT_MCP_SERVER_NAMES]
+
+/**
+ * Capability-scoped physical Pact MCP server tier (Invariant I5).
+ * Only Lead root turns (`roleId === 'lead' && subagentDepth === 0`) ever receive `pact_lead`.
+ * Specialist runs physically attach to `pact_specialist_review` or `pact_specialist_source`,
+ * which never advertise or execute `delegate_role`.
+ */
+export function resolvePactMcpServerName(params: {
+  readonly roleId?: string | undefined
+  readonly subagentDepth?: number | undefined
+  readonly hasReviewTool?: boolean | undefined
+}): PactMcpServerName {
+  if ((params.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID && (params.subagentDepth ?? 0) === 0) {
+    return PACT_MCP_SERVER_NAMES.lead
+  }
+  return params.hasReviewTool
+    ? PACT_MCP_SERVER_NAMES.specialistReview
+    : PACT_MCP_SERVER_NAMES.specialistSource
+}
+
+export const MAX_DELEGATION_GOAL_CHARS = 240
+export const MAX_DELEGATION_DONE_CRITERIA_CHARS = 240
+export const MAX_DELEGATION_GOAL_JSON_BYTES = 360
+export const MAX_DELEGATION_DONE_CRITERIA_JSON_BYTES = 360
+export const MAX_DELEGATION_DECLINE_REASON_CHARS = 160
+export const MAX_DELEGATION_CONTEXT_REFS = 8
+export const MAX_DELEGATION_SUGGESTED_PATHS = 8
+export const MAX_DELEGATION_REF_CHARS = 240
+
+function sliceCodePoints(value: string, maxChars: number): string {
+  if (value.length <= maxChars) return value
+  return Array.from(value).slice(0, maxChars).join('')
+}
+
+function truncateStringToJsonBytes(value: string, maxJsonBytes: number, fallback: string): string {
+  if (utf8ByteLength(JSON.stringify(value)) <= maxJsonBytes) return value
+  if (maxJsonBytes <= 4) {
+    return utf8ByteLength(JSON.stringify(fallback)) <= maxJsonBytes ? fallback : '…'
+  }
+  const chars = Array.from(value)
+  let low = 0
+  let high = chars.length
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2)
+    const candidate = `${chars.slice(0, mid).join('')}…`
+    if (utf8ByteLength(JSON.stringify(candidate)) <= maxJsonBytes) {
+      low = mid
+    } else {
+      high = mid - 1
+    }
+  }
+  if (low === 0) {
+    return utf8ByteLength(JSON.stringify(fallback)) <= maxJsonBytes ? fallback : '…'
+  }
+  return `${chars.slice(0, low).join('')}…`
+}
+
+/**
+ * Projects any persisted delegation record into a guaranteed-valid `RoleDelegationSummary`
+ * strictly within `MAX_DELEGATION_SUMMARY_BYTES` across all statuses (`queued_on_turn` through
+ * `running` / terminal), including multi-byte UTF-8 and JSON-escaped characters.
+ */
+export function buildBoundedDelegationSummary(
+  input: Omit<
+    RoleDelegationSummary,
+    'approvalKind' | 'specialistRunId' | 'resumeLeadRunId' | 'declineReason'
+  > & {
+    readonly approvalKind?: RoleDelegationApprovalKind | null | undefined
+    readonly specialistRunId?: string | null | undefined
+    readonly resumeLeadRunId?: string | null | undefined
+    readonly declineReason?: string | null | undefined
+  },
+): RoleDelegationSummary {
+  const baseGoal = sliceCodePoints(input.goal.trim() || 'Delegated task', MAX_DELEGATION_GOAL_CHARS)
+  const baseDone = sliceCodePoints(
+    input.doneCriteria.trim() || 'Return concise verified summary.',
+    MAX_DELEGATION_DONE_CRITERIA_CHARS,
+  )
+  const baseDecline = input.declineReason
+    ? sliceCodePoints(input.declineReason, MAX_DELEGATION_DECLINE_REASON_CHARS)
+    : undefined
+
+  const summary: RoleDelegationSummary = {
+    id: input.id,
+    sessionId: input.sessionId,
+    rootUserMessageId: input.rootUserMessageId,
+    parentRunId: input.parentRunId,
+    turnSequenceOrdinal: input.turnSequenceOrdinal,
+    targetRoleId: input.targetRoleId,
+    targetRoleSlug: input.targetRoleSlug,
+    targetRoleDisplayName: sliceCodePoints(
+      input.targetRoleDisplayName,
+      MAX_ROLE_DISPLAY_NAME_CHARS,
+    ),
+    targetRoleRevision: input.targetRoleRevision,
+    targetAgentId: input.targetAgentId,
+    capability: input.capability,
+    turnWriteAccess: input.turnWriteAccess,
+    status: input.status,
+    ...(input.approvalKind ? { approvalKind: input.approvalKind } : {}),
+    goal: baseGoal,
+    doneCriteria: baseDone,
+    ...(input.specialistRunId ? { specialistRunId: input.specialistRunId } : {}),
+    ...(input.resumeLeadRunId ? { resumeLeadRunId: input.resumeLeadRunId } : {}),
+    ...(baseDecline ? { declineReason: baseDecline } : {}),
+    createdAt: input.createdAt,
+    updatedAt: input.updatedAt,
+  }
+
+  let excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
+  if (excess <= 0) return summary
+
+  if (summary.declineReason) {
+    const currentBytes = utf8ByteLength(JSON.stringify(summary.declineReason))
+    const targetBytes = Math.max(32, currentBytes - excess)
+    summary.declineReason = truncateStringToJsonBytes(summary.declineReason, targetBytes, '…')
+    excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
+    if (excess <= 0) return summary
+  }
+
+  const doneBytes = utf8ByteLength(JSON.stringify(summary.doneCriteria))
+  const goalBytes = utf8ByteLength(JSON.stringify(summary.goal))
+  const minDoneBytes = 32
+  const doneCut = Math.min(Math.max(0, doneBytes - minDoneBytes), excess)
+  if (doneCut > 0) {
+    summary.doneCriteria = truncateStringToJsonBytes(summary.doneCriteria, doneBytes - doneCut, '…')
+    excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
+    if (excess <= 0) return summary
+  }
+
+  const targetGoalBytes = Math.max(24, goalBytes - excess)
+  summary.goal = truncateStringToJsonBytes(summary.goal, targetGoalBytes, '…')
+  excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
+  if (excess > 0 && summary.declineReason) {
+    delete summary.declineReason
+  }
+  return summary
+}
+
+export const delegateRoleInputShape = {
+  roleSlug: roleSlugSchema,
+  goal: z
+    .string()
+    .trim()
+    .min(1)
+    .max(MAX_DELEGATION_GOAL_CHARS)
+    .regex(/^[^\p{Cc}]+$/u, 'Delegation goal cannot contain control characters.')
+    .refine(
+      (value) => utf8ByteLength(JSON.stringify(value)) <= MAX_DELEGATION_GOAL_JSON_BYTES,
+      `Delegation goal exceeds the ${MAX_DELEGATION_GOAL_JSON_BYTES}-byte JSON UTF-8 budget.`,
+    ),
+  doneCriteria: z
+    .string()
+    .trim()
+    .min(1)
+    .max(MAX_DELEGATION_DONE_CRITERIA_CHARS)
+    .regex(/^[^\p{Cc}]+$/u, 'Delegation doneCriteria cannot contain control characters.')
+    .refine(
+      (value) => utf8ByteLength(JSON.stringify(value)) <= MAX_DELEGATION_DONE_CRITERIA_JSON_BYTES,
+      `Delegation doneCriteria exceeds the ${MAX_DELEGATION_DONE_CRITERIA_JSON_BYTES}-byte JSON UTF-8 budget.`,
+    ),
+  contextRefs: z
+    .array(
+      z
+        .string()
+        .trim()
+        .min(1)
+        .max(MAX_DELEGATION_REF_CHARS)
+        .regex(/^[^\p{Cc}]+$/u, 'Context reference cannot contain control characters.'),
+    )
+    .max(MAX_DELEGATION_CONTEXT_REFS)
+    .optional(),
+  suggestedPaths: z
+    .array(
+      z
+        .string()
+        .trim()
+        .min(1)
+        .max(MAX_DELEGATION_REF_CHARS)
+        .regex(/^[^\p{Cc}]+$/u, 'Suggested path cannot contain control characters.'),
+    )
+    .max(MAX_DELEGATION_SUGGESTED_PATHS)
+    .optional(),
+} as const
+
+export const delegateRoleInputSchema = z.strictObject(delegateRoleInputShape)
+export type DelegateRoleInput = z.infer<typeof delegateRoleInputSchema>
+
+export const delegateRoleErrorCodeSchema = z.enum([
+  'invalid_arguments',
+  'unauthorized_caller',
+  'role_not_found',
+  'role_retired',
+  'write_role_forbidden_in_plan',
+  'delegation_already_queued',
+  'turn_already_settled',
+  'quota_exhausted',
+  'role_cli_unavailable',
+])
+export type DelegateRoleErrorCode = z.infer<typeof delegateRoleErrorCodeSchema>
+
+export const delegationQuotaSnapshotSchema = z.strictObject({
+  readOnlyUsed: z.number().int().nonnegative(),
+  readOnlyLimit: z.number().int().positive(),
+  writeUsed: z.number().int().nonnegative(),
+  writeLimit: z.number().int().positive(),
+  limitDisabled: z.boolean(),
+})
+export type DelegationQuotaSnapshot = z.infer<typeof delegationQuotaSnapshotSchema>
+
+export const delegateRoleResultSchema = z.union([
+  z.strictObject({
+    ok: z.literal(true),
+    delegationId: z.string().uuid(),
+    targetRoleSlug: roleSlugSchema,
+    status: z.literal('queued_on_turn'),
+    idempotentReplay: z.boolean(),
+  }),
+  z.strictObject({
+    ok: z.literal(false),
+    code: delegateRoleErrorCodeSchema,
+    message: z.string().min(1).max(320),
+    remainingQuota: z
+      .strictObject({
+        readOnly: z.number().int().nonnegative(),
+        write: z.number().int().nonnegative(),
+      })
+      .optional(),
+    nextStep: z.string().min(1).max(240),
+  }),
+])
+export type DelegateRoleResult = z.infer<typeof delegateRoleResultSchema>
+
+export const roleDelegationDecisionSchema = z.enum([
+  'allow_once',
+  'allow_session',
+  'disable_limit_and_allow',
+  'decline',
+])
+export type RoleDelegationDecision = z.infer<typeof roleDelegationDecisionSchema>
+
+export const roleDelegationRespondInputSchema = z.strictObject({
+  sessionId: z.string().uuid(),
+  delegationId: z.string().uuid(),
+  decision: roleDelegationDecisionSchema,
+  expectedApprovalKind: roleDelegationApprovalKindSchema.optional(),
+})
+export type RoleDelegationRespondInput = z.infer<typeof roleDelegationRespondInputSchema>
+
+export const revokeDelegationPolicyInputSchema = z
+  .strictObject({
+    sessionId: z.string().uuid(),
+    kind: z.enum(['read_only_auto_approve', 'write_role_grant', 'delegation_limit_disabled']),
+    roleId: roleIdSchema.optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.kind === 'write_role_grant' && !value.roleId) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['roleId'],
+        message: 'Revoking a write role grant requires roleId.',
+      })
+    }
+    if (value.kind !== 'write_role_grant' && value.roleId !== undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['roleId'],
+        message: 'roleId is only valid when revoking a write role grant.',
+      })
+    }
+  })
+export type RevokeDelegationPolicyInput = z.infer<typeof revokeDelegationPolicyInputSchema>

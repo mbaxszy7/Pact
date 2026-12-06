@@ -40,9 +40,6 @@ import {
   collaborationSourceReadResultSchema,
   collaborationTaskSchema,
   defaultTaskStageRoles,
-  initialTaskRoleCandidates,
-  initialTaskRoleCandidateSchema,
-  initialTaskRoleCandidateIdSchema,
   pactEntryPrimary,
   pactSessionEntryPrimary,
   resolveLegacyCompatibleTaskStageRoles,
@@ -376,7 +373,7 @@ describe('shared workflow decisions and typed transitions', () => {
       current: () => {
         const reviewRunId = randomUUID()
         return task({
-          kind: 'build',
+          kind: 'plan',
           openMode: true,
           stage: 'code_review',
           status: 'waiting',
@@ -457,6 +454,17 @@ describe('shared workflow decisions and typed transitions', () => {
         continuationLimit: undefined,
       },
     },
+    {
+      name: 'retired historical /build task',
+      current: () => task({ kind: 'build', openMode: true, status: 'failed' }),
+      expected: {
+        inputGate: undefined,
+        nextStage: undefined,
+        nextActor: undefined,
+        availableActions: [],
+        continuationLimit: undefined,
+      },
+    },
   ])('derives one exact decision for $name', ({ current, expected }) => {
     const before = current()
     const original = structuredClone(before)
@@ -476,7 +484,7 @@ describe('shared workflow decisions and typed transitions', () => {
       name: 'review_not_current',
       reason: 'review_not_current' as const,
       action: 'fix' as const,
-      current: () => task({ kind: 'build', openMode: true }),
+      current: () => task({ kind: 'plan', openMode: true }),
       message: 'no review requesting changes',
     },
     {
@@ -485,13 +493,6 @@ describe('shared workflow decisions and typed transitions', () => {
       action: 'recover_plan' as const,
       current: () => accepted(),
       message: 'original source',
-    },
-    {
-      name: 'recorded_control_action',
-      reason: 'recorded_control_action' as const,
-      action: 'swap_code_roles' as const,
-      current: () => accepted(),
-      message: 'recorded control action',
     },
   ])('reports a typed $name transition failure with its display text', (fixture) => {
     const current = fixture.current()
@@ -545,7 +546,17 @@ describe('native workflow authorization and progression', () => {
     })
     const original = structuredClone(current)
     expect(collaborationContinuationLimit(current, limits)).toMatchObject({ stage: 'plan_review' })
-    expect(deriveCollaborationDecision(current, limits).availableActions).toEqual(['execute'])
+    expect(deriveCollaborationDecision(current, limits).availableActions).toEqual([
+      'continue_plan_review',
+    ])
+    expect(() => advanceCollaboration(current, 'execute', limits)).toThrow(
+      /not ready for implementation/,
+    )
+    expect(advanceCollaboration(current, 'continue_plan_review', limits)).toMatchObject({
+      stage: 'plan_review',
+      status: 'running',
+      discussionRounds: limits.maxDiscussionRounds + 1,
+    })
     expect(() =>
       advanceAutomaticCollaboration({ ...current, automation: 'active' }, limits),
     ).toThrow(/limit/)
@@ -633,7 +644,7 @@ describe('native workflow authorization and progression', () => {
   })
   it('offers Fix issues in open mode for code_review and plan_review changes_requested', () => {
     const codeReview = task({
-      kind: 'build',
+      kind: 'plan',
       openMode: true,
       stage: 'code_review',
       review: {
@@ -706,13 +717,28 @@ describe('native workflow authorization and progression', () => {
       /open collaboration/,
     )
   })
-  it('allows Phase 1 execute when discussionRounds reaches limit and rejects complete tasks', () => {
+  it('keeps Phase 1 execute locked at discussionRounds limit, blocks retry bypass, and exposes continue_plan_review', () => {
     const ready = accepted()
     const atLimit = { ...ready, review: undefined, discussionRounds: limits.maxDiscussionRounds }
-    expect(deriveCollaborationDecision(atLimit, limits).availableActions).toEqual(['execute'])
-    expect(advanceCollaboration(atLimit, 'execute', limits)).toMatchObject({
-      stage: 'implement',
-      openMode: true,
+    expect(deriveCollaborationDecision(atLimit, limits).availableActions).toEqual([
+      'continue_plan_review',
+    ])
+    expect(() => advanceCollaboration(atLimit, 'execute', limits)).toThrow(
+      /not ready for implementation/,
+    )
+    const failedAtLimit = {
+      ...atLimit,
+      stage: 'plan_review' as const,
+      status: 'failed' as const,
+    }
+    expect(deriveCollaborationDecision(failedAtLimit, limits).availableActions).toEqual([
+      'continue_plan_review',
+    ])
+    expect(() => advanceCollaboration(failedAtLimit, 'retry', limits)).toThrow(/limit/)
+    expect(advanceCollaboration(atLimit, 'continue_plan_review', limits)).toMatchObject({
+      stage: 'plan_review',
+      status: 'running',
+      discussionRounds: limits.maxDiscussionRounds + 1,
     })
     expect(collaborationAvailableActions(task({ status: 'complete' }))).toEqual([])
     expect(() => advanceCollaboration(task({ status: 'complete' }), 'resume', limits)).toThrow(
@@ -1511,27 +1537,10 @@ it.each(['codex', 'claude'] as const)(
   },
 )
 
-it('preserves legacy action bases and validates only the supported split role marker', () => {
+it('validates action bases without retired split-stage or Relay scheduling fields', () => {
   const current = task()
   const basis = {
-    handoff: {
-      id: 'a'.repeat(64),
-      sessionId: current.sessionId,
-      budgetRoot: { kind: 'task', id: current.id },
-      budgetSubjectId: `task:${current.id}`,
-      eventId: current.runId,
-      slot: 'workflow_next',
-      factFingerprint: 'b'.repeat(64),
-      freshnessGuard: {
-        taskRevision: 0,
-        settingsRevision: 1,
-        inputSequence: 0,
-        runId: current.runId,
-        bindingGeneration: 1,
-        agentId: 'claude',
-        stateFingerprint: 'c'.repeat(64),
-      },
-    },
+    handoffId: 'a'.repeat(64),
     taskId: current.id,
     inputSequence: 0,
     stage: 'implement',
@@ -1548,11 +1557,8 @@ it('preserves legacy action bases and validates only the supported split role ma
     },
   }
   expect(collaborationActionBasisSchema.parse(basis)).toEqual(basis)
-  expect(collaborationActionBasisSchema.parse({ ...basis, rolePolicy: 'split-stages-v1' })).toEqual(
-    { ...basis, rolePolicy: 'split-stages-v1' },
-  )
   expect(
-    collaborationActionBasisSchema.safeParse({ ...basis, rolePolicy: 'unverified' }).success,
+    collaborationActionBasisSchema.safeParse({ ...basis, rolePolicy: 'split-stages-v1' }).success,
   ).toBe(false)
   expect(collaborationActionBasisSchema.safeParse({ ...basis, implementer: 'codex' }).success).toBe(
     false,
@@ -1637,24 +1643,7 @@ describe('explicit initial stage roles', () => {
     )
   })
 
-  it('freezes revision-0 metadata and emits only non-default candidates', () => {
-    const planCandidates = initialTaskRoleCandidates('plan', 'codex')
-    expect(planCandidates).toHaveLength(3)
-    for (const candidate of planCandidates) {
-      expect(initialTaskRoleCandidateSchema.parse(candidate)).toEqual(candidate)
-      expect(candidate.roles).not.toEqual(defaultTaskStageRoles('codex'))
-      expect(candidate.id).toBe(`roles_${candidate.roles.planAuthor}_${candidate.roles.codeAuthor}`)
-      expect(
-        initialTaskRoleCandidateSchema.safeParse({
-          ...candidate,
-          roles: { ...candidate.roles, revision: 1 },
-        }).success,
-      ).toBe(false)
-    }
-    expect(initialTaskRoleCandidates('build', 'codex')).toHaveLength(1)
-    expect(initialTaskRoleCandidates('review', 'claude')).toHaveLength(1)
-    expect(initialTaskRoleCandidateIdSchema.safeParse('roles_codex_codex').success).toBe(true)
-    expect(initialTaskRoleCandidateIdSchema.safeParse('route_codex').success).toBe(false)
+  it('maps historical and active pact skills to initial collaboration stages', () => {
     expect(collaborationInitialStage('plan')).toBe('plan')
     expect(collaborationInitialStage('build')).toBe('implement')
     expect(collaborationInitialStage('review')).toBe('code_review')
@@ -1692,10 +1681,10 @@ describe('2-of-3 active agent pair invariants', () => {
         const pair = [primary, secondary] as const
         expect(pactSessionEntryPrimary(kind, pair)).toBe(primary)
         expect(pactSessionEntryPrimary(kind, pair, primary)).toBe(
-          kind === 'build' ? secondary : primary,
+          kind === 'review' ? secondary : primary,
         )
         expect(pactSessionEntryPrimary(kind, pair, secondary)).toBe(
-          kind === 'build' ? primary : secondary,
+          kind === 'review' ? primary : secondary,
         )
         expect(pactSessionEntryPrimary(kind, pair, primary)).toBe(
           pactEntryPrimary(kind, primary, primary, secondary),
@@ -1704,20 +1693,6 @@ describe('2-of-3 active agent pair invariants', () => {
           pactEntryPrimary(kind, primary, secondary, secondary),
         )
         expect(() => pactSessionEntryPrimary(kind, pair, inactive)).toThrow(/not a member/)
-
-        const candidates = initialTaskRoleCandidates(kind, primary, secondary)
-        expect(candidates.length).toBe(kind === 'plan' ? 3 : 1)
-        for (const candidate of candidates) {
-          expect(initialTaskRoleCandidateSchema.parse(candidate)).toEqual(candidate)
-          const members = [
-            candidate.roles.planAuthor,
-            candidate.roles.planReviewer,
-            candidate.roles.codeAuthor,
-            candidate.roles.codeReviewer,
-          ]
-          expect(members).not.toContain(inactive)
-          expect(new Set(members)).toEqual(new Set([primary, secondary]))
-        }
       }
 
       const assigned = task({

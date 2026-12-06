@@ -24,7 +24,7 @@ import {
   collaborationReplacementSchema,
   MAX_REVIEW_FINDINGS,
   MAX_REVIEW_FINDINGS_SCAN,
-  pactSkillSchema,
+  historicalPactSkillSchema,
   reviewFindingsCurrencySchema,
   reviewFindingsRepairDispatchSchema,
   reviewFindingsWorkspaceStateSchema,
@@ -34,17 +34,27 @@ import { agentSpeedSchema, sessionPermissionModeSchema } from './execution-setti
 import { conversationImageSchema, conversationImagesSchema } from './images.js'
 import { appErrorSchema, CONVERSATION_INTEREST_ITEMS } from './ipc-and-health.js'
 import { nativePermissionRequestSchema, NATIVE_PERMISSION_REQUESTS } from './native-permissions.js'
+import { userInformationDeclarationSchema } from './prepared-input.js'
 import {
-  preparedInputContinuationSchema,
-  userInformationDeclarationSchema,
-} from './prepared-input.js'
-import { relaySchedulingDecisionSchema } from './relay-decisions.js'
+  MAX_DELEGATION_PATCH_ITEMS,
+  MAX_NATIVE_CONTEXT_PATCH_ITEMS,
+  MAX_ROLE_DISPLAY_NAME_CHARS,
+  MAX_ROLES_PER_SCOPE,
+  ROLE_SLUG_PATTERN,
+  roleCapabilitySchema,
+  roleDelegationSummarySchema,
+  roleIdSchema,
+  rolePersistenceSchema,
+  turnWriteAccessSchema,
+  writeApprovalGrantSchema,
+} from './roles.js'
 import {
   runtimeAgentIdSchema,
   defaultSessionSettingsSchema,
   sessionSettingsSchema,
+  sessionSettingsSavePayloadSchema,
   agentModelCatalogSchema,
-  activeAgentPairInputSchema,
+  requestedAgentsInputSchema,
   sessionStatusSchema,
   sessionActivitySchema,
   sessionTitleSourceSchema,
@@ -52,7 +62,6 @@ import {
   sessionCatalogChangeSchema,
   sessionGroupSchema,
   sessionPageScopeSchema,
-  type RuntimeAgentId,
 } from './runtime-and-sessions.js'
 import {
   SESSION_WORKTREE_ENV_MAX_FILES,
@@ -129,7 +138,7 @@ export type SessionGroupMutation = z.infer<typeof sessionGroupMutationSchema>
 
 export const sessionCreationPrepareInputSchema = z.strictObject({
   projectId: z.string().uuid(),
-  activePair: activeAgentPairInputSchema.optional(),
+  requestedAgents: requestedAgentsInputSchema.optional(),
 })
 export type SessionCreationPrepareInput = z.infer<typeof sessionCreationPrepareInputSchema>
 
@@ -150,7 +159,7 @@ export type SessionCreateInput = z.infer<typeof sessionCreateInputSchema>
 
 export const sessionSettingsInputSchema = z.strictObject({
   sessionId: z.string().uuid(),
-  activePair: activeAgentPairInputSchema.optional(),
+  requestedAgents: requestedAgentsInputSchema.optional(),
 })
 export type SessionSettingsInput = z.infer<typeof sessionSettingsInputSchema>
 
@@ -206,7 +215,8 @@ export type SessionSettingsSaveResult = z.infer<typeof sessionSettingsSaveResult
 
 export const sessionSettingsSaveInputSchema = z.strictObject({
   sessionId: z.string().uuid(),
-  settings: defaultSessionSettingsSchema,
+  settings: sessionSettingsSavePayloadSchema,
+  expectedRevision: z.number().int().positive().optional(),
 })
 export type SessionSettingsSaveInput = z.infer<typeof sessionSettingsSaveInputSchema>
 
@@ -248,7 +258,7 @@ export const sessionForkOperationSchema = z.strictObject({
   sourceSequence: z.number().int().nonnegative(),
   revision: z.number().int().positive(),
   ready: z.boolean(),
-  sides: z.array(sessionForkSideSchema).length(2),
+  sides: z.array(sessionForkSideSchema).min(1).max(2),
 })
 export type SessionForkOperation = z.infer<typeof sessionForkOperationSchema>
 
@@ -341,30 +351,6 @@ export const conversationMessageRouteSchema = z.discriminatedUnion('type', [
 ])
 export type ConversationMessageRoute = z.infer<typeof conversationMessageRouteSchema>
 
-export const peerRequestKindSchema = z.enum(['supplement', 'fact_check', 'challenge', 'review'])
-export type PeerRequestKind = z.infer<typeof peerRequestKindSchema>
-
-export const peerRequestToolInputShape = {
-  target: runtimeAgentIdSchema,
-  kind: peerRequestKindSchema,
-  reason: z.string().trim().min(1).max(240).optional(),
-}
-export function peerRequestToolInputShapeFor<T extends RuntimeAgentId>(target: T) {
-  return { ...peerRequestToolInputShape, target: z.literal(target) }
-}
-export const peerRequestToolInputSchema = z.strictObject(peerRequestToolInputShape)
-export type PeerRequestToolInput = z.infer<typeof peerRequestToolInputSchema>
-
-export const peerRequestProposalSchema = z.strictObject({
-  id: z.string().uuid(),
-  targetAgentId: runtimeAgentIdSchema,
-  kind: peerRequestKindSchema,
-  reason: z.string().min(1).max(240).optional(),
-  state: z.enum(['pending', 'accepted', 'dismissed', 'superseded']),
-  acceptedMessageId: z.string().uuid().optional(),
-})
-export type PeerRequestProposal = z.infer<typeof peerRequestProposalSchema>
-
 export const conversationDisplayOrderSchema = z.strictObject({
   sequence: z.number().int().nonnegative(),
   rank: z.number().int().min(0).max(2),
@@ -384,6 +370,12 @@ export const conversationRunContextSchema = z.strictObject({
 })
 export type ConversationRunContext = z.infer<typeof conversationRunContextSchema>
 
+export const workflowHandoffMessageMetaSchema = z.strictObject({
+  fromAgentId: runtimeAgentIdSchema,
+  fromLabel: z.string().trim().min(1).max(MAX_ROLE_DISPLAY_NAME_CHARS),
+})
+export type WorkflowHandoffMessageMeta = z.infer<typeof workflowHandoffMessageMetaSchema>
+
 const conversationMessageBaseSchema = z.strictObject({
   historicalBackgroundReport: z.literal(true).optional(),
   outputSnapshot: z
@@ -402,11 +394,18 @@ const conversationMessageBaseSchema = z.strictObject({
   replyToMessageId: z.string().uuid().optional(),
   role: z.enum(['user', 'assistant', 'system']),
   agentId: runtimeAgentIdSchema.optional(),
+  roleId: roleIdSchema.optional(),
+  roleSlug: z.string().min(1).max(32).optional(),
+  roleDisplayName: z.string().min(1).max(MAX_ROLE_DISPLAY_NAME_CHARS).optional(),
+  roleCapability: roleCapabilitySchema.optional(),
+  rolePersistence: rolePersistenceSchema.optional(),
+  delegationId: z.string().uuid().optional(),
   route: conversationMessageRouteSchema.optional(),
   pendingAgentId: runtimeAgentIdSchema.optional(),
   sourceMessageId: z.string().uuid().optional(),
   originSideChat: originSideChatSchema.optional(),
   workspaceRestore: workspaceRestoreMessageMetaSchema.optional(),
+  workflowHandoff: workflowHandoffMessageMetaSchema.optional(),
   content: z.string(),
   contentRevision: z.number().int().nonnegative(),
   state: z.enum(['complete', 'streaming', 'incomplete']),
@@ -418,13 +417,17 @@ const hasValidWorkspaceRestoreRole = (message: {
   role: 'user' | 'assistant' | 'system'
   workspaceRestore?: unknown
 }): boolean => !message.workspaceRestore || message.role === 'system'
-export const conversationMessageSchema = conversationMessageBaseSchema.refine(
-  hasValidWorkspaceRestoreRole,
-  'Only system messages can carry workspaceRestore metadata.',
-)
+const hasValidWorkflowHandoffRole = (message: {
+  role: 'user' | 'assistant' | 'system'
+  workflowHandoff?: unknown
+}): boolean => !message.workflowHandoff || message.role === 'user'
+export const conversationMessageSchema = conversationMessageBaseSchema
+  .refine(hasValidWorkspaceRestoreRole, 'Only system messages can carry workspaceRestore metadata.')
+  .refine(hasValidWorkflowHandoffRole, 'Only user messages can carry workflowHandoff metadata.')
 const conversationMessageMetadataSchema = conversationMessageBaseSchema
   .omit({ content: true })
   .refine(hasValidWorkspaceRestoreRole, 'Only system messages can carry workspaceRestore metadata.')
+  .refine(hasValidWorkflowHandoffRole, 'Only user messages can carry workflowHandoff metadata.')
 export type ConversationMessage = z.infer<typeof conversationMessageSchema>
 
 /** An Assistant update with an origin Message and no canonical reply or Turn slot. */
@@ -505,6 +508,7 @@ export type NativeContinuationState = z.infer<typeof nativeContinuationStateSche
 export const nativeEvidenceIdentitySchema = z.strictObject({
   sessionId: z.string().uuid(),
   agentId: runtimeAgentIdSchema,
+  roleId: roleIdSchema.optional(),
   runId: z.string().uuid().optional(),
   requestId: z.string().uuid(),
   nativeSessionId: z.string().min(1).max(1024),
@@ -625,12 +629,14 @@ export const nativeRebuildOperationSchema = z.strictObject({
 export type NativeRebuildOperation = z.infer<typeof nativeRebuildOperationSchema>
 export const pendingNativeRebuildSchema = z.strictObject({
   agentId: runtimeAgentIdSchema,
+  roleId: roleIdSchema.optional(),
   operation: nativeRebuildOperationSchema,
 })
 export type PendingNativeRebuild = z.infer<typeof pendingNativeRebuildSchema>
 
 export const pendingNativeInteractionSchema = z.strictObject({
   agentId: runtimeAgentIdSchema,
+  roleId: roleIdSchema.optional(),
   bindingGeneration: z.number().int().positive(),
   executorId: z.string().uuid().optional(),
   request: nativePermissionRequestSchema,
@@ -649,7 +655,7 @@ export const agentRunSchema = z.strictObject({
   collaboration: z
     .strictObject({
       taskId: z.string().uuid(),
-      kind: z.enum(['plan', 'build', 'review']),
+      kind: historicalPactSkillSchema,
       stage: collaborationStageSchema,
       planVersion: z.number().int().positive().optional(),
     })
@@ -659,6 +665,13 @@ export const agentRunSchema = z.strictObject({
   sessionId: z.string().uuid(),
   userMessageId: z.string().uuid(),
   agentId: runtimeAgentIdSchema,
+  roleId: roleIdSchema.optional(),
+  roleSlug: z.string().min(1).max(32).optional(),
+  roleDisplayName: z.string().min(1).max(MAX_ROLE_DISPLAY_NAME_CHARS).optional(),
+  roleCapability: roleCapabilitySchema.optional(),
+  rolePersistence: rolePersistenceSchema.optional(),
+  turnWriteAccess: turnWriteAccessSchema.optional(),
+  delegationId: z.string().uuid().optional(),
   status: z.enum(['starting', 'running', 'recovering', 'completed', 'failed', 'interrupted']),
   attemptCount: z.number().int().positive(),
   settingsRevision: z.number().int().positive(),
@@ -684,7 +697,6 @@ export const agentRunSchema = z.strictObject({
   failureMessage: z.string().optional(),
   handoffMessageCount: z.number().int().positive().optional(),
   handoffSourceAgents: z.array(runtimeAgentIdSchema).min(1).max(3).optional(),
-  peerProposal: peerRequestProposalSchema.optional(),
   workspaceChanges: workspaceChangeSetSchema.optional(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
@@ -693,12 +705,13 @@ export type AgentRun = z.infer<typeof agentRunSchema>
 
 export const nativeAgentContextSchema = z.strictObject({
   sessionId: z.string().uuid(),
+  roleId: roleIdSchema.optional(),
   agentId: runtimeAgentIdSchema,
   permissionRequests: z
     .array(nativePermissionRequestSchema)
     .max(NATIVE_PERMISSION_REQUESTS)
     .optional(),
-  nativeSessionId: z.string().min(1),
+  nativeSessionId: z.string().min(1).optional(),
   bindingGeneration: z.number().int().positive().optional(),
   executorId: z.string().uuid().optional(),
   continuationState: nativeContinuationStateSchema.optional(),
@@ -733,6 +746,8 @@ export type BackgroundStopTarget = z.infer<typeof backgroundStopTargetSchema>
 
 export const sessionIssueSchema = z.strictObject({
   agentId: runtimeAgentIdSchema,
+  roleId: roleIdSchema.optional(),
+  roleDisplayName: z.string().min(1).max(MAX_ROLE_DISPLAY_NAME_CHARS).optional(),
   generation: z.number().int().positive(),
   nativeSessionId: z.string().min(1).max(1024).optional(),
   runId: z.string().uuid().optional(),
@@ -763,7 +778,7 @@ export type SessionIssue = z.infer<typeof sessionIssueSchema>
 export const sessionIssuesSchema = z.strictObject({
   sessionId: z.string().uuid(),
   inputGate: z.enum(['open', 'send_blocked', 'read_only']),
-  agents: z.array(sessionIssueSchema).max(3),
+  agents: z.array(sessionIssueSchema).max(MAX_NATIVE_CONTEXT_PATCH_ITEMS),
   stoppingAgentId: runtimeAgentIdSchema.optional(),
 })
 export type SessionIssues = z.infer<typeof sessionIssuesSchema>
@@ -834,7 +849,7 @@ export const conversationQueuedInputSchema = z.strictObject({
   /** Display-only projection of the task this queued command confirmed it replaces. */
   replacesTask: z
     .strictObject({
-      kind: pactSkillSchema,
+      kind: historicalPactSkillSchema,
       actor: runtimeAgentIdSchema,
     })
     .optional(),
@@ -882,8 +897,6 @@ export const conversationQueueEnabledInputSchema = z.strictObject({
 export type ConversationQueueEnabledInput = z.infer<typeof conversationQueueEnabledInputSchema>
 
 export const conversationSnapshotSchema = z.strictObject({
-  preparedInputContinuation: preparedInputContinuationSchema.nullable().optional(),
-  relaySchedulingDecision: relaySchedulingDecisionSchema.nullable().optional(),
   observation: z.strictObject({
     incarnation: z.string().uuid(),
     sequence: z.number().int().positive(),
@@ -898,6 +911,9 @@ export const conversationSnapshotSchema = z.strictObject({
     hasUnread: z.boolean(),
     updatedAt: z.string().datetime(),
     worktree: sessionWorktreeSummarySchema.optional(),
+    autoApproveReadOnlyDelegations: z.boolean().optional(),
+    autoApproveWriteGrants: z.array(writeApprovalGrantSchema).max(MAX_ROLES_PER_SCOPE).optional(),
+    delegationLimitDisabled: z.boolean().optional(),
   }),
   messages: z.array(conversationMessageSchema),
   comments: z.array(anchoredCommentSchema),
@@ -1053,13 +1069,6 @@ export const conversationGetInputSchema = z.discriminatedUnion('scope', [
     runId: z.string().uuid(),
   }),
   conversationPageBaseInputSchema.extend({
-    scope: z.literal('prepared-input'),
-    batchId: z.string().uuid(),
-    revision: z.number().int().nonnegative(),
-    sourceId: z.string().uuid().optional(),
-    offset: z.number().int().nonnegative(),
-  }),
-  conversationPageBaseInputSchema.extend({
     scope: z.literal('queued-input'),
     source: z.enum(['queued', 'returned']),
     inputId: z.string().uuid(),
@@ -1104,6 +1113,7 @@ export const conversationGetInputSchema = z.discriminatedUnion('scope', [
     scope: z.literal('run-artifacts'),
     userMessageId: z.string().uuid(),
     agentId: runtimeAgentIdSchema,
+    roleId: roleIdSchema.optional(),
     before: z.strictObject({ createdAt: z.string().datetime(), id: z.string().uuid() }).optional(),
     incarnation: z.string().uuid().optional(),
   }),
@@ -1154,16 +1164,18 @@ const conversationPageActivitySchema = z.discriminatedUnion('kind', [
 export type ConversationPageActivity = z.infer<typeof conversationPageActivitySchema>
 
 const conversationPageHeaderSchema = z.strictObject({
-  preparedInputContinuation: preparedInputContinuationSchema.nullable().optional(),
-  relaySchedulingDecision: relaySchedulingDecisionSchema.nullable().optional(),
   queue: conversationQueueStateSchema.optional(),
   receivedInputIds: z.array(z.string().uuid()).max(1).optional(),
   session: conversationSnapshotSchema.shape.session,
   commentsRevision: z.number().int().nonnegative(),
   latestRun: agentRunSchema.optional(),
   latestCompleteAssistantSequence: z.number().int().nonnegative().optional(),
-  nativeContexts: z.array(nativeAgentContextSchema).max(3).optional(),
-  rebuildOperations: z.array(pendingNativeRebuildSchema).max(3).optional(),
+  nativeContexts: z.array(nativeAgentContextSchema).max(MAX_NATIVE_CONTEXT_PATCH_ITEMS).optional(),
+  rebuildOperations: z
+    .array(pendingNativeRebuildSchema)
+    .max(MAX_NATIVE_CONTEXT_PATCH_ITEMS)
+    .optional(),
+  delegations: z.array(roleDelegationSummarySchema).max(MAX_DELEGATION_PATCH_ITEMS).optional(),
   rebuildInputRecovery: rebuildInputRecoverySchema.nullable().optional(),
   forkOperation: sessionForkOperationSchema.optional(),
   forkBlocked: z.boolean().optional(),
@@ -1268,34 +1280,6 @@ export const conversationPageSchema = z
         (v) => new TextEncoder().encode(JSON.stringify(v)).byteLength <= COLLABORATION_BYTES,
         'Collaboration findings page exceeds its byte budget.',
       ),
-    z
-      .strictObject({
-        scope: z.literal('prepared-input'),
-        sessionId: z.string().uuid(),
-        batchId: z.string().uuid(),
-        revision: z.number().int().nonnegative(),
-        body: collaborationDocumentSchema,
-        offset: z.number().int().nonnegative(),
-        text: z.string().max(4096),
-        nextOffset: z.number().int().nonnegative().nullable(),
-        sourceId: z.string().uuid(),
-        declaredInformation: userInformationDeclarationSchema.optional(),
-        sources: z
-          .array(
-            z.strictObject({
-              sourceId: z.string().uuid(),
-              label: z.string().max(96),
-              sha256: z.string().regex(/^[a-f0-9]{64}$/u),
-              bytes: z.number().int().nonnegative(),
-              chars: z.number().int().nonnegative(),
-            }),
-          )
-          .max(13),
-      })
-      .refine(
-        (v) => new TextEncoder().encode(JSON.stringify(v)).byteLength <= 48 * 1024,
-        'The prepared input page exceeds its byte budget.',
-      ),
     z.strictObject({
       scope: z.literal('queued-input'),
       source: z.enum(['queued', 'returned']),
@@ -1340,6 +1324,7 @@ export const conversationPageSchema = z
           z.strictObject({
             userMessageId: z.string().uuid(),
             agentId: runtimeAgentIdSchema,
+            roleId: roleIdSchema.optional(),
             totalCount: z.number().int().nonnegative(),
             latestRunId: z.string().uuid(),
           }),
@@ -1379,6 +1364,7 @@ export const conversationPageSchema = z
       observation: conversationObservationSchema,
       userMessageId: z.string().uuid(),
       agentId: runtimeAgentIdSchema,
+      roleId: roleIdSchema.optional(),
       runs: z.array(agentRunSchema).max(3),
       totalCount: z.number().int().nonnegative(),
       latestRunId: z.string().uuid().optional(),
@@ -1500,9 +1486,6 @@ export const conversationPatchSchema = z
       .optional(),
     sessionId: z.string().uuid(),
     observation: conversationObservationSchema,
-    sendDisposition: z.literal('held_for_information').optional(),
-    preparedInputContinuation: preparedInputContinuationSchema.nullable().optional(),
-    relaySchedulingDecision: relaySchedulingDecisionSchema.nullable().optional(),
     session: conversationSnapshotSchema.shape.session,
     messages: z.array(conversationMessageChangeSchema).max(4),
     removedMessageIds: z.array(z.string().uuid()).max(4).optional(),
@@ -1517,8 +1500,15 @@ export const conversationPatchSchema = z
         }),
       )
       .max(4),
-    nativeContexts: z.array(nativeAgentContextSchema).max(3).optional(),
-    rebuildOperations: z.array(pendingNativeRebuildSchema).max(3).optional(),
+    nativeContexts: z
+      .array(nativeAgentContextSchema)
+      .max(MAX_NATIVE_CONTEXT_PATCH_ITEMS)
+      .optional(),
+    rebuildOperations: z
+      .array(pendingNativeRebuildSchema)
+      .max(MAX_NATIVE_CONTEXT_PATCH_ITEMS)
+      .optional(),
+    delegations: z.array(roleDelegationSummarySchema).max(MAX_DELEGATION_PATCH_ITEMS).optional(),
     rebuildInputRecovery: rebuildInputRecoverySchema.nullable().optional(),
     forkOperation: sessionForkOperationSchema.optional(),
     forkBlocked: z.boolean().optional(),
@@ -1720,25 +1710,16 @@ export const collaborationReceivedMetadataSchema = z.strictObject({
   imageIds: conversationSendInputSchema.shape.imageIds.default([]),
   commentIds: conversationSendInputSchema.shape.commentIds,
   route: queuedCollaborationRouteSchema.optional(),
+  targetRoleId: roleIdSchema.optional(),
+  targetRoleSlug: z.string().regex(ROLE_SLUG_PATTERN).optional(),
+  targetRoleCapability: roleCapabilitySchema.optional(),
+  planReviewerRoleId: roleIdSchema.optional(),
   replyToDecision: conversationSendInputSchema.shape.replyToDecision,
   replaceTask: conversationSendInputSchema.shape.replaceTask,
   batchId: conversationSendInputSchema.shape.batchId,
   freezeDrafts: conversationSendInputSchema.shape.freezeDrafts,
   originSideChat: originSideChatSchema.optional(),
 })
-
-export const peerProposalAcceptInputSchema = z.strictObject({
-  sessionId: z.string().uuid(),
-  proposalId: z.string().uuid(),
-  clientMessageId: z.string().uuid(),
-})
-export type PeerProposalAcceptInput = z.infer<typeof peerProposalAcceptInputSchema>
-
-export const peerProposalDismissInputSchema = z.strictObject({
-  sessionId: z.string().uuid(),
-  proposalId: z.string().uuid(),
-})
-export type PeerProposalDismissInput = z.infer<typeof peerProposalDismissInputSchema>
 
 export const conversationRetryInputSchema = z.strictObject({
   runId: z.string().uuid(),
@@ -1757,6 +1738,7 @@ export type ConversationStopInput = z.infer<typeof conversationStopInputSchema>
 export const nativeContextRebuildInputSchema = z.strictObject({
   sessionId: z.string().uuid(),
   agentId: runtimeAgentIdSchema,
+  roleId: roleIdSchema.optional(),
   clientOperationId: z.string().uuid().optional(),
   expectedGeneration: z.number().int().positive().optional(),
   expectedNativeSessionId: z.string().min(1).max(1024).optional(),

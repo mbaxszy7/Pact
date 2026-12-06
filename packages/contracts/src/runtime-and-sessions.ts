@@ -1,7 +1,17 @@
 import { z } from 'zod'
 
 import { AGENTS } from './collaboration.js'
-import { agentSpeedSchema, sessionPermissionModeSchema } from './execution-settings.js'
+import { agentSpeedSchema } from './execution-settings.js'
+import {
+  defaultRoleSchema,
+  leadAgentSettingsSchema,
+  MAX_ROLES_PER_SCOPE,
+  sessionLeadAgentSettingsSchema,
+  sessionRoleInputSchema,
+  sessionRoleSchema,
+  validateRolesCollection,
+  writeApprovalGrantSchema,
+} from './roles.js'
 import {
   SESSION_WORKTREE_ENV_MAX_FILES,
   sessionWorktreeSummarySchema,
@@ -42,7 +52,8 @@ export type RuntimeAgentReadiness = z.infer<typeof runtimeAgentReadinessSchema>
 export const runtimePreparationSchema = z
   .strictObject({
     firstUse: z.boolean(),
-    agents: z.array(runtimeAgentReadinessSchema).min(2).max(3),
+    agents: z.array(runtimeAgentReadinessSchema).min(1).max(3),
+    defaultConfiguredAgents: z.array(runtimeAgentIdSchema).min(1).max(3).optional(),
   })
   .refine(
     (prep) => new Set(prep.agents.map((entry) => entry.agentId)).size === prep.agents.length,
@@ -74,43 +85,29 @@ export const agentModelSelectionSchema = z
   })
 export type AgentModelSelection = z.infer<typeof agentModelSelectionSchema>
 
-const defaultSessionSettingsBaseSchema = z.strictObject({
-  primaryAgentId: runtimeAgentIdSchema,
-  secondaryAgentId: runtimeAgentIdSchema,
-  agents: z.strictObject({
-    claude: agentModelSelectionSchema,
-    codex: agentModelSelectionSchema,
-    agy: agentModelSelectionSchema,
-  }),
-  maxDiscussionRounds: z.number().int().min(1).max(20),
-  maxReviewCycles: z.number().int().min(1).max(10),
-  maxRepairAttempts: z.number().int().min(1).max(10),
-})
-
-export const defaultSessionSettingsSchema = defaultSessionSettingsBaseSchema.refine(
-  (settings) => settings.primaryAgentId !== settings.secondaryAgentId,
-  {
-    message: 'Primary and Secondary Agents must be distinct.',
-    path: ['secondaryAgentId'],
-  },
-)
+export const defaultSessionSettingsSchema = z
+  .strictObject({
+    lead: leadAgentSettingsSchema,
+    roles: z.array(defaultRoleSchema).min(1).max(MAX_ROLES_PER_SCOPE),
+  })
+  .superRefine((settings, ctx) => validateRolesCollection(settings.roles, ctx))
 export type DefaultSessionSettings = z.infer<typeof defaultSessionSettingsSchema>
 
-export const sessionSettingsSchema = defaultSessionSettingsBaseSchema
-  .extend({
-    permissionModes: z
-      .strictObject({
-        claude: sessionPermissionModeSchema,
-        codex: sessionPermissionModeSchema,
-        agy: sessionPermissionModeSchema,
-      })
-      .optional(),
+export const sessionSettingsSchema = z
+  .strictObject({
+    lead: sessionLeadAgentSettingsSchema,
+    roles: z.array(sessionRoleSchema).min(1).max(MAX_ROLES_PER_SCOPE),
   })
-  .refine((settings) => settings.primaryAgentId !== settings.secondaryAgentId, {
-    message: 'Primary and Secondary Agents must be distinct.',
-    path: ['secondaryAgentId'],
-  })
+  .superRefine((settings, ctx) => validateRolesCollection(settings.roles, ctx))
 export type SessionSettings = z.infer<typeof sessionSettingsSchema>
+
+export const sessionSettingsSavePayloadSchema = z
+  .strictObject({
+    lead: sessionLeadAgentSettingsSchema,
+    roles: z.array(sessionRoleInputSchema).min(1).max(MAX_ROLES_PER_SCOPE),
+  })
+  .superRefine((settings, ctx) => validateRolesCollection(settings.roles, ctx))
+export type SessionSettingsSavePayload = z.infer<typeof sessionSettingsSavePayloadSchema>
 
 export const defaultSessionSettingsStateSchema = z.strictObject({
   settings: defaultSessionSettingsSchema,
@@ -139,19 +136,15 @@ export const agentModelCatalogSchema = z.strictObject({
 })
 export type AgentModelCatalog = z.infer<typeof agentModelCatalogSchema>
 
-export const activeAgentPairInputSchema = z
-  .strictObject({
-    primaryAgentId: runtimeAgentIdSchema,
-    secondaryAgentId: runtimeAgentIdSchema,
-  })
-  .refine((pair) => pair.primaryAgentId !== pair.secondaryAgentId, {
-    message: 'Primary and Secondary Agents must be distinct.',
-    path: ['secondaryAgentId'],
-  })
-export type ActiveAgentPairInput = z.infer<typeof activeAgentPairInputSchema>
+export const requestedAgentsInputSchema = z
+  .array(runtimeAgentIdSchema)
+  .min(1)
+  .max(3)
+  .refine((agents) => new Set(agents).size === agents.length, 'Requested Agents must be unique.')
+export type RequestedAgentsInput = z.infer<typeof requestedAgentsInputSchema>
 
 export const defaultSessionSettingsGetInputSchema = z.strictObject({
-  activePair: activeAgentPairInputSchema.optional(),
+  requestedAgents: requestedAgentsInputSchema.optional(),
 })
 export type DefaultSessionSettingsGetInput = z.infer<typeof defaultSessionSettingsGetInputSchema>
 
@@ -161,7 +154,7 @@ export const defaultSessionSettingsEditorStateSchema = z.strictObject({
     codex: agentModelCatalogSchema,
     agy: agentModelCatalogSchema,
   }),
-  recommendedPair: activeAgentPairInputSchema.optional(),
+  recommendedLeadAgentId: runtimeAgentIdSchema.optional(),
   current: defaultSessionSettingsStateSchema.optional(),
 })
 export type DefaultSessionSettingsEditorState = z.infer<
@@ -286,6 +279,9 @@ export const collaborationSessionSchema = z.strictObject({
   hasUnread: z.boolean(),
   settings: sessionSettingsSchema,
   settingsRevision: z.number().int().positive(),
+  autoApproveReadOnlyDelegations: z.boolean().optional(),
+  autoApproveWriteGrants: z.array(writeApprovalGrantSchema).max(MAX_ROLES_PER_SCOPE).optional(),
+  delegationLimitDisabled: z.boolean().optional(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
   archivedAt: z.string().datetime().optional(),
