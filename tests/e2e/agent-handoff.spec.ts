@@ -4,6 +4,7 @@ import { resolve } from 'node:path'
 
 import type { DefaultSessionSettings, DesktopBridge } from '../../packages/contracts/src/index.js'
 
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import {
   agentRuns,
@@ -17,16 +18,8 @@ import { createRuntimeFixture } from './runtime-fixture.js'
 
 const migrationsFolder = resolve(import.meta.dirname, '../../packages/persistence/drizzle')
 const settings: DefaultSessionSettings = {
-  primaryAgentId: 'codex',
-  secondaryAgentId: 'claude',
-  agents: {
-    claude: { model: null, effort: null },
-    codex: { model: null, effort: null },
-    agy: { model: null, effort: null },
-  },
-  maxDiscussionRounds: 6,
-  maxReviewCycles: 3,
-  maxRepairAttempts: 3,
+  lead: { agentId: 'codex', model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude')],
 }
 
 test(
@@ -119,8 +112,8 @@ test(
       }
       await expect(window.getByRole('button', { name: 'Reexecute…', exact: true })).toHaveCount(0)
       const composer = window.getByRole('combobox', { name: 'Message' })
-      await composer.fill('@claude')
-      await window.getByRole('option', { name: /^Claude Code/u }).click()
+      await composer.fill('@advisor')
+      await window.getByRole('option', { name: /@advisor/u }).click()
       await composer.press('End')
       await composer.pressSequentially('New independently authorized task')
       await expect(window.getByRole('button', { name: 'Send message', exact: true })).toBeEnabled()
@@ -163,9 +156,18 @@ async function createAgentSession(
 
 async function sendAll(window: Page, content: string): Promise<void> {
   const composer = window.getByRole('combobox', { name: 'Message' })
-  await composer.fill('@all')
-  await window.getByRole('option', { name: /^All/u }).click()
-  await expect.poll(() => composer.textContent()).toBe('@all ')
+  // Retired @all is rejected while preserving the draft; deliver explicitly to Primary then Claude.
+  await composer.fill(`@all ${content}`)
+  await expect(window.getByText(/@all has been retired\./u)).toBeVisible()
+  await expect(window.getByRole('button', { name: 'Send message', exact: true })).toBeDisabled()
+  await composer.fill(content)
+  await composer.press('Enter')
+  await expect(window.getByText('Bounded lifecycle response.', { exact: true })).toBeVisible({
+    timeout: 10_000,
+  })
+  await composer.fill('@advisor')
+  await window.getByRole('option', { name: /@advisor/u }).click()
+  await expect.poll(() => composer.textContent()).toBe('@advisor ')
   await window.evaluate(
     () => new Promise<void>((nextFrame) => requestAnimationFrame(() => nextFrame())),
   )
@@ -260,7 +262,7 @@ test(
           'Handoff received: user:First question | claude:First answer | user:Second question | claude:Second answer',
         ),
       ).toBeVisible({ timeout: 10_000 })
-      await expect(window.getByText('Shared 4 earlier messages from Claude Code')).toBeVisible()
+      await expect(window.getByText('Included 4 earlier messages')).toBeVisible()
     } finally {
       await quitPact(app)
       await fixture.dispose()

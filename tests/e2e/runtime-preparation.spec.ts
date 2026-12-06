@@ -17,7 +17,7 @@ test('shows independent first-use readiness for both CLIs', { tag: '@ui' }, asyn
     const window = await app.firstWindow()
     await expect(window.getByRole('heading', { name: 'Connect your coding agents' })).toBeVisible()
     await expect(
-      window.getByText('2 of 3 ready · Minimum 2 required', { exact: true }),
+      window.getByText('2 of 3 ready · Minimum 1 required', { exact: true }),
     ).toBeVisible()
     await expect(window.getByRole('heading', { name: 'Claude Code' })).toBeVisible()
     await expect(window.getByRole('heading', { name: 'Codex' })).toBeVisible()
@@ -127,7 +127,7 @@ test(
         window.getByText('Requires Codex 0.159.2 or later.', { exact: false }),
       ).toBeVisible()
       await expect(
-        window.getByText('0 of 3 ready · Minimum 2 required', { exact: true }),
+        window.getByText('0 of 3 ready · Minimum 1 required', { exact: true }),
       ).toBeVisible()
       await expect(window.getByRole('button', { name: 'Continue', exact: true })).toHaveCount(0)
       const claudePath = join(
@@ -145,7 +145,7 @@ test(
       await writeFile(codexPath, (await readFile(codexPath, 'utf8')).replace('0.159.1', '0.159.2'))
       await window.getByRole('button', { name: 'Check again', exact: true }).click()
       await expect(
-        window.getByText('2 of 3 ready · Minimum 2 required', { exact: true }),
+        window.getByText('2 of 3 ready · Minimum 1 required', { exact: true }),
       ).toBeVisible()
       await expect(window.getByRole('button', { name: 'Continue', exact: true })).toBeEnabled()
       await expect(window.getByText('Upgrade required', { exact: true })).toHaveCount(0)
@@ -182,11 +182,11 @@ test(
       await expect(window.getByText('Detected: codex-cli 0.159.1', { exact: true })).toBeVisible()
       await expect(window.getByText('Upgrade required', { exact: true })).toHaveCount(1)
       await expect(
-        window.getByText('Connect at least two coding agents, then click Check again.', {
+        window.getByText('Ready to use in your sessions.', {
           exact: true,
         }),
       ).toBeVisible()
-      await window.getByRole('button', { name: 'Back to workspace', exact: true }).click()
+      await window.getByRole('button', { name: 'Back to workspace', exact: true }).first().click()
       await writeFile(codexPath, supported)
       await window.getByRole('button', { name: 'Retry', exact: true }).click()
       await expect(warning).toHaveCount(0)

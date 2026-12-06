@@ -455,11 +455,6 @@ protected-main publication. Ordinary branch and PR validation needs no readiness
 
 Local production uses the same entry point with `--profile production-local --channel stable`; its name and existing data directories remain separate from both CI channels. Local `dist:mac`, `dist:win`, and `package:dir:local` select this profile. Smoke commands require the exact generated manifest.
 
-On macOS, add `--relay-credentials` to smoke for synthetic save, replacement, reveal and removal
-through the packaged DesktopBridge. Three cold launches verify retained and removed credentials.
-The owner creates a private Keychain; the bundled guard prevents prompts. Unconfirmed cleanup
-retains recovery data. No model calls or host credentials are used.
-
 For an isolated Windows arm64 local package, use the native toolchain and a new output directory.
 Running through pnpm supplies its exact native executable entry to Windows command supervision:
 

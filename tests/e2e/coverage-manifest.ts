@@ -103,19 +103,6 @@ export const e2eBusinessExpansionTargets: ReadonlyArray<E2EMigrationTarget & { a
     title:
       'real defaults and Session overrides preserve frozen native settings, next-task routing and cold copies',
   },
-  ...(['claude', 'codex'] as const).map((requester) => ({
-    area: 'peer',
-    project: 'real' as const,
-    path: 'tests/e2e/real-peer-assistance.spec.ts',
-    title: `real ${requester} structured peer request stays inert until Ask and executes the other Agent once`,
-  })),
-  {
-    area: 'peer',
-    project: 'real',
-    path: 'tests/e2e/real-peer-assistance.spec.ts',
-    title:
-      'real Not now dismisses the proposal without a peer task and plain mention text cannot create one',
-  },
 ]
 
 /** Immutable expect sites, used to detect a dropped original assertion. */
@@ -466,6 +453,21 @@ function journey(
   return {
     originalPath,
     originalTitle: title,
+    ...(file === 'appearance.spec.ts' &&
+    title === 'previews and persists global Appearance settings across a real restart'
+      ? {
+          contractUpdates: [
+            {
+              originalLine: 110,
+              reason:
+                'Integrated floating terminal cards (commit fb68430) move --pact-material-chat onto .pact-workspace-chat-sheet inside #workspace-center[data-center-sheets="true"] while keeping #workspace-center itself transparent; verify the exact rendered chat/settings sheet translucent alpha (0.72) via workspace-center.',
+              replacementAssertions: [
+                "expect.poll(() => window.getByTestId('workspace-center').evaluate((element) => { const surface = element.getAttribute('data-center-sheets') === 'true' ? (element.querySelector('.pact-workspace-chat-sheet') ?? element) : element; return getComputedStyle(surface).backgroundColor; })).toMatch(/, 0\\.72\\)$/)",
+              ],
+            },
+          ],
+        }
+      : {}),
     ...(file === 'runtime-preparation.spec.ts' &&
     title === 'shows independent first-use readiness for both CLIs'
       ? {
@@ -473,9 +475,9 @@ function journey(
             {
               originalLine: 12,
               reason:
-                'Runtime preparation now evaluates 3 coding agents (Claude Code, Codex, Antigravity) with a minimum-2-ready threshold; retain the exact 2-ready first-use gate while Antigravity fixture defaults to Sign-in required.',
+                'Module 1 single-CLI onboarding lowers the minimum ready threshold from 2 to 1 while continuing to evaluate all 3 coding agents (Claude Code, Codex, Antigravity); retain the exact 2-of-3 ready count assertion.',
               replacementAssertions: [
-                "expect(window.getByText('2 of 3 ready · Minimum 2 required', { exact: true })).toBeVisible()",
+                "expect(window.getByText('2 of 3 ready · Minimum 1 required', { exact: true })).toBeVisible()",
               ],
             },
             {
@@ -499,21 +501,37 @@ function journey(
       : {}),
     ...(projectNameContracts.length
       ? {
-          contractUpdates: projectNameContracts.map(([originalLine, name, state]) => ({
-            originalLine,
-            reason:
-              'ProjectNavigation exposes the exact Project name through the Rename Project action. Preserve visibility or archive removal and additionally verify its complete displayed name; pagination, DOM, focus, restart and Undo obligations remain unchanged.',
-            replacementAssertions:
-              state === 'visible'
-                ? [
-                    `expect(window.getByRole('button', { name: 'Rename Project ${name}', exact: true })).toBeVisible()`,
-                    `expect(window.getByRole('button', { name: 'Rename Project ${name}', exact: true })).toHaveText('${name}')`,
-                  ]
-                : [
-                    `expect(window.getByRole('button', { name: 'Rename Project ${name}', exact: true })).toHaveCount(0)`,
-                    `expect(navigation.getByText('${name}', { exact: true })).toHaveCount(0)`,
-                  ],
-          })),
+          contractUpdates: [
+            ...projectNameContracts.map(([originalLine, name, state]) => ({
+              originalLine,
+              reason:
+                'ProjectNavigation exposes the exact Project name through the Rename Project action. Preserve visibility or archive removal and additionally verify its complete displayed name; pagination, DOM, focus, restart and Undo obligations remain unchanged.',
+              replacementAssertions:
+                state === 'visible'
+                  ? [
+                      `expect(window.getByRole('button', { name: 'Rename Project ${name}', exact: true })).toBeVisible()`,
+                      `expect(window.getByRole('button', { name: 'Rename Project ${name}', exact: true })).toHaveText('${name}')`,
+                    ]
+                  : [
+                      `expect(window.getByRole('button', { name: 'Rename Project ${name}', exact: true })).toHaveCount(0)`,
+                      `expect(navigation.getByText('${name}', { exact: true })).toHaveCount(0)`,
+                    ],
+            })),
+            ...(file === 'session-catalog-performance.spec.ts' &&
+            title ===
+              'loads five Sessions at a time and preserves activity and unread state after restart'
+              ? [
+                  {
+                    originalLine: 176,
+                    reason:
+                      'maxDiscussionRounds was retired under the Lead + Custom Roles model (migration 0116). Preserve the exact persisted Session settings mutation and cold-restart verification using settings.lead.speed.',
+                    replacementAssertions: [
+                      "expect(restored.sessions[0]?.settings.lead.speed).toBe('fast')",
+                    ],
+                  },
+                ]
+              : []),
+          ],
         }
       : {}),
     ...(file === 'default-session-settings.spec.ts' &&
@@ -521,19 +539,27 @@ function journey(
       ? {
           contractUpdates: [
             {
+              originalLine: 14,
+              reason:
+                'Module 1 Default Session Settings onboarding step heading updated from Set your collaboration defaults to Set your default session.',
+              replacementAssertions: [
+                "expect(window.getByRole('heading', { name: 'Set your default session' })).toBeVisible()",
+              ],
+            },
+            {
               originalLine: 31,
               reason:
-                'Updated UI terminology from Primary LLM to Primary agent while keeping Codex selected as primary.',
+                'Module 1 replaces the Lead Agent radio buttons with a Lead Agent CLI combobox supporting all 3 CLIs while preserving Codex Lead selection across cold restart.',
               replacementAssertions: [
-                "expect(window.getByRole('radio', { name: 'Codex Primary agent' })).toBeChecked()",
+                "expect(window.getByRole('combobox', { name: 'Lead Agent CLI' })).toHaveValue('codex')",
               ],
             },
             {
               originalLine: 32,
               reason:
-                'The accepted collaboration-limit terminology labels the same maxDiscussionRounds field Plan reviews. Preserve the exact saved value 4 after cold restart, Codex primary, repair attempts 3, unchanged-default save disabling and cursor obligations.',
+                'Module 1 retires fixed numeric Plan reviews / Repair attempts spinbuttons in favor of Lead + Chief Advisor role defaults. Preserve verifying the persisted Chief Advisor role alongside unchanged-default save disabling and cursor obligations.',
               replacementAssertions: [
-                "expect(window.getByRole('spinbutton', { name: 'Plan reviews' })).toHaveValue('4')",
+                "expect(window.getByRole('list', { name: 'Configured roles' })).toContainText('Chief Advisor')",
               ],
             },
           ],
@@ -665,6 +691,15 @@ function journey(
             ).toEqual({ codex: true, claude: true, unique: true })`,
               ],
             },
+            {
+              originalLine: 125,
+              reason:
+                'Module 1 retires @all dual-agent broadcast and raw @agent mentions. sendAll now asserts @all is rejected with draft preserved, then explicitly routes to Lead and @advisor while retaining literal mention token verification before Send.',
+              replacementAssertions: [
+                `expect(window.getByText(/@all has been retired\\./u)).toBeVisible()`,
+                `expect.poll(() => composer.textContent()).toBe('@advisor ')`,
+              ],
+            },
           ],
         }
       : {}),
@@ -691,9 +726,9 @@ function journey(
             {
               originalLine: 209,
               reason:
-                'ContextReceipt uses clearer human phrasing ("Shared N earlier messages from ...") instead of internal "Context supplied · ... involving ...". Preserve verifying that all 4 intervening messages involving Claude Code were shared.',
+                'Module 1 Role-first ContextReceipt uses neutral vendor-free phrasing ("Included N earlier messages"). Preserve verifying that all 4 intervening messages were included.',
               replacementAssertions: [
-                `expect(window.getByText('Shared 4 earlier messages from Claude Code')).toBeVisible()`,
+                `expect(window.getByText('Included 4 earlier messages')).toBeVisible()`,
               ],
             },
           ],
@@ -707,9 +742,46 @@ function journey(
             {
               originalLine: 346,
               reason:
-                'SessionFork action button renamed from Continue native fork to Finish fork setup for clarity while keeping both sides awaiting setup.',
+                'Module 1 Lead-only Fork forks only the Lead agent (read-only @advisor is ephemeral_cold with no persistent thread to fork). Preserve verifying Finish fork setup recovery action on the Lead side and full locked-Composer/error-state invariants.',
               replacementAssertions: [
-                `expect(page.getByRole('button', { name: 'Finish fork setup', exact: true })).toHaveCount(2)`,
+                `expect(page.getByRole('button', { name: 'Finish fork setup', exact: true })).toHaveCount(1)`,
+              ],
+            },
+          ],
+        }
+      : {}),
+    ...(file === 'session-fork.spec.ts' &&
+    title ===
+      'full Fork UI initializes both providers without a model turn and resolves custom-fixture-one[1m]'
+      ? {
+          contractUpdates: [
+            {
+              originalLine: 398,
+              reason:
+                'Module 1 Lead-only Fork forks only the Lead agent (Claude in seedNativeSource) without forking ephemeral_cold @advisor (Codex), so Codex performs 0 thread/fork calls while Claude Lead forks with 0 model turns.',
+              replacementAssertions: [
+                `expect((await fixture.readCodexFacts()).methods.filter((method) => method === 'thread/fork')).toHaveLength(0)`,
+              ],
+            },
+            {
+              originalLine: 428,
+              reason:
+                'Continuing the forked branch sends directly to the forked Lead agent (Claude), so the Lead fixture reply appears only in the forked session.',
+              replacementAssertions: [
+                `expect(page.getByText('Claude fixture response.', { exact: true })).toBeVisible()`,
+              ],
+            },
+            {
+              originalLine: 429,
+              reason: 'Continuing the forked branch runs 1 turn on the forked Lead agent (Claude).',
+              replacementAssertions: [`expect((await fixture.readClaudeFacts()).count).toBe(1)`],
+            },
+            {
+              originalLine: 431,
+              reason:
+                'Switching back to the source session confirms the forked branch Lead reply does not leak into the source session.',
+              replacementAssertions: [
+                `expect(page.getByText('Claude fixture response.', { exact: true })).toHaveCount(0)`,
               ],
             },
           ],
@@ -721,11 +793,55 @@ function journey(
       ? {
           contractUpdates: [
             {
+              originalLine: 464,
+              reason:
+                'Module 1 Lead-only Fork forks only the Lead agent (Claude), so the recovery card displays Needs confirmation for Claude rather than a second Ready side.',
+              replacementAssertions: [`expect(recovery).toContainText('Needs confirmation')`],
+            },
+            {
               originalLine: 470,
               reason:
                 'SessionFork action buttons renamed from Check original candidate / Continue initialization to Check status / Complete setup while preserving candidate reuse and settings read count.',
               replacementAssertions: [
                 `expect(recovery.getByRole('button', { name: 'Complete setup', exact: true })).toBeEnabled()`,
+              ],
+            },
+            {
+              originalLine: 494,
+              reason:
+                'Module 1 Lead-only Fork does not fork ephemeral_cold @advisor (Codex), so Codex performs 0 thread/fork calls.',
+              replacementAssertions: [
+                `expect((await fixture.readCodexFacts()).methods.filter((method) => method === 'thread/fork')).toHaveLength(0)`,
+              ],
+            },
+          ],
+        }
+      : {}),
+    ...(file === 'native-input-return.spec.ts' && title.endsWith('new draft empty')
+      ? {
+          contractUpdates: [
+            {
+              originalLine: 124,
+              reason:
+                'Module 1 retires raw @agent mentions (@codex) and uses persistent writable custom roles (@worker backed by Codex) for explicit non-Lead persistent targeting. Preserve exact restored Composer content, route ({ type: "agent", agentId: "codex" }), Comments, and zero-dispatch obligations.',
+              replacementAssertions: [
+                `expect.poll(() => composer.textContent()).toBe('@worker Previous rejected request')`,
+              ],
+            },
+            {
+              originalLine: 163,
+              reason:
+                'Module 1 retires raw @codex mentions in favor of persistent writable custom role @worker (backed by Codex). Preserve exact cold-restart restoration of the frozen input in the Composer.',
+              replacementAssertions: [
+                `expect.poll(() => composer.textContent()).toBe('@worker Previous rejected request')`,
+              ],
+            },
+            {
+              originalLine: 188,
+              reason:
+                'Module 1 retires raw @codex mentions in favor of persistent writable custom role @worker (backed by Codex). Preserve exact hidden original user message content in SQLite.',
+              replacementAssertions: [
+                `expect(original?.content).toBe('@worker Previous rejected request')`,
               ],
             },
           ],

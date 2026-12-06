@@ -2,6 +2,7 @@ import { expect, type ElectronApplication, type Page } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import { conversationCutoffs, sessions } from '../../packages/persistence/src/schema/index.js'
 import { quitPact } from './native-quit.js'
@@ -42,16 +43,8 @@ async function seedParentSession(
     database.sessionRepository.create(
       { id: sessionId, projectId, title: sessionTitle, createdAt },
       {
-        primaryAgentId: 'codex',
-        secondaryAgentId: 'claude',
-        agents: {
-          claude: { model: null, effort: null },
-          codex: { model: null, effort: null },
-          agy: { model: null, effort: null },
-        },
-        maxDiscussionRounds: 6,
-        maxReviewCycles: 3,
-        maxRepairAttempts: 3,
+        lead: { agentId: 'codex', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('claude')],
       },
     )
     if (options.lockTitle) {
@@ -593,20 +586,19 @@ test(
       const recipients = activeStage.getByRole('listbox', { name: 'Message recipients' })
       await expect(recipients).toBeVisible()
       const optionTexts = await recipients.getByRole('option').allInnerTexts()
-      const claudeIndex = optionTexts.findIndex((text) => text.includes('@claude'))
-      const allIndex = optionTexts.findIndex((text) => text.includes('@all'))
+      const advisorIndex = optionTexts.findIndex((text) => text.includes('@advisor'))
       const mainIndex = optionTexts.findIndex((text) => text.includes('@Main'))
-      expect(claudeIndex).toBeGreaterThanOrEqual(0)
-      expect(allIndex).toBe(claudeIndex + 1)
-      expect(mainIndex).toBe(allIndex + 1)
+      expect(advisorIndex).toBeGreaterThanOrEqual(0)
+      expect(optionTexts.some((text) => text.includes('@all'))).toBe(false)
+      expect(mainIndex).toBe(advisorIndex + 1)
 
-      const claudeOption = recipients.getByRole('option', { name: /^Claude Code/u })
+      const advisorOption = recipients.getByRole('option', { name: /@advisor/u })
       const mainOption = recipients.getByRole('option', { name: /^Main chat/u })
-      const claudeBounds = await claudeOption.boundingBox()
+      const advisorBounds = await advisorOption.boundingBox()
       const mainBounds = await mainOption.boundingBox()
-      expect(claudeBounds).not.toBeNull()
+      expect(advisorBounds).not.toBeNull()
       expect(mainBounds).not.toBeNull()
-      expect(mainBounds!.y).toBeGreaterThan(claudeBounds!.y)
+      expect(mainBounds!.y).toBeGreaterThan(advisorBounds!.y)
 
       await mainOption.click()
       await expect(recipients).toBeHidden()

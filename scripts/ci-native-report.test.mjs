@@ -203,11 +203,8 @@ await test('native report recovery binds the same source and run instead of acce
 await test('execution evidence requires every fixed file, the verified pin and every executed assertion, with CI source identity when required', async () => {
   const { codexExecutionNativeCases, codexExecutionNativeFiles } =
     await import('./native-profiles.mjs')
-  // The exact four titles distribute across the three owned files as authored.
   const titlesByFile = {
-    'tests/native/codex-reexecution.test.ts': codexExecutionNativeCases.slice(0, 2),
-    'tests/native/codex-inline-provider.test.ts': codexExecutionNativeCases.slice(2, 3),
-    'tests/native/relay-historical-owner.test.ts': codexExecutionNativeCases.slice(3, 4),
+    'tests/native/codex-inline-provider.test.ts': codexExecutionNativeCases,
   }
   const raw = {
     success: true,
@@ -278,7 +275,10 @@ await test('execution evidence requires every fixed file, the verified pin and e
       changed.numTotalTests--
     }
     if (defect === 'renamed') cases[0].fullName = 'Unregistered execution substitute'
-    if (defect === 'duplicated') cases[0].fullName = cases[1].fullName
+    if (defect === 'duplicated') {
+      cases.push({ ...cases[0] })
+      changed.numTotalTests++
+    }
     assert.notEqual(nativeReport(changed, options).status, 'passed')
   }
 })

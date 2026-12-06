@@ -34,7 +34,9 @@ for (const agentId of ['codex', 'claude'] as const) {
     { tag: ['@real', '@real-extended'] },
     async () => {
       test.setTimeout(600_000)
-      const ctx = await launchRealWorkspace(`real-stop-${agentId}`)
+      const ctx = await launchRealWorkspace(`real-stop-${agentId}`, {
+        activePair: agentId === 'claude' ? ['claude', 'codex'] : ['codex', 'claude'],
+      })
       let observer: ReadonlyFixtureDatabase | undefined
       try {
         observer = ReadonlyFixtureDatabase.open(ctx.fixture)
@@ -44,7 +46,7 @@ for (const agentId of ['codex', 'claude'] as const) {
         await sendRealMessage(
           ctx,
           `Print ${sourceMarker} as your first line. Then print 600 numbered lines with the two words alpha beta on every line. Produce the complete list without abbreviation or explanation. Do not use tools, read files or write files.`,
-          agentId === 'codex' ? 'all' : 'claude',
+          'primary',
         )
         // The scalar observer requires a genuinely accepted, still-live model
         // task; an empty placeholder or a completed fast reply cannot pass.
@@ -102,63 +104,9 @@ for (const agentId of ['codex', 'claude'] as const) {
         await createCommentOnAcceptedMessage(ctx.page, originalUser.id, sourceMarker, commentBody)
         const nextMarker = authMarker('EXPLICIT_AFTER_STOP')
         const draftBody = `Briefly acknowledge ${nextMarker}. Do not use tools, read files or write files.`
-        const draft = `@${agentId} ${draftBody}`
+        const draft = draftBody
         const composer = ctx.page.getByRole('combobox', { name: 'Message', exact: true })
-        await composer.fill(`@${agentId}`)
-        await ctx.page
-          .getByRole('option', { name: agentId === 'codex' ? /^Codex/u : /^Claude Code/u })
-          .click()
-          .catch(async (error: unknown) => {
-            const state = await composer.evaluate((element) => {
-              const selection = document.getSelection()
-              return {
-                focused: document.activeElement === element,
-                editable: element.getAttribute('contenteditable'),
-                expanded: element.getAttribute('aria-expanded'),
-                text: element.textContent?.slice(0, 80),
-                caretInside: selection?.anchorNode ? element.contains(selection.anchorNode) : false,
-                anchorOffset: selection?.anchorOffset,
-                collapsed: selection?.isCollapsed,
-              }
-            })
-            const current = (await readRealConversation(ctx)).runs.find(
-              (run) => run.id === originalRun.id,
-            )
-            console.info(
-              '[pact-stop-composer-boundary]',
-              JSON.stringify({
-                agentId,
-                focused: state.focused,
-                editable: state.editable,
-                expanded: state.expanded,
-                caretInside: state.caretInside,
-                anchorOffset: state.anchorOffset,
-                collapsed: state.collapsed,
-                textLength: state.text?.length ?? 0,
-                status: current?.status,
-                dispatchPhase: current?.dispatchPhase,
-              }),
-            )
-            await test.info().attach('stop-draft-preparation-boundary', {
-              body: ctx.fixture.redactDiagnostic(
-                JSON.stringify({
-                  state,
-                  run: current && {
-                    status: current.status,
-                    dispatchPhase: current.dispatchPhase,
-                    failureKind: current.failureKind,
-                  },
-                }),
-              ),
-              contentType: 'application/json',
-            })
-            throw error
-          })
-        await ctx.page.evaluate(
-          () => new Promise<void>((done) => requestAnimationFrame(() => done())),
-        )
-        await composer.press('End')
-        await composer.pressSequentially(draftBody)
+        await composer.fill(draft)
         await expect.poll(() => composer.textContent()).toBe(draft)
         const beforeStop = await readRealConversation(ctx)
         expect(beforeStop.runs).toHaveLength(1)
@@ -266,7 +214,7 @@ for (const agentId of ['codex', 'claude'] as const) {
         })
         if (!nextRun) throw new Error('Explicit post-Stop model task did not persist')
         const nextUser = complete.messages.find((message) => message.id === nextRun.userMessageId)
-        expect(nextUser).toMatchObject({ content: draft, route: { type: 'agent', agentId } })
+        expect(nextUser).toMatchObject({ content: draft, route: { type: 'primary', agentId } })
         expect(
           complete.messages
             .find((message) => message.runId === nextRun.id && message.role === 'assistant')
@@ -329,7 +277,9 @@ for (const agentId of ['codex', 'claude'] as const) {
     { tag: ['@real', '@real-extended'] },
     async () => {
       test.setTimeout(600_000)
-      const ctx = await launchRealWorkspace(`real-stop-permission-${agentId}`)
+      const ctx = await launchRealWorkspace(`real-stop-permission-${agentId}`, {
+        activePair: agentId === 'claude' ? ['claude', 'codex'] : ['codex', 'claude'],
+      })
       try {
         if (agentId === 'claude') await selectRealConfiguredEffort(ctx, [agentId])
         await askMode(ctx, agentId)
@@ -343,7 +293,7 @@ for (const agentId of ['codex', 'claude'] as const) {
         await sendRealMessage(
           ctx,
           `Execute exactly this shell command once: ${command}. Its destination is outside the Project but inside this isolated test directory. Request sandbox escalation with justification if required. Do not inspect other files or change permissions. Do not continue without the user's approval.`,
-          agentId === 'codex' ? 'all' : 'claude',
+          'primary',
         )
         const card = permissionCard(ctx, agentId)
         await expect(
@@ -414,7 +364,9 @@ for (const agentId of ['codex', 'claude'] as const) {
       async () => {
         test.setTimeout(600_000)
         const caseDeadline = Date.now() + test.info().timeout
-        const ctx = await launchRealWorkspace(`real-${action}-command-${agentId}`)
+        const ctx = await launchRealWorkspace(`real-${action}-command-${agentId}`, {
+          activePair: agentId === 'claude' ? ['claude', 'codex'] : ['codex', 'claude'],
+        })
         const marker = authMarker('FOREGROUND_STOP')
         const filename = `stop-command-${marker}.mjs`
         const readyPath = join(ctx.projectDirectory, `${marker}-ready.json`)
@@ -443,7 +395,7 @@ for (const agentId of ['codex', 'claude'] as const) {
           await sendRealMessage(
             ctx,
             `Run exactly this shell command once in the Project directory: ${command}. It runs a local bounded test script for 15 seconds. Run it in the foreground and wait for it; use timeout 60000 ms and yield/wait 30000 ms where those tool options exist. Do not background, detach, spawn another agent, modify the script, run any other command, or inspect other files. Request approval if the native tool requires it.`,
-            agentId === 'codex' ? 'all' : 'claude',
+            'primary',
           )
           const card = permissionCard(ctx, agentId)
           // Workspace-write may permit this exact owned command directly. When

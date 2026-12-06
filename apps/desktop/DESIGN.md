@@ -1,6 +1,6 @@
 ---
 name: Pact Desktop
-description: A Warm Porcelain Atelier and midnight slate control room for governed dual-agent software work.
+description: A Warm Porcelain Atelier and midnight slate control room for governed Lead Agent and specialist-role software work.
 colors:
   canvas-light: '#ebf5ff'
   surface-light: '#fafdff'
@@ -120,7 +120,7 @@ components:
 
 **Creative North Star: "Warm Porcelain Atelier"**
 
-Pact pairs a calm porcelain ambient canvas with crisp inset floating sheets in daylight mode and a deep obsidian-slate companion in dark mode. The workspace stays quiet and editorial for long coding sessions: right-aligned Lavender **User** pills contrast with a frame-free 3-Agent Editorial Stream where **Claude Code** (terracotta crest), **Codex** (sage crest), and **Antigravity** (`agy`, glacier sky crest) carry unmistakable provenance within each Session's active two-Agent pair without heavy card clutter. Dense actions stay charcoal or pale inverse; Iris blue is rationed to focus, selection, and live state.
+Pact pairs a calm porcelain ambient canvas with crisp inset floating sheets in daylight mode and a deep obsidian-slate companion in dark mode. The workspace stays quiet and editorial for long coding sessions: right-aligned Lavender **User** pills contrast with a frame-free 3-Agent Editorial Stream where **Claude Code** (terracotta crest), **Codex** (sage crest), and **Antigravity** (`agy`, glacier sky crest) carry unmistakable provenance across each Session's Lead Agent and active custom roles without heavy card clutter. Dense actions stay charcoal or pale inverse; Iris blue is rationed to focus, selection, and live state.
 
 This is an Operate interface. Transcript, Diff, documents, permissions, and runtime activity must remain readable for hours. Translucency is optional material depth, not decoration: navigation may reveal more of the desktop environment, Chat reveals less, and code surfaces remain nearly opaque.
 
@@ -277,9 +277,9 @@ User message pills and genuinely self-contained Artifacts earn distinct containe
 
 ### Inputs / Fields
 
-Runtime Preparation presents three equal-hierarchy CLI cards (**Claude Code**, **Codex**, **Antigravity**) with readiness summary copy (`2 of 3 ready · Minimum 2 required`) unlocking **Continue** once any two CLIs are Ready. Default Session Settings and Session Creation (**Use App defaults** or **Customize this Session**) support all six `(Primary, Secondary)` permutations, pre-selecting the two Ready CLIs on first use when the third is unavailable and disabling an unready third option with its concise reason while loading model catalogs only for the active pair. Main-Session **Session settings** allow swapping `Primary <-> Secondary` anytime and allow replacing an active member with the third Agent at clean idle boundaries, disabling third-Agent replacement with a single inline explanation whenever active/recovering Runs, queued input, an unfinished collaboration task, or unsettled effects remain; leaving the active pair resets that Agent's `Full access` to `Ask`, while side chats keep settings, Permission, and Speed hidden.
+Runtime Preparation presents three equal-hierarchy CLI cards (**Claude Code**, **Codex**, **Antigravity**) with readiness summary copy (`1 of 3 ready · Minimum 1 required`) unlocking **Continue** once any single CLI is Ready. App **Default session settings**, Session Creation (**Use App defaults** or **Customize this Session**), and in-session **Session settings** share one symmetric two-section layout: **Lead Agent** (`Agent CLI`, `Model`, `Effort`) and **Custom roles**. Built-in **Chief Advisor** (`@advisor`) lives inside **Custom roles** with a **Default** tag: it is editable (`displayName`, `specialty`, `CLI`, `Model`, `Effort`, `instructions`) while staying strictly **Read-only** and non-deletable. Custom roles support the same or different CLIs (loading model catalogs on demand for any configured or edited CLI), single-line `Specialty` (`<= 120` chars), `Read-only` or `Can edit files` access, optional `Suggested file scope`, and Markdown `Instructions`. New sessions, Forks, and Side chats inherit an atomic snapshot of the current roles; editing a session's Lead Agent or custom roles affects only that session (and resets active session edit auto-approval for an edited role), while Side chats remain read-only and hide Permission, Speed, and Project controls.
 
-Agent settings align Model and Effort, stacking in compact panels. Speed belongs in Composer: each active Agent in the Session's two-Agent pair groups independent Permission and Speed buttons with a divider and the Project folder/branch surface treatment. Speed always shows its label and Native, Standard or Fast value (Antigravity remains `Native` with an explanatory tooltip while native speed overrides and readback are unsupported). All dropdown arrows stay neutral; Full access warning color applies only to its icon and label. Speed opens its own upward popover with checked choices, descriptions and a Next run / This Session footer. Selection saves immediately; keyboard navigation, Escape and visibility/focus recovery follow existing Composer menus. Requested speed and native fallback remain distinct. Run headers show Native speed when a requested override was not applied and no effective speed was reported. Put the explanation behind a neutral info icon with a hover and keyboard-focus tooltip; keep long diagnostic prose out of the header. App defaults, Session settings and creation customization contain no Speed field.
+Lead Agent write permissions and Speed live in one compact single-Lead control group in the Composer footer alongside the Project folder/branch selector (Antigravity remains `Native` for Speed while native overrides are unsupported). All dropdown arrows stay neutral; Full access warning color applies only to its icon and label. Speed opens its own upward popover with checked choices, descriptions and a Next run / This Session footer. Selection saves immediately; keyboard navigation, Escape and visibility/focus recovery follow existing Composer menus. Requested speed and native fallback remain distinct. App defaults, Session settings and creation customization contain no Speed field, no separate `/plan` model override, and no round-limit inputs.
 
 Permission controls keep their existing layout and labels. Their tooltip and existing menu footer distinguish the next-task selection from the active Run's frozen choice and any project read-only duty. Full access does not display tool-approval cards; native-policy refusals do not become approvals, and questions/forms and plan implementation decisions retain their own interaction.
 
@@ -297,9 +297,9 @@ Session group headers mix the chosen color into the raised surface and show the 
 
 The transcript renders a frame-free 3-Agent Editorial Stream directly on the porcelain Chat sheet. Right-aligned **User** messages sit on soft Lavender pills (`--pact-speaker-user`). Left-aligned **Claude Code**, **Codex**, and **Antigravity** (`agy`) turns flow without outer card boxes, anchored by compact provenance crests and subtle vertical guide lines (**Claude Code** terracotta crest, **Codex** sage crest, **Antigravity** glacier sky crest). Speaker labels remain visible, and ordinary messages avoid avatars that could be mistaken for account UI. Flow steps and runtime states may appear inline inside the responsible Agent turn; global workflow timelines and `Plan approved` banners are not persistent Chat chrome. Main-chat user messages synced from a side chat carry a clickable **From side chat** badge (`+8px → 0`, 180 ms `--ease-silk-out`) that opens that side chat in `ContextInspector`; ordinary text selections on main-chat User/Agent messages expose **Ask in side chat** beside **Add comment** (`@starting-style` 160–180 ms float-in / 100–120 ms float-out on `--ease-silk-out`).
 
-The unified **ComposerIsland** (`shrink-0`, `--pact-surface-raised`, `--pact-shadow-island`, `14px` radius) anchors at the base of the Chat sheet with dedicated bottom breathing clearance so the scrolling Editorial Stream never clips behind or collides with the input bar. Native Skills and the selected route (`@claude`, `@codex`, `@agy`, `@all`, or side-chat `@Main`) are atomic inline units; attached Comments are removable source chips above the input; native question answers stay in their live forms. Images show thumbnails, filename and state, with Add image below full-width text. Active-pair Agent permissions, Speed, Project folder and branch stay on one row below the input. Project context shrinks first; labels truncate as space decreases while icons and dropdown controls remain visible. Full values remain available through accessible names, tooltips and menus. Send becomes Stop during a response. Enter queues one message, Shift+Enter inserts a newline; a disabled queue retains Enter as newline. Unsubmitted drafts never auto-send.
+The unified **ComposerIsland** (`shrink-0`, `--pact-surface-raised`, `--pact-shadow-island`, `14px` radius) anchors at the base of the Chat sheet with dedicated bottom breathing clearance so the scrolling Editorial Stream never clips behind or collides with the input bar. Native Skills and the selected route (`@<role_slug>` such as `@advisor`, or side-chat `@Main`) are atomic inline units; attached Comments are removable source chips above the input; native question answers stay in their live forms. Images show thumbnails, filename and state, with Add image below full-width text. Lead Agent permissions, Speed, Project folder and branch stay on one row below the input. Project context shrinks first; labels truncate as space decreases while icons and dropdown controls remain visible. Full values remain available through accessible names, tooltips and menus. Send becomes Stop during a response. Enter queues one message, Shift+Enter inserts a newline; a disabled queue retains Enter as newline. Unsubmitted drafts never auto-send.
 
-Completed Pact command tokens use the same book icon and inline badge treatment as native Skills, labeled `pact:plan`, `pact:review`, `pact:build`, and main-chat `pact:btw`. Their original slash text remains authoritative for editing, copying and sending. Main-Session `@` autocomplete offers the Session's active two-Agent pair and `All` (supporting `/btw @agy /skill` handoffs without `@gemini` aliases); `/` Skills groups Pact commands separately from native catalogs of the active two-Agent pair. In side chats, all Pact slash commands and **Fork** are disabled, and the locked Composer footer hides the Session settings gear, Permission, Speed, and Project controls. Side-chat `@` autocomplete places `@Main` below the side chat's active member mentions and `@all`, morphing Send (150 ms) to `CornerUpLeft` (**Send to main**) and displaying a compact **Sent to main chat · View** bar (160 ms entrance) upon sync-back. Seeding a `/btw` draft into a new side-chat Composer plays a 220 ms Iris border/surface arrive settle (`.pact-composer-handoff-arrive`) with cursor at end and zero auto-send. Skill and Agent recipient pickers sit 8px above the entire Composer and escape input-panel clipping. The Skill picker keeps command targets fixed as native catalogs load; both pickers fit their scrollable height to the available viewport. Escape and outside clicks dismiss the active picker until its query changes; incidental cursor events must not reopen it. Ordinary draft and validation resizing must preserve the complete Composer focus outline.
+Completed Pact command tokens use the same book icon and inline badge treatment as native Skills, labeled `pact:plan`, `pact:review`, and main-chat `pact:btw` (while `/build` and `@all` are retired for new sends). Their original slash text remains authoritative for editing, copying and sending. Main-Session `@` autocomplete offers the Session's active custom roles (`@advisor` plus configured custom roles with specialty and Read-only/Edit indicators, supporting `/btw @<role_slug> /skill` handoffs without raw provider aliases); `/` Skills groups Pact commands separately from native catalogs of the Session's configured CLIs. In side chats, all Pact slash commands and **Fork** are disabled, and the locked Composer footer hides the Session settings gear, Permission, Speed, and Project controls. Side-chat `@` autocomplete places `@Main` below the side chat's active role mentions, morphing Send (150 ms) to `CornerUpLeft` (**Send to main**) and displaying a compact **Sent to main chat · View** bar (160 ms entrance) upon sync-back. Seeding a `/btw` draft into a new side-chat Composer plays a 220 ms Iris border/surface arrive settle (`.pact-composer-handoff-arrive`) with cursor at end and zero auto-send. Skill and role recipient pickers sit 8px above the entire Composer and escape input-panel clipping. The Skill picker keeps command targets fixed as native catalogs load; both pickers fit their scrollable height to the available viewport. Escape and outside clicks dismiss the active picker until its query changes; incidental cursor events must not reopen it. Ordinary draft and validation resizing must preserve the complete Composer focus outline.
 
 One compact raised message strip sits immediately above Composer, with a queue icon, recipient, readable preview and Steer, Remove and More actions. When the responding Agent differs from the queued recipient, an info icon beside disabled Steer explains both Agents on hover or keyboard focus. The menu contains Edit message and Disable queue; paused delivery offers Resume queue. State/reason and attachment counts wrap beneath the preview without displacing actions at narrow widths. A queued Pact command carrying a confirmed task replacement says it waits for the current response and will start instead of continuing the old task; it never claims the old task already ended. Unknown or active delivery locks destructive/duplicate actions and offers Check status for its original Run. After a confirmed Rebuild retires that Run, Remove becomes available with copy explaining that only the Pact queue is cleared and delivery remains unconfirmed; Edit, Steer and Resume remain locked. An empty disabled queue still exposes Enable queue. Use the existing Composer popover treatment, keyboard menu navigation, Escape/focus return and both themes. Edit removes the item and returns its full content to the normal Composer, overwriting its draft; no Save/Cancel edit mode is introduced. A return receipt needing recovery uses a quiet Restore returned message action outside the queue.
 
@@ -342,57 +342,9 @@ During authorized automatic collaboration, show the responsible Agent and concis
 
 Image preview is a native modal with previous/next, directional keys, bounded filmstrip, close/Escape and trigger focus return. It fits content without zoom/Fit/100% controls. Its 180ms slide/fade honors reduced motion. Recovery uses one compact card for affected Agents, with currently valid action and specific reason rather than stacked warnings or repeated safety paragraphs.
 
-### Relay scheduling
+### Role Delegation and Plan Review
 
-Relay Settings retains its heading and intelligent-orchestration subtitle naming Decisions API,
-independent enable and indicator preferences, Decisions API configuration, an encrypted
-API-key field with Save/Replace/Remove and explicit status check, the usage notice and read-only
-Scheduling activity. Saved keys appear as masked dots in the field. An inline Eye/EyeOff button
-reveals or hides the saved key on explicit request; typing starts a replacement draft. Revealing
-alone does not enable Replace. Leaving Settings or hiding the key clears the revealed value.
-The settings surface stays opaque in translucent windows. Activity shows the scheduled action and its
-outcome first, then time and Project/Session, plus only unresolved-work warnings; records carry no
-filter, details, navigation, copy, export, retry or clearing actions.
-
-Place the compact rectangular `Scheduling in background` indicator immediately above the current
-Composer's upper-left edge. Show it only for that Session's real evaluation/check activity while
-Relay and its indicator preference are on. Idle, other-Session activity, catalog probes, cleanup and
-waiting for user input do not imply active scheduling. Reserve the settings button's space; Hover
-and keyboard focus reveal it smoothly without moving the Composer or taking focus. Its accessible
-name is `Open decision & scheduling settings`.
-
-The indicator and Relay decision card share one soft highlight slowly travelling around the edge,
-using theme-derived lavender, peach and mint. Keep their interiors and text stable in both themes.
-Reduced motion uses a static colored edge; hidden/unmounted content stops its animation. This
-bounded edge treatment is the exception to the general product-gradient rule. Native approvals
-retain their existing styles and transcript position.
-
-All admitted Relay decisions replace the Composer through the shared InputReplacement, which keeps
-the mounted ordinary draft. Use a clear `Relay decision` heading, a short concrete action or
-scheduling question and at most one necessary impact line, then one action-specific primary
-confirmation beside a bordered secondary `Cancel`. Only a genuine
-host-required scheduling field permits choices or text; ordinary business questions stay in the
-Agent's form. Do not display protocol IDs, grants or hashes. Optional suggestions (extra
-authorization or role reassignment) use the same replacement card with direct Skip/confirm actions.
-Skip answers the decision, restores the default workflow and preserves genuine pauses, including a
-genuine limit pause; the preserved draft returns to the Composer. While a card is unresolved the
-ordinary input stays inert and the card keeps its existing error/receipt-check state.
-Native permission/question/OAuth interactions come first, existing collaboration/recovery next, then
-a freshly host-validated Relay request. Preserve ordinary drafts and attachments, unsubmitted answers,
-queue semantics and focus. Showing a card, hiding it or answering another interaction grants no Relay
-permission. Pending/uncertain confirmation uses its own receipt state and cannot become another Send.
-Turning off the indicator does not hide a necessary decision. Latest Relay visual acceptance remains
-pending; static CSS/build checks do not establish the visible effect.
-
-At a Plan-review limit, a selected one-review recommendation uses the shared InputReplacement Relay decision card. Show the reviewer and exact Plan version, with **Skip** and **Add review**. Keep error, receipt-check and submission states. Skipping retains the limit pause. Confirmation grants one task-bound read-only review, not a Session setting or implementation permission.
-
-A scoped Repair request names one repair and its fixed reviewer; its confirmation says `Allow
-repair`, and Full access is stated when those are the current execution permissions. Never describe
-that writing authorization as a read-only turn. A Rebuild request says `Rebuild context`, retains
-warnings about old work continuing or earlier uncertain creation, and replaces only its matching
-recovery row. Cancel preserves the underlying recovery facts. Activity distinguishes a rebuilt native
-context from a completed business task, and displays historical model identity only for actual
-inference. Suggestions, acceptance and real execution results remain separate readable facts.
+Settings navigation contains three clean entries (**Default session**, **Appearance**, **About & updates**). When Lead requests a specialist role via `delegate_role`, Pact uses one unified compact 1-line Proposal Bar above the Composer across all approval and limit states (read-only 4–10 ask, Git write ask, non-Git allow-once without Undo, 6-edit limit, and 10-consultation limit). Session-wide grants (**Read-only auto-approved**, **@role edits allowed**, **No limit in session**) appear as compact revocable pills in the Session header and are never inherited by Fork or Side Chat. Specialist outputs render as collapsible Expert Rows reusing the borderless `WorkspaceChangesCard` (`Undo` only); message hover actions expose `Copy` and `Fork` only. The Plan Inspector enforces a 3-state review gate (Changes requested, 3-round pause with **Continue review**, or Approved unlocking **Implement plan**) plus one-click **Switch reviewer to @advisor** if a custom read-only plan reviewer is retired or upgraded to write.
 
 ### Session reminders
 
@@ -434,31 +386,9 @@ Send keeps its **Send message** title; there is no separate question control bes
 question at a settled checkpoint uses the same ordinary Send; only a proven read-only reply
 restores the frozen checkpoint without changing the task.
 
-A valid `/plan`, `/build` or `/review` command carrying an explicit `@Agent` shows a quiet
-caption naming who plans, implements and reviews code before Send.
+A valid `/plan` or `/review` command carrying an explicit read-only `@<role_slug>` shows a quiet caption naming the Lead Agent and active reviewer before Send.
 
-Keep the current author's Repair action. Offer **Choose repairer** with the other active Agent's name
-when they can repair the current findings. Both this choice and an eligible request from the
-reviewer's reply use **Switch repair agent** in the existing InputReplacement. Keep the neutral border and raised surface with a static edge.
-Name who repairs and who reviews for the rest of the task in one sentence. Use **Repair with Codex**, **Repair with Claude Code**, or **Repair with Antigravity**, and **Keep current roles**. State Full access when applicable.
-Keep cancellation, focus, error and receipt behavior. The confirmation also appears with Relay off.
-
-A future code-role change uses the same card and **Use suggested roles** action. Name the
-proposed implementation and review recipients in one line, and state that implementation still
-needs approval. Cancellation retains the existing pause semantics and button.
-Activity records the saved arrangement separately from any later implementation result. Layout,
-input replacement, focus, motion and indicator treatment remain unchanged.
-
-An accepted Phase 1 Plan also offers **Swap implementer** beside a quiet line naming who implements
-and who reviews code. Its confirmation reuses the task-replacement application dialog under the
-title `Swap implementer?`: list both old-to-new code responsibilities, then state that
-implementation still needs approval. **Keep current roles** takes initial focus; **Swap implementer**
-confirms with `Swapping…` busy text; the close control is `Cancel role change`; Escape or cancel
-returns focus to the Swap action. It saves only the next role version with a settled audit receipt:
-no Run, scope, counter or pause change, and no implementation authorization. The control stays
-available with Relay off and can supersede an unused Relay suggestion card. Sending `/review` over an
-unfinished Open Mode `/plan` or `/build` task shows a quiet in-task review hint rather than a task
-replacement confirmation.
+Implementation and follow-up repairs stay owned by the Session's Lead Agent (which may delegate specialist sub-tasks through the unified Proposal Bar). Sending `/review` over an unfinished Open Mode `/plan` task shows a quiet in-task review hint rather than a task replacement confirmation; historical `/build` tasks stay readable without starting new `/build` runs.
 
 **Revise plan** and **Keep current plan** reuse the task-replacement application dialog: raised
 surface, static edge, a title question, Cancel left and the confirming action right, default focus
@@ -580,7 +510,7 @@ exit.
 - **Don't** use whole-window opacity to implement translucency.
 - **Don't** draw Project-to-Session connector lines or show branch/Changes/path/count metadata by default.
 - **Don't** add a persistent `Sessions` label under an already expanded Project.
-- **Don't** use gradients outside Relay's specified edge treatment, 3D illustration, giant typography, or 32px marketing-card radii in product UI.
+- **Don't** use decorative gradients, 3D illustration, giant typography, or 32px marketing-card radii in product UI.
 - **Don't** let wallpaper reduce Diff, terminal, permission, or body-text contrast.
 - **Don't** treat Agent color as the only provenance cue.
 - **Don't** draw one-off inline SVG icons when Lucide provides the control or state symbol.

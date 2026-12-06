@@ -2,6 +2,7 @@ import { expect } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import {
   agentRunActivities,
@@ -36,16 +37,8 @@ test('renders Pact command badges from saved user messages', { tag: '@ui' }, asy
       database.sessionRepository.create(
         { id: sessionId, projectId, title: 'Pact message badges', createdAt },
         {
-          primaryAgentId: 'codex',
-          secondaryAgentId: 'claude',
-          agents: {
-            claude: { model: null, effort: null },
-            codex: { model: null, effort: null },
-            agy: { model: null, effort: null },
-          },
-          maxDiscussionRounds: 6,
-          maxReviewCycles: 3,
-          maxRepairAttempts: 3,
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('claude')],
         },
       )
       database.drizzle
@@ -118,16 +111,8 @@ test(
         database.sessionRepository.create(
           { id: sessionId, projectId, title: 'Message actions preview', createdAt },
           {
-            primaryAgentId: 'codex',
-            secondaryAgentId: 'claude',
-            agents: {
-              claude: { model: null, effort: null },
-              codex: { model: null, effort: null },
-              agy: { model: null, effort: null },
-            },
-            maxDiscussionRounds: 6,
-            maxReviewCycles: 3,
-            maxRepairAttempts: 3,
+            lead: { agentId: 'codex', model: null, effort: null },
+            roles: [defaultBuiltInAdvisorRole('claude')],
           },
         )
         database.drizzle
@@ -241,7 +226,7 @@ test(
         throw new Error('Assistant message geometry is unavailable.')
       }
       expect(Math.abs(assistantActionsBox.x - assistantBubbleBox.x)).toBeLessThan(1)
-      await assistant.getByRole('button', { name: 'Copy Codex message' }).click()
+      await assistant.getByRole('button', { name: 'Copy Lead message' }).click()
       await expect
         .poll(async () => window.evaluate(() => Reflect.get(globalThis, 'copiedMessageText')))
         .toBe(assistantContent)

@@ -265,7 +265,7 @@ function evaluate(node, bindings) {
   throw new Error(`Unsupported immutable baseline title expression: ${node.type}`)
 }
 
-export function sourceEvidence(path, text, { baseline = false } = {}) {
+export function sourceEvidence(path, text, { baseline = false, skipTitles = false } = {}) {
   boundedText(text, maxSourceBytes)
   const ast = parse(text, { sourceType: 'module', plugins: ['typescript'] })
   const assertions = []
@@ -349,7 +349,7 @@ export function sourceEvidence(path, text, { baseline = false } = {}) {
           signature: JSON.stringify([canonical(owner?.arguments[0] ?? null), canonical(node)]),
         })
       }
-      if (callee.type === 'Identifier' && callee.name === 'test') {
+      if (!skipTitles && callee.type === 'Identifier' && callee.name === 'test') {
         let environments = [{}]
         for (const loop of ancestors.filter((parent) => parent.type === 'ForOfStatement')) {
           const binding = loop.left.declarations?.[0]?.id?.name
@@ -407,6 +407,7 @@ export function compareAssertions(path, baseline, current, updates = []) {
           assertion.ownerSource
             ? `test(${assertion.ownerSource}, async () => { ${expression} })`
             : `async function ${assertion.ownerHelper}() { ${expression} }`,
+          { skipTitles: true },
         )
         if (parsed.assertions.length !== 1)
           throw new Error('Each replacement must contain exactly one assertion')

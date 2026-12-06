@@ -17,6 +17,7 @@ import {
   addRealSession,
   authMarker,
   closeRealWorkspace,
+  ensureRealWritableRole,
   launchRealWorkspace,
   readRealConversation,
   selectRealSession,
@@ -48,12 +49,12 @@ test.describe('real evidence', { tag: ['@real', '@real-extended'] }, () => {
     test.setTimeout(caseDeadlineMs)
     const ctx = await launchRealWorkspace('real-failed-peer')
     try {
+      await ensureRealWritableRole(ctx, 'claude', 'worker', 'Worker')
       const marker = authMarker('REAL_PEER_SOURCE')
-      await sendRealMessage(
-        ctx,
-        `Acknowledge ${marker}, then write 160 numbered short lines about typed boundaries without abbreviating the list. Do not use tools, read files or write files.`,
-        'all',
-      )
+      const numberedPrompt = `Acknowledge ${marker}, then write 160 numbered short lines about typed boundaries without abbreviating the list. Do not use tools, read files or write files.`
+      await sendRealMessage(ctx, numberedPrompt, 'primary')
+      await waitForRealCompletion(ctx, 1)
+      await sendRealMessage(ctx, numberedPrompt, 'claude')
       const started = await waitForNativeText(ctx, 'claude').catch(async (error) => {
         const current = await readRealConversation(ctx)
         throw new Error(
@@ -178,7 +179,8 @@ test.describe('real evidence', { tag: ['@real', '@real-extended'] }, () => {
       const newClaude = rebuilt.nativeContexts.find((binding) => binding.agentId === 'claude')
       expect(newClaude?.continuationState).toBe('ready')
       expect(newClaude?.nativeSessionId).not.toBe(peer.nativeSessionId)
-      if (!newClaude) throw new Error('Confirmed real Claude rebuild identity is missing')
+      if (!newClaude?.nativeSessionId)
+        throw new Error('Confirmed real Claude rebuild identity is missing')
       const beforeNewTask = await findNativeRecord(ctx, 'claude', newClaude.nativeSessionId)
       expect((await findNativeRecord(ctx, 'codex', primary.nativeSessionId)).codexModelStarts).toBe(
         1,
@@ -202,7 +204,7 @@ test.describe('real evidence', { tag: ['@real', '@real-extended'] }, () => {
         nativeSessionId: newClaude.nativeSessionId,
       })
       expect(answerFor(completed, actualNew?.id)).toContain(newMarker)
-      expect(completed.messages.filter((message) => message.role === 'user')).toHaveLength(2)
+      expect(completed.messages.filter((message) => message.role === 'user')).toHaveLength(3)
       expect((await findNativeRecord(ctx, 'codex', primary.nativeSessionId)).codexModelStarts).toBe(
         1,
       )
@@ -364,6 +366,7 @@ test.describe('real evidence', { tag: ['@real', '@real-extended'] }, () => {
     test.setTimeout(caseDeadlineMs)
     const ctx = await launchRealWorkspace('real-missing-fork-peer')
     try {
+      await ensureRealWritableRole(ctx, 'claude', 'worker', 'Worker')
       const marker = authMarker('CLAUDE_ONLY_FORK_SOURCE')
       await sendRealMessage(
         ctx,
@@ -383,9 +386,7 @@ test.describe('real evidence', { tag: ['@real', '@real-extended'] }, () => {
       ).toHaveCount(0)
       const answer = ctx.page.locator(`[data-pact-message-id="${reply.id}"]`)
       await answer.hover()
-      const copy = await answer
-        .getByRole('button', { name: 'Copy Claude Code message' })
-        .boundingBox()
+      const copy = await answer.getByRole('button', { name: 'Copy Worker message' }).boundingBox()
       const fork = await answer
         .getByRole('button', { name: 'Fork conversation from this reply' })
         .boundingBox()

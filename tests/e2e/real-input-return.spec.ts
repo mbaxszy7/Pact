@@ -10,6 +10,7 @@ import { PactDatabase } from '../../packages/persistence/src/index.js'
 import { quitPact } from './native-quit.js'
 import {
   closeRealWorkspace,
+  ensureRealWritableRole,
   launchRealWorkspace,
   readRealConversation,
   restartRealWorkspace,
@@ -39,11 +40,12 @@ test.describe('real business input return', { tag: '@real' }, () => {
         let primaryFailure: { error: unknown; stage: string } | undefined
         try {
           if (keepNewDraft) await ctx.fixture.controlTransportFault('release')
+          await ensureRealWritableRole(ctx, 'codex', 'worker', 'Worker')
           const sourceMarker = `SOURCE_${randomUUID()}`
           await sendRealMessage(
             ctx,
             `Reply with the exact marker ${sourceMarker} and no other text. Do not use tools, read files or write files.`,
-            'codex',
+            { roleSlug: 'worker' },
           )
           const source = await waitForRealCompletion(ctx, 1)
           const sourceRun = source.runs[0]
@@ -101,12 +103,10 @@ test.describe('real business input return', { tag: '@real' }, () => {
             const changed = await bridge.saveSessionSettings({
               sessionId,
               settings: {
-                primaryAgentId: 'claude',
-                secondaryAgentId: 'codex',
-                agents: current.value.session.settings.agents,
-                maxDiscussionRounds: current.value.session.settings.maxDiscussionRounds,
-                maxReviewCycles: current.value.session.settings.maxReviewCycles,
-                maxRepairAttempts: current.value.session.settings.maxRepairAttempts,
+                lead: { ...current.value.session.settings.lead, agentId: 'claude' },
+                roles: current.value.session.settings.roles
+                  .filter((role) => !role.retiredAt)
+                  .map(({ retiredAt: _retiredAt, ...role }) => role),
               },
             })
             if (!changed.ok) throw new Error(changed.error.message)
@@ -117,8 +117,8 @@ test.describe('real business input return', { tag: '@real' }, () => {
               after: updated.value.session.settings,
             }
           }, ctx.sessionId)
-          expect(settings.after.primaryAgentId).toBe('claude')
-          expect(settings.after.agents).toEqual(settings.before.agents)
+          expect(settings.after.lead.agentId).toBe('claude')
+          expect(settings.after.roles).toEqual(settings.before.roles)
 
           // Close Pact before another actual app-server owns this same Native writer.
           await quitPact(ctx.app)
@@ -140,12 +140,12 @@ test.describe('real business input return', { tag: '@real' }, () => {
 
           const rejectedMarker = `RETURN_${randomUUID()}`
           const rejectedBody = `Reply with the exact marker ${rejectedMarker} and no other text. Do not use tools, read files or write files.`
-          const rejectedInput = `@codex ${rejectedBody}`
+          const rejectedInput = `@worker ${rejectedBody}`
           if (keepNewDraft) {
             await ctx.fixture.controlTransportFault('arm')
             resumeHeld = true
           }
-          await sendRealMessage(ctx, rejectedBody, 'codex')
+          await sendRealMessage(ctx, rejectedBody, { roleSlug: 'worker' })
           stage = 'occupied-writer-return'
           const composer = ctx.page.getByRole('combobox', { name: 'Message', exact: true })
           if (keepNewDraft) {

@@ -100,7 +100,9 @@ export function sourceReadFailureScript(input: string) {
             if (!names.has(name))
               names.set(
                 name,
-                /^mcp__pact_peer_[a-f0-9]{32}__read_collaboration_source$/u.test(name)
+                /^mcp__(?:pact_lead(?:_[a-f0-9]{8,16})?|pact_specialist_(?:review|source)(?:_[a-f0-9]{8,16})?|pact_peer_[a-f0-9]{16,32})__read_collaboration_source$/u.test(
+                  name,
+                )
                   ? 'sourceReader'
                   : `v${names.size + 1}`,
               )

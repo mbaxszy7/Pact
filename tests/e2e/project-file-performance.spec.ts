@@ -4,6 +4,7 @@ import { mkdir, symlink, writeFile } from 'node:fs/promises'
 import { join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import { quitPact } from './native-quit.js'
 import { test } from './runtime-fixture.js'
@@ -219,16 +220,8 @@ async function seedFiles(
   database.sessionRepository.create(
     { id: sessionId, projectId, title: sessionTitle, createdAt },
     {
-      primaryAgentId: 'codex',
-      secondaryAgentId: 'claude',
-      agents: {
-        claude: { model: null, effort: null },
-        codex: { model: null, effort: null },
-        agy: { model: null, effort: null },
-      },
-      maxDiscussionRounds: 6,
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: 'codex', model: null, effort: null },
+      roles: [defaultBuiltInAdvisorRole('claude')],
     },
   )
   const started = database.conversationRepository.beginRun({

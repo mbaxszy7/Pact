@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 
 import { markdownVisibleProjection } from '../../apps/desktop/src/shared/message-anchor-text.js'
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import {
   CONVERSATION_MARKDOWN_BYTES,
   CONVERSATION_PAGE_BYTES,
@@ -500,16 +501,8 @@ async function seedLongConversation(fixture: RuntimeFixture): Promise<{
   database.sessionRepository.create(
     { id: sessionId, projectId, title: sessionTitle, createdAt },
     {
-      primaryAgentId: 'codex',
-      secondaryAgentId: 'claude',
-      agents: {
-        claude: { model: null, effort: null },
-        codex: { model: 'gpt-5.6-sol', effort: 'high' },
-        agy: { model: null, effort: null },
-      },
-      maxDiscussionRounds: 6,
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: 'codex', model: 'gpt-5.6-sol', effort: 'high' },
+      roles: [defaultBuiltInAdvisorRole('claude')],
     },
   )
 

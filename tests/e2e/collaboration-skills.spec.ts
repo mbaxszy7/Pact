@@ -6,8 +6,10 @@ import { resolve, join } from 'node:path'
 import type { DesktopBridge } from '../../packages/contracts/src/index.js'
 
 import {
+  DEFAULT_COLLABORATION_LIMITS,
   advanceAutomaticCollaboration,
   collaborationTaskSchema,
+  defaultBuiltInAdvisorRole,
 } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import { quitPact } from './native-quit.js'
@@ -68,16 +70,8 @@ async function prepare(
     db.sessionRepository.create(
       { id: sessionId, projectId, title: 'Collaboration', createdAt },
       {
-        primaryAgentId: primary,
-        secondaryAgentId: primary === 'claude' ? 'codex' : 'claude',
-        agents: {
-          codex: { model: null, effort: null },
-          claude: { model: null, effort: null },
-          agy: { model: null, effort: null },
-        },
-        maxDiscussionRounds: 6,
-        maxReviewCycles: 3,
-        maxRepairAttempts: 3,
+        lead: { agentId: primary, model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole(primary === 'claude' ? 'codex' : 'claude')],
       },
     )
     await seed?.({ db, fixture, directory, sessionId })
@@ -111,7 +105,6 @@ test('@deterministic Restore saved plan uses its authenticated checkpoint and na
     sourceRunId = ''
   const f = await prepare('claude', undefined, async ({ db, fixture, directory, sessionId }) => {
     const repo = db.conversationRepository,
-      settings = db.sessionRepository.find(sessionId)!.settings,
       nativeSessionId = randomUUID(),
       userId = randomUUID()
     const initial = collaborationTaskSchema.parse({
@@ -207,10 +200,18 @@ test('@deterministic Restore saved plan uses its authenticated checkpoint and na
     sourceRunId = source.id
     finish(source.id, original)
     let task = repo.collaboration(sessionId)!
-    const review = begin(advanceAutomaticCollaboration(task, settings), randomUUID(), task.revision)
+    const review = begin(
+      advanceAutomaticCollaboration(task, DEFAULT_COLLABORATION_LIMITS),
+      randomUUID(),
+      task.revision,
+    )
     finish(review.id, undefined, true)
     task = repo.collaboration(sessionId)!
-    const target = begin(advanceAutomaticCollaboration(task, settings), randomUUID(), task.revision)
+    const target = begin(
+      advanceAutomaticCollaboration(task, DEFAULT_COLLABORATION_LIMITS),
+      randomUUID(),
+      task.revision,
+    )
     targetRunId = target.id
     finish(target.id)
     sourceMessageId = repo.findRun(target.id)!.responseMessageId!
@@ -306,7 +307,14 @@ test('@deterministic Restore saved plan uses its authenticated checkpoint and na
     await closeContextOverlay(f.page)
     const before = await current(f.page, f.sessionId)
     expect(before).toMatchObject({ runId: targetRunId, planVersion: 1, automation: 'paused' })
-    await f.page.getByRole('button', { name: 'Restore saved plan', exact: true }).click()
+    const dockBar = f.page.getByRole('region', { name: 'Workflow next step', exact: true })
+    await expect(
+      dockBar.getByRole('button', { name: 'Restore saved plan', exact: true }),
+    ).toBeEnabled()
+    await expect(
+      f.page.locator('[data-pact-collaboration-run-id] [aria-label="Pact Proposal"]'),
+    ).toHaveCount(0)
+    await dockBar.getByRole('button', { name: 'Restore saved plan', exact: true }).click()
     await expect.poll(async () => (await current(f.page, f.sessionId))?.planVersion).toBe(2)
     const after = await current(f.page, f.sessionId)
     expect(after).toMatchObject({
@@ -335,7 +343,7 @@ test('@deterministic Restore saved plan uses its authenticated checkpoint and na
       f.page.getByRole('button', { name: 'Restore saved plan', exact: true }),
     ).toHaveCount(0)
     await expect(
-      f.page.getByRole('button', { name: 'Review plan · Codex', exact: true }),
+      dockBar.getByRole('button', { name: 'Review plan · Chief Advisor', exact: true }),
     ).toBeVisible()
     expect(after?.sourceMessageId).toBe(sourceMessageId)
     expect(after?.review?.planReference?.sourceRunId).toBe(sourceRunId)
@@ -371,7 +379,10 @@ for (const primary of ['codex', 'claude'] as const)
     try {
       await f.send('@all /plan Conflicting plan recipient.')
       await expect(
-        f.page.getByText('Choose one Agent to start this Pact task.', { exact: true }),
+        f.page.getByText(
+          '@all has been retired. Send directly to the Lead Agent or mention a configured @role.',
+          { exact: true },
+        ),
       ).toBeVisible()
       await expect(f.page.getByRole('button', { name: 'Send message', exact: true })).toBeDisabled()
       await expect(f.page.getByRole('combobox', { name: 'Message', exact: true })).toContainText(
@@ -379,10 +390,14 @@ for (const primary of ['codex', 'claude'] as const)
       )
       expect(await f.counts()).toEqual({ codex: 0, claude: 0 })
       await f.send('/plan Build reliable cancellation')
-      const implementer = primary === 'codex' ? 'Claude Code' : 'Codex'
+      const dockBar = f.page.getByRole('region', { name: 'Workflow next step', exact: true })
       await expect(
-        f.page.getByRole('button', { name: `Implement plan · ${implementer}`, exact: true }),
+        dockBar.getByRole('button', { name: 'Implement plan', exact: true }),
       ).toBeEnabled()
+      await expect(
+        f.page.locator('[data-pact-collaboration-run-id] [aria-label="Pact Proposal"]'),
+      ).toHaveCount(0)
+      await expect(f.page.locator('[data-pact-workflow-handoff]')).toHaveCount(1)
       await expect(
         f.page.getByRole('button', { name: 'Pause collaboration', exact: true }),
       ).toHaveCount(0)
@@ -398,19 +413,14 @@ for (const primary of ['codex', 'claude'] as const)
       )
       await closeContextOverlay(f.page)
       await writeFile(join(f.directory, '.pact-data/dev/pact.sqlite'), 'App state changed')
-      const reviewerLabel = implementer === 'Claude Code' ? 'Codex' : 'Claude Code'
-      await f.page
-        .getByRole('button', { name: `Implement plan · ${implementer}`, exact: true })
-        .click()
+      await dockBar.getByRole('button', { name: 'Implement plan', exact: true }).click()
       await expect(
-        f.page.getByRole('button', { name: `Review code · ${reviewerLabel}`, exact: true }),
+        dockBar.getByRole('button', { name: 'Review code · Chief Advisor', exact: true }),
       ).toBeEnabled()
-      await f.page
-        .getByRole('button', { name: `Review code · ${reviewerLabel}`, exact: true })
+      await dockBar
+        .getByRole('button', { name: 'Review code · Chief Advisor', exact: true })
         .click()
-      await expect(
-        f.page.getByRole('button', { name: `Fix issues · ${implementer}`, exact: true }),
-      ).toBeEnabled()
+      await expect(dockBar.getByRole('button', { name: 'Fix issues', exact: true })).toBeEnabled()
       expect(await f.counts()).toEqual({ codex: 2, claude: 2 })
       const reviewed = await current(f.page, f.sessionId)
       expect(reviewed).toMatchObject({
@@ -419,12 +429,12 @@ for (const primary of ['codex', 'claude'] as const)
         repairAttempts: 0,
       })
       await writeFile(join(f.directory, 'later-change.txt'), 'A real source change')
-      await f.page.getByRole('button', { name: `Fix issues · ${implementer}`, exact: true }).click()
+      await dockBar.getByRole('button', { name: 'Fix issues', exact: true }).click()
       await expect(
-        f.page.getByRole('button', { name: `Review code · ${reviewerLabel}`, exact: true }),
+        dockBar.getByRole('button', { name: 'Review code · Chief Advisor', exact: true }),
       ).toBeEnabled()
-      await f.page
-        .getByRole('button', { name: `Review code · ${reviewerLabel}`, exact: true })
+      await dockBar
+        .getByRole('button', { name: 'Review code · Chief Advisor', exact: true })
         .click()
       await expect
         .poll(async () => (await current(f.page, f.sessionId))?.review?.verdict)
@@ -456,7 +466,7 @@ for (const primary of ['codex', 'claude'] as const)
 test('@deterministic structured question answers stay bound to the requesting actor and automatically continue review', async () => {
   const f = await prepare('claude', { width: 1000, height: 720 })
   try {
-    await f.send('@claude /plan unclear cancellation requirement')
+    await f.send('/plan unclear cancellation requirement')
     const card = f.page.getByRole('region', { name: 'Collaboration questions', exact: true })
     await expect(card).toContainText('Claude Code needs your input')
     await expect(
@@ -486,9 +496,7 @@ test('@deterministic structured question answers stay bound to the requesting ac
     await expect(
       f.page.getByRole('button', { name: 'Continue collaboration', exact: true }),
     ).toHaveCount(0)
-    await expect(
-      f.page.getByRole('button', { name: 'Implement plan · Codex', exact: true }),
-    ).toBeEnabled()
+    await expect(f.page.getByRole('button', { name: 'Implement plan', exact: true })).toBeEnabled()
     expect(await f.counts()).toEqual({ codex: 1, claude: 2 })
   } catch (error) {
     const codex = await f.fixture.readCodexFacts().catch(() => ({ fixtureError: undefined })),
@@ -507,32 +515,29 @@ test('@deterministic direct Review remains read-only until explicit repair and i
   const f = await prepare()
   try {
     await f.send('/review Inspect cancellation ownership')
-    await expect(
-      f.page.getByRole('button', { name: 'Fix issues · Claude Code', exact: true }),
-    ).toBeEnabled()
+    await expect(f.page.getByRole('button', { name: 'Fix issues', exact: true })).toBeEnabled()
     const task = await current(f.page, f.sessionId)
     expect(task).toMatchObject({
       owner: 'codex',
       reviewer: 'claude',
-      rolePolicy: 'split-stages-v1',
       stage: 'code_review',
       review: { verdict: 'changes_requested' },
       repairAttempts: 0,
     })
-    expect(await f.counts()).toEqual({ codex: 1, claude: 0 })
+    expect(await f.counts()).toEqual({ codex: 0, claude: 1 })
     await expect(
       f.page.getByText(
         'Keep cancellation with its owner. Release the pending request when its owner stops.',
         { exact: true },
       ),
     ).toBeVisible()
-    await f.page.getByRole('button', { name: 'Fix issues · Claude Code', exact: true }).click()
+    await f.page.getByRole('button', { name: 'Fix issues', exact: true }).click()
     await expect(
-      f.page.getByRole('button', { name: 'Review code · Codex', exact: true }),
+      f.page.getByRole('button', { name: 'Review code · Chief Advisor', exact: true }),
     ).toBeEnabled()
-    await f.page.getByRole('button', { name: 'Review code · Codex', exact: true }).click()
+    await f.page.getByRole('button', { name: 'Review code · Chief Advisor', exact: true }).click()
     await expect.poll(async () => (await current(f.page, f.sessionId))?.status).toBe('complete')
-    expect(await f.counts()).toEqual({ codex: 2, claude: 1 })
+    expect(await f.counts()).toEqual({ codex: 1, claude: 2 })
   } catch (error) {
     const codex = await f.fixture.readCodexFacts().catch(() => ({ fixtureError: undefined })),
       claude = await f.fixture.readClaudeFacts().catch(() => ({ fixtureError: undefined }))
@@ -551,9 +556,7 @@ test('@deterministic cold restart preserves the accepted native plan and pauses 
   let app = f.app
   try {
     await f.send('/plan Preserve native plan through restart')
-    await expect(
-      f.page.getByRole('button', { name: 'Implement plan · Claude Code', exact: true }),
-    ).toBeEnabled()
+    await expect(f.page.getByRole('button', { name: 'Implement plan', exact: true })).toBeEnabled()
     const before = await current(f.page, f.sessionId)
     await quitPact(app)
     app = await f.fixture.launch()
@@ -621,7 +624,7 @@ for (const primary of ['codex', 'claude'] as const) {
       ).toHaveCount(0)
       await expect(
         f.page.getByRole('button', {
-          name: `Implement plan · ${primary === 'codex' ? 'Claude Code' : 'Codex'}`,
+          name: 'Implement plan',
           exact: true,
         }),
       ).toBeEnabled()
@@ -655,7 +658,7 @@ for (const primary of ['codex', 'claude'] as const) {
       })
       await expect(
         f.page.getByRole('button', {
-          name: `Retry · ${primary === 'codex' ? 'Codex' : 'Claude Code'}`,
+          name: 'Retry',
           exact: true,
         }),
       ).toBeEnabled()
@@ -665,7 +668,7 @@ for (const primary of ['codex', 'claude'] as const) {
       )
       await f.page
         .getByRole('button', {
-          name: `Retry · ${primary === 'codex' ? 'Codex' : 'Claude Code'}`,
+          name: 'Retry',
           exact: true,
         })
         .click()
@@ -696,7 +699,7 @@ for (const width of [1440, 1000])
     try {
       await f.send('/plan Build reliable cancellation')
       await expect(
-        f.page.getByRole('button', { name: 'Implement plan · Claude Code', exact: true }),
+        f.page.getByRole('button', { name: 'Implement plan', exact: true }),
       ).toBeEnabled()
       await closeContextOverlay(f.page)
       const plan = f.page.getByRole('region', { name: 'Current plan', exact: true })

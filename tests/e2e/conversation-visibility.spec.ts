@@ -4,6 +4,7 @@ import { resolve } from 'node:path'
 
 import type { DesktopBridge } from '../../packages/contracts/src/index.js'
 
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import { IPC_CHANNELS } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import { quitPact } from './native-quit.js'
@@ -29,16 +30,8 @@ async function seed(fixture: RuntimeFixture, history = 1, largeDetail = false) {
     db.sessionRepository.create(
       { id: sessionId, projectId, title: 'Visible Session', createdAt },
       {
-        primaryAgentId: 'codex',
-        secondaryAgentId: 'claude',
-        agents: {
-          claude: { model: null, effort: null },
-          codex: { model: null, effort: null },
-          agy: { model: null, effort: null },
-        },
-        maxDiscussionRounds: 6,
-        maxReviewCycles: 3,
-        maxRepairAttempts: 3,
+        lead: { agentId: 'codex', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('claude')],
       },
     )
     db.sessionRepository.rename(sessionId, 'Visible Session')

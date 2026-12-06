@@ -10,6 +10,7 @@ import {
   launchRealWorkspace,
   readRealConversation,
   restartRealWorkspace,
+  selectRealAskPermission,
   sendRealMessage,
   waitForRealCompletion,
   type RealWorkspace,
@@ -33,7 +34,9 @@ test(
   { tag: ['@real', '@real-extended'] },
   async () => {
     test.setTimeout(600_000)
-    const ctx = await launchRealWorkspace('real-native-undo')
+    const ctx = await launchRealWorkspace('real-native-undo', {
+      activePair: ['claude', 'codex'],
+    })
     try {
       for (const name of ['a.ts', 'z.ts']) {
         // oxlint-disable-next-line no-await-in-loop -- Establish both owned input files before asking the real Agent to edit them.
@@ -43,7 +46,7 @@ test(
       await sendRealMessage(
         ctx,
         'Use the native Read and Edit tools to edit the existing a.ts and z.ts files. In each replace only agent = "before" with agent = "after". Keep every other byte unchanged. Do not use Bash, create files, or edit any other file. Reply briefly when finished.',
-        'claude',
+        'primary',
       )
       await finishWithOwnedApprovals(ctx, 1)
       const completed = await readRealConversation(ctx)
@@ -163,14 +166,7 @@ test(
       if (process.platform === 'win32') {
         // This isolated Windows profile inherits readonly defaults; request the existing
         // Session-scoped Ask mode before exercising a project write.
-        await ctx.page.getByRole('button', { name: 'Codex · Native settings', exact: true }).click()
-        await ctx.page
-          .getByLabel('Codex permissions', { exact: true })
-          .getByRole('button', { name: /^Ask for approval/u })
-          .click()
-        await expect(
-          ctx.page.getByRole('button', { name: 'Codex · Ask for approval', exact: true }),
-        ).toBeVisible()
+        await selectRealAskPermission(ctx, 'codex')
       }
       await sendRealMessage(
         ctx,

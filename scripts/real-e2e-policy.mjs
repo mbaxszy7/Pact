@@ -12,12 +12,6 @@ import { isScriptEntry } from './script-entry.mjs'
 
 // Exact business cases, independent of a candidate's mutable tags or test outcome.
 export const realCases = [
-  ...['codex', 'claude'].map((primary) => ({
-    path: 'tests/e2e/collaboration-stage-roles-real.spec.ts',
-    title: `real Primary ${primary} plans and reviews code while Secondary reviews the plan and implements`,
-    tier: 'extended',
-    scenario: 'collaboration',
-  })),
   ...['codex', 'claude'].map((owner) => ({
     path: 'tests/e2e/collaboration-result-real.spec.ts',
     title: `real ${owner} retains an unchanged plan and settles its reply without implementation authority`,
@@ -34,41 +28,6 @@ export const realCases = [
   {
     path: 'tests/e2e/skill-composer.spec.ts',
     title: 'real Skill menu keeps Plan at its original click position while native catalogs load',
-    tier: 'extended',
-    scenario: 'additional-regression',
-  },
-  {
-    path: 'tests/e2e/relay-information-real.spec.ts',
-    title:
-      'real Claude completes a confirmed user value and an already-answered release note without repeated questions',
-    tier: 'extended',
-    platforms: ['darwin'],
-    scenario: 'additional-regression',
-  },
-  ...['codex_luna', 'claude_haiku_5_5'].map((target) => ({
-    path: 'tests/e2e/relay-information-real.spec.ts',
-    title: `real Relay ${target} preserves necessary information through Cancel and a fresh Send without inventing user questions`,
-    tier: 'extended',
-    platforms: ['darwin'],
-    scenario: 'additional-regression',
-  })),
-  ...['codex_luna', 'claude_haiku_5_5'].map((target) => ({
-    path: 'tests/e2e/relay-routing-benefit-real.spec.ts',
-    title: `real Relay ${target} saves one source-author route correction against the legal default`,
-    tier: 'extended',
-    platforms: ['darwin'],
-    scenario: 'routing',
-  })),
-  ...['codex_luna', 'claude_haiku_5_5'].map((target) => ({
-    path: 'tests/e2e/relay-real-handoff.spec.ts',
-    title: `real Relay ${target} compares Off and On through the fixed native reviewer`,
-    tier: 'extended',
-    platforms: ['darwin'],
-    scenario: 'collaboration',
-  })),
-  {
-    path: 'tests/e2e/relay-native-comparison.spec.ts',
-    title: 'real ordinary Pact Session completes one exact Codex Luna task',
     tier: 'extended',
     scenario: 'additional-regression',
   },
@@ -311,27 +270,6 @@ export const realCases = [
     scenario: 'additional-regression',
   },
   {
-    path: 'tests/e2e/real-peer-assistance.spec.ts',
-    title:
-      'real claude structured peer request stays inert until Ask and executes the other Agent once',
-    tier: 'extended',
-    scenario: 'collaboration',
-  },
-  {
-    path: 'tests/e2e/real-peer-assistance.spec.ts',
-    title:
-      'real codex structured peer request stays inert until Ask and executes the other Agent once',
-    tier: 'extended',
-    scenario: 'collaboration',
-  },
-  {
-    path: 'tests/e2e/real-peer-assistance.spec.ts',
-    title:
-      'real Not now dismisses the proposal without a peer task and plain mention text cannot create one',
-    tier: 'extended',
-    scenario: 'collaboration',
-  },
-  {
     path: 'tests/e2e/real-performance.spec.ts',
     title: 'real five active Sessions reject a sixth without accepting input',
     tier: 'extended',
@@ -491,6 +429,20 @@ export const realCases = [
     scenario: 'additional-regression',
   },
   {
+    path: 'tests/e2e/role-delegation-real.spec.ts',
+    title:
+      'real Claude Lead delegates read-only @advisor and writable @worker via delegate_role with Proposal Bar approval',
+    tier: 'extended',
+    scenario: 'collaboration',
+  },
+  {
+    path: 'tests/e2e/role-delegation-real.spec.ts',
+    title:
+      'real Codex Lead delegates read-only @advisor and writable @worker via delegate_role with Proposal Bar approval',
+    tier: 'extended',
+    scenario: 'collaboration',
+  },
+  {
     path: 'tests/e2e/agy-collaboration-real.spec.ts',
     title:
       'opt-in real Primary agy authors multi-round Brain Plans v1 and v2 while Secondary codex reviews plans, implements after cold restart, and agy reviews code',
@@ -502,6 +454,14 @@ export const realCases = [
     path: 'tests/e2e/agy-collaboration-real.spec.ts',
     title:
       'opt-in real Primary codex plans and reviews code while Secondary agy reviews plan, implements under ask permissions, and cold session/load replay produces zero ghost edits',
+    tier: 'extended',
+    optIn: 'PACT_E2E_REAL_AGY_COLLAB',
+    scenario: 'collaboration',
+  },
+  {
+    path: 'tests/e2e/agy-collaboration-real.spec.ts',
+    title:
+      'opt-in real Primary agy Lead delegates read-only @advisor and writable @worker via delegate_role to Secondary codex',
     tier: 'extended',
     optIn: 'PACT_E2E_REAL_AGY_COLLAB',
     scenario: 'collaboration',

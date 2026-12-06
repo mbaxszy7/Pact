@@ -1,14 +1,9 @@
 /** Fixed protocol inventories; no caller-selected version or fallback CLI. */
 export const codexExecutionNativeFiles = Object.freeze([
-  'tests/native/codex-reexecution.test.ts',
   'tests/native/codex-inline-provider.test.ts',
-  'tests/native/relay-historical-owner.test.ts',
 ])
 export const codexExecutionNativeCases = Object.freeze([
-  'real Codex preserves one executor and exact frozen settings across one physically unsent replacement of an existing Session',
-  'real Codex withholds a fresh unmaterialized Thread replacement after native resume rejection without a second executor or model call',
   'resolves a thread-local provider without writing the original owned config',
-  'keeps a live old owner and an orphaned native group occupied, then recovers only exact stored identity after actual process release without replay',
 ])
 export const windowsOwnerNativeFiles = Object.freeze([
   'tests/native/owned-process-group-win32.test.ts',

@@ -4,6 +4,7 @@ import { resolve } from 'node:path'
 
 import type { DesktopBridge } from '../../packages/contracts/src/index.js'
 
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import {
   agentRuns,
@@ -33,16 +34,25 @@ async function seed(fixture: RuntimeFixture) {
     database.sessionRepository.create(
       { id: sessionId, projectId, title: 'Input return Session', createdAt },
       {
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'codex',
-        agents: {
-          claude: { model: null, effort: null },
-          codex: { model: null, effort: null },
-          agy: { model: null, effort: null },
-        },
-        maxDiscussionRounds: 3,
-        maxReviewCycles: 2,
-        maxRepairAttempts: 2,
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [
+          defaultBuiltInAdvisorRole('claude'),
+          {
+            id: randomUUID(),
+            slug: 'worker',
+            isBuiltin: false,
+            displayName: 'Worker',
+            specialty: 'Persistent Codex worker role',
+            capability: 'write',
+            writeScope: null,
+            agentId: 'codex',
+            model: null,
+            effort: null,
+            speed: 'native',
+            instructions: '',
+            position: 1,
+          },
+        ],
       },
     )
   } finally {
@@ -65,7 +75,7 @@ for (const keepNewDraft of [false, true]) {
         let page = await app.firstWindow()
         await page.getByRole('button', { name: 'Input return Session', exact: true }).click()
         let composer = page.getByRole('combobox', { name: 'Message', exact: true })
-        await composer.fill('@codex First native request')
+        await composer.fill('@worker First native request')
         await composer.press('Enter')
         await expect(page.getByText('Bounded lifecycle response.', { exact: true })).toBeVisible()
         await expect(composer).toBeEnabled()
@@ -109,7 +119,7 @@ for (const keepNewDraft of [false, true]) {
         await expect(
           page.getByRole('button', { name: 'Remove Comment draft', exact: true }),
         ).toHaveCount(1)
-        await composer.fill('@codex Previous rejected request')
+        await composer.fill('@worker Previous rejected request')
         await composer.press('Enter')
         if (keepNewDraft) {
           await expect.poll(() => composer.textContent()).toBe('')
@@ -132,7 +142,7 @@ for (const keepNewDraft of [false, true]) {
           ).toBeDisabled()
           await composer.fill('')
         }
-        await expect.poll(() => composer.textContent()).toBe('@codex Previous rejected request')
+        await expect.poll(() => composer.textContent()).toBe('@worker Previous rejected request')
         await expect(
           page.getByRole('button', { name: 'Remove Comment draft', exact: true }),
         ).toHaveCount(1)
@@ -178,7 +188,7 @@ for (const keepNewDraft of [false, true]) {
           page = await app.firstWindow()
           await page.getByRole('button', { name: title, exact: true }).click()
           composer = page.getByRole('combobox', { name: 'Message', exact: true })
-          await expect.poll(() => composer.textContent()).toBe('@codex Previous rejected request')
+          await expect.poll(() => composer.textContent()).toBe('@worker Previous rejected request')
           await expect(
             page.getByRole('button', { name: 'Remove Comment draft', exact: true }),
           ).toHaveCount(1)
@@ -208,7 +218,7 @@ for (const keepNewDraft of [false, true]) {
             .all()
             .find((message) => message.id === restored.recovery?.messageId)
           expect(original?.isVisible).toBe(false)
-          expect(original?.content).toBe('@codex Previous rejected request')
+          expect(original?.content).toBe('@worker Previous rejected request')
           const comments = database.drizzle.select().from(anchoredComments).all()
           expect(comments.find((entry) => entry.id === comment)?.sentWithMessageId).toBe(
             original?.id,
@@ -237,7 +247,7 @@ test(
       const page = await app.firstWindow()
       await page.getByRole('button', { name: 'Input return Session', exact: true }).click()
       const composer = page.getByRole('combobox', { name: 'Message', exact: true })
-      await composer.fill('@codex Ask for a cancellation scope')
+      await composer.fill('@worker Ask for a cancellation scope')
       await composer.press('Enter')
       await expect.poll(() => composer.textContent()).toBe('')
       await composer.fill('Keep this ordinary message draft')
@@ -296,7 +306,7 @@ test(
         path: testInfo.outputPath('composer-dark.png'),
         animations: 'disabled',
       })
-      await composer.fill('@codex Ask for a cancellation scope')
+      await composer.fill('@worker Ask for a cancellation scope')
       await composer.press('Enter')
       await expect(page.getByText('Codex needs your input', { exact: true })).toBeVisible()
       await expect(composer).toHaveCount(0)

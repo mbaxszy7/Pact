@@ -11,6 +11,7 @@ import type {
   RuntimeAgentId,
 } from '../../packages/contracts/src/index.js'
 
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import { quitPact } from './native-quit.js'
 import { ReadonlyFixtureDatabase } from './readonly-fixture-database.js'
@@ -107,16 +108,8 @@ function defaultThreeAgentSettings(
   secondaryAgentId: RuntimeAgentId = 'codex',
 ): DefaultSessionSettings {
   return {
-    primaryAgentId,
-    secondaryAgentId,
-    agents: {
-      claude: { model: null, effort: null, speed: 'native' },
-      codex: { model: null, effort: null, speed: 'native' },
-      agy: { model: null, effort: null, speed: 'native' },
-    },
-    maxDiscussionRounds: 6,
-    maxReviewCycles: 3,
-    maxRepairAttempts: 3,
+    lead: { agentId: primaryAgentId, model: null, effort: null, speed: 'native' },
+    roles: [defaultBuiltInAdvisorRole(secondaryAgentId)],
   }
 }
 
@@ -1268,14 +1261,14 @@ async function addProjectViaDialog(
 }
 
 test(
-  'onboarding renders 3 CLI cards, blocks Continue below 2 ready, unlocks at 2 of 3 ready, and pre-selects the ready pair',
+  'onboarding renders 3 CLI cards, blocks Continue below 1 ready, unlocks at 1 of 3 ready, and pre-selects the ready agent',
   { tag: '@ui' },
   async () => {
     test.setTimeout(120_000)
     const fixture = await createRuntimeFixture({
       mode: 'ui',
       firstUse: true,
-      claude: 'ready',
+      claude: 'authentication_required',
       codex: 'authentication_required',
     })
     let app: ElectronApplication | undefined
@@ -1299,7 +1292,7 @@ test(
       ).toBeVisible()
       await expect(window.locator('article[data-agent="claude"]')).toHaveAttribute(
         'data-state',
-        'ready',
+        'authentication_required',
       )
       await expect(window.locator('article[data-agent="codex"]')).toHaveAttribute(
         'data-state',
@@ -1309,7 +1302,7 @@ test(
         'data-state',
         'unsupported_version',
       )
-      await expect(window.getByText('1 of 3 ready · Minimum 2 required')).toBeVisible()
+      await expect(window.getByText('0 of 3 ready · Minimum 1 required')).toBeVisible()
 
       const continueButton = window.getByRole('button', { name: 'Continue', exact: true })
       await expect(continueButton).toHaveCount(0)
@@ -1330,17 +1323,18 @@ test(
         'data-state',
         'ready',
       )
-      await expect(window.getByText('2 of 3 ready · Minimum 2 required')).toBeVisible()
+      await expect(window.getByText('1 of 3 ready · Minimum 1 required')).toBeVisible()
       await expect(continueButton).toBeEnabled()
 
       await continueButton.click()
-      await expect(
-        window.getByRole('heading', { name: 'Set your collaboration defaults' }),
-      ).toBeVisible()
+      await expect(window.getByRole('heading', { name: 'Set your default session' })).toBeVisible()
 
-      await expect(window.getByRole('radio', { name: /Claude Code.*Primary agent/u })).toBeChecked()
-      await expect(window.getByRole('combobox', { name: 'Secondary agent' })).toHaveValue('agy')
-      await expect(window.getByRole('radio', { name: /Codex.*Sign-in required/u })).toBeDisabled()
+      const leadCliSelect = window.getByRole('combobox', { name: 'Lead Agent CLI' })
+      await expect(leadCliSelect).toHaveValue('agy')
+      await expect(leadCliSelect.locator('option[value="codex"]')).toHaveAttribute('disabled', '')
+      await expect(
+        window.getByRole('list', { name: 'Configured roles' }).getByText(/Antigravity/u),
+      ).toBeVisible()
 
       await window.getByRole('button', { name: 'Save and enter Pact', exact: true }).click()
       await expect(window.getByRole('heading', { name: 'Start with a project' })).toBeVisible()
@@ -1351,8 +1345,8 @@ test(
         if (!state.ok) throw new Error('Default session settings unavailable')
         return state.value.current?.settings
       })
-      expect(savedDefaults?.primaryAgentId).toBe('claude')
-      expect(savedDefaults?.secondaryAgentId).toBe('agy')
+      expect(savedDefaults?.lead.agentId).toBe('agy')
+      expect(savedDefaults?.roles[0]?.agentId).toBe('agy')
     } finally {
       try {
         if (app) await quitPact(app)
@@ -1405,7 +1399,7 @@ test(
         ['agy', 'codex', 'Antigravity'],
       ]
 
-      for (const [, secondaryId, primaryLabel] of permutations) {
+      for (const [primaryId, secondaryId] of permutations) {
         const newSessionBtn = window.getByRole('button', { name: `New Session in ${projectName}` })
         // oxlint-disable-next-line eslint/no-await-in-loop -- Each permutation exercises the single SessionCreationView sequentially.
         await newSessionBtn.focus()
@@ -1416,18 +1410,21 @@ test(
         // oxlint-disable-next-line eslint/no-await-in-loop -- Sequential UI interaction.
         await window.getByRole('button', { name: /Customize this Session/u }).click()
 
-        const primaryRadio = window.getByRole('radio', {
-          name: new RegExp(`^${primaryLabel}\\b`, 'u'),
-        })
-        // oxlint-disable-next-line eslint/no-await-in-loop -- Sequential UI interaction.
-        if (!(await primaryRadio.isChecked())) {
-          // oxlint-disable-next-line eslint/no-await-in-loop -- Sequential UI interaction.
-          await primaryRadio.click()
-        }
         // oxlint-disable-next-line eslint/no-await-in-loop -- Sequential UI interaction.
         await window
-          .getByRole('combobox', { name: 'Secondary agent' })
+          .getByRole('combobox', { name: 'Lead Agent CLI' })
+          .selectOption({ value: primaryId })
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Sequential UI interaction.
+        await window
+          .getByRole('list', { name: 'Configured roles' })
+          .getByRole('button', { name: 'Edit', exact: true })
+          .click()
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Sequential UI interaction.
+        await window
+          .getByRole('combobox', { name: 'Role Agent CLI' })
           .selectOption({ value: secondaryId })
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Sequential UI interaction.
+        await window.getByRole('button', { name: 'Save role', exact: true }).click()
         // oxlint-disable-next-line eslint/no-await-in-loop -- Sequential UI interaction.
         await window.getByRole('button', { name: 'Create Session', exact: true }).click()
         // oxlint-disable-next-line eslint/no-await-in-loop -- Sequential UI interaction.
@@ -1443,7 +1440,10 @@ test(
           const page = await bridge.getSessionCatalog(id, cursor)
           if (!page.ok) throw new Error('Session catalog unavailable')
           for (const session of page.value.sessions) {
-            collected.push([session.settings.primaryAgentId, session.settings.secondaryAgentId])
+            collected.push([
+              session.settings.lead.agentId,
+              session.settings.roles[0]?.agentId ?? session.settings.lead.agentId,
+            ])
           }
           if (!page.value.nextCursor) break
           cursor = page.value.nextCursor
@@ -1542,15 +1542,15 @@ test(
           expectedRevision: current.value.session.settingsRevision,
           confirmedFullAccess: true,
         })
-        return updated.ok ? updated.value.session.settings.permissionModes?.agy : null
+        return updated.ok ? updated.value.session.settings.lead.permissionMode : null
       }, sessionId)
       expect(fullGranted).toBe('full')
 
-      // Start an active Antigravity turn and verify 3rd-agent replacement (codex) is blocked while Primary<->Secondary swap stays allowed
+      // Start an active Antigravity turn and verify switching Lead CLI is blocked while active
       const mainWorkspace = window.getByRole('region', { name: 'Workspace', exact: true })
       const mainComposer = mainWorkspace.getByRole('combobox', { name: 'Message' })
       await mainComposer.click()
-      await mainComposer.fill('@agy Hold active turn while checking replacement gate')
+      await mainComposer.fill('Hold active turn while checking Lead switch gate')
       await mainWorkspace.getByRole('button', { name: 'Send message', exact: true }).click()
 
       await expect(mainWorkspace.getByText('Antigravity working on turn...')).toBeVisible()
@@ -1558,43 +1558,35 @@ test(
       await window.getByRole('button', { name: 'Session settings', exact: true }).click()
       const settingsSection = window.getByRole('region', { name: 'Session settings' })
       await expect(settingsSection).toBeVisible()
+      await settingsSection
+        .getByRole('combobox', { name: 'Lead Agent CLI' })
+        .selectOption({ value: 'claude' })
       await expect(
         settingsSection.getByText(
-          'Primary and Secondary can swap anytime. Wait for active or recovering agent work to finish before bringing in the third agent.',
+          'Resolve Antigravity’s active work or recovery before switching the Lead agent.',
         ),
       ).toBeVisible()
       await expect(
-        settingsSection.getByRole('radio', { name: /Codex.*Active pair locked/u }),
-      ).toBeDisabled()
-
-      // IPC transaction must also reject replacing an agent during an active turn
-      const blockedIpc = await window.evaluate(async (sid) => {
-        const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
-        const res = await bridge.saveSessionSettings({
-          sessionId: sid,
-          settings: {
-            primaryAgentId: 'claude',
-            secondaryAgentId: 'codex',
-            agents: {
-              claude: { model: null, effort: null, speed: 'native' },
-              codex: { model: null, effort: null, speed: 'native' },
-              agy: { model: null, effort: null, speed: 'native' },
-            },
-            maxDiscussionRounds: 6,
-            maxReviewCycles: 3,
-            maxRepairAttempts: 3,
-          },
-        })
-        return res.ok ? 'unexpected-ok' : res.error.message
-      }, sessionId)
-      expect(blockedIpc).toContain('Wait until the current Agent turn finishes')
-
-      // Primary <-> Secondary swap (agy, claude) -> (claude, agy) succeeds even while active!
-      await settingsSection.getByRole('radio', { name: /^Claude Code/u }).click()
-      await settingsSection.getByRole('button', { name: 'Save changes', exact: true }).click()
-      await expect(
         settingsSection.getByRole('button', { name: 'Save changes', exact: true }),
       ).toBeDisabled()
+
+      // IPC transaction must also reject replacing Lead during an active turn
+      const blockedIpc = await window.evaluate(
+        async ({ sid, advisorRole }) => {
+          const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+          const res = await bridge.saveSessionSettings({
+            sessionId: sid,
+            settings: {
+              lead: { agentId: 'claude', model: null, effort: null, speed: 'native' },
+              roles: [advisorRole],
+            },
+          })
+          return res.ok ? 'unexpected-ok' : res.error.message
+        },
+        { sid: sessionId, advisorRole: defaultBuiltInAdvisorRole('codex') },
+      )
+      expect(blockedIpc).toContain('Wait until the current Agent turn finishes')
+
       await settingsSection
         .getByRole('button', { name: 'Close Session settings', exact: true })
         .click()
@@ -1606,20 +1598,24 @@ test(
         mainWorkspace.getByText('Antigravity working on turn... Completed cleanly.'),
       ).toBeVisible()
 
-      // Now idle: replace Antigravity with Codex ((claude, agy) -> (claude, codex)) and verify Full access resets to Ask!
+      // Now idle: switch Lead from Antigravity to Claude and Chief Advisor to Codex, verifying Full access resets!
       await window.getByRole('button', { name: 'Session settings', exact: true }).click()
       await expect(settingsSection).toBeVisible()
-      await expect(
-        settingsSection.getByRole('radio', { name: /^Claude Code Primary agent/u }),
-      ).toBeChecked()
       await settingsSection
-        .getByRole('combobox', { name: 'Secondary agent' })
-        .selectOption({ value: 'codex' })
+        .getByRole('combobox', { name: 'Lead Agent CLI' })
+        .selectOption({ value: 'claude' })
       await expect(
-        settingsSection.getByText(
-          'Antigravity Full access resets to Ask when removed from this session’s active pair.',
-        ),
+        settingsSection.getByText('Antigravity Full access resets when switching the Lead agent.'),
       ).toBeVisible()
+      await settingsSection
+        .getByRole('list', { name: 'Configured roles' })
+        .getByRole('button', { name: 'Edit', exact: true })
+        .click()
+      const editRoleSection = window.getByRole('region', { name: 'Edit @advisor' })
+      await editRoleSection
+        .getByRole('combobox', { name: 'Role Agent CLI' })
+        .selectOption({ value: 'codex' })
+      await editRoleSection.getByRole('button', { name: 'Save role', exact: true }).click()
       await settingsSection.getByRole('button', { name: 'Save changes', exact: true }).click()
       await expect(
         settingsSection.getByRole('button', { name: 'Save changes', exact: true }),
@@ -1640,13 +1636,13 @@ test(
       const db = ReadonlyFixtureDatabase.open(fixture)
       try {
         const updatedMain = db.sessionRepository.find(sessionId)
-        expect(updatedMain?.settings.primaryAgentId).toBe('claude')
-        expect(updatedMain?.settings.secondaryAgentId).toBe('codex')
-        expect(updatedMain?.settings.permissionModes?.agy).toBe('ask')
+        expect(updatedMain?.settings.lead.agentId).toBe('claude')
+        expect(updatedMain?.settings.roles[0]?.agentId).toBe('codex')
+        expect(updatedMain?.settings.lead.permissionMode).toBe('ask')
 
         const lockedSideChat = db.sessionRepository.find(sideChatsPage.items[0]!.id)
-        expect(lockedSideChat?.settings.primaryAgentId).toBe('agy')
-        expect(lockedSideChat?.settings.secondaryAgentId).toBe('claude')
+        expect(lockedSideChat?.settings.lead.agentId).toBe('agy')
+        expect(lockedSideChat?.settings.roles[0]?.agentId).toBe('claude')
       } finally {
         db.close()
       }
@@ -1712,20 +1708,21 @@ test(
       const mainWorkspace = window.getByRole('region', { name: 'Workspace', exact: true })
       const mainComposer = mainWorkspace.getByRole('combobox', { name: 'Message' })
 
-      // Verify main Session @ autocomplete shows ONLY active pair (@claude, @agy) + @all, never @codex or @gemini
+      // Verify main Session @ autocomplete shows configured roles (@advisor), never retired @all/@claude/@codex/@agy/@gemini
       await mainComposer.click()
       await mainComposer.fill('@')
       const mainRecipients = mainWorkspace.getByRole('listbox', { name: 'Message recipients' })
       await expect(mainRecipients).toBeVisible()
       const mainOptionTexts = await mainRecipients.getByRole('option').allInnerTexts()
-      expect(mainOptionTexts.some((t) => t.includes('@claude'))).toBe(true)
-      expect(mainOptionTexts.some((t) => t.includes('@agy'))).toBe(true)
-      expect(mainOptionTexts.some((t) => t.includes('@all'))).toBe(true)
+      expect(mainOptionTexts.some((t) => t.includes('@advisor'))).toBe(true)
+      expect(mainOptionTexts.some((t) => t.includes('@all'))).toBe(false)
+      expect(mainOptionTexts.some((t) => t.includes('@claude'))).toBe(false)
       expect(mainOptionTexts.some((t) => t.includes('@codex'))).toBe(false)
+      expect(mainOptionTexts.some((t) => t.includes('@agy'))).toBe(false)
       expect(mainOptionTexts.some((t) => t.includes('@gemini'))).toBe(false)
 
-      await mainRecipients.getByRole('option', { name: /^Antigravity/u }).click()
-      await window.keyboard.insertText('Verify main session @agy routing.')
+      await mainRecipients.getByRole('option', { name: /@advisor/u }).click()
+      await window.keyboard.insertText('Verify main session @advisor routing.')
       await mainWorkspace.getByRole('button', { name: 'Send message', exact: true }).click()
 
       await expect(
@@ -1734,14 +1731,14 @@ test(
           .getByText('Antigravity fixture response #1.'),
       ).toBeVisible()
 
-      // Hand off /btw @agy draft to a new Side Chat without auto-sending, then send explicitly
+      // Hand off /btw @advisor draft to a new Side Chat without auto-sending, then send explicitly
       await mainComposer.click()
       await mainComposer.fill('/btw')
       const skillMenu = window.getByRole('listbox', { name: 'Native Skills' })
       await expect(skillMenu).toBeVisible()
       await window.locator('#skill-pact-btw').click()
       await expect(mainComposer.locator('[data-pact-command="btw"]')).toHaveText('pact:btw')
-      await window.keyboard.insertText('@agy Check side-branch invariant')
+      await window.keyboard.insertText('@advisor Check side-branch invariant')
       await mainWorkspace.getByRole('button', { name: 'Send message', exact: true }).click()
 
       const sideChatsPanel = window.getByRole('region', { name: 'Side chats', exact: true })
@@ -1762,49 +1759,41 @@ test(
           .getByText('Antigravity fixture response #2.'),
       ).toBeVisible()
 
-      // Verify Side Chat @ autocomplete places @Main strictly below the locked active pair (@claude, @agy) and @all
+      // Verify Side Chat @ autocomplete places @Main strictly below configured @advisor and omits retired mentions
       await sideComposer.click()
       await sideComposer.fill('@')
       const sideRecipients = activeStage.getByRole('listbox', { name: 'Message recipients' })
       await expect(sideRecipients).toBeVisible()
       const sideOptionTexts = await sideRecipients.getByRole('option').allInnerTexts()
-      const claudeIdx = sideOptionTexts.findIndex((t) => t.includes('@claude'))
-      const agyIdx = sideOptionTexts.findIndex((t) => t.includes('@agy'))
-      const allIdx = sideOptionTexts.findIndex((t) => t.includes('@all'))
+      const advisorIdx = sideOptionTexts.findIndex((t) => t.includes('@advisor'))
       const mainIdx = sideOptionTexts.findIndex((t) => t.includes('@Main'))
-      expect(claudeIdx).toBeGreaterThanOrEqual(0)
-      expect(agyIdx).toBeGreaterThanOrEqual(0)
-      expect(allIdx).toBeGreaterThan(Math.max(claudeIdx, agyIdx))
-      expect(mainIdx).toBe(allIdx + 1)
+      expect(advisorIdx).toBeGreaterThanOrEqual(0)
+      expect(sideOptionTexts.some((t) => t.includes('@all'))).toBe(false)
+      expect(mainIdx).toBe(advisorIdx + 1)
 
-      const allOption = sideRecipients.getByRole('option', { name: /@all/u })
+      const advisorOption = sideRecipients.getByRole('option', { name: /@advisor/u })
       const mainOption = sideRecipients.getByRole('option', { name: /^Main chat/u })
-      const allBounds = await allOption.boundingBox()
+      const advisorBounds = await advisorOption.boundingBox()
       const mainBounds = await mainOption.boundingBox()
-      expect(allBounds).not.toBeNull()
+      expect(advisorBounds).not.toBeNull()
       expect(mainBounds).not.toBeNull()
-      expect(mainBounds!.y).toBeGreaterThan(allBounds!.y)
+      expect(mainBounds!.y).toBeGreaterThan(advisorBounds!.y)
 
       // Replace parent Session active pair while idle to (codex, claude), then sync @Main from the (claude, agy) Side Chat!
-      await window.evaluate(async (sid) => {
-        const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
-        const res = await bridge.saveSessionSettings({
-          sessionId: sid,
-          settings: {
-            primaryAgentId: 'codex',
-            secondaryAgentId: 'claude',
-            agents: {
-              claude: { model: null, effort: null, speed: 'native' },
-              codex: { model: null, effort: null, speed: 'native' },
-              agy: { model: null, effort: null, speed: 'native' },
+      await window.evaluate(
+        async ({ sid, advisorRole }) => {
+          const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+          const res = await bridge.saveSessionSettings({
+            sessionId: sid,
+            settings: {
+              lead: { agentId: 'codex', model: null, effort: null, speed: 'native' },
+              roles: [advisorRole],
             },
-            maxDiscussionRounds: 6,
-            maxReviewCycles: 3,
-            maxRepairAttempts: 3,
-          },
-        })
-        if (!res.ok) throw new Error(res.error.message)
-      }, sessionId)
+          })
+          if (!res.ok) throw new Error(res.error.message)
+        },
+        { sid: sessionId, advisorRole: defaultBuiltInAdvisorRole('claude') },
+      )
 
       await mainOption.click()
       await window.keyboard.insertText('Sync verified Antigravity takeaway back to parent.')
@@ -2033,16 +2022,16 @@ test(
       const mainWorkspace = window.getByRole('region', { name: 'Workspace', exact: true })
       const composer = mainWorkspace.getByRole('combobox', { name: 'Message' })
 
-      // 1. Run Codex turn first so both active pair members (agy, codex) have native history for Fork
+      // 1. Run Chief Advisor (Codex) turn first as baseline before Lead Antigravity turns
       await composer.click()
-      await composer.fill('@codex Establish peer baseline before Antigravity turn.')
+      await composer.fill('@advisor Establish peer baseline before Antigravity turn.')
       await mainWorkspace.getByRole('button', { name: 'Send message', exact: true }).click()
       await expect(mainWorkspace.getByText('Bounded lifecycle response.')).toBeVisible()
 
-      // 2. Run Antigravity Turn 1 with permission approval + structured elicitation + literal UUID in prose
+      // 2. Run Antigravity Lead Turn 1 with permission approval + structured elicitation + literal UUID in prose
       const proseCanaryUuid = randomUUID()
       await composer.click()
-      await composer.fill(`@agy Audit module with literal UUID ${proseCanaryUuid} preserved.`)
+      await composer.fill(`Audit module with literal UUID ${proseCanaryUuid} preserved.`)
       await mainWorkspace.getByRole('button', { name: 'Send message', exact: true }).click()
 
       const permCard = mainWorkspace.getByRole('region', {
@@ -2065,14 +2054,14 @@ test(
         module_scope: 'storage-engine',
       })
 
-      // 3. Run Antigravity Turn 2 with workspace file edit + three-way reverse Undo
+      // 3. Run Antigravity Lead Turn 2 with workspace file edit + three-way reverse Undo
       await agy.updateControl({
         scenario: 'file_change_undo',
         editFileName: 'agy-target.ts',
         editNextContent: 'export const agyState = "modified-by-agy"\n',
       })
       await composer.click()
-      await composer.fill('@agy Update agy-target.ts for Undo verification.')
+      await composer.fill('Update agy-target.ts for Undo verification.')
       await mainWorkspace.getByRole('button', { name: 'Send message', exact: true }).click()
 
       await expect(mainWorkspace.getByText('CODE_BETA_99 updated agy-target.ts.')).toBeVisible()

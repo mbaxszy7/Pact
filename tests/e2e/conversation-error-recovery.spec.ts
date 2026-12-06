@@ -2,6 +2,7 @@ import { expect } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import { conversationMessages } from '../../packages/persistence/src/schema/index.js'
 import { quitPact } from './native-quit.js'
@@ -34,16 +35,8 @@ test(
         database.sessionRepository.create(
           { id: sessionId, projectId, title: 'Recoverable conversation', createdAt },
           {
-            primaryAgentId: 'codex',
-            secondaryAgentId: 'claude',
-            agents: {
-              claude: { model: null, effort: null },
-              codex: { model: null, effort: null },
-              agy: { model: null, effort: null },
-            },
-            maxDiscussionRounds: 6,
-            maxReviewCycles: 3,
-            maxRepairAttempts: 3,
+            lead: { agentId: 'codex', model: null, effort: null },
+            roles: [defaultBuiltInAdvisorRole('claude')],
           },
         )
         database.drizzle
@@ -95,7 +88,7 @@ test(
       // Establish the genuine action before arming the fault: hover renders the
       // timestamp too, so arming first can remove its target before hover settles.
       await window.locator('article[data-pact-speaker="codex"]').hover()
-      await expect(window.getByRole('button', { name: 'Copy Codex message' })).toBeVisible()
+      await expect(window.getByRole('button', { name: 'Copy Lead message' })).toBeVisible()
       // The unique assistant timestamp is read while its Message actions render.
       // Throw repeatedly because React may retry a concurrent render before
       // reaching the boundary; no production test hook or durable data is changed.
@@ -117,7 +110,7 @@ test(
           }),
         )
       }, assistantCreatedAt)
-      await window.getByRole('button', { name: 'Copy Codex message' }).click()
+      await window.getByRole('button', { name: 'Copy Lead message' }).click()
 
       await expect(window.locator('[data-pact-conversation-recovery]')).toBeVisible()
       await expect(sessionButton).toBeVisible()

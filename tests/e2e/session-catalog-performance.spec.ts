@@ -142,11 +142,10 @@ test(
           return pact.saveSessionSettings({
             sessionId,
             settings: {
-              primaryAgentId: settings.primaryAgentId,
-              agents: settings.agents,
-              maxDiscussionRounds: 5,
-              maxReviewCycles: settings.maxReviewCycles,
-              maxRepairAttempts: settings.maxRepairAttempts,
+              lead: { ...settings.lead, speed: 'fast' },
+              roles: settings.roles
+                .filter((role) => !role.retiredAt)
+                .map(({ retiredAt: _retiredAt, ...role }) => role),
             },
           })
         },
@@ -192,7 +191,7 @@ test(
       const restored = await readCatalogPage(window, projectId)
       expect(restored.sessions).toHaveLength(5)
       expect(restored.sessions[0]).toMatchObject({ id: unreadSessionId, hasUnread: false })
-      expect(restored.sessions[0]?.settings.maxDiscussionRounds).toBe(5)
+      expect(restored.sessions[0]?.settings.lead.speed).toBe('fast')
       expect(restored.sessions[1]).toMatchObject({
         activity: { state: 'error', agentId: 'codex' },
       })
@@ -369,15 +368,11 @@ async function seedCatalog(
           .values({
             sessionId,
             revision: 1,
-            primaryAgentId: 'codex',
-            claudeModel: null,
-            claudeEffort: null,
-            codexModel: null,
-            codexEffort: null,
-            maxDiscussionRounds: 6,
-            runningMessagePolicy: 'immediate_safe_point',
-            maxReviewCycles: 3,
-            maxRepairAttempts: 3,
+            leadAgentId: 'codex',
+            leadModel: null,
+            leadEffort: null,
+            leadSpeed: 'native',
+            leadPermissionMode: 'native',
             createdAt: timestamp,
           })
           .run()

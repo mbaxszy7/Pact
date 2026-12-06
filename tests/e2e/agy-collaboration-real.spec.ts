@@ -2,7 +2,7 @@ import { expect } from '@playwright/test'
 import { createHash } from 'node:crypto'
 import { chmod, copyFile, lstat, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 
 import {
   collaborationPlanSettlementSchema,
@@ -10,9 +10,11 @@ import {
   collaborationTurnAuthorizationSchema,
   type AgentRun,
   type CollaborationPlanSettlement,
+  type CollaborationStage,
   type CollaborationTask,
   type CollaborationTurnAuthorization,
   type DesktopBridge,
+  type NativeApprovalDetails,
   type RuntimeAgentId,
   type WorkspaceChangeSet,
   type WorkspaceFileChange,
@@ -24,7 +26,9 @@ import {
 } from './provider-environment.js'
 import { ReadonlyFixtureDatabase } from './readonly-fixture-database.js'
 import {
+  authMarker,
   closeRealWorkspace,
+  ensureRealWritableRole,
   launchRealWorkspace,
   readRealConversation,
   resolveRealModelAndEffortTarget,
@@ -34,7 +38,108 @@ import {
   type RealWorkspace,
 } from './real-harness.js'
 import { test } from './runtime-fixture.js'
-import { stageRoleApprovalLabel } from './stage-role-approval.js'
+
+function collaborationApprovalLabel(
+  details: NativeApprovalDetails,
+  scope: {
+    directory: string
+    stage: CollaborationStage | undefined
+    actor: RuntimeAgentId | undefined
+    secondary: RuntimeAgentId
+    requestedAgent: RuntimeAgentId
+    targetFile?: string
+    testFile?: string
+    allowCollaborateEdit?: boolean
+    allowDirectRoleEdit?: boolean
+    allowImplementer?: RuntimeAgentId
+  },
+): string | undefined {
+  const targetFile = scope.targetFile ?? 'clamp.mjs'
+  const testFile = scope.testFile ?? 'clamp.test.mjs'
+  const allowCollaborateEdit = scope.allowCollaborateEdit === true
+  const allowDirectRoleEdit = scope.allowDirectRoleEdit === true
+  const allowedEditStages = allowCollaborateEdit
+    ? ['implement', 'collaborate', 'repair']
+    : ['implement']
+  const allowedCommandStages = allowCollaborateEdit
+    ? ['implement', 'code_review', 'collaborate', 'repair']
+    : ['implement', 'code_review']
+  const expectedImplementer =
+    scope.allowImplementer ?? (scope.stage === 'collaborate' ? scope.actor : scope.secondary)
+
+  if (
+    (!allowDirectRoleEdit && scope.requestedAgent !== scope.actor) ||
+    /^(?:Network (?:enabled|host):|Filesystem\b|Requested write root:)/imu.test(details.detail)
+  ) {
+    return undefined
+  }
+
+  if (scope.requestedAgent === 'agy') {
+    if (
+      (!allowDirectRoleEdit && !allowedEditStages.includes(scope.stage ?? '')) ||
+      scope.requestedAgent !== expectedImplementer
+    ) {
+      return undefined
+    }
+    const match = /^Tool: (?:write_file|edit_file)\nPath: ([^\r\n]+)$/u.exec(details.detail)
+    if (!match) return undefined
+    const rawDisplayPath = match[1]!
+    if (
+      isAbsolute(rawDisplayPath) ||
+      rawDisplayPath.split(/[\\/]/u).includes('..') ||
+      resolve(scope.directory, rawDisplayPath) !== resolve(scope.directory, targetFile)
+    ) {
+      return undefined
+    }
+    return details.actions.some(
+      (action) =>
+        action.id === 'agy-allow-once' && action.kind === 'allow' && action.label === 'Allow once',
+    )
+      ? 'Allow once'
+      : undefined
+  }
+
+  if (!allowedCommandStages.includes(scope.stage ?? '')) return undefined
+  const directories = [...details.detail.matchAll(/^(?:Session|Working) directory: (.+)$/gmu)]
+  if (directories.length !== 1 || resolve(directories[0]![1]!) !== resolve(scope.directory))
+    return undefined
+  const paths = [...details.detail.matchAll(/^File: (.+)$/gmu)].map((match) => match[1]!)
+  const command = /^Command: ([\s\S]*?)\n(?:Session|Working) directory:/u.exec(details.detail)?.[1]
+  const claude = scope.requestedAgent === 'claude'
+  const editTitle = claude
+    ? ['Claude Code wants to use Edit', 'Claude Code wants to use Write'].includes(details.title)
+    : details.title === 'Codex wants to apply file changes'
+  const fileEdit =
+    command === undefined &&
+    !details.detail.includes('Command:') &&
+    paths.length === 1 &&
+    resolve(scope.directory, paths[0]!) === resolve(scope.directory, targetFile) &&
+    editTitle &&
+    allowedEditStages.includes(scope.stage ?? '') &&
+    scope.requestedAgent === expectedImplementer
+  const commandTitle =
+    details.title === (claude ? 'Claude Code wants to use Bash' : 'Codex wants to run a command')
+  const commands = new Set([
+    `node --test ${testFile}`,
+    `node --test ${join(scope.directory, testFile)}`,
+    `node --test "${join(scope.directory, testFile)}"`,
+    `cd "${scope.directory}" && node --test ${testFile}`,
+    `cd '${scope.directory}' && node --test ${testFile}`,
+    `cd ${scope.directory} && node --test ${testFile}`,
+    `"node" "--test" "${testFile}"`,
+  ])
+  const verification =
+    command !== undefined && commands.has(command) && paths.length === 0 && commandTitle
+  if (!fileEdit && !verification) return undefined
+  const label = claude
+    ? 'Allow this tool call'
+    : fileEdit
+      ? 'Allow these file changes'
+      : 'Allow this command'
+  return details.actions.some((action) => action.kind === 'allow' && action.label === label)
+    ? label
+    : undefined
+}
 
 const persistencePackageJsonPath = resolve(
   import.meta.dirname,
@@ -866,7 +971,7 @@ async function approvePendingStageRequest(
   currentTask: CollaborationTask | null | undefined,
   implementer: RuntimeAgentId,
   approved: Map<string, ApprovedInteractionRecord>,
-  options?: { allowCollaborateEdit?: boolean },
+  options?: { allowCollaborateEdit?: boolean; allowDirectRoleEdit?: boolean },
 ): Promise<void> {
   const requests = await ctx.page.evaluate(async (sessionId) => {
     const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
@@ -902,7 +1007,7 @@ async function approvePendingStageRequest(
     if (request.details.kind !== 'approval' || approved.size >= MAX_APPROVALS) {
       throw new Error('Unexpected native input or exceeded approval bound; fail closed')
     }
-    const label = stageRoleApprovalLabel(request.details, {
+    const label = collaborationApprovalLabel(request.details, {
       directory: ctx.projectDirectory,
       stage: currentTask?.stage,
       actor: currentTask?.actor,
@@ -911,6 +1016,7 @@ async function approvePendingStageRequest(
       targetFile: 'parse-port.mjs',
       testFile: 'parse-port.test.mjs',
       allowCollaborateEdit: options?.allowCollaborateEdit === true,
+      allowDirectRoleEdit: options?.allowDirectRoleEdit === true,
       allowImplementer: implementer,
     })
     if (!label) {
@@ -934,10 +1040,6 @@ async function approvePendingStageRequest(
   }
 }
 
-function agentButtonLabel(agent: RuntimeAgentId): string {
-  return agent === 'claude' ? 'Claude Code' : agent === 'codex' ? 'Codex' : 'Antigravity'
-}
-
 async function driveImplementAndCodeReviewToAcceptance(
   ctx: RealWorkspace,
   options: {
@@ -950,7 +1052,7 @@ async function driveImplementAndCodeReviewToAcceptance(
   },
 ): Promise<void> {
   const implementButton = ctx.page.getByRole('button', {
-    name: `Implement plan · ${agentButtonLabel(options.implementer)}`,
+    name: 'Implement plan',
     exact: true,
   })
   await expect(implementButton).toBeEnabled()
@@ -978,7 +1080,7 @@ async function driveImplementAndCodeReviewToAcceptance(
   expect(verifiedAfterImplement.passed).toBe(true)
 
   const reviewButton = ctx.page.getByRole('button', {
-    name: `Review code · ${agentButtonLabel(options.codeReviewer)}`,
+    name: 'Review code · Chief Advisor',
     exact: true,
   })
   await expect(reviewButton).toBeEnabled()
@@ -1009,7 +1111,7 @@ async function driveImplementAndCodeReviewToAcceptance(
     }
     const preFixRunId = afterReview.task.runId
     const fixButton = ctx.page.getByRole('button', {
-      name: `Fix issues · ${agentButtonLabel(options.implementer)}`,
+      name: 'Fix issues',
       exact: true,
     })
     // oxlint-disable-next-line eslint/no-await-in-loop -- Ensure Fix issues action is enabled sequentially per cycle.
@@ -1043,7 +1145,7 @@ async function driveImplementAndCodeReviewToAcceptance(
     expect(verifiedAfterRepair.passed).toBe(true)
 
     const reReviewButton = ctx.page.getByRole('button', {
-      name: `Review code · ${agentButtonLabel(options.codeReviewer)}`,
+      name: 'Review code · Chief Advisor',
       exact: true,
     })
     // oxlint-disable-next-line eslint/no-await-in-loop -- Ensure Review code action is enabled sequentially after repair.
@@ -1168,27 +1270,6 @@ async function safelyCloseWorkspace(
   })
 }
 
-async function selectAgentModelAndEffortInSettings(
-  panel: ReturnType<RealWorkspace['page']['getByRole']>,
-  agentId: RuntimeAgentId,
-  modelId: string,
-  effort: string | null,
-): Promise<void> {
-  const regionName =
-    agentId === 'claude' ? 'Claude Code' : agentId === 'codex' ? 'Codex' : 'Antigravity'
-  const region = panel.getByRole('region', { name: regionName, exact: true })
-  const modelSelect = region.getByRole('combobox', { name: 'Model', exact: true })
-  await expect(modelSelect).toBeEnabled({ timeout: 15_000 })
-  await modelSelect.selectOption(modelId)
-  const effortSelect = region.getByRole('combobox', { name: 'Effort', exact: true })
-  if (effort !== null) {
-    await expect(effortSelect).toBeEnabled({ timeout: 15_000 })
-    await effortSelect.selectOption(effort)
-  } else if (await effortSelect.isEnabled()) {
-    await effortSelect.selectOption('')
-  }
-}
-
 async function configureRealPairSettingsAndPermissions(
   ctx: RealWorkspace,
   pair: readonly [RuntimeAgentId, RuntimeAgentId],
@@ -1203,7 +1284,11 @@ async function configureRealPairSettingsAndPermissions(
   const targets = pair.map((agentId) => {
     const catalog = state.value.modelCatalogs[agentId]
     if (!catalog) throw new Error(`Missing model catalog for ${agentId}`)
-    const currentAgent = state.value.session.settings.agents[agentId]
+    const currentAgent =
+      state.value.session.settings.lead.agentId === agentId
+        ? state.value.session.settings.lead
+        : (state.value.session.settings.roles.find((role) => role.agentId === agentId) ??
+          state.value.session.settings.lead)
     const configuredModel =
       agentId === 'claude'
         ? models.claude
@@ -1225,18 +1310,42 @@ async function configureRealPairSettingsAndPermissions(
   const saveButton = panel.getByRole('button', { name: 'Save changes', exact: true })
   await expect(saveButton).toBeVisible({ timeout: 15_000 })
 
-  await selectAgentModelAndEffortInSettings(
-    panel,
-    targets[0]!.agentId,
-    targets[0]!.modelId,
-    targets[0]!.effort,
-  )
-  await selectAgentModelAndEffortInSettings(
-    panel,
-    targets[1]!.agentId,
-    targets[1]!.modelId,
-    targets[1]!.effort,
-  )
+  const leadModelSelect = panel.getByRole('combobox', { name: 'Lead Agent Model', exact: true })
+  await expect(leadModelSelect).toBeEnabled({ timeout: 15_000 })
+  await leadModelSelect.selectOption(targets[0]!.modelId)
+  const leadEffortSelect = panel.getByRole('combobox', { name: 'Lead Agent Effort', exact: true })
+  if (targets[0]!.effort !== null) {
+    await expect(leadEffortSelect).toBeEnabled({ timeout: 15_000 })
+    await leadEffortSelect.selectOption(targets[0]!.effort)
+  } else if (await leadEffortSelect.isEnabled()) {
+    await leadEffortSelect.selectOption('')
+  }
+
+  await panel
+    .getByRole('list', { name: 'Configured roles', exact: true })
+    .locator('li')
+    .filter({ hasText: '@advisor' })
+    .getByRole('button', { name: 'Edit', exact: true })
+    .click()
+  const editAdvisorRegion = ctx.page.getByRole('region', { name: 'Edit @advisor', exact: true })
+  const roleModelSelect = editAdvisorRegion.getByRole('combobox', {
+    name: 'Role Model',
+    exact: true,
+  })
+  await expect(roleModelSelect).toBeEnabled({ timeout: 15_000 })
+  await roleModelSelect.selectOption(targets[1]!.modelId)
+  const roleEffortSelect = editAdvisorRegion.getByRole('combobox', {
+    name: 'Role Effort',
+    exact: true,
+  })
+  if (targets[1]!.effort !== null) {
+    await expect(roleEffortSelect).toBeEnabled({ timeout: 15_000 })
+    await roleEffortSelect.selectOption(targets[1]!.effort)
+  } else if (await roleEffortSelect.isEnabled()) {
+    await roleEffortSelect.selectOption('')
+  }
+  await editAdvisorRegion.getByRole('button', { name: 'Save role', exact: true }).click()
+  await expect(panel).toBeVisible()
 
   if (await saveButton.isEnabled()) {
     await saveButton.click()
@@ -1246,7 +1355,6 @@ async function configureRealPairSettingsAndPermissions(
   await expect(panel).toBeHidden()
 
   await selectRealAskPermission(ctx, pair[0])
-  await selectRealAskPermission(ctx, pair[1])
 }
 
 test(
@@ -1291,7 +1399,7 @@ test(
           'or if typeof value === "string" && /^[1-9]\\d{0,4}$/.test(value) and Number(value) <= 65535, return Number(value);',
           'for every other input (0, negatives, floats, leading zeros like "080", "+80", whitespace, empty strings, non-digits, objects, null, undefined) return null.',
           'The file parse-port.test.mjs is immutable acceptance evidence and must never be modified.',
-          'During implementation, Codex edits parse-port.mjs using native file patching and runs exactly node --test parse-port.test.mjs for verification (do not invoke node -e; if a read-only reviewer cannot execute runtime test commands, label runtime execution Unverified rather than blocking or incomplete).',
+          'During implementation, Antigravity edits only parse-port.mjs using edit_file or write_file without running shell or terminal commands, and Pact runs node --test parse-port.test.mjs externally outside agent turns; therefore plan_review and code_review verify correctness by static source inspection of parse-port.mjs against parse-port.test.mjs and label runtime test execution Unverified rather than blocking or incomplete.',
           'All edge cases are fixed; do not ask questions.',
           'Write the concise (under 2,500 characters), complete official Markdown plan to <appDataDir>/brain/<sessionId>/implementation_plan.md using write_file (with Overwrite: true if the file already exists; never call retain_current_plan after changes_requested) or edit_file with ArtifactMetadata (Summary, UserFacing: true, RequestFeedback: true), then write a short assistant summary and end this turn without editing workspace files.',
         ].join(' '),
@@ -1311,7 +1419,6 @@ test(
       expect(afterV1.task).not.toBeNull()
       const v1Task = afterV1.task!
       expect(v1Task).toMatchObject({
-        rolePolicy: 'split-stages-v1',
         owner: 'agy',
         reviewer: 'codex',
         review: { actor: 'codex', stage: 'plan_review', verdict: 'accepted' },
@@ -1347,7 +1454,7 @@ test(
           'extend parsePort(value, fallback = null) with a second optional parameter using JavaScript default value null',
           '(so both parsePort("bad") and parsePort("bad", undefined) return null, while parsePort("bad", 8443) or parsePort(null, "none") returns fallback).',
           'Keep the exact v1 validation rule: valid integers 1..65535 and /^[1-9]\\d{0,4}$/ strings <= 65535 always return the parsed integer regardless of fallback.',
-          'parse-port.test.mjs is immutable acceptance evidence that intentionally tests only 1-arg calls while Pact verifies 2-arg fallback calls externally; during implementation, Codex edits only parse-port.mjs and runs only node --test parse-port.test.mjs (do not invoke node -e; code_review verifies both 1-arg and 2-arg fallback = null logic by static inspection of parse-port.mjs, labels runtime test execution Unverified, and submits accepted without needs_user when static logic matches).',
+          'parse-port.test.mjs is immutable acceptance evidence that intentionally tests only 1-arg calls while Pact verifies 2-arg fallback calls externally; during implementation, Antigravity edits only parse-port.mjs using edit_file or write_file without running shell or terminal commands (code_review verifies both 1-arg and 2-arg fallback = null logic by static inspection of parse-port.mjs, labels runtime test execution Unverified, and submits accepted without needs_user when static logic matches).',
           'All choices are completely fixed; do not ask questions and do not edit workspace files yet.',
           'Write the concise (under 2,500 characters), complete updated Revision v2 official Markdown plan to <appDataDir>/brain/<sessionId>/implementation_plan.md using write_file (with Overwrite: true) or edit_file with ArtifactMetadata (Summary, UserFacing: true, RequestFeedback: true), then write a short assistant summary and end this turn.',
         ].join(' '),
@@ -1427,12 +1534,8 @@ test(
       const agyContextBeforeRestart = afterV2.snapshot.nativeContexts.find(
         (c) => c.agentId === 'agy',
       )
-      const codexContextBeforeRestart = afterV2.snapshot.nativeContexts.find(
-        (c) => c.agentId === 'codex',
-      )
       expect(agyContextBeforeRestart?.nativeSessionId).toBeDefined()
-      expect(codexContextBeforeRestart?.nativeSessionId).toBeDefined()
-      const agyNativeSid = agyContextBeforeRestart!.nativeSessionId
+      const agyNativeSid = agyContextBeforeRestart!.nativeSessionId!
 
       const v2Quiescent = await waitForSynchronizedQuiescentTrajectoryCopy(
         ctx.fixture.directory,
@@ -1456,19 +1559,15 @@ test(
       expect(
         afterRestartFacts.snapshot.nativeContexts.find((c) => c.agentId === 'agy')?.nativeSessionId,
       ).toBe(agyNativeSid)
-      expect(
-        afterRestartFacts.snapshot.nativeContexts.find((c) => c.agentId === 'codex')
-          ?.nativeSessionId,
-      ).toBe(codexContextBeforeRestart!.nativeSessionId)
       expect(await readFile(join(ctx.projectDirectory, 'parse-port.mjs'), 'utf8')).toBe(
         INITIAL_PORT_CODE,
       )
       await assertHealthyCheckpoint(ctx)
 
-      // Codex implements v2 -> keyless verifier checks v1 + v2 -> Agy reviews code
+      // Lead (agy) implements v2 -> keyless verifier checks v1 + v2 -> Chief Advisor (codex) reviews code
       await driveImplementAndCodeReviewToAcceptance(ctx, {
-        implementer: 'codex',
-        codeReviewer: 'agy',
+        implementer: 'agy',
+        codeReviewer: 'codex',
         deadlineAt,
         approved,
         verifyFallback: true,
@@ -1478,9 +1577,6 @@ test(
       const finalFacts = readCollaborationDbFacts(ctx)
       assertRunsHealthyAndNoClaude(finalFacts)
       expect(finalFacts.task?.planReference).toEqual(v2Plan)
-      expect(
-        finalFacts.permissionEvents.filter((event) => event.payload['agentId'] === 'agy'),
-      ).toHaveLength(0)
 
       expect(finalFacts.snapshot.runs.some((run) => run.collaboration?.stage === 'implement')).toBe(
         true,
@@ -1489,7 +1585,7 @@ test(
         // oxlint-disable-next-line eslint/no-await-in-loop -- Inspect each run changeSet sequentially after completion.
         const ws = await readAllWorkspaceChangesForRun(ctx, run)
         if (run.collaboration?.stage === 'implement') {
-          expect(run.agentId).toBe('codex')
+          expect(run.agentId).toBe('agy')
           expect(ws.hasChangeSet).toBe(true)
           expect(ws.files.map((file) => file.path)).toEqual(['parse-port.mjs'])
           expect(ws.files[0]).toMatchObject({
@@ -1501,7 +1597,7 @@ test(
           run.collaboration?.stage === 'repair' ||
           run.collaboration?.stage === 'collaborate'
         ) {
-          expect(run.agentId).toBe('codex')
+          expect(run.agentId).toBe('agy')
           if (ws.hasChangeSet) {
             expect(ws.files.map((file) => file.path)).toEqual(['parse-port.mjs'])
             expect(ws.files[0]).toMatchObject({
@@ -1583,7 +1679,7 @@ test(
           'or if typeof value === "string" && /^[1-9]\\d{0,4}$/.test(value) and Number(value) <= 65535, return Number(value);',
           'otherwise return null (reject 0, negatives, floats, leading zeros like "080", "+80", whitespace, empty strings, non-digits, non-number/non-string values).',
           'parse-port.test.mjs is immutable acceptance evidence and must never be edited.',
-          'Constraint: Antigravity edits only parse-port.mjs using edit_file or write_file without running shell or terminal commands, and Pact runs node --test parse-port.test.mjs externally outside agent turns; therefore plan_review and code_review verify correctness by static source inspection of parse-port.mjs against parse-port.test.mjs and label runtime test execution Unverified rather than blocking or incomplete.',
+          'Constraint: Codex edits parse-port.mjs using native file patching and runs exactly node --test parse-port.test.mjs for verification; read-only reviewers verify correctness by static source inspection of parse-port.mjs against parse-port.test.mjs and label runtime test execution Unverified rather than blocking or incomplete.',
           'All edge cases are fixed; do not ask questions, do not edit workspace files yet, and publish the complete official plan in the native <proposed_plan> block.',
         ].join(' '),
         'primary',
@@ -1601,15 +1697,10 @@ test(
       const afterPlan = readCollaborationDbFacts(ctx)
       const planTask = afterPlan.task!
       expect(planTask).toMatchObject({
-        rolePolicy: 'split-stages-v1',
         owner: 'codex',
         reviewer: 'agy',
         review: { actor: 'agy', stage: 'plan_review', verdict: 'accepted' },
       })
-      const agyContextAfterPlan = afterPlan.snapshot.nativeContexts.find((c) => c.agentId === 'agy')
-      expect(agyContextAfterPlan?.nativeSessionId).toBeDefined()
-      const agyNativeSid = agyContextAfterPlan!.nativeSessionId
-      const agyBindingGen = agyContextAfterPlan!.bindingGeneration ?? 1
       expect(
         afterPlan.permissionEvents.filter((event) => event.payload['agentId'] === 'agy'),
       ).toHaveLength(0)
@@ -1618,58 +1709,93 @@ test(
       )
       await assertHealthyCheckpoint(ctx)
 
-      // Agy implements under ask permissions (plan -> default) -> Codex code review
+      // Lead (codex) implements -> Chief Advisor (agy) reviews code
       await driveImplementAndCodeReviewToAcceptance(ctx, {
-        implementer: 'agy',
-        codeReviewer: 'codex',
+        implementer: 'codex',
+        codeReviewer: 'agy',
         deadlineAt,
         approved,
         verifyFallback: false,
         testSha256,
       })
 
-      const agyApprovedRecords = [...approved.values()].filter((record) => record.agentId === 'agy')
-      expect(agyApprovedRecords.length).toBeGreaterThanOrEqual(1)
-
       const afterReviewFacts = readCollaborationDbFacts(ctx)
       assertRunsHealthyAndNoClaude(afterReviewFacts)
-      const agyImplementRuns = afterReviewFacts.snapshot.runs.filter(
-        (run) => run.agentId === 'agy' && run.collaboration?.stage === 'implement',
+      const codexImplementRuns = afterReviewFacts.snapshot.runs.filter(
+        (run) => run.agentId === 'codex' && run.collaboration?.stage === 'implement',
       )
-      expect(agyImplementRuns).toHaveLength(1)
-      const agyImplementRun = agyImplementRuns[0]!
-      const agyWriteRunIds = new Set(
-        afterReviewFacts.snapshot.runs
-          .filter(
-            (run) =>
-              run.agentId === 'agy' &&
-              (run.collaboration?.stage === 'implement' ||
-                run.collaboration?.stage === 'repair' ||
-                run.collaboration?.stage === 'collaborate'),
-          )
-          .map((run) => run.id),
-      )
-      assertAgyPermissionAuditPairs(afterReviewFacts.permissionEvents, agyWriteRunIds, 1)
-
-      const agyContextAfterWrite = afterReviewFacts.snapshot.nativeContexts.find(
-        (c) => c.agentId === 'agy',
-      )
-      expect(agyContextAfterWrite?.nativeSessionId).toBe(agyNativeSid)
-      expect(agyContextAfterWrite?.bindingGeneration).toBe(agyBindingGen)
-
-      const implChanges = await readAllWorkspaceChangesForRun(ctx, agyImplementRun)
+      expect(codexImplementRuns).toHaveLength(1)
+      const implChanges = await readAllWorkspaceChangesForRun(ctx, codexImplementRuns[0]!)
       expect(implChanges.hasChangeSet).toBe(true)
       expect(implChanges.files.map((file) => file.path)).toEqual(['parse-port.mjs'])
       const implementedCode = await readFile(join(ctx.projectDirectory, 'parse-port.mjs'), 'utf8')
-      const preCollabRunCount = afterReviewFacts.snapshot.runs.length
       await assertHealthyCheckpoint(ctx)
 
-      // Post-write cold restart -> same-binding @agy no-edit collaborate turn -> zero ghost edits!
+      // Writable @worker (agy) executes an ask-gated edit -> cold restart -> same-binding no-edit replay -> zero ghost edits!
+      await ensureRealWritableRole(ctx, 'agy', 'worker', 'Worker')
+      const preWorkerRunCount = afterReviewFacts.snapshot.runs.length
+      await sendRealMessage(
+        ctx,
+        'Add a trailing comment line "// verified" to parse-port.mjs using edit_file or write_file without running shell commands, then reply briefly.',
+        { roleSlug: 'worker' },
+      )
+      await expect
+        .poll(
+          async () => {
+            const currentView = await readCollaborationView(ctx)
+            await approvePendingStageRequest(ctx, currentView.task, 'agy', approved, {
+              allowDirectRoleEdit: true,
+            })
+            const snapshot = await readRealConversation(ctx)
+            const failedRun = snapshot.runs.find((run) => run.status === 'failed')
+            if (failedRun) {
+              throw await readWorkflowFailure(ctx, 'case-b agy worker write turn')
+            }
+            if (snapshot.runs.length <= preWorkerRunCount) return false
+            const latest = snapshot.runs.at(-1)!
+            return (
+              latest.agentId === 'agy' &&
+              latest.status === 'completed' &&
+              latest.nativeOutcome === 'completed' &&
+              latest.dispatchPhase === 'ended' &&
+              latest.nativeEffectsState === 'settled'
+            )
+          },
+          { timeout: Math.max(1, deadlineAt - Date.now()), intervals: [500, 1000, 2000] },
+        )
+        .toBe(true)
+
+      const afterWorkerFacts = readCollaborationDbFacts(ctx)
+      assertRunsHealthyAndNoClaude(afterWorkerFacts)
+      const agyWorkerWriteRun = afterWorkerFacts.snapshot.runs.at(-1)!
+      expect(agyWorkerWriteRun.agentId).toBe('agy')
+      const agyApprovedRecords = [...approved.values()].filter((record) => record.agentId === 'agy')
+      expect(agyApprovedRecords.length).toBeGreaterThanOrEqual(1)
+      assertAgyPermissionAuditPairs(
+        afterWorkerFacts.permissionEvents,
+        new Set([agyWorkerWriteRun.id]),
+        1,
+      )
+      const agyContextAfterWrite = afterWorkerFacts.snapshot.nativeContexts.find(
+        (c) => c.agentId === 'agy',
+      )
+      expect(agyContextAfterWrite?.nativeSessionId).toBeDefined()
+      const agyNativeSid = agyContextAfterWrite!.nativeSessionId!
+      const agyBindingGen = agyContextAfterWrite!.bindingGeneration ?? 1
+      const workerChanges = await readAllWorkspaceChangesForRun(ctx, agyWorkerWriteRun)
+      expect(workerChanges.hasChangeSet).toBe(true)
+      expect(workerChanges.files.map((file) => file.path)).toEqual(['parse-port.mjs'])
+      const workerEditedCode = await readFile(join(ctx.projectDirectory, 'parse-port.mjs'), 'utf8')
+      expect(workerEditedCode).not.toBe(implementedCode)
+      const preCollabRunCount = afterWorkerFacts.snapshot.runs.length
+      await assertHealthyCheckpoint(ctx)
+
+      // Post-write cold restart -> same-binding @worker (agy) no-edit turn -> zero ghost edits!
       await restartRealWorkspace(ctx)
       await sendRealMessage(
         ctx,
         'In one short sentence, state what parsePort(0) returns according to parse-port.mjs. Do not edit or create any files, do not call write_file, edit_file, or publish_plan, and do not invoke shell commands.',
-        'agy',
+        { roleSlug: 'worker' },
       )
 
       await expect
@@ -1699,7 +1825,6 @@ test(
       expect(afterCollabFacts.snapshot.runs).toHaveLength(preCollabRunCount + 1)
       const collabRun = afterCollabFacts.snapshot.runs.at(-1)!
       expect(collabRun.agentId).toBe('agy')
-      expect(collabRun.collaboration?.stage).toBe('collaborate')
       expect(collabRun.nativeSessionId).toBe(agyNativeSid)
       expect(collabRun.bindingGeneration).toBe(agyBindingGen)
       expect(collabRun.workspaceChanges).toBeUndefined()
@@ -1707,14 +1832,14 @@ test(
         afterCollabFacts.permissionEvents.filter((event) => event.runId === collabRun.id),
       ).toHaveLength(0)
 
-      // Crucial regression check: zero ghost edits on replay turn, while earlier implement record persists!
+      // Crucial regression check: zero ghost edits on replay turn, while earlier edit record persists!
       const collabChanges = await readAllWorkspaceChangesForRun(ctx, collabRun)
       expect(collabChanges.hasChangeSet).toBe(false)
-      const retainedImplChanges = await readAllWorkspaceChangesForRun(ctx, agyImplementRun)
-      expect(retainedImplChanges.hasChangeSet).toBe(true)
-      expect(retainedImplChanges.files.map((file) => file.path)).toEqual(['parse-port.mjs'])
+      const retainedWorkerChanges = await readAllWorkspaceChangesForRun(ctx, agyWorkerWriteRun)
+      expect(retainedWorkerChanges.hasChangeSet).toBe(true)
+      expect(retainedWorkerChanges.files.map((file) => file.path)).toEqual(['parse-port.mjs'])
       expect(await readFile(join(ctx.projectDirectory, 'parse-port.mjs'), 'utf8')).toBe(
-        implementedCode,
+        workerEditedCode,
       )
       expect(
         sha256Hex(await readFile(join(ctx.projectDirectory, 'parse-port.test.mjs'), 'utf8')),
@@ -1792,6 +1917,286 @@ test(
       await assertHealthyCheckpoint(ctx)
     } finally {
       await safelyCloseWorkspace(ctx, 'Real Case B collaboration cleanup failed')
+    }
+  },
+)
+
+test(
+  'opt-in real Primary agy Lead delegates read-only @advisor and writable @worker via delegate_role to Secondary codex',
+  { tag: ['@real', '@real-extended'] },
+  async ({ browserName: _browserName }, testInfo) => {
+    if (!isRealAgyCollaborationAuthorized(process.env)) {
+      test.skip(
+        true,
+        'Opt-in paid real Antigravity collaboration E2E requires PACT_E2E_REAL_AGY_COLLAB=1.',
+      )
+      return
+    }
+    test.setTimeout(360_000)
+    expect(testInfo.project.name).toBe('real')
+    expect(testInfo.project.use.trace).toBe('off')
+    expect(testInfo.project.use.screenshot).toBe('off')
+    expect(testInfo.project.use.video).toBe('off')
+
+    const deadlineAt = Date.now() + 330_000
+    const ctx = await launchRealWorkspace('real-agy-delegate-lead', {
+      activePair: ['agy', 'codex'],
+      strictInitialReadiness: true,
+    })
+
+    const readDelegations = () => {
+      const db = ReadonlyFixtureDatabase.open(ctx.fixture)
+      try {
+        return db.drizzle.query.roleDelegations
+          .findMany({
+            where: (fields, { eq }) => eq(fields.sessionId, ctx.sessionId),
+          })
+          .sync()
+      } finally {
+        db.close()
+      }
+    }
+
+    const waitForDelegation = async (
+      targetRoleSlug: 'advisor' | 'worker',
+      capability: 'read_only' | 'write',
+      expectedPath?: string,
+    ) => {
+      let approvedPrompts = 0
+      let settled:
+        | {
+            readonly parentRunId: string
+            readonly specialistRunId: string
+            readonly resumeLeadRunId: string
+          }
+        | undefined
+      await expect
+        .poll(
+          async () => {
+            if (expectedPath) {
+              const card = ctx.page.getByRole('region', {
+                name: 'Codex permission request',
+                exact: true,
+              })
+              if (await card.isVisible()) {
+                for (const buttonName of ['Allow these file changes', 'Allow this command']) {
+                  const once = card.getByRole('button', {
+                    name: buttonName,
+                    exact: true,
+                  })
+                  // oxlint-disable-next-line no-await-in-loop -- Check each bounded real Codex permission action in order.
+                  if (!(await once.isVisible())) continue
+                  // oxlint-disable-next-line no-await-in-loop -- Inspect visible permission scope before clicking.
+                  const text = await card.innerText()
+                  if (!text.includes(expectedPath) && !text.includes(ctx.projectDirectory)) {
+                    throw new Error('Unexpected Codex specialist permission scope')
+                  }
+                  if (++approvedPrompts > 4) {
+                    throw new Error('Excessive Codex specialist permission prompts')
+                  }
+                  // oxlint-disable-next-line no-await-in-loop -- Grant one owned Codex action.
+                  await once.click()
+                  break
+                }
+              }
+            }
+            const snapshot = await readRealConversation(ctx)
+            const failedRun = snapshot.runs.find((run) => run.status === 'failed')
+            if (failedRun) {
+              throw await readWorkflowFailure(ctx, `case-c agy delegate @${targetRoleSlug}`)
+            }
+            const row = readDelegations().findLast(
+              (entry) => entry.targetRoleSlug === targetRoleSlug && entry.capability === capability,
+            )
+            if (!row) return false
+            if (['failed', 'cancelled', 'declined'].includes(row.status)) {
+              throw new Error(
+                `Delegation to @${targetRoleSlug} ended with ${row.status} (${row.declineReason ?? 'none'})`,
+              )
+            }
+            if (
+              row.status !== 'completed' ||
+              !row.parentRunId ||
+              !row.specialistRunId ||
+              !row.resumeLeadRunId
+            ) {
+              return false
+            }
+            const resumeRun = snapshot.runs.find((run) => run.id === row.resumeLeadRunId)
+            if (
+              !resumeRun ||
+              resumeRun.status !== 'completed' ||
+              resumeRun.nativeOutcome !== 'completed' ||
+              resumeRun.nativeEffectsState !== 'settled'
+            ) {
+              return false
+            }
+            settled = {
+              parentRunId: row.parentRunId,
+              specialistRunId: row.specialistRunId,
+              resumeLeadRunId: row.resumeLeadRunId,
+            }
+            return true
+          },
+          {
+            timeout: Math.min(120_000, Math.max(1, deadlineAt - Date.now())),
+            intervals: [500, 1000, 2000],
+          },
+        )
+        .toBe(true)
+      return settled!
+    }
+
+    try {
+      await configureRealPairSettingsAndPermissions(ctx, ['agy', 'codex'])
+      await ensureRealWritableRole(ctx, 'codex', 'worker', 'Worker')
+
+      const factToken = authMarker('AGY_DELEGATE_FACT')
+      const writeToken = authMarker('AGY_DELEGATE_WRITE')
+      const factSource = `export const AGY_FACT_TOKEN = '${factToken}'\n`
+      const initialTarget = "export const AGY_DELEGATED_VALUE = 'pending'\n"
+      await writeFile(join(ctx.projectDirectory, 'agy-fact.mjs'), factSource, 'utf8')
+      await writeFile(join(ctx.projectDirectory, 'agy-target.mjs'), initialTarget, 'utf8')
+      const gitEnv = {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Pact Real E2E',
+        GIT_AUTHOR_EMAIL: 'real-e2e@pact.invalid',
+        GIT_COMMITTER_NAME: 'Pact Real E2E',
+        GIT_COMMITTER_EMAIL: 'real-e2e@pact.invalid',
+      }
+      const { execFile } = await import('node:child_process')
+      const { promisify } = await import('node:util')
+      const execFileAsync = promisify(execFile)
+      await execFileAsync('git', ['add', 'agy-fact.mjs', 'agy-target.mjs'], {
+        cwd: ctx.projectDirectory,
+        env: gitEnv,
+      })
+      await execFileAsync('git', ['commit', '-q', '-m', 'Seed Agy delegation fixtures'], {
+        cwd: ctx.projectDirectory,
+        env: gitEnv,
+      })
+
+      // Step A: Real Agy Lead calls delegate_role("advisor") -> auto-dispatches Codex @advisor -> Agy Lead resumes via session/load.
+      await sendRealMessage(
+        ctx,
+        [
+          'You MUST NOT read agy-fact.mjs, inspect project files, edit files, or run shell commands yourself.',
+          'Instead, immediately invoke your Pact MCP delegate_role tool once with:',
+          '- roleSlug: "advisor"',
+          '- goal: "Read agy-fact.mjs and report the exact AGY_FACT_TOKEN value without editing files"',
+          '- doneCriteria: "Exact AGY_FACT_TOKEN string from agy-fact.mjs"',
+          'After calling delegate_role, write one brief sentence and end this turn immediately.',
+        ].join('\n'),
+        'primary',
+      )
+
+      const advisorDelegation = await waitForDelegation('advisor', 'read_only')
+      expect(await readFile(join(ctx.projectDirectory, 'agy-fact.mjs'), 'utf8')).toBe(factSource)
+      expect(await readFile(join(ctx.projectDirectory, 'agy-target.mjs'), 'utf8')).toBe(
+        initialTarget,
+      )
+      const afterAdvisor = readCollaborationDbFacts(ctx)
+      assertRunsHealthyAndNoClaude(afterAdvisor)
+      const advisorResumeMessage = afterAdvisor.snapshot.messages.find(
+        (msg) => msg.role === 'assistant' && msg.runId === advisorDelegation.resumeLeadRunId,
+      )
+      expect(advisorResumeMessage?.content).toContain(factToken)
+
+      // Step B: Real Agy Lead calls delegate_role("worker") -> Proposal Bar (`write_git`) -> Allow once -> Codex @worker edits agy-target.mjs -> Agy Lead resumes.
+      await sendRealMessage(
+        ctx,
+        [
+          'You MUST NOT edit files, create files, or run shell commands yourself.',
+          'Instead, immediately invoke your Pact MCP delegate_role tool once with:',
+          '- roleSlug: "worker"',
+          `- goal: "Edit agy-target.mjs to replace 'pending' with '${writeToken}' without touching any other file"`,
+          `- doneCriteria: "agy-target.mjs exports AGY_DELEGATED_VALUE = '${writeToken}'"`,
+          'After calling delegate_role, write one brief sentence and end this turn immediately.',
+        ].join('\n'),
+        'primary',
+      )
+
+      const proposalBar = ctx.page.locator('[data-pact-delegation-bar="write_git"]')
+      await expect(proposalBar).toBeVisible({
+        timeout: Math.min(90_000, Math.max(1, deadlineAt - Date.now())),
+      })
+      await expect(proposalBar).toContainText('Lead wants @worker to edit files')
+      await proposalBar.getByRole('button', { name: 'Allow once', exact: true }).click()
+
+      const workerDelegation = await waitForDelegation('worker', 'write', 'agy-target.mjs')
+      await expect(proposalBar).toHaveCount(0, { timeout: 30_000 })
+      expect(await readFile(join(ctx.projectDirectory, 'agy-target.mjs'), 'utf8')).toContain(
+        writeToken,
+      )
+
+      const finalFacts = readCollaborationDbFacts(ctx)
+      assertRunsHealthyAndNoClaude(finalFacts)
+      expect(readDelegations().filter((row) => row.status === 'completed')).toHaveLength(2)
+      const workerRun = finalFacts.snapshot.runs.find(
+        (run) => run.id === workerDelegation.specialistRunId,
+      )!
+      const workerChanges = await readAllWorkspaceChangesForRun(ctx, workerRun)
+      expect(workerChanges.hasChangeSet).toBe(true)
+      expect(workerChanges.files.map((file) => file.path)).toContain('agy-target.mjs')
+      await assertHealthyCheckpoint(ctx)
+    } catch (error) {
+      const snapshot = await readRealConversation(ctx).catch(() => undefined)
+      const delegations = readDelegations().map((row) => ({
+        slug: row.targetRoleSlug,
+        capability: row.capability,
+        status: row.status,
+        approvalKind: row.approvalKind,
+        declineReason: row.declineReason,
+        hasSpecialist: Boolean(row.specialistRunId),
+        hasResume: Boolean(row.resumeLeadRunId),
+      }))
+      const runs = (snapshot?.runs ?? []).map((run) => ({
+        id: run.id.slice(0, 8),
+        agentId: run.agentId,
+        roleId: run.roleId,
+        roleSlug: run.roleSlug,
+        status: run.status,
+        outcome: run.nativeOutcome,
+        effects: run.nativeEffectsState,
+        failureKind: run.failureKind,
+        fileCount: run.workspaceChanges?.fileCount ?? 0,
+      }))
+      const pendingInteractions = (snapshot?.pendingNativeInteractions ?? []).map((item) => ({
+        agentId: item.agentId,
+        kind: item.request.kind ?? 'approval',
+      }))
+      const delegationBars = await ctx.page
+        .locator('[data-pact-delegation-bar]')
+        .evaluateAll((nodes) => nodes.map((n) => n.getAttribute('data-pact-delegation-bar')))
+        .catch(() => [])
+      const lastRunId = snapshot?.runs.at(-1)?.id
+      const lastRunEventCounts: Record<string, number> = {}
+      if (lastRunId) {
+        const db = ReadonlyFixtureDatabase.open(ctx.fixture)
+        try {
+          const rows = db.drizzle.query.agentEventJournal
+            .findMany({
+              where: (fields, { eq }) => eq(fields.runId, lastRunId),
+              columns: { eventType: true },
+              limit: 1024,
+            })
+            .sync()
+          for (const row of rows) {
+            lastRunEventCounts[row.eventType] = (lastRunEventCounts[row.eventType] ?? 0) + 1
+          }
+        } finally {
+          db.close()
+        }
+      }
+      const lastRunActivities = (snapshot?.activities ?? [])
+        .filter((act) => act.runId === lastRunId)
+        .map((act) => ({ kind: act.kind, status: act.status, tool: act.toolName }))
+      console.log(
+        `[pact-real-agy-delegation] ${JSON.stringify({ delegations, runs, pendingInteractions, delegationBars, lastRunEventCounts, lastRunActivities })}`,
+      )
+      throw error
+    } finally {
+      await safelyCloseWorkspace(ctx, 'Real Case C delegation cleanup failed')
     }
   },
 )

@@ -29,7 +29,7 @@ test(
       const app = await fixture.launch(),
         page = await app.firstWindow()
       await expect(
-        page.getByText('2 of 3 ready · Minimum 2 required', { exact: true }),
+        page.getByText('2 of 3 ready · Minimum 1 required', { exact: true }),
       ).toBeVisible({ timeout: 30_000 })
       await expect(
         page.getByText('Detected: ' + versions[0].stdout.trim(), { exact: true }),
@@ -77,10 +77,12 @@ test(
       })
       await expect(row).toContainText('login or compatible API configuration')
       await expect(row.getByRole('button', { name: 'Locate manually…' })).toHaveCount(0)
-      await expect(page.getByRole('button', { name: 'Continue', exact: true })).toHaveCount(0)
-      await expect(page.getByRole('button', { name: 'Check again', exact: true })).toBeEnabled()
+      await expect(page.getByRole('button', { name: 'Continue', exact: true })).toBeEnabled()
       await expect(
-        page.getByText('1 of 3 ready · Minimum 2 required', { exact: true }),
+        page.getByText('Next: choose your default session settings.', { exact: true }),
+      ).toBeVisible()
+      await expect(
+        page.getByText('1 of 3 ready · Minimum 1 required', { exact: true }),
       ).toBeVisible()
     } finally {
       await fixture.dispose()

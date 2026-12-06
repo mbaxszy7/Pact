@@ -31,8 +31,8 @@ await test('the old native contract retains its pin while the fixed execution in
   assert.equal(execution.directory, 'pact-codex-execution-cli')
   assert.equal(execution.files, codexExecutionNativeFiles)
   assert.equal(execution.cases, codexExecutionNativeCases)
-  assert.equal(codexExecutionNativeFiles.length, 3)
-  assert.equal(new Set(codexExecutionNativeFiles).size, 3)
+  assert.equal(codexExecutionNativeFiles.length, 1)
+  assert.equal(new Set(codexExecutionNativeFiles).size, 1)
   assert(Object.isFrozen(codexExecutionNativeFiles))
   assert(Object.isFrozen(codexExecutionNativeCases))
   const sources = await Promise.all(
