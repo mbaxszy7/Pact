@@ -432,12 +432,12 @@ await test('CI report entry rejects local or null metadata while preserving ever
 })
 
 await test('opt-in extended Antigravity case is deferred when not opted in and strictly evaluated when opted in or executed', () => {
-  const agyCases = realCases.filter((item) => item.optIn === 'PACT_E2E_REAL_AGY')
-  assert.equal(agyCases.length, 2)
+  const agyCases = realCases.filter((item) => item.optIn === AGY_COLLAB_OPT_IN)
+  assert.equal(agyCases.length, 5)
   for (const agy of agyCases) {
     assert.equal(realCaseRequired({ ...agy, project: 'real' }, 'full', 'darwin', {}), false)
     assert.equal(
-      realCaseRequired({ ...agy, project: 'real' }, 'full', 'darwin', { PACT_E2E_REAL_AGY: '1' }),
+      realCaseRequired({ ...agy, project: 'real' }, 'full', 'darwin', { [AGY_COLLAB_OPT_IN]: '1' }),
       true,
     )
 
@@ -469,7 +469,7 @@ await test('opt-in extended Antigravity case is deferred when not opted in and s
       suite: 'full',
       gate: 'full',
       platform: 'darwin',
-      env: { PACT_E2E_REAL_AGY: '1' },
+      env: { [AGY_COLLAB_OPT_IN]: '1' },
     })
     const optedSkippedEntry = optedInSkipped.cases.find(
       (item) => item.path === agy.path && item.title === agy.title,
@@ -518,7 +518,7 @@ await test('agy collaboration gate requires opt-in, exact registered cases witho
     },
   ]
   const registeredCollabCases = agyCollaborationRealCases()
-  assert.equal(registeredCollabCases.length, 3)
+  assert.equal(registeredCollabCases.length, 5)
   const defaultGrep = new RegExp(agyCollaborationGrep(), 'u')
   for (const item of registeredCollabCases) {
     assert.equal(item.path, 'tests/e2e/agy-collaboration-real.spec.ts')

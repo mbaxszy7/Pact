@@ -70,6 +70,7 @@ export interface RealWorkspace {
   projectDirectory: string
   sessionId: string
   activePair?: readonly [RuntimeAgentId, RuntimeAgentId]
+  readyAgents?: readonly RuntimeAgentId[]
   strictInitialReadiness?: boolean
 }
 
@@ -104,10 +105,7 @@ export async function waitForWindowsRuntimeReady(
   await expect(notice).toHaveCount(0, { timeout: remaining() })
 }
 
-async function waitForPairReady(
-  page: Page,
-  pair: readonly [RuntimeAgentId, RuntimeAgentId],
-): Promise<void> {
+async function waitForAgentsReady(page: Page, agents: readonly RuntimeAgentId[]): Promise<void> {
   await expect
     .poll(
       async () =>
@@ -119,24 +117,38 @@ async function waitForPairReady(
                 (id) => state.value.agents.find((agent) => agent.agentId === id)?.state ?? null,
               )
             : []
-        }, pair),
+        }, agents),
       { timeout: 30_000 },
     )
-    .toEqual(['ready', 'ready'])
+    .toEqual(agents.map(() => 'ready'))
 }
 
 export async function launchRealWorkspace(
   name: string,
-  options: Pick<RuntimeFixtureOptions, 'transportFault' | 'activePair' | 'configuration'> & {
+  options: Pick<
+    RuntimeFixtureOptions,
+    'transportFault' | 'activePair' | 'providerProfile' | 'configuration'
+  > & {
+    readyAgents?: readonly RuntimeAgentId[]
     strictInitialReadiness?: boolean
   } = {},
 ): Promise<RealWorkspace> {
-  const { strictInitialReadiness, ...fixtureOptions } = options
+  const { strictInitialReadiness, readyAgents, ...fixtureOptions } = options
   const expectedPair: readonly [RuntimeAgentId, RuntimeAgentId] = options.activePair ?? [
     'claude',
     'codex',
   ]
-  const fixture = await createRuntimeFixture({ mode: 'real', ...fixtureOptions })
+  const expectedReadyAgents: readonly RuntimeAgentId[] = readyAgents ?? expectedPair
+  const inferredProfile =
+    fixtureOptions.providerProfile ??
+    (expectedReadyAgents.includes('agy') && expectedReadyAgents.includes('claude')
+      ? 'all'
+      : undefined)
+  const fixture = await createRuntimeFixture({
+    mode: 'real',
+    ...fixtureOptions,
+    ...(inferredProfile ? { providerProfile: inferredProfile } : {}),
+  })
   try {
     const projectDirectory = await fixture.createProjectDirectory(name)
     const app = await fixture.launch()
@@ -146,7 +158,7 @@ export async function launchRealWorkspace(
       fixture,
       strictInitialReadiness ? { strictInitialReadiness: true } : {},
     )
-    await waitForPairReady(page, expectedPair)
+    await waitForAgentsReady(page, expectedReadyAgents)
     await app.evaluate(({ dialog }, path) => {
       Reflect.set(dialog, 'showOpenDialog', async () => ({ canceled: false, filePaths: [path] }))
     }, projectDirectory)
@@ -203,6 +215,7 @@ export async function launchRealWorkspace(
       projectDirectory,
       sessionId,
       activePair: expectedPair,
+      readyAgents: expectedReadyAgents,
       ...(strictInitialReadiness ? { strictInitialReadiness: true } : {}),
     }
   } catch (error) {
@@ -684,7 +697,10 @@ export async function restartRealWorkspace(context: RealWorkspace): Promise<void
     context.fixture,
     context.strictInitialReadiness ? { strictInitialReadiness: true } : {},
   )
-  await waitForPairReady(context.page, context.activePair ?? ['codex', 'claude'])
+  await waitForAgentsReady(
+    context.page,
+    context.readyAgents ?? context.activePair ?? ['codex', 'claude'],
+  )
   await selectRealSession(context, context.sessionId)
 }
 

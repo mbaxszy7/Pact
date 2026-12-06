@@ -413,22 +413,6 @@ export const realCases = [
     scenario: 'additional-regression',
   },
   {
-    path: 'tests/e2e/agy-real-provider.spec.ts',
-    title:
-      'opt-in local real Antigravity CLI smoke completes readiness, @agy prompt, cold SQLite verification, and Fork in isolated HOME',
-    tier: 'extended',
-    optIn: 'PACT_E2E_REAL_AGY',
-    scenario: 'additional-regression',
-  },
-  {
-    path: 'tests/e2e/agy-real-provider.spec.ts',
-    title:
-      'opt-in local real Antigravity CLI completes 2-turn plan_review on same binding with gemini-pro-orchestrator and ask permissionMode',
-    tier: 'extended',
-    optIn: 'PACT_E2E_REAL_AGY',
-    scenario: 'additional-regression',
-  },
-  {
     path: 'tests/e2e/role-delegation-real.spec.ts',
     title:
       'real Claude Lead delegates read-only @advisor and writable @worker via delegate_role with Proposal Bar approval',
@@ -462,6 +446,22 @@ export const realCases = [
     path: 'tests/e2e/agy-collaboration-real.spec.ts',
     title:
       'opt-in real Primary agy Lead delegates read-only @advisor and writable @worker via delegate_role to Secondary codex',
+    tier: 'extended',
+    optIn: 'PACT_E2E_REAL_AGY_COLLAB',
+    scenario: 'collaboration',
+  },
+  {
+    path: 'tests/e2e/agy-collaboration-real.spec.ts',
+    title:
+      'opt-in real Lead agy completes prompt, cold SQLite trajectory verification, and Fork in isolated HOME',
+    tier: 'extended',
+    optIn: 'PACT_E2E_REAL_AGY_COLLAB',
+    scenario: 'recovery',
+  },
+  {
+    path: 'tests/e2e/agy-collaboration-real.spec.ts',
+    title:
+      'opt-in real tri-agent collaboration coordinates Read-only agy Lead, claude @advisor, and codex @coder from /plan to code review',
     tier: 'extended',
     optIn: 'PACT_E2E_REAL_AGY_COLLAB',
     scenario: 'collaboration',

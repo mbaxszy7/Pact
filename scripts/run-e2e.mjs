@@ -837,7 +837,7 @@ export async function main({
   const effectiveLoadConfiguration =
     loadConfiguration ??
     (realProfile === 'agy-collaboration'
-      ? () => loadProviderConfiguration(undefined, env, {}, { profile: 'codex-agy' })
+      ? () => loadProviderConfiguration(undefined, env, {}, { profile: 'all' })
       : () => loadProviderConfiguration())
   let configuration
   let result

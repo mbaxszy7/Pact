@@ -67,6 +67,7 @@ import {
   loadProviderConfiguration,
   prepareProviderEnvironment,
   type AnyProviderConfiguration,
+  type ProviderConfigurationProfile,
 } from './provider-environment.js'
 import {
   writeWindowsNodeLauncher,
@@ -147,6 +148,7 @@ export interface RuntimeFixtureOptions {
   redactText?: (text: string) => string
   mode?: 'ui' | 'real' | 'deterministic'
   activePair?: readonly [RuntimeAgentId, RuntimeAgentId]
+  providerProfile?: ProviderConfigurationProfile
   configuration?: AnyProviderConfiguration
   transportFault?: NativeTransportFault
   firstUse?: boolean
@@ -604,19 +606,29 @@ export async function createRuntimeFixture(
       )
         throw new Error('A fixture activePair requires two distinct valid Agents')
     }
-    const useCodexAgyProfile =
-      mode === 'real' &&
-      Boolean(options.activePair?.includes('agy')) &&
-      !options.activePair?.includes('claude')
+    const effectiveRealProfile: ProviderConfigurationProfile =
+      options.providerProfile ??
+      (options.activePair?.includes('agy')
+        ? options.activePair.includes('claude')
+          ? 'all'
+          : 'codex-agy'
+        : 'default')
     // Missing credentials fail before creating an app, a CLI process or a Native Session.
     const configuration =
       mode === 'real'
         ? (options.configuration ??
-          (useCodexAgyProfile
-            ? await loadProviderConfiguration(undefined, process.env, {}, { profile: 'codex-agy' })
-            : process.env['PACT_E2E_PROVIDER_ENV_FILE']
-              ? await readCiProviderConfiguration()
-              : await loadProviderConfiguration()))
+          (effectiveRealProfile === 'all'
+            ? await loadProviderConfiguration(undefined, process.env, {}, { profile: 'all' })
+            : effectiveRealProfile === 'codex-agy'
+              ? await loadProviderConfiguration(
+                  undefined,
+                  process.env,
+                  {},
+                  { profile: 'codex-agy' },
+                )
+              : process.env['PACT_E2E_PROVIDER_ENV_FILE']
+                ? await readCiProviderConfiguration()
+                : await loadProviderConfiguration()))
         : undefined
     if (creationCancelled) throw new Error('E2E fixture construction was cancelled')
     const directory = await mkdtemp(join(tmpdir(), 'pact-runtime-e2e-'))
