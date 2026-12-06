@@ -756,4 +756,50 @@ process.stdout.write(JSON.stringify({
       expect(exeSource).toContain('shell: false')
     },
   )
+
+  it('loads all profile with Claude, Codex, and isolated Antigravity wrapper while rejecting external PRs', async () => {
+    const agyKey = 'synthetic-tri-agent-gemini-key'
+    await mkdir(join(configRoot, 'agy'), { recursive: true })
+    await writeFile(
+      join(configRoot, 'agy/.env'),
+      `GEMINI_API_KEY=${agyKey}\nAGY_MODEL=gemini-3.8-flash\n`,
+      { mode: 0o600 },
+    )
+    const allEnv: NodeJS.ProcessEnv = {
+      ...environment,
+      PACT_E2E_AGY_EXECUTABLE: process.execPath,
+    }
+
+    await expect(
+      loadProviderConfiguration(
+        configRoot,
+        { ...allEnv, GITHUB_EVENT_NAME: 'pull_request' },
+        {},
+        { profile: 'all' },
+      ),
+    ).rejects.toThrow('external pull requests')
+
+    const config = await loadProviderConfiguration(configRoot, allEnv, {}, { profile: 'all' })
+    expect(config.claudePath).toBeTruthy()
+    expect(config.codexPath).toBeTruthy()
+    expect(config.agyPath).toBeTruthy()
+    expect(config.models).toEqual({
+      claude: 'third-party/custom-model[1m]',
+      codex: 'arbitrary-provider/model',
+      agy: 'gemini-3.8-flash',
+    })
+    expect(config.redact(`${claudeKey} ${codexKey} ${agyKey}`)).toBe(
+      '[REDACTED] [REDACTED] [REDACTED]',
+    )
+
+    const prepared = await prepareProviderEnvironment(join(root, 'owned-all'), config, allEnv)
+    expect(prepared.env['ANTIGRAVITY_GEMINI_DIR']).toBe(prepared.geminiHome)
+    expect(prepared.geminiHome).not.toBe(join(prepared.home, '.gemini'))
+    expect(prepared.env['GEMINI_API_KEY']).toBeUndefined()
+    expect(prepared.claudePath).toBe(config.claudePath)
+    expect(prepared.codexPath).toBe(config.codexPath)
+    expect(prepared.agyPath).not.toBe(config.agyPath)
+    expect(await readFile(join(prepared.claudeHome, 'settings.json'), 'utf8')).toContain(claudeKey)
+    expect(await readFile(join(prepared.codexHome, 'auth.json'), 'utf8')).toContain(codexKey)
+  })
 })

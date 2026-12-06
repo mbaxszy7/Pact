@@ -94,7 +94,7 @@ interface ConfigurationSource {
   ino: number
 }
 
-export type ProviderConfigurationProfile = 'default' | 'codex-agy'
+export type ProviderConfigurationProfile = 'default' | 'codex-agy' | 'all'
 
 export const DEFAULT_REAL_AGY_MODEL = 'gemini-3.8-flash'
 
@@ -124,7 +124,15 @@ export interface CodexAgyProviderConfiguration extends BaseProviderConfiguration
   models: { claude: null; codex: string | null; agy: string | null }
 }
 
-export type AnyProviderConfiguration = ProviderConfiguration | CodexAgyProviderConfiguration
+export interface AllProvidersConfiguration extends ProviderConfiguration {
+  agyPath: string
+  models: { claude: string | null; codex: string | null; agy: string | null }
+}
+
+export type AnyProviderConfiguration =
+  | ProviderConfiguration
+  | CodexAgyProviderConfiguration
+  | AllProvidersConfiguration
 
 export interface ProviderEnvironment {
   env: Record<string, string>
@@ -923,6 +931,12 @@ export async function loadProviderConfiguration(
   options: { profile: 'codex-agy' },
 ): Promise<CodexAgyProviderConfiguration>
 export async function loadProviderConfiguration(
+  configRoot: string | undefined,
+  sourceEnvironment: NodeJS.ProcessEnv | undefined,
+  providerEnvironment: Record<string, string> | undefined,
+  options: { profile: 'all' },
+): Promise<AllProvidersConfiguration>
+export async function loadProviderConfiguration(
   configRoot?: string,
   sourceEnvironment?: NodeJS.ProcessEnv,
   providerEnvironment?: Record<string, string>,
@@ -935,9 +949,11 @@ export async function loadProviderConfiguration(
   options: LoadProviderConfigurationOptions = {},
 ): Promise<AnyProviderConfiguration> {
   const profile = options.profile ?? 'default'
+  const includesAgy = profile === 'codex-agy' || profile === 'all'
+  const includesClaude = profile === 'default' || profile === 'all'
   assertEnvironmentBounds(sourceEnvironment, 'input environment', true)
   assertEnvironmentBounds(providerEnvironment, 'explicit provider environment')
-  if (profile === 'codex-agy' && isExternalPullRequestEnvironment(sourceEnvironment)) {
+  if (includesAgy && isExternalPullRequestEnvironment(sourceEnvironment)) {
     fail('paid real Antigravity E2E cannot be authorized on external pull requests')
   }
   const requestedRoot =
@@ -949,99 +965,48 @@ export async function loadProviderConfiguration(
     fail('configuration directory does not exist')
   }
 
-  if (profile === 'codex-agy') {
-    const explicitAgyEnvFile = sourceEnvironment['PACT_E2E_AGY_ENV_FILE']
-    const [codexSource, authSource, agySource] = await Promise.all([
-      readSource(root, 'codex/config.toml'),
-      readSource(root, 'codex/auth.json'),
-      explicitAgyEnvFile !== undefined
-        ? readOwnedAgyEnvFile(explicitAgyEnvFile, { explicit: true })
-        : readSource(root, 'agy/.env'),
-    ])
-    const sources: ConfigurationSource[] = [codexSource, authSource, agySource]
-    if (
-      sources.reduce((bytes, source) => bytes + source.bytes.byteLength, 0) > configurationLimit
-    ) {
-      fail('configuration files exceed 768 KiB in total')
-    }
-    const secrets = new Set<string>()
-    const { codexModel, injectedEnvironment } = parseAndValidateCodex(
-      codexSource,
-      authSource,
-      providerEnvironment,
-      secrets,
-    )
-    const parsedAgyEnv = parseEnv(agySource.bytes.toString('utf8'))
-    for (const [key, value] of Object.entries(parsedAgyEnv)) {
-      if (value !== undefined && isSecretKey(key) && value.trim()) secrets.add(value)
-    }
-    const geminiApiKey = requireSetting(
-      parsedAgyEnv['GEMINI_API_KEY'],
-      'Antigravity GEMINI_API_KEY',
-    )
-    if (geminiApiKey.length < 8 || /\s/u.test(geminiApiKey) || !/^[!-~]+$/u.test(geminiApiKey)) {
-      fail(
-        'Antigravity GEMINI_API_KEY must be at least 8 printable non-whitespace ASCII characters',
-      )
-    }
-    secrets.add(geminiApiKey)
-    const agyModel =
-      parsedAgyEnv['AGY_MODEL'] === undefined
-        ? DEFAULT_REAL_AGY_MODEL
-        : requireSetting(parsedAgyEnv['AGY_MODEL'], 'Antigravity model')
-    const [codexPath, agyPath] = await Promise.all([
-      findExecutable('codex', sourceEnvironment),
-      resolveRequiredAgyExecutable(sourceEnvironment),
-    ])
-    const configuration: CodexAgyProviderConfiguration = {
-      claudePath: null,
-      codexPath,
-      agyPath,
-      models: { claude: null, codex: codexModel, agy: agyModel },
-      configurationFingerprint: hash(
-        sources.map((source) => `${source.destination}:${source.sha256}`).join('\n') +
-          JSON.stringify(
-            Object.entries(injectedEnvironment).toSorted(([a], [b]) => a.localeCompare(b)),
-          ),
-      ),
-      sourceHashes: sources.map((source) => ({ file: source.destination, sha256: source.sha256 })),
-      redact: buildProviderRedactor(secrets),
-      assertSourceIntegrity: buildAssertSourceIntegrity(sources),
-    }
-    configurationContents.set(configuration, {
-      profile: 'codex-agy',
-      sourceRoot: root,
-      sources,
-      providerEnvironment: injectedEnvironment,
-      agyGeminiApiKey: geminiApiKey,
-    })
-    return configuration
-  }
-
-  const sources = await Promise.all([
-    readSource(root, 'claude/settings.json'),
+  const explicitAgyEnvFile = sourceEnvironment['PACT_E2E_AGY_ENV_FILE']
+  const [claudeSource, codexSource, authSource, agySource] = await Promise.all([
+    includesClaude ? readSource(root, 'claude/settings.json') : Promise.resolve(undefined),
     readSource(root, 'codex/config.toml'),
     readSource(root, 'codex/auth.json'),
+    includesAgy
+      ? explicitAgyEnvFile !== undefined
+        ? readOwnedAgyEnvFile(explicitAgyEnvFile, { explicit: true })
+        : readSource(root, 'agy/.env')
+      : Promise.resolve(undefined),
   ])
+  const sources: ConfigurationSource[] = [
+    ...(claudeSource ? [claudeSource] : []),
+    codexSource,
+    authSource,
+    ...(agySource ? [agySource] : []),
+  ]
   if (sources.reduce((bytes, source) => bytes + source.bytes.byteLength, 0) > configurationLimit) {
     fail('configuration files exceed 768 KiB in total')
   }
-  const [claudeSource, codexSource, authSource] = sources
-  const claude = parseJson(claudeSource)
   const secrets = new Set<string>()
-  inspectConfiguration(claude, secrets)
-  const claudeEnvironment = requireRecord(claude['env'], 'Claude settings env')
-  assertEnvironmentBounds(claudeEnvironment, 'Claude settings env')
-  for (const [key, value] of Object.entries(claudeEnvironment)) {
-    assertProviderEnvironmentKey(key)
-    if (typeof value !== 'string') fail('Claude settings env must contain strings')
-  }
-  requireSetting(
-    claudeEnvironment['ANTHROPIC_AUTH_TOKEN'] ?? claudeEnvironment['ANTHROPIC_API_KEY'],
-    'Claude API credential',
-  )
-  if (claudeEnvironment['ANTHROPIC_BASE_URL'] !== undefined) {
-    requireSetting(claudeEnvironment['ANTHROPIC_BASE_URL'], 'Claude API address')
+  let claudeModel: string | null = null
+  if (claudeSource) {
+    const claude = parseJson(claudeSource)
+    inspectConfiguration(claude, secrets)
+    const claudeEnvironment = requireRecord(claude['env'], 'Claude settings env')
+    assertEnvironmentBounds(claudeEnvironment, 'Claude settings env')
+    for (const [key, value] of Object.entries(claudeEnvironment)) {
+      assertProviderEnvironmentKey(key)
+      if (typeof value !== 'string') fail('Claude settings env must contain strings')
+    }
+    requireSetting(
+      claudeEnvironment['ANTHROPIC_AUTH_TOKEN'] ?? claudeEnvironment['ANTHROPIC_API_KEY'],
+      'Claude API credential',
+    )
+    if (claudeEnvironment['ANTHROPIC_BASE_URL'] !== undefined) {
+      requireSetting(claudeEnvironment['ANTHROPIC_BASE_URL'], 'Claude API address')
+    }
+    claudeModel =
+      claudeEnvironment['ANTHROPIC_MODEL'] === undefined
+        ? null
+        : requireSetting(claudeEnvironment['ANTHROPIC_MODEL'], 'Claude model')
   }
   const { codexModel, injectedEnvironment } = parseAndValidateCodex(
     codexSource,
@@ -1049,23 +1014,34 @@ export async function loadProviderConfiguration(
     providerEnvironment,
     secrets,
   )
-  const models = {
-    claude:
-      claudeEnvironment['ANTHROPIC_MODEL'] === undefined
-        ? null
-        : requireSetting(claudeEnvironment['ANTHROPIC_MODEL'], 'Claude model'),
-    codex: codexModel,
+  let geminiApiKey: string | undefined
+  let agyModel: string | undefined
+  if (agySource) {
+    const parsedAgyEnv = parseEnv(agySource.bytes.toString('utf8'))
+    for (const [key, value] of Object.entries(parsedAgyEnv)) {
+      if (value !== undefined && isSecretKey(key) && value.trim()) secrets.add(value)
+    }
+    geminiApiKey = requireSetting(parsedAgyEnv['GEMINI_API_KEY'], 'Antigravity GEMINI_API_KEY')
+    if (geminiApiKey.length < 8 || /\s/u.test(geminiApiKey) || !/^[!-~]+$/u.test(geminiApiKey)) {
+      fail(
+        'Antigravity GEMINI_API_KEY must be at least 8 printable non-whitespace ASCII characters',
+      )
+    }
+    secrets.add(geminiApiKey)
+    agyModel =
+      parsedAgyEnv['AGY_MODEL'] === undefined
+        ? DEFAULT_REAL_AGY_MODEL
+        : requireSetting(parsedAgyEnv['AGY_MODEL'], 'Antigravity model')
   }
   const [claudePath, codexPath, agyPath] = await Promise.all([
-    findExecutable('claude', sourceEnvironment),
+    includesClaude ? findExecutable('claude', sourceEnvironment) : Promise.resolve(null),
     findExecutable('codex', sourceEnvironment),
-    findOptionalAgyExecutable(sourceEnvironment),
+    includesAgy
+      ? resolveRequiredAgyExecutable(sourceEnvironment)
+      : findOptionalAgyExecutable(sourceEnvironment),
   ])
-  const configuration: ProviderConfiguration = {
-    claudePath,
+  const baseConfiguration = {
     codexPath,
-    ...(agyPath ? { agyPath } : {}),
-    models,
     configurationFingerprint: hash(
       sources.map((source) => `${source.destination}:${source.sha256}`).join('\n') +
         JSON.stringify(
@@ -1076,11 +1052,33 @@ export async function loadProviderConfiguration(
     redact: buildProviderRedactor(secrets),
     assertSourceIntegrity: buildAssertSourceIntegrity(sources),
   }
+  const configuration: AnyProviderConfiguration =
+    profile === 'codex-agy'
+      ? {
+          ...baseConfiguration,
+          claudePath: null,
+          agyPath: agyPath!,
+          models: { claude: null, codex: codexModel, agy: agyModel! },
+        }
+      : profile === 'all'
+        ? {
+            ...baseConfiguration,
+            claudePath: claudePath!,
+            agyPath: agyPath!,
+            models: { claude: claudeModel, codex: codexModel, agy: agyModel! },
+          }
+        : {
+            ...baseConfiguration,
+            claudePath: claudePath!,
+            ...(agyPath ? { agyPath } : {}),
+            models: { claude: claudeModel, codex: codexModel },
+          }
   configurationContents.set(configuration, {
-    profile: 'default',
+    profile,
     sourceRoot: root,
     sources,
     providerEnvironment: injectedEnvironment,
+    ...(geminiApiKey !== undefined ? { agyGeminiApiKey: geminiApiKey } : {}),
   })
   return configuration
 }
@@ -1159,7 +1157,7 @@ export async function prepareProviderEnvironment(
   await mkdir(requestedDirectory, { recursive: true, mode: 0o700 })
   if (!(await lstat(requestedDirectory)).isDirectory()) fail('owned root must not be a symlink')
   await privateDirectory(directory, directory)
-  const useIsolatedGeminiHome = contents?.profile === 'codex-agy'
+  const useIsolatedGeminiHome = contents?.profile === 'codex-agy' || contents?.profile === 'all'
   const home = join(directory, 'home')
   const claudeHome = join(directory, 'claude-home')
   const codexHome = join(directory, 'codex-home')

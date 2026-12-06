@@ -506,13 +506,19 @@ tests/e2e/env/
   claude/settings.json
   codex/config.toml
   codex/auth.json
+  agy/.env          # Optional, for PACT_E2E_REAL_AGY_COLLAB=1
 ```
 
 Each test copies their bytes into its private provider homes. Source files are never rewritten and
 their hashes are verified after execution. Missing configuration, authentication, placeholders, or
 configuration escaping isolation fails before launch. Tests do not fall back to daily CLI auth files.
-Set `PACT_E2E_ENV_DIR` for another configuration directory and `PACT_E2E_CLAUDE_EXECUTABLE` /
-`PACT_E2E_CODEX_EXECUTABLE` / `PACT_E2E_AGY_EXECUTABLE` to select absolute CLI paths; otherwise discovery uses PATH. Optional Antigravity (`agy`) real-provider checks require explicit `PACT_E2E_AGY_AUTH_DIR`, copy private Antigravity state into an isolated fixture `ANTIGRAVITY_GEMINI_DIR` under the fixture home, and never scan, read, symlink, or mutate daily `.gemini/antigravity-cli`, `.gemini/antigravity`, or host keychain files. Model and
+Set `PACT_E2E_ENV_DIR` for another configuration directory, `PACT_E2E_AGY_ENV_FILE` for an explicit
+Antigravity API-key file, and `PACT_E2E_CLAUDE_EXECUTABLE` / `PACT_E2E_CODEX_EXECUTABLE` /
+`PACT_E2E_AGY_EXECUTABLE` to select absolute CLI paths; otherwise discovery uses PATH. Optional
+Antigravity (`agy`) real-provider checks require explicit `PACT_E2E_REAL_AGY_COLLAB=1` plus an owned
+`agy/.env` (`GEMINI_API_KEY`), isolate Antigravity state under a fixture-private
+`ANTIGRAVITY_GEMINI_DIR` and key wrapper, and never scan, read, symlink, or mutate daily
+`.gemini/antigravity-cli`, `.gemini/antigravity`, or host keychain files. Model and
 endpoint choices come from the native configuration. Do not put actual values in documentation,
 issue attachments, environment dumps, traces, or committed example files.
 

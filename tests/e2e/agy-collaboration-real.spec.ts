@@ -223,6 +223,7 @@ interface SafeDecodedStepSummary {
   status: number
   userInputSha256: string | null
   plannerResponseSha256: string | null
+  plannerContainsToken: boolean
 }
 
 interface SafeTrajectorySummary {
@@ -384,6 +385,7 @@ function decodeStepTextsSafely(
   rowStepType: number,
   rowStatus: number,
   payload: Buffer,
+  expectedToken?: string,
 ): SafeDecodedStepSummary {
   const topFields = decodeWireFields(payload)
   let userText: string | undefined
@@ -439,6 +441,9 @@ function decodeStepTextsSafely(
     status: rowStatus,
     userInputSha256: userText !== undefined ? sha256Hex(userText) : null,
     plannerResponseSha256: plannerText !== undefined ? sha256Hex(plannerText) : null,
+    plannerContainsToken: Boolean(
+      expectedToken && plannerText !== undefined && plannerText.includes(expectedToken),
+    ),
   }
 }
 
@@ -447,6 +452,7 @@ async function readQuiescentTrajectoryCopy(
   geminiHome: string,
   nativeSessionId: string,
   label: string,
+  expectedToken?: string,
 ): Promise<{ trajectory: SafeTrajectorySummary; summaryStepCount: number | null }> {
   const agyRoot = join(geminiHome, 'antigravity-cli')
   const conversationsDir = join(agyRoot, 'conversations')
@@ -494,7 +500,7 @@ async function readQuiescentTrajectoryCopy(
           const rawPayload = Buffer.isBuffer(row['step_payload'])
             ? row['step_payload']
             : Buffer.alloc(0)
-          return decodeStepTextsSafely(idx, stepType, status, rawPayload)
+          return decodeStepTextsSafely(idx, stepType, status, rawPayload, expectedToken)
         })
       const userSteps = steps.filter((step) => step.stepType === CORTEX_STEP_USER_INPUT)
       const plannerSteps = steps.filter((step) => step.stepType === CORTEX_STEP_PLANNER_RESPONSE)
@@ -544,12 +550,19 @@ async function waitForSynchronizedQuiescentTrajectoryCopy(
   nativeSessionId: string,
   label: string,
   timeoutMs = 15_000,
+  expectedToken?: string,
 ): Promise<Awaited<ReturnType<typeof readQuiescentTrajectoryCopy>>> {
   let latest: Awaited<ReturnType<typeof readQuiescentTrajectoryCopy>> | undefined
   await expect
     .poll(
       async () => {
-        latest = await readQuiescentTrajectoryCopy(fixtureDir, geminiHome, nativeSessionId, label)
+        latest = await readQuiescentTrajectoryCopy(
+          fixtureDir,
+          geminiHome,
+          nativeSessionId,
+          label,
+          expectedToken,
+        )
         return (
           latest.trajectory.terminalPlannerStep?.status === CORTEX_STEP_STATUS_DONE &&
           latest.summaryStepCount === latest.trajectory.stepCount
@@ -1176,8 +1189,7 @@ async function driveImplementAndCodeReviewToAcceptance(
   })
 }
 
-function assertRunsHealthyAndNoClaude(facts: CollaborationDbFacts): void {
-  expect(facts.snapshot.runs.some((run) => run.agentId === 'claude')).toBe(false)
+function assertAllRunsHealthy(facts: CollaborationDbFacts): void {
   for (const run of facts.snapshot.runs) {
     expect({
       status: run.status,
@@ -1195,6 +1207,11 @@ function assertRunsHealthyAndNoClaude(facts: CollaborationDbFacts): void {
       sqlFailureKind: null,
     })
   }
+}
+
+function assertRunsHealthyAndNoClaude(facts: CollaborationDbFacts): void {
+  expect(facts.snapshot.runs.some((run) => run.agentId === 'claude')).toBe(false)
+  assertAllRunsHealthy(facts)
 }
 
 function assertAgyPermissionAuditPairs(
@@ -1273,6 +1290,7 @@ async function safelyCloseWorkspace(
 async function configureRealPairSettingsAndPermissions(
   ctx: RealWorkspace,
   pair: readonly [RuntimeAgentId, RuntimeAgentId],
+  options: { leadReadOnly?: boolean } = {},
 ): Promise<void> {
   const state = await ctx.page.evaluate(async (sessionId) => {
     const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
@@ -1347,6 +1365,12 @@ async function configureRealPairSettingsAndPermissions(
   await editAdvisorRegion.getByRole('button', { name: 'Save role', exact: true }).click()
   await expect(panel).toBeVisible()
 
+  if (options.leadReadOnly) {
+    const accessGroup = panel.getByRole('group', { name: 'Access level', exact: true })
+    await accessGroup.getByRole('button', { name: 'Read-only', exact: true }).click()
+    await expect(panel.locator('[data-pact-lead-readonly-hint]')).toBeVisible()
+  }
+
   if (await saveButton.isEnabled()) {
     await saveButton.click()
     await expect(saveButton).toBeDisabled({ timeout: 15_000 })
@@ -1354,7 +1378,9 @@ async function configureRealPairSettingsAndPermissions(
   await panel.getByRole('button', { name: 'Close Session settings', exact: true }).click()
   await expect(panel).toBeHidden()
 
-  await selectRealAskPermission(ctx, pair[0])
+  if (!options.leadReadOnly) {
+    await selectRealAskPermission(ctx, pair[0])
+  }
 }
 
 test(
@@ -2197,6 +2223,503 @@ test(
       throw error
     } finally {
       await safelyCloseWorkspace(ctx, 'Real Case C delegation cleanup failed')
+    }
+  },
+)
+
+test(
+  'opt-in real Lead agy completes prompt, cold SQLite trajectory verification, and Fork in isolated HOME',
+  { tag: ['@real', '@real-extended'] },
+  async ({ browserName: _browserName }, testInfo) => {
+    if (!isRealAgyCollaborationAuthorized(process.env)) {
+      test.skip(
+        true,
+        'Opt-in paid real Antigravity collaboration E2E requires PACT_E2E_REAL_AGY_COLLAB=1.',
+      )
+      return
+    }
+    test.setTimeout(240_000)
+    expect(testInfo.project.name).toBe('real')
+    expect(testInfo.project.use.trace).toBe('off')
+    expect(testInfo.project.use.screenshot).toBe('off')
+    expect(testInfo.project.use.video).toBe('off')
+
+    const smokeToken = authMarker('AGY_FORK_SMOKE')
+    const ctx = await launchRealWorkspace('real-agy-fork-case-d', {
+      activePair: ['agy', 'codex'],
+      strictInitialReadiness: true,
+    })
+
+    try {
+      await configureRealPairSettingsAndPermissions(ctx, ['agy', 'codex'])
+
+      const mainWorkspace = ctx.page.getByRole('region', { name: 'Workspace', exact: true })
+      await sendRealMessage(
+        ctx,
+        `Reply with the single token ${smokeToken} and do not edit any files or run commands.`,
+        'primary',
+      )
+
+      const agyReply = mainWorkspace
+        .locator('article[data-pact-speaker="agy"]')
+        .filter({ hasText: smokeToken })
+      await expect(agyReply).toBeVisible({ timeout: 90_000 })
+
+      let parentNativeSid: string | undefined
+      await expect
+        .poll(
+          () => {
+            const facts = readCollaborationDbFacts(ctx)
+            const leadRun = facts.snapshot.runs.find((run) => run.agentId === 'agy')
+            if (
+              !leadRun ||
+              leadRun.status !== 'completed' ||
+              leadRun.nativeEffectsState !== 'settled'
+            ) {
+              return false
+            }
+            parentNativeSid = facts.snapshot.nativeContexts.find(
+              (c) => c.agentId === 'agy',
+            )?.nativeSessionId
+            return Boolean(parentNativeSid)
+          },
+          { timeout: 60_000, intervals: [250, 500, 1000] },
+        )
+        .toBe(true)
+
+      expect(parentNativeSid).toBeDefined()
+      const parentCopy = await waitForSynchronizedQuiescentTrajectoryCopy(
+        ctx.fixture.directory,
+        ctx.fixture.geminiHome,
+        parentNativeSid!,
+        'case-d-parent',
+        15_000,
+        smokeToken,
+      )
+      const parentTrajectory = parentCopy.trajectory
+      expect(parentTrajectory.columns).toContain('step_payload')
+      expect(parentTrajectory.columns).toContain('step_format')
+      expect(parentTrajectory.stepCount).toBeGreaterThanOrEqual(2)
+      expect(parentTrajectory.userSteps.length).toBeGreaterThanOrEqual(1)
+      expect(parentTrajectory.plannerSteps.length).toBeGreaterThanOrEqual(1)
+      const parentUserStep = parentTrajectory.userSteps[0]!
+      const parentPlannerStep = parentTrajectory.terminalPlannerStep!
+      expect({
+        stepCount: parentTrajectory.stepCount,
+        cutStepIdx: parentTrajectory.cutStepIdx,
+        plannerIdx: parentPlannerStep.idx,
+        plannerStatus: parentPlannerStep.status,
+        plannerDigestPresent: Boolean(parentPlannerStep.plannerResponseSha256),
+        distinctFromUserPrompt:
+          parentPlannerStep.plannerResponseSha256 !== parentUserStep.userInputSha256,
+        plannerContainsToken: parentPlannerStep.plannerContainsToken,
+        summaryStepCount: parentCopy.summaryStepCount,
+      }).toEqual({
+        stepCount: parentTrajectory.stepCount,
+        cutStepIdx: parentPlannerStep.idx,
+        plannerIdx: parentPlannerStep.idx,
+        plannerStatus: CORTEX_STEP_STATUS_DONE,
+        plannerDigestPresent: true,
+        distinctFromUserPrompt: true,
+        plannerContainsToken: true,
+        summaryStepCount: parentTrajectory.stepCount,
+      })
+
+      // Fork at the real Antigravity Lead reply and verify child SQLite trajectory cut consistency
+      await agyReply.hover()
+      await agyReply
+        .getByRole('button', { name: 'Fork conversation from this reply', exact: true })
+        .click()
+      const forkDialog = ctx.page.getByRole('dialog', { name: 'Fork conversation' })
+      await expect(forkDialog).toBeVisible()
+      await forkDialog.getByRole('button', { name: 'Create fork', exact: true }).click()
+      await expect(forkDialog).toHaveCount(0, { timeout: 30_000 })
+
+      let childSessionId: string | undefined
+      await expect
+        .poll(
+          async () => {
+            childSessionId = await ctx.page.evaluate(
+              async ({ pid, parentId }) => {
+                const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+                const sessions = await bridge.getSessionCatalog(pid)
+                if (!sessions.ok) return undefined
+                return sessions.value.sessions.find((s) => s.id !== parentId)?.id
+              },
+              { pid: ctx.projectId, parentId: ctx.sessionId },
+            )
+            return childSessionId
+          },
+          { timeout: 30_000, intervals: [250, 500, 1000] },
+        )
+        .toBeDefined()
+
+      let childNativeSid: string | undefined
+      await expect
+        .poll(
+          () => {
+            const readDb = ReadonlyFixtureDatabase.open(ctx.fixture)
+            try {
+              const childSnapshot = readDb.conversationRepository.read(childSessionId!)
+              const forkOp = childSnapshot.forkOperation
+              if (!forkOp || !forkOp.ready || forkOp.sides.length !== 1) return 'pending'
+              const agySide = forkOp.sides.find((s) => s.agentId === 'agy')
+              if (agySide?.state !== 'ready') return 'sides_not_ready'
+              childNativeSid = childSnapshot.nativeContexts.find(
+                (c) => c.agentId === 'agy',
+              )?.nativeSessionId
+              return childNativeSid ? 'ready' : 'missing_context'
+            } finally {
+              readDb.close()
+            }
+          },
+          { timeout: 30_000, intervals: [250, 500, 1000] },
+        )
+        .toBe('ready')
+
+      expect(childNativeSid).toBeDefined()
+      expect(childNativeSid).not.toBe(parentNativeSid)
+
+      const childCopy = await waitForSynchronizedQuiescentTrajectoryCopy(
+        ctx.fixture.directory,
+        ctx.fixture.geminiHome,
+        childNativeSid!,
+        'case-d-child',
+        15_000,
+        smokeToken,
+      )
+      const childTrajectory = childCopy.trajectory
+      const childUserStep = childTrajectory.userSteps[0]
+      const childPlannerStep = childTrajectory.terminalPlannerStep
+      expect({
+        stepCount: childTrajectory.stepCount,
+        cutStepIdx: childTrajectory.cutStepIdx,
+        firstStepType: childTrajectory.steps[0]?.stepType ?? -1,
+        lastStepType: childTrajectory.steps.at(-1)?.stepType ?? -1,
+        plannerStatus: childPlannerStep?.status ?? -1,
+        userDigest: childUserStep?.userInputSha256 ?? null,
+        plannerDigest: childPlannerStep?.plannerResponseSha256 ?? null,
+        plannerContainsToken: childPlannerStep?.plannerContainsToken ?? false,
+        summaryStepCount: childCopy.summaryStepCount,
+      }).toEqual({
+        stepCount: parentTrajectory.stepCount,
+        cutStepIdx: parentTrajectory.cutStepIdx,
+        firstStepType: CORTEX_STEP_USER_INPUT,
+        lastStepType: CORTEX_STEP_PLANNER_RESPONSE,
+        plannerStatus: CORTEX_STEP_STATUS_DONE,
+        userDigest: parentUserStep.userInputSha256,
+        plannerDigest: parentPlannerStep.plannerResponseSha256,
+        plannerContainsToken: true,
+        summaryStepCount: parentTrajectory.stepCount,
+      })
+
+      assertRunsHealthyAndNoClaude(readCollaborationDbFacts(ctx))
+    } finally {
+      await safelyCloseWorkspace(ctx, 'Real Case D Fork cleanup failed')
+    }
+  },
+)
+
+test(
+  'opt-in real tri-agent collaboration coordinates Read-only agy Lead, claude @advisor, and codex @coder from /plan to code review',
+  { tag: ['@real', '@real-extended'] },
+  async ({ browserName: _browserName }, testInfo) => {
+    if (!isRealAgyCollaborationAuthorized(process.env)) {
+      test.skip(
+        true,
+        'Opt-in paid real Antigravity collaboration E2E requires PACT_E2E_REAL_AGY_COLLAB=1.',
+      )
+      return
+    }
+    test.setTimeout(480_000)
+    expect(testInfo.project.name).toBe('real')
+    expect(testInfo.project.use.trace).toBe('off')
+    expect(testInfo.project.use.screenshot).toBe('off')
+    expect(testInfo.project.use.video).toBe('off')
+
+    const deadlineAt = Date.now() + 450_000
+    const ctx = await launchRealWorkspace('real-tri-agent-case-e', {
+      activePair: ['agy', 'claude'],
+      readyAgents: ['agy', 'claude', 'codex'],
+      providerProfile: 'all',
+      strictInitialReadiness: true,
+    })
+
+    const readDelegations = () => {
+      const db = ReadonlyFixtureDatabase.open(ctx.fixture)
+      try {
+        return db.drizzle.query.roleDelegations
+          .findMany({
+            where: (fields, { eq }) => eq(fields.sessionId, ctx.sessionId),
+          })
+          .sync()
+      } finally {
+        db.close()
+      }
+    }
+
+    try {
+      const releaseToken = authMarker('TRI_AGENT')
+      const initialTarget = "export const RELEASE_TOKEN = 'pending'\n"
+      await writeFile(join(ctx.projectDirectory, 'tri-agent-target.mjs'), initialTarget, 'utf8')
+      const gitEnv = {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Pact Real E2E',
+        GIT_AUTHOR_EMAIL: 'real-e2e@pact.invalid',
+        GIT_COMMITTER_NAME: 'Pact Real E2E',
+        GIT_COMMITTER_EMAIL: 'real-e2e@pact.invalid',
+      }
+      const { execFile } = await import('node:child_process')
+      const { promisify } = await import('node:util')
+      const execFileAsync = promisify(execFile)
+      await execFileAsync('git', ['add', 'tri-agent-target.mjs'], {
+        cwd: ctx.projectDirectory,
+        env: gitEnv,
+      })
+      await execFileAsync('git', ['commit', '-q', '-m', 'Seed tri-agent collaboration target'], {
+        cwd: ctx.projectDirectory,
+        env: gitEnv,
+      })
+
+      // 1. Configure Read-only Agy Lead + Claude @advisor (initially zero writable roles)
+      await configureRealPairSettingsAndPermissions(ctx, ['agy', 'claude'], {
+        leadReadOnly: true,
+      })
+      const readOnlyTrigger = ctx.page.locator('[data-pact-lead-readonly-trigger]')
+      await expect(readOnlyTrigger).toBeVisible()
+      await readOnlyTrigger.click()
+      const settingsPanel = ctx.page.getByRole('region', { name: 'Session settings', exact: true })
+      await expect(settingsPanel).toBeVisible()
+      await expect(settingsPanel.locator('[data-pact-lead-readonly-hint]')).toBeVisible()
+      await settingsPanel
+        .getByRole('button', { name: 'Close Session settings', exact: true })
+        .click()
+      await expect(settingsPanel).toBeHidden()
+
+      // 2. Stage 1: /plan authored by Read-only Agy Lead, independently reviewed by Claude @advisor
+      await sendRealMessage(
+        ctx,
+        [
+          `/plan Update only tri-agent-target.mjs so RELEASE_TOKEN equals '${releaseToken}' (keeping the exact \`export const RELEASE_TOKEN = '...'\` ES module syntax and trailing newline).`,
+          'Because Lead runs in Read-only coordinator mode, implementation MUST NOT edit workspace files directly; instead, Lead delegates the single-file edit of tri-agent-target.mjs to the writable @coder role via Pact MCP tool delegate_role.',
+          'Code review verifies tri-agent-target.mjs statically against the requirement without running shell commands (label runtime verification Unverified rather than blocking).',
+          'All choices are fixed; do not ask questions.',
+          'Write the concise (under 2,000 characters), complete official Markdown plan to <appDataDir>/brain/<sessionId>/implementation_plan.md using write_file (with Overwrite: true if needed) with ArtifactMetadata (Summary, UserFacing: true, RequestFeedback: true), then end this turn without editing workspace files.',
+        ].join(' '),
+        'primary',
+      )
+
+      let planReviewContinued = false
+      await pollStageUntil(
+        ctx,
+        'case-e tri-agent plan and claude review',
+        deadlineAt,
+        [500, 1000, 2000],
+        async (current) => {
+          if (
+            !planReviewContinued &&
+            current.task?.pauseReason === 'limit' &&
+            current.availableActions.includes('continue_plan_review')
+          ) {
+            planReviewContinued = true
+            await ctx.page.getByRole('button', { name: 'Continue review', exact: true }).click()
+            return false
+          }
+          return current.accepted && current.task?.status === 'ready'
+        },
+        TWO_TURN_STAGE_POLL_TIMEOUT_MS,
+      )
+
+      const afterPlan = readCollaborationDbFacts(ctx)
+      expect(afterPlan.task).toMatchObject({
+        owner: 'agy',
+        reviewer: 'claude',
+        review: { actor: 'claude', stage: 'plan_review', verdict: 'accepted' },
+      })
+      expect(await readFile(join(ctx.projectDirectory, 'tri-agent-target.mjs'), 'utf8')).toBe(
+        initialTarget,
+      )
+
+      // 3. Stage 2: Verify zero-writer Action Bar guard, then add writable Codex @coder via Session settings
+      const zeroWriterNotice = ctx.page.locator('[data-pact-zero-writer-notice]')
+      await expect(zeroWriterNotice).toBeVisible()
+      const implementButton = ctx.page.getByRole('button', { name: 'Implement plan', exact: true })
+      await expect(implementButton).toBeVisible()
+      await expect(implementButton).toBeDisabled()
+
+      await zeroWriterNotice.getByRole('button', { name: 'Session settings', exact: true }).click()
+      await expect(settingsPanel).toBeVisible()
+      await ensureRealWritableRole(ctx, 'codex', 'coder', 'Coder')
+
+      await expect(zeroWriterNotice).toHaveCount(0, { timeout: 15_000 })
+      await expect(implementButton).toBeEnabled({ timeout: 15_000 })
+
+      // 4. Stage 3: Click Implement plan -> Read-only Agy Lead delegates to Codex @coder via Proposal Bar
+      await implementButton.click()
+
+      const proposalBar = ctx.page.locator('[data-pact-delegation-bar="write_git"]')
+      await expect(proposalBar).toBeVisible({
+        timeout: Math.min(120_000, Math.max(1, deadlineAt - Date.now())),
+      })
+      await expect(proposalBar).toContainText('Lead wants @coder to edit files')
+      await proposalBar.getByRole('button', { name: 'Allow once', exact: true }).click()
+
+      let approvedCodexPrompts = 0
+      let coderDelegation:
+        | {
+            readonly parentRunId: string
+            readonly specialistRunId: string
+            readonly resumeLeadRunId: string
+          }
+        | undefined
+      await expect
+        .poll(
+          async () => {
+            const card = ctx.page.getByRole('region', {
+              name: 'Codex permission request',
+              exact: true,
+            })
+            if (await card.isVisible()) {
+              for (const buttonName of ['Allow these file changes', 'Allow this command']) {
+                const once = card.getByRole('button', { name: buttonName, exact: true })
+                // oxlint-disable-next-line no-await-in-loop -- Check bounded real Codex permission actions in order.
+                if (!(await once.isVisible())) continue
+                // oxlint-disable-next-line no-await-in-loop -- Verify scoped permission prompt before approving.
+                const text = await card.innerText()
+                if (
+                  !text.includes('tri-agent-target.mjs') &&
+                  !text.includes(ctx.projectDirectory)
+                ) {
+                  throw new Error('Unexpected Codex @coder permission scope')
+                }
+                if (++approvedCodexPrompts > 4) {
+                  throw new Error('Excessive Codex @coder permission prompts')
+                }
+                // oxlint-disable-next-line no-await-in-loop -- Grant one scoped real Codex edit action.
+                await once.click()
+                break
+              }
+            }
+            const view = await readCollaborationView(ctx)
+            if (view.task?.status === 'failed') {
+              throw await readWorkflowFailure(ctx, 'case-e tri-agent implement')
+            }
+            const row = readDelegations().findLast(
+              (entry) => entry.targetRoleSlug === 'coder' && entry.capability === 'write',
+            )
+            if (!row) return false
+            if (['failed', 'cancelled', 'declined'].includes(row.status)) {
+              throw new Error(
+                `Delegation to @coder ended with ${row.status} (${row.declineReason ?? 'none'})`,
+              )
+            }
+            if (
+              row.status !== 'completed' ||
+              !row.parentRunId ||
+              !row.specialistRunId ||
+              !row.resumeLeadRunId
+            ) {
+              return false
+            }
+            const snapshot = await readRealConversation(ctx)
+            const resumeRun = snapshot.runs.find((run) => run.id === row.resumeLeadRunId)
+            if (
+              !resumeRun ||
+              resumeRun.status !== 'completed' ||
+              resumeRun.nativeOutcome !== 'completed' ||
+              resumeRun.nativeEffectsState !== 'settled'
+            ) {
+              return false
+            }
+            if (!view.availableActions.includes('review_code')) return false
+            coderDelegation = {
+              parentRunId: row.parentRunId,
+              specialistRunId: row.specialistRunId,
+              resumeLeadRunId: row.resumeLeadRunId,
+            }
+            return true
+          },
+          {
+            timeout: Math.min(180_000, Math.max(1, deadlineAt - Date.now())),
+            intervals: [500, 1000, 2000],
+          },
+        )
+        .toBe(true)
+
+      await expect(proposalBar).toHaveCount(0, { timeout: 30_000 })
+      expect(await readFile(join(ctx.projectDirectory, 'tri-agent-target.mjs'), 'utf8')).toContain(
+        releaseToken,
+      )
+
+      const afterImplement = readCollaborationDbFacts(ctx)
+      const coderRun = afterImplement.snapshot.runs.find(
+        (run) => run.id === coderDelegation!.specialistRunId,
+      )!
+      expect(coderRun.agentId).toBe('codex')
+      expect(coderRun.roleSlug).toBe('coder')
+      expect(coderRun.nativeSessionId).toBeTruthy()
+      const coderChanges = await readAllWorkspaceChangesForRun(ctx, coderRun)
+      expect(coderChanges.hasChangeSet).toBe(true)
+      expect(coderChanges.files.map((file) => file.path)).toContain('tri-agent-target.mjs')
+
+      // Read-only Lead itself never edited workspace files directly
+      const leadImplementRuns = afterImplement.snapshot.runs.filter(
+        (run) =>
+          run.id === coderDelegation!.parentRunId || run.id === coderDelegation!.resumeLeadRunId,
+      )
+      expect(leadImplementRuns).toHaveLength(2)
+      for (const leadRun of leadImplementRuns) {
+        expect(leadRun.agentId).toBe('agy')
+        expect(leadRun.workspaceChanges?.fileCount ?? 0).toBe(0)
+      }
+      await assertHealthyCheckpoint(ctx)
+
+      // 5. Stage 4: Click Review code -> Claude @advisor reviews @coder's delegatedChanges
+      const reviewCodeButton = ctx.page.getByRole('button', {
+        name: 'Review code · Chief Advisor',
+        exact: true,
+      })
+      await expect(reviewCodeButton).toBeVisible({ timeout: 30_000 })
+      await expect(reviewCodeButton).toBeEnabled({ timeout: 30_000 })
+      await reviewCodeButton.click()
+
+      await pollStageUntil(
+        ctx,
+        'case-e tri-agent claude code review of codex delegatedChanges',
+        deadlineAt,
+        [500, 1000, 2000],
+        (current) =>
+          current.task?.stage === 'code_review' &&
+          current.task.review?.stage === 'code_review' &&
+          current.task.review.actor === 'claude' &&
+          (current.task.status === 'waiting' ||
+            current.task.status === 'complete' ||
+            current.task.status === 'ready'),
+        TWO_TURN_STAGE_POLL_TIMEOUT_MS,
+      )
+
+      const finalFacts = readCollaborationDbFacts(ctx)
+      assertAllRunsHealthy(finalFacts)
+      expect(['accepted', 'changes_requested']).toContain(finalFacts.task?.review?.verdict)
+      expect(finalFacts.task?.review?.actor).toBe('claude')
+      expect(finalFacts.task?.review?.stage).toBe('code_review')
+
+      // All three real CLIs executed distinct native sessions inside the same Pact Session
+      const distinctByAgent = new Map<RuntimeAgentId, Set<string>>()
+      for (const run of finalFacts.snapshot.runs) {
+        if (!run.nativeSessionId) continue
+        const set = distinctByAgent.get(run.agentId) ?? new Set<string>()
+        set.add(run.nativeSessionId)
+        distinctByAgent.set(run.agentId, set)
+      }
+      expect(distinctByAgent.get('agy')?.size ?? 0).toBeGreaterThanOrEqual(1)
+      expect(distinctByAgent.get('claude')?.size ?? 0).toBeGreaterThanOrEqual(2)
+      expect(distinctByAgent.get('codex')?.size ?? 0).toBeGreaterThanOrEqual(1)
+      expect(await readFile(join(ctx.projectDirectory, 'tri-agent-target.mjs'), 'utf8')).toContain(
+        releaseToken,
+      )
+    } finally {
+      await safelyCloseWorkspace(ctx, 'Real Case E tri-agent collaboration cleanup failed')
     }
   },
 )
