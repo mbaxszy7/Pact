@@ -154,6 +154,76 @@ interface BoundedTableXInfoRow {
   hidden: number
 }
 
+const MAX_TRAJECTORY_META_ROWS = 8
+
+interface TrajectoryMetaCandidate {
+  readonly trajectoryId: unknown
+  readonly cascadeId: unknown
+  readonly trajectoryType: unknown
+  readonly source: unknown
+}
+
+function asNonNegativeSafeInteger(value: unknown): number | undefined {
+  if (typeof value === 'bigint') {
+    if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) return undefined
+    return Number(value)
+  }
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+    return value
+  }
+  return undefined
+}
+
+/**
+ * Selects the unique primary `trajectory_meta` row while remaining fail-closed.
+ * Antigravity CLI >= 1.5.25 can persist a zero-initialized stub row (`trajectory_type = 0`,
+ * `source = 0`) alongside the primary typed trajectory row (`trajectory_type > 0`) for the
+ * same `cascade_id`. Any missing, ambiguous, foreign-session, or out-of-bound metadata fails closed.
+ */
+function selectPrimaryTrajectoryMetaIndex(
+  rows: readonly TrajectoryMetaCandidate[],
+  expectedSessionId: string,
+  hasTypeAndSourceColumns: boolean,
+): number | undefined {
+  if (rows.length === 0 || rows.length > MAX_TRAJECTORY_META_ROWS) {
+    return undefined
+  }
+  for (const row of rows) {
+    if (
+      typeof row.trajectoryId !== 'string' ||
+      !isValidAgyTrajectoryId(row.trajectoryId) ||
+      typeof row.cascadeId !== 'string' ||
+      row.cascadeId !== expectedSessionId
+    ) {
+      return undefined
+    }
+  }
+  if (rows.length === 1) {
+    return 0
+  }
+  if (!hasTypeAndSourceColumns) {
+    return undefined
+  }
+  let primaryIndex: number | undefined
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]!
+    const trajectoryType = asNonNegativeSafeInteger(row.trajectoryType)
+    const source = asNonNegativeSafeInteger(row.source)
+    if (trajectoryType === undefined || source === undefined) {
+      return undefined
+    }
+    if (trajectoryType > 0) {
+      if (primaryIndex !== undefined) {
+        return undefined
+      }
+      primaryIndex = i
+    } else if (source !== 0) {
+      return undefined
+    }
+  }
+  return primaryIndex
+}
+
 const MAX_FALLBACK_VDBE_OPS = 160
 
 const ALLOWED_FALLBACK_SCALAR_FUNCTIONS = new Set(['typeof(1)', 'octet_length(1)'])
@@ -448,8 +518,8 @@ export function validateTrajectoryDatabase(
   const metaRowCount = db
     .prepare<[], { count: number }>('SELECT COUNT(*) AS count FROM "trajectory_meta"')
     .get()
-  if (!metaRowCount || metaRowCount.count !== 1) {
-    throw new Error('Antigravity trajectory_meta must contain exactly one row.')
+  if (!metaRowCount || metaRowCount.count < 1 || metaRowCount.count > MAX_TRAJECTORY_META_ROWS) {
+    throw new Error('Antigravity trajectory_meta must contain a valid primary row.')
   }
   if (measureTableColumnsTotalBytes(db, 'trajectory_meta', metaColumns) > AGY_TEXT_BUDGET_BYTES) {
     throw new AgentExecutionError(
@@ -460,12 +530,36 @@ export function validateTrajectoryDatabase(
   }
   const metaSelectList = metaColumns.map(quoteSqlIdentifier).join(', ')
   const metaRows = db
-    .prepare<[], Record<string, unknown>>(`SELECT ${metaSelectList} FROM "trajectory_meta" LIMIT 2`)
+    .prepare<[], Record<string, unknown>>(
+      `SELECT ${metaSelectList} FROM "trajectory_meta" LIMIT ${MAX_TRAJECTORY_META_ROWS + 1}`,
+    )
     .all()
-  if (metaRows.length !== 1) {
-    throw new Error('Antigravity trajectory_meta must contain exactly one row.')
+  const hasTypeAndSourceCols =
+    metaColumns.includes('trajectory_type') && metaColumns.includes('source')
+  const primaryMetaIdx = selectPrimaryTrajectoryMetaIndex(
+    metaRows.map((row) => ({
+      trajectoryId: row['trajectory_id'],
+      cascadeId: row['cascade_id'],
+      trajectoryType: row['trajectory_type'],
+      source: row['source'],
+    })),
+    expectedSessionId,
+    hasTypeAndSourceCols,
+  )
+  if (primaryMetaIdx === undefined) {
+    throw new Error('Antigravity trajectory_meta identity is invalid or ambiguous.')
   }
-  const metaRow = metaRows[0]!
+  for (const row of metaRows) {
+    const rowStepFormat = row['step_format'] ?? 0
+    if (
+      typeof rowStepFormat !== 'number' ||
+      !Number.isSafeInteger(rowStepFormat) ||
+      rowStepFormat !== 0
+    ) {
+      throw new Error('Antigravity trajectory_meta identity or step_format is incompatible.')
+    }
+  }
+  const metaRow = metaRows[primaryMetaIdx]!
   const trajectoryId = metaRow['trajectory_id']
   const cascadeId = metaRow['cascade_id']
   const rawStepFormat = metaRow['step_format'] ?? 0
@@ -1259,10 +1353,14 @@ function queryBoundedIdentityFromOpenSqlite(
   const metaColHidden = readBoundedIdentityTableColumns(db, 'trajectory_meta', [
     'trajectory_id',
     'cascade_id',
+    'trajectory_type',
+    'source',
   ])
   const stepColHidden = readBoundedIdentityTableColumns(db, 'steps', ['idx'])
   const trajectoryHidden = metaColHidden.get('trajectory_id')
   const cascadeHidden = metaColHidden.get('cascade_id')
+  const trajectoryTypeHidden = metaColHidden.get('trajectory_type')
+  const sourceHidden = metaColHidden.get('source')
   const idxHidden = stepColHidden.get('idx')
   if (trajectoryHidden === undefined || cascadeHidden === undefined || idxHidden === undefined) {
     return { kind: 'invalid' }
@@ -1335,7 +1433,7 @@ function queryBoundedIdentityFromOpenSqlite(
     ${buildBoundedTextIdentityProjection('trajectory_id', 'trajectory', trajectoryHidden)},
     ${buildBoundedTextIdentityProjection('cascade_id', 'cascade', cascadeHidden)}
   FROM "trajectory_meta" NOT INDEXED
-  LIMIT 2`
+  LIMIT ${MAX_TRAJECTORY_META_ROWS + 1}`
   assertBoundedFallbackQueryPlan(db, metaQuerySql, {
     allowGuardedVirtualEval: trajectoryHidden === 2 || cascadeHidden === 2,
   })
@@ -1353,20 +1451,59 @@ function queryBoundedIdentityFromOpenSqlite(
       }
     >(metaQuerySql)
     .all()
-  if (metaRows.length !== 1) {
+  if (metaRows.length === 0 || metaRows.length > MAX_TRAJECTORY_META_ROWS) {
     return { kind: 'invalid' }
   }
-  const row = metaRows[0]!
-  const trajectoryId = row.trajectoryId
-  const cascadeId = row.cascadeId
-  if (
-    row.trajectoryType !== 'text' ||
-    row.cascadeType !== 'text' ||
-    typeof row.trajectoryByteLength !== 'number' ||
-    typeof row.cascadeByteLength !== 'number' ||
-    !isValidAgyTrajectoryId(trajectoryId) ||
-    cascadeId !== expectedSessionId
-  ) {
+  for (const row of metaRows) {
+    if (
+      row.trajectoryType !== 'text' ||
+      row.cascadeType !== 'text' ||
+      typeof row.trajectoryByteLength !== 'number' ||
+      typeof row.cascadeByteLength !== 'number' ||
+      !isValidAgyTrajectoryId(row.trajectoryId) ||
+      row.cascadeId !== expectedSessionId
+    ) {
+      return { kind: 'invalid' }
+    }
+  }
+  let selectedMetaIdx = 0
+  if (metaRows.length > 1) {
+    const hasStoredTypeAndSource =
+      (trajectoryTypeHidden === 0 || trajectoryTypeHidden === 3) &&
+      (sourceHidden === 0 || sourceHidden === 3)
+    if (!hasStoredTypeAndSource) {
+      return { kind: 'invalid' }
+    }
+    const typeSourceSql = `SELECT
+      CASE WHEN typeof("trajectory_type") = 'integer' THEN "trajectory_type" ELSE NULL END AS trajectoryTypeVal,
+      CASE WHEN typeof("source") = 'integer' THEN "source" ELSE NULL END AS sourceVal
+    FROM "trajectory_meta" NOT INDEXED
+    LIMIT ${MAX_TRAJECTORY_META_ROWS + 1}`
+    assertBoundedFallbackQueryPlan(db, typeSourceSql)
+    assertIdentityNotCancelledOrExpired(signal, deadlineAt)
+    const typeSourceRows = db
+      .prepare<[], { trajectoryTypeVal: unknown; sourceVal: unknown }>(typeSourceSql)
+      .all()
+    if (typeSourceRows.length !== metaRows.length) {
+      return { kind: 'invalid' }
+    }
+    const resolvedIdx = selectPrimaryTrajectoryMetaIndex(
+      metaRows.map((row, idx) => ({
+        trajectoryId: row.trajectoryId,
+        cascadeId: row.cascadeId,
+        trajectoryType: typeSourceRows[idx]?.trajectoryTypeVal,
+        source: typeSourceRows[idx]?.sourceVal,
+      })),
+      expectedSessionId,
+      true,
+    )
+    if (resolvedIdx === undefined) {
+      return { kind: 'invalid' }
+    }
+    selectedMetaIdx = resolvedIdx
+  }
+  const trajectoryId = metaRows[selectedMetaIdx]!.trajectoryId
+  if (!isValidAgyTrajectoryId(trajectoryId)) {
     return { kind: 'invalid' }
   }
 
@@ -1540,6 +1677,9 @@ function readFastIdentityFromCommittedImage(
   if (trajColIdx < 0 || cascadeColIdx < 0) {
     return returnInvalidIfStable()
   }
+  const trajTypeColIdx = metaDdl.columns.indexOf('trajectory_type')
+  const sourceColIdx = metaDdl.columns.indexOf('source')
+  const hasTypeAndSourceCols = trajTypeColIdx >= 0 && sourceColIdx >= 0
   const stepsIdxCol = stepsDdl.columns.indexOf('idx')
   if (stepsIdxCol < 0) {
     return returnInvalidIfStable()
@@ -1706,25 +1846,63 @@ function readFastIdentityFromCommittedImage(
   let trajectoryId: string
   let stepCount: number
   try {
+    const neededMetaCols =
+      Math.max(
+        trajColIdx,
+        cascadeColIdx,
+        hasTypeAndSourceCols ? trajTypeColIdx : -1,
+        hasTypeAndSourceCols ? sourceColIdx : -1,
+      ) + 1
     const metaRowsRes = collectTableRows(
       metaEntry.rootPage,
-      2,
-      Math.max(trajColIdx, cascadeColIdx) + 1,
+      MAX_TRAJECTORY_META_ROWS + 1,
+      neededMetaCols,
     )
     if (metaRowsRes.kind === 'fallback') return { kind: 'fallback' }
-    if (metaRowsRes.rows.length !== 1) {
+    if (
+      metaRowsRes.rows.length === 0 ||
+      metaRowsRes.rows.length > MAX_TRAJECTORY_META_ROWS ||
+      metaRowsRes.truncated
+    ) {
       return returnInvalidIfStable()
     }
-    const metaRow = metaRowsRes.rows[0]!
     if (metaDdl.rowidAliasCol === 'trajectory_id' || metaDdl.rowidAliasCol === 'cascade_id') {
       return { kind: 'fallback' }
     }
-    if (metaRow.serialTypes.length <= trajColIdx || metaRow.serialTypes.length <= cascadeColIdx) {
+    if (
+      metaRowsRes.rows.length > 1 &&
+      hasTypeAndSourceCols &&
+      (metaDdl.rowidAliasCol === 'trajectory_type' || metaDdl.rowidAliasCol === 'source')
+    ) {
       return { kind: 'fallback' }
     }
-    const rawTrajectoryId = metaRow.values[trajColIdx]
-    const cascadeId = metaRow.values[cascadeColIdx]
-    if (!isValidAgyTrajectoryId(rawTrajectoryId) || cascadeId !== expectedSessionId) {
+    for (const metaRow of metaRowsRes.rows) {
+      if (metaRow.serialTypes.length <= trajColIdx || metaRow.serialTypes.length <= cascadeColIdx) {
+        return { kind: 'fallback' }
+      }
+      if (
+        metaRowsRes.rows.length > 1 &&
+        hasTypeAndSourceCols &&
+        (metaRow.serialTypes.length <= trajTypeColIdx || metaRow.serialTypes.length <= sourceColIdx)
+      ) {
+        return { kind: 'fallback' }
+      }
+    }
+    const primaryMetaIdx = selectPrimaryTrajectoryMetaIndex(
+      metaRowsRes.rows.map((metaRow) => ({
+        trajectoryId: metaRow.values[trajColIdx],
+        cascadeId: metaRow.values[cascadeColIdx],
+        trajectoryType: hasTypeAndSourceCols ? metaRow.values[trajTypeColIdx] : undefined,
+        source: hasTypeAndSourceCols ? metaRow.values[sourceColIdx] : undefined,
+      })),
+      expectedSessionId,
+      hasTypeAndSourceCols,
+    )
+    if (primaryMetaIdx === undefined) {
+      return returnInvalidIfStable()
+    }
+    const rawTrajectoryId = metaRowsRes.rows[primaryMetaIdx]!.values[trajColIdx]
+    if (!isValidAgyTrajectoryId(rawTrajectoryId)) {
       return returnInvalidIfStable()
     }
     trajectoryId = rawTrajectoryId

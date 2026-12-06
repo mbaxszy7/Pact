@@ -471,7 +471,7 @@ function evaluateColdPlanArtifact(
 }
 
 const PACT_PUBLISH_PLAN_NAME_RE =
-  /^(?:mcp_(pact_peer_[a-f0-9]{16,32})_|mcp__(pact_peer_[a-f0-9]{16,32})__|(pact_peer_[a-f0-9]{16,32})\/)publish_plan$/u
+  /^(?:mcp_(pact_lead(?:_[a-f0-9]{8,16})?|pact_peer_[a-f0-9]{16,32})_|mcp__(pact_lead(?:_[a-f0-9]{8,16})?|pact_peer_[a-f0-9]{16,32})__|(pact_lead(?:_[a-f0-9]{8,16})?|pact_peer_[a-f0-9]{16,32})\/)publish_plan$/u
 
 const MAX_PACT_PUBLISH_PLAN_RAW_ID_BYTES = 1024
 

@@ -8486,6 +8486,122 @@ describe('agy-native-storage Wave-6 audit remediation regressions', () => {
     }
   })
 
+  it('recognizes both capability-scoped pact_lead and legacy pact_peer_* publish_plan calls while ignoring specialist endpoints', () => {
+    const storageRoot = makeStorageRoot()
+    const sid = randomUUID()
+    const { trajectoryId, dbPath } = createZeroTurnShell(storageRoot, sid, undefined, {
+      useWal: false,
+    })
+
+    const db = new Database(dbPath)
+    try {
+      const insertStep = db.prepare(
+        'INSERT INTO "steps" ("idx", "step_type", "status", "has_subtrajectory", "metadata", "step_payload", "step_format") VALUES (?, ?, ?, 0, ?, ?, 0)',
+      )
+      const u0Meta = encodeCortexStepMetadata({
+        createdAtSeconds: 1_710_000_800n,
+        source: 1,
+        executionId: 'exec-dual-cold',
+        trajectoryId,
+        stepIndex: 0,
+        cascadeId: sid,
+        stepId: 'step-u0',
+      })
+      insertStep.run(
+        0,
+        CORTEX_STEP_TYPE_USER_INPUT,
+        CORTEX_STEP_STATUS_DONE,
+        u0Meta,
+        encodeAgyUserInputStep({ metadata: u0Meta, text: 'Dual cold recovery' }),
+      )
+
+      const insertPublish = (idx: number, toolName: string, callId: string) => {
+        const toolCallBytes = encodeProtobufFields([
+          encodeStringField(1, callId),
+          encodeStringField(2, toolName),
+          encodeStringField(
+            3,
+            JSON.stringify({
+              text: `# Plan ${idx}`,
+              offset: 0,
+              complete: true,
+              _meta: { progressToken: `${trajectoryId}:${idx}` },
+            }),
+          ),
+        ])
+        const meta = encodeProtobufFields([
+          ...decodeProtobufFields(
+            encodeCortexStepMetadata({
+              createdAtSeconds: 1_710_000_800n + BigInt(idx),
+              source: 2,
+              executionId: 'exec-dual-cold',
+              trajectoryId,
+              stepIndex: idx,
+              cascadeId: sid,
+              stepId: `step-${idx}`,
+            }),
+          ),
+          encodeBytesField(4, toolCallBytes),
+        ])
+        const data = encodeProtobufFields([
+          encodeVarintField(1, CORTEX_STEP_TYPE_GENERIC),
+          encodeVarintField(4, CORTEX_STEP_STATUS_DONE),
+          encodeBytesField(5, meta),
+        ])
+        insertStep.run(idx, CORTEX_STEP_TYPE_GENERIC, CORTEX_STEP_STATUS_DONE, meta, data)
+      }
+
+      insertPublish(1, 'mcp_pact_lead_publish_plan', 'call-lead')
+      insertPublish(2, 'mcp_pact_lead_0123456789_publish_plan', 'call-lead-run')
+      insertPublish(3, 'mcp_pact_peer_0123456789abcdef_publish_plan', 'call-legacy')
+      insertPublish(
+        4,
+        'mcp_pact_specialist_source_0123456789_publish_plan',
+        'call-specialist-ignored',
+      )
+
+      const pMeta = encodeCortexStepMetadata({
+        createdAtSeconds: 1_710_000_810n,
+        source: 2,
+        executionId: 'exec-dual-cold',
+        trajectoryId,
+        stepIndex: 5,
+        cascadeId: sid,
+        stepId: 'step-p5',
+      })
+      insertStep.run(
+        5,
+        CORTEX_STEP_TYPE_PLANNER_RESPONSE,
+        CORTEX_STEP_STATUS_DONE,
+        pMeta,
+        encodeAgyPlannerResponseStep({ metadata: pMeta, response: 'Done.' }),
+      )
+      db.prepare('INSERT INTO "executor_metadata" ("idx", "data") VALUES (?, ?)').run(
+        0,
+        encodeExecutorMetadata({
+          terminationReason: EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL,
+          numGeneratorInvocations: 1,
+          lastStepIdx: 5,
+          executionId: 'exec-dual-cold',
+        }),
+      )
+    } finally {
+      db.close()
+    }
+
+    const inspected = inspectAgyTrajectory({
+      storageRoot,
+      cwd: storageRoot,
+      nativeSessionId: sid,
+      nativeTurnId: 'exec-dual-cold',
+      includePlan: false,
+    })
+    expect(inspected.terminalState?.hasCompletedPactPublishPlan).toBe(true)
+    expect(
+      inspected.terminalState?.completedPactPublishPlanCalls?.map((c) => c.serverName),
+    ).toEqual(['pact_lead', 'pact_lead_0123456789', 'pact_peer_0123456789abcdef'])
+  })
+
   it('fails executeAgyFork and writeAgyRebuildSeed before summary CAS on post-publish inode drift or uncertain publish', async () => {
     const storageRoot = makeStorageRoot()
 
@@ -9122,5 +9238,193 @@ describe('agy-native-storage Wave-6 audit remediation regressions', () => {
       throw new Error('Expected AgentExecutionError')
     }
     expect(retainedErr.kind).toBe('response_too_large')
+  })
+
+  it('resolves the unique primary trajectory_meta row when agy >= 1.5.25 persists a zero-initialized stub row, and fails closed on ambiguous or malformed multi-row metadata', () => {
+    const storageRoot = makeStorageRoot()
+
+    // 1. Primary row (trajectory_type=4, source=17) + zero-initialized stub row (0, 0) -> fast path + inspectAgyTrajectory succeed.
+    const sidPrimaryFirst = randomUUID()
+    const { dbPath: dbPathPrimaryFirst, trajectoryId: primaryTraj1 } = createZeroTurnShell(
+      storageRoot,
+      sidPrimaryFirst,
+      undefined,
+      { useWal: false },
+    )
+    const db1 = new Database(dbPathPrimaryFirst)
+    try {
+      db1.exec(
+        'ALTER TABLE "trajectory_meta" ADD COLUMN "trajectory_type" integer; ALTER TABLE "trajectory_meta" ADD COLUMN "source" integer;',
+      )
+      db1.exec('UPDATE "trajectory_meta" SET "trajectory_type" = 4, "source" = 17;')
+      db1
+        .prepare(
+          'INSERT INTO "trajectory_meta" ("trajectory_id", "cascade_id", "trajectory_type", "source") VALUES (?, ?, 0, 0)',
+        )
+        .run(randomUUID(), sidPrimaryFirst)
+    } finally {
+      db1.close()
+    }
+    expect(
+      readAgyTrajectoryIdentityDetailed({
+        appDataDir: storageRoot,
+        nativeSessionId: sidPrimaryFirst,
+      }),
+    ).toEqual({
+      status: 'ok',
+      trajectoryId: primaryTraj1,
+      stepCount: 0,
+    })
+    appendCompletedTurn(storageRoot, sidPrimaryFirst, primaryTraj1, {
+      executionId: 'exec-stub-row-inspect',
+      inputs: [{ text: 'hello' }],
+      responses: [{ text: 'world' }],
+    })
+    const inspected = inspectAgyTrajectory({
+      storageRoot,
+      cwd: storageRoot,
+      nativeSessionId: sidPrimaryFirst,
+      nativeTurnId: 'exec-stub-row-inspect',
+    })
+    expect(inspected.trajectoryId).toBe(primaryTraj1)
+
+    // 2. Reversed order (0, 0 stub before primary) + UTF-16le fallback SQLite query path -> resolves primaryTraj2 cleanly.
+    const sidFallback = randomUUID()
+    const primaryTraj2 = randomUUID()
+    const fallbackDbPath = join(storageRoot, 'conversations', `${sidFallback}.db`)
+    const db2 = new Database(fallbackDbPath)
+    try {
+      db2.pragma("encoding = 'UTF-16le'")
+      db2.exec(`
+        CREATE TABLE "trajectory_meta" ("trajectory_id" text, "cascade_id" text, "trajectory_type" integer, "source" integer, PRIMARY KEY ("trajectory_id"));
+        CREATE TABLE "steps" ("idx" integer, "step_type" integer NOT NULL DEFAULT 0, "status" integer NOT NULL DEFAULT 0, PRIMARY KEY ("idx"));
+      `)
+      db2
+        .prepare(
+          'INSERT INTO "trajectory_meta" ("trajectory_id", "cascade_id", "trajectory_type", "source") VALUES (?, ?, 0, 0)',
+        )
+        .run(randomUUID(), sidFallback)
+      db2
+        .prepare(
+          'INSERT INTO "trajectory_meta" ("trajectory_id", "cascade_id", "trajectory_type", "source") VALUES (?, ?, 4, 17)',
+        )
+        .run(primaryTraj2, sidFallback)
+    } finally {
+      db2.close()
+    }
+    expect(
+      readAgyTrajectoryIdentityDetailed({
+        appDataDir: storageRoot,
+        nativeSessionId: sidFallback,
+      }),
+    ).toEqual({
+      status: 'ok',
+      trajectoryId: primaryTraj2,
+      stepCount: 0,
+    })
+
+    // 3. Adversarial multi-row metadata MUST still fail closed (both fast path and fallback path).
+    const assertInvalidCase = (
+      setup: (db: Database.Database, sid: string) => void,
+      useUtf16Fallback = false,
+    ): void => {
+      const sid = randomUUID()
+      const dbPath = join(storageRoot, 'conversations', `${sid}.db`)
+      const db = new Database(dbPath)
+      try {
+        if (useUtf16Fallback) db.pragma("encoding = 'UTF-16le'")
+        setup(db, sid)
+      } finally {
+        db.close()
+      }
+      expect(
+        readAgyTrajectoryIdentityDetailed({
+          appDataDir: storageRoot,
+          nativeSessionId: sid,
+        }),
+      ).toEqual({ status: 'invalid' })
+    }
+
+    for (const useUtf16Fallback of [false, true]) {
+      // 3a. Two typed trajectories (ambiguous primary).
+      assertInvalidCase((db, sid) => {
+        db.exec(`
+          CREATE TABLE "trajectory_meta" ("trajectory_id" text, "cascade_id" text, "trajectory_type" integer, "source" integer, PRIMARY KEY ("trajectory_id"));
+          CREATE TABLE "steps" ("idx" integer PRIMARY KEY);
+        `)
+        const stmt = db.prepare(
+          'INSERT INTO "trajectory_meta" ("trajectory_id", "cascade_id", "trajectory_type", "source") VALUES (?, ?, ?, ?)',
+        )
+        stmt.run(randomUUID(), sid, 4, 17)
+        stmt.run(randomUUID(), sid, 4, 17)
+      }, useUtf16Fallback)
+
+      // 3b. Two zero-stub rows (no typed primary).
+      assertInvalidCase((db, sid) => {
+        db.exec(`
+          CREATE TABLE "trajectory_meta" ("trajectory_id" text, "cascade_id" text, "trajectory_type" integer, "source" integer, PRIMARY KEY ("trajectory_id"));
+          CREATE TABLE "steps" ("idx" integer PRIMARY KEY);
+        `)
+        const stmt = db.prepare(
+          'INSERT INTO "trajectory_meta" ("trajectory_id", "cascade_id", "trajectory_type", "source") VALUES (?, ?, 0, 0)',
+        )
+        stmt.run(randomUUID(), sid)
+        stmt.run(randomUUID(), sid)
+      }, useUtf16Fallback)
+
+      // 3c. Zero trajectory_type with non-zero source (not a blank stub).
+      assertInvalidCase((db, sid) => {
+        db.exec(`
+          CREATE TABLE "trajectory_meta" ("trajectory_id" text, "cascade_id" text, "trajectory_type" integer, "source" integer, PRIMARY KEY ("trajectory_id"));
+          CREATE TABLE "steps" ("idx" integer PRIMARY KEY);
+        `)
+        const stmt = db.prepare(
+          'INSERT INTO "trajectory_meta" ("trajectory_id", "cascade_id", "trajectory_type", "source") VALUES (?, ?, ?, ?)',
+        )
+        stmt.run(randomUUID(), sid, 4, 17)
+        stmt.run(randomUUID(), sid, 0, 17)
+      }, useUtf16Fallback)
+
+      // 3d. Stub row belonging to a foreign cascade_id.
+      assertInvalidCase((db, sid) => {
+        db.exec(`
+          CREATE TABLE "trajectory_meta" ("trajectory_id" text, "cascade_id" text, "trajectory_type" integer, "source" integer, PRIMARY KEY ("trajectory_id"));
+          CREATE TABLE "steps" ("idx" integer PRIMARY KEY);
+        `)
+        const stmt = db.prepare(
+          'INSERT INTO "trajectory_meta" ("trajectory_id", "cascade_id", "trajectory_type", "source") VALUES (?, ?, ?, ?)',
+        )
+        stmt.run(randomUUID(), sid, 4, 17)
+        stmt.run(randomUUID(), randomUUID(), 0, 0)
+      }, useUtf16Fallback)
+
+      // 3e. Minimal 2-column schema without trajectory_type/source with 2 rows.
+      assertInvalidCase((db, sid) => {
+        db.exec(`
+          CREATE TABLE "trajectory_meta" ("trajectory_id" text PRIMARY KEY, "cascade_id" text NOT NULL);
+          CREATE TABLE "steps" ("idx" integer PRIMARY KEY);
+        `)
+        const stmt = db.prepare(
+          'INSERT INTO "trajectory_meta" ("trajectory_id", "cascade_id") VALUES (?, ?)',
+        )
+        stmt.run(randomUUID(), sid)
+        stmt.run(randomUUID(), sid)
+      }, useUtf16Fallback)
+
+      // 3f. Exceeding the bounded row cap (9 rows: 1 primary + 8 stubs).
+      assertInvalidCase((db, sid) => {
+        db.exec(`
+          CREATE TABLE "trajectory_meta" ("trajectory_id" text, "cascade_id" text, "trajectory_type" integer, "source" integer, PRIMARY KEY ("trajectory_id"));
+          CREATE TABLE "steps" ("idx" integer PRIMARY KEY);
+        `)
+        const stmt = db.prepare(
+          'INSERT INTO "trajectory_meta" ("trajectory_id", "cascade_id", "trajectory_type", "source") VALUES (?, ?, ?, ?)',
+        )
+        stmt.run(randomUUID(), sid, 4, 17)
+        for (let i = 0; i < 8; i += 1) {
+          stmt.run(randomUUID(), sid, 0, 0)
+        }
+      }, useUtf16Fallback)
+    }
   })
 })
