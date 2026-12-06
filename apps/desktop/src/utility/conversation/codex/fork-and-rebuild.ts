@@ -479,13 +479,14 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
       }
       const connection = await this.runtime.connections.ensureConnection(input.cwd)
       await this.runtime.connections.initializeConnection(connection, signal)
+      const effectiveForkPermission = input.readOnly ? 'ask' : input.permissionMode
       const toolConfig = await this.runtime.connections.pactToolConfig(
         connection,
         await this.runtime.peerToolServer.start(PACT_MCP_SERVER_NAMES.lead),
         input.cwd,
         signal,
-        input.permissionMode,
-        { serverName: PACT_MCP_SERVER_NAMES.lead },
+        effectiveForkPermission,
+        { serverName: PACT_MCP_SERVER_NAMES.lead, readOnly: input.readOnly === true },
       )
       const forkConfiguration = await this.resolveForkConfiguration(connection, input, signal)
       const sourcePrefix = !resume
@@ -1161,13 +1162,14 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
       const peerToolUrl = await this.runtime.peerToolServer.start(rebuildServerName, {
         sideChat: isSideChat,
       })
+      const effectiveRebuildPermission = input.readOnly ? 'ask' : input.permissionMode
       const toolConfig = await this.runtime.connections.pactToolConfig(
         connection,
         peerToolUrl,
         input.cwd,
         signal,
-        input.permissionMode,
-        { serverName: rebuildServerName },
+        effectiveRebuildPermission,
+        { serverName: rebuildServerName, readOnly: input.readOnly === true },
       )
       let rejectionCheckPending = false
       inspectRejectedIdle = async () => {

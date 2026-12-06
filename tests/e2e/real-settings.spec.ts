@@ -168,6 +168,7 @@ test(
           agentId: 'codex',
           ...selection(choices.codex, 'first'),
           speed: 'native',
+          capability: 'write',
         },
         roles: [
           {
@@ -194,6 +195,7 @@ test(
           agentId: 'claude',
           ...selection(choices.claude, 'next'),
           speed: 'native',
+          capability: 'write',
         },
         roles: [
           {

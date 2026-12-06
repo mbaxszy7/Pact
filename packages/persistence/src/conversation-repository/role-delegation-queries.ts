@@ -7,15 +7,18 @@ import {
   DELEGATION_READ_ONLY_AUTO_LIMIT,
   DELEGATION_READ_ONLY_MAX_LIMIT,
   DELEGATION_WRITE_MAX_LIMIT,
+  isCollaborationOpenMode,
   LEAD_ROLE_ID,
   delegateRoleInputSchema,
   deriveRolePersistence,
+  resolveLeadDelegationPolicy,
   writeApprovalGrantSchema,
   type AgentRun,
   type CollaborationTask,
   type ConversationPatch,
   type DelegateRoleResult,
   type DelegationQuotaSnapshot,
+  type LeadDelegationPolicy,
   type RevokeDelegationPolicyInput,
   type RoleDelegationApprovalKind,
   type RoleDelegationDecision,
@@ -446,6 +449,32 @@ export type ValidateRoleDelegationResult =
   | { readonly ok: true; readonly targetRoleSlug: string }
   | Extract<DelegateRoleResult, { readonly ok: false }>
 
+function resolveParentRunDelegationPolicyTx(
+  host: ConversationRepositoryHost,
+  parentRun: {
+    readonly id: string
+    readonly sessionId: string
+    readonly roleId: string | null
+    readonly delegationId: string | null
+    readonly collaborationStage: string | null
+  },
+  isSideChat: boolean,
+): LeadDelegationPolicy {
+  const auth = host.collaborationTurnAuthorization(parentRun.id)
+  const task = auth ? collaboration(host, parentRun.sessionId) : undefined
+  const sameTask = task && auth && task.id === auth.taskId ? task : undefined
+  const stage = auth?.stage ?? parentRun.collaborationStage ?? undefined
+  return resolveLeadDelegationPolicy({
+    roleId: parentRun.roleId ?? LEAD_ROLE_ID,
+    subagentDepth: parentRun.delegationId ? 1 : 0,
+    isSideChat,
+    stage,
+    openMode: sameTask ? isCollaborationOpenMode(sameTask) : undefined,
+    replyIntentKind: auth?.replyIntentBasis?.kind,
+    isReviewCommand: stage === 'plan_review' || stage === 'code_review',
+  })
+}
+
 function validateRoleDelegationCandidateTx(
   host: ConversationRepositoryHost,
   transaction: DbHandle,
@@ -459,6 +488,7 @@ function validateRoleDelegationCandidateTx(
   forbidWriteRoles: boolean,
   remainingQuota: { readonly readOnly: number; readonly write: number },
   parentRunStatus: string,
+  parentIsReadOnly: boolean,
 ):
   | {
       readonly ok: true
@@ -599,7 +629,40 @@ function validateRoleDelegationCandidateTx(
       code: 'role_cli_unavailable',
       message: `Role @${activeRole.slug} failed to start earlier on this message because its CLI was unavailable.`,
       remainingQuota,
-      nextStep: 'Finish this turn directly or delegate to a different available role.',
+      nextStep: parentIsReadOnly
+        ? 'Delegate to a different available role, or explain the blocker and guide the user to Session settings.'
+        : 'Finish this turn directly or delegate to a different available role.',
+    }
+  }
+
+  const priorDeclinedRows = transaction
+    .select({ id: roleDelegations.id, goal: roleDelegations.goal })
+    .from(roleDelegations)
+    .where(
+      and(
+        eq(roleDelegations.sessionId, input.sessionId),
+        eq(roleDelegations.rootUserMessageId, rootUserMessageId),
+        eq(roleDelegations.targetRoleId, activeRole.id),
+        eq(roleDelegations.targetRoleRevision, activeRole.definitionRevision),
+        eq(roleDelegations.status, 'declined'),
+      ),
+    )
+    .all()
+  const priorDeclined = priorDeclinedRows.find(
+    (row) =>
+      activeRole.capability === 'write' ||
+      parentIsReadOnly ||
+      row.goal.trim() === parsedData.goal.trim(),
+  )
+  if (priorDeclined) {
+    return {
+      ok: false,
+      code: 'role_declined_on_message',
+      message: `The user already declined delegating to @${activeRole.slug} on this message.`,
+      remainingQuota,
+      nextStep: parentIsReadOnly
+        ? 'Do not re-request this role on this message. Summarize the current state or guide the user to update roles or Lead access in Session settings.'
+        : 'Do not re-request this role on this message. Complete the task directly or ask the user how to proceed.',
     }
   }
 
@@ -639,6 +702,7 @@ export function validateRoleDelegation(
       roleId: agentRuns.roleId,
       delegationId: agentRuns.delegationId,
       turnWriteAccess: agentRuns.turnWriteAccess,
+      collaborationStage: agentRuns.collaborationStage,
     })
     .from(agentRuns)
     .where(eq(agentRuns.id, input.parentRunId))
@@ -679,8 +743,17 @@ export function validateRoleDelegation(
   const rootUserMessageId = input.rootUserMessageId || parentRun.userMessageId
   const quota = countRootDelegationUsageTx(host.database, input.sessionId, rootUserMessageId)
   const remainingQuota = remainingQuotaFromSnapshot(quota)
-  const forbidWriteRoles =
-    input.forbidWriteRoles === true || parentRun.turnWriteAccess === 'read_only'
+  const delegationPolicy = resolveParentRunDelegationPolicyTx(host, parentRun, false)
+  if (delegationPolicy === 'none') {
+    return {
+      ok: false,
+      code: 'unauthorized_caller',
+      message: 'Delegation is not allowed during this workflow stage.',
+      remainingQuota,
+      nextStep: 'Complete this turn without invoking delegate_role.',
+    }
+  }
+  const forbidWriteRoles = input.forbidWriteRoles === true || delegationPolicy === 'read_only_only'
 
   const validated = validateRoleDelegationCandidateTx(
     host,
@@ -691,6 +764,7 @@ export function validateRoleDelegation(
     forbidWriteRoles,
     remainingQuota,
     parentRun.status,
+    parentRun.turnWriteAccess === 'read_only',
   )
   if (!validated.ok) return validated
   return { ok: true, targetRoleSlug: validated.activeRole.slug }
@@ -743,6 +817,7 @@ export function enqueueRoleDelegation(
         roleId: agentRuns.roleId,
         delegationId: agentRuns.delegationId,
         turnWriteAccess: agentRuns.turnWriteAccess,
+        collaborationStage: agentRuns.collaborationStage,
       })
       .from(agentRuns)
       .where(eq(agentRuns.id, input.parentRunId))
@@ -798,8 +873,18 @@ export function enqueueRoleDelegation(
       )
       .get()
 
+    const delegationPolicy = resolveParentRunDelegationPolicyTx(host, parentRun, false)
+    if (delegationPolicy === 'none') {
+      return {
+        ok: false,
+        code: 'unauthorized_caller',
+        message: 'Delegation is not allowed during this workflow stage.',
+        remainingQuota,
+        nextStep: 'Complete this turn without invoking delegate_role.',
+      }
+    }
     const forbidWriteRoles =
-      input.forbidWriteRoles === true || parentRun.turnWriteAccess === 'read_only'
+      input.forbidWriteRoles === true || delegationPolicy === 'read_only_only'
 
     if (existingSameCall) {
       const samePayload =
@@ -836,6 +921,7 @@ export function enqueueRoleDelegation(
       forbidWriteRoles,
       remainingQuota,
       parentRun.status,
+      parentRun.turnWriteAccess === 'read_only',
     )
     if (!validated.ok) return validated
     const { activeRole } = validated
@@ -1455,6 +1541,11 @@ export function beginDelegatedSpecialistRun(
 
     const parentRun = transaction
       .select({
+        id: agentRuns.id,
+        sessionId: agentRuns.sessionId,
+        roleId: agentRuns.roleId,
+        delegationId: agentRuns.delegationId,
+        collaborationStage: agentRuns.collaborationStage,
         turnWriteAccess: agentRuns.turnWriteAccess,
         nativeEffectsState: agentRuns.nativeEffectsState,
       })
@@ -1474,6 +1565,7 @@ export function beginDelegatedSpecialistRun(
       .select({
         id: sessions.id,
         status: sessions.status,
+        parentSessionId: sessions.parentSessionId,
         settingsRevision: sessions.settingsRevision,
         autoApproveReadOnlyDelegations: sessions.autoApproveReadOnlyDelegations,
         autoApproveWriteGrantsJson: sessions.autoApproveWriteGrantsJson,
@@ -1488,8 +1580,16 @@ export function beginDelegatedSpecialistRun(
 
     const now = new Date().toISOString()
 
-    // Defence-in-depth (I3 / I6): a read-only Lead run may never dispatch a writable specialist.
-    if (parentRun?.turnWriteAccess === 'read_only' && delegation.capability === 'write') {
+    // Defence-in-depth (I3 / I6): enforce stage-based delegation policy independently of Lead's own
+    // physical read-only toggle (so read-only Lead can delegate to @coder in normal chat / implement /
+    // repair / open collaborate, while /plan stays read-only-only and /review/reply stay none).
+    const parentPolicy = parentRun
+      ? resolveParentRunDelegationPolicyTx(host, parentRun, session.parentSessionId !== null)
+      : 'none'
+    if (
+      parentPolicy === 'none' ||
+      (parentPolicy === 'read_only_only' && delegation.capability === 'write')
+    ) {
       const blocked = transaction
         .update(roleDelegations)
         .set({

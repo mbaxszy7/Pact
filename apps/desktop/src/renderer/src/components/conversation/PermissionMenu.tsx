@@ -1,6 +1,7 @@
 import {
   Check,
   ChevronDown,
+  Eye,
   Hand,
   LoaderCircle,
   Settings2,
@@ -54,6 +55,7 @@ export function PermissionMenu({
   visible = true,
   onSave,
   onNotice,
+  onOpenSessionSettings,
 }: {
   session: CollaborationSession
   agent?: RuntimeAgentId | undefined
@@ -63,6 +65,7 @@ export function PermissionMenu({
   visible?: boolean | undefined
   onSave: (input: SessionPermissionSaveInput) => Promise<boolean>
   onNotice: (message: string) => void
+  onOpenSessionSettings?: (() => void) | undefined
 }): React.JSX.Element {
   const [confirming, setConfirming] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -91,6 +94,26 @@ export function PermissionMenu({
       trigger.current?.focus({ preventScroll: true })
     }
   }, [visible])
+  const isLeadReadOnly =
+    agent === session.settings.lead.agentId && session.settings.lead.capability === 'read_only'
+  if (isLeadReadOnly) {
+    return (
+      <div className="flex min-h-8 min-w-0 max-w-full items-center text-caption">
+        <button
+          type="button"
+          data-pact-lead-readonly-trigger
+          disabled={disabled}
+          title="Lead is in Read-only coordinator mode. Code changes are delegated to writable roles. Click to open Session settings."
+          aria-label="Lead access: Read-only. Open Session settings"
+          onClick={onOpenSessionSettings}
+          className="pact-agent-trigger max-w-full bg-status-info-muted/80 text-status-info-foreground hover:bg-status-info-muted"
+        >
+          <Eye aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.75} />
+          <span className="truncate">Read-only</span>
+        </button>
+      </div>
+    )
+  }
   const roleLabel = 'Lead'
   const fallbackMode: SessionPermissionMode = agent === 'codex' ? 'native' : 'ask'
   const selected: SessionPermissionMode =
@@ -104,7 +127,11 @@ export function PermissionMenu({
       : undefined
   const currentMode = current ? modes[current.permissionMode ?? fallbackMode].label : undefined
   const readOnly =
-    current?.collaboration && !['implement', 'repair'].includes(current.collaboration.stage)
+    current?.turnWriteAccess === 'read_only' ||
+    Boolean(
+      current?.collaboration &&
+      !['implement', 'repair', 'collaborate'].includes(current.collaboration.stage),
+    )
   const currentScope = currentMode
     ? `Current task: ${currentMode}.${readOnly ? ' Project changes are blocked during this planning or review task.' : ''}`
     : ''

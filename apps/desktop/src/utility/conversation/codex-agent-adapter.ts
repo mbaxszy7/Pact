@@ -34,6 +34,7 @@ import type {
 } from '@pact/contracts'
 
 import {
+  LEAD_ROLE_ID,
   PACT_MCP_SERVER_NAMES,
   nativeCodexSkillListSchema,
   resolvePactMcpServerName,
@@ -349,6 +350,13 @@ export class CodexAgentAdapter implements AgentAdapter {
                       ? collaborationInstructions(
                           input.promptEnvelope.collaboration,
                           input.promptEnvelope.collaborationAuthorization,
+                          undefined,
+                          {
+                            leadReadOnly:
+                              input.turnWriteAccess === 'read_only' &&
+                              (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
+                              (input.subagentDepth ?? 0) === 0,
+                          },
                         )
                       : frozenSourceInstructions,
                     mcpServerName,
@@ -475,6 +483,13 @@ export class CodexAgentAdapter implements AgentAdapter {
                         ? collaborationInstructions(
                             workflow,
                             input.promptEnvelope.collaborationAuthorization,
+                            undefined,
+                            {
+                              leadReadOnly:
+                                owner.input.turnWriteAccess === 'read_only' &&
+                                (owner.input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
+                                (owner.input.subagentDepth ?? 0) === 0,
+                            },
                           )
                         : frozenSourceInstructions,
                       ownerMcpServerName,

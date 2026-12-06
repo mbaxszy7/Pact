@@ -410,6 +410,7 @@ export interface ComposerIslandProps {
   onDismissMainSync: () => void
   onSaveSessionPermission?: ((input: SessionPermissionSaveInput) => Promise<boolean>) | undefined
   onSaveSessionSpeed?: ((input: SessionSpeedSaveInput) => Promise<boolean>) | undefined
+  onOpenSessionSettings?: (() => void) | undefined
   onInputHeightDelta?: ((delta: number) => void) | undefined
   workspaceRecoveryRequired?: boolean | undefined
   recoveringWorkspace?: boolean | undefined
@@ -554,6 +555,7 @@ export function ComposerIsland({
   onDismissMainSync,
   onSaveSessionPermission,
   onSaveSessionSpeed,
+  onOpenSessionSettings,
   onInputHeightDelta,
   workspaceRecoveryRequired = false,
   recoveringWorkspace = false,
@@ -1715,6 +1717,7 @@ export function ComposerIsland({
                         visible={visible && !nativePresentationSuspended && !inputTakeover}
                         onSave={onSaveSessionPermission}
                         onNotice={onNotice}
+                        onOpenSessionSettings={onOpenSessionSettings}
                       />
                       {onSaveSessionSpeed ? (
                         <>

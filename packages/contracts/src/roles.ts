@@ -39,10 +39,71 @@ export const COMPACT_ROSTER_PLANNING_RULES = [
   '4. If the user skips/declines a delegation or a quota limit stops it, finish directly or ask the user instead of re-requesting the same role.',
 ].join('\n')
 
-export function buildLeadCompactRosterPrompt(roles: readonly CompactRosterEntry[]): string {
+export const COMPACT_ROSTER_READ_ONLY_LEAD_RULES = [
+  'Lead coordinator mode (Read-only):',
+  '1. You are in Read-only coordinator mode and cannot directly edit files or run write commands.',
+  "2. Only delegate file edits to a write-capable role whose declared specialty and scope genuinely cover the target files; call Pact's delegate_role tool (not a native subagent).",
+  '3. Never force mismatched edits onto an unrelated write role (e.g., do not send app code edits to a tests-only role). If no matching write role is configured, explain what is missing and guide the user to add a role or switch Lead to Can edit files in Session settings.',
+  '4. Prefer consulting read-only specialists for architecture, security, or plan review. If the user skips/declines a delegation or a limit stops it, stop re-requesting that role and explain the next steps.',
+].join('\n')
+
+export function buildLeadCompactRosterPrompt(
+  roles: readonly CompactRosterEntry[],
+  options?: { readonly leadReadOnly?: boolean | undefined },
+): string {
   const roster = serializeCompactRoster(roles)
   if (!roster) return ''
-  return `Available session roles (invoke delegate_role at most once per turn when helpful):\n${roster}\n\n${COMPACT_ROSTER_PLANNING_RULES}`
+  const rules = options?.leadReadOnly
+    ? COMPACT_ROSTER_READ_ONLY_LEAD_RULES
+    : COMPACT_ROSTER_PLANNING_RULES
+  return `Available session roles (invoke delegate_role at most once per turn when helpful):\n${roster}\n\n${rules}`
+}
+
+export type LeadDelegationPolicy = 'none' | 'read_only_only' | 'all_roles'
+
+export interface LeadDelegationPolicyInput {
+  readonly roleId?: string | null | undefined
+  readonly subagentDepth?: number | undefined
+  readonly isSideChat?: boolean | undefined
+  readonly stage?: string | null | undefined
+  readonly openMode?: boolean | undefined
+  readonly replyIntentKind?: string | null | undefined
+  readonly isReviewCommand?: boolean | undefined
+}
+
+/**
+ * Single authoritative policy separating Lead's physical write capability from which roles
+ * Lead may delegate to via `delegate_role`.
+ */
+export function resolveLeadDelegationPolicy(
+  input: LeadDelegationPolicyInput,
+): LeadDelegationPolicy {
+  if (
+    input.isSideChat ||
+    (input.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID ||
+    (input.subagentDepth ?? 0) > 0 ||
+    input.isReviewCommand ||
+    input.replyIntentKind === 'ask_only'
+  ) {
+    return 'none'
+  }
+  const stage = input.stage ?? undefined
+  if (!stage) return 'all_roles'
+  if (stage === 'plan') return 'read_only_only'
+  if (
+    stage === 'implement' ||
+    stage === 'repair' ||
+    (stage === 'collaborate' && input.openMode !== false)
+  ) {
+    return 'all_roles'
+  }
+  return 'none'
+}
+
+export function hasActiveWritableRole(
+  roles: readonly { capability: RoleCapability; retiredAt?: string | null | undefined }[],
+): boolean {
+  return roles.some((role) => !role.retiredAt && role.capability === 'write')
 }
 
 export const ROLE_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/u
@@ -129,6 +190,7 @@ export const leadAgentSettingsSchema = z
     model: z.string().min(1).nullable(),
     effort: z.string().min(1).nullable(),
     speed: agentSpeedSchema.optional(),
+    capability: roleCapabilitySchema.optional(),
   })
   .refine((selection) => selection.model !== null || selection.effort === null, {
     message: 'A concrete effort requires a concrete model.',
@@ -143,6 +205,7 @@ export const sessionLeadAgentSettingsSchema = z
     effort: z.string().min(1).nullable(),
     speed: agentSpeedSchema.optional(),
     permissionMode: sessionPermissionModeSchema.optional(),
+    capability: roleCapabilitySchema.optional(),
   })
   .refine((selection) => selection.model !== null || selection.effort === null, {
     message: 'A concrete effort requires a concrete model.',
@@ -345,7 +408,10 @@ export function validateRolesCollection(
       seenActiveSlugs.add(role.slug)
     }
   }
-  const rosterBytes = utf8ByteLength(buildLeadCompactRosterPrompt(activeRoles))
+  const rosterBytes = Math.max(
+    utf8ByteLength(buildLeadCompactRosterPrompt(activeRoles)),
+    utf8ByteLength(buildLeadCompactRosterPrompt(activeRoles, { leadReadOnly: true })),
+  )
   if (rosterBytes > MAX_COMPACT_ROSTER_BYTES) {
     ctx.addIssue({
       code: 'custom',
@@ -717,6 +783,7 @@ export const delegateRoleErrorCodeSchema = z.enum([
   'turn_already_settled',
   'quota_exhausted',
   'role_cli_unavailable',
+  'role_declined_on_message',
 ])
 export type DelegateRoleErrorCode = z.infer<typeof delegateRoleErrorCodeSchema>
 

@@ -386,10 +386,10 @@ export class SendAndSteerCoordinator {
                 ? (queuedAdvisorRole?.id ?? BUILTIN_ADVISOR_ROLE_ID)
                 : task?.kind === 'review' && !task.lastCodeActor
                   ? (task.reviewerRoleId ?? BUILTIN_ADVISOR_ROLE_ID)
-                  : queuedLastCodeRole
-                    ? queuedLastCodeRole.id
-                    : actor === leadAgentId
-                      ? LEAD_ROLE_ID
+                  : actor === leadAgentId
+                    ? LEAD_ROLE_ID
+                    : queuedLastCodeRole
+                      ? queuedLastCodeRole.id
                       : (
                           queuedActiveRoles.find(
                             (role) => role.id === BUILTIN_ADVISOR_ROLE_ID && role.agentId === actor,
@@ -591,6 +591,8 @@ export class SendAndSteerCoordinator {
           prefix.pact ||
           prefix.roleSlug ||
           (queued.metadata.targetRoleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID ||
+          (queued.metadata.targetRoleCapability === 'read_only' &&
+            run.turnWriteAccess === 'write') ||
           queued.metadata.route?.type === 'all' ||
           queued.actor !== run.agentId
         )
@@ -1462,7 +1464,9 @@ export class SendAndSteerCoordinator {
         !isReviewStage &&
         !(turnWriteAccess === 'read_only' && collaboration?.stage === 'reply')
       ) {
-        const compactRoster = buildLeadCompactRosterPrompt(activeRoles)
+        const compactRoster = buildLeadCompactRosterPrompt(activeRoles, {
+          leadReadOnly: roleConfig.roleCapability === 'read_only',
+        })
         if (compactRoster) prompt.compactRoster = compactRoster
       }
       if (collaboration) {

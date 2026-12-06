@@ -756,6 +756,7 @@ export class ForkCoordinator {
       model: roleConfig.model,
       effort: roleConfig.effort,
       permissionMode: roleConfig.permissionMode,
+      ...(roleConfig.roleCapability === 'read_only' ? { readOnly: true } : {}),
       source: intent.source,
       lastDispatchedPhase: intent.phase,
       ...(intent.nativeSessionId && !(phase === 'fork' && intent.candidateMissing)

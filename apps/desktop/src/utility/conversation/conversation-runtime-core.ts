@@ -60,6 +60,7 @@ import {
   encodeBoundedOpenPlanCallKey,
   encodeBoundedOpenPlanProgressToken,
   PACT_MCP_SERVER_NAMES,
+  resolveActiveRoles,
   resolveConfiguredAgents,
   STREAM_TRACE_TTL_MS,
 } from '@pact/contracts'
@@ -438,10 +439,17 @@ export class ConversationRuntimeCore {
       parentSession?.archivedAt ||
       project?.archivedAt,
     )
+    const hasAgyWritableRole = Boolean(
+      session &&
+      resolveActiveRoles(session.settings.roles).some(
+        (role) => role.agentId === 'agy' && role.capability === 'write',
+      ),
+    )
     const agyFullAccess =
       !isArchived &&
       session?.settings.lead.agentId === 'agy' &&
-      (session.settings.lead.permissionMode ?? 'ask') === 'full'
+      (session.settings.lead.permissionMode ?? 'ask') === 'full' &&
+      ((session.settings.lead.capability ?? 'write') !== 'read_only' || hasAgyWritableRole)
     if (!agyFullAccess) {
       const retireTasks: Promise<void>[] = []
       const cached = this.adapters.get(`${sessionId}:agy`)

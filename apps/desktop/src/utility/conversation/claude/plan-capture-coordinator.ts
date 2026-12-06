@@ -1,5 +1,6 @@
 import type { HookCallbackMatcher, HookEvent } from '@anthropic-ai/claude-agent-sdk'
 
+import { resolve as resolvePath } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 
 import type { AgentRunInput } from '@pact/agent-runtime'
@@ -45,6 +46,7 @@ import {
 } from '../claude-native-plan'
 import { mergeWorkflowInput, readWorkflowReview } from '../collaboration-answer'
 import { collaborationToolAllowed } from '../collaboration-prompt'
+import { workspaceRelativePath } from '../native-file-changes'
 import { isRequestUuid } from './permissions-and-settings'
 
 export interface ClaudePlanCaptureHost {
@@ -60,6 +62,7 @@ export interface ClaudePlanCaptureHost {
   readonly nativeInputResult: boolean
   readonly readOnlyStage: boolean
   readonly effectiveReadOnly: boolean
+  readonly allowLeadInteractiveQuestions: boolean
   readonly delegateRoleAllowed: boolean
   readonly peerServerName: string
   readonly titleToolName: string
@@ -1098,6 +1101,7 @@ export class ClaudePlanCaptureCoordinator {
       nativeRetention,
       readOnlyStage,
       effectiveReadOnly,
+      allowLeadInteractiveQuestions,
       delegateRoleAllowed,
       peerServerName,
       retentionToolName,
@@ -1131,7 +1135,7 @@ export class ClaudePlanCaptureCoordinator {
                   !['Agent', 'Task', 'EnterPlanMode', 'ExitPlanMode'].includes(hook.tool_name) &&
                   collaborationToolAllowed(hook.tool_name, peerServerName, {
                     allowDelegateRole: delegateRoleAllowed,
-                    allowWorkflowInteraction: false,
+                    allowWorkflowInteraction: allowLeadInteractiveQuestions,
                   })
                 if (allowed) return {}
                 return {
@@ -1185,8 +1189,15 @@ export class ClaudePlanCaptureCoordinator {
                   hook.tool_input && typeof hook.tool_input === 'object'
                     ? Reflect.get(hook.tool_input, 'file_path')
                     : undefined
+                const targetOutsideWorkspace =
+                  typeof targetFilePath === 'string' &&
+                  workspaceRelativePath(
+                    resolvePath(this.host.input.cwd, targetFilePath),
+                    this.host.input.cwd,
+                  ) === undefined
                 const matchesKnownBindingOrUnbound =
                   typeof targetFilePath === 'string' &&
+                  targetOutsideWorkspace &&
                   (!this.nativePlan || this.nativePlan.binding.path === targetFilePath)
                 deferredPlanWriteFlush =
                   !verifiedPlanWrite &&
@@ -1216,7 +1227,7 @@ export class ClaudePlanCaptureCoordinator {
                     (verifiedPlanWrite || deferredPlanWriteFlush)) ||
                   collaborationToolAllowed(hook.tool_name, peerServerName, {
                     allowDelegateRole: delegateRoleAllowed,
-                    allowWorkflowInteraction: Boolean(workflow),
+                    allowWorkflowInteraction: allowLeadInteractiveQuestions,
                   }))
               if (allowed) return {}
               return {

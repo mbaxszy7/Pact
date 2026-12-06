@@ -73,7 +73,7 @@ function build0115Database(filePath: string): {
   claudeReplyId: string
   codexReplyId: string
 } {
-  const upTo0115 = allMigrations.slice(0, allMigrations.length - 1)
+  const upTo0115 = allMigrations.slice(0, 116)
   expect(upTo0115.length).toBe(116)
   const raw = new Database(filePath)
   const projectId = randomUUID()
@@ -215,6 +215,7 @@ describe('Slice 2 persistence: 0116 Lead + Custom Roles, (session_id, role_id) i
       model: 'claude-opus-4-6',
       effort: 'high',
       speed: 'native',
+      capability: 'write',
     })
     expect(defaults?.settings.roles).toHaveLength(1)
     expect(defaults?.settings.roles[0]).toMatchObject({
@@ -236,6 +237,7 @@ describe('Slice 2 persistence: 0116 Lead + Custom Roles, (session_id, role_id) i
       effort: 'high',
       speed: 'native',
       permissionMode: 'full',
+      capability: 'write',
     })
     expect(session.settings.roles).toHaveLength(1)
     expect(session.settings.roles[0]).toMatchObject({

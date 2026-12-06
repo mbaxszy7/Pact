@@ -5,7 +5,11 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 
-import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
+import {
+  COLLABORATION_PROTOCOL,
+  DEFAULT_COLLABORATION_LIMITS,
+  defaultBuiltInAdvisorRole,
+} from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import { quitPact } from './native-quit.js'
 import { ReadonlyFixtureDatabase } from './readonly-fixture-database.js'
@@ -329,6 +333,263 @@ test('@deterministic Lead delegates writable custom role edits through Git sessi
     expect(await readFile(join(nonGitDir, 'nongit.txt'), 'utf8')).toBe(
       'delegated:worker:chain:1|step:1|write_file:nongit.txt\n',
     )
+  } finally {
+    await quitPact(app)
+  }
+})
+
+test('@deterministic Lead Read-only coordinator mode enforces zero-writer guard, opens Session settings from Composer, and delegates edits to @coder', async () => {
+  test.setTimeout(180_000)
+  const fixture = await createRuntimeFixture({
+    mode: 'deterministic',
+    codexAppServer: 'delegation',
+    claudeConversation: 'delegation',
+  })
+  const gitDir = await fixture.createProjectDirectory('lead-readonly-e2e', true)
+  await initGitCommit(gitDir)
+
+  const db = await PactDatabase.open({
+    filePath: fixture.databaseFile,
+    migrationsFolder: resolve(import.meta.dirname, '../../packages/persistence/drizzle'),
+  })
+  const projectId = randomUUID()
+  const planSessionId = randomUUID()
+  const chatSessionId = randomUUID()
+  const createdAt = new Date().toISOString()
+  try {
+    db.projectCatalogRepository.add({
+      id: projectId,
+      name: 'Lead ReadOnly E2E',
+      directoryPath: gitDir,
+      kind: 'git',
+      createdAt,
+    })
+    db.sessionRepository.create(
+      { id: planSessionId, projectId, title: 'Read-only Plan Guard', createdAt },
+      {
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('codex')],
+      },
+    )
+    db.sessionRepository.create(
+      { id: chatSessionId, projectId, title: 'Read-only Coordinator', createdAt },
+      {
+        lead: { agentId: 'claude', model: null, effort: null, capability: 'read_only' },
+        roles: [
+          defaultBuiltInAdvisorRole('codex'),
+          {
+            id: randomUUID(),
+            slug: 'coder',
+            isBuiltin: false,
+            displayName: 'Coder',
+            specialty: 'Codex code writer',
+            capability: 'write',
+            writeScope: ['*'],
+            agentId: 'codex',
+            model: null,
+            effort: null,
+            speed: 'native',
+            instructions: '',
+            position: 1,
+          },
+        ],
+      },
+    )
+
+    // Seed an approved Plan v1 so we can verify the real zero-writer Implement plan guard in Electron.
+    const taskId = randomUUID()
+    const planMsgId = randomUUID()
+    const planRun = db.conversationRepository.beginRun({
+      sessionId: planSessionId,
+      clientMessageId: planMsgId,
+      content: '/plan Add helper utility',
+      agentId: 'claude',
+      roleId: 'lead',
+      roleSlug: 'lead',
+      roleDisplayName: 'Lead',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      turnWriteAccess: 'read_only',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      commentIds: [],
+      expectedCommentsRevision: 0,
+      collaboration: {
+        protocol: COLLABORATION_PROTOCOL,
+        id: taskId,
+        sessionId: planSessionId,
+        kind: 'plan',
+        revision: 0,
+        owner: 'claude',
+        reviewer: 'codex',
+        reviewerRoleId: 'builtin:advisor',
+        reviewerRoleSlug: 'advisor',
+        reviewerRoleDisplayName: 'Chief Advisor',
+        task: 'Add helper utility',
+        taskMessageId: planMsgId,
+        stage: 'plan',
+        actor: 'claude',
+        status: 'running',
+        automation: 'active',
+        openMode: false,
+        planAuthor: 'claude',
+        runId: planMsgId,
+        inputSequence: 0,
+        handledInputSequence: 0,
+        planVersion: 0,
+        discussionRounds: 0,
+        reviewCycles: 0,
+        repairAttempts: 0,
+      },
+    })
+    db.conversationRepository.recordWorkflowPlan(planRun.run.id, {
+      nativeId: 'plan-ro-e2e',
+      text: '# Plan v1\n\n1. Create lead-ro-edit.txt via @coder.',
+    })
+    const finishSeedRun = (runId: string, agentId: 'claude' | 'codex', text: string) => {
+      db.conversationRepository.applyEvent(planSessionId, runId, {
+        type: 'session.started',
+        agentId,
+        nativeSessionId: `seed-${agentId}-${planSessionId.slice(0, 8)}`,
+      })
+      db.conversationRepository.applyEvent(planSessionId, runId, {
+        type: 'turn.started',
+        agentId,
+        turnId: `turn-${runId.slice(0, 8)}`,
+      })
+      db.conversationRepository.applyEvent(planSessionId, runId, {
+        type: 'text.completed',
+        agentId,
+        turnId: `turn-${runId.slice(0, 8)}`,
+        outputId: `out-${runId.slice(0, 8)}`,
+        text,
+      })
+      db.conversationRepository.applyEvent(planSessionId, runId, {
+        type: 'turn.completed',
+        agentId,
+        turnId: `turn-${runId.slice(0, 8)}`,
+        outcome: 'completed',
+      })
+      db.conversationRepository.recordNativeEffects(runId, 'settled')
+    }
+    finishSeedRun(planRun.run.id, 'claude', 'Drafted Plan v1.')
+    db.conversationRepository.finishCollaboration(planRun.run.id, true)
+
+    const afterPlan = db.conversationRepository.collaboration(planSessionId)!
+    const reviewMsgId = randomUUID()
+    const prepReview = db.conversationRepository.prepareCollaborationAction(
+      {
+        sessionId: planSessionId,
+        taskId: afterPlan.id,
+        revision: afterPlan.revision,
+        clientMessageId: reviewMsgId,
+        action: 'review_plan',
+      },
+      DEFAULT_COLLABORATION_LIMITS,
+    )
+    const reviewRun = db.conversationRepository.beginRun({
+      sessionId: planSessionId,
+      clientMessageId: reviewMsgId,
+      content: 'Review Plan v1.',
+      agentId: 'codex',
+      roleId: 'builtin:advisor',
+      roleSlug: 'advisor',
+      roleDisplayName: 'Chief Advisor',
+      roleCapability: 'read_only',
+      rolePersistence: 'ephemeral_cold',
+      turnWriteAccess: 'read_only',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      commentIds: [],
+      expectedCommentsRevision: 1,
+      collaboration: prepReview.next!,
+      expectedCollaborationRevision: afterPlan.revision,
+      collaborationActionReceiptId: prepReview.receipt.id,
+    })
+    db.conversationRepository.recordWorkflowReview(reviewRun.run.id, { verdict: 'accepted' })
+    finishSeedRun(reviewRun.run.id, 'codex', 'Approved Plan v1.')
+    db.conversationRepository.finishCollaboration(reviewRun.run.id, true)
+  } finally {
+    db.close()
+  }
+
+  const app = await fixture.launch()
+  try {
+    const page = await app.firstWindow()
+    await page.getByRole('button', { name: 'Read-only Plan Guard', exact: true }).click()
+
+    // 1. Switch Lead to Read-only in Session settings -> zero-writer hint appears and persists.
+    await page.getByRole('button', { name: 'Session settings', exact: true }).click()
+    await page.getByRole('button', { name: 'Read-only', exact: true }).click()
+    await expect(page.locator('[data-pact-lead-readonly-hint]')).toBeVisible()
+    await page.getByRole('button', { name: 'Save changes', exact: true }).click()
+    await expect(page.getByText('Up to date', { exact: true })).toBeVisible({ timeout: 30_000 })
+    await page.getByRole('button', { name: 'Close Session settings', exact: true }).click()
+
+    // 2. Composer displays quiet Read-only trigger; Implement plan is disabled with zero-writer notice.
+    const roTrigger = page.locator('[data-pact-lead-readonly-trigger]')
+    await expect(roTrigger).toBeVisible()
+    await expect(page.locator('[data-pact-zero-writer-notice]')).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Implement plan', exact: true })).toBeDisabled()
+
+    // 3. Clicking the Composer Read-only trigger opens Session settings; add writable @coder.
+    await roTrigger.click()
+    await page.getByRole('button', { name: 'Add role', exact: true }).click()
+    await page.getByLabel('Display name').fill('Coder')
+    await page.getByLabel('@slug').fill('coder')
+    await page.getByLabel('Specialty').fill('Codex code writer')
+    await page.getByRole('button', { name: 'Can edit files', exact: true }).last().click()
+    await page.getByLabel('Role Agent CLI').selectOption('codex')
+    await page.getByRole('button', { name: 'Save role', exact: true }).click()
+    await expect(page.locator('[data-pact-lead-readonly-hint]')).toHaveCount(0)
+    await page.getByRole('button', { name: 'Save changes', exact: true }).click()
+    await expect(page.getByText('Up to date', { exact: true })).toBeVisible({ timeout: 30_000 })
+    await page.getByRole('button', { name: 'Close Session settings', exact: true }).click()
+
+    // 4. Zero-writer guard clears and Implement plan activates while Lead stays Read-only.
+    await expect(page.locator('[data-pact-zero-writer-notice]')).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'Implement plan', exact: true })).toBeEnabled()
+    await expect(roTrigger).toBeVisible()
+
+    // 5. In the Read-only Coordinator session, Lead delegates file write to @coder -> Proposal Bar -> file written on disk!
+    await page.getByRole('button', { name: 'Read-only Coordinator', exact: true }).click()
+    await expect(roTrigger).toBeVisible()
+    await sendPrompt(page, '[delegate:coder|chain:1|write_file:lead-ro-edit.txt]')
+    const writeBar = page.locator('[data-pact-delegation-bar="write_git"]')
+    await expect(writeBar).toBeVisible({ timeout: 45_000 })
+    await writeBar.getByRole('button', { name: 'Allow once', exact: true }).click()
+    await expect(writeBar).toHaveCount(0, { timeout: 30_000 })
+
+    await expect(page.locator('article[data-pact-speaker="claude"]').last()).toContainText(
+      'Lead synthesized @coder (1/1): Specialist @coder wrote lead-ro-edit.txt [chain:1|step:1|write_file:lead-ro-edit.txt].',
+      { timeout: 45_000 },
+    )
+    expect(await readFile(join(gitDir, 'lead-ro-edit.txt'), 'utf8')).toBe(
+      'delegated:coder:chain:1|step:1|write_file:lead-ro-edit.txt\n',
+    )
+
+    // 6. Verify SQLite invariants: Lead stayed read_only on all turns, @coder ran write.
+    const readonly = ReadonlyFixtureDatabase.open(fixture)
+    try {
+      const runs = readonly.drizzle.query.agentRuns
+        .findMany({
+          where: (fields, { eq }) => eq(fields.sessionId, chatSessionId),
+        })
+        .sync()
+      const leadRuns = runs.filter((r) => r.roleId === 'lead')
+      expect(leadRuns.length).toBeGreaterThanOrEqual(2)
+      for (const leadRun of leadRuns) {
+        expect(leadRun.turnWriteAccess).toBe('read_only')
+        expect(leadRun.roleCapability).toBe('read_only')
+      }
+      const coderRuns = runs.filter((r) => r.roleSlug === 'coder')
+      expect(coderRuns).toHaveLength(1)
+      expect(coderRuns[0]?.turnWriteAccess).toBe('write')
+    } finally {
+      readonly.close()
+    }
   } finally {
     await quitPact(app)
   }

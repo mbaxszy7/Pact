@@ -31,7 +31,12 @@ import {
   NATIVE_TERMINAL_FAILURE_MAX_CHARS,
   sanitizeNativeTerminalFailure,
 } from '@pact/agent-runtime'
-import { delegateRoleInputSchema, type NativePermissionRequest } from '@pact/contracts'
+import {
+  collaborationAskMode,
+  delegateRoleInputSchema,
+  LEAD_ROLE_ID,
+  type NativePermissionRequest,
+} from '@pact/contracts'
 
 import type { LogicalIpcWorkerTraffic } from '../../../shared/logical-ipc-traffic'
 import type {
@@ -56,6 +61,7 @@ import {
   collaborationInstructions,
   collaborationPlanMode,
   collaborationReadOnly,
+  collaborationReviewMode,
   frozenSourceInstructions,
 } from '../collaboration-prompt'
 import { cutoffSourceNavigator } from '../frozen-source-reader'
@@ -83,6 +89,7 @@ export interface CodexRelayPermissionInput {
   readonly requestUserInput?: NativeUserInputRequester | undefined
   readonly permissionMode?: SessionPermissionMode | undefined
   readonly readOnly?: boolean | undefined
+  readonly allowInteractiveQuestions?: boolean | undefined
   readonly promptEnvelope?: AgentRunInput['promptEnvelope'] | undefined
 }
 
@@ -337,17 +344,20 @@ export interface CodexLifecycleCoordinatorPort {
 }
 
 export function relayPermissionInputFromRun(input: AgentRunInput): CodexRelayPermissionInput {
+  const isLeadRoot =
+    (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID && (input.subagentDepth ?? 0) === 0
+  const workflow = input.promptEnvelope.collaboration
+  const authorization = input.promptEnvelope.collaborationAuthorization
   const effectiveReadOnly =
-    input.turnWriteAccess === 'read_only' ||
-    collaborationReadOnly(
-      input.promptEnvelope.collaboration,
-      input.promptEnvelope.collaborationAuthorization,
-    )
+    input.turnWriteAccess === 'read_only' || collaborationReadOnly(workflow, authorization)
+  const askOnlyStage = Boolean(workflow && collaborationAskMode(workflow, authorization))
+  const isReviewStage = collaborationReviewMode(workflow, authorization)
   return {
     requestPermission: input.host?.interactions?.requestPermission,
     requestUserInput: input.host?.interactions?.requestUserInput,
     permissionMode: effectiveReadOnly ? 'ask' : input.permissionMode,
     readOnly: effectiveReadOnly,
+    allowInteractiveQuestions: isLeadRoot && !askOnlyStage && !isReviewStage,
     promptEnvelope: input.promptEnvelope,
   }
 }
@@ -1549,6 +1559,8 @@ export function buildCodexTurnStartParams(params: {
     modeEffort,
     serviceTier,
   } = params
+  const leadReadOnly =
+    readOnly && (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID && (input.subagentDepth ?? 0) === 0
   const roleInstructions = input.roleInstructions?.trim()
   return {
     threadId,
@@ -1560,7 +1572,7 @@ export function buildCodexTurnStartParams(params: {
               type: 'text',
               text: withSourceCallable(
                 workflow
-                  ? collaborationInstructions(workflow, authorization)
+                  ? collaborationInstructions(workflow, authorization, undefined, { leadReadOnly })
                   : frozenSourceInstructions,
               ),
             },

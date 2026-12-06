@@ -56,6 +56,7 @@ import {
   conversationRunSourceRefs,
   nativeAgentContexts,
   nativeForkIntents,
+  roleDelegations,
   sessionForkOperations,
   workflowTurns,
   workspaceChangeSets,
@@ -891,10 +892,14 @@ export function freezeCollaborationAuthorization(
     if (source?.body) task.taskDocument = collaborationDocumentSchema.parse(JSON.parse(source.body))
   }
   if (task.stage === 'code_review') {
+    const delegatedChanges = task.codeRunId
+      ? delegatedRootChangeEvidence(repo, task.sessionId, task.codeRunId)
+      : []
     const scope = {
       task: task.taskDocument,
       implementationRunId: task.codeRunId ?? null,
       changes: task.codeRunId ? runChangeEvidence(repo, task.sessionId, task.codeRunId) : null,
+      ...(delegatedChanges.length > 1 ? { delegatedChanges } : {}),
       requestMessageId: task.taskMessageId,
     }
     task.reviewScopeRef = repo.saveCollaborationDocument(runId, JSON.stringify(scope))
@@ -1541,16 +1546,83 @@ export function readRunSources(
   }
 }
 
+function delegatedRootChangeEvidence(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  codeRunId: string,
+): Array<{
+  runId: string
+  roleSlug: string | null
+  changes: NonNullable<ReturnType<typeof runChangeEvidence>>
+}> {
+  const codeRun = repo.findRun(codeRunId)
+  if (!codeRun) return []
+  const delegatedRows = repo.database
+    .select({
+      specialistRunId: roleDelegations.specialistRunId,
+      targetRoleSlug: roleDelegations.targetRoleSlug,
+    })
+    .from(roleDelegations)
+    .where(
+      and(
+        eq(roleDelegations.sessionId, sessionId),
+        eq(roleDelegations.rootUserMessageId, codeRun.userMessageId),
+        eq(roleDelegations.status, 'completed'),
+        isNotNull(roleDelegations.specialistRunId),
+      ),
+    )
+    .orderBy(asc(roleDelegations.turnSequenceOrdinal), asc(roleDelegations.createdAt))
+    .all()
+  const results: Array<{
+    runId: string
+    roleSlug: string | null
+    changes: NonNullable<ReturnType<typeof runChangeEvidence>>
+  }> = []
+  const seen = new Set<string>()
+  for (const row of delegatedRows) {
+    if (!row.specialistRunId || seen.has(row.specialistRunId)) continue
+    seen.add(row.specialistRunId)
+    const evidence = runChangeEvidence(repo, sessionId, row.specialistRunId)
+    if (evidence && evidence.state !== 'undone') {
+      results.push({ runId: row.specialistRunId, roleSlug: row.targetRoleSlug, changes: evidence })
+    }
+  }
+  if (!seen.has(codeRunId)) {
+    const primary = runChangeEvidence(repo, sessionId, codeRunId)
+    if (primary && primary.state !== 'undone') {
+      results.push({ runId: codeRunId, roleSlug: codeRun.roleSlug ?? null, changes: primary })
+    }
+  }
+  return results
+}
+
+function resolveAuthorizedWorkflowAuth(
+  repo: ConversationRepositoryHost,
+  runId: string,
+): CollaborationTurnAuthorization | undefined {
+  const direct = repo.collaborationTurnAuthorization(runId)
+  if (direct) return direct
+  const run = repo.findRun(runId)
+  if (!run?.delegationId) return undefined
+  const delegationRow = repo.database
+    .select({ parentRunId: roleDelegations.parentRunId })
+    .from(roleDelegations)
+    .where(eq(roleDelegations.id, run.delegationId))
+    .get()
+  if (!delegationRow) return undefined
+  return repo.collaborationTurnAuthorization(delegationRow.parentRunId)
+}
+
 function frozenSourceDocuments(
   repo: ConversationRepositoryHost,
   runId: string,
-  auth: CollaborationTurnAuthorization | undefined = repo.collaborationTurnAuthorization(runId),
+  auth: CollaborationTurnAuthorization | undefined = resolveAuthorizedWorkflowAuth(repo, runId),
 ): CollaborationDocument[] {
   if (!auth) return []
   const frozen = repo.database
     .select({ state: workflowTurns.stateJson })
     .from(workflowTurns)
-    .where(eq(workflowTurns.runId, runId))
+    .where(eq(workflowTurns.runId, auth.runId))
     .get()
   const task = frozen ? repo.decodedCollaboration(frozen.state) : undefined
   const refs = [
@@ -1581,10 +1653,10 @@ export function sourceDocumentAuthorized(
     return false
   }
   if (body.sourceRunId === runId) return true
-  const auth = repo.collaborationTurnAuthorization(runId)
+  const auth = resolveAuthorizedWorkflowAuth(repo, runId)
   if (auth) {
     if (
-      frozenSourceDocuments(repo, runId, auth).some(
+      frozenSourceDocuments(repo, auth.runId, auth).some(
         (ref) => ref.id === document.id && ref.sha256 === document.sha256,
       )
     )
@@ -1607,7 +1679,7 @@ export function readWorkflowInputs(
   offset = 0,
   fitsTransport?: (page: WorkflowInputsPage) => boolean,
 ): WorkflowInputsPage {
-  const auth = repo.collaborationTurnAuthorization(runId)
+  const auth = resolveAuthorizedWorkflowAuth(repo, runId)
   if (!auth || !Number.isSafeInteger(offset) || offset < 0)
     throw new RunOperationConflictError('The frozen workflow input scope is unavailable.')
   const rows = repo.database
@@ -1674,7 +1746,7 @@ export function readFrozenInputBatch(
     .from(conversationInputBatches)
     .where(eq(conversationInputBatches.id, batchId))
     .get()
-  const auth = repo.collaborationTurnAuthorization(runId)
+  const auth = resolveAuthorizedWorkflowAuth(repo, runId)
   const allowed =
     batch &&
     run &&

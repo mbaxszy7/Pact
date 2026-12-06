@@ -194,6 +194,7 @@ export interface AgentNativeForkInput {
   model: string | null
   effort: string | null
   permissionMode: SessionPermissionMode
+  readOnly?: boolean | undefined
   source: AgentNativeForkBoundary
   lastDispatchedPhase?: 'fork' | 'initialize'
   nativeSessionId?: string
@@ -282,6 +283,7 @@ export interface AgentNativeContextRebuildInput {
   /** Utility resolves immutable Pact content; paths never enter public history chunks. */
   resolveImage?: (id: string, signal: AbortSignal) => Promise<AgentPromptImage>
   permissionMode?: SessionPermissionMode | undefined
+  readOnly?: boolean | undefined
   onNativeCreationDispatched?: (executorId: string) => Promise<void>
   onNativeSessionCreated?: (nativeSessionId: string) => Promise<void>
   reportNativeWork?: (report: {

@@ -52,6 +52,9 @@ export const defaultSessionSettings = sqliteTable(
     leadSpeed: text('lead_speed', { enum: ['native', 'standard', 'fast'] })
       .notNull()
       .default('native'),
+    leadCapability: text('lead_capability', { enum: ['read_only', 'write'] })
+      .notNull()
+      .default('write'),
     runningMessagePolicy: text('running_message_policy', {
       enum: ['immediate_safe_point', 'next_round'],
     })
@@ -67,6 +70,10 @@ export const defaultSessionSettings = sqliteTable(
     check(
       'default_session_settings_lead_speed_check',
       sql.raw("lead_speed IN ('native', 'standard', 'fast')"),
+    ),
+    check(
+      'default_session_settings_lead_capability_check',
+      sql.raw("lead_capability IN ('read_only', 'write')"),
     ),
   ],
 )

@@ -1524,6 +1524,7 @@ export class NativeRecoveryCoordinator {
           sourceHash,
 
           permissionMode: roleConfig.permissionMode,
+          ...(roleConfig.roleCapability === 'read_only' ? { readOnly: true } : {}),
           ...(operation.provisionalNativeSessionId
             ? { nativeSessionId: operation.provisionalNativeSessionId }
             : {}),
