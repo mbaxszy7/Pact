@@ -336,10 +336,10 @@ test(
       await composer.fill('[wait-stop]')
       await composer.press('Enter')
       await expect(page.getByText('Streaming until user stops...', { exact: true })).toBeVisible()
-      await page.getByRole('button', { name: 'Stop Codex response', exact: true }).click()
+      await page.getByRole('button', { name: 'Stop Lead response', exact: true }).click()
       await expect(page.getByRole('button', { name: 'Send message', exact: true })).toBeVisible()
       await expect(
-        page.getByRole('button', { name: 'Stop Codex response', exact: true }),
+        page.getByRole('button', { name: 'Stop Lead response', exact: true }),
       ).toHaveCount(0)
       await page.getByRole('button', { name: sessionB!.title, exact: true }).click()
       await expect(page.locator('[data-session-reminder]')).toHaveCount(0)

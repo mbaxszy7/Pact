@@ -251,7 +251,7 @@ test(
       await composer.press('Enter')
       await expect.poll(() => composer.textContent()).toBe('')
       await composer.fill('Keep this ordinary message draft')
-      await expect(page.getByText('Codex needs your input', { exact: true })).toBeVisible()
+      await expect(page.getByText('Worker needs your input', { exact: true })).toBeVisible()
       await expect(composer).toHaveCount(0)
       await expect(
         page.getByText('Your message draft is kept while you answer.', { exact: true }),
@@ -308,14 +308,14 @@ test(
       })
       await composer.fill('@worker Ask for a cancellation scope')
       await composer.press('Enter')
-      await expect(page.getByText('Codex needs your input', { exact: true })).toBeVisible()
+      await expect(page.getByText('Worker needs your input', { exact: true })).toBeVisible()
       await expect(composer).toHaveCount(0)
       await expect(page.locator('.input-replacement[data-transitioning="true"]')).toHaveCount(0)
       await page.screenshot({ path: testInfo.outputPath('question.png') })
       await page.getByRole('radio', { name: /Current request/ }).check()
       await page.getByRole('button', { name: 'Submit answers', exact: true }).click()
       await expect(page.getByText('Bounded lifecycle response.', { exact: true })).toBeVisible()
-      await expect(page.getByText('Codex needs your input', { exact: true })).toHaveCount(0)
+      await expect(page.getByText('Worker needs your input', { exact: true })).toHaveCount(0)
       await expect(composer).toBeVisible()
       await expect(page.getByRole('button', { name: 'Reserve a detail', exact: true })).toHaveCount(
         0,

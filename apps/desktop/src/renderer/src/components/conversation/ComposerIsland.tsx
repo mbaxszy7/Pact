@@ -58,6 +58,7 @@ import {
   agentName,
   commentSourceLabel,
   CONVERSATION_WIDTH,
+  resolveSessionRoleLabel,
   speakerCrestClasses,
   type MentionOption,
   type MentionQuery,
@@ -831,6 +832,10 @@ export function ComposerIsland({
                 inputTakeover ? 'Resolve the current interaction first.' : steerUnavailableReason
               }
               respondingAgentId={respondingAgentId}
+              sessionSettings={session.settings}
+              respondingRoleLabel={
+                activeRun ? resolveSessionRoleLabel(session.settings, activeRun) : undefined
+              }
               onSteer={queueActions.steer}
               onRemove={queueActions.remove}
               onEdit={inputTakeover ? undefined : () => onReturnQueueMessageToComposer(false)}
@@ -853,16 +858,24 @@ export function ComposerIsland({
                     key: `native:${nativeQuestions.map(({ request }) => `${request.operationId}:${request.id}`).join(':')}`,
                     content: (
                       <div className="max-h-[min(60vh,36rem)] space-y-2 overflow-auto">
-                        {nativeQuestions.map(({ agentId, request }) => (
-                          <NativeInputCard
-                            key={`${request.operationId}:${request.id}`}
-                            request={request}
-                            agentId={agentId}
-                            onRespond={onRespondNativeInput}
-                            draft={nativeInputDrafts[request.id]}
-                            onDraftChange={onNativeInputDraftChange}
-                          />
-                        ))}
+                        {nativeQuestions.map(({ agentId, request }) => {
+                          const requestRun =
+                            activeRun && activeRun.agentId === agentId ? activeRun : undefined
+                          return (
+                            <NativeInputCard
+                              key={`${request.operationId}:${request.id}`}
+                              request={request}
+                              agentId={agentId}
+                              speakerLabel={resolveSessionRoleLabel(
+                                session.settings,
+                                requestRun ?? { agentId },
+                              )}
+                              onRespond={onRespondNativeInput}
+                              draft={nativeInputDrafts[request.id]}
+                              onDraftChange={onNativeInputDraftChange}
+                            />
+                          )
+                        })}
                       </div>
                     ),
                   }
@@ -903,6 +916,19 @@ export function ComposerIsland({
                             actor={
                               decisionSource.actor ?? runsById.get(decisionSource.runId)?.agentId
                             }
+                            speakerLabel={(() => {
+                              const decisionRun = runsById.get(decisionSource.runId)
+                              const decisionStage = decisionRun?.collaboration?.stage
+                              return resolveSessionRoleLabel(
+                                session.settings,
+                                decisionRun ?? { agentId: decisionSource.actor },
+                                {
+                                  preferAdvisor:
+                                    decisionStage === 'plan_review' ||
+                                    decisionStage === 'code_review',
+                                },
+                              )
+                            })()}
                             decision={decisionReply}
                             draft={history.decisionDraft}
                             onDraftChange={history.setDecisionDraft}
@@ -1085,7 +1111,9 @@ export function ComposerIsland({
                       >
                         <span>
                           {formatReviewRepairScopeLabel(reviewRepairSelection)} ·{' '}
-                          {agentName(reviewRepairSelection.repairActor)}
+                          {resolveSessionRoleLabel(session.settings, {
+                            agentId: reviewRepairSelection.repairActor,
+                          })}
                         </span>
                         {onClearReviewRepairSelection ? (
                           <button
@@ -1116,8 +1144,10 @@ export function ComposerIsland({
                       <span>
                         ·{' '}
                         {returnedInput.route.type === 'all'
-                          ? `${agentName(returnedInput.route.firstAgentId)} → ${agentName(returnedInput.route.secondAgentId)}`
-                          : agentName(returnedInput.route.agentId)}
+                          ? `${resolveSessionRoleLabel(session.settings, { agentId: returnedInput.route.firstAgentId })} → ${resolveSessionRoleLabel(session.settings, { agentId: returnedInput.route.secondAgentId })}`
+                          : resolveSessionRoleLabel(session.settings, {
+                              agentId: returnedInput.route.agentId,
+                            })}
                       </span>
                       {returnedInput.state === 'pending' ||
                       (!composer &&
@@ -1203,7 +1233,7 @@ export function ComposerIsland({
                       isSideChat && sideChatSettingsState === 'loading'
                         ? 'Loading side chat settings…'
                         : reviewRepairSelection && agentActionsEnabled
-                          ? `Optional note for ${agentName(reviewRepairSelection.repairActor)}, or press Send…`
+                          ? `Optional note for ${resolveSessionRoleLabel(session.settings, { agentId: reviewRepairSelection.repairActor })}, or press Send…`
                           : agentActionsEnabled
                             ? 'What should we tackle next?'
                             : isSideChat && effectiveMainSyncEnabled
@@ -1627,14 +1657,14 @@ export function ComposerIsland({
                           isMainRoute
                             ? 'Send to main'
                             : reviewRepairSelection
-                              ? `${formatReviewRepairSendLabel(reviewRepairSelection)} with ${agentName(reviewRepairSelection.repairActor)}`
+                              ? `${formatReviewRepairSendLabel(reviewRepairSelection)} with ${resolveSessionRoleLabel(session.settings, { agentId: reviewRepairSelection.repairActor })}`
                               : 'Send message'
                         }
                         title={
                           isMainRoute
                             ? 'Send to main'
                             : reviewRepairSelection
-                              ? `${formatReviewRepairSendLabel(reviewRepairSelection)} with ${agentName(reviewRepairSelection.repairActor)}`
+                              ? `${formatReviewRepairSendLabel(reviewRepairSelection)} with ${resolveSessionRoleLabel(session.settings, { agentId: reviewRepairSelection.repairActor })}`
                               : 'Send message'
                         }
                         disabled={

@@ -468,7 +468,7 @@ test('@deterministic structured question answers stay bound to the requesting ac
   try {
     await f.send('/plan unclear cancellation requirement')
     const card = f.page.getByRole('region', { name: 'Collaboration questions', exact: true })
-    await expect(card).toContainText('Claude Code needs your input')
+    await expect(card).toContainText('Lead needs your input')
     await expect(
       card.getByRole('radio', { name: 'Current request', exact: true }),
     ).not.toBeChecked()
@@ -591,9 +591,7 @@ for (const primary of ['codex', 'claude'] as const) {
     try {
       await f.send('/plan reviewer decision about cancellation')
       const card = f.page.getByRole('region', { name: 'Collaboration questions', exact: true })
-      await expect(card).toContainText(
-        `${reviewer === 'codex' ? 'Codex' : 'Claude Code'} needs your input`,
-      )
+      await expect(card).toContainText('Chief Advisor needs your input')
       await expect(f.page.getByRole('combobox', { name: 'Message', exact: true })).toHaveCount(0)
       await card.getByRole('radio', { name: 'Current request', exact: true }).check()
       await card.getByRole('button', { name: 'Send answers', exact: true }).click()
@@ -602,7 +600,7 @@ for (const primary of ['codex', 'claude'] as const) {
       ).toBeVisible()
       await expect(card).toHaveCount(0)
       const reply = f.page.locator('article').filter({ hasText: 'Replies to your questions' })
-      await expect(reply).toContainText(`@${reviewer}`)
+      await expect(reply).toContainText('@advisor')
       await expect(
         reply.locator('strong').filter({ hasText: 'Replies to your questions' }),
       ).toHaveCount(1)

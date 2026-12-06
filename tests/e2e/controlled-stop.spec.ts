@@ -82,7 +82,7 @@ test(
       await expect.poll(() => composer.textContent()).toBe(draft)
       await expect(comment).toHaveValue('Keep this unsaved Comment after Stop')
       expect(observed.conversationRepository.read(sessionId).runs).toHaveLength(1)
-      await page.getByRole('button', { name: 'Stop Codex response', exact: true }).click()
+      await page.getByRole('button', { name: 'Stop Lead response', exact: true }).click()
       await expect
         .poll(() => observed.conversationRepository.read(sessionId).runs[0]?.status)
         .toBe('interrupted')

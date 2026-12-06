@@ -123,7 +123,7 @@ for (const agentId of ['codex', 'claude'] as const) {
         await expect.poll(async () => (await runtimeCounters(ctx)).activeExecutions).toBe(1)
         await ctx.page
           .getByRole('button', {
-            name: `Stop ${agentId === 'codex' ? 'Codex' : 'Claude Code'} response`,
+            name: 'Stop Lead response',
             exact: true,
           })
           .click()
@@ -820,10 +820,10 @@ async function currentPermission(
   )
 }
 
-async function clickStop(ctx: RealWorkspace, agentId: 'claude' | 'codex'): Promise<void> {
+async function clickStop(ctx: RealWorkspace, _agentId: 'claude' | 'codex'): Promise<void> {
   await ctx.page
     .getByRole('button', {
-      name: `Stop ${agentId === 'codex' ? 'Codex' : 'Claude Code'} response`,
+      name: 'Stop Lead response',
       exact: true,
     })
     .click()

@@ -8,6 +8,7 @@ interface TaskReplacementConfirmationProps {
   command: 'plan' | 'build' | 'review'
   running: boolean
   actor: RuntimeAgentId
+  actorLabel?: string | undefined
   summary?: string | undefined
   unreviewedChanges: boolean
   busy: boolean
@@ -24,6 +25,7 @@ export function TaskReplacementConfirmation({
   command,
   running,
   actor,
+  actorLabel,
   summary,
   unreviewedChanges,
   busy,
@@ -92,7 +94,7 @@ export function TaskReplacementConfirmation({
         <div id={descriptionId} className="space-y-2 text-body text-secondary">
           {running ? (
             <p>
-              {agentDisplayName(actor)} finishes this response first.{' '}
+              {actorLabel ?? agentDisplayName(actor)} finishes this response first.{' '}
               {unreviewedChanges
                 ? 'Current changes won’t be reviewed.'
                 : 'The current task will end.'}

@@ -407,7 +407,43 @@ describe('ReviewFindingsCard & ActiveReviewDock', () => {
       return { ok: true, value: historicalPage }
     })
 
-    render(
+    const { rerender } = render(
+      <div>
+        <ActiveReviewDock
+          sessionId={planPage.sessionId}
+          reviewRunId={planPage.runId}
+          taskId="00000000-0000-4000-8000-000000000021"
+          taskRevision={2}
+          stage="plan_review"
+          repairActor="codex"
+          repairActorLabel="Lead"
+          refreshKey="plan-dock-1"
+          hasComposerDraft={false}
+          disabled={false}
+          fixing={false}
+          onSelectionChange={() => undefined}
+          onFixAll={() => undefined}
+          onOpenProjectFile={() => undefined}
+        />
+        <ReviewFindingsCard
+          sessionId={historicalPage.sessionId}
+          runId={historicalPage.runId}
+          taskId="00000000-0000-4000-8000-000000000022"
+          taskRevision={5}
+          stage="code_review"
+          repairActor="codex"
+          historical
+          canSelect={false}
+          refreshKey="hist-1"
+          expectedTotalCount={3}
+          onOpenProjectFile={() => undefined}
+        />
+      </div>,
+    )
+
+    await waitFor(() => expect(screen.getByText('No plan update yet')).toBeTruthy())
+    expect(screen.getByRole('button', { name: 'Update plan · Lead' })).toBeTruthy()
+    rerender(
       <div>
         <ActiveReviewDock
           sessionId={planPage.sessionId}
@@ -439,8 +475,6 @@ describe('ReviewFindingsCard & ActiveReviewDock', () => {
         />
       </div>,
     )
-
-    await waitFor(() => expect(screen.getByText('No plan update yet')).toBeTruthy())
     expect(screen.getByRole('button', { name: 'Update plan · Codex' })).toBeTruthy()
     expect(screen.getByText('1 of 3 sent to fix')).toBeTruthy()
     expect(
