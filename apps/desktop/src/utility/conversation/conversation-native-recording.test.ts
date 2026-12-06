@@ -13,13 +13,12 @@ import type {
 } from '@pact/agent-runtime'
 import type {
   ConversationPatch,
-  DefaultSessionSettings,
   NativeContextRebuildChunk,
   NormalizedAgentEvent,
   RuntimeAgentId,
 } from '@pact/contracts'
 
-import { isConversationBackgroundReport } from '@pact/contracts'
+import { isConversationBackgroundReport, defaultBuiltInAdvisorRole } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 import {
   agentEventJournal,
@@ -196,19 +195,6 @@ afterEach(() => {
 })
 
 const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle')
-const settings: DefaultSessionSettings = {
-  primaryAgentId: 'codex',
-  secondaryAgentId: 'claude',
-  agents: {
-    codex: { model: null, effort: null },
-    claude: { model: null, effort: null },
-    agy: { model: null, effort: null },
-  },
-  maxDiscussionRounds: 3,
-
-  maxReviewCycles: 3,
-  maxRepairAttempts: 3,
-}
 
 function saveOriginalTask(f: Awaited<ReturnType<typeof fixture>>, content: string) {
   const repo = f.db.conversationRepository
@@ -470,9 +456,8 @@ async function fixture(agentId: RuntimeAgentId) {
   db.sessionRepository.create(
     { id: sessionId, projectId, title: 'Fixture', createdAt: timestamp },
     {
-      ...settings,
-      primaryAgentId: agentId,
-      secondaryAgentId: agentId === 'claude' ? 'codex' : 'claude',
+      lead: { agentId, model: null, effort: null },
+      roles: [defaultBuiltInAdvisorRole(agentId === 'claude' ? 'codex' : 'claude')],
     },
   )
   const preparation = new RuntimePreparation(db.runtimePreparationRepository)
@@ -2231,69 +2216,9 @@ it('Clean User Stop Option 1: enforces stop-vs-completed ordering, freezes UI pr
     await f5.dispose()
   }
 
-  // 6. B4 (Astra #7): `@all` Stop during Secondary preparation cancels only continuationAbortController
-  // without aborting an already-completed Primary signal.
+  // 6. Retired @all route is rejected cleanly before creating any Run or ActiveExecution.
   const f6 = await fixture('claude')
   try {
-    let primarySignalAborted = false
-    let secondaryStarted = false
-    const secondaryPreparing = Promise.withResolvers<void>()
-    native.customRun = async function* (agentId, executorId, input, signal) {
-      if (agentId === 'claude') {
-        signal.addEventListener('abort', () => {
-          primarySignalAborted = true
-        })
-        yield { type: 'session.started', agentId, nativeSessionId: 'claude-all-primary' }
-        input.host?.lifecycle?.recordDispatch?.('accepted', 'claude-all-primary', executorId)
-        yield {
-          type: 'text.completed',
-          agentId,
-          turnId: `turn:${input.runId}`,
-          outputId: 'answer',
-          text: 'Primary completed before @all Secondary prepared.',
-        }
-        input.host?.lifecycle?.recordNativeEvidence?.({
-          kind: 'ended',
-          source: 'live_terminal',
-          outcome: 'completed',
-          identity: {
-            sessionId: input.sessionId,
-            agentId,
-            runId: input.runId,
-            requestId: input.runId,
-            nativeSessionId: 'claude-all-primary',
-            nativeTurnId: `turn:${input.runId}`,
-            bindingGeneration: input.bindingGeneration!,
-            executorId,
-          },
-        })
-        yield {
-          type: 'turn.completed',
-          agentId,
-          turnId: `turn:${input.runId}`,
-          outcome: 'completed',
-        }
-        input.host?.effects?.reportNativeEffects?.({
-          runId: input.runId,
-          generation: input.nativeGeneration!,
-          state: 'settled',
-        })
-        return
-      }
-      secondaryStarted = true
-    }
-    Reflect.set(
-      f6.flow['core'].collaboration,
-      'beginPendingRoutedContinuation',
-      async (_pending: unknown, _ctx: unknown, signal: AbortSignal) => {
-        secondaryPreparing.resolve()
-        await new Promise<void>((done) => {
-          if (signal.aborted) done()
-          else signal.addEventListener('abort', () => done(), { once: true })
-        })
-        return undefined
-      },
-    )
     const drafts6 = f6.db.conversationRepository.readPage({
       scope: 'drafts',
       sessionId: f6.sessionId,
@@ -2307,12 +2232,11 @@ it('Clean User Stop Option 1: enforces stop-vs-completed ordering, freezes UI pr
       commentIds: [],
       route: { type: 'all' },
     })
-    expect(sent6.ok).toBe(true)
-    await secondaryPreparing.promise
-    f6.flow.stop({ sessionId: f6.sessionId })
-    await vi.waitFor(() => expect(f6.flow.diagnostics().activeExecutions).toBe(0))
-    expect(primarySignalAborted).toBe(false)
-    expect(secondaryStarted).toBe(false)
+    expect(sent6).toMatchObject({
+      ok: false,
+      error: { message: expect.stringContaining('@all has been retired') },
+    })
+    expect(f6.flow.diagnostics().activeExecutions).toBe(0)
   } finally {
     await f6.dispose()
   }

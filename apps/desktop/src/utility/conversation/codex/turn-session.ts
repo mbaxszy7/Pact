@@ -6,7 +6,6 @@ import type {
   CollaborationRetainedPlan,
   CollaborationReviewObservation,
   NormalizedAgentEvent,
-  RuntimeAgentId,
 } from '@pact/contracts'
 
 import {
@@ -18,9 +17,12 @@ import {
   validateSourceGrant,
 } from '@pact/agent-runtime'
 import {
+  LEAD_ROLE_ID,
+  PACT_MCP_SERVER_NAMES,
   collaborationInputOutcomeAllowed,
   collaborationOpenPlanPublishAllowed,
   collaborationPlanRetentionAllowed,
+  resolvePactMcpServerName,
 } from '@pact/contracts'
 import { diagnosticEventSchema } from '@pact/contracts/diagnostics'
 
@@ -59,9 +61,7 @@ import {
   cleanTitle,
   confirmPermissionMode,
   describeTool,
-  isPeerTool,
   observeThreadTitle,
-  peerProposal,
   permissionReadback,
   reasoningSummary,
   relayPermissionInputFromRun,
@@ -176,6 +176,10 @@ export class CodexTurnSession {
     }
 
     const workflow = input.promptEnvelope.collaboration
+    const roleId = input.roleId ?? LEAD_ROLE_ID
+    const subagentDepth = input.subagentDepth ?? 0
+    const isLeadRoot = roleId === LEAD_ROLE_ID && subagentDepth === 0
+    const isSideChat = input.isSideChat === true
     this.runtime.running = true
     clearTimeout(this.runtime.idleTimer)
     this.runtime.idleTimer = undefined
@@ -190,7 +194,6 @@ export class CodexTurnSession {
     } = { phase: 'before_dispatch' }
     let inputWithheldError: NativeInputWithheldError | undefined
     let lastSuggestedTitle: string | undefined
-    let peerProposalEmitted = false
     let peerReceipt: string | undefined
     let retryNotifications = 0
     let foreignErrorNotifications = 0
@@ -295,11 +298,12 @@ export class CodexTurnSession {
     }
     const capturePlan = (nativeId: string, text: string): void => {
       if (
-        !collaborationPlanMode(workflow, input.promptEnvelope.collaborationAuthorization) &&
-        !collaborationOpenPlanPublishAllowed(
-          workflow,
-          input.promptEnvelope.collaborationAuthorization,
-        )
+        !isLeadRoot ||
+        (!collaborationPlanMode(workflow, input.promptEnvelope.collaborationAuthorization) &&
+          !collaborationOpenPlanPublishAllowed(
+            workflow,
+            input.promptEnvelope.collaborationAuthorization,
+          ))
       )
         return
       projectOutput(() => {
@@ -309,7 +313,11 @@ export class CodexTurnSession {
       })
     }
     const observePlanOperation = (): void => {
-      if (!collaborationPlanMode(workflow, input.promptEnvelope.collaborationAuthorization)) return
+      if (
+        !isLeadRoot ||
+        !collaborationPlanMode(workflow, input.promptEnvelope.collaborationAuthorization)
+      )
+        return
       planOperationObserved = true
       const terminal = this.runtime.terminalEvidence.get(input.runId)
       if (terminal?.output?.retainedPlan) {
@@ -329,6 +337,7 @@ export class CodexTurnSession {
     const captureRetainedPlan = (nativeId: unknown): void => {
       const authorization = input.promptEnvelope.collaborationAuthorization
       if (
+        !isLeadRoot ||
         signal.aborted ||
         background.cancellationPending ||
         planOperationObserved ||
@@ -434,11 +443,73 @@ export class CodexTurnSession {
       wakeStopWaiter = undefined
       wake?.()
     }
+    const pendingDelegationCommits: Promise<void>[] = []
+    const captureDelegation = (
+      nativeCallId: string,
+      args: import('@pact/contracts').DelegateRoleInput,
+    ): void => {
+      const enqueue = input.host?.workflow?.enqueueDelegation
+      if (!isLeadRoot || isSideChat || typeof enqueue !== 'function') return
+      pendingDelegationCommits.push(
+        Promise.resolve()
+          .then(() =>
+            enqueue({
+              nativeCallId,
+              roleSlug: args.roleSlug,
+              goal: args.goal,
+              doneCriteria: args.doneCriteria,
+              ...(args.contextRefs !== undefined ? { contextRefs: args.contextRefs } : {}),
+              ...(args.suggestedPaths !== undefined ? { suggestedPaths: args.suggestedPaths } : {}),
+            }),
+          )
+          .then((result) => {
+            if (!result.ok) {
+              recordDiagnostic({
+                operation: 'native_check',
+                phase: 'blocked',
+                level: 'warn',
+                scope: 'run',
+                sessionId: input.sessionId,
+                runId: input.runId,
+                agentId: 'codex',
+                runtimeBoundary: 'workflow_reconcile',
+                code: 'CONFLICT',
+              })
+            }
+            return undefined
+          })
+          .catch((error: unknown) => {
+            const classified = classifyAgentError(error)
+            recordDiagnostic({
+              operation: 'native_check',
+              phase: 'failed',
+              level: 'error',
+              scope: 'run',
+              sessionId: input.sessionId,
+              runId: input.runId,
+              agentId: 'codex',
+              runtimeBoundary: 'workflow_reconcile',
+              code: classified.kind,
+            })
+          }),
+      )
+    }
     const reasoningSummaries = new CodexReasoningSummaryTracker()
+    const effectiveReadOnly =
+      input.turnWriteAccess === 'read_only' ||
+      collaborationReadOnly(workflow, input.promptEnvelope.collaborationAuthorization)
+    const mcpServerName = resolvePactMcpServerName({
+      roleId,
+      subagentDepth,
+      hasReviewTool:
+        collaborationReviewMode(workflow, input.promptEnvelope.collaborationAuthorization) ||
+        collaborationInputResultAllowed(workflow, input.promptEnvelope.collaborationAuthorization),
+    })
     const observer = new CodexTurnNativeObserver({
       runtime: this.runtime,
       kernel: this.kernel,
       input,
+      mcpServerName,
       signal,
       foregroundInteractionSignal,
       sourceGrant,
@@ -468,23 +539,15 @@ export class CodexTurnSession {
       captureRetainedPlan,
       captureReview,
       captureInputResult,
+      captureDelegation,
       getWorkflowArtifacts: () => ({ submittedPlan, reviewResult, inputResult }),
       onStateChanged: notifyStopWaiter,
     })
     observerRef = observer
 
     try {
-      const resolvedPeerCandidate = this.runtime.resolvePeerTarget?.(input.sessionId)
-      const expectedPeerTarget: RuntimeAgentId =
-        resolvedPeerCandidate && resolvedPeerCandidate !== 'codex'
-          ? resolvedPeerCandidate
-          : 'claude'
       const expectedRecovery = input.host?.recovery?.expected
-      connection = await this.runtime.connections.ensureConnection(
-        input.cwd,
-        expectedRecovery ? undefined : expectedPeerTarget,
-        input.nativeSessionId,
-      )
+      connection = await this.runtime.connections.ensureConnection(input.cwd)
       if (
         expectedRecovery &&
         (expectedRecovery.executorId !== connection.executorId ||
@@ -493,22 +556,99 @@ export class CodexTurnSession {
         throw new NativeInputWithheldError(
           'The original native executor or Session changed. The replacement input was withheld.',
         )
+      const loadedOwner = input.nativeSessionId
+        ? this.runtime.loadedThreadOwners.get(input.nativeSessionId)
+        : undefined
+      if (
+        loadedOwner &&
+        (loadedOwner.sessionId !== input.sessionId || loadedOwner.roleId !== roleId)
+      ) {
+        throw new AgentExecutionError(
+          'protocol_error',
+          'This Codex native Thread belongs to a different session role and cannot be cross-reused.',
+          false,
+        )
+      }
+      const peerToolUrl = await this.runtime.peerToolServer.start(mcpServerName, {
+        sideChat: isSideChat,
+      })
+      let toolConfig:
+        | {
+            config: object
+            nativePolicy: object
+            settingsPolicy?: object | undefined
+            hasExternalMcpServers: boolean
+          }
+        | undefined
+      // Loaded Threads ignore resume config: each capability tier owns a stable physical endpoint,
+      // and switching external MCP isolation on an already-loaded Thread requires a clean cold
+      // reconnect BEFORE binding the final executor and initializing the fresh connection.
+      let needsColdMcpReconnect = false
+      if (loadedOwner) {
+        needsColdMcpReconnect =
+          loadedOwner.mcpServerName !== mcpServerName || loadedOwner.sideChat !== isSideChat
+        if (!needsColdMcpReconnect && loadedOwner.externalMcpDisabled !== effectiveReadOnly) {
+          if (effectiveReadOnly && loadedOwner.loadedWithExternalMcpServers) {
+            needsColdMcpReconnect = true
+          } else {
+            await this.runtime.connections.initializeConnection(connection, signal)
+            toolConfig = await this.runtime.connections.pactToolConfig(
+              connection,
+              peerToolUrl,
+              input.cwd,
+              signal,
+              input.permissionMode,
+              { serverName: mcpServerName, readOnly: effectiveReadOnly },
+            )
+            needsColdMcpReconnect = toolConfig.hasExternalMcpServers
+          }
+        }
+      } else if (input.nativeSessionId && this.runtime.loadedThreadOwnersEvicted) {
+        needsColdMcpReconnect = true
+      }
+      if (needsColdMcpReconnect) {
+        if (expectedRecovery) {
+          throw new NativeInputWithheldError(
+            'The original native executor cannot switch Codex MCP sandbox configuration without reconnecting. The replacement input was withheld.',
+          )
+        }
+        if (this.runtime.hasActiveBackgroundWork()) {
+          throw new AgentExecutionError(
+            'runtime_incompatible',
+            'Cannot switch Codex MCP sandbox configuration while another background task is active on this connection.',
+            false,
+          )
+        }
+        this.runtime.connections.detachConnection(connection)
+        await this.runtime.connections.closeConnection(
+          connection,
+          new Error('Codex connection reconnecting for MCP sandbox switch.'),
+        )
+        connection = await this.runtime.connections.ensureConnection(input.cwd)
+        toolConfig = undefined
+      }
       this.kernel.bindExecutor(connection.executorId)
+      await this.runtime.connections.initializeConnection(connection, signal)
+      toolConfig ??= await this.runtime.connections.pactToolConfig(
+        connection,
+        peerToolUrl,
+        input.cwd,
+        signal,
+        input.permissionMode,
+        { serverName: mcpServerName, readOnly: effectiveReadOnly },
+      )
       background.connection = connection
       this.runtime.nativeBackground.add(background)
-      this.runtime.currentPeerTarget = expectedPeerTarget
-      this.runtime.peerToolServer.setExpectedTarget(expectedPeerTarget)
-      await this.runtime.connections.initializeConnection(connection, signal)
       background.sourceReadForm =
         this.runtime.nativeSourceContextSupported &&
         input.host?.workflow?.sourceReader?.readNativeRoot
           ? 'nativeRoot'
           : 'legacy'
       peerReceipt = this.runtime.peerToolServer.beginTurn(
-        expectedPeerTarget,
-        !workflow && input.peerAssistanceAllowed !== false,
+        'claude',
+        false,
         workflow,
-        input.promptEnvelope.requestSessionTitle === true,
+        subagentDepth === 0 && input.promptEnvelope.requestSessionTitle === true,
         hasSourceReader
           ? (raw) => {
               if (
@@ -532,24 +672,33 @@ export class CodexTurnSession {
           !planOperationObserved &&
           !inputResult &&
           background.interactions.size === 0,
+        {
+          serverTier: mcpServerName,
+          sideChat: isSideChat,
+          roleId,
+          subagentDepth,
+          validateDelegation:
+            this.runtime.nativeSourceContextSupported &&
+            mcpServerName === PACT_MCP_SERVER_NAMES.lead &&
+            isLeadRoot &&
+            !isSideChat
+              ? input.host?.workflow?.validateDelegation
+              : undefined,
+          enqueueDelegation:
+            this.runtime.nativeSourceContextSupported &&
+            mcpServerName === PACT_MCP_SERVER_NAMES.lead &&
+            isLeadRoot &&
+            !isSideChat
+              ? input.host?.workflow?.enqueueDelegation
+              : undefined,
+          requireNativeTurnRoot: this.runtime.nativeSourceContextSupported,
+        },
       )
       const activePeerReceipt = peerReceipt
       foregroundScope.add('peer_tool_turn', () =>
         this.runtime.peerToolServer.endTurn(activePeerReceipt),
       )
-      // Loaded Threads ignore resume config: their installed capability URL must stay stable.
-      const peerToolUrl = await this.runtime.peerToolServer.start()
-      const toolConfig = await this.runtime.connections.pactToolConfig(
-        connection,
-        peerToolUrl,
-        input.cwd,
-        signal,
-        input.permissionMode,
-      )
-      const phasePolicy = collaborationReadOnly(
-        workflow,
-        input.promptEnvelope.collaborationAuthorization,
-      )
+      const phasePolicy = effectiveReadOnly
         ? {
             approvalPolicy: 'never',
             approvalsReviewer: 'user',
@@ -568,7 +717,7 @@ export class CodexTurnSession {
             signal,
           )
         }
-        const startupRequest = buildCodexStartupRequest(input, toolConfig)
+        const startupRequest = buildCodexStartupRequest(input, toolConfig, effectiveReadOnly)
         const startupOp = connection.requestOwned(startupRequest.method, startupRequest.params, {
           timeoutMs: CODEX_THREAD_RPC_TIMEOUT_MS,
           signal,
@@ -616,6 +765,19 @@ export class CodexTurnSession {
             ) {
               threadId = lateThreadId
               background.primaryThreadId = lateThreadId
+              const existingLateOwner = this.runtime.loadedThreadOwners.get(lateThreadId)
+              this.runtime.connections.rememberThreadOwner(
+                lateThreadId,
+                existingLateOwner ?? {
+                  sessionId: input.sessionId,
+                  roleId,
+                  mcpServerName,
+                  externalMcpDisabled: effectiveReadOnly,
+                  loadedWithExternalMcpServers:
+                    !effectiveReadOnly && toolConfig.hasExternalMcpServers,
+                  sideChat: isSideChat,
+                },
+              )
               observer.drainPendingOwnedFacts(false)
               observer.markRootNotStartedIfUnsent(lateThreadId)
               observer.maybeSettle()
@@ -675,13 +837,22 @@ export class CodexTurnSession {
           )
         threadId = resolvedThreadId
         background.primaryThreadId = threadId
+        const existingLoadedOwner = this.runtime.loadedThreadOwners.get(resolvedThreadId)
+        this.runtime.connections.rememberThreadOwner(
+          resolvedThreadId,
+          existingLoadedOwner ?? {
+            sessionId: input.sessionId,
+            roleId,
+            mcpServerName,
+            externalMcpDisabled: effectiveReadOnly,
+            loadedWithExternalMcpServers: !effectiveReadOnly && toolConfig.hasExternalMcpServers,
+            sideChat: isSideChat,
+          },
+        )
         observer.replayEarly()
         let appliedPolicy: object
         try {
-          if (
-            input.nativeSessionId ||
-            collaborationReadOnly(workflow, input.promptEnvelope.collaborationAuthorization)
-          )
+          if (input.nativeSessionId || effectiveReadOnly)
             appliedPolicy = await this.runtime.connections.applyPermissionSettings(
               connection,
               resolvedThreadId,
@@ -703,7 +874,14 @@ export class CodexTurnSession {
         const priorConfig = this.runtime.loadedThreadConfigurations.get(resolvedThreadId)
         this.runtime.connections.rememberThread(
           resolvedThreadId,
-          priorConfig ? { ...priorConfig, peerTargetAgentId: expectedPeerTarget } : undefined,
+          priorConfig
+            ? {
+                ...priorConfig,
+                sessionId: input.sessionId,
+                roleId,
+                mcpServerName,
+              }
+            : undefined,
         )
         recoveryConfiguration = buildCodexRecoveryConfiguration(
           input,
@@ -718,7 +896,9 @@ export class CodexTurnSession {
           })
           this.runtime.connections.rememberThread(resolvedThreadId, {
             ...configuration,
-            peerTargetAgentId: expectedPeerTarget,
+            sessionId: input.sessionId,
+            roleId,
+            mcpServerName,
           })
           yield* resolvedModelEvent(configuration)
         }
@@ -797,8 +977,9 @@ export class CodexTurnSession {
         authorization: input.promptEnvelope.collaborationAuthorization,
         sourceReader: input.host?.workflow?.sourceReader,
         sourceReadForm: background.sourceReadForm ?? 'legacy',
-        withSourceCallable: (text) => this.runtime.withSourceCallable(text),
+        withSourceCallable: (text) => this.runtime.withSourceCallable(text, mcpServerName),
         phasePolicy,
+        readOnly: effectiveReadOnly,
         modeModel,
         modeEffort: modeConfiguration?.effort,
         serviceTier: speed.serviceTier,
@@ -907,17 +1088,25 @@ export class CodexTurnSession {
           false,
         )
       }
+      const isTurnRootCurrent = () =>
+        this.runtime.connection === nativeConnection &&
+        nativeConnection.isOpen &&
+        !this.runtime.disposed &&
+        !background.closed &&
+        !background.rootTerminal &&
+        !signal.aborted
+      if (peerReceipt && !background.rootTerminal) {
+        this.runtime.peerToolServer.bindNativeTurnRoot(
+          peerReceipt,
+          { executorId: connection.executorId, threadId, turnId: resolvedTurnId },
+          isTurnRootCurrent,
+        )
+      }
       if (sourceGrant && background.sourceReadForm === 'nativeRoot' && !background.rootTerminal)
         this.runtime.peerToolServer.bindNativeSourceRoot(
           sourceGrant,
           { executorId: connection.executorId, threadId, turnId: resolvedTurnId },
-          () =>
-            this.runtime.connection === nativeConnection &&
-            nativeConnection.isOpen &&
-            !this.runtime.disposed &&
-            !background.closed &&
-            !background.rootTerminal &&
-            !signal.aborted,
+          isTurnRootCurrent,
         )
       delivery.phase = 'accepted'
       yield {
@@ -1056,6 +1245,9 @@ export class CodexTurnSession {
             const configuration = {
               model: toModel,
               effort: input.effort ?? current?.effort ?? null,
+              sessionId: current?.sessionId ?? input.sessionId,
+              roleId: current?.roleId ?? roleId,
+              mcpServerName: current?.mcpServerName ?? mcpServerName,
             }
             this.runtime.connections.rememberThread(eventThreadId, configuration)
             yield* resolvedModelEvent(configuration)
@@ -1067,16 +1259,16 @@ export class CodexTurnSession {
           observer.cacheApprovalItem(item, threadId, turnId)
           if (Reflect.get(item, 'type') === 'reasoning' && typeof itemId === 'string') continue
           if (
-            isPeerTool(item, this.runtime.peerServerName) ||
-            (Reflect.get(item, 'type') === 'mcpToolCall' &&
-              Reflect.get(item, 'server') === this.runtime.peerServerName &&
-              [
-                'publish_session_title',
-                'submit_review',
-                'submit_input_result',
-                'retain_current_plan',
-                'publish_plan',
-              ].includes(String(Reflect.get(item, 'tool'))))
+            Reflect.get(item, 'type') === 'mcpToolCall' &&
+            Reflect.get(item, 'server') === mcpServerName &&
+            [
+              'publish_session_title',
+              'submit_review',
+              'submit_input_result',
+              'retain_current_plan',
+              'publish_plan',
+              'delegate_role',
+            ].includes(String(Reflect.get(item, 'tool')))
           )
             continue
           const activity = describeTool(item, input.cwd, false)
@@ -1156,7 +1348,7 @@ export class CodexTurnSession {
           } else if (
             input.promptEnvelope.requestSessionTitle &&
             Reflect.get(item, 'type') === 'mcpToolCall' &&
-            Reflect.get(item, 'server') === this.runtime.peerServerName &&
+            Reflect.get(item, 'server') === mcpServerName &&
             Reflect.get(item, 'tool') === 'publish_session_title'
           ) {
             const result = Reflect.get(item, 'result')
@@ -1192,35 +1384,16 @@ export class CodexTurnSession {
           } else if (
             Reflect.get(item, 'type') === 'plan' ||
             (Reflect.get(item, 'type') === 'mcpToolCall' &&
-              Reflect.get(item, 'server') === this.runtime.peerServerName &&
+              Reflect.get(item, 'server') === mcpServerName &&
               [
                 'submit_review',
                 'submit_input_result',
                 'retain_current_plan',
                 'publish_plan',
+                'delegate_role',
               ].includes(String(Reflect.get(item, 'tool'))))
           ) {
             // Root plan/review metadata was captured by the owned native observer.
-          } else if (isPeerTool(item, this.runtime.peerServerName)) {
-            const proposal = peerProposal(
-              item,
-              turnId,
-              this.runtime.peerToolServer.capabilityReceipt,
-              this.runtime.peerServerName,
-              expectedPeerTarget,
-            )
-            if (
-              proposal &&
-              notificationThreadId === threadId &&
-              !peerProposalEmitted &&
-              this.runtime.peerToolServer.acceptCompleted(
-                Reflect.get(item, 'arguments'),
-                peerReceipt,
-              )
-            ) {
-              peerProposalEmitted = true
-              yield proposal
-            }
           } else {
             const activity = describeTool(item, input.cwd, true)
             if (activity) {
@@ -1262,6 +1435,10 @@ export class CodexTurnSession {
               text: finalText,
             }
           if (status === 'completed') {
+            if (pendingDelegationCommits.length > 0) {
+              // oxlint-disable-next-line no-await-in-loop -- Flush staged delegation commits before yielding turn.completed.
+              await Promise.allSettled(pendingDelegationCommits)
+            }
             if (submittedPlan)
               yield { agentId: 'codex', type: 'collaboration.plan', turnId, ...submittedPlan }
             if (reviewResult)
@@ -1520,6 +1697,13 @@ export class CodexTurnSession {
     } finally {
       foregroundScope.dispose()
       background.foregroundReleased = true
+      if (
+        background.stopRequested &&
+        !background.primaryTurnId &&
+        delivery.phase === 'possibly_delivered'
+      ) {
+        observer.drainPendingOwnedFacts(false)
+      }
       observer.handoffUndeliveredTerminalSnapshot()
       if (background.closed) answer.dispose()
       if (

@@ -24,7 +24,12 @@ import type {
   NativeProbeResult,
 } from '@pact/contracts'
 
-import { nativeCodexSkillListSchema } from '@pact/contracts'
+import {
+  LEAD_ROLE_ID,
+  PACT_MCP_SERVER_NAMES,
+  nativeCodexSkillListSchema,
+  resolvePactMcpServerName,
+} from '@pact/contracts'
 
 import { CODEX_NON_STREAMING_OPT_OUT_NOTIFICATIONS } from '../../native-info-probe'
 import {
@@ -476,10 +481,11 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
       await this.runtime.connections.initializeConnection(connection, signal)
       const toolConfig = await this.runtime.connections.pactToolConfig(
         connection,
-        await this.runtime.peerToolServer.start(),
+        await this.runtime.peerToolServer.start(PACT_MCP_SERVER_NAMES.lead),
         input.cwd,
         signal,
         input.permissionMode,
+        { serverName: PACT_MCP_SERVER_NAMES.lead },
       )
       const forkConfiguration = await this.resolveForkConfiguration(connection, input, signal)
       const sourcePrefix = !resume
@@ -670,6 +676,16 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
         throw new Error('Codex Fork acknowledgement did not match its exact lineage.')
       threadId = thread.id
       owner.nativeSessionId = threadId!
+      if (!this.runtime.loadedThreadOwners.has(threadId!)) {
+        this.runtime.connections.rememberThreadOwner(threadId!, {
+          sessionId: input.sessionId,
+          roleId: LEAD_ROLE_ID,
+          mcpServerName: PACT_MCP_SERVER_NAMES.lead,
+          externalMcpDisabled: false,
+          loadedWithExternalMcpServers: toolConfig.hasExternalMcpServers,
+          sideChat: false,
+        })
+      }
       let witness: AgentNativeForkWitness = input.witness ?? {
         version: 'pact-native-fork-v1',
         nativeSessionId: threadId!,
@@ -737,6 +753,18 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
       await input.onCandidate(threadId!, witness)
       input.reportNativeWork({ executorId: connection.executorId, state: 'settled' })
       owner.pending = false
+      const existingForkOwner = this.runtime.loadedThreadOwners.get(threadId!)
+      this.runtime.connections.rememberThreadOwner(
+        threadId!,
+        existingForkOwner ?? {
+          sessionId: input.sessionId,
+          roleId: LEAD_ROLE_ID,
+          mcpServerName: PACT_MCP_SERVER_NAMES.lead,
+          externalMcpDisabled: false,
+          loadedWithExternalMcpServers: toolConfig.hasExternalMcpServers,
+          sideChat: false,
+        },
+      )
       this.runtime.connections.rememberThread(threadId!, {
         model: forkConfiguration.model,
         effort: forkConfiguration.effort,
@@ -1124,13 +1152,22 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
     try {
       const connection = await this.runtime.connections.ensureConnection(input.cwd)
       await this.runtime.connections.initializeConnection(connection, signal)
-      const peerToolUrl = await this.runtime.peerToolServer.start()
+      const isSideChat = input.isSideChat === true
+      const rebuildServerName = resolvePactMcpServerName({
+        roleId: input.roleId ?? LEAD_ROLE_ID,
+        subagentDepth: (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID ? 0 : 1,
+        hasReviewTool: false,
+      })
+      const peerToolUrl = await this.runtime.peerToolServer.start(rebuildServerName, {
+        sideChat: isSideChat,
+      })
       const toolConfig = await this.runtime.connections.pactToolConfig(
         connection,
         peerToolUrl,
         input.cwd,
         signal,
         input.permissionMode,
+        { serverName: rebuildServerName },
       )
       let rejectionCheckPending = false
       inspectRejectedIdle = async () => {
@@ -1338,6 +1375,16 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
           false,
         )
       threadId = resolvedId
+      if (!this.runtime.loadedThreadOwners.has(threadId)) {
+        this.runtime.connections.rememberThreadOwner(threadId, {
+          sessionId: input.sessionId,
+          roleId: input.roleId ?? LEAD_ROLE_ID,
+          mcpServerName: rebuildServerName,
+          externalMcpDisabled: false,
+          loadedWithExternalMcpServers: toolConfig.hasExternalMcpServers,
+          sideChat: isSideChat,
+        })
+      }
       this.rememberNativeRebuild(input.rebuildId, {
         nativeSessionId: threadId,
         ...(input.sourceHash ? { sourceHash: input.sourceHash } : {}),
@@ -1479,6 +1526,18 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
         nativeSessionId: threadId,
         state: 'settled',
       })
+      const existingRebuildOwner = this.runtime.loadedThreadOwners.get(threadId)
+      this.runtime.connections.rememberThreadOwner(
+        threadId,
+        existingRebuildOwner ?? {
+          sessionId: input.sessionId,
+          roleId: input.roleId ?? LEAD_ROLE_ID,
+          mcpServerName: rebuildServerName,
+          externalMcpDisabled: false,
+          loadedWithExternalMcpServers: toolConfig.hasExternalMcpServers,
+          sideChat: isSideChat,
+        },
+      )
       this.settleNativeRebuild(input.rebuildId)
       return { nativeSessionId: threadId, initializationWitness }
     } finally {

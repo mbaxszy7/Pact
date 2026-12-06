@@ -17,6 +17,7 @@ import type {
   NativeProbeResult,
 } from '@pact/contracts'
 
+import { defaultBuiltInAdvisorRole } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 import { agentRuns } from '@pact/persistence/schema'
 
@@ -238,17 +239,8 @@ afterEach(async () => {
 })
 
 const settings: Settings = {
-  primaryAgentId: 'codex',
-  secondaryAgentId: 'claude',
-  agents: {
-    claude: { model: null, effort: null },
-    codex: { model: null, effort: null },
-    agy: { model: null, effort: null },
-  },
-  maxDiscussionRounds: 3,
-
-  maxReviewCycles: 2,
-  maxRepairAttempts: 2,
+  lead: { agentId: 'codex', model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude')],
 }
 
 async function fixture() {
@@ -833,7 +825,7 @@ describe('Conversation Native display title ownership', () => {
     expect(native.names.get(original.nativeSessionId!)).toBe(
       '[Pact] Project · Codex generated title',
     )
-    expect(native.names.get(binding.nativeSessionId)).toBe('[Pact] Project · New generation title')
+    expect(native.names.get(binding.nativeSessionId!)).toBe('[Pact] Project · New generation title')
     expect(native.runs).toBe(1)
   })
 

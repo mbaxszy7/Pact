@@ -7,6 +7,7 @@ import {
   collaborationInputResultSchema,
   collaborationPlanRetentionInputSchema,
   collaborationReviewObservationSchema,
+  delegateRoleInputSchema,
   nativeBackgroundReportIdentitySchema,
   sessionTitleInputSchema,
 } from '@pact/contracts'
@@ -47,12 +48,13 @@ export interface ClaudeMessageProjectorHost {
   readonly nativeOpenPlanPublish: boolean
   readonly nativeReview: boolean
   readonly nativeInputResult: boolean
+  readonly delegateRoleAllowed: boolean
   readonly titleToolName: string
-  readonly peerToolName: string
   readonly reviewToolName: string
   readonly inputResultToolName: string
   readonly retentionToolName: string
   readonly publishPlanToolName: string
+  readonly delegateRoleToolName: string
   readonly isSessionStarted: () => boolean
   readonly isTurnStarted: () => boolean
   readonly markTurnAccepted: () => void
@@ -73,9 +75,6 @@ export interface ClaudeMessageProjectorHost {
   readonly onNativeQueueCancellationSupported: (supported: boolean) => void
   readonly onSkillCatalogChanged: () => void
   readonly onSteeredInputConsumed: (entry: ClaudeSteeringInput) => void
-  readonly shiftPeerRequest: () =>
-    | Extract<NormalizedAgentEvent, { type: 'peer.assistance.requested' }>
-    | undefined
 }
 
 /**
@@ -93,7 +92,6 @@ export class ClaudeMessageProjector {
     string,
     { toolName: string; title: string; detail?: string | undefined }
   >()
-  private readonly peerToolCallIds = new Set<string>()
   private readonly titleCalls = new Map<string, string>()
   private titleRecorded = false
 
@@ -124,10 +122,6 @@ export class ClaudeMessageProjector {
 
   get outstandingToolCount(): number {
     return this.tools.size
-  }
-
-  get outstandingPeerCallCount(): number {
-    return this.peerToolCallIds.size
   }
 
   clearDeferredResult(): void {
@@ -414,11 +408,6 @@ export class ClaudeMessageProjector {
       this.host.markTurnAccepted()
       yield { agentId: 'claude', type: 'turn.started', turnId: this.host.input.runId }
     }
-    while (true) {
-      const proposal = this.host.shiftPeerRequest()
-      if (!proposal) break
-      yield proposal
-    }
 
     const nativeMessageId =
       message.type === 'assistant' && message.parent_tool_use_id === null
@@ -659,7 +648,8 @@ export class ClaudeMessageProjector {
       }
       if (
         block.name === this.host.titleToolName &&
-        this.host.input.promptEnvelope.requestSessionTitle
+        this.host.input.promptEnvelope.requestSessionTitle &&
+        (this.host.input.subagentDepth ?? 0) === 0
       ) {
         if (
           !this.titleRecorded &&
@@ -750,6 +740,32 @@ export class ClaudeMessageProjector {
         planCapture.planCalls.add(block.id)
         continue
       }
+      if (this.host.delegateRoleAllowed && block.name === this.host.delegateRoleToolName) {
+        if (
+          !block.id ||
+          block.id.length > 1024 ||
+          (!planCapture.workflowCalls.has(block.id) && planCapture.workflowCalls.size >= 64)
+        ) {
+          planCapture.workflowProjectionFailed = true
+          throw new AgentExecutionError(
+            'response_too_large',
+            'Native delegation activity exceeded its bounded owner.',
+            false,
+          )
+        }
+        const parsed = delegateRoleInputSchema.safeParse(block.input)
+        if (parsed.success) {
+          const prior = planCapture.workflowCalls.get(block.id)
+          if (!(prior?.kind === 'delegate_role' && prior.confirmed)) {
+            planCapture.rememberWorkflowCall(block.id, {
+              kind: 'delegate_role',
+              args: parsed.data,
+              confirmed: false,
+            })
+          }
+        }
+        continue
+      }
       if (this.host.nativePlanning && block.name === 'ExitPlanMode') {
         if (
           !block.id ||
@@ -764,16 +780,6 @@ export class ClaudeMessageProjector {
           )
         }
         planCapture.planCalls.add(block.id)
-        continue
-      }
-      if (block.name === this.host.peerToolName) {
-        if (!this.peerToolCallIds.has(block.id) && this.peerToolCallIds.size >= 64)
-          throw new AgentExecutionError(
-            'response_too_large',
-            'Claude peer activity exceeded the bounded item owner.',
-            false,
-          )
-        this.peerToolCallIds.add(block.id)
         continue
       }
       const activity = describeTool(block.name, block.input, this.host.input.cwd)
@@ -862,29 +868,53 @@ export class ClaudeMessageProjector {
                 ),
               )
             }
+          } else if (submission.kind === 'delegate_role') {
+            planCapture.commitDelegationIfValidated(
+              block.tool_use_id,
+              submission.args,
+              submission.confirmed,
+            )
           } else {
-            planCapture.captureInputResult(submission.value)
+            const verifiedOutcome =
+              planCapture.consumeValidatedInputResult(block.tool_use_id) ?? submission.value
+            planCapture.captureInputResult(verifiedOutcome)
           }
+        } else if (submission.kind === 'delegate_role') {
+          planCapture.releaseValidatedDelegation(block.tool_use_id)
+        } else if (submission.kind === 'input') {
+          planCapture.discardValidatedInputResult(block.tool_use_id)
         }
         continue
       }
       if (planCapture.planCalls.delete(block.tool_use_id)) {
-        if (
-          this.host.nativeOpenPlanPublish &&
-          !block.is_error &&
-          this.host.isCurrentRequestMatched() &&
-          !this.host.isTerminalKnown() &&
-          planCapture.openPlanPublish.completedMarkdown &&
-          !planCapture.planPublication.plan
-        ) {
-          planCapture.capturePlan({
-            nativeId: block.tool_use_id,
-            text: planCapture.openPlanPublish.completedMarkdown,
-          })
+        if (this.host.nativeOpenPlanPublish) {
+          if (
+            !block.is_error &&
+            this.host.isCurrentRequestMatched() &&
+            !this.host.isTerminalKnown()
+          ) {
+            const finalized =
+              planCapture.commitOpenPlanChunk(block.tool_use_id) ??
+              (!planCapture.hasStagedOpenPlanChunks() &&
+              planCapture.openPlanPublish.completedMarkdown
+                ? {
+                    markdown: planCapture.openPlanPublish.completedMarkdown,
+                    finalToolUseId:
+                      planCapture.openPlanPublish.completedFinalToolUseId ?? block.tool_use_id,
+                  }
+                : undefined)
+            if (finalized && !planCapture.planPublication.plan) {
+              planCapture.capturePlan({
+                nativeId: finalized.finalToolUseId,
+                text: finalized.markdown,
+              })
+            }
+          } else {
+            planCapture.discardOpenPlanChunk(block.tool_use_id)
+          }
         }
         continue
       }
-      if (this.peerToolCallIds.delete(block.tool_use_id)) continue
       const activity = this.tools.get(block.tool_use_id) ?? {
         toolName: 'tool',
         title: 'Used a tool',

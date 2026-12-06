@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util'
 import type {
   CollaborationInputObservation,
   CollaborationReviewObservation,
-  RuntimeAgentId,
+  DelegateRoleInput,
 } from '@pact/contracts'
 
 import { sanitizeNativeTerminalFailure } from '@pact/agent-runtime'
@@ -286,6 +286,11 @@ export const PACT_SEMANTIC_ARG_KEYS = new Set([
   'context',
   'runId',
   'grant',
+  'roleSlug',
+  'goal',
+  'doneCriteria',
+  'contextRefs',
+  'suggestedPaths',
 ])
 
 export const AGY_CANONICAL_HASH_MAX_DEPTH = 12
@@ -1337,6 +1342,7 @@ export interface ActiveAcpMcpCall {
   trajectoryId?: string | undefined
   stepIdx?: number | undefined
   argsFingerprint: CompactArgsFingerprint | undefined
+  terminalArgsFingerprint?: CompactArgsFingerprint | undefined
   explicitProgressToken: string | undefined
   correlatedProgressToken: string | undefined
   claimedViaTokenless?: boolean | undefined
@@ -1356,16 +1362,11 @@ export interface ProvisionalTokenOwner {
 
 export type StagedMcpOutcomeKind =
   | { type: 'title'; title: string }
-  | {
-      type: 'peer'
-      targetAgentId: Exclude<RuntimeAgentId, 'agy'>
-      proposalKind: 'supplement' | 'fact_check' | 'challenge' | 'review'
-      reason?: string | undefined
-    }
   | { type: 'review'; observation: CollaborationReviewObservation }
   | { type: 'input_result'; observation: CollaborationInputObservation }
   | { type: 'retain_plan' }
   | { type: 'publish_plan_chunk'; offset: number; byteLength: number; complete: boolean }
+  | { type: 'delegate_role'; args: DelegateRoleInput }
 
 export interface StagedMcpOutcomeRecord {
   ownerKey: string
@@ -1377,17 +1378,12 @@ export interface StagedMcpOutcomeRecord {
 
 export type PromotedMcpOutcome =
   | { type: 'title'; title: string }
-  | {
-      type: 'peer'
-      targetAgentId: Exclude<RuntimeAgentId, 'agy'>
-      proposalKind: 'supplement' | 'fact_check' | 'challenge' | 'review'
-      reason?: string | undefined
-    }
   | { type: 'review'; observation: CollaborationReviewObservation }
   | { type: 'input_result'; observation: CollaborationInputObservation }
   | { type: 'retain_plan' }
   | { type: 'publish_plan'; markdown: string; finalToolCallId: string }
   | { type: 'publish_plan_failed'; reason: string }
+  | { type: 'delegate_role'; nativeCallId: string; args: DelegateRoleInput }
 
 export function computePlanConversionWorkspaceBytes(totalPlanBytes: number): number {
   // Budget temporary merged UTF-8 buffer (`totalPlanBytes`) + worst-case UTF-16 decoded string (`totalPlanBytes * 2`) + header.
@@ -1413,16 +1409,13 @@ export function estimateStagedOutcomePayloadBytes(kind: StagedMcpOutcomeKind): n
   switch (kind.type) {
     case 'title':
       return Buffer.byteLength(kind.title, 'utf8') + 32
-    case 'peer':
-      return (
-        Buffer.byteLength(kind.targetAgentId, 'utf8') +
-        Buffer.byteLength(kind.proposalKind, 'utf8') +
-        (kind.reason ? Buffer.byteLength(kind.reason, 'utf8') : 0) +
-        48
-      )
     case 'review':
     case 'input_result': {
       const encoded = JSON.stringify(kind.observation)
+      return Buffer.byteLength(encoded, 'utf8') + encoded.length * 2 + 64
+    }
+    case 'delegate_role': {
+      const encoded = JSON.stringify(kind.args)
       return Buffer.byteLength(encoded, 'utf8') + encoded.length * 2 + 64
     }
     case 'retain_plan':

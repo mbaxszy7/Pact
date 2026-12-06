@@ -17,30 +17,35 @@ import type {
   OriginSideChat,
   RpcResult,
   RuntimeAgentId,
-  SchedulingHandoff,
+  SessionRole,
+  SessionSettings,
 } from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
 
 import {
   AGENTS,
   agentDisplayName,
-  agentIdForRouteCandidate,
+  buildLeadCompactRosterPrompt,
+  BUILTIN_ADVISOR_ROLE_ID,
   COLLABORATION_PROTOCOL,
   collaborationActor,
   collaborationAskActor,
   collaborationInitialStage,
+  collaborationInputProcessing,
   collaborationTaskSchema,
-  decisionJsonBytes,
-  defaultTaskStageRoles,
-  isAgentInPair,
-  otherAgent,
+  deriveRolePersistence,
+  isCollaborationOpenMode,
+  LEAD_ROLE_ID,
   pactCommandRouteAllowed,
-  pactEntryPrimary,
   parseComposerCommandPrefix,
-  resolveActiveAgentPair,
-  routeCandidateIdSchema,
+  RETIRED_ALL_MENTION_ERROR,
+  resolveActiveRoles,
+  resolveAdvisorRole,
+  resolveConfiguredAgents,
+  resolveRoleById,
+  resolveRoleBySlug,
 } from '@pact/contracts'
-import { PreparedInformationConflictError, RunOperationConflictError } from '@pact/persistence'
+import { RunOperationConflictError } from '@pact/persistence'
 
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 import type {
@@ -51,10 +56,38 @@ import type {
 } from '../conversation-types'
 import type { CollectedHandoff } from '../cross-agent-context-broker'
 
-import { recordDiagnostic } from '../../../diagnostics/utility-log'
-import { BACKGROUND_INPUT_REASON, MAX_AGENT_OPERATIONS } from '../conversation-types'
-import { evaluateRelayPolicy } from '../relay-policy'
+import {
+  BACKGROUND_INPUT_REASON,
+  MAX_AGENT_OPERATIONS,
+  resolveSessionLeadAndAdvisor,
+  resolveSessionRoleConfig,
+} from '../conversation-types'
 import { loadCollaborationBasis } from './collaboration-and-handoff-coordinator'
+
+function resolveComposerRoleOrThrow(
+  settings: SessionSettings,
+  prefix: ReturnType<typeof parseComposerCommandPrefix>,
+): SessionRole | undefined {
+  if (!prefix.roleSlug) return undefined
+  const activeRoles = resolveActiveRoles(settings.roles)
+  const explicitRole = resolveRoleBySlug(activeRoles, prefix.roleSlug)
+  if (!explicitRole) {
+    const retiredRole = settings.roles.find(
+      (role) => role.slug === prefix.roleSlug && Boolean(role.retiredAt),
+    )
+    throw new RunOperationConflictError(
+      retiredRole
+        ? `@${prefix.roleSlug} has been retired in this Session. Choose an active @role; your draft was preserved.`
+        : `No active role named @${prefix.roleSlug} is configured in this Session. Your draft was preserved.`,
+    )
+  }
+  if (prefix.pact === 'plan' && explicitRole.capability !== 'read_only') {
+    throw new RunOperationConflictError(
+      `Plan reviewer @${explicitRole.slug} must be a read-only role. Choose @advisor or another read-only role; your draft was preserved.`,
+    )
+  }
+  return explicitRole
+}
 
 export class SendAndSteerCoordinator {
   constructor(private readonly core: ConversationRuntimeCore) {}
@@ -77,8 +110,6 @@ export class SendAndSteerCoordinator {
     let releaseImages: (() => void) | undefined
     try {
       this.core.sessionWorktrees?.assertSessionWorkspaceAdmissibleSync(input.sessionId)
-      const held = this.core.conversations.heldPreparedInputPatch(input)
-      if (held) return { ok: true, value: held }
       const savedTask = this.core.conversations.collaboration(input.sessionId)
       const task = savedTask?.status === 'complete' ? undefined : savedTask
       const preparing = this.core.preparingSends.has(input.clientMessageId)
@@ -107,7 +138,6 @@ export class SendAndSteerCoordinator {
             )
             .trim()
         : input.content
-      this.core.conversations.assertPreparedInputRequest({ ...input, content })
       const submitted = this.core.conversations.submittedRunReceipt({ ...input, content })
       if (submitted) {
         this.core.publish(submitted.patch)
@@ -128,7 +158,6 @@ export class SendAndSteerCoordinator {
         throw new RunOperationConflictError(
           'Reserved information supports a new ordinary message only. Remove it before queueing, steering, replying to a workflow, using Skills, images or @all. Your draft was kept.',
         )
-      this.core.conversations.assertRelayDecisionResolved(input.sessionId, undefined, true)
       this.core.conversations.assertDecisionInput({ ...input, content })
       if (this.core.conversations.receivedCollaborationInput(input.sessionId))
         throw new RunOperationConflictError(
@@ -148,15 +177,16 @@ export class SendAndSteerCoordinator {
         releaseImages = this.core.images.hold(input.imageIds)
       }
       const prefix = parseComposerCommandPrefix(content, input.skills)
+      if (prefix.error) throw new RunOperationConflictError(prefix.error)
+      if (input.route?.type === 'all')
+        throw new RunOperationConflictError(RETIRED_ALL_MENTION_ERROR)
       if (prefix.btw)
         throw new RunOperationConflictError(
           '/btw opens a side chat instead of sending a regular message.',
         )
       const targetSession = this.core.sessions.find(input.sessionId)
       if (targetSession?.parentSessionId && prefix.pact)
-        throw new RunOperationConflictError(
-          'Side chats cannot run /plan, /build, or /review commands.',
-        )
+        throw new RunOperationConflictError('Side chats cannot run /plan or /review commands.')
       if (
         input.askOnly &&
         (!task ||
@@ -164,6 +194,7 @@ export class SendAndSteerCoordinator {
           waitingForWork ||
           this.core.interactions.pendingNativeInteractions(input.sessionId).length ||
           prefix.route ||
+          prefix.roleSlug ||
           prefix.pact ||
           input.route)
       )
@@ -177,26 +208,34 @@ export class SendAndSteerCoordinator {
           'The explicit Agent recipients conflict. Your draft was preserved.',
         )
       const inTaskReview = this.core.conversations.isInTaskReviewCommand(task, prefix.pact)
+      let explicitRole: SessionRole | undefined
       if (targetSession && targetSession.status !== 'archived') {
-        const allowedPair =
+        explicitRole = resolveComposerRoleOrThrow(targetSession.settings, prefix)
+        const allowedAgents = new Set<RuntimeAgentId>(
           task && (!prefix.pact || inTaskReview)
-            ? ([task.owner, task.reviewer] as const)
-            : resolveActiveAgentPair(targetSession.settings)
+            ? [task.owner, task.reviewer, ...(explicitRole ? [explicitRole.agentId] : [])]
+            : resolveConfiguredAgents(targetSession.settings),
+        )
         const explicitRoute = input.route ?? prefix.route
-        if (explicitRoute?.type === 'agent' && !isAgentInPair(explicitRoute.agentId, allowedPair)) {
+        if (explicitRoute?.type === 'agent' && !allowedAgents.has(explicitRoute.agentId)) {
           throw new RunOperationConflictError(
-            `${agentDisplayName(explicitRoute.agentId)} is not in this Session's active Agent pair. Your draft was preserved.`,
+            `${agentDisplayName(explicitRoute.agentId)} is not configured in this Session. Your draft was preserved.`,
           )
         }
         for (const selection of input.skills ?? []) {
-          if (!isAgentInPair(selection.agentId, allowedPair)) {
+          if (!allowedAgents.has(selection.agentId)) {
             throw new RunOperationConflictError(
-              `/${selection.name} belongs to ${agentDisplayName(selection.agentId)}, which is not in this Session's active Agent pair. Your draft was preserved.`,
+              `/${selection.name} belongs to ${agentDisplayName(selection.agentId)}, which is not configured in this Session. Your draft was preserved.`,
             )
           }
         }
       }
       this.core.conversations.assertTaskReplacement(input, Boolean(prefix.pact) && !inTaskReview)
+      if (!prefix.pact && task?.kind === 'build') {
+        throw new RunOperationConflictError(
+          '/build has been retired; historical /build tasks are read-only. Start a new /plan or /review to replace it.',
+        )
+      }
       if (!preparing && (task || waitingForWork)) {
         if (task && (!prefix.pact || inTaskReview) && (input.route ?? prefix.route)?.type === 'all')
           throw new RunOperationConflictError(
@@ -205,33 +244,62 @@ export class SendAndSteerCoordinator {
         const session = this.core.sessions.find(input.sessionId)
         if (!session || session.status === 'archived')
           throw new RunOperationConflictError('The Session is unavailable.')
-        const activePair = resolveActiveAgentPair(session.settings)
+        const queuedExplicitRole = resolveComposerRoleOrThrow(session.settings, prefix)
+        const [leadAgentId, advisorAgentId] = resolveSessionLeadAndAdvisor(session.settings)
         const requestedRoute = input.route ?? prefix.route
+        const queuedActiveRoles = resolveActiveRoles(session.settings.roles)
+        const queuedAdvisorRole = resolveAdvisorRole(queuedActiveRoles)
         let actor =
-          requestedRoute?.type === 'agent'
-            ? requestedRoute.agentId
-            : input.askOnly && task
-              ? collaborationAskActor(task)
-              : inTaskReview && task
-                ? collaborationActor(task, 'code_review')
-                : task && !prefix.pact
-                  ? this.core.conversations.collaborationReplyActor(task, input.replyToDecision)
-                  : activePair[0]
+          queuedExplicitRole && prefix.pact !== 'plan'
+            ? queuedExplicitRole.agentId
+            : requestedRoute?.type === 'agent'
+              ? requestedRoute.agentId
+              : input.askOnly && task
+                ? collaborationAskActor(task)
+                : inTaskReview && task
+                  ? (queuedAdvisorRole?.agentId ?? collaborationActor(task, 'code_review'))
+                  : task && !prefix.pact
+                    ? this.core.conversations.collaborationReplyActor(task, input.replyToDecision)
+                    : leadAgentId
+        if (inTaskReview && task) {
+          const expectedReviewActor =
+            queuedExplicitRole?.agentId ??
+            queuedAdvisorRole?.agentId ??
+            collaborationActor(task, 'code_review')
+          actor = expectedReviewActor
+          if (
+            requestedRoute?.type === 'all' ||
+            (requestedRoute?.type === 'agent' && requestedRoute.agentId !== actor)
+          ) {
+            throw new RunOperationConflictError(
+              `This Pact review stage belongs to ${actor}. Remove the conflicting Agent recipient; your draft is preserved.`,
+            )
+          }
+        }
         if (prefix.pact && !inTaskReview) {
-          const primary = pactEntryPrimary(
-            prefix.pact,
-            activePair[0],
-            requestedRoute?.type === 'agent' ? requestedRoute.agentId : undefined,
-            activePair[1],
-          )
+          const explicitAgent =
+            requestedRoute?.type === 'agent' ? requestedRoute.agentId : undefined
+          const owner =
+            prefix.pact === 'plan'
+              ? leadAgentId
+              : prefix.pact === 'review'
+                ? leadAgentId
+                : (explicitAgent ?? leadAgentId)
+          const reviewer =
+            prefix.pact === 'review'
+              ? (queuedExplicitRole?.agentId ?? queuedAdvisorRole?.agentId ?? advisorAgentId)
+              : prefix.pact === 'plan'
+                ? (queuedExplicitRole?.agentId ?? advisorAgentId)
+                : owner === leadAgentId
+                  ? advisorAgentId
+                  : leadAgentId
           actor = collaborationActor(
             {
               kind: prefix.pact,
-              owner: primary,
-              reviewer: otherAgent(primary, activePair),
-              rolePolicy: 'split-stages-v1',
+              owner,
+              reviewer,
             },
-            prefix.pact === 'plan' ? 'plan' : prefix.pact === 'build' ? 'implement' : 'code_review',
+            prefix.pact === 'plan' ? 'plan' : 'code_review',
           )
           if (
             requestedRoute?.type === 'all' ||
@@ -295,6 +363,44 @@ export class SendAndSteerCoordinator {
           )
           if (gateFailure) return gateFailure
         }
+        const queuedReplyDecisionRun = input.replyToDecision
+          ? this.core.conversations.findRun(input.replyToDecision.runId)
+          : undefined
+        const queuedLastCodeRoleId =
+          task?.codeRunId && task.lastCodeActor === actor
+            ? this.core.conversations.findRun(task.codeRunId)?.roleId
+            : undefined
+        const queuedLastCodeRole =
+          queuedLastCodeRoleId && queuedLastCodeRoleId !== LEAD_ROLE_ID
+            ? queuedActiveRoles.find(
+                (role) => role.id === queuedLastCodeRoleId && role.agentId === actor,
+              )
+            : undefined
+        const queuedTargetRoleId =
+          queuedReplyDecisionRun?.roleId ??
+          (prefix.pact === 'plan'
+            ? LEAD_ROLE_ID
+            : queuedExplicitRole
+              ? queuedExplicitRole.id
+              : prefix.pact === 'review' || inTaskReview
+                ? (queuedAdvisorRole?.id ?? BUILTIN_ADVISOR_ROLE_ID)
+                : task?.kind === 'review' && !task.lastCodeActor
+                  ? (task.reviewerRoleId ?? BUILTIN_ADVISOR_ROLE_ID)
+                  : queuedLastCodeRole
+                    ? queuedLastCodeRole.id
+                    : actor === leadAgentId
+                      ? LEAD_ROLE_ID
+                      : (
+                          queuedActiveRoles.find(
+                            (role) => role.id === BUILTIN_ADVISOR_ROLE_ID && role.agentId === actor,
+                          ) ?? queuedActiveRoles.find((role) => role.agentId === actor)
+                        )?.id)
+        const queuedTargetRoleSlug =
+          queuedTargetRoleId === LEAD_ROLE_ID
+            ? LEAD_ROLE_ID
+            : queuedExplicitRole && queuedExplicitRole.id === queuedTargetRoleId
+              ? queuedExplicitRole.slug
+              : queuedActiveRoles.find((role) => role.id === queuedTargetRoleId)?.slug
         const patch = this.core.conversations.receiveQueuedInput(
           { ...input, content },
           retainedId,
@@ -302,17 +408,14 @@ export class SendAndSteerCoordinator {
           bodyOwner,
           anchor.id,
           waitingForWork,
-          prefix.pact && !inTaskReview ? 'split-stages-v1' : undefined,
-          syncOptions?.originSideChat || syncOptions?.syncMainOperationId
-            ? {
-                ...(syncOptions.originSideChat
-                  ? { originSideChat: syncOptions.originSideChat }
-                  : {}),
-                ...(syncOptions.syncMainOperationId
-                  ? { syncMainOperationId: syncOptions.syncMainOperationId }
-                  : {}),
-              }
-            : undefined,
+          {
+            ...(syncOptions?.originSideChat ? { originSideChat: syncOptions.originSideChat } : {}),
+            ...(syncOptions?.syncMainOperationId
+              ? { syncMainOperationId: syncOptions.syncMainOperationId }
+              : {}),
+            ...(queuedTargetRoleId ? { targetRoleId: queuedTargetRoleId } : {}),
+            ...(queuedTargetRoleSlug ? { targetRoleSlug: queuedTargetRoleSlug } : {}),
+          },
         )
         this.core.publish(patch)
         if (task) {
@@ -333,6 +436,7 @@ export class SendAndSteerCoordinator {
         { ...input, content },
         {
           ...(ownerKey ? { imageOwnerKey: ownerKey } : {}),
+          ...(targetSession ? { expectedSettingsRevision: targetSession.settingsRevision } : {}),
           ...(syncOptions?.originSideChat ? { originSideChat: syncOptions.originSideChat } : {}),
           ...(syncOptions?.syncMainOperationId
             ? { syncMainOperationId: syncOptions.syncMainOperationId }
@@ -437,6 +541,15 @@ export class SendAndSteerCoordinator {
     const run = execution && this.core.conversations.findRun(execution.run.id)
     const owner = run && this.core.nativeObservations.get(run.id)
     const adapter = execution?.adapter
+    if (run && ((run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID || run.delegationId))
+      return {
+        ok: false,
+        error: {
+          code: 'CONFLICT',
+          message:
+            'Steering is only available while the Lead Agent is running. Your message remains queued.',
+        },
+      }
     if (
       !execution ||
       !run?.nativeSessionId ||
@@ -474,7 +587,13 @@ export class SendAndSteerCoordinator {
         if (!queued || queued.id !== input.inputId)
           throw new RunOperationConflictError('This queued message is no longer current.')
         const prefix = parseComposerCommandPrefix(queued.content, queued.metadata.skills)
-        if (prefix.pact || queued.metadata.route?.type === 'all' || queued.actor !== run.agentId)
+        if (
+          prefix.pact ||
+          prefix.roleSlug ||
+          (queued.metadata.targetRoleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID ||
+          queued.metadata.route?.type === 'all' ||
+          queued.actor !== run.agentId
+        )
           throw new RunOperationConflictError(
             'This message must stay queued for its selected task and recipient.',
           )
@@ -545,6 +664,7 @@ export class SendAndSteerCoordinator {
               : []),
           ]),
         ]
+        const steerIsEphemeralCold = run.rolePersistence === 'ephemeral_cold'
         const steerInjectedCutoffs = steerCutoffs.length
           ? this.attachCutoffSupplement(
               run.sessionId,
@@ -552,6 +672,7 @@ export class SendAndSteerCoordinator {
               run.bindingGeneration ?? 1,
               envelope,
               steerCutoffs,
+              { roleId: run.roleId, ephemeralCold: steerIsEphemeralCold },
             )
           : []
         const newlyAuthorizedCutoffs = steerCutoffs.length
@@ -568,12 +689,13 @@ export class SendAndSteerCoordinator {
         }
         let steerCutoffsMarked = false
         const markSteerCutoffs = (): void => {
-          if (steerCutoffsMarked || !steerInjectedCutoffs.length) return
+          if (steerIsEphemeralCold || steerCutoffsMarked || !steerInjectedCutoffs.length) return
           const marked = this.core.conversations.markCutoffsDelivered(
             run.sessionId,
             run.agentId,
             run.bindingGeneration ?? 1,
             steerInjectedCutoffs,
+            run.roleId,
           )
           if (marked.length > 0) steerCutoffsMarked = true
         }
@@ -700,26 +822,10 @@ export class SendAndSteerCoordinator {
     input: ConversationSendInput,
     options: SendOptions,
   ): Promise<RpcResult<ConversationPatch>> {
-    if (!options.preparedInput) {
-      try {
-        const held = this.core.conversations.heldPreparedInputPatch(input)
-        if (held) return Promise.resolve({ ok: true, value: held })
-      } catch (error) {
-        return Promise.resolve(this.core.sendFailure(error))
-      }
-    }
     if (this.core.disposed) return Promise.resolve(this.core.shuttingDown())
     if (this.core.gate.nativeQuitSealed()) return Promise.resolve(this.core.quitPrepared())
     if (this.core.conversations.archives.blocksSession(input.sessionId))
       return Promise.resolve(this.core.archiveBusy())
-    try {
-      this.core.conversations.assertRelayDecisionResolved(
-        input.sessionId,
-        options.collaborationActionReceiptId,
-      )
-    } catch (error) {
-      return Promise.resolve(this.core.sendFailure(error))
-    }
     if (this.core.conversations.nativeRecoveryBlocksInput(input.sessionId))
       return Promise.resolve(this.core.nativeRecoveryRequired())
     if (
@@ -732,14 +838,6 @@ export class SendAndSteerCoordinator {
         )
     )
       return Promise.resolve(this.core.capacityFailure())
-    if (this.core.conversations.hasPendingRoutedContinuation(input.sessionId))
-      return Promise.resolve({
-        ok: false,
-        error: {
-          code: 'CONFLICT',
-          message: 'Wait for or stop the remaining @all response before sending another message.',
-        },
-      })
     const preparing = this.core.preparingSends.get(input.clientMessageId)
     if (preparing) {
       const prior = preparing.input
@@ -761,8 +859,7 @@ export class SendAndSteerCoordinator {
         prior.queueReturnOperationId === input.queueReturnOperationId &&
         isDeepStrictEqual(prior.replaceTask, input.replaceTask) &&
         prior.commentIds.length === input.commentIds.length &&
-        prior.commentIds.every((id, index) => id === input.commentIds[index]) &&
-        preparing.options.sourceProposalId === options.sourceProposalId
+        prior.commentIds.every((id, index) => id === input.commentIds[index])
       return identical
         ? preparing.task
         : Promise.resolve({
@@ -913,281 +1010,20 @@ export class SendAndSteerCoordinator {
     controller: AbortController,
     options: SendOptions,
   ): Promise<RpcResult<ConversationPatch>> {
-    let receipt: import('@pact/persistence').PreparedInputDispatch | undefined =
-      options.preparedInput
-    let held = false
-    let handoff: SchedulingHandoff | undefined
     try {
       const environmentStarted = Date.now()
       await this.core.runtimePreparation.prepareEnvironment(controller.signal)
       const environmentElapsed = Date.now() - environmentStarted
-      const session = this.core.sessions.find(input.sessionId)
-      const settings = this.core.conversations.schedulingSettings()
-      const admission = this.core.scheduling.decisionRuntimeAdmission()
-      if (
-        !receipt &&
-        session &&
-        settings.enabled &&
-        settings.credential.configured &&
-        admission === 'may_attempt' &&
-        !options.collaboration &&
-        !options.receivedInputId &&
-        !options.sourceProposalId &&
-        !options.preserveDraftComments &&
-        !options.originSideChat &&
-        !this.core.interactions.pendingNativeInteractions(input.sessionId).length &&
-        this.core.conversations.ordinaryInputWorthConsulting(input, session.settings.primaryAgentId)
-      ) {
-        const activePair = resolveActiveAgentPair(session.settings)
-        const allowed = (['codex', 'claude', 'agy'] as const).filter((actor) => {
-          if (!isAgentInPair(actor, activePair)) return false
-          const context = this.core.conversations.nativeContext(input.sessionId, actor)
-          return !context || context.continuationState === 'ready'
-        })
-        const currentEffectiveCwd = (): string | undefined => {
-          const liveSession = this.core.sessions.find(input.sessionId)
-          const liveProject = liveSession && this.core.projects.find(liveSession.projectId)
-          return liveSession && liveProject
-            ? this.core.resolveSessionWorkspaceRoot(liveSession, liveProject).effectiveCwd
-            : undefined
-        }
-        const initialEffectiveCwd = currentEffectiveCwd()
-        const configurationKey =
-          initialEffectiveCwd && this.core.runtimePreparation.catalogIdentity(initialEffectiveCwd)
-        let material: { inputSha256: string; sourceFingerprint: string } | undefined
-        const outcome = await this.core.scheduling.evaluateDecision(
-          {
-            sessionId: input.sessionId,
-            prepare: async (context) => {
-              // Runtime owns the fixed lease and original deadline before any complete input freeze.
-              receipt = this.core.conversations.prepareInputDispatch(
-                input,
-                randomUUID(),
-                allowed,
-                context,
-              )
-              options.preparedInput = receipt
-              const frozen = receipt
-              handoff = this.core.conversations.preparedInputHandoff(receipt.batchId)
-              this.core.publish(
-                this.core.conversations.metadataPatch(input.sessionId, { draftsChanged: true }),
-              )
-              const routingCandidates = frozen.metadata.allowedAgentIds.map((actor) => ({
-                id: `route_${actor}`,
-                description: `Send the exact original input once to ${actor}, preserving its existing permissions and scope.`,
-              }))
-              const informationOpportunity =
-                this.core.conversations.preparedInformationOpportunity(frozen)
-              const candidates = [
-                ...routingCandidates,
-                ...(informationOpportunity
-                  ? [
-                      {
-                        id: 'clarify_prepared_input',
-                        information: { fieldId: informationOpportunity.fieldId },
-                        description: `Collect the existing unanswered user-declared field ${informationOpportunity.fieldId}. Select only that exact fieldId; its question and choices are already frozen by the host.`,
-                      },
-                    ]
-                  : []),
-              ]
-              if (routingCandidates.length < 2 && !informationOpportunity)
-                throw new RunOperationConflictError('This input has no alternative recipient.')
-              const read = await this.core.conversations.readPreparedInputDecisionSources(
-                frozen,
-                candidates,
-                context,
-              )
-              const policy = evaluateRelayPolicy({
-                node: 'send',
-                informationOpportunity: informationOpportunity
-                  ? {
-                      ...informationOpportunity,
-                      sourceId:
-                        read.sources.find(
-                          (source) =>
-                            source.kind === 'declaration' &&
-                            source.document?.id === informationOpportunity.document.id,
-                        )?.id ?? '',
-                    }
-                  : undefined,
-                ordinary: true,
-                handoffId: handoff.id,
-                budgetSubjectId: handoff.budgetSubjectId,
-                primary: frozen.metadata.defaultAgentId,
-                activePair,
-                route: 'implicit',
-                inputSourceId: 's0',
-                referencedSourceIds: read.sources
-                  .filter((source) => source.actor !== null)
-                  .map((source) => source.id),
-                materials: {
-                  complete: true,
-                  inputBytes: decisionJsonBytes(read.input),
-                  sources: read.sources.map((source) => ({
-                    id: source.id,
-                    sha256: source.sha256,
-                    bytes: source.bytes,
-                    roles: source.roles,
-                    actor: source.actor,
-                    complete: true,
-                    settled: true,
-                    frozen: true,
-                  })),
-                },
-                legalActions: frozen.metadata.allowedAgentIds.map((actor) => ({
-                  action: 'route_send',
-                  actor,
-                  authorizationId: handoff!.id,
-                  authorizationCurrent: true,
-                  businessBudgetAvailable: true,
-                })),
-                admission: {
-                  enabled: settings.enabled,
-                  keyConfigured: settings.credential.configured,
-                  runtimeAdmission: admission,
-                  evaluationResourcesAvailable: true,
-                  factAlreadyEvaluated: false,
-                  pendingUserInput: Boolean(
-                    this.core.conversations.receivedCollaborationInput(input.sessionId),
-                  ),
-                  nativeInteraction:
-                    this.core.interactions.pendingNativeInteractions(input.sessionId).length > 0,
-                  newTaskDispatchProtected: false,
-                },
-              })
-              if (
-                policy.kind !== 'eligible' ||
-                !policy.candidates.length ||
-                candidates.length !== policy.candidates.length ||
-                candidates.some(
-                  (candidate) => !policy.candidates.some((legal) => legal.id === candidate.id),
-                )
-              )
-                throw new RunOperationConflictError(
-                  'The frozen input does not need recipient advice.',
-                )
-              material = {
-                inputSha256: read.inputSha256,
-                sourceFingerprint: read.sourceFingerprint,
-              }
-              return read.input
-            },
-          },
-          controller.signal,
-        )
-        const selected = outcome.kind === 'selection' ? outcome.selection.candidateId : undefined
-        const parsedSelectedRoute = routeCandidateIdSchema.safeParse(selected)
-        recordDiagnostic({
-          operation: 'send',
-          phase: outcome.kind === 'selection' ? 'ready' : 'blocked',
-          level: 'info',
-          sessionId: input.sessionId,
-          inputAdviceResult:
-            outcome.kind === 'unavailable'
-              ? outcome.reason
-              : selected === null
-                ? 'no_advice'
-                : selected === 'clarify_prepared_input'
-                  ? selected
-                  : parsedSelectedRoute.success
-                    ? parsedSelectedRoute.data
-                    : 'other_candidate',
-        })
-        if (
-          outcome.kind === 'selection' &&
-          material &&
-          parsedSelectedRoute.success &&
-          isAgentInPair(agentIdForRouteCandidate(parsedSelectedRoute.data), activePair)
-        ) {
-          options.inputRouting = {
-            version: 'input-routing-v1',
-            ...material,
-            ...outcome.evaluationReceipt,
-            candidateId: parsedSelectedRoute.data,
-          }
-          options.preparedSelectionCurrent = () => {
-            const liveCwd = currentEffectiveCwd()
-            return Boolean(
-              liveCwd && this.core.runtimePreparation.catalogIdentity(liveCwd) === configurationKey,
-            )
-          }
-        }
-        if (
-          outcome.kind === 'selection' &&
-          material &&
-          receipt &&
-          outcome.selection.candidateId === 'clarify_prepared_input' &&
-          !controller.signal.aborted &&
-          !this.core.disposed &&
-          !this.core.interactions.pendingNativeInteractions(input.sessionId).length &&
-          (() => {
-            const liveCwd = currentEffectiveCwd()
-            return Boolean(
-              liveCwd && this.core.runtimePreparation.catalogIdentity(liveCwd) === configurationKey,
-            )
-          })()
-        ) {
-          try {
-            this.core.conversations.proposePreparedInputInformation({
-              receipt,
-              original: input,
-              selection: outcome.selection,
-              evaluation: outcome.evaluationReceipt,
-              ...material,
-            })
-            held = true
-            const patch = {
-              ...this.core.conversations.metadataPatch(input.sessionId),
-              sendDisposition: 'held_for_information' as const,
-            }
-            this.core.publish(patch)
-            return { ok: true, value: patch }
-          } catch (error) {
-            // An inadmissible auxiliary question never adds a new obstacle to the original Send.
-            if (!(error instanceof RunOperationConflictError)) throw error
-            recordDiagnostic({
-              operation: 'send',
-              phase: 'blocked',
-              level: 'info',
-              sessionId: input.sessionId,
-              code: 'CONFLICT',
-              informationAdviceRefusal:
-                error instanceof PreparedInformationConflictError
-                  ? error.informationAdviceRefusal
-                  : 'host_validation',
-            })
-          }
-        }
-      }
       if (this.core.disposed || controller.signal.aborted || this.core.gate.nativeQuitSealed())
         throw new RunOperationConflictError(
           'This preparation ended without sending. Your draft is preserved.',
         )
-      // PATH preparation shares the existing native-preparation budget, outside advisory time.
+      // PATH preparation shares the existing native-preparation budget.
       options.preparationDeadlineAt ??=
         Date.now() + this.core.sessionPreparationTimeoutMs(input.sessionId) - environmentElapsed
       return await this.sendAdmitted(input, controller, options)
     } catch (error) {
       return this.core.sendFailure(error)
-    } finally {
-      receipt ??= options.preparedInput
-      if (
-        !held &&
-        receipt &&
-        this.core.conversations.cancelPreparedInputDispatch(
-          receipt,
-          controller.signal.aborted ? 'cancelled' : 'preparation_failed',
-        )
-      )
-        this.core.publish(
-          this.core.conversations.metadataPatch(input.sessionId, { draftsChanged: true }),
-        )
-      if (
-        handoff &&
-        this.core.decisionRuntime?.kind === 'evaluation' &&
-        this.core.decisionRuntime.handoff?.id === handoff.id
-      )
-        this.core.scheduling.releaseDecisionHandoff(this.core.decisionRuntime)
     }
   }
 
@@ -1205,15 +1041,51 @@ export class SendAndSteerCoordinator {
     }
     controller.signal.addEventListener('abort', onAbort, { once: true })
     if (controller.signal.aborted) onAbort()
+    const prePrefix = parseComposerCommandPrefix(input.content, input.skills)
+    if (prePrefix.error) {
+      return this.core.sendFailure(new RunOperationConflictError(prePrefix.error))
+    }
+    const preSession = this.core.sessions.find(input.sessionId)
+    const extraRequiredAgents: RuntimeAgentId[] = []
+    const explicitRoute = input.route ?? prePrefix.route
+    if (options.collaboration) {
+      extraRequiredAgents.push(options.collaboration.actor)
+    } else if (options.queuedRoute && 'agentId' in options.queuedRoute) {
+      extraRequiredAgents.push(options.queuedRoute.agentId)
+    } else if (prePrefix.roleSlug && preSession) {
+      const targetRole = resolveRoleBySlug(
+        resolveActiveRoles(preSession.settings.roles),
+        prePrefix.roleSlug,
+      )
+      if (targetRole && prePrefix.pact !== 'plan') {
+        extraRequiredAgents.push(targetRole.agentId)
+      }
+    } else if (explicitRoute?.type === 'agent') {
+      extraRequiredAgents.push(explicitRoute.agentId)
+    } else if (prePrefix.pact === 'review' && preSession) {
+      extraRequiredAgents.push(resolveSessionLeadAndAdvisor(preSession.settings)[1])
+    } else if (input.returnedInputOperationId) {
+      try {
+        const returnedRoute = this.core.conversations.returnedInputRoute(
+          input.sessionId,
+          input.returnedInputOperationId,
+        )
+        if (returnedRoute.type === 'agent') {
+          extraRequiredAgents.push(returnedRoute.agentId)
+        }
+      } catch {
+        // Surface the canonical returnedInputRoute error after session preparation.
+      }
+    }
     options.preparationDeadlineAt ??=
-      Date.now() + this.core.sessionPreparationTimeoutMs(input.sessionId)
+      Date.now() + this.core.sessionPreparationTimeoutMs(input.sessionId, extraRequiredAgents)
     const timeout = setTimeout(
       () => controller.abort(),
       Math.max(0, options.preparationDeadlineAt - Date.now()),
     )
     try {
       const context = await Promise.race([
-        this.core.prepareSession(input.sessionId, controller.signal),
+        this.core.prepareSession(input.sessionId, controller.signal, extraRequiredAgents),
         cancelled.promise,
       ])
       if (this.core.disposed) return this.core.shuttingDown()
@@ -1230,9 +1102,7 @@ export class SendAndSteerCoordinator {
           '/btw opens a side chat instead of sending a regular message.',
         )
       if (context.value.session.parentSessionId && commandPrefix.pact)
-        throw new RunOperationConflictError(
-          'Side chats cannot run /plan, /build, or /review commands.',
-        )
+        throw new RunOperationConflictError('Side chats cannot run /plan or /review commands.')
       if (
         commandPrefix.pact &&
         this.core.conversations.receivedCollaborationInput(input.sessionId)?.id !==
@@ -1242,135 +1112,261 @@ export class SendAndSteerCoordinator {
         throw new RunOperationConflictError(
           'Handle or cancel the received input before starting a new Pact task.',
         )
-      if (
-        !options.initialRolesConsidered &&
-        !options.preparedInput &&
-        !options.collaboration &&
-        !options.receivedInputId &&
-        !options.queuedRoute &&
-        !options.sourceProposalId &&
-        !options.preserveDraftComments &&
-        commandPrefix.pact &&
-        !input.returnedInputOperationId &&
-        !input.queueReturnOperationId &&
-        !input.replyToDecision &&
-        !input.imageIds?.length &&
-        !input.skills?.length &&
-        !this.core.interactions.pendingNativeInteractions(input.sessionId).length
-      ) {
-        options.initialRolesConsidered = true
-        await this.core.collaboration.consultInitialTaskRoles(
-          input,
-          context.value,
-          controller,
-          options,
-        )
-      }
       if (commandPrefix.pact && !pactCommandRouteAllowed(input.route, commandPrefix.route))
         throw new RunOperationConflictError(
           'The explicit Agent recipients conflict. Your draft was preserved.',
         )
       const requestedRoute = input.route ?? commandPrefix.route
-      const activePair = resolveActiveAgentPair(context.value.session.settings)
-      const [primaryAgentId, secondaryAgentId] = activePair
+      const [primaryAgentId, secondaryAgentId] = resolveSessionLeadAndAdvisor(
+        context.value.session.settings,
+      )
+      const activeRoles = resolveActiveRoles(context.value.session.settings.roles)
+      const advisorRole = resolveAdvisorRole(activeRoles)
+      const explicitRole = resolveComposerRoleOrThrow(context.value.session.settings, commandPrefix)
+      const configuredAgents = new Set<RuntimeAgentId>(
+        resolveConfiguredAgents(context.value.session.settings),
+      )
       let route: ConversationMessageRoute =
-        options.queuedRoute ??
-        (requestedRoute?.type === 'agent'
-          ? { type: 'agent', agentId: requestedRoute.agentId }
-          : requestedRoute?.type === 'all'
-            ? {
-                type: 'all',
-                firstAgentId: primaryAgentId,
-                secondAgentId: secondaryAgentId,
-              }
-            : {
-                type: 'primary',
-                agentId:
-                  options.collaboration && !commandPrefix.pact
-                    ? this.core.conversations.collaborationReplyActor(options.collaboration)
-                    : primaryAgentId,
-              })
+        explicitRole && commandPrefix.pact !== 'plan'
+          ? { type: 'agent', agentId: explicitRole.agentId }
+          : (options.queuedRoute ??
+            (requestedRoute?.type === 'agent'
+              ? { type: 'agent', agentId: requestedRoute.agentId }
+              : requestedRoute?.type === 'all'
+                ? {
+                    type: 'all',
+                    firstAgentId: primaryAgentId,
+                    secondAgentId: secondaryAgentId,
+                  }
+                : {
+                    type: 'primary',
+                    agentId:
+                      options.collaboration && !commandPrefix.pact
+                        ? this.core.conversations.collaborationReplyActor(options.collaboration)
+                        : primaryAgentId,
+                  }))
       if (input.returnedInputOperationId) {
         const original = this.core.conversations.returnedInputRoute(
           input.sessionId,
           input.returnedInputOperationId,
         )
-        if (!input.route) route = original
+        if (!input.route && !explicitRole) route = original
       }
-      if (options.preparedInput) {
-        if (options.preparedSelectionCurrent && !options.preparedSelectionCurrent()) {
-          options.inputRouting = undefined
-          options.initialTaskRoles = undefined
-        }
-        route = {
-          type: 'primary',
-          agentId: this.core.conversations.preparedInputRecipient(
-            options.preparedInput,
-            options.initialTaskRoles ?? options.inputRouting,
-          ),
-        }
+      if (route.type === 'all') {
+        throw new RunOperationConflictError(RETIRED_ALL_MENTION_ERROR)
       }
-      const entryRolePolicy = options.receivedInputId ? options.queuedRolePolicy : 'split-stages-v1'
-      const taskRoles = options.preparedInput?.metadata.taskRoles
-      const entryAgent =
-        options.receivedInputId && entryRolePolicy && route.type !== 'all'
-          ? route.agentId
-          : requestedRoute?.type === 'agent'
-            ? requestedRoute.agentId
-            : undefined
-      const entryPrimary =
-        taskRoles?.primaryAgentId ??
-        (commandPrefix.pact
-          ? pactEntryPrimary(commandPrefix.pact, primaryAgentId, entryAgent, secondaryAgentId)
-          : primaryAgentId)
-      const entryStageRoles = taskRoles
-        ? this.core.conversations.preparedInitialTaskRoles(
-            options.preparedInput!,
-            options.initialTaskRoles,
-          )
-        : entryRolePolicy
-          ? defaultTaskStageRoles(entryPrimary, otherAgent(entryPrimary, activePair))
+      const entryAgent = options.receivedInputId
+        ? route.agentId
+        : requestedRoute?.type === 'agent'
+          ? requestedRoute.agentId
           : undefined
-      if (!options.collaboration && commandPrefix.pact && entryRolePolicy) {
+      let planReviewerRole: SessionRole | undefined
+      if (commandPrefix.pact === 'plan') {
+        if (options.queuedPlanReviewerRoleId) {
+          planReviewerRole = resolveRoleById(activeRoles, options.queuedPlanReviewerRoleId)
+          if (
+            !planReviewerRole ||
+            planReviewerRole.capability !== 'read_only' ||
+            (commandPrefix.roleSlug && planReviewerRole.slug !== commandPrefix.roleSlug)
+          ) {
+            throw new RunOperationConflictError(
+              'The selected plan reviewer changed or was retired after this /plan was queued. Edit or remove the queued message.',
+            )
+          }
+        } else {
+          planReviewerRole = explicitRole ?? advisorRole
+        }
+      }
+      const reviewTargetRole =
+        commandPrefix.pact === 'review' ? (explicitRole ?? advisorRole) : undefined
+      const entryOwner =
+        commandPrefix.pact === 'plan'
+          ? primaryAgentId
+          : commandPrefix.pact === 'review'
+            ? primaryAgentId
+            : (entryAgent ?? primaryAgentId)
+      const entryReviewer =
+        commandPrefix.pact === 'plan'
+          ? (planReviewerRole?.agentId ?? secondaryAgentId)
+          : commandPrefix.pact === 'review'
+            ? (reviewTargetRole?.agentId ?? secondaryAgentId)
+            : secondaryAgentId
+      if (!options.collaboration && commandPrefix.pact) {
         const stage = collaborationInitialStage(commandPrefix.pact)
         const entryActor = collaborationActor(
           {
             kind: commandPrefix.pact,
-            owner: entryPrimary,
-            reviewer: otherAgent(entryPrimary, activePair),
-            rolePolicy: entryRolePolicy,
-            ...(entryStageRoles ? { stageRoles: entryStageRoles } : {}),
+            owner: entryOwner,
+            reviewer: entryReviewer,
           },
           stage,
         )
-        if (route.type === 'all' || (route.type === 'agent' && route.agentId !== entryActor))
+        if (
+          requestedRoute?.type === 'all' ||
+          (requestedRoute?.type === 'agent' && requestedRoute.agentId !== entryActor) ||
+          (route.type === 'agent' && !explicitRole && route.agentId !== entryActor)
+        )
           throw new RunOperationConflictError(
             `This Pact ${commandPrefix.pact} stage belongs to ${entryActor}. Remove the conflicting Agent recipient; your draft is preserved.`,
           )
         route = { ...route, agentId: entryActor }
       }
-      const targets =
-        route.type === 'all' ? [route.firstAgentId, route.secondAgentId] : [route.agentId]
-      const allowedTargetPair: readonly [RuntimeAgentId, RuntimeAgentId] = options.collaboration
-        ? [options.collaboration.owner, options.collaboration.reviewer]
-        : activePair
+      const targets: [RuntimeAgentId] = [route.agentId]
+      const allowedTargetAgents = new Set<RuntimeAgentId>(
+        options.collaboration
+          ? [
+              options.collaboration.owner,
+              options.collaboration.reviewer,
+              ...(isCollaborationOpenMode(options.collaboration)
+                ? [options.collaboration.actor]
+                : []),
+              ...(explicitRole ? [explicitRole.agentId] : []),
+            ]
+          : configuredAgents,
+      )
       for (const target of targets) {
-        if (!isAgentInPair(target, allowedTargetPair)) {
+        if (!allowedTargetAgents.has(target)) {
           throw new RunOperationConflictError(
-            `${agentDisplayName(target)} is not in this Session's active Agent pair. Your draft was preserved.`,
+            `${agentDisplayName(target)} is not configured in this Session. Your draft was preserved.`,
           )
         }
       }
-      const agentId = targets[0]!
+      const agentId = targets[0]
+      const isLegacyPendingWriteRetry = Boolean(
+        options.collaboration &&
+        !options.collaboration.openMode &&
+        options.collaboration.pendingWork &&
+        (options.collaboration.stage === 'implement' || options.collaboration.stage === 'repair') &&
+        options.collaboration.pendingWork.stage === options.collaboration.stage,
+      )
+      const legacyPendingOrigRun =
+        isLegacyPendingWriteRetry && options.collaboration?.pendingWork
+          ? this.core.conversations.findRun(options.collaboration.pendingWork.runId)
+          : undefined
+      if (
+        isLegacyPendingWriteRetry &&
+        (!legacyPendingOrigRun || legacyPendingOrigRun.agentId !== agentId)
+      ) {
+        throw new RunOperationConflictError(
+          'The original interrupted write execution could not be verified for this Retry.',
+        )
+      }
+      const legacyPendingRoleId = legacyPendingOrigRun
+        ? (legacyPendingOrigRun.roleId === LEAD_ROLE_ID ||
+            legacyPendingOrigRun.roleId === BUILTIN_ADVISOR_ROLE_ID) &&
+          primaryAgentId !== agentId
+          ? `legacy:${agentId}`
+          : (legacyPendingOrigRun.roleId ??
+            (primaryAgentId === agentId ? LEAD_ROLE_ID : `legacy:${agentId}`))
+        : undefined
+      const isReviewFollowUp = Boolean(
+        options.collaboration &&
+        options.collaboration.kind === 'review' &&
+        !options.collaboration.lastCodeActor &&
+        (options.collaboration.stage === 'collaborate' || options.collaboration.stage === 'reply'),
+      )
+      const isReviewStage = Boolean(
+        (!options.collaboration && commandPrefix.pact === 'review') ||
+        (options.collaboration &&
+          (options.collaboration.stage === 'plan_review' ||
+            options.collaboration.stage === 'code_review' ||
+            (isReviewFollowUp &&
+              (!explicitRole ||
+                explicitRole.id ===
+                  (options.collaboration.reviewerRoleId ?? BUILTIN_ADVISOR_ROLE_ID))))),
+      )
+      const isOpenFixOrImplement = Boolean(
+        options.collaboration &&
+        !isLegacyPendingWriteRetry &&
+        !isReviewFollowUp &&
+        !options.retryOriginalRoleId &&
+        (options.collaboration.stage === 'implement' ||
+          options.collaboration.stage === 'repair' ||
+          (options.collaboration.stage === 'collaborate' && agentId === primaryAgentId)),
+      )
+      const replyDecisionRunId =
+        input.replyToDecision?.runId ??
+        (options.collaboration?.stage === 'reply'
+          ? collaborationInputProcessing(options.collaboration).decision?.runId
+          : undefined)
+      const replyDecisionRun = replyDecisionRunId
+        ? this.core.conversations.findRun(replyDecisionRunId)
+        : undefined
+      const resolvedRoleId =
+        legacyPendingRoleId ??
+        (replyDecisionRun?.roleId && replyDecisionRun.agentId === agentId
+          ? replyDecisionRun.roleId
+          : options.retryOriginalRoleId
+            ? options.retryOriginalRoleId
+            : options.queuedRoleId
+              ? options.queuedRoleId
+              : commandPrefix.pact === 'review'
+                ? (explicitRole?.id ??
+                  options.collaboration?.reviewerRoleId ??
+                  reviewTargetRole?.id ??
+                  BUILTIN_ADVISOR_ROLE_ID)
+                : !options.collaboration && commandPrefix.pact === 'plan'
+                  ? LEAD_ROLE_ID
+                  : explicitRole && commandPrefix.pact !== 'plan'
+                    ? explicitRole.id
+                    : isReviewStage
+                      ? (options.collaboration?.reviewerRoleId ?? BUILTIN_ADVISOR_ROLE_ID)
+                      : isOpenFixOrImplement
+                        ? LEAD_ROLE_ID
+                        : options.collaboration?.stage === 'reply' &&
+                            options.collaboration.reviewerRoleId &&
+                            options.collaboration.reviewer === agentId &&
+                            options.collaboration.owner !== agentId
+                          ? options.collaboration.reviewerRoleId
+                          : agentId === primaryAgentId
+                            ? LEAD_ROLE_ID
+                            : undefined)
+      const baseRoleConfig = resolveSessionRoleConfig(
+        context.value.session.settings,
+        agentId,
+        resolvedRoleId,
+        isLegacyPendingWriteRetry ? { allowLegacyFallback: true } : undefined,
+      )
+      const isLegacySecondaryWriteContinuation = Boolean(
+        isLegacyPendingWriteRetry &&
+        legacyPendingOrigRun &&
+        legacyPendingOrigRun.agentId === agentId &&
+        legacyPendingOrigRun.turnWriteAccess === 'write' &&
+        baseRoleConfig.roleId.startsWith('legacy:') &&
+        options.collaboration?.actor === agentId,
+      )
+      const roleConfig = isLegacySecondaryWriteContinuation
+        ? { ...baseRoleConfig, roleCapability: 'write' as const }
+        : baseRoleConfig
+      // /review @<writable_role>, replyToDecision to a read-only run, and failed read-only retries
+      // MUST preserve turnWriteAccess='read_only' & ephemeral_cold (I3 / §1.2.4).
+      const turnWriteAccess =
+        roleConfig.roleCapability === 'read_only' ||
+        isReviewStage ||
+        replyDecisionRun?.turnWriteAccess === 'read_only' ||
+        options.retryOriginalTurnWriteAccess === 'read_only' ||
+        commandPrefix.pact === 'plan' ||
+        options.collaboration?.stage === 'plan' ||
+        options.collaboration?.stage === 'reply'
+          ? 'read_only'
+          : 'write'
+      const rolePersistence = deriveRolePersistence(
+        roleConfig.roleId,
+        roleConfig.roleCapability,
+        turnWriteAccess,
+      )
       const skillInvocation = await this.core.skills.prepareSkillInvocation(
         input,
         targets,
         controller.signal,
       )
-      const agentSettings = context.value.session.settings.agents[agentId]
       // A saved, evidence-backed ready binding does not need a new startup probe.
-      for (const target of targets) {
-        const binding = this.core.conversations.nativeContext(input.sessionId, target)
+      if (rolePersistence === 'persistent') {
+        const binding = this.core.conversations.nativeContext(
+          input.sessionId,
+          agentId,
+          roleConfig.roleId,
+        )
         if (binding && binding.continuationState !== 'ready')
           return this.core.nativeRecoveryRequired()
       }
@@ -1383,7 +1379,10 @@ export class SendAndSteerCoordinator {
         controller.signal,
         context.value.projectDirectory,
       )
-      const nativeContext = this.core.conversations.nativeContext(input.sessionId, agentId)
+      const nativeContext =
+        rolePersistence === 'persistent'
+          ? this.core.conversations.nativeContext(input.sessionId, agentId, roleConfig.roleId)
+          : undefined
       const handoff = await this.core.collectHandoff(
         input.sessionId,
         agentId,
@@ -1391,6 +1390,8 @@ export class SendAndSteerCoordinator {
         undefined,
         undefined,
         Boolean(options.collaboration || commandPrefix.pact),
+        roleConfig.roleId,
+        rolePersistence,
       )
       if (this.core.disposed) return this.core.shuttingDown()
       if (controller.signal.aborted)
@@ -1419,11 +1420,8 @@ export class SendAndSteerCoordinator {
         const task =
           input.content.slice(commandPrefix.argumentsStart).trim() ||
           'Use the explicit conversation context if it establishes the task. Otherwise ask at most three material questions before proceeding. No implementation scope is authorized until clarified.'
-        const owner = entryRolePolicy
-          ? entryPrimary
-          : kind === 'review'
-            ? otherAgent(agentId, activePair)
-            : agentId
+        const owner = entryOwner
+        const frozenReviewerRole = kind === 'plan' ? planReviewerRole : reviewTargetRole
         collaboration = collaborationTaskSchema.parse({
           protocol: COLLABORATION_PROTOCOL,
           id: randomUUID(),
@@ -1431,22 +1429,22 @@ export class SendAndSteerCoordinator {
           kind,
           revision: 0,
           owner,
-          reviewer: entryRolePolicy
-            ? otherAgent(owner, activePair)
-            : kind === 'review'
-              ? agentId
-              : otherAgent(owner, activePair),
-          ...(entryStageRoles ? { stageRoles: entryStageRoles } : {}),
-          ...(entryRolePolicy ? { rolePolicy: entryRolePolicy } : {}),
+          reviewer: entryReviewer,
+          ...(frozenReviewerRole
+            ? {
+                reviewerRoleId: frozenReviewerRole.id,
+                reviewerRoleSlug: frozenReviewerRole.slug,
+                reviewerRoleDisplayName: frozenReviewerRole.displayName,
+              }
+            : {}),
           task,
           taskMessageId: input.clientMessageId,
-          stage: kind === 'plan' ? 'plan' : kind === 'build' ? 'implement' : 'code_review',
+          stage: kind === 'plan' ? 'plan' : 'code_review',
           actor: agentId,
           status: 'running',
           automation: 'active',
           openMode: kind !== 'plan',
           ...(kind === 'plan' ? { planAuthor: agentId } : {}),
-          ...(kind === 'build' ? { lastCodeActor: agentId } : {}),
           runId: input.clientMessageId,
           inputSequence: 0,
           handledInputSequence: 0,
@@ -1455,6 +1453,17 @@ export class SendAndSteerCoordinator {
           reviewCycles: kind === 'review' ? 1 : 0,
           repairAttempts: 0,
         })
+      }
+      // Guardrail #1: inject zero-truncation <= 4 KiB compact roster + 4 rules into Lead turns (non-askOnly, never Side Chats).
+      if (
+        roleConfig.roleId === LEAD_ROLE_ID &&
+        !context.value.session.parentSessionId &&
+        !input.askOnly &&
+        !isReviewStage &&
+        !(turnWriteAccess === 'read_only' && collaboration?.stage === 'reply')
+      ) {
+        const compactRoster = buildLeadCompactRosterPrompt(activeRoles)
+        if (compactRoster) prompt.compactRoster = compactRoster
       }
       if (collaboration) {
         prompt.collaboration = this.core.conversations.collaborationPromptState(collaboration)
@@ -1473,12 +1482,14 @@ export class SendAndSteerCoordinator {
         adapter.preflightPrompt?.({
           runId: input.clientMessageId,
           sessionId: input.sessionId,
-          ...(nativeContext ? { nativeSessionId: nativeContext.nativeSessionId } : {}),
-          peerAssistanceAllowed: route.type !== 'all',
+          ...(nativeContext?.nativeSessionId
+            ? { nativeSessionId: nativeContext.nativeSessionId }
+            : {}),
+          peerAssistanceAllowed: false,
           cwd: context.value.projectDirectory,
           promptEnvelope: prompt,
-          model: agentSettings.model,
-          effort: agentSettings.effort,
+          model: roleConfig.model,
+          effort: roleConfig.effort,
         })
       if (this.core.disposed) return this.core.shuttingDown()
       if (controller.signal.aborted)
@@ -1498,40 +1509,21 @@ export class SendAndSteerCoordinator {
           )
       )
         return this.core.capacityFailure()
-      for (const target of targets) {
-        const binding = this.core.conversations.nativeContext(input.sessionId, target)
+      if (rolePersistence === 'persistent') {
+        const binding = this.core.conversations.nativeContext(
+          input.sessionId,
+          agentId,
+          roleConfig.roleId,
+        )
         if (binding && binding.continuationState !== 'ready')
           return this.core.nativeRecoveryRequired()
-      }
-      const binding = this.core.conversations.nativeContext(input.sessionId, agentId)
-      if (
-        binding?.bindingGeneration !== nativeContext?.bindingGeneration ||
-        binding?.nativeSessionId !== nativeContext?.nativeSessionId
-      )
-        throw new RunOperationConflictError(
-          'The native binding changed during message preparation.',
+        if (
+          binding?.bindingGeneration !== nativeContext?.bindingGeneration ||
+          binding?.nativeSessionId !== nativeContext?.nativeSessionId
         )
-      if (
-        options.preparedInput &&
-        (options.inputRouting || options.initialTaskRoles) &&
-        (!options.preparedSelectionCurrent?.() ||
-          this.core.conversations.preparedInputRecipient(
-            options.preparedInput,
-            options.initialTaskRoles ?? options.inputRouting,
-          ) !== agentId ||
-          (options.initialTaskRoles &&
-            !isDeepStrictEqual(
-              this.core.conversations.preparedInitialTaskRoles(
-                options.preparedInput,
-                options.initialTaskRoles,
-              ),
-              collaboration?.stageRoles,
-            )))
-      ) {
-        options.inputRouting = undefined
-        options.initialTaskRoles = undefined
-        // A stale recommendation returns to the frozen default within the same business deadline.
-        return await this.sendAdmitted(input, controller, options)
+          throw new RunOperationConflictError(
+            'The native binding changed during message preparation.',
+          )
       }
       if (this.core.gate.hasBlockingBackgroundWork(input.sessionId))
         throw new RunOperationConflictError(BACKGROUND_INPUT_REASON)
@@ -1544,33 +1536,32 @@ export class SendAndSteerCoordinator {
       }
       let effectiveSettingsRevision = context.value.session.settingsRevision
       let effectiveSessionSettings = context.value.session.settings
-      let effectiveAgentSettings = agentSettings
+      let effectiveRoleConfig = roleConfig
       if (
-        (!options.sourceMessageId || Boolean(options.sourceProposalId)) &&
+        !options.sourceMessageId &&
         !options.receivedInputId &&
         !options.collaborationActionReceiptId
       ) {
         const latestSession = this.core.sessions.find(input.sessionId)
-        const latestAllowedPair: readonly [RuntimeAgentId, RuntimeAgentId] | undefined =
-          latestSession
-            ? options.collaboration
-              ? [options.collaboration.owner, options.collaboration.reviewer]
-              : resolveActiveAgentPair(latestSession.settings)
-            : undefined
+        const latestAllowedAgents = latestSession
+          ? new Set<RuntimeAgentId>(
+              options.collaboration
+                ? [options.collaboration.owner, options.collaboration.reviewer]
+                : resolveConfiguredAgents(latestSession.settings),
+            )
+          : undefined
         if (
           !latestSession ||
           latestSession.status === 'archived' ||
           latestSession.settingsRevision !== context.value.session.settingsRevision ||
           (options.expectedSettingsRevision !== undefined &&
             latestSession.settingsRevision !== options.expectedSettingsRevision) ||
-          !latestAllowedPair ||
-          targets.some((target) => !isAgentInPair(target, latestAllowedPair))
+          !latestAllowedAgents ||
+          targets.some((target) => !latestAllowedAgents.has(target))
         ) {
           await this.core.reconcileSessionSettingsChanged(input.sessionId).catch(() => undefined)
           throw new RunOperationConflictError(
-            options.sourceProposalId
-              ? 'Session settings changed while preparing this peer request. The request remains pending.'
-              : 'Session settings changed while preparing your message. Your draft was preserved.',
+            'Session settings changed while preparing your message. Your draft was preserved.',
           )
         }
       } else if (options.receivedInputId) {
@@ -1578,31 +1569,106 @@ export class SendAndSteerCoordinator {
         if (!liveSession || liveSession.status === 'archived') {
           throw new RunOperationConflictError('Session is unavailable.')
         }
-        const liveAllowedPair: readonly [RuntimeAgentId, RuntimeAgentId] = options.collaboration
-          ? [options.collaboration.owner, options.collaboration.reviewer]
-          : resolveActiveAgentPair(liveSession.settings)
-        const retiredTarget = targets.find((target) => !isAgentInPair(target, liveAllowedPair))
+        const liveActiveRoles = resolveActiveRoles(liveSession.settings.roles)
+        const liveExplicitRole = resolveComposerRoleOrThrow(liveSession.settings, commandPrefix)
+        const liveAllowedAgents = new Set<RuntimeAgentId>(
+          options.collaboration
+            ? [
+                options.collaboration.owner,
+                options.collaboration.reviewer,
+                ...(isCollaborationOpenMode(options.collaboration)
+                  ? [options.collaboration.actor]
+                  : []),
+                ...(liveExplicitRole ? [liveExplicitRole.agentId] : []),
+              ]
+            : resolveConfiguredAgents(liveSession.settings),
+        )
+        const retiredTarget = targets.find((target) => !liveAllowedAgents.has(target))
         if (retiredTarget) {
           await this.core.reconcileSessionSettingsChanged(input.sessionId).catch(() => undefined)
           throw new RunOperationConflictError(
-            `${agentDisplayName(retiredTarget)} is no longer in this Session's active Agent pair.`,
+            `${agentDisplayName(retiredTarget)} is no longer configured in this Session.`,
           )
+        }
+        if (roleConfig.roleId === LEAD_ROLE_ID) {
+          if (liveSession.settings.lead.agentId !== agentId) {
+            await this.core.reconcileSessionSettingsChanged(input.sessionId).catch(() => undefined)
+            throw new RunOperationConflictError(
+              'Lead Agent changed while preparing this queued message. Resume or edit it to retry.',
+            )
+          }
+          if (commandPrefix.pact === 'plan' && options.queuedPlanReviewerRoleId) {
+            const livePlanReviewer = resolveRoleById(
+              liveActiveRoles,
+              options.queuedPlanReviewerRoleId,
+            )
+            if (
+              !livePlanReviewer ||
+              livePlanReviewer.capability !== 'read_only' ||
+              livePlanReviewer.agentId !== entryReviewer ||
+              (commandPrefix.roleSlug && livePlanReviewer.slug !== commandPrefix.roleSlug)
+            ) {
+              await this.core
+                .reconcileSessionSettingsChanged(input.sessionId)
+                .catch(() => undefined)
+              throw new RunOperationConflictError(
+                'The selected plan reviewer changed or was retired while preparing this queued /plan. Resume or edit it to retry.',
+              )
+            }
+          }
+        } else {
+          const liveRole = resolveRoleById(liveActiveRoles, roleConfig.roleId)
+          const effectiveQueuedCapability =
+            replyDecisionRun?.roleCapability ?? options.queuedRoleCapability
+          if (
+            !liveRole ||
+            liveRole.agentId !== agentId ||
+            liveRole.capability !== roleConfig.roleCapability ||
+            (effectiveQueuedCapability === 'read_only' && liveRole.capability === 'write') ||
+            (commandPrefix.roleSlug &&
+              commandPrefix.pact !== 'plan' &&
+              liveRole.slug !== commandPrefix.roleSlug)
+          ) {
+            await this.core.reconcileSessionSettingsChanged(input.sessionId).catch(() => undefined)
+            throw new RunOperationConflictError(
+              'Target role configuration changed while preparing this queued message. Resume or edit it to retry.',
+            )
+          }
         }
         if (liveSession.settingsRevision !== context.value.session.settingsRevision) {
           await this.core.reconcileSessionSettingsChanged(input.sessionId).catch(() => undefined)
         }
         effectiveSettingsRevision = liveSession.settingsRevision
         effectiveSessionSettings = liveSession.settings
-        effectiveAgentSettings = liveSession.settings.agents[agentId]
+        effectiveRoleConfig = resolveSessionRoleConfig(
+          liveSession.settings,
+          agentId,
+          roleConfig.roleId,
+        )
+        const liveTurnWriteAccess =
+          effectiveRoleConfig.roleCapability === 'read_only' ||
+          isReviewStage ||
+          replyDecisionRun?.turnWriteAccess === 'read_only' ||
+          options.retryOriginalTurnWriteAccess === 'read_only' ||
+          commandPrefix.pact === 'plan' ||
+          options.collaboration?.stage === 'plan' ||
+          options.collaboration?.stage === 'reply'
+            ? 'read_only'
+            : 'write'
+        const liveRolePersistence = deriveRolePersistence(
+          effectiveRoleConfig.roleId,
+          effectiveRoleConfig.roleCapability,
+          liveTurnWriteAccess,
+        )
+        if (liveTurnWriteAccess !== turnWriteAccess || liveRolePersistence !== rolePersistence) {
+          throw new RunOperationConflictError(
+            'Target role permissions changed while preparing this queued message. Resume or edit it to retry.',
+          )
+        }
       }
       const started = this.core.conversations.beginRun({
-        preparedInput: options.preparedInput,
-        inputRouting: options.inputRouting,
-        initialTaskRoles: options.initialTaskRoles,
-
         ...(options.receivedInputId ? { receivedInputId: options.receivedInputId } : {}),
         ...(collaboration ? { collaboration } : {}),
-        schedulingHandoff: options.schedulingHandoff,
         expectedCollaborationRevision: options.expectedCollaborationRevision,
         collaborationActionReceiptId: options.collaborationActionReceiptId,
         ...(skillInvocation ? { skillInvocation } : {}),
@@ -1626,12 +1692,17 @@ export class SendAndSteerCoordinator {
         freezeDrafts: input.freezeDrafts ?? !options.preserveDraftComments,
         ...(input.batchId ? { batchId: input.batchId } : {}),
         agentId,
+        roleId: effectiveRoleConfig.roleId,
+        roleSlug: effectiveRoleConfig.roleSlug,
+        roleDisplayName: effectiveRoleConfig.roleDisplayName,
+        roleCapability: effectiveRoleConfig.roleCapability,
+        rolePersistence,
+        turnWriteAccess,
         settingsRevision: effectiveSettingsRevision,
-        model: effectiveAgentSettings.model,
-        effort: effectiveAgentSettings.effort,
+        model: effectiveRoleConfig.model,
+        effort: effectiveRoleConfig.effort,
         route,
         ...(options.sourceMessageId ? { sourceMessageId: options.sourceMessageId } : {}),
-        ...(options.sourceProposalId ? { sourceProposalId: options.sourceProposalId } : {}),
         ...(options.preserveDraftComments ? { preserveDraftComments: true } : {}),
         ...(options.originSideChat ? { originSideChat: options.originSideChat } : {}),
         ...(options.syncMainOperationId
@@ -1648,9 +1719,6 @@ export class SendAndSteerCoordinator {
           : {}),
       })
       prompt.inputBatchRef = this.core.conversations.inputBatchForRun(started.run.id) ?? undefined
-      const clarification = this.core.conversations.preparedAnswerForRun(started.run.id)
-      prompt.clarificationAnswer = clarification?.document
-      prompt.userClarification = clarification
       if (collaboration) {
         prompt.collaborationAuthorization =
           this.core.conversations.collaborationTurnAuthorization(started.run.id) ?? undefined
@@ -1733,6 +1801,7 @@ export class SendAndSteerCoordinator {
     bindingGeneration: number,
     envelope: AgentPromptEnvelope,
     authorizedCutoffIds: readonly string[],
+    options?: { roleId?: string | undefined; ephemeralCold?: boolean | undefined },
   ): string[] {
     return this.core.contextBroker.attachCutoffSupplement(
       sessionId,
@@ -1740,6 +1809,7 @@ export class SendAndSteerCoordinator {
       bindingGeneration,
       envelope,
       authorizedCutoffIds,
+      options,
     )
   }
 }

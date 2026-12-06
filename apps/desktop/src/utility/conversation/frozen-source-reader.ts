@@ -285,10 +285,8 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
                           ? batch.body
                           : native.part === 'user_information'
                             ? batch.userInformation
-                            : native.part === 'clarification_answer'
-                              ? batch.clarificationAnswer
-                              : batch.members.find((member) => member.ordinal === native.ordinal)
-                                  ?.body
+                            : batch.members.find((member) => member.ordinal === native.ordinal)
+                                ?.body
                       if (!document) throw new Error('The original Batch source is unavailable.')
                       return document
                     })
@@ -406,7 +404,7 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
       } else if (request.source === 'batch') {
         const readPart = (
           document: NonNullable<CollaborationSourceAnyRead['document']>,
-          part: 'body' | 'user_information' | 'clarification_answer' | 'comment',
+          part: 'body' | 'user_information' | 'comment',
           ordinal?: number,
         ) => {
           const explicit = readDocument(document)
@@ -429,14 +427,6 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
             ...(index.body ? { bodyRead: readPart(index.body, 'body') } : {}),
             ...(index.userInformation
               ? { userInformationRead: readPart(index.userInformation, 'user_information') }
-              : {}),
-            ...(index.clarificationAnswer
-              ? {
-                  clarificationAnswerRead: readPart(
-                    index.clarificationAnswer,
-                    'clarification_answer',
-                  ),
-                }
               : {}),
             members: index.members.map((member) => ({
               ...member,

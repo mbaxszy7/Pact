@@ -1,7 +1,7 @@
 import {
-  resolveActiveAgentPair,
-  type ActiveAgentPairInput,
+  resolveConfiguredAgents,
   type DefaultSessionSettingsEditorState,
+  type RequestedAgentsInput,
   type RpcResult,
   SessionArchiveInput,
   SessionSidebarHiddenInput,
@@ -270,14 +270,17 @@ export class SessionWorkspace {
 
   async prepareCreation(
     projectId: string,
-    activePair?: ActiveAgentPairInput,
+    requestedAgents?: RequestedAgentsInput,
   ): Promise<RpcResult<DefaultSessionSettingsEditorState>> {
     const project = this.projects.find(projectId)
     if (!project) {
       return { ok: false, error: { code: 'VALIDATION', message: 'Project no longer exists.' } }
     }
 
-    const prepared = await this.defaultSettings.loadEditorState(project.directoryPath, activePair)
+    const prepared = await this.defaultSettings.loadEditorState(
+      project.directoryPath,
+      requestedAgents,
+    )
     if (!prepared.ok) return prepared
     return prepared.value.current
       ? prepared
@@ -493,21 +496,19 @@ export class SessionWorkspace {
     const context = this.findContext(input.sessionId)
     if (!context.ok) return context
 
-    const [sessionPrimary, sessionSecondary] = resolveActiveAgentPair(
-      context.value.session.settings,
-    )
-    const effectivePair: ActiveAgentPairInput = input.activePair ?? {
-      primaryAgentId: sessionPrimary,
-      secondaryAgentId: sessionSecondary,
-    }
+    const requestedAgents =
+      input.requestedAgents ?? resolveConfiguredAgents(context.value.session.settings)
     const prepared =
       typeof this.defaultSettings.loadSessionEditorState === 'function'
         ? await this.defaultSettings.loadSessionEditorState(
             input.sessionId,
             context.value.projectDirectory,
-            effectivePair,
+            requestedAgents,
           )
-        : await this.defaultSettings.loadEditorState(context.value.projectDirectory, effectivePair)
+        : await this.defaultSettings.loadEditorState(
+            context.value.projectDirectory,
+            requestedAgents,
+          )
     if (!prepared.ok) return prepared
     return {
       ok: true,
@@ -530,65 +531,36 @@ export class SessionWorkspace {
       }
     }
 
-    const initialPureRoleSwap = SessionWorkspace.isPureActivePairRoleSwap(
-      context.value.session.settings,
+    const validation = await this.defaultSettings.validateSettings(
       input.settings,
+      context.value.projectDirectory,
     )
-    const nextPair = resolveActiveAgentPair(input.settings)
-    const pairInput: ActiveAgentPairInput = {
-      primaryAgentId: nextPair[0],
-      secondaryAgentId: nextPair[1],
-    }
-    let resolvedCatalogs: SessionSettingsSaveResult['modelCatalogs']
-    if (initialPureRoleSwap) {
-      resolvedCatalogs = this.resolvePureRoleSwapCatalogs(context.value.projectDirectory, pairInput)
-    } else {
-      const validation = await this.defaultSettings.validateSettings(
-        input.settings,
-        context.value.projectDirectory,
-      )
-      if (!validation.ok) return validation
-      resolvedCatalogs = validation.value.modelCatalogs
-    }
+    if (!validation.ok) return validation
+    const resolvedCatalogs = validation.value.modelCatalogs
 
     try {
       const current = this.sessions.find(input.sessionId)
       if (!current || current.status === 'archived')
         throw new Error('This Session is no longer available.')
-      if (
-        initialPureRoleSwap &&
-        !SessionWorkspace.isPureActivePairRoleSwap(current.settings, input.settings)
-      ) {
-        throw new SessionSettingsConflictError(
-          'Session settings changed while saving. Reload the Session settings before retrying.',
-        )
-      }
-      const mergeMemberSettings = (agentId: 'claude' | 'codex' | 'agy') => {
-        const persisted = current.settings.agents[agentId]
-        if (!nextPair.includes(agentId)) {
-          return {
-            model: persisted.model,
-            effort: persisted.effort,
-            speed: persisted.speed ?? 'native',
-          }
-        }
-        return {
-          ...input.settings.agents[agentId],
-          speed: persisted.speed ?? 'native',
-        }
-      }
       return {
         ok: true,
         value: {
-          catalogChange: this.sessions.saveSettings(input.sessionId, {
-            ...input.settings,
-            permissionModes: current.settings.permissionModes,
-            agents: {
-              claude: mergeMemberSettings('claude'),
-              codex: mergeMemberSettings('codex'),
-              agy: mergeMemberSettings('agy'),
+          catalogChange: this.sessions.saveSettings(
+            input.sessionId,
+            {
+              lead: {
+                ...input.settings.lead,
+                permissionMode:
+                  input.settings.lead.permissionMode ?? current.settings.lead.permissionMode,
+                speed:
+                  input.settings.lead.agentId !== current.settings.lead.agentId
+                    ? 'native'
+                    : (input.settings.lead.speed ?? current.settings.lead.speed ?? 'native'),
+              },
+              roles: input.settings.roles,
             },
-          }),
+            input.expectedRevision,
+          ),
           modelCatalogs: resolvedCatalogs,
         },
       }
@@ -597,50 +569,6 @@ export class SessionWorkspace {
     } finally {
       this.nativeMetadataChanged()
     }
-  }
-
-  private resolvePureRoleSwapCatalogs(
-    projectDirectory: string,
-    pairInput: ActiveAgentPairInput,
-  ): SessionSettingsSaveResult['modelCatalogs'] {
-    if (typeof this.defaultSettings.readCachedOrFallbackModelCatalogs === 'function') {
-      return this.defaultSettings.readCachedOrFallbackModelCatalogs(projectDirectory, pairInput)
-    }
-    const activeMembers = new Set([pairInput.primaryAgentId, pairInput.secondaryAgentId])
-    const checkedAt = new Date().toISOString()
-    const fallback = (agentId: 'claude' | 'codex' | 'agy') => ({
-      agentId,
-      status: 'unavailable' as const,
-      models: [],
-      detail: activeMembers.has(agentId)
-        ? 'Model list was not reloaded during role swap. Saved model selection is preserved.'
-        : 'Select this Agent in the active pair to load its models.',
-      checkedAt,
-    })
-    return {
-      claude: fallback('claude'),
-      codex: fallback('codex'),
-      agy: fallback('agy'),
-    }
-  }
-
-  private static isPureActivePairRoleSwap(
-    currentSettings: SessionSettingsSaveInput['settings'],
-    nextSettings: SessionSettingsSaveInput['settings'],
-  ): boolean {
-    if (nextSettings.primaryAgentId === nextSettings.secondaryAgentId) {
-      return false
-    }
-    const currentPair = resolveActiveAgentPair(currentSettings)
-    const nextPair = resolveActiveAgentPair(nextSettings)
-    if (currentPair[0] !== nextPair[1] || currentPair[1] !== nextPair[0]) {
-      return false
-    }
-    return nextPair.every((agentId) => {
-      const currentMember = currentSettings.agents[agentId]
-      const nextMember = nextSettings.agents[agentId]
-      return currentMember.model === nextMember.model && currentMember.effort === nextMember.effort
-    })
   }
 
   async saveSettingsAndReconcile(

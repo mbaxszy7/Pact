@@ -3,10 +3,6 @@ import { contextBridge, ipcRenderer } from 'electron'
 import type { DesktopBridge } from '@pact/contracts'
 
 import {
-  relayDecisionAnswerSchema,
-  preparedInputContinueSchema,
-  relayDecisionReceiptReadSchema,
-  relayDecisionReceiptSchema,
   appearanceSnapshotSchema,
   updateStateSchema,
   updateNoticeResultSchema,
@@ -45,19 +41,6 @@ import {
   sessionReminderActionResultSchema,
   sessionReminderStateSchema,
   sessionCatalogChangeSchema,
-  schedulingSettingsSchema,
-  schedulingStateSchema,
-  schedulingStateInputSchema,
-  schedulingSettingsSaveSchema,
-  relayCredentialSaveSchema,
-  relayCredentialRemoveSchema,
-  relayCredentialReceiptReadSchema,
-  relayCredentialReceiptSchema,
-  relayCredentialRevealSchema,
-  relayCredentialRevealedSchema,
-  schedulingActivityReadSchema,
-  schedulingActivityPageSchema,
-  schedulingChangedSchema,
   providerUsageCancelInputSchema,
   providerUsageCancelResultSchema,
   providerUsageReadInputSchema,
@@ -208,11 +191,6 @@ const onUpdateStateChanged = eventSubscription(
 const onAppearanceSettingsChanged = eventSubscription(
   IPC_CHANNELS.appearanceChanged,
   appearanceSnapshotSchema,
-  'business',
-)
-const onSchedulingChanged = eventSubscription(
-  IPC_CHANNELS.schedulingChanged,
-  schedulingChangedSchema,
   'business',
 )
 
@@ -433,45 +411,9 @@ const bridge: DesktopBridge = {
       ? invoke(IPC_CHANNELS.runtimePreparationGet)
       : invoke(IPC_CHANNELS.runtimePreparationGet, runtimePreparationGetInputSchema.parse(input)),
   chooseRuntimeExecutable: (agentId) => invoke(IPC_CHANNELS.runtimeExecutableChoose, agentId),
-  getSchedulingState: async (input) =>
-    rpcResultSchema(schedulingStateSchema).parse(
-      await invoke(IPC_CHANNELS.schedulingStateGet, schedulingStateInputSchema.parse(input)),
-    ),
-  getSchedulingSettings: async () =>
-    rpcResultSchema(schedulingSettingsSchema).parse(
-      await invoke(IPC_CHANNELS.schedulingSettingsGet),
-    ),
-  saveSchedulingSettings: async (input) =>
-    rpcResultSchema(schedulingSettingsSchema).parse(
-      await invoke(IPC_CHANNELS.schedulingSettingsSave, schedulingSettingsSaveSchema.parse(input)),
-    ),
-  saveRelayApiKey: async (input) =>
-    rpcResultSchema(relayCredentialReceiptSchema).parse(
-      await invoke(IPC_CHANNELS.relayCredentialSave, relayCredentialSaveSchema.parse(input)),
-    ),
-  removeRelayApiKey: async (input) =>
-    rpcResultSchema(relayCredentialReceiptSchema).parse(
-      await invoke(IPC_CHANNELS.relayCredentialRemove, relayCredentialRemoveSchema.parse(input)),
-    ),
-  revealRelayApiKey: async (input) =>
-    rpcResultSchema(relayCredentialRevealedSchema).parse(
-      await invoke(IPC_CHANNELS.relayCredentialReveal, relayCredentialRevealSchema.parse(input)),
-    ),
-  readRelayCredentialReceipt: async (input) =>
-    rpcResultSchema(relayCredentialReceiptSchema.nullable()).parse(
-      await invoke(
-        IPC_CHANNELS.relayCredentialReceiptRead,
-        relayCredentialReceiptReadSchema.parse(input),
-      ),
-    ),
-  readSchedulingActivity: async (input) =>
-    rpcResultSchema(schedulingActivityPageSchema).parse(
-      await invoke(IPC_CHANNELS.schedulingActivityRead, schedulingActivityReadSchema.parse(input)),
-    ),
-  onSchedulingChanged: (listener) => onSchedulingChanged(() => listener()),
-  getDefaultSessionSettingsEditorState: (activePair) =>
-    activePair !== undefined
-      ? invoke(IPC_CHANNELS.defaultSessionSettingsGet, activePair)
+  getDefaultSessionSettingsEditorState: (requestedAgents) =>
+    requestedAgents !== undefined
+      ? invoke(IPC_CHANNELS.defaultSessionSettingsGet, requestedAgents)
       : invoke(IPC_CHANNELS.defaultSessionSettingsGet),
   saveDefaultSessionSettings: (input) => invoke(IPC_CHANNELS.defaultSessionSettingsSave, input),
   getProjectCatalog: () => invoke(IPC_CHANNELS.projectCatalogGet),
@@ -517,9 +459,9 @@ const bridge: DesktopBridge = {
   moveSessionGroup: (input) => invoke(IPC_CHANNELS.sessionGroupMove, input),
   dissolveSessionGroup: (input) => invoke(IPC_CHANNELS.sessionGroupDissolve, input),
   setSessionGroup: (input) => invoke(IPC_CHANNELS.sessionGroupSet, input),
-  prepareSessionCreation: (projectId, activePair) =>
-    activePair !== undefined
-      ? invoke(IPC_CHANNELS.sessionCreationPrepare, projectId, activePair)
+  prepareSessionCreation: (projectId, requestedAgents) =>
+    requestedAgents !== undefined
+      ? invoke(IPC_CHANNELS.sessionCreationPrepare, projectId, requestedAgents)
       : invoke(IPC_CHANNELS.sessionCreationPrepare, projectId),
   createSession: (input) => invoke(IPC_CHANNELS.sessionCreate, input),
   renameSession: (input) => invoke(IPC_CHANNELS.sessionRename, input),
@@ -586,9 +528,9 @@ const bridge: DesktopBridge = {
       : { ok: false, error: { code: 'INTERNAL', message: 'Invalid undo merge response.' } }
   },
   setSessionSidebarHidden: (input) => invoke(IPC_CHANNELS.sessionSidebarHiddenSet, input),
-  getSessionSettings: (sessionId, activePair) =>
-    activePair !== undefined
-      ? invoke(IPC_CHANNELS.sessionSettingsGet, sessionId, activePair)
+  getSessionSettings: (sessionId, requestedAgents) =>
+    requestedAgents !== undefined
+      ? invoke(IPC_CHANNELS.sessionSettingsGet, sessionId, requestedAgents)
       : invoke(IPC_CHANNELS.sessionSettingsGet, sessionId),
   saveSessionSettings: (input) => invoke(IPC_CHANNELS.sessionSettingsSave, input),
   saveSessionPermission: (input) => invoke(IPC_CHANNELS.sessionPermissionSave, input),
@@ -598,21 +540,8 @@ const bridge: DesktopBridge = {
   readSkillDocument: (input) => invoke(IPC_CHANNELS.skillDocumentRead, input),
   cancelSkillDocument: (requestId) => invoke(IPC_CHANNELS.skillDocumentCancel, requestId),
   actOnCollaboration: (input) => invoke(IPC_CHANNELS.collaborationAction, input),
-  answerRelayDecision: async (input) =>
-    rpcResultSchema(relayDecisionReceiptSchema).parse(
-      await invoke(IPC_CHANNELS.relayDecisionAnswer, relayDecisionAnswerSchema.parse(input)),
-    ),
-  continuePreparedConversationInput: async (input) =>
-    rpcResultSchema(conversationPatchSchema).parse(
-      await invoke(IPC_CHANNELS.preparedInputContinue, preparedInputContinueSchema.parse(input)),
-    ),
-  getRelayDecisionReceipt: async (input) =>
-    rpcResultSchema(relayDecisionReceiptSchema).parse(
-      await invoke(
-        IPC_CHANNELS.relayDecisionReceiptRead,
-        relayDecisionReceiptReadSchema.parse(input),
-      ),
-    ),
+  respondRoleDelegation: (input) => invoke(IPC_CHANNELS.delegationRespond, input),
+  revokeDelegationPolicy: (input) => invoke(IPC_CHANNELS.delegationPolicyRevoke, input),
   getConversation: (input) => invoke(IPC_CHANNELS.conversationGet, input),
   setConversationInterest: (sessionId, generation) =>
     invoke(
@@ -662,8 +591,6 @@ const bridge: DesktopBridge = {
   resumeConversationQueue: (input) => invoke(IPC_CHANNELS.resumeConversationQueue, input),
   setConversationQueueEnabled: (input) => invoke(IPC_CHANNELS.setConversationQueueEnabled, input),
   stopConversation: (input) => invoke(IPC_CHANNELS.conversationStop, input),
-  acceptPeerProposal: (input) => invoke(IPC_CHANNELS.peerProposalAccept, input),
-  dismissPeerProposal: (input) => invoke(IPC_CHANNELS.peerProposalDismiss, input),
   saveCommentDraft: (input) => invoke(IPC_CHANNELS.commentDraftSave, input),
   removeCommentDraft: (input) => invoke(IPC_CHANNELS.commentDraftRemove, input),
   resolveCommentSource: (sessionId, commentId) =>

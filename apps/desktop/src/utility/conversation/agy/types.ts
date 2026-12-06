@@ -19,7 +19,7 @@ import type {
   NativeInitializationWitness,
   NativeProbeResult,
   NormalizedAgentEvent,
-  RuntimeAgentId,
+  PactMcpServerName,
   SessionPermissionMode,
 } from '@pact/contracts'
 
@@ -110,9 +110,23 @@ export interface AgySteerConsumptionReceipt {
   executionId?: string
 }
 
+/** Legacy per-run Antigravity MCP server name retained strictly for cold recovery of historical open-mode plans (Invariant I5). */
 export function buildAgyPactMcpServerName(runId: string): string {
   const digest = createHash('sha256').update(`pact-agy-mcp-server-v1:${runId}`).digest('hex')
   return `pact_peer_${digest.slice(0, 16)}`
+}
+
+/**
+ * Per-run capability-scoped Antigravity MCP server name (`<tier>_<10hex>`).
+ * Antigravity ACP retains/disambiguates MCP servers by name across `session/load` turns,
+ * so each ephemeral per-run loopback server MUST carry a unique run-scoped suffix while
+ * staying strictly within the 64-character `mcp_<server>_<tool>` limit across all tiers.
+ */
+export function buildAgyTieredMcpServerName(serverTier: PactMcpServerName, runId: string): string {
+  const digest = createHash('sha256')
+    .update(`pact-agy-mcp-server-v2:${serverTier}:${runId}`)
+    .digest('hex')
+  return `${serverTier}_${digest.slice(0, 10)}`
 }
 
 export interface AgyCompletedPactPublishPlanCall {
@@ -269,8 +283,6 @@ export interface AgyAgentAdapterOptions {
     observer: (signal: AbortSignal, completion: Promise<void>) => void,
   ) => () => void
   ipcTraffic?: LogicalIpcWorkerTraffic
-  /** Optional active-pair peer constraint when supplied by Session host. */
-  peerTargetAgentId?: Exclude<RuntimeAgentId, 'agy'>
 }
 
 export interface SessionModeState {

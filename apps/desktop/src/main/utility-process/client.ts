@@ -9,13 +9,14 @@ import {
   nativeQuitCancelledResultSchema,
   nativeQuitPreparationSchema,
   nativeSessionOpenedResultSchema,
-  RELAY_CREDENTIAL_TIMEOUT_MS,
   sessionCatalogChangeSchema,
   SESSION_WORKTREE_OPERATION_TIMEOUT_MS,
   WORKSPACE_OPERATION_TIMEOUT_MS as WORKSPACE_UNDO_TIMEOUT_MS,
-  type ActiveAgentPairInput,
+  type RequestedAgentsInput,
   type CollaborationAction,
   type CollaborationActionInput,
+  type RevokeDelegationPolicyInput,
+  type RoleDelegationRespondInput,
   type CommentDraftRemoveInput,
   type CommentDraftSaveInput,
   type CommentSourceResolution,
@@ -63,9 +64,6 @@ import {
   type NativeSessionOpenInput,
   type NativeSessionResolveInput,
   type NativeSessionRow,
-  type PeerProposalAcceptInput,
-  type PeerProposalDismissInput,
-  type PreparedInputContinue,
   type ProjectArchiveInput,
   type ProjectCatalogState,
   type ProjectContext,
@@ -82,27 +80,11 @@ import {
   type ProviderUsageUtilityCancelInput,
   type ProviderUsageUtilityRefreshInput,
   type ReadSideChatReceiptInput,
-  type RelayCredentialReceipt,
-  type RelayCredentialRemove,
-  type RelayCredentialReveal,
-  type RelayCredentialRevealed,
-  type RelayCredentialSave,
-  type RelayCredentialStored,
-  type RelayCredentialWrite,
-  type RelayDecisionAnswer,
-  type RelayDecisionReceipt,
-  type RelayDecisionReceiptRead,
   type RpcResult,
   type RuntimeExecutablePathUpdate,
   type RuntimeHealth,
   type RuntimePreparation,
   type RuntimePreparationGetInput,
-  type SchedulingActivityPage,
-  type SchedulingActivityRead,
-  type SchedulingSettings,
-  type SchedulingSettingsSave,
-  type SchedulingState,
-  type SchedulingStateInput,
   type SessionArchiveInput,
   type SessionCatalogChange,
   type SessionCatalogPage,
@@ -232,12 +214,13 @@ const WORKTREE_IPC_TIMEOUT_MS = SESSION_WORKTREE_OPERATION_TIMEOUT_MS + 10_000
 const COLLABORATION_ACTION_TIMEOUT_MS: Record<CollaborationAction, number> = {
   execute: CONVERSATION_SEND_TIMEOUT_MS,
   review_plan: CONVERSATION_SEND_TIMEOUT_MS,
+  continue_plan_review: CONVERSATION_SEND_TIMEOUT_MS,
+  rebind_plan_reviewer: CONVERSATION_SEND_TIMEOUT_MS,
   review_code: CONVERSATION_SEND_TIMEOUT_MS,
   fix: CONVERSATION_SEND_TIMEOUT_MS,
   resume: CONVERSATION_SEND_TIMEOUT_MS,
   retry: CONVERSATION_SEND_TIMEOUT_MS,
   recover_plan: CONVERSATION_PREPARATION_IPC_TIMEOUT_MS,
-  swap_code_roles: WORKSPACE_OPERATION_TIMEOUT_MS,
 }
 
 export interface UtilityProcessClient {
@@ -280,16 +263,6 @@ export interface UtilityProcessClient {
   ): Promise<RpcResult<WorktreeSquashMergeResult>>
   undoWorktreeMerge?(input: WorktreeUndoMergeInput): Promise<RpcResult<WorktreeUndoMergeResult>>
 
-  getSchedulingState(input: SchedulingStateInput): Promise<RpcResult<SchedulingState>>
-  getSchedulingSettings(): Promise<RpcResult<SchedulingSettings>>
-  saveSchedulingSettings(input: SchedulingSettingsSave): Promise<RpcResult<SchedulingSettings>>
-  /** Composes Main-side OS crypto with the durable Utility write. */
-  saveRelayApiKey(input: RelayCredentialSave): Promise<RpcResult<RelayCredentialReceipt>>
-  removeRelayApiKey(input: RelayCredentialRemove): Promise<RpcResult<RelayCredentialReceipt>>
-  revealRelayApiKey(input: RelayCredentialReveal): Promise<RpcResult<RelayCredentialRevealed>>
-  readRelayCredentialReceipt(nonce: string): Promise<RpcResult<RelayCredentialReceipt | null>>
-  readSchedulingActivity(input: SchedulingActivityRead): Promise<RpcResult<SchedulingActivityPage>>
-  subscribeSchedulingChanges(listener: () => void): () => void
   getNativePresence(): Promise<RpcResult<NativePresenceSnapshot>>
   readNativeAttention(input: NativeAttentionReadInput): Promise<RpcResult<NativeAttentionPage>>
   resolveNativeSession(input: NativeSessionResolveInput): Promise<RpcResult<SessionCatalogChange>>
@@ -332,7 +305,7 @@ export interface UtilityProcessClient {
     input: RuntimeExecutablePathUpdate,
   ): Promise<RpcResult<RuntimePreparation>>
   getDefaultSessionSettingsEditorState(
-    activePair?: ActiveAgentPairInput,
+    requestedAgents?: RequestedAgentsInput,
   ): Promise<RpcResult<DefaultSessionSettingsEditorState>>
   saveDefaultSessionSettings(
     input: DefaultSessionSettingsSaveInput,
@@ -388,11 +361,8 @@ export interface UtilityProcessClient {
   cancelSkillDocument(requestId: string): Promise<RpcResult<{ ready: true }>>
   readSkillCatalog(input: SkillCatalogRead): Promise<RpcResult<SkillCatalogPage>>
   actOnCollaboration(input: CollaborationActionInput): Promise<RpcResult<ConversationPatch>>
-  answerRelayDecision(input: RelayDecisionAnswer): Promise<RpcResult<RelayDecisionReceipt>>
-  continuePreparedConversationInput(
-    input: PreparedInputContinue,
-  ): Promise<RpcResult<ConversationPatch>>
-  getRelayDecisionReceipt(input: RelayDecisionReceiptRead): Promise<RpcResult<RelayDecisionReceipt>>
+  respondRoleDelegation(input: RoleDelegationRespondInput): Promise<RpcResult<ConversationPatch>>
+  revokeDelegationPolicy(input: RevokeDelegationPolicyInput): Promise<RpcResult<ConversationPatch>>
   getConversation(input: ConversationGetInput): Promise<RpcResult<ConversationPage>>
   writeConversationImage(
     input: ImageWriteInput,
@@ -429,8 +399,6 @@ export interface UtilityProcessClient {
   setConversationQueueEnabled(
     input: ConversationQueueEnabledInput,
   ): Promise<RpcResult<ConversationPatch>>
-  acceptPeerProposal(input: PeerProposalAcceptInput): Promise<RpcResult<ConversationPatch>>
-  dismissPeerProposal(input: PeerProposalDismissInput): Promise<RpcResult<ConversationPatch>>
   saveCommentDraft(input: CommentDraftSaveInput): Promise<RpcResult<ConversationPatch>>
   removeCommentDraft(input: CommentDraftRemoveInput): Promise<RpcResult<ConversationPatch>>
   resolveCommentSource(
@@ -622,9 +590,6 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
   ): () => void {
     return this.transport.subscribeNativeQuitRecent(listener)
   }
-  subscribeSchedulingChanges(listener: () => void): () => void {
-    return this.transport.subscribeSchedulingChanges(listener)
-  }
   subscribeConversation(
     listener: (patch: ConversationPatch, progress: boolean) => void,
   ): () => void {
@@ -686,12 +651,12 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
     )
   }
   getDefaultSessionSettingsEditorState(
-    activePair?: ActiveAgentPairInput,
+    requestedAgents?: RequestedAgentsInput,
   ): Promise<RpcResult<DefaultSessionSettingsEditorState>> {
     return this.transport.callResult(
       {
         type: 'default-session-settings.get.request',
-        ...(activePair ? { input: { activePair } } : {}),
+        ...(requestedAgents ? { input: { requestedAgents } } : {}),
       },
       'default-session-settings.get.response',
       DEFAULT_SESSION_SETTINGS_TIMEOUT_MS,
@@ -742,110 +707,6 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
       'provider-usage.release-owner.response',
       WORKSPACE_OPERATION_TIMEOUT_MS + 1_000,
       'Unexpected usage cleanup response.',
-    )
-  }
-
-  // ── Scheduling & Relay Credentials ──────────────────────────────────────
-  getSchedulingState(input: SchedulingStateInput): Promise<RpcResult<SchedulingState>> {
-    return this.transport.callResult(
-      { type: 'scheduling.state.get.request', input },
-      'scheduling.state.response',
-      WORKSPACE_OPERATION_TIMEOUT_MS,
-      'Unexpected scheduling state response.',
-    )
-  }
-  getSchedulingSettings(): Promise<RpcResult<SchedulingSettings>> {
-    return this.transport.callResult(
-      { type: 'scheduling.settings.get.request' },
-      'scheduling.settings.response',
-      WORKSPACE_OPERATION_TIMEOUT_MS,
-      'Unexpected scheduling settings response.',
-    )
-  }
-  saveSchedulingSettings(input: SchedulingSettingsSave): Promise<RpcResult<SchedulingSettings>> {
-    return this.transport.callResult(
-      { type: 'scheduling.settings.save.request', input },
-      'scheduling.settings.response',
-      WORKSPACE_OPERATION_TIMEOUT_MS,
-      'Unexpected scheduling settings response.',
-    )
-  }
-  readSchedulingActivity(
-    input: SchedulingActivityRead,
-  ): Promise<RpcResult<SchedulingActivityPage>> {
-    return this.transport.callResult(
-      { type: 'scheduling.activity.read.request', input },
-      'scheduling.activity.response',
-      WORKSPACE_OPERATION_TIMEOUT_MS,
-      'Unexpected scheduling activity response.',
-    )
-  }
-  saveRelayApiKey(input: RelayCredentialSave): Promise<RpcResult<RelayCredentialReceipt>> {
-    const target = this.transport.getActiveChild()
-    if (!target) {
-      return Promise.resolve({
-        ok: false,
-        error: {
-          code: 'RUNTIME_UNAVAILABLE',
-          message: 'Secure credential storage is unavailable.',
-        },
-      })
-    }
-    return this.reverseChannels.saveRelayApiKey(input, {
-      source: target,
-      isCurrent: () => this.transport.isActiveChild(target),
-      write: (encrypted) => this.writeRelayCredential(encrypted),
-    })
-  }
-  removeRelayApiKey(input: RelayCredentialRemove): Promise<RpcResult<RelayCredentialReceipt>> {
-    return this.writeRelayCredential({
-      operation: 'remove',
-      nonce: input.nonce,
-      expectedRevision: input.expectedRevision,
-      deadlineAt: Math.min(input.deadlineAt, Date.now() + RELAY_CREDENTIAL_TIMEOUT_MS),
-    })
-  }
-  revealRelayApiKey(input: RelayCredentialReveal): Promise<RpcResult<RelayCredentialRevealed>> {
-    const target = this.transport.getActiveChild()
-    if (!target) {
-      return Promise.resolve({
-        ok: false,
-        error: {
-          code: 'RUNTIME_UNAVAILABLE',
-          message: 'Secure credential storage is unavailable.',
-        },
-      })
-    }
-    return this.reverseChannels.revealRelayApiKey(input, {
-      source: target,
-      isCurrent: () => this.transport.isActiveChild(target),
-      read: (request) => this.readRelayCredential(request),
-    })
-  }
-  readRelayCredentialReceipt(nonce: string): Promise<RpcResult<RelayCredentialReceipt | null>> {
-    return this.transport.callResult(
-      { type: 'relay.credential.receipt.read.request', input: { nonce } },
-      'relay.credential.receipt.read.response',
-      WORKSPACE_OPERATION_TIMEOUT_MS,
-      'Unexpected credential response.',
-    )
-  }
-  answerRelayDecision(input: RelayDecisionAnswer): Promise<RpcResult<RelayDecisionReceipt>> {
-    return this.transport.callResult(
-      { type: 'relay.decision.answer.request', input },
-      'relay.decision.receipt.response',
-      CONVERSATION_SEND_TIMEOUT_MS,
-      'Unexpected Relay receipt response.',
-    )
-  }
-  getRelayDecisionReceipt(
-    input: RelayDecisionReceiptRead,
-  ): Promise<RpcResult<RelayDecisionReceipt>> {
-    return this.transport.callResult(
-      { type: 'relay.decision.receipt.request', input },
-      'relay.decision.receipt.response',
-      WORKSPACE_OPERATION_TIMEOUT_MS,
-      'Unexpected Relay receipt response.',
     )
   }
 
@@ -1201,20 +1062,24 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
       'Unexpected Skill document cancellation.',
     )
   }
-  continuePreparedConversationInput(
-    input: PreparedInputContinue,
-  ): Promise<RpcResult<ConversationPatch>> {
-    return this.transport.callResult(
-      { type: 'conversation.prepared-input.continue.request', input },
-      'conversation.prepared-input.continue.response',
-      CONVERSATION_SEND_TIMEOUT_MS,
-      'Unexpected saved input response.',
-    )
-  }
   actOnCollaboration(input: CollaborationActionInput): Promise<RpcResult<ConversationPatch>> {
     return this.transport.callPatch(
       { type: 'collaboration.action.request', input },
       COLLABORATION_ACTION_TIMEOUT_MS[input.action],
+    )
+  }
+  respondRoleDelegation(input: RoleDelegationRespondInput): Promise<RpcResult<ConversationPatch>> {
+    return this.transport.callPatch(
+      { type: 'delegation.respond.request', input },
+      CONVERSATION_SEND_TIMEOUT_MS,
+    )
+  }
+  revokeDelegationPolicy(
+    input: RevokeDelegationPolicyInput,
+  ): Promise<RpcResult<ConversationPatch>> {
+    return this.transport.callPatch(
+      { type: 'delegation.policy.revoke.request', input },
+      WORKSPACE_OPERATION_TIMEOUT_MS,
     )
   }
   getConversation(input: ConversationGetInput): Promise<RpcResult<ConversationPage>> {
@@ -1330,18 +1195,6 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
   stopConversation(input: ConversationStopInput): Promise<RpcResult<ConversationPatch>> {
     return this.transport.callPatch(
       { type: 'conversation.stop.request', input },
-      WORKSPACE_OPERATION_TIMEOUT_MS,
-    )
-  }
-  acceptPeerProposal(input: PeerProposalAcceptInput): Promise<RpcResult<ConversationPatch>> {
-    return this.transport.callPatch(
-      { type: 'peer-proposal.accept.request', input },
-      CONVERSATION_PREPARATION_IPC_TIMEOUT_MS,
-    )
-  }
-  dismissPeerProposal(input: PeerProposalDismissInput): Promise<RpcResult<ConversationPatch>> {
-    return this.transport.callPatch(
-      { type: 'peer-proposal.dismiss.request', input },
       WORKSPACE_OPERATION_TIMEOUT_MS,
     )
   }
@@ -1733,51 +1586,6 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
       WORKSPACE_OPERATION_TIMEOUT_MS,
     )
     return this.organizationRecovery.verifySessionGroupMutation(request, result)
-  }
-
-  private async readRelayCredential(
-    input: RelayCredentialReveal,
-  ): Promise<RpcResult<RelayCredentialStored>> {
-    const deadlineAt = Math.min(input.deadlineAt, Date.now() + RELAY_CREDENTIAL_TIMEOUT_MS)
-    if (deadlineAt <= Date.now()) {
-      return {
-        ok: false,
-        error: {
-          code: 'RUNTIME_UNAVAILABLE',
-          message: 'Secure credential storage is unavailable.',
-        },
-      }
-    }
-    return this.transport.callResult(
-      {
-        type: 'relay.credential.read.request',
-        input: { expectedRevision: input.expectedRevision, deadlineAt },
-      },
-      'relay.credential.read.response',
-      Math.min(RELAY_CREDENTIAL_TIMEOUT_MS, deadlineAt - Date.now()),
-      'Unexpected credential response.',
-    )
-  }
-
-  private async writeRelayCredential(
-    input: RelayCredentialWrite,
-  ): Promise<RpcResult<RelayCredentialReceipt>> {
-    if (input.deadlineAt <= Date.now()) {
-      return {
-        ok: false,
-        error: {
-          code: 'RUNTIME_UNAVAILABLE',
-          message: 'Secure credential storage is unavailable.',
-        },
-      }
-    }
-    return this.transport.callUncertain(
-      { type: 'relay.credential.write.request', input },
-      'relay.credential.write.response',
-      Math.min(RELAY_CREDENTIAL_TIMEOUT_MS, input.deadlineAt - Date.now()),
-      'Unexpected credential response.',
-      'Couldn’t confirm the API key change. Check its current status.',
-    )
   }
 
   private static toRuntimePreparationResult(

@@ -9,7 +9,7 @@ import {
   RunLifecycleKernel,
   validateSourceGrant,
 } from '@pact/agent-runtime'
-import { collaborationAskMode, collaborationPlanMode } from '@pact/contracts'
+import { collaborationAskMode, collaborationPlanMode, LEAD_ROLE_ID } from '@pact/contracts'
 
 import type {
   AgyIngress,
@@ -131,14 +131,17 @@ export class AgyTurnSession {
       )
     }
 
+    const isLeadRoot =
+      (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID && (input.subagentDepth ?? 0) === 0
     const workflow = input.promptEnvelope.collaboration
     const authorization = input.promptEnvelope.collaborationAuthorization ?? workflow?.authorization
     const readOnlyStage = collaborationReadOnly(workflow, authorization)
-    const planModeStage = collaborationPlanMode(workflow, authorization)
+    const effectiveReadOnly = input.turnWriteAccess === 'read_only' || readOnlyStage
+    const planModeStage = isLeadRoot && collaborationPlanMode(workflow, authorization)
     const askOnlyStage = Boolean(workflow && collaborationAskMode(workflow, authorization))
     const effectivePermissionMode: SessionPermissionMode = input.permissionMode ?? 'native'
     const permissionScope =
-      !readOnlyStage && effectivePermissionMode === 'full' ? 'full' : 'standard'
+      !effectiveReadOnly && effectivePermissionMode === 'full' ? 'full' : 'standard'
 
     const tools = new Map<string, AgyToolState>()
     const collaboration = new AgyTurnCollaborationTracker({
@@ -263,6 +266,9 @@ export class AgyTurnSession {
 
     const mcpServer = new AgyRunMcpServer({
       runId: input.runId,
+      ...(input.isSideChat ? { isSideChat: true } : {}),
+      roleId: input.roleId,
+      subagentDepth: input.subagentDepth,
       getNativeSessionId: () => resolvedSessionId,
       getExecutorId: () => activeExecutorId,
       getExecutionId: () => activeRun?.providerExecutionId,
@@ -297,12 +303,12 @@ export class AgyTurnSession {
       workflow,
       authorization,
       requestSessionTitle: input.promptEnvelope.requestSessionTitle === true,
-      peerAssistanceAllowed: !workflow && input.peerAssistanceAllowed !== false,
-      peerTargetAgentId: this.runtime.options.peerTargetAgentId,
       sourceGrant: input.promptEnvelope.sourceGrant,
       sourceReader: input.host?.workflow?.sourceReader,
       isPlanRetentionCurrent: () => collaboration.isPlanRetentionCurrent(),
       recordOpenPlanFinalIntent: input.host?.workflow?.recordOpenPlanFinalIntent,
+      validateDelegation: input.host?.workflow?.validateDelegation,
+      enqueueDelegation: input.host?.workflow?.enqueueDelegation,
       reserveCorrelationBytes: (nextBytes) => {
         if (!mcpCorrelationMemoryReservation) return true
         try {
@@ -343,11 +349,13 @@ export class AgyTurnSession {
       onBrainPlanWriteApproved: (toolCallId) => {
         collaboration.onBrainPlanWriteApproved(toolCallId)
       },
-      readOnlyStage,
+      readOnlyStage: effectiveReadOnly,
       planModeStage,
       askOnlyStage,
       readOnlyNonInteractive:
-        readOnlyStage && !planModeStage && (authorization?.stage ?? workflow?.stage) !== 'reply',
+        effectiveReadOnly &&
+        !planModeStage &&
+        (authorization?.stage ?? workflow?.stage) !== 'reply',
       permissionMode: effectivePermissionMode,
       signal,
       getActiveRun: () => activeRun,
@@ -738,16 +746,17 @@ export class AgyTurnSession {
       const { systemAppend, systemPromptMeta } = buildAgyTurnSystemAppend({
         workflow,
         authorization,
-        readOnlyStage,
+        readOnlyStage: effectiveReadOnly,
         planModeStage,
         mcpServer,
+        roleInstructions: input.roleInstructions,
       })
 
       lease = await this.runtime.pool.acquire({
         cwd: input.cwd,
         permissionScope,
         permissionMode: effectivePermissionMode,
-        readOnly: readOnlyStage,
+        readOnly: effectiveReadOnly,
         sessionId: input.sessionId,
         signal: runSignal,
       })
@@ -994,7 +1003,7 @@ export class AgyTurnSession {
         onServerRequest: (req) => {
           handleOrderedServerRequest(req)
         },
-        readOnlyStage,
+        readOnlyStage: effectiveReadOnly,
         permissionMode: effectivePermissionMode,
         signal: runSignal,
       })
@@ -2111,6 +2120,7 @@ export class AgyTurnSession {
         await input.host?.lifecycle?.waitForRootOutput?.()
         drainBufferedPostCutoff?.()
         await observer.awaitTail()
+        await collaboration.flushPendingDelegationCommits()
 
         const incompleteVisiblePrefix = unresolvedPreBindOutput || foregroundDeltaDropped
         const finalSnapshot = answer.finalize()

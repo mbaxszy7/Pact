@@ -16,8 +16,6 @@ import type {
   ConversationStopInput,
   CreateSideChatInput,
   CreateSideChatReceipt,
-  DecisionEvaluationOutcome,
-  DecisionInput,
   DiscardEmptySideChatInput,
   DiscardEmptySideChatResult,
   ListSideChatsInput,
@@ -33,17 +31,10 @@ import type {
   NativePresenceVersion,
   NativeQuitOperationInput,
   NativeQuitPreparation,
-  PeerProposalAcceptInput,
-  PeerProposalDismissInput,
   ReadSideChatReceiptInput,
-  RelayDecisionAnswer,
-  RelayDecisionReceipt,
-  RelayDecisionReceiptRead,
+  RevokeDelegationPolicyInput,
+  RoleDelegationRespondInput,
   RpcResult,
-  SchedulingHandoff,
-  SchedulingSettings,
-  SchedulingState,
-  SchedulingStateInput,
   SessionCheckpointRestoreAndForkInput,
   SessionCheckpointRestoreAndForkResult,
   SessionCheckpointRestoreInput,
@@ -96,7 +87,6 @@ import type { SessionWorktreeManager } from '../session-worktree/session-worktre
 import type { WorkspaceChanges } from '../workspace-changes/workspace-changes'
 import type { ConversationImages } from './conversation-images'
 import type { ConversationTerminalCoordinator } from './conversation-types'
-import type { DecisionInputLoader } from './decision-runtime'
 
 import { ConversationAdmissionGate } from './conversation-admission-gate'
 import { ConversationRuntimeCore } from './conversation-runtime-core'
@@ -105,8 +95,8 @@ import { CollaborationAndHandoffCoordinator } from './coordinators/collaboration
 import { ForkCoordinator } from './coordinators/fork-coordinator'
 import { InteractionAndTitleCoordinator } from './coordinators/interaction-and-title-coordinator'
 import { NativeRecoveryCoordinator } from './coordinators/native-recovery-coordinator'
+import { RoleDelegationCoordinator } from './coordinators/role-delegation-coordinator'
 import { RunExecutor } from './coordinators/run-executor'
-import { SchedulingDecisionCoordinator } from './coordinators/scheduling-decision-coordinator'
 import { SendAndSteerCoordinator } from './coordinators/send-and-steer-coordinator'
 import { SideChatCoordinator } from './coordinators/side-chat-coordinator'
 import { SkillsCoordinator } from './coordinators/skills-coordinator'
@@ -122,7 +112,6 @@ export type { ConversationTerminalCoordinator } from './conversation-types'
 export class Conversation {
   private readonly core: ConversationRuntimeCore
   private readonly gate: ConversationAdmissionGate
-  private readonly scheduling: SchedulingDecisionCoordinator
   private readonly archiveAndQuit: ArchiveAndQuitCoordinator
   private readonly fork: ForkCoordinator
   private readonly interactions: InteractionAndTitleCoordinator
@@ -131,6 +120,7 @@ export class Conversation {
   private readonly sendAndSteer: SendAndSteerCoordinator
   private readonly executor: RunExecutor
   private readonly collaboration: CollaborationAndHandoffCoordinator
+  private readonly delegations: RoleDelegationCoordinator
   private readonly sideChats: SideChatCoordinator
 
   constructor(
@@ -142,10 +132,6 @@ export class Conversation {
     workspaceChanges?: WorkspaceChanges,
     images?: ConversationImages,
     ipcTraffic?: LogicalIpcWorkerTraffic,
-    loadDecisionCredential?: (context: {
-      signal: AbortSignal
-      deadlineAt: number
-    }) => Promise<string | null> | string | null,
     terminalCoordinator?: ConversationTerminalCoordinator,
     resolveSessionWorkspaceRoot?: SessionWorkspaceRootResolver,
     sessionWorktrees?: SessionWorktreeManager,
@@ -159,13 +145,11 @@ export class Conversation {
       workspaceChanges,
       images,
       ipcTraffic,
-      loadDecisionCredential,
       terminalCoordinator,
       resolveSessionWorkspaceRoot,
       sessionWorktrees,
     )
     this.gate = new ConversationAdmissionGate(this.core)
-    this.scheduling = new SchedulingDecisionCoordinator(this.core)
     this.archiveAndQuit = new ArchiveAndQuitCoordinator(this.core)
     this.fork = new ForkCoordinator(this.core)
     this.interactions = new InteractionAndTitleCoordinator(this.core)
@@ -174,11 +158,11 @@ export class Conversation {
     this.sendAndSteer = new SendAndSteerCoordinator(this.core)
     this.executor = new RunExecutor(this.core)
     this.collaboration = new CollaborationAndHandoffCoordinator(this.core)
+    this.delegations = new RoleDelegationCoordinator(this.core)
     this.sideChats = new SideChatCoordinator(this.core)
 
     this.core.bindCoordinators({
       gate: this.gate,
-      scheduling: this.scheduling,
       archiveAndQuit: this.archiveAndQuit,
       fork: this.fork,
       interactions: this.interactions,
@@ -187,6 +171,7 @@ export class Conversation {
       sendAndSteer: this.sendAndSteer,
       executor: this.executor,
       collaboration: this.collaboration,
+      delegations: this.delegations,
       sideChats: this.sideChats,
       stopSession: (sessionId) => this.stop({ sessionId }),
     })
@@ -196,9 +181,7 @@ export class Conversation {
     conversations.recoverInterruptedRuns()
     conversations.recoverCollaborationTasks()
     conversations.recoverForkIntents()
-    conversations.beginSchedulingRecoveryEpoch(this.core.utilityEpoch)
     this.collaboration.schedulePendingRoutedContinuations()
-    void this.scheduling.recoverDecisionReservation()
   }
 
   reconcileSessionSettingsChanged(sessionId: string): Promise<void> {
@@ -209,50 +192,6 @@ export class Conversation {
     cwd: string,
   ): Promise<{ readonly evictedAdapters: number; readonly drained: boolean }> {
     return this.core.evictIdleAdaptersForCwd(cwd)
-  }
-
-  subscribeSchedulingChanges(listener: () => void): () => void {
-    return this.scheduling.subscribeSchedulingChanges(listener)
-  }
-
-  getSchedulingSettings(): RpcResult<SchedulingSettings> {
-    return this.scheduling.getSchedulingSettings()
-  }
-
-  getSchedulingState(raw: SchedulingStateInput): RpcResult<SchedulingState> {
-    return this.scheduling.getSchedulingState(raw)
-  }
-
-  evaluateDecision(
-    request:
-      | DecisionInput
-      | {
-          handoff: SchedulingHandoff
-          load: DecisionInputLoader
-          retainHandoff?: boolean
-        }
-      | { sessionId: string; prepare: DecisionInputLoader },
-    signal: AbortSignal,
-  ): Promise<DecisionEvaluationOutcome> {
-    return this.scheduling.evaluateDecision(request, signal)
-  }
-
-  saveSchedulingSettings(
-    input: import('@pact/contracts').SchedulingSettingsSave,
-  ): Promise<RpcResult<SchedulingSettings>> {
-    return this.scheduling.saveSchedulingSettings(input)
-  }
-
-  writeRelayCredential(
-    input: import('@pact/contracts').RelayCredentialWrite,
-  ): Promise<RpcResult<import('@pact/contracts').RelayCredentialReceipt>> {
-    return this.scheduling.writeRelayCredential(input)
-  }
-
-  readSchedulingActivity(
-    input: import('@pact/contracts').SchedulingActivityRead,
-  ): RpcResult<import('@pact/contracts').SchedulingActivityPage> {
-    return this.scheduling.readSchedulingActivity(input)
   }
 
   sessionTitleChanged(sessionId: string): void {
@@ -367,20 +306,6 @@ export class Conversation {
 
   load(input: ConversationGetInput): Promise<RpcResult<ConversationPage>> {
     return this.core.load(input)
-  }
-
-  getRelayDecisionReceipt(raw: RelayDecisionReceiptRead): RpcResult<RelayDecisionReceipt> {
-    return this.scheduling.getRelayDecisionReceipt(raw)
-  }
-
-  answerRelayDecision(raw: RelayDecisionAnswer): Promise<RpcResult<RelayDecisionReceipt>> {
-    return this.scheduling.answerRelayDecision(raw)
-  }
-
-  continuePreparedInput(
-    raw: import('@pact/contracts').PreparedInputContinue,
-  ): Promise<RpcResult<ConversationPatch>> {
-    return this.scheduling.continuePreparedInput(raw)
   }
 
   writeImage(input: ImageWriteInput, owner: string): Promise<RpcResult<ImageWriteState>> {
@@ -503,12 +428,12 @@ export class Conversation {
     return this.collaboration.actOnCollaboration(input)
   }
 
-  acceptPeerProposal(input: PeerProposalAcceptInput): Promise<RpcResult<ConversationPatch>> {
-    return this.collaboration.acceptPeerProposal(input)
+  respondRoleDelegation(input: RoleDelegationRespondInput): Promise<RpcResult<ConversationPatch>> {
+    return this.delegations.respond(input)
   }
 
-  dismissPeerProposal(input: PeerProposalDismissInput): RpcResult<ConversationPatch> {
-    return this.collaboration.dismissPeerProposal(input)
+  revokeDelegationPolicy(input: RevokeDelegationPolicyInput): RpcResult<ConversationPatch> {
+    return this.delegations.revokePolicy(input)
   }
 
   cancelSkillCatalog(sessionId: string): void {

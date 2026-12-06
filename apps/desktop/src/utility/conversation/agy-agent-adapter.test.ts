@@ -27,13 +27,13 @@ import {
   collaborationSourceAnyReadSchema,
   collaborationSourceReadResultSchema,
   normalizedAgentEventSchema,
-  peerRequestToolInputSchema,
   sessionTitleInputSchema,
   type CollaborationSourceReadResult,
   type CollaborationTask,
   type CollaborationTurnAuthorization,
   type NativeBackgroundReport,
   type NormalizedAgentEvent,
+  defaultBuiltInAdvisorRole,
 } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 
@@ -42,7 +42,6 @@ import { AGY_SESSION_LIFECYCLE_RPC_TIMEOUT_MS, AgyAcpConnectionPool } from './ag
 import {
   AgyAgentAdapter,
   agyElicitationRequest,
-  buildAgyPactMcpServerName,
   type AgyNativeStorageClient,
 } from './agy-agent-adapter.js'
 import {
@@ -3733,16 +3732,8 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
       db.sessionRepository.create(
         { id: sessionId, projectId, title: 'Agy Repo Seam', createdAt },
         {
-          primaryAgentId: 'agy',
-          secondaryAgentId: 'codex',
-          agents: {
-            codex: { model: null, effort: null },
-            claude: { model: null, effort: null },
-            agy: { model: 'gemini-4-carbon', effort: 'high' },
-          },
-          maxDiscussionRounds: 6,
-          maxReviewCycles: 3,
-          maxRepairAttempts: 3,
+          lead: { agentId: 'agy', model: 'gemini-4-carbon', effort: 'high' },
+          roles: [defaultBuiltInAdvisorRole('codex')],
         },
       )
       const repo = db.conversationRepository
@@ -5503,11 +5494,11 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
         ?.mcpServers
       expect(servers).toHaveLength(1)
       const mcpName = servers![0]!.name
-      expect(mcpName).toMatch(/^pact_peer_[a-f0-9]{16}$/u)
+      expect(mcpName).toMatch(/^pact_lead_[a-f0-9]{10}$/u)
       for (const toolName of [
         'read_collaboration_source',
         'publish_session_title',
-        'request_peer_assistance',
+        'delegate_role',
         'submit_review',
         'submit_input_result',
         'retain_current_plan',
@@ -7305,23 +7296,6 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
             'completed',
           )
 
-          await runSingleShot(
-            'peer-fail',
-            3,
-            3,
-            'request_peer_assistance',
-            { target: 'codex', kind: 'review' },
-            'failed',
-          )
-          await runSingleShot(
-            'peer-retry',
-            4,
-            4,
-            'request_peer_assistance',
-            { target: 'codex', kind: 'challenge', reason: 'Retry challenge' },
-            'completed',
-          )
-
           harness.sendToClient({
             jsonrpc: '2.0',
             id: frame.id,
@@ -7338,7 +7312,6 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
               sessionId: pactSessionId,
               nativeSessionId,
               permissionMode: 'auto',
-              peerAssistanceAllowed: true,
               promptEnvelope: {
                 version: 'pact-agent-prompt-v1',
                 sessionId: pactSessionId,
@@ -7354,9 +7327,6 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
         const titleEvents = events.filter((e) => e.type === 'session.title.updated')
         expect(titleEvents).toHaveLength(1)
         expect((titleEvents[0] as { title: string }).title).toBe('Confirmed retry title')
-        const peerEvents = events.filter((e) => e.type === 'peer.assistance.requested')
-        expect(peerEvents).toHaveLength(1)
-        expect((peerEvents[0] as { kind: string }).kind).toBe('challenge')
       } finally {
         await adapter.dispose()
       }
@@ -9480,14 +9450,14 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
       }
     }
 
-    // Subcase B: Early HTTP request_peer_assistance -> late ACP in_progress migrates -> failed releases single-shot quota so retry succeeds!
+    // Subcase B: Early HTTP publish_session_title -> late ACP in_progress migrates -> failed releases single-shot quota so retry succeeds!
     {
       const { cwd, appDataDir } = await createEnv()
       const nativeSessionId = randomUUID()
       const pactSessionId = randomUUID()
       let mcpUrl = ''
       let mcpName = ''
-      let firstPeerErr: unknown
+      let firstTitleErr: unknown
       let retryErr: unknown
       const harness = createAcpHarness()
 
@@ -9538,7 +9508,7 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
           })
           await new Promise((r) => setTimeout(r, 10))
 
-          const firstPeer = (await fetch(mcpUrl, {
+          const firstTitle = (await fetch(mcpUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -9546,8 +9516,8 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
               id: 1,
               method: 'tools/call',
               params: {
-                name: 'request_peer_assistance',
-                arguments: { target: 'codex', kind: 'review' },
+                name: 'publish_session_title',
+                arguments: { title: 'Initial Failed Title' },
                 _meta: {
                   'antigravity.google/root_conversation_id': nativeSessionId,
                   'antigravity.google/conversation_id': nativeSessionId,
@@ -9556,9 +9526,9 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
               },
             }),
           }).then((r) => r.json())) as { result: Record<string, unknown> }
-          firstPeerErr = firstPeer.result.isError
+          firstTitleErr = firstTitle.result.isError
 
-          // Late in_progress migrates token:traj-norm-b:1 -> call:tc-peer-fail, then fails!
+          // Late in_progress migrates token:traj-norm-b:1 -> call:tc-title-fail, then fails!
           harness.sendToClient({
             jsonrpc: '2.0',
             method: 'session/update',
@@ -9566,10 +9536,10 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
               sessionId: nativeSessionId,
               update: {
                 sessionUpdate: 'tool_call',
-                toolCallId: 'tc-peer-fail',
-                name: `mcp_${mcpName}_request_peer_assistance`,
+                toolCallId: 'tc-title-fail',
+                name: `mcp_${mcpName}_publish_session_title`,
                 status: 'in_progress',
-                args: { target: 'codex', kind: 'review' },
+                args: { title: 'Initial Failed Title' },
               },
             },
           })
@@ -9581,15 +9551,15 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
               sessionId: nativeSessionId,
               update: {
                 sessionUpdate: 'tool_call_update',
-                toolCallId: 'tc-peer-fail',
-                name: `mcp_${mcpName}_request_peer_assistance`,
+                toolCallId: 'tc-title-fail',
+                name: `mcp_${mcpName}_publish_session_title`,
                 status: 'failed',
               },
             },
           })
           await new Promise((r) => setTimeout(r, 5))
 
-          // Retry peer assistance MUST succeed because failed migrated call released single-shot quota!
+          // Retry title publication MUST succeed because failed migrated call released single-shot quota!
           harness.sendToClient({
             jsonrpc: '2.0',
             method: 'session/update',
@@ -9597,15 +9567,15 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
               sessionId: nativeSessionId,
               update: {
                 sessionUpdate: 'tool_call',
-                toolCallId: 'tc-peer-retry',
-                name: `mcp_${mcpName}_request_peer_assistance`,
+                toolCallId: 'tc-title-retry',
+                name: `mcp_${mcpName}_publish_session_title`,
                 status: 'in_progress',
-                args: { target: 'codex', kind: 'challenge', reason: 'Retry after migrated fail' },
+                args: { title: 'Retry After Migrated Fail' },
               },
             },
           })
           await new Promise((r) => setTimeout(r, 5))
-          const retryPeer = (await fetch(mcpUrl, {
+          const retryTitle = (await fetch(mcpUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -9613,12 +9583,8 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
               id: 2,
               method: 'tools/call',
               params: {
-                name: 'request_peer_assistance',
-                arguments: {
-                  target: 'codex',
-                  kind: 'challenge',
-                  reason: 'Retry after migrated fail',
-                },
+                name: 'publish_session_title',
+                arguments: { title: 'Retry After Migrated Fail' },
                 _meta: {
                   'antigravity.google/root_conversation_id': nativeSessionId,
                   'antigravity.google/conversation_id': nativeSessionId,
@@ -9627,7 +9593,7 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
               },
             }),
           }).then((r) => r.json())) as { result: Record<string, unknown> }
-          retryErr = retryPeer.result.isError
+          retryErr = retryTitle.result.isError
           harness.sendToClient({
             jsonrpc: '2.0',
             method: 'session/update',
@@ -9635,8 +9601,8 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
               sessionId: nativeSessionId,
               update: {
                 sessionUpdate: 'tool_call_update',
-                toolCallId: 'tc-peer-retry',
-                name: `mcp_${mcpName}_request_peer_assistance`,
+                toolCallId: 'tc-title-retry',
+                name: `mcp_${mcpName}_publish_session_title`,
                 status: 'completed',
               },
             },
@@ -9657,10 +9623,10 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
             makeBaseRunInput(cwd, {
               sessionId: pactSessionId,
               permissionMode: 'auto',
-              peerAssistanceAllowed: true,
               promptEnvelope: {
                 version: 'pact-agent-prompt-v1',
                 sessionId: pactSessionId,
+                requestSessionTitle: true,
                 message: { id: randomUUID(), content: 'Early HTTP failed migration retry test.' },
                 comments: [],
               },
@@ -9668,11 +9634,11 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
             new AbortController().signal,
           ),
         )
-        expect(firstPeerErr).toBeUndefined()
+        expect(firstTitleErr).toBeUndefined()
         expect(retryErr).toBeUndefined()
-        const peerEvents = events.filter((e) => e.type === 'peer.assistance.requested')
-        expect(peerEvents).toHaveLength(1)
-        expect((peerEvents[0] as { kind: string }).kind).toBe('challenge')
+        const titleEvents = events.filter((e) => e.type === 'session.title.updated')
+        expect(titleEvents).toHaveLength(1)
+        expect((titleEvents[0] as { title: string }).title).toBe('Retry After Migrated Fail')
       } finally {
         await adapter.dispose()
       }
@@ -11613,14 +11579,9 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
         await new Promise((r) => setTimeout(r, 10))
 
         // 3. S1-#13: After the unrelated unkeyed `tc-title-unkeyed` completed, a SECOND provisional tool
-        //    (`request_peer_assistance` with NO pre-terminal update) MUST NOT be blocked by the completed call!
+        //    (`submit_review` with NO pre-terminal update) MUST NOT be blocked by the completed call!
         secondProvisionalPeerErr = (
-          await callHttp(
-            3,
-            'request_peer_assistance',
-            { target: 'codex', kind: 'fact_check', reason: 'Second provisional tool.' },
-            `${acpTrajId}:3`,
-          )
+          await callHttp(3, 'submit_review', { verdict: 'accepted' }, `${acpTrajId}:3`)
         ).result.isError
         harness.sendToClient({
           jsonrpc: '2.0',
@@ -11629,8 +11590,8 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
             sessionId: nativeSessionId,
             update: {
               sessionUpdate: 'tool_call_update',
-              toolCallId: 'tc-peer-prov',
-              name: `mcp_${mcpName}_request_peer_assistance`,
+              toolCallId: 'tc-review-prov',
+              name: `mcp_${mcpName}_submit_review`,
               status: 'completed',
               progressToken: `${acpTrajId}:3`,
             },
@@ -11645,17 +11606,25 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
       }
     })
 
+    const runIdCheck3 = randomUUID()
+    const { task: taskCheck3, authorization: authCheck3 } = makeCollaborationTask(
+      pactSessionId,
+      runIdCheck3,
+      'plan_review',
+    )
     const adapter = new AgyAgentAdapter({ appDataDir, processFactory: () => harness.child })
     try {
       const events = await collectEvents(
         adapter.run(
           makeBaseRunInput(cwd, {
             sessionId: pactSessionId,
-            peerAssistanceAllowed: true,
+            runId: runIdCheck3,
             promptEnvelope: {
               version: 'pact-agent-prompt-v1',
               sessionId: pactSessionId,
               requestSessionTitle: true,
+              collaboration: taskCheck3,
+              collaborationAuthorization: authCheck3,
               message: { id: randomUUID(), content: 'Check #3 invariants.' },
               comments: [],
             },
@@ -11679,7 +11648,7 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
       expect(events.filter((e) => e.type === 'session.title.updated')).toEqual([
         { agentId: 'agy', type: 'session.title.updated', title: 'Reused After Cancel' },
       ])
-      expect(events.filter((e) => e.type === 'peer.assistance.requested')).toHaveLength(1)
+      expect(events.filter((e) => e.type === 'collaboration.review')).toHaveLength(1)
     } finally {
       await adapter.dispose()
     }
@@ -11960,25 +11929,18 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
     db.sessionRepository.create(
       { id: pactSessionId, projectId, title: 'Bounded Plan ID & Memory', createdAt },
       {
-        primaryAgentId: 'agy',
-        secondaryAgentId: 'codex',
-        agents: {
-          codex: { model: null, effort: null },
-          claude: { model: null, effort: null },
-          agy: { model: 'gemini-4-carbon', effort: 'high' },
-        },
-        maxDiscussionRounds: 6,
-        maxReviewCycles: 3,
-        maxRepairAttempts: 3,
+        lead: { agentId: 'agy', model: 'gemini-4-carbon', effort: 'high' },
+        roles: [defaultBuiltInAdvisorRole('codex')],
       },
     )
     const repo = db.conversationRepository
     const { task: initialTask } = makeCollaborationTask(
       pactSessionId,
       randomUUID(),
-      'implement',
-      'build',
+      'collaborate',
+      'plan',
     )
+    initialTask.openMode = true
     const started = repo.beginRun({
       sessionId: pactSessionId,
       clientMessageId: initialTask.taskMessageId,
@@ -13280,10 +13242,6 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
       expect(sessionTitleInputSchema.safeParse({ title: 'Aligned Contract Title' }).success).toBe(
         true,
       )
-      expect(
-        peerRequestToolInputSchema.safeParse({ target: 'codex', kind: 'review', reason: 'Check' })
-          .success,
-      ).toBe(true)
       expect(collaborationPlanRetentionInputSchema.safeParse({}).success).toBe(true)
       expect(
         collaborationPublishPlanInputSchema.safeParse({
@@ -14318,13 +14276,13 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
         ).result.isError
 
         // 5. S1-#10b: Provisional migration conflict on permission request propagates denial instead of allow_once!
-        const provPeer = await callHttp(
+        const provReview = await callHttp(
           4,
-          'request_peer_assistance',
-          { target: 'codex', kind: 'review' },
+          'submit_review',
+          { verdict: 'accepted' },
           `${trueTrajectoryId}:4`,
         )
-        provPeerErr = provPeer.result.isError
+        provPeerErr = provReview.result.isError
         harness.sendToClient({
           jsonrpc: '2.0',
           id: 'perm-mig-conflict',
@@ -14395,6 +14353,11 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
       }
     })
 
+    const { task: r3Task, authorization: r3Auth } = makeCollaborationTask(
+      pactSessionId,
+      runId,
+      'plan_review',
+    )
     const adapter = new AgyAgentAdapter({
       appDataDir,
       processFactory: () => harness.child,
@@ -14415,6 +14378,8 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
               comments: [],
               requestSessionTitle: true,
               sourceGrant: { runId, grant: grantId },
+              collaboration: r3Task,
+              collaborationAuthorization: r3Auth,
             },
             host: {
               workflow: {
@@ -15383,92 +15348,11 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
       }
     }
 
-    // Subcase C (S1-#20): Advertised `request_peer_assistance` (ordinary chat without fixed target) uses
-    // `"claude"|"codex"` union (NEVER `"claude|codex"`), and advertised `submit_input_result` (reply stage)
-    // omits unsupported `plan_revision_required` and aligns 100% with runtime schemas!
+    // Subcase C (S1-#20): Advertised `submit_input_result` (reply stage) omits unsupported
+    // `plan_revision_required` and aligns 100% with runtime schemas!
     {
       const { cwd, appDataDir } = await createEnv()
-      let peerInstructions = ''
-      let peerSchemaTargets: unknown
-      const hPeer = createAcpHarness()
-      hPeer.onClientFrame(async (frame) => {
-        if (frame.method === 'initialize') {
-          hPeer.sendToClient({ jsonrpc: '2.0', id: frame.id, result: { protocolVersion: 1 } })
-        } else if (frame.method === 'session/new') {
-          const servers = (frame.params as { mcpServers?: Array<{ url: string }> }).mcpServers
-          const url = servers?.[0]?.url ?? ''
-          const initRes = (await (
-            await fetch(url, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
-            })
-          ).json()) as { result: { instructions: string } }
-          peerInstructions = initRes.result.instructions
-          const listRes = (await (
-            await fetch(url, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
-            })
-          ).json()) as {
-            result: {
-              tools: Array<{
-                name: string
-                inputSchema: { properties?: { target?: { enum?: unknown } } }
-              }>
-            }
-          }
-          peerSchemaTargets = listRes.result.tools.find((t) => t.name === 'request_peer_assistance')
-            ?.inputSchema.properties?.target?.enum
-          hPeer.sendToClient({
-            jsonrpc: '2.0',
-            id: frame.id,
-            result: defaultSessionNewResult(randomUUID()),
-          })
-        } else if (
-          frame.method === 'session/set_mode' ||
-          frame.method === 'session/set_config_option'
-        ) {
-          hPeer.sendToClient({
-            jsonrpc: '2.0',
-            id: frame.id,
-            result: {
-              configOptions: [
-                { id: 'model', currentValue: 'gemini-4-carbon' },
-                { id: 'thought_level', currentValue: 'high' },
-              ],
-            },
-          })
-        } else if (frame.method === 'session/prompt') {
-          hPeer.sendToClient({ jsonrpc: '2.0', id: frame.id, result: { stopReason: 'end_turn' } })
-        }
-      })
-
-      const adapterPeer = new AgyAgentAdapter({
-        appDataDir,
-        processFactory: () => hPeer.child,
-        storageClient: { readTrajectoryIdentity: async () => ({ status: 'no_storage_root' }) },
-      })
-      try {
-        await collectEvents(adapterPeer.run(makeBaseRunInput(cwd), new AbortController().signal))
-        expect(peerInstructions).toContain('target: "claude"|"codex"')
-        expect(peerInstructions).not.toContain('target: "claude|codex"')
-        expect(peerSchemaTargets).toEqual(['claude', 'codex'])
-        expect(
-          peerRequestToolInputSchema.safeParse({ target: 'claude|codex', kind: 'review' }).success,
-        ).toBe(false)
-        expect(
-          peerRequestToolInputSchema.safeParse({ target: 'claude', kind: 'review' }).success,
-        ).toBe(true)
-        expect(
-          peerRequestToolInputSchema.safeParse({ target: 'codex', kind: 'review' }).success,
-        ).toBe(true)
-      } finally {
-        await adapterPeer.dispose()
-      }
-
-      // Now verify `submit_input_result` description in a `reply` stage where it IS advertised!
+      // Verify `submit_input_result` description in a `reply` stage where it IS advertised!
       let inputResultDescription = ''
       let inputResultSchemaObj: unknown
       const hReply = createAcpHarness()
@@ -20898,7 +20782,7 @@ describe('AgyAgentAdapter Wave-6 audit regressions', () => {
             new AbortController().signal,
           ),
         )
-        expect(mcpName).toBe(buildAgyPactMcpServerName(runId))
+        expect(mcpName).toMatch(/^pact_lead_[a-f0-9]{10}$/u)
         expect(voidPersistIsError).toBe(true)
       } finally {
         await adapter.dispose()
@@ -21973,18 +21857,22 @@ describe('AgyAgentAdapter Wave-6 audit regressions', () => {
     })
 
     try {
+      const baseInput = makeBaseRunInput(cwd, {
+        nativeSessionId,
+        host: {
+          effects: {
+            reportNativeEffects: (report) => {
+              effectStates.push(report.state)
+            },
+          },
+        },
+      })
       const runPromise = collectEvents(
         adapter.run(
-          makeBaseRunInput(cwd, {
-            nativeSessionId,
-            host: {
-              effects: {
-                reportNativeEffects: (report) => {
-                  effectStates.push(report.state)
-                },
-              },
-            },
-          }),
+          {
+            ...baseInput,
+            promptEnvelope: { ...baseInput.promptEnvelope, requestSessionTitle: true },
+          },
           new AbortController().signal,
         ),
       )
@@ -22095,24 +21983,28 @@ describe('AgyAgentAdapter Wave-6 audit regressions', () => {
     })
 
     try {
+      const baseCloseInput = makeBaseRunInput(cwd, {
+        nativeSessionId,
+        host: {
+          lifecycle: {
+            recordDispatch: (phase) => {
+              dispatchPhases.push(phase)
+            },
+          },
+          effects: {
+            reportNativeEffects: (report) => {
+              effectStates.push(report.state)
+            },
+          },
+        },
+      })
       await expect(
         collectEvents(
           adapter.run(
-            makeBaseRunInput(cwd, {
-              nativeSessionId,
-              host: {
-                lifecycle: {
-                  recordDispatch: (phase) => {
-                    dispatchPhases.push(phase)
-                  },
-                },
-                effects: {
-                  reportNativeEffects: (report) => {
-                    effectStates.push(report.state)
-                  },
-                },
-              },
-            }),
+            {
+              ...baseCloseInput,
+              promptEnvelope: { ...baseCloseInput.promptEnvelope, requestSessionTitle: true },
+            },
             new AbortController().signal,
           ),
         ),

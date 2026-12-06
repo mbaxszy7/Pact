@@ -1,5 +1,5 @@
 import type { AgentNativeCheckOperation, AgentNativeCheckContext } from '@pact/agent-runtime'
-import type { SchedulingCheckPhysicalOwner } from '@pact/contracts'
+import type { NativeCheckPhysicalOwner } from '@pact/contracts'
 
 import { AgentExecutionError } from './agent-execution-error'
 
@@ -36,7 +36,7 @@ export class NativeCheckOperation {
     return this.owner?.signal === signal ? this.owner.context : undefined
   }
 
-  recordPhysicalOwner(signal: AbortSignal, owner: SchedulingCheckPhysicalOwner): void {
+  recordPhysicalOwner(signal: AbortSignal, owner: NativeCheckPhysicalOwner): void {
     this.contextFor(signal)?.recordPhysicalOwner(owner)
   }
 

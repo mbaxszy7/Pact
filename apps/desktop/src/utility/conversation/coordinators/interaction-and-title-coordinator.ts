@@ -17,6 +17,7 @@ import type {
   NativeUserInputRequest,
   NativeUserInputResult,
   PendingNativeInteraction,
+  RolePersistence,
   RpcResult,
   RuntimeAgentId,
 } from '@pact/contracts'
@@ -24,6 +25,7 @@ import type {
 import {
   compileNativeFormValidator,
   CONVERSATION_MARKDOWN_BYTES,
+  LEAD_ROLE_ID,
   MESSAGE_ANCHOR_TEXT_BASIS,
   NATIVE_PERMISSION_REQUESTS,
   NATIVE_PERMISSION_TIMEOUT_MS,
@@ -209,6 +211,8 @@ export class InteractionAndTitleCoordinator {
     operationId: string
     sessionId: string
     agentId: RuntimeAgentId
+    roleId?: string | undefined
+    rolePersistence?: RolePersistence | undefined
     bindingGeneration: number
     executorId?: string | undefined
     visible: boolean
@@ -237,13 +241,21 @@ export class InteractionAndTitleCoordinator {
     const operation = this.core.conversations.nativeRebuildOperation(pending.operationId)
     if (operation) {
       const adapter = this.core.adapters.get(`${pending.sessionId}:${pending.agentId}`)?.adapter
-      const context = this.core.conversations.nativeContext(pending.sessionId, pending.agentId)
+      const rebuildRoleId =
+        pending.roleId ?? this.core.conversations.nativeRebuildOperationRoleId(pending.operationId)
+      const context = this.core.conversations.nativeContext(
+        pending.sessionId,
+        pending.agentId,
+        rebuildRoleId,
+      )
       const rebuild = this.core.nativeRebuilds.get(pending.sessionId)
       try {
         this.core.conversations.verifyRebuildReceipt(
           pending.operationId,
           pending.sessionId,
           pending.agentId,
+          undefined,
+          rebuildRoleId,
         )
       } catch {
         return false
@@ -258,17 +270,24 @@ export class InteractionAndTitleCoordinator {
       )
     }
     const run = this.core.conversations.findRun(pending.operationId)
-    const context = this.core.conversations.nativeContext(pending.sessionId, pending.agentId)
+    const effectiveRoleId = pending.roleId ?? run?.roleId
+    const isEphemeralCold = (pending.rolePersistence ?? run?.rolePersistence) === 'ephemeral_cold'
+    const context = isEphemeralCold
+      ? undefined
+      : this.core.conversations.nativeContext(pending.sessionId, pending.agentId, effectiveRoleId)
     return (
       run !== undefined &&
       !run.forkSourceRunId &&
       run.sessionId === pending.sessionId &&
       run.agentId === pending.agentId &&
+      (!pending.roleId || (run.roleId ?? LEAD_ROLE_ID) === pending.roleId) &&
       run.controlDisposition !== 'abandoned' &&
       (run.bindingGeneration ?? 1) === pending.bindingGeneration &&
-      (context?.bindingGeneration ?? run?.bindingGeneration ?? 1) === pending.bindingGeneration &&
+      (isEphemeralCold ||
+        (context?.bindingGeneration ?? run.bindingGeneration ?? 1) === pending.bindingGeneration) &&
       run.executorId === pending.executorId &&
-      (!context?.executorId ||
+      (isEphemeralCold ||
+        !context?.executorId ||
         context.lastRunId !== run.id ||
         context.executorId === pending.executorId)
     )
@@ -455,8 +474,9 @@ export class InteractionAndTitleCoordinator {
       return Promise.resolve({ action: 'cancel' })
     if (
       owner.valid() &&
+      owner.rolePersistence !== 'ephemeral_cold' &&
       input.nativeSessionId &&
-      !this.core.conversations.nativeContext(owner.sessionId, owner.agentId)
+      !this.core.conversations.nativeContext(owner.sessionId, owner.agentId, owner.roleId)
     ) {
       const execution = this.core.activeExecutions.get(owner.sessionId)
       if (execution?.run.id === owner.id)
@@ -529,12 +549,19 @@ export class InteractionAndTitleCoordinator {
     validate: (reply: NativePermissionDecision | NativeUserInputResult) => T,
     details?: NativeInteractionDetails,
   ): Promise<T> {
-    const bindingGeneration =
-      owner.bindingGeneration ?? this.core.conversations.findRun(owner.id)?.bindingGeneration ?? 1
+    const ownerRun = this.core.conversations.findRun(owner.id)
+    const resolvedOwnerRoleId =
+      owner.roleId ??
+      ownerRun?.roleId ??
+      this.core.conversations.nativeRebuildOperationRoleId(owner.id)
+    const resolvedOwnerPersistence = owner.rolePersistence ?? ownerRun?.rolePersistence
+    const bindingGeneration = owner.bindingGeneration ?? ownerRun?.bindingGeneration ?? 1
     const pendingOwner = {
       operationId: owner.id,
       sessionId: owner.sessionId,
       agentId: owner.agentId,
+      ...(resolvedOwnerRoleId ? { roleId: resolvedOwnerRoleId } : {}),
+      ...(resolvedOwnerPersistence ? { rolePersistence: resolvedOwnerPersistence } : {}),
       bindingGeneration,
       executorId: owner.executorId,
       visible: true,
@@ -560,22 +587,34 @@ export class InteractionAndTitleCoordinator {
     if (current?.run.id === owner.id) current.streamBuffer?.flush()
     const result = Promise.withResolvers<T>()
     let settled = false
+    const ownerRoleKey = resolvedOwnerRoleId ?? LEAD_ROLE_ID
     const requests = (): NativePermissionRequest[] =>
       [...this.core.permissions.values()]
         .filter(
           (pending) =>
             pending.sessionId === owner.sessionId &&
             pending.agentId === owner.agentId &&
+            (pending.roleId ?? LEAD_ROLE_ID) === ownerRoleKey &&
             this.interactionCurrent(pending),
         )
         .map((pending) => pending.request)
-    const scope = () => {
+    const sessionHasPendingInteractions = (excludeId?: string): boolean =>
+      [...this.core.permissions.values()].some(
+        (pending) =>
+          pending.sessionId === owner.sessionId &&
+          pending.request.id !== excludeId &&
+          this.interactionCurrent(pending),
+      )
+    const scope = (sessionHasPending: boolean) => {
       const pending = this.core.permissions.get(request.id) ?? pendingOwner
       return {
         bindingGeneration,
         // A native abort expires the request but may still clear its own
         // projection; it cannot clear a different binding or retired owner.
         projectionAllowed: this.interactionCurrent({ ...pending, valid: () => true }),
+        sessionHasPendingInteractions: sessionHasPending,
+        ...(resolvedOwnerRoleId ? { roleId: resolvedOwnerRoleId } : {}),
+        ...(resolvedOwnerPersistence ? { rolePersistence: resolvedOwnerPersistence } : {}),
       }
     }
     const withdraw = (source: 'expired' | 'aborted'): void => {
@@ -587,7 +626,7 @@ export class InteractionAndTitleCoordinator {
           owner.id,
           requests().filter((item) => item.id !== request.id),
           { permissionId: request.id, source },
-          scope(),
+          scope(sessionHasPendingInteractions(request.id)),
         )
         settled = true
         this.core.permissions.delete(request.id)
@@ -637,7 +676,7 @@ export class InteractionAndTitleCoordinator {
               : decision.action,
           ...(action ? { actionId: action.id, actionKind: action.kind } : {}),
         },
-        scope(),
+        scope(sessionHasPendingInteractions(request.id)),
       )
       settled = true
       this.core.permissions.delete(request.id)
@@ -651,6 +690,8 @@ export class InteractionAndTitleCoordinator {
       operationId: owner.id,
       sessionId: owner.sessionId,
       agentId: owner.agentId,
+      ...(owner.roleId ? { roleId: owner.roleId } : {}),
+      ...(owner.rolePersistence ? { rolePersistence: owner.rolePersistence } : {}),
       bindingGeneration,
       ...(owner.executorId ? { executorId: owner.executorId } : {}),
       visible: true,
@@ -668,7 +709,7 @@ export class InteractionAndTitleCoordinator {
           owner.id,
           requests(),
           undefined,
-          scope(),
+          scope(sessionHasPendingInteractions()),
         ),
       )
       signal.addEventListener('abort', abort, { once: true })

@@ -4,7 +4,11 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { WORKSPACE_SEARCH_WIRE_BUDGET_BYTES, workspaceSearchResultSchema } from '@pact/contracts'
+import {
+  WORKSPACE_SEARCH_WIRE_BUDGET_BYTES,
+  workspaceSearchResultSchema,
+  defaultBuiltInAdvisorRole,
+} from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 
 import { SearchBackfillCoordinator } from './search-backfill-coordinator'
@@ -15,16 +19,8 @@ const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/p
 const createdAt = '2026-12-03T00:00:00.000Z'
 
 const defaultSettings = {
-  primaryAgentId: 'codex' as const,
-  secondaryAgentId: 'claude' as const,
-  agents: {
-    claude: { model: null, effort: null, speed: 'native' as const },
-    codex: { model: null, effort: null, speed: 'native' as const },
-    agy: { model: null, effort: null, speed: 'native' as const },
-  },
-  maxDiscussionRounds: 3,
-  maxReviewCycles: 3,
-  maxRepairAttempts: 3,
+  lead: { agentId: 'codex' as const, model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude' as const)],
 }
 
 const cleanupDirs: string[] = []

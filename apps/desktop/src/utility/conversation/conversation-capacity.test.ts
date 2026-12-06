@@ -10,6 +10,7 @@ import type {
   RuntimePreparation,
 } from '@pact/contracts'
 
+import { defaultBuiltInAdvisorRole } from '@pact/contracts'
 import { HandoffSourceUnavailableError, PactDatabase } from '@pact/persistence'
 
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
@@ -47,17 +48,8 @@ vi.mock('./codex-agent-adapter.js', () => ({
 const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle')
 const createdAt = '2026-09-28T00:00:00.000Z'
 const settings: DefaultSessionSettings = {
-  primaryAgentId: 'codex',
-  secondaryAgentId: 'claude',
-  agents: {
-    claude: { model: null, effort: null },
-    codex: { model: null, effort: null },
-    agy: { model: null, effort: null },
-  },
-  maxDiscussionRounds: 6,
-
-  maxReviewCycles: 3,
-  maxRepairAttempts: 3,
+  lead: { agentId: 'codex', model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude')],
 }
 
 async function fixture() {

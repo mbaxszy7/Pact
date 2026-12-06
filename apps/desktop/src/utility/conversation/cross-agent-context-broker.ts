@@ -9,6 +9,7 @@ import type {
   AgentRun,
   AnchoredComment,
   ConversationSnapshot,
+  RolePersistence,
   RuntimeAgentId,
   WorkspaceStateSyncEvent,
 } from '@pact/contracts'
@@ -147,6 +148,8 @@ export class CrossAgentContextBroker {
     excludeMessageId?: string | undefined
     throughSequence?: number | undefined
     workflow?: boolean | undefined
+    targetRoleId?: string | undefined
+    targetRolePersistence?: RolePersistence | undefined
   }): Promise<CollectedHandoff> {
     const {
       sessionId,
@@ -155,8 +158,15 @@ export class CrossAgentContextBroker {
       excludeMessageId,
       throughSequence,
       workflow = false,
+      targetRoleId,
+      targetRolePersistence = 'persistent',
     } = input
-    const range = this.deps.conversations.handoffRange(sessionId, targetAgentId)
+    const range = this.deps.conversations.handoffRange(
+      sessionId,
+      targetAgentId,
+      targetRoleId,
+      targetRolePersistence,
+    )
     const effectiveThrough = Math.min(
       range.throughSequence,
       throughSequence ?? range.throughSequence,
@@ -234,6 +244,8 @@ export class CrossAgentContextBroker {
       signal,
       excludeMessageId,
       workflow,
+      targetRoleId,
+      targetRolePersistence,
     )) {
       checkDeadline()
       ingestBundle(message)
@@ -409,15 +421,26 @@ export class CrossAgentContextBroker {
     handoff?: CollectedHandoff | undefined
     pendingImages?: ConversationImage[] | undefined
     imageOwner?: string | undefined
+    suppressSkillInvocation?: boolean | undefined
   }): AgentPromptEnvelope {
-    const { sessionId, message, comments, handoff, pendingImages, imageOwner } = input
+    const {
+      sessionId,
+      message,
+      comments,
+      handoff,
+      pendingImages,
+      imageOwner,
+      suppressSkillInvocation,
+    } = input
     const imageMetadata =
       pendingImages ?? this.deps.conversations.imagesForMessage(message.id, sessionId)
     const currentImages = imageMetadata.map((image) => {
       if (!this.deps.images) throw new Error('Image input is unavailable.')
       return this.deps.images.resolve(sessionId, image, imageOwner)
     })
-    const skillInvocation = this.deps.conversations.skillInvocation(message.id)
+    const skillInvocation = suppressSkillInvocation
+      ? undefined
+      : this.deps.conversations.skillInvocation(message.id)
     const inlineBundles = handoff?.inlineBundles ?? []
     const foldedImageGroups = handoff?.foldedImageGroups ?? []
     const spine = handoff?.spine ?? []
@@ -550,6 +573,7 @@ export class CrossAgentContextBroker {
     sessionId: string,
     agentId: RuntimeAgentId,
     bindingGeneration: number,
+    options?: { roleId?: string | undefined; ephemeralCold?: boolean | undefined },
   ): number {
     const coveredHandoffMessageIds = [
       ...(envelope.handoffSpine ?? []).map((entry) => entry.messageId),
@@ -559,7 +583,11 @@ export class CrossAgentContextBroker {
       sessionId,
       agentId,
       bindingGeneration,
-      coveredHandoffMessageIds.length > 0 ? { coveredHandoffMessageIds } : undefined,
+      {
+        ...(coveredHandoffMessageIds.length > 0 ? { coveredHandoffMessageIds } : {}),
+        ...(options?.roleId ? { roleId: options.roleId } : {}),
+        ...(options?.ephemeralCold ? { ephemeralCold: true } : {}),
+      },
     )
     if (!raw.length) {
       envelope.workspaceStateEvents = undefined
@@ -785,14 +813,22 @@ export class CrossAgentContextBroker {
     bindingGeneration: number,
     envelope: AgentPromptEnvelope,
     authorizedCutoffIds: readonly string[],
+    options?: { roleId?: string | undefined; ephemeralCold?: boolean | undefined },
   ): string[] {
     if (!authorizedCutoffIds.length) {
       setPromptCutoffSupplement(envelope, undefined)
       return []
     }
-    const delivered = new Set(
-      this.deps.conversations.deliveredCutoffIds(sessionId, agentId, bindingGeneration),
-    )
+    const delivered = options?.ephemeralCold
+      ? new Set<string>()
+      : new Set(
+          this.deps.conversations.deliveredCutoffIds(
+            sessionId,
+            agentId,
+            bindingGeneration,
+            options?.roleId,
+          ),
+        )
     let remainingBytes = CUTOFF_INLINE_TAIL_MAX_BYTES
     const inlineTails: Array<{ cutoffId: string; text: string }> = []
     const newlyInjected: string[] = []

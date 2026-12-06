@@ -4,8 +4,13 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import type { AgentModelCatalog, DefaultSessionSettings as SettingsModel } from '@pact/contracts'
-
+import {
+  defaultBuiltInAdvisorRole,
+  defaultBuiltInSessionAdvisorRole,
+  type AgentModelCatalog,
+  type DefaultSessionSettings as SettingsModel,
+  type SessionSettings,
+} from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 
 import type { DefaultSessionSettings } from '../default-session-settings/default-session-settings'
@@ -31,8 +36,8 @@ function makeCatalog(agentId: 'claude' | 'codex' | 'agy'): AgentModelCatalog {
   }
 }
 
-describe('SessionWorkspace 2-of-3 active pair settings', () => {
-  it('swaps in the 3rd agent when idle, resets retiring Full access to Ask, and returns CONFLICT when blocked by an active run', async () => {
+describe('SessionWorkspace Lead + Custom Roles settings', () => {
+  it('switches Lead CLI when idle, resets retiring Full access to Ask, and returns CONFLICT when blocked by an active run', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'pact-session-workspace-'))
     tempDirs.push(dir)
     const db = await PactDatabase.open({
@@ -52,16 +57,8 @@ describe('SessionWorkspace 2-of-3 active pair settings', () => {
       })
 
       const baseSettings: SettingsModel = {
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'codex',
-        agents: {
-          claude: { model: null, effort: null, speed: 'fast' },
-          codex: { model: null, effort: null, speed: 'native' },
-          agy: { model: null, effort: null, speed: 'native' },
-        },
-        maxDiscussionRounds: 6,
-        maxReviewCycles: 3,
-        maxRepairAttempts: 3,
+        lead: { agentId: 'claude', model: null, effort: null, speed: 'fast' },
+        roles: [defaultBuiltInAdvisorRole('codex')],
       }
 
       const created = db.sessionRepository.create(
@@ -77,7 +74,7 @@ describe('SessionWorkspace 2-of-3 active pair settings', () => {
 
       db.sessionRepository.savePermission({
         sessionId,
-        agentId: 'codex',
+        agentId: 'claude',
         mode: 'full',
         expectedRevision: 1,
         confirmedFullAccess: true,
@@ -113,22 +110,19 @@ describe('SessionWorkspace 2-of-3 active pair settings', () => {
         nativeMetadataChanged,
       )
 
-      const swapToAgy: SettingsModel = {
-        ...baseSettings,
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'agy',
+      const switchLeadToAgy: SettingsModel = {
+        lead: { agentId: 'agy', model: null, effort: null, speed: 'native' },
+        roles: [defaultBuiltInAdvisorRole('claude')],
       }
-      const saved = await workspace.saveSettings({ sessionId, settings: swapToAgy })
+      const saved = await workspace.saveSettings({ sessionId, settings: switchLeadToAgy })
       expect(saved.ok).toBe(true)
       if (!saved.ok) throw new Error(saved.error.message)
-      expect(saved.value.catalogChange.session.settings.primaryAgentId).toBe('claude')
-      expect(saved.value.catalogChange.session.settings.secondaryAgentId).toBe('agy')
-      expect(saved.value.catalogChange.session.settings.agents.claude.speed).toBe('fast')
-      expect(saved.value.catalogChange.session.settings.agents.agy.speed).toBe('native')
-      expect(saved.value.catalogChange.session.settings.permissionModes?.codex).toBe('ask')
+      expect(saved.value.catalogChange.session.settings.lead.agentId).toBe('agy')
+      expect(saved.value.catalogChange.session.settings.lead.permissionMode).toBe('ask')
+      expect(saved.value.catalogChange.session.settings.roles[0]?.agentId).toBe('claude')
       expect(nativeMetadataChanged).toHaveBeenCalledTimes(1)
 
-      // Start an active run and verify replacing a pair member returns CONFLICT instead of INTERNAL.
+      // Start an active run and verify switching Lead returns CONFLICT instead of INTERNAL.
       const draftPage = db.conversationRepository.readPage({ scope: 'drafts', sessionId })
       if (draftPage.scope !== 'drafts') throw new Error('Expected drafts page')
       const started = db.conversationRepository.beginRun({
@@ -137,7 +131,7 @@ describe('SessionWorkspace 2-of-3 active pair settings', () => {
         content: 'Run active work',
         expectedCommentsRevision: draftPage.commentsRevision,
         commentIds: [],
-        agentId: 'claude',
+        agentId: 'agy',
         settingsRevision: saved.value.catalogChange.session.settingsRevision,
         model: null,
         effort: null,
@@ -146,7 +140,7 @@ describe('SessionWorkspace 2-of-3 active pair settings', () => {
 
       const blocked = await workspace.saveSettings({
         sessionId,
-        settings: { ...baseSettings, primaryAgentId: 'claude', secondaryAgentId: 'codex' },
+        settings: baseSettings,
       })
       expect(blocked.ok).toBe(false)
       if (blocked.ok) throw new Error('Expected CONFLICT')
@@ -159,7 +153,7 @@ describe('SessionWorkspace 2-of-3 active pair settings', () => {
     }
   })
 
-  it('forwards the Session activePair (or explicit activePair override) to DefaultSessionSettings.loadEditorState', async () => {
+  it('forwards configured agents (or explicit requestedAgents override) to DefaultSessionSettings.loadEditorState', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'pact-session-workspace-load-'))
     tempDirs.push(dir)
     const db = await PactDatabase.open({
@@ -186,21 +180,13 @@ describe('SessionWorkspace 2-of-3 active pair settings', () => {
           createdAt: now,
         },
         {
-          primaryAgentId: 'claude',
-          secondaryAgentId: 'agy',
-          agents: {
-            claude: { model: null, effort: null, speed: 'native' },
-            codex: { model: null, effort: null, speed: 'native' },
-            agy: { model: null, effort: null, speed: 'native' },
-          },
-          maxDiscussionRounds: 6,
-          maxReviewCycles: 3,
-          maxRepairAttempts: 3,
+          lead: { agentId: 'claude', model: null, effort: null, speed: 'native' },
+          roles: [defaultBuiltInAdvisorRole('agy')],
         },
       )
 
       const loadEditorState = vi.fn<DefaultSessionSettings['loadEditorState']>(
-        async (_workingDirectory, activePair) => ({
+        async (_workingDirectory, requestedAgents) => ({
           ok: true,
           value: {
             current: {
@@ -209,26 +195,24 @@ describe('SessionWorkspace 2-of-3 active pair settings', () => {
             },
             modelCatalogs: {
               claude: makeCatalog('claude'),
-              codex:
-                activePair?.primaryAgentId === 'codex' || activePair?.secondaryAgentId === 'codex'
-                  ? makeCatalog('codex')
-                  : {
-                      agentId: 'codex',
-                      status: 'unavailable',
-                      models: [],
-                      checkedAt: now,
-                      detail: 'Select Codex in the active pair to load its models.',
-                    },
-              agy:
-                activePair?.primaryAgentId === 'agy' || activePair?.secondaryAgentId === 'agy'
-                  ? makeCatalog('agy')
-                  : {
-                      agentId: 'agy',
-                      status: 'unavailable',
-                      models: [],
-                      checkedAt: now,
-                      detail: 'Select Antigravity in the active pair to load its models.',
-                    },
+              codex: requestedAgents?.includes('codex')
+                ? makeCatalog('codex')
+                : {
+                    agentId: 'codex',
+                    status: 'unavailable',
+                    models: [],
+                    checkedAt: now,
+                    detail: 'Select Codex for the Lead or a custom role to load its models.',
+                  },
+              agy: requestedAgents?.includes('agy')
+                ? makeCatalog('agy')
+                : {
+                    agentId: 'agy',
+                    status: 'unavailable',
+                    models: [],
+                    checkedAt: now,
+                    detail: 'Select Antigravity for the Lead or a custom role to load its models.',
+                  },
             },
           },
         }),
@@ -243,45 +227,33 @@ describe('SessionWorkspace 2-of-3 active pair settings', () => {
         defaultSettings,
       )
 
-      // 1. Opening Session settings without explicit activePair passes the Session's own (claude, agy) pair
+      // 1. Opening Session settings without explicit requestedAgents passes configured agents ['claude', 'agy']
       const loadedSession = await workspace.loadSettings({ sessionId: created.session.id })
       expect(loadedSession.ok).toBe(true)
       if (!loadedSession.ok) throw new Error(loadedSession.error.message)
-      expect(loadEditorState).toHaveBeenLastCalledWith(dir, {
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'agy',
-      })
+      expect(loadEditorState).toHaveBeenLastCalledWith(dir, ['claude', 'agy'])
       expect(loadedSession.value.modelCatalogs.agy?.status).toBe('available')
 
-      // 2. Switching pairs in Session settings passes the explicit activePair override
+      // 2. Switching agents passes explicit requestedAgents override
       const loadedOverride = await workspace.loadSettings({
         sessionId: created.session.id,
-        activePair: { primaryAgentId: 'claude', secondaryAgentId: 'codex' },
+        requestedAgents: ['claude', 'codex'],
       })
       expect(loadedOverride.ok).toBe(true)
       if (!loadedOverride.ok) throw new Error(loadedOverride.error.message)
-      expect(loadEditorState).toHaveBeenLastCalledWith(dir, {
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'codex',
-      })
+      expect(loadEditorState).toHaveBeenLastCalledWith(dir, ['claude', 'codex'])
       expect(loadedOverride.value.modelCatalogs.codex.status).toBe('available')
 
-      // 3. Preparing Session creation forwards optional activePair
-      const prepared = await workspace.prepareCreation(projectId, {
-        primaryAgentId: 'codex',
-        secondaryAgentId: 'agy',
-      })
+      // 3. Preparing Session creation forwards optional requestedAgents
+      const prepared = await workspace.prepareCreation(projectId, ['codex', 'agy'])
       expect(prepared.ok).toBe(true)
-      expect(loadEditorState).toHaveBeenLastCalledWith(dir, {
-        primaryAgentId: 'codex',
-        secondaryAgentId: 'agy',
-      })
+      expect(loadEditorState).toHaveBeenLastCalledWith(dir, ['codex', 'agy'])
     } finally {
       db.close()
     }
   })
 
-  it('preserves unselected 3rd-agent model/effort/speed verbatim and allows pure Primary <-> Secondary role swap when an existing member is offline', async () => {
+  it('validates session settings through DefaultSessionSettings and preserves Lead permissionMode and speed when omitted', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'pact-session-workspace-preserve-'))
     tempDirs.push(dir)
     const db = await PactDatabase.open({
@@ -294,26 +266,18 @@ describe('SessionWorkspace 2-of-3 active pair settings', () => {
       const now = '2026-11-19T06:00:00.000Z'
       db.projectCatalogRepository.add({
         id: projectId,
-        name: 'Preserve 3rd Agent Project',
+        name: 'Preserve Lead Settings Project',
         directoryPath: dir,
         kind: 'directory',
         createdAt: now,
       })
 
       const initialSettings: SettingsModel = {
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'agy',
-        agents: {
-          claude: { model: 'claude-sonnet-4-6', effort: 'high', speed: 'native' },
-          codex: { model: 'gpt-5.4', effort: 'xhigh', speed: 'native' },
-          agy: { model: 'gemini-4-carbon', effort: 'medium', speed: 'native' },
-        },
-        maxDiscussionRounds: 6,
-        maxReviewCycles: 3,
-        maxRepairAttempts: 3,
+        lead: { agentId: 'claude', model: 'claude-sonnet-4-6', effort: 'high', speed: 'native' },
+        roles: [defaultBuiltInAdvisorRole('codex')],
       }
       const created = db.sessionRepository.create(
-        { id: randomUUID(), projectId, title: 'Role Swap Session', createdAt: now },
+        { id: randomUUID(), projectId, title: 'Lead Settings Session', createdAt: now },
         initialSettings,
       )
       const sessionId = created.session.id
@@ -323,109 +287,62 @@ describe('SessionWorkspace 2-of-3 active pair settings', () => {
         speed: 'fast',
         expectedRevision: 1,
       })
-      db.sessionRepository.saveSpeed({
-        sessionId,
-        agentId: 'agy',
-        speed: 'fast',
-        expectedRevision: 2,
-      })
-      db.sessionRepository.saveSettings(sessionId, {
-        ...initialSettings,
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'codex',
-        agents: {
-          claude: { model: 'claude-sonnet-4-6', effort: 'high', speed: 'fast' },
-          codex: { model: 'gpt-5.4', effort: 'xhigh', speed: 'native' },
-          agy: { model: 'gemini-4-carbon', effort: 'medium', speed: 'fast' },
-        },
-      })
 
-      const validateSettings = vi.fn<DefaultSessionSettings['validateSettings']>(async () => ({
-        ok: false,
-        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Both selected Agents must be ready.' },
-      }))
-      const loadSessionEditorState = vi.fn<DefaultSessionSettings['loadSessionEditorState']>(
-        async () => ({
-          ok: true,
-          value: {
-            current: { settings: initialSettings, updatedAt: now },
-            modelCatalogs: {
-              claude: {
-                agentId: 'claude',
-                status: 'unavailable',
-                models: [],
-                checkedAt: now,
-                detail: 'Claude is temporarily signed out.',
+      let shouldFailValidation = false
+      const validateSettings = vi.fn<DefaultSessionSettings['validateSettings']>(async () =>
+        shouldFailValidation
+          ? {
+              ok: false,
+              error: {
+                code: 'RUNTIME_UNAVAILABLE',
+                message: 'Claude Code must be ready before saving.',
               },
-              codex: makeCatalog('codex'),
-              agy: {
-                agentId: 'agy',
-                status: 'unavailable',
-                models: [],
-                checkedAt: now,
+            }
+          : {
+              ok: true,
+              value: {
+                modelCatalogs: {
+                  claude: makeCatalog('claude'),
+                  codex: makeCatalog('codex'),
+                  agy: makeCatalog('agy'),
+                },
               },
             },
-          },
-        }),
       )
-      const settingsDouble: Pick<
-        DefaultSessionSettings,
-        'validateSettings' | 'loadSessionEditorState'
-      > = {
+      const settingsDouble: Pick<DefaultSessionSettings, 'validateSettings'> = {
         validateSettings,
-        loadSessionEditorState,
       }
       const workspace = new SessionWorkspace(
         db.projectCatalogRepository,
         db.sessionRepository,
-        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Focused DefaultSessionSettings double for role-swap and 3rd-member preservation test.
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Focused DefaultSessionSettings double.
         settingsDouble as DefaultSessionSettings,
       )
 
-      // 1. Pure Primary <-> Secondary swap succeeds even though claude is offline, and preserves unselected agy verbatim!
-      const pureSwapAttempt: SettingsModel = {
-        primaryAgentId: 'codex',
-        secondaryAgentId: 'claude',
-        agents: {
-          claude: { model: 'claude-sonnet-4-6', effort: 'high', speed: 'native' },
-          codex: { model: 'gpt-5.4', effort: 'xhigh', speed: 'native' },
-          // Caller payload tries to wipe unselected agy settings; SessionWorkspace must preserve persisted agy verbatim!
-          agy: { model: null, effort: null, speed: 'native' },
+      const saved = await workspace.saveSettings({
+        sessionId,
+        settings: {
+          lead: { agentId: 'claude', model: 'claude-sonnet-4-6', effort: 'medium' },
+          roles: [defaultBuiltInAdvisorRole('agy')],
         },
-        maxDiscussionRounds: 6,
-        maxReviewCycles: 3,
-        maxRepairAttempts: 3,
-      }
-      const pureSwapped = await workspace.saveSettings({ sessionId, settings: pureSwapAttempt })
-      expect(pureSwapped.ok).toBe(true)
-      if (!pureSwapped.ok) throw new Error(pureSwapped.error.message)
-      expect(validateSettings).not.toHaveBeenCalled()
-      expect(loadSessionEditorState).not.toHaveBeenCalled()
-      expect(pureSwapped.value.catalogChange.session.settings.primaryAgentId).toBe('codex')
-      expect(pureSwapped.value.catalogChange.session.settings.secondaryAgentId).toBe('claude')
-      expect(pureSwapped.value.catalogChange.session.settings.agents.claude.speed).toBe('fast')
-      expect(pureSwapped.value.catalogChange.session.settings.agents.agy).toEqual({
-        model: 'gemini-4-carbon',
-        effort: 'medium',
-        speed: 'fast',
       })
+      expect(saved.ok).toBe(true)
+      if (!saved.ok) throw new Error(saved.error.message)
+      expect(saved.value.catalogChange.session.settings.lead.speed).toBe('fast')
+      expect(saved.value.catalogChange.session.settings.lead.effort).toBe('medium')
 
-      // 2. Non-pure change (changing codex effort while claude is offline) still runs validateSettings and fails RUNTIME_UNAVAILABLE!
-      const nonPureAttempt: SettingsModel = {
-        ...pureSwapAttempt,
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'codex',
-        agents: {
-          ...pureSwapAttempt.agents,
-          codex: { model: 'gpt-5.4', effort: 'high', speed: 'native' },
+      shouldFailValidation = true
+      const rejected = await workspace.saveSettings({
+        sessionId,
+        settings: {
+          lead: { agentId: 'claude', model: 'claude-sonnet-4-6', effort: 'high' },
+          roles: [defaultBuiltInAdvisorRole('codex')],
         },
-      }
-      const rejected = await workspace.saveSettings({ sessionId, settings: nonPureAttempt })
+      })
       expect(rejected).toEqual({
         ok: false,
-        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Both selected Agents must be ready.' },
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Claude Code must be ready before saving.' },
       })
-      expect(validateSettings).toHaveBeenCalledTimes(1)
     } finally {
       db.close()
     }
@@ -434,7 +351,6 @@ describe('SessionWorkspace 2-of-3 active pair settings', () => {
   it('delivers session-settings.save.response and reconciles retired Full access even on UNCERTAIN save or throwing reconcileSessionSettingsChanged', async () => {
     const { EventEmitter } = await import('node:events')
     const memoryWorkspaceDir = mkdtempSync(join(tmpdir(), `pact-workspace-memory-${randomUUID()}`))
-    // Ensure exact UUID suffix format expected by utility/index.ts ':memory:' guard
     const exactDir = join(tmpdir(), `pact-workspace-memory-${randomUUID()}`)
     rmSync(memoryWorkspaceDir, { recursive: true, force: true })
     const { mkdirSync } = await import('node:fs')
@@ -485,20 +401,16 @@ describe('SessionWorkspace 2-of-3 active pair settings', () => {
       })
 
       const dummySettings: SettingsModel = {
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'agy',
-        agents: {
-          claude: { model: null, effort: null },
-          codex: { model: null, effort: null },
-          agy: { model: null, effort: null },
-        },
-        maxDiscussionRounds: 6,
-        maxReviewCycles: 3,
-        maxRepairAttempts: 3,
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('agy')],
+      }
+      const dummySessionSettings: SessionSettings = {
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [defaultBuiltInSessionAdvisorRole('agy')],
       }
       const targetSessionId = randomUUID()
 
-      // Case A: saveSettings returns UNCERTAIN (DB committed, catalog projection exceeded cap) -> still reconciles AND responds!
+      // Case A: saveSettings returns UNCERTAIN -> still reconciles AND responds!
       saveSpy.mockResolvedValueOnce({
         ok: false,
         error: { code: 'UNCERTAIN', message: 'Committed but catalog projection exceeded cap.' },
@@ -540,7 +452,7 @@ describe('SessionWorkspace 2-of-3 active pair settings', () => {
               activity: { state: 'idle' },
               hasUnread: false,
               settingsRevision: 2,
-              settings: dummySettings,
+              settings: dummySessionSettings,
               createdAt: nowIso,
               updatedAt: nowIso,
             },
@@ -635,7 +547,7 @@ describe('SessionWorkspace 2-of-3 active pair settings', () => {
             activity: { state: 'idle' },
             hasUnread: false,
             settingsRevision: 3,
-            settings: dummySettings,
+            settings: dummySessionSettings,
             createdAt: nowIso,
             updatedAt: nowIso,
           },
@@ -710,6 +622,7 @@ describe('SessionWorkspace 2-of-3 active pair settings', () => {
           result: { ok: false, error: { code: 'INTERNAL' } },
         })
       })
+      expect(termDisposeSpy).toHaveBeenCalledTimes(1)
       expect(convAttempts).toBe(2)
       expect(closedDuringConvDispose).toEqual([0, 0])
       expect(closeSpy).toHaveBeenCalledTimes(1)

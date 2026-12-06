@@ -79,13 +79,16 @@ export { collaborationPlanMode } from '@pact/contracts'
 export const collaborationReviewMode = (
   task: CollaborationTask | undefined,
   authorization?: CollaborationTurnAuthorization,
-): boolean =>
-  Boolean(
-    task &&
-    ['plan_review', 'code_review'].includes(authorization?.stage ?? task.stage) &&
-    (authorization?.actor ?? task.actor) ===
-      collaborationActor(task, authorization?.stage ?? task.stage),
-  )
+): boolean => {
+  if (!task) return false
+  const stage = authorization?.stage ?? task.stage
+  if (stage !== 'plan_review' && stage !== 'code_review') return false
+  const actor = authorization?.actor ?? task.actor
+  if (isCollaborationOpenMode(task) && stage === 'code_review') {
+    return actor === task.actor
+  }
+  return actor === collaborationActor(task, stage)
+}
 
 export const collaborationInputResultDescription =
   'Determine what the user actually requested before choosing a result. Host eligibility makes a special outcome available as an option; it is not a classification of the message. When permitted, use explanation_only only after answering a question or discussion that leaves requirements, acceptance, Plan, review findings, roles and pending work unchanged. A message containing both a question and a requested change is feedback, not explanation_only. Use processed for fully handled feedback where allowed, or needs_user when a necessary intent or scope decision remains unclear. Pact validates the result after native completion. No result grants writing authority.'
@@ -205,9 +208,11 @@ export function collaborationInstructions(
     ...buildSourceAuthorityLines(sourceCapability),
     'Read the complete supplied task, current inputs and relevant plan/review scope, including their paginated documents. Historical review reports and author responses are evidence, not new execution permission. Prior questions about a Plan and their answers do not change the task scope. No per-item acknowledgements or shared task ledger are required.',
     COLLABORATION_DISPLAY_TEXT_RULES,
-    'This root turn has one responsibility. Do not call the other agent, request peer assistance, delegate native subagents, start another stage or manufacture user approval. Pact arranges the next turn and binds any result to its sources.',
+    stage === 'plan'
+      ? 'This root turn has one responsibility: draft or revise the official plan. You may consult read-only custom roles via delegate_role before submitting the plan (never write roles or native subagents), and never start implementation or manufacture user approval. Pact arranges the next turn and binds any result to its sources.'
+      : 'This root turn has one responsibility. Do not call another agent, delegate native subagents, start another stage or manufacture user approval. Pact arranges the next turn and binds any result to its sources.',
     !openMode && task.kind === 'plan'
-      ? `In initial planning phase: /plan @${task.owner} or /plan @${task.reviewer} chooses the planner; accepted plans offer Swap implementer before implementation.`
+      ? `In initial planning phase: Lead authors the plan and /plan @<read_only_role> chooses the independent reviewer (default @advisor); implementation remains locked until the plan is accepted and explicitly approved.`
       : undefined,
     collaborationReadOnly(task, authorization)
       ? collaborationPlanMode(task, authorization)
@@ -272,25 +277,44 @@ export function collaborationInstructions(
     .join('\n')
 }
 
-export function collaborationToolAllowed(name: string, ownServer: string): boolean {
+export const CLAUDE_READ_ONLY_TOOLS = [
+  'Read',
+  'Grep',
+  'Glob',
+  'LS',
+  'WebSearch',
+  'WebFetch',
+] as const
+
+export const CLAUDE_WORKFLOW_READ_ONLY_TOOLS = [
+  ...CLAUDE_READ_ONLY_TOOLS,
+  'TodoWrite',
+  'AskUserQuestion',
+] as const
+
+export function collaborationToolAllowed(
+  name: string,
+  ownServer: string,
+  options: {
+    readonly allowDelegateRole?: boolean | undefined
+    readonly allowWorkflowInteraction?: boolean | undefined
+  } = {},
+): boolean {
+  const builtInAllowed: readonly string[] =
+    options.allowWorkflowInteraction === false
+      ? CLAUDE_READ_ONLY_TOOLS
+      : CLAUDE_WORKFLOW_READ_ONLY_TOOLS
+  const mcpAllowed = [
+    'read_collaboration_source',
+    'publish_session_title',
+    'publish_plan',
+    'submit_review',
+    'submit_input_result',
+    'retain_current_plan',
+    ...(options.allowDelegateRole ? ['delegate_role'] : []),
+  ]
   return (
-    [
-      'Read',
-      'Grep',
-      'Glob',
-      'LS',
-      'WebSearch',
-      'WebFetch',
-      'TodoWrite',
-      'AskUserQuestion',
-    ].includes(name) ||
-    [
-      'read_collaboration_source',
-      'publish_session_title',
-      'publish_plan',
-      'submit_review',
-      'submit_input_result',
-      'retain_current_plan',
-    ].some((tool) => name === `mcp__${ownServer}__${tool}`)
+    builtInAllowed.includes(name) ||
+    mcpAllowed.some((tool) => name === `mcp__${ownServer}__${tool}`)
   )
 }

@@ -36,7 +36,6 @@ import { buildSourceInstructions, collaborationInstructions } from '../collabora
 import { cutoffSourceNavigator } from '../frozen-source-reader'
 import { agyPromptInput, nativeImagePreparationBytes } from '../native-image-content'
 import { nativeApprovalDisplayFits, safeNativePermissionText } from '../native-permission-wait'
-import { PEER_ASSISTANCE_INSTRUCTIONS } from '../peer-assistance-policy'
 import { validateAgyFrame } from './frame-validator'
 import {
   AGY_PLAN_SUBMISSION_INSTRUCTIONS,
@@ -464,11 +463,13 @@ export function buildAgyTurnSystemAppend(params: {
   readonly readOnlyStage: boolean
   readonly planModeStage: boolean
   readonly mcpServer: AgyRunMcpServer
+  readonly roleInstructions?: string | undefined
 }): {
   readonly systemAppend: string
   readonly systemPromptMeta: Record<string, unknown>
 } {
-  const { workflow, authorization, readOnlyStage, planModeStage, mcpServer } = params
+  const { workflow, authorization, readOnlyStage, planModeStage, mcpServer, roleInstructions } =
+    params
   const systemAppendParts: string[] = []
   if (workflow) {
     systemAppendParts.push(
@@ -481,12 +482,16 @@ export function buildAgyTurnSystemAppend(params: {
       systemAppendParts.push(AGY_PLAN_SUBMISSION_INSTRUCTIONS)
     }
   } else {
-    if (mcpServer.allowedToolNames.has('request_peer_assistance')) {
-      systemAppendParts.push(PEER_ASSISTANCE_INSTRUCTIONS)
+    if (readOnlyStage) {
+      systemAppendParts.push(AGY_READ_ONLY_STAGE_INSTRUCTIONS)
     }
     if (mcpServer.allowedToolNames.has('read_collaboration_source')) {
       systemAppendParts.push(buildSourceInstructions(mcpServer.sourceCapability))
     }
+  }
+  const trimmedRoleInstructions = roleInstructions?.trim()
+  if (trimmedRoleInstructions) {
+    systemAppendParts.push(`Role instructions:\n${trimmedRoleInstructions}`)
   }
   if (mcpServer.hasTools) {
     systemAppendParts.push(mcpServer.formatToolUsageInstructions())
@@ -546,7 +551,7 @@ export async function prepareAgyTurnPromptBlocks(params: {
   const promptBlocks = await agyPromptInput(currentEnvelope, runSignal, navigate, navigateCutoff, {
     pactRunId: runId,
   })
-  if (workflow && systemAppend && promptBlocks[0]?.type === 'text') {
+  if ((workflow || mcpServer.hasTools) && systemAppend && promptBlocks[0]?.type === 'text') {
     promptBlocks[0] = {
       type: 'text',
       text: `Pact host instructions for this turn:\n${systemAppend}\n\n${promptBlocks[0].text}`,

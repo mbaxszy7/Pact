@@ -22,6 +22,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import type { DefaultSessionSettings } from '@pact/contracts'
 
+import { defaultBuiltInAdvisorRole } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 import { agentEventJournal, sessions } from '@pact/persistence/schema'
 
@@ -34,16 +35,8 @@ import {
 
 const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle')
 const settings: DefaultSessionSettings = {
-  primaryAgentId: 'codex',
-  secondaryAgentId: 'claude',
-  agents: {
-    claude: { model: null, effort: null },
-    codex: { model: null, effort: null },
-    agy: { model: null, effort: null },
-  },
-  maxDiscussionRounds: 6,
-  maxReviewCycles: 3,
-  maxRepairAttempts: 3,
+  lead: { agentId: 'codex', model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude')],
 }
 
 const cleanups: Array<() => Promise<void>> = []
@@ -1179,5 +1172,75 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
     const afterM3 = await f.module.undo(rMulti.run.id, undefined, 'm3.txt')
     expect(afterM3.state).toBe('undone')
     expect(afterM3.undoableFileCount).toBe(0)
+  }, 20_000)
+
+  it('skips Git snapshots, file-change recording, and concurrent overlap marking for read-only turns', async () => {
+    const f = await createFixture()
+
+    // 1. A read-only turn (e.g., /plan, plan_review, /review, or a read-only role) never creates checkpoints
+    //    and never captures unrelated external disk edits made during the turn.
+    const readOnlyRun = f.db.conversationRepository.beginRun({
+      sessionId: f.sessionId,
+      clientMessageId: randomUUID(),
+      content: '/plan Outline changes without editing files',
+      expectedCommentsRevision: 0,
+      commentIds: [],
+      agentId: 'codex',
+      turnWriteAccess: 'read_only',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+    }).run
+    expect(await f.module.start(readOnlyRun, new AbortController().signal)).toBeUndefined()
+    await writeFile(join(f.projectRoot, 'external-during-plan.txt'), 'external edit\n')
+    f.db.conversationRepository.applyEvent(f.sessionId, readOnlyRun.id, {
+      agentId: 'codex',
+      type: 'turn.completed',
+      turnId: 'ro-t1',
+      outcome: 'completed',
+    })
+    expect(await f.module.finish(readOnlyRun.id)).toBeUndefined()
+    expect(f.module.summary(readOnlyRun.id)).toBeUndefined()
+    expect(f.module.listCheckpoints({ sessionId: f.sessionId }).checkpoints).toEqual([])
+
+    // 2. A concurrent read-only turn in another session on the same checkout MUST NOT mark a writable
+    //    turn as overlapped or disable per-round Undo.
+    const siblingSessionId = randomUUID()
+    f.db.sessionRepository.create(
+      {
+        id: siblingSessionId,
+        projectId: f.projectId,
+        title: 'Concurrent Plan Session',
+        createdAt: new Date().toISOString(),
+      },
+      settings,
+    )
+    const siblingReadOnlyRun = f.db.conversationRepository.beginRun({
+      sessionId: siblingSessionId,
+      clientMessageId: randomUUID(),
+      content: 'Read-only specialist review',
+      expectedCommentsRevision: 0,
+      commentIds: [],
+      agentId: 'claude',
+      roleCapability: 'read_only',
+      turnWriteAccess: 'read_only',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+    }).run
+    expect(await f.module.start(siblingReadOnlyRun, new AbortController().signal)).toBeUndefined()
+
+    const writable = await f.startRun('codex', 'Implement feature')
+    await writeFile(join(f.projectRoot, 'feature.txt'), 'implemented\n')
+    const writableSummary = await f.module.finish(writable.run.id)
+    expect(await f.module.finish(siblingReadOnlyRun.id)).toBeUndefined()
+
+    expect(writableSummary).toMatchObject({
+      state: 'ready',
+      fileCount: 1,
+      undoableFileCount: 1,
+    })
+    expect(writableSummary?.undoUnavailableReason).toBeNull()
+    expect(f.module.summary(siblingReadOnlyRun.id)).toBeUndefined()
   }, 20_000)
 })

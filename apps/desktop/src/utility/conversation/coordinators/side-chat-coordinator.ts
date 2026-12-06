@@ -106,7 +106,6 @@ export class SideChatCoordinator {
     if (this.core.gate.hasBlockingBackgroundWork(parentSessionId)) {
       throw new RunOperationConflictError(BACKGROUND_INPUT_REASON)
     }
-    this.core.conversations.assertRelayDecisionResolved(parentSessionId, undefined, true)
     return undefined
   }
 
@@ -153,7 +152,6 @@ export class SideChatCoordinator {
         if (this.core.gate.hasBlockingBackgroundWork(input.parentSessionId)) {
           throw new RunOperationConflictError(BACKGROUND_INPUT_REASON)
         }
-        this.core.conversations.assertRelayDecisionResolved(input.parentSessionId, undefined, true)
         const received = this.core.conversations.receivedCollaborationInput(input.parentSessionId)
         if (received?.state === 'blocked') {
           throw new RunOperationConflictError(
@@ -379,7 +377,6 @@ export class SideChatCoordinator {
         )
       }
 
-      this.core.conversations.assertRelayDecisionResolved(parentSessionId, undefined, true)
       this.core.conversations.assertDecisionInput({
         sessionId: parentSessionId,
         content: stripped.content,
@@ -439,10 +436,7 @@ export class SideChatCoordinator {
       }
 
       this.core.conversations.assertTaskReplacement({ sessionId: parentSessionId }, false)
-      const defaultParentActor = resolveMainChatSyncTarget(
-        parent.settings.primaryAgentId,
-        parentTask,
-      )
+      const defaultParentActor = resolveMainChatSyncTarget(parent.settings.lead.agentId, parentTask)
       const parentTargets: RuntimeAgentId[] = [defaultParentActor]
       const preparationTimeoutMs =
         defaultParentActor === 'agy' ? AGY_PREPARATION_TIMEOUT_MS : PREPARATION_TIMEOUT_MS

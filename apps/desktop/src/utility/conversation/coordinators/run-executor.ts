@@ -5,27 +5,20 @@ import type {
   AgentPromptEnvelope,
   AgentRunInput,
   RunExecutionHost,
-  RunRecoveryPort,
 } from '@pact/agent-runtime'
-import type {
-  AgentRun,
-  DefaultSessionSettings,
-  RuntimeAgentId,
-  SchedulingHandoff,
-} from '@pact/contracts'
+import type { AgentRun, RuntimeAgentId, SessionSettings } from '@pact/contracts'
 
 import {
-  isAgentInPair,
+  isCollaborationOpenMode,
+  LEAD_ROLE_ID,
+  deriveRolePersistence,
   nativeBackgroundReportIdentitySchema,
   nativeBackgroundReportSchema,
-  otherAgent,
-  resolveActiveAgentPair,
 } from '@pact/contracts'
 import { diagnosticEventSchema } from '@pact/contracts/diagnostics'
 import { RunOperationConflictError } from '@pact/persistence'
 
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
-import type { ActiveExecution, NativeObservation } from '../conversation-types'
 
 import { recordDiagnostic } from '../../../diagnostics/utility-log'
 import {
@@ -38,18 +31,19 @@ import {
   NativeThreadOccupiedError,
   PermissionModeRejectedError,
 } from '../agent-execution-error'
-import { pathlessExecutionInput, restoreExecutionInput } from '../execution-input'
+import { collaborationReadOnly, collaborationReviewMode } from '../collaboration-prompt'
+import {
+  resolveSessionRoleConfig,
+  type ActiveExecution,
+  type NativeObservation,
+} from '../conversation-types'
 import { FrozenSourceReader } from '../frozen-source-reader'
-import { encodeNativeJsonFrame } from '../native-json-encoder'
 import { safeNativePermissionText } from '../native-permission-wait'
-import { NativeWorkingMemory } from '../native-working-memory'
 import { RunOutputArchiver, type CompletedNativeReceipt } from '../run-output-archiver'
-import { pendingContinuationFailureCopy } from './collaboration-and-handoff-coordinator'
 
 /**
  * Autonomous coordinator owning Run lifecycle execution, single-writer output archiving
- * (`RunOutputArchiver`), workspace-change finalization, confirmed-unsent reexecution,
- * and grouped `RunExecutionHost` port construction.
+ * (`RunOutputArchiver`), workspace-change finalization, and grouped `RunExecutionHost` port construction.
  */
 export class RunExecutor {
   private readonly finalizingWorkspaceChanges = new Map<
@@ -80,69 +74,11 @@ export class RunExecutor {
     run: AgentRun,
     initialPrompt: AgentPromptEnvelope,
     cwd: string,
-    settings: DefaultSessionSettings,
+    settings: SessionSettings,
     executablePaths: Record<RuntimeAgentId, string>,
   ): Promise<void> {
     return this.trackExecution(run, async (execution) => {
-      const mayContinue =
-        this.core.conversations.internalMessage(run.userMessageId, run.sessionId)?.route?.type ===
-        'all'
-      let markPrimarySettled: (() => void) | undefined
-      if (mayContinue) {
-        execution.currentRunSettled = {
-          runId: run.id,
-          promise: new Promise<void>((resolve) => {
-            markPrimarySettled = resolve
-          }),
-        }
-      }
-      try {
-        await this.executeAttempts(execution, run, initialPrompt, cwd, settings, executablePaths)
-        if (mayContinue) {
-          const primaryStatus = this.core.conversations.findRun(run.id)?.status
-          if (primaryStatus && !['starting', 'running', 'recovering'].includes(primaryStatus)) {
-            await this.finalizeWorkspaceChanges(run.id)
-          }
-        }
-      } finally {
-        markPrimarySettled?.()
-      }
-      if (this.core.conversations.findRun(run.id)?.status !== 'completed') return
-      const primaryRunId = run.id
-      try {
-        await this.core.collaboration.executeRoutedContinuation(
-          execution,
-          run.userMessageId,
-          cwd,
-          settings,
-          executablePaths,
-        )
-      } catch (error) {
-        if (execution.run.id !== primaryRunId) {
-          throw error
-        }
-        if (
-          !this.core.disposed &&
-          !execution.abortController.signal.aborted &&
-          !execution.continuationAbortController?.signal.aborted &&
-          !execution.cancelledByUser
-        ) {
-          const activePair = resolveActiveAgentPair(settings)
-          const targetAgentId: RuntimeAgentId = isAgentInPair(run.agentId, activePair)
-            ? otherAgent(run.agentId, activePair)
-            : activePair[0] === run.agentId
-              ? activePair[1]
-              : activePair[0]
-          this.core.publish(
-            this.core.conversations.failPendingRoutedContinuation(
-              run.sessionId,
-              run.userMessageId,
-              targetAgentId,
-              pendingContinuationFailureCopy(targetAgentId, error),
-            ),
-          )
-        }
-      }
+      await this.executeAttempts(execution, run, initialPrompt, cwd, settings, executablePaths)
     })
   }
 
@@ -182,6 +118,7 @@ export class RunExecutor {
       // oxlint-disable-next-line typescript/no-misused-promises -- Promise.finally awaits asynchronous resource cleanup on both settlement paths.
       .finally(async () => {
         let drainError: unknown
+        let workspaceFinalizeError: unknown
         try {
           const owner = this.core.nativeObservations.get(execution.run.id)
           const archiverForRun = owner?.archiver ?? execution.lastArchiver
@@ -229,7 +166,6 @@ export class RunExecutor {
                 owner.sourceReader?.retire()
                 this.core.recovery.clearBackgroundStop(owner)
                 this.core.nativeObservations.delete(execution.run.id)
-                void this.finalizeWorkspaceChanges(execution.run.id).catch(() => undefined)
                 owner.markReleased()
               }
             }
@@ -237,7 +173,11 @@ export class RunExecutor {
           if (drainError === undefined && archiverForRun?.failureRecordingError !== undefined) {
             drainError = archiverForRun.failureRecordingError
           }
-          await this.finalizeWorkspaceChanges(execution.run.id)
+          try {
+            await this.finalizeWorkspaceChanges(execution.run.id)
+          } catch (error: unknown) {
+            workspaceFinalizeError = error
+          }
           const settled = this.core.conversations.reconcileCompletedCollaboration(execution.run.id)
           if (settled) this.core.publish(settled)
           if (drainError !== undefined) throw drainError
@@ -246,6 +186,14 @@ export class RunExecutor {
           execution.streamBuffer = undefined
           const finished = this.core.conversations.findRun(execution.run.id)
           const task = this.core.conversations.collaboration(run.sessionId)
+          const hasQueuedDelegationHandoff =
+            finished?.status === 'completed' &&
+            finished.dispatchPhase === 'ended' &&
+            finished.nativeOutcome === 'completed' &&
+            (finished.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
+            this.core.conversations
+              .listDelegationsForParentRun(execution.run.id)
+              .some((entry) => entry.status === 'queued_on_turn')
           if (
             !this.core.disposed &&
             this.core.conversations.queueState(run.sessionId).input?.state === 'queued' &&
@@ -253,7 +201,8 @@ export class RunExecutor {
             (finished?.status !== 'completed' ||
               finished.dispatchPhase !== 'ended' ||
               finished.nativeOutcome !== 'completed' ||
-              !this.core.conversations.hasCompleteResponse(execution.run.id) ||
+              (!this.core.conversations.hasCompleteResponse(execution.run.id) &&
+                !hasQueuedDelegationHandoff) ||
               finished.nativeEffectsState === 'unknown' ||
               (task?.runId === execution.run.id && task.status === 'failed'))
           ) {
@@ -266,6 +215,18 @@ export class RunExecutor {
           }
           if (this.core.activeExecutions.get(run.sessionId) === execution) {
             this.core.activeExecutions.delete(run.sessionId)
+          }
+          if (!this.core.disposed && finished) {
+            if (workspaceFinalizeError !== undefined) {
+              this.core.delegations.settleAfterWorkspaceRecordFailure(
+                finished,
+                workspaceFinalizeError instanceof Error
+                  ? workspaceFinalizeError.message
+                  : 'Workspace changes could not be recorded.',
+              )
+            } else {
+              this.core.delegations.onRunSettled(finished)
+            }
           }
           if (!this.core.disposed) {
             this.core.publish(this.core.conversations.metadataPatch(run.sessionId))
@@ -391,121 +352,20 @@ export class RunExecutor {
     return task
   }
 
-  launchConfirmedUnsentReexecution(faultId: string, node: SchedulingHandoff): void {
-    const original =
-      node.freshnessGuard.runId && this.core.conversations.findRun(node.freshnessGuard.runId)
-    if (!original) return
-    const saved = this.core.conversations.executionInput(original.id)
-    const cached = this.core.adapters.get(`${original.sessionId}:${original.agentId}`)
-    const settings = this.core.sessions.findSettingsRevision(
-      original.sessionId,
-      original.settingsRevision,
-    )
-    if (
-      !saved?.proof ||
-      !cached ||
-      !this.core.adapterOwnsExecutor(cached.adapter, saved.proof.executorId) ||
-      !settings ||
-      this.core.gate.hasBlockingBackgroundWork(original.sessionId)
-    ) {
-      return
-    }
-    const snapshot = this.core.conversations.frozenExecutionEnvelope(original.id)
-    const originalHandoffCount = original.handoffMessageCount ?? 0
-    if (
-      originalHandoffCount > 0 &&
-      (snapshot.handoffContext?.length ?? 0) < originalHandoffCount &&
-      !snapshot.handoffSpine?.length
-    ) {
-      return
-    }
-    if (
-      snapshot.collaboration &&
-      (snapshot.collaboration.planVersion > 0 || Boolean(snapshot.collaboration.review?.verdict)) &&
-      !snapshot.planSummary
-    ) {
-      return
-    }
-    if (
-      originalHandoffCount > 0 &&
-      snapshot.peerWorkspaceChanges === undefined &&
-      this.core.workspaceChanges
-    ) {
-      const peerMessageIds = [
-        ...(snapshot.handoffSpine ?? [])
-          .filter((entry) => entry.speaker !== 'user')
-          .map((entry) => entry.messageId),
-        ...(snapshot.handoffContext ?? [])
-          .filter((entry) => entry.speaker !== 'user')
-          .map((entry) => entry.messageId),
-      ]
-      if (
-        peerMessageIds.length > 0 &&
-        this.core.conversations.recentPeerWorkspaceChangeCandidates({
-          sessionId: original.sessionId,
-          messageIds: peerMessageIds,
-          limit: 1,
-        }).length > 0
-      ) {
-        return
-      }
-    }
-    const prompt = restoreExecutionInput(
-      snapshot,
-      (image) => {
-        if (!this.core.images) {
-          throw new RunOperationConflictError('The original image source is unavailable.')
-        }
-        return this.core.images.resolve(original.sessionId, image)
-      },
-      this.core.conversations.skillInvocation(original.userMessageId),
-    )
-    const started = this.core.conversations.beginConfirmedUnsentReexecution({
-      operationId: randomUUID(),
-      faultId,
-      handoff: node,
-    })
-    if (!started.created) return
-    this.core.publish(started.patch)
-    void this.trackExecution(started.run, async (execution) => {
-      const prepared = await this.core.prepareSession(
-        original.sessionId,
-        execution.abortController.signal,
-        [original.agentId],
-      )
-      if (!prepared.ok) {
-        throw new AgentExecutionError('runtime_incompatible', prepared.error.message, false)
-      }
-      if (
-        this.core.adapters.get(`${original.sessionId}:${original.agentId}`)?.adapter !==
-          cached.adapter ||
-        !this.core.conversations.canDispatchReexecution(started.run.id)
-      ) {
-        throw new NativeInputWithheldError()
-      }
-      await this.executeAttempts(
-        execution,
-        started.run,
-        prompt,
-        prepared.value.projectDirectory,
-        settings,
-        prepared.value.executablePaths,
-      )
-      if (this.core.conversations.findRun(started.run.id)?.status === 'completed') {
-        await this.core.collaboration.executeRoutedContinuation(
-          execution,
-          started.run.userMessageId,
-          prepared.value.projectDirectory,
-          settings,
-          prepared.value.executablePaths,
-        )
-      }
-    })
+  isFinalizingWorkspaceChanges(runId: string): boolean {
+    return this.finalizingWorkspaceChanges.has(runId)
   }
 
   ownsFrozenSourceRoot(run: AgentRun): boolean {
     const saved = this.core.conversations.findRun(run.id)
-    const binding = this.core.conversations.nativeContext(run.sessionId, run.agentId)
+    if (saved?.rolePersistence === 'ephemeral_cold') {
+      return (
+        !saved.forkSourceRunId &&
+        saved.controlDisposition !== 'abandoned' &&
+        saved.dispatchPhase !== 'ended'
+      )
+    }
+    const binding = this.core.conversations.nativeContext(run.sessionId, run.agentId, run.roleId)
     // A merely prepared/failed replacement candidate is not committed source
     // ownership loss. Its previous live root keeps only its original grant.
     return Boolean(
@@ -513,7 +373,8 @@ export class RunExecutor {
       !saved.forkSourceRunId &&
       saved.controlDisposition !== 'abandoned' &&
       saved.dispatchPhase !== 'ended' &&
-      this.core.conversations.latestAgentRun(run.sessionId, run.agentId)?.id === run.id &&
+      this.core.conversations.latestAgentRun(run.sessionId, run.agentId, undefined, run.roleId)
+        ?.id === run.id &&
       (!binding ||
         (binding.bindingGeneration === (run.bindingGeneration ?? 1) &&
           (!saved.nativeSessionId || binding.nativeSessionId === saved.nativeSessionId))),
@@ -549,13 +410,15 @@ export class RunExecutor {
     ) {
       return
     }
-    const binding = this.core.conversations.nativeContext(run.sessionId, run.agentId)
-    if (
-      !binding ||
-      binding.nativeSessionId !== run.nativeSessionId ||
-      binding.bindingGeneration !== (run.bindingGeneration ?? 1)
-    ) {
-      return
+    if (run.rolePersistence !== 'ephemeral_cold') {
+      const binding = this.core.conversations.nativeContext(run.sessionId, run.agentId, run.roleId)
+      if (
+        !binding ||
+        binding.nativeSessionId !== run.nativeSessionId ||
+        binding.bindingGeneration !== (run.bindingGeneration ?? 1)
+      ) {
+        return
+      }
     }
     const patch = this.core.conversations.reconcileCompletedCollaboration(runId)
     if (patch) this.core.publish(patch)
@@ -576,7 +439,7 @@ export class RunExecutor {
     run: AgentRun,
     promptEnvelope: AgentPromptEnvelope,
     cwd: string,
-    settings: DefaultSessionSettings,
+    settings: SessionSettings,
     executablePaths: Record<RuntimeAgentId, string>,
   ): Promise<void> {
     const diagnosticStartedAt = Date.now()
@@ -596,16 +459,27 @@ export class RunExecutor {
       agentId: run.agentId,
     })
     let context: ReturnType<ConversationRuntimeCore['conversations']['nativeContext']>
-    let peerAssistanceAllowed = false
+    const peerAssistanceAllowed = false
     const signal = execution.abortController.signal
+    const isEphemeralCold = run.rolePersistence === 'ephemeral_cold'
     let adapter: AgentAdapter
     try {
-      context = this.core.conversations.nativeContext(run.sessionId, run.agentId)
-      peerAssistanceAllowed =
-        !run.collaboration &&
-        this.core.conversations.internalMessage(run.userMessageId, run.sessionId)?.route?.type !==
-          'all'
-      const recordingIssue = await this.core.workspaceChanges?.start(run, signal)
+      context = isEphemeralCold
+        ? undefined
+        : this.core.conversations.nativeContext(run.sessionId, run.agentId, run.roleId)
+      const resolvedPreStartRole = resolveSessionRoleConfig(settings, run.agentId, run.roleId, {
+        allowLegacyFallback: true,
+      })
+      const preStartReadOnly =
+        run.turnWriteAccess === 'read_only' ||
+        (run.roleCapability ?? resolvedPreStartRole.roleCapability) === 'read_only' ||
+        collaborationReadOnly(
+          this.core.conversations.collaboration(run.sessionId, run.id, false),
+          this.core.conversations.collaborationTurnAuthorization(run.id),
+        )
+      const recordingIssue = preStartReadOnly
+        ? undefined
+        : await this.core.workspaceChanges?.start(run, signal)
       if (recordingIssue) {
         this.core.publish(
           this.core.conversations.recordWorkspaceRecordingUnavailable(run.id, recordingIssue),
@@ -620,16 +494,22 @@ export class RunExecutor {
       )
       execution.adapter = adapter
       this.core.archiveAndQuit.nativeMetadataChanged()
-      const currentBinding = this.core.conversations.nativeContext(run.sessionId, run.agentId)
-      if (
-        currentBinding &&
-        (currentBinding.continuationState !== 'ready' ||
-          currentBinding.bindingGeneration !== run.bindingGeneration ||
-          (run.nativeSessionId && currentBinding.nativeSessionId !== run.nativeSessionId))
-      ) {
-        throw new RunOperationConflictError(
-          'The native binding is no longer ready for this prepared task.',
+      if (!isEphemeralCold) {
+        const currentBinding = this.core.conversations.nativeContext(
+          run.sessionId,
+          run.agentId,
+          run.roleId,
         )
+        if (
+          currentBinding &&
+          (currentBinding.continuationState !== 'ready' ||
+            currentBinding.bindingGeneration !== run.bindingGeneration ||
+            (run.nativeSessionId && currentBinding.nativeSessionId !== run.nativeSessionId))
+        ) {
+          throw new RunOperationConflictError(
+            'The native binding is no longer ready for this prepared task.',
+          )
+        }
       }
       if (!this.ownsExecution(execution, run.id)) return
       this.retireChangedSourceGrants(run.sessionId, run.agentId)
@@ -685,6 +565,7 @@ export class RunExecutor {
     let injectedCutoffIds: string[] = []
     let workspaceSyncThroughSeq = -1
     const markInjectedCutoffs = (options?: { onlyIfAccepted?: boolean }): void => {
+      if (isEphemeralCold) return
       if (!options?.onlyIfAccepted) {
         dispatchAcceptedOrEnded = true
       } else if (!dispatchAcceptedOrEnded) {
@@ -700,6 +581,7 @@ export class RunExecutor {
           run.agentId,
           currentBindingGen,
           injectedCutoffIds,
+          run.roleId,
         )
         if (marked.length > 0) cutoffsMarked = true
       }
@@ -709,6 +591,7 @@ export class RunExecutor {
           run.agentId,
           currentBindingGen,
           workspaceSyncThroughSeq,
+          run.roleId,
         )
       }
     }
@@ -788,7 +671,8 @@ export class RunExecutor {
         this.core.workspaceChanges?.observeUncertainEffects(run.id)
       },
       onCodexTitleUpdated: () => {
-        const binding = this.core.conversations.nativeContext(run.sessionId, 'codex')
+        if (isEphemeralCold || (run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID) return
+        const binding = this.core.conversations.nativeContext(run.sessionId, 'codex', run.roleId)
         if (binding?.nativeSessionId) {
           this.core.interactions.observeNativeTitle(
             run.sessionId,
@@ -837,16 +721,19 @@ export class RunExecutor {
         return undefined
       }
       const saved = this.core.conversations.findRun(run.id)
-      const closingContext = this.core.conversations.nativeContext(run.sessionId, run.agentId)
+      const closingContext = isEphemeralCold
+        ? undefined
+        : this.core.conversations.nativeContext(run.sessionId, run.agentId, run.roleId)
       return saved &&
         saved.controlDisposition !== 'abandoned' &&
         saved.executorId === shutdown.executorId &&
         saved.nativeSessionId === shutdown.nativeSessionId &&
         saved.nativeTurnId === shutdown.nativeTurnId &&
         saved.bindingGeneration === shutdown.bindingGeneration &&
-        closingContext?.lastRunId === run.id &&
-        closingContext.nativeSessionId === shutdown.nativeSessionId &&
-        closingContext.bindingGeneration === shutdown.bindingGeneration
+        (isEphemeralCold ||
+          (closingContext?.lastRunId === run.id &&
+            closingContext.nativeSessionId === shutdown.nativeSessionId &&
+            closingContext.bindingGeneration === shutdown.bindingGeneration))
         ? shutdown
         : undefined
     }
@@ -938,7 +825,38 @@ export class RunExecutor {
       owner.sourceReader?.retire()
       this.core.recovery.clearBackgroundStop(owner)
       this.core.nativeObservations.delete(run.id)
-      void this.finalizeWorkspaceChanges(run.id).catch(() => undefined)
+      const isDeferredBackgroundRelease = !this.core.activeExecutions.has(run.sessionId)
+      void this.finalizeWorkspaceChanges(run.id).then(
+        () => {
+          if (
+            !isDeferredBackgroundRelease ||
+            this.core.disposed ||
+            this.core.activeExecutions.has(run.sessionId)
+          ) {
+            return undefined
+          }
+          const settledRun = this.core.conversations.findRun(run.id)
+          if (settledRun) this.core.delegations.onRunSettled(settledRun)
+          return undefined
+        },
+        (error: unknown) => {
+          if (
+            !isDeferredBackgroundRelease ||
+            this.core.disposed ||
+            this.core.activeExecutions.has(run.sessionId)
+          ) {
+            return undefined
+          }
+          const settledRun = this.core.conversations.findRun(run.id)
+          if (settledRun) {
+            this.core.delegations.settleAfterWorkspaceRecordFailure(
+              settledRun,
+              error instanceof Error ? error.message : 'Workspace changes could not be recorded.',
+            )
+          }
+          return undefined
+        },
+      )
       owner.markReleased()
     }
     owner.release = release
@@ -947,6 +865,8 @@ export class RunExecutor {
       id: run.id,
       sessionId: run.sessionId,
       agentId: run.agentId,
+      roleId: run.roleId ?? LEAD_ROLE_ID,
+      rolePersistence: run.rolePersistence,
       bindingGeneration: run.bindingGeneration ?? 1,
       executorId: this.core.conversations.findRun(run.id)?.executorId ?? adapter.executorId,
       valid: () =>
@@ -975,24 +895,25 @@ export class RunExecutor {
       promptEnvelope.inputBatchRef = originalInputBatch ?? promptEnvelope.inputBatchRef
       promptEnvelope.requiredInputScopeRef =
         promptEnvelope.collaborationAuthorization?.sourceManifestRef ?? undefined
-      if (!run.reexecutedFromRunId) {
-        this.core.contextBroker.inlineCurrentComments(promptEnvelope, {
-          sessionId: run.sessionId,
-          runId: run.id,
-          batchId: promptEnvelope.inputBatchRef?.id,
-        })
-        this.core.contextBroker.attachWorkspaceStateEvents(
-          promptEnvelope,
-          run.sessionId,
-          run.agentId,
-          run.bindingGeneration ?? 1,
-        )
-        this.core.contextBroker.attachPlanSummary(promptEnvelope, run.sessionId, run.id)
-      }
-      workspaceSyncThroughSeq = Math.max(
-        -1,
-        ...(promptEnvelope.workspaceStateEvents ?? []).map((entry) => entry.sequence),
+      this.core.contextBroker.inlineCurrentComments(promptEnvelope, {
+        sessionId: run.sessionId,
+        runId: run.id,
+        batchId: promptEnvelope.inputBatchRef?.id,
+      })
+      this.core.contextBroker.attachWorkspaceStateEvents(
+        promptEnvelope,
+        run.sessionId,
+        run.agentId,
+        run.bindingGeneration ?? 1,
+        { roleId: run.roleId, ephemeralCold: isEphemeralCold },
       )
+      this.core.contextBroker.attachPlanSummary(promptEnvelope, run.sessionId, run.id)
+      workspaceSyncThroughSeq = isEphemeralCold
+        ? -1
+        : Math.max(
+            -1,
+            ...(promptEnvelope.workspaceStateEvents ?? []).map((entry) => entry.sequence),
+          )
       const runSession = this.core.sessions.find(run.sessionId)
       const authorizedCutoffIds = this.core.sendAndSteer.authorizedCutoffsForEnvelope(
         run,
@@ -1005,6 +926,7 @@ export class RunExecutor {
         run.bindingGeneration ?? 1,
         promptEnvelope,
         authorizedCutoffIds,
+        { roleId: run.roleId, ephemeralCold: isEphemeralCold },
       )
       promptEnvelope.sourceGrant =
         promptEnvelope.collaboration ||
@@ -1012,6 +934,7 @@ export class RunExecutor {
         promptEnvelope.handoffContext?.some((source) => source.inputBatchRef) ||
         Boolean(promptEnvelope.handoffSpine?.length) ||
         Boolean(promptEnvelope.handoffImages?.length) ||
+        Boolean(promptEnvelope.delegationResolution?.reportRef) ||
         authorizedCutoffIds.length > 0
           ? { runId: run.id, grant: generation }
           : undefined
@@ -1044,21 +967,57 @@ export class RunExecutor {
           authorizedCutoffIds,
         )
       }
+      const resolvedRoleConfig = resolveSessionRoleConfig(settings, run.agentId, run.roleId, {
+        allowLegacyFallback: true,
+      })
+      const effectiveRoleId = run.roleId ?? resolvedRoleConfig.roleId
+      const effectiveRoleSlug = run.roleSlug ?? resolvedRoleConfig.roleSlug
+      const effectiveRoleCapability = run.roleCapability ?? resolvedRoleConfig.roleCapability
+      const effectiveTurnWriteAccess =
+        run.turnWriteAccess === 'read_only' ||
+        effectiveRoleCapability === 'read_only' ||
+        collaborationReadOnly(
+          promptEnvelope.collaboration,
+          promptEnvelope.collaborationAuthorization,
+        )
+          ? 'read_only'
+          : 'write'
+      const effectiveRolePersistence =
+        run.rolePersistence ??
+        deriveRolePersistence(effectiveRoleId, effectiveRoleCapability, effectiveTurnWriteAccess)
+      const effectiveSubagentDepth: 0 | 1 = run.delegationId ? 1 : 0
+      const effectiveModel = run.model ?? resolvedRoleConfig.model
+      const effectiveEffort = run.effort ?? resolvedRoleConfig.effort
+      const effectiveSpeed = run.speed ?? resolvedRoleConfig.speed
+
+      const isSideChat = Boolean(runSession?.parentSessionId)
       execution.promptEnvelope = promptEnvelope
       adapter.preflightPrompt?.({
         runId: run.id,
         sessionId: run.sessionId,
+        ...(isSideChat ? { isSideChat: true } : {}),
+        roleId: effectiveRoleId,
+        roleSlug: effectiveRoleSlug,
+        roleCapability: effectiveRoleCapability,
+        rolePersistence: effectiveRolePersistence,
+        turnWriteAccess: effectiveTurnWriteAccess,
+        subagentDepth: effectiveSubagentDepth,
+        ...(run.delegationId ? { delegationId: run.delegationId } : {}),
+        ...(resolvedRoleConfig.instructions
+          ? { roleInstructions: resolvedRoleConfig.instructions }
+          : {}),
         cwd,
         promptEnvelope,
         ...(context?.nativeSessionId ? { nativeSessionId: context.nativeSessionId } : {}),
         permissionMode: run.permissionMode,
         peerAssistanceAllowed,
-        model: run.model,
-        effort: run.effort,
-        speed: run.speed ?? 'native',
+        model: effectiveModel,
+        effort: effectiveEffort,
+        speed: effectiveSpeed,
       })
       const titleSource = runSession?.titleSource
       if (
+        effectiveSubagentDepth === 0 &&
         (titleSource === 'placeholder' || titleSource === 'local') &&
         !this.core.conversations.forkOperation(run.sessionId)
       ) {
@@ -1072,79 +1031,8 @@ export class RunExecutor {
         )
       }
       promptEnvelope.targetAgentId = run.agentId
-      let recovery: RunRecoveryPort | undefined
-      const schedulingSettings = this.core.conversations.schedulingSettings()
-      if (schedulingSettings.enabled) {
-        let captureMemory: ReturnType<NativeWorkingMemory['reserve']> | undefined
-        try {
-          captureMemory = new NativeWorkingMemory().reserve(8 * 1024 * 1024 + 128 * 1024)
-          const captured = await this.core.conversations.captureExecutionInput({
-            runId: run.id,
-            nativeGeneration: generation,
-            requested: {
-              provider: run.agentId,
-              model: settings.agents[run.agentId].model,
-              effort: settings.agents[run.agentId].effort,
-              speed: run.speed ?? 'native',
-              permissionMode: run.permissionMode ?? 'native',
-            },
-            source: encodeNativeJsonFrame(pathlessExecutionInput(promptEnvelope), signal),
-            signal,
-          })
-          const original = run.reexecutedFromRunId
-            ? this.core.conversations.executionInput(run.reexecutedFromRunId)
-            : undefined
-          if (captured) {
-            recovery = {
-              inputSha256: captured.inputSha256,
-              ...(original?.effective && original.proof
-                ? {
-                    expected: {
-                      settings: original.effective,
-                      executorId: original.proof.executorId,
-                      nativeSessionId: original.proof.nativeSessionId,
-                    },
-                    canDispatch: () =>
-                      currentControl() &&
-                      !signal.aborted &&
-                      !this.core.interactions.pendingNativeInteractions(run.sessionId).length &&
-                      this.core.conversations.canDispatchReexecution(run.id),
-                  }
-                : {}),
-              recordEffectiveSettings: (effective, identity) => {
-                if (stillOwned()) {
-                  this.core.conversations.recordEffectiveExecutionSettings(
-                    run.id,
-                    generation,
-                    effective,
-                    identity,
-                  )
-                }
-              },
-              recordConfirmedUnsent: (boundary, identity) => {
-                if (stillOwned()) {
-                  this.core.conversations.recordConfirmedUnsent(
-                    run.id,
-                    generation,
-                    boundary,
-                    identity,
-                  )
-                }
-              },
-            }
-          }
-        } catch (error) {
-          if (signal.aborted || run.reexecutedFromRunId) throw error
-        } finally {
-          captureMemory?.release()
-        }
-      }
-      if (run.reexecutedFromRunId && (!recovery?.expected || !recovery.canDispatch?.())) {
-        throw new NativeInputWithheldError()
-      }
 
       const host: RunExecutionHost = {
-        recovery,
         lifecycle: {
           recordExecutor: (executorId) => {
             if (stillOwned()) {
@@ -1536,6 +1424,89 @@ export class RunExecutor {
           recordInputResult: (outcome) => {
             if (stillOwned()) this.core.conversations.recordWorkflowInputResult(run.id, outcome)
           },
+          validateDelegation:
+            (run.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
+            !run.delegationId &&
+            !isSideChat &&
+            !promptEnvelope.collaborationAuthorization?.replyIntentBasis &&
+            !(
+              promptEnvelope.collaboration &&
+              !isCollaborationOpenMode(promptEnvelope.collaboration) &&
+              promptEnvelope.collaboration.stage === 'reply'
+            ) &&
+            !collaborationReviewMode(
+              promptEnvelope.collaboration,
+              promptEnvelope.collaborationAuthorization,
+            )
+              ? (req) => {
+                  if (!stillOwned()) {
+                    return {
+                      ok: false,
+                      code: 'unauthorized_caller',
+                      message: 'This delegation request belongs to a retired Lead turn.',
+                      nextStep: 'Finish this turn without delegating.',
+                    }
+                  }
+                  return this.core.conversations.validateRoleDelegation({
+                    sessionId: run.sessionId,
+                    parentRunId: run.id,
+                    rootUserMessageId: run.userMessageId,
+                    roleSlug: req.roleSlug,
+                    goal: req.goal,
+                    doneCriteria: req.doneCriteria,
+                    contextRefs: req.contextRefs,
+                    suggestedPaths: req.suggestedPaths,
+                    forbidWriteRoles:
+                      effectiveTurnWriteAccess === 'read_only' ||
+                      collaborationReadOnly(
+                        promptEnvelope.collaboration,
+                        promptEnvelope.collaborationAuthorization,
+                      ),
+                  })
+                }
+              : undefined,
+          enqueueDelegation:
+            (run.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
+            !run.delegationId &&
+            !isSideChat &&
+            !promptEnvelope.collaborationAuthorization?.replyIntentBasis &&
+            !(
+              promptEnvelope.collaboration &&
+              !isCollaborationOpenMode(promptEnvelope.collaboration) &&
+              promptEnvelope.collaboration.stage === 'reply'
+            ) &&
+            !collaborationReviewMode(
+              promptEnvelope.collaboration,
+              promptEnvelope.collaborationAuthorization,
+            )
+              ? (req) => {
+                  if (!stillOwned()) {
+                    return {
+                      ok: false,
+                      code: 'unauthorized_caller',
+                      message: 'This delegation request belongs to a retired Lead turn.',
+                      nextStep: 'Finish this turn without delegating.',
+                    }
+                  }
+                  return this.core.conversations.enqueueRoleDelegation({
+                    sessionId: run.sessionId,
+                    parentRunId: run.id,
+                    rootUserMessageId: run.userMessageId,
+                    nativeCallId: req.nativeCallId,
+                    roleSlug: req.roleSlug,
+                    goal: req.goal,
+                    doneCriteria: req.doneCriteria,
+                    contextRefs: req.contextRefs,
+                    suggestedPaths: req.suggestedPaths,
+                    forbidWriteRoles:
+                      effectiveTurnWriteAccess === 'read_only' ||
+                      collaborationReadOnly(
+                        promptEnvelope.collaboration,
+                        promptEnvelope.collaborationAuthorization,
+                      ),
+                  })
+                }
+              : undefined,
         },
         interactions: {
           requestPermission: (request, ioSignal) =>
@@ -1549,6 +1520,17 @@ export class RunExecutor {
         host,
         runId: run.id,
         sessionId: run.sessionId,
+        ...(isSideChat ? { isSideChat: true } : {}),
+        roleId: effectiveRoleId,
+        roleSlug: effectiveRoleSlug,
+        roleCapability: effectiveRoleCapability,
+        rolePersistence: effectiveRolePersistence,
+        turnWriteAccess: effectiveTurnWriteAccess,
+        subagentDepth: effectiveSubagentDepth,
+        ...(run.delegationId ? { delegationId: run.delegationId } : {}),
+        ...(resolvedRoleConfig.instructions
+          ? { roleInstructions: resolvedRoleConfig.instructions }
+          : {}),
         permissionMode: run.permissionMode,
         ...(context?.nativeSessionId ? { nativeSessionId: context.nativeSessionId } : {}),
         nativeGeneration: generation,
@@ -1556,9 +1538,9 @@ export class RunExecutor {
         peerAssistanceAllowed,
         cwd,
         promptEnvelope,
-        model: settings.agents[run.agentId].model,
-        effort: settings.agents[run.agentId].effort,
-        speed: run.speed ?? 'native',
+        model: effectiveModel,
+        effort: effectiveEffort,
+        speed: effectiveSpeed,
       }
 
       if (!this.ownsExecution(execution, run.id)) return
@@ -1610,7 +1592,10 @@ export class RunExecutor {
           this.core.conversations.settleKnownNativeEnding(run.id, archiver.outputFailure),
         )
         const settledRun = this.core.conversations.findRun(run.id)
-        const titleBinding = this.core.conversations.nativeContext(run.sessionId, run.agentId)
+        const titleBinding =
+          isEphemeralCold || (run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID
+            ? undefined
+            : this.core.conversations.nativeContext(run.sessionId, run.agentId, run.roleId)
         if (
           settledRun?.status === 'completed' &&
           titleBinding?.nativeSessionId &&
@@ -1744,9 +1729,10 @@ export class RunExecutor {
         if (withheldSettled) {
           restorePreDispatchBinding(this.core.conversations.findRun(run.id)!, true)
         }
-        const currentContext = this.core.conversations.nativeContext(run.sessionId, run.agentId)
-        const unsentProof = this.core.conversations.executionInput(run.id)?.proof
-        const unsentReadyQuotaOrAuthRejection = Boolean(
+        const currentContext = isEphemeralCold
+          ? undefined
+          : this.core.conversations.nativeContext(run.sessionId, run.agentId, run.roleId)
+        const confirmedUnsentBinding = Boolean(
           context?.continuationState === 'ready' &&
           currentContext &&
           currentContext.nativeSessionId === context.nativeSessionId &&
@@ -1760,27 +1746,6 @@ export class RunExecutor {
           !this.core.interactions.pendingNativeInteractions(run.sessionId).length &&
           ['authentication_required', 'quota_or_rate_limit'].includes(failure.kind),
         )
-        const confirmedUnsentBinding = Boolean(
-          unsentReadyQuotaOrAuthRejection ||
-          (unsentProof &&
-            currentContext &&
-            !saved.nativeTurnId &&
-            !saved.nativeOutcome &&
-            (saved.nativeEffectsState === undefined ||
-              ['not_dispatched', 'settled'].includes(saved.nativeEffectsState)) &&
-            currentContext.nativeSessionId === unsentProof.nativeSessionId &&
-            currentContext.bindingGeneration === unsentProof.bindingGeneration &&
-            currentContext.executorId === unsentProof.executorId &&
-            this.core.adapterOwnsExecutor(adapter, unsentProof.executorId) &&
-            !adapter.hasActiveBackgroundWork?.(run.id) &&
-            !this.core.interactions.pendingNativeInteractions(run.sessionId).length &&
-            ![
-              'permission_blocked',
-              'runtime_incompatible',
-              'context_resume_failed',
-              'native_session_occupied',
-            ].includes(failure.kind)),
-        )
         if (confirmedUnsentBinding) {
           this.core.publish(
             this.core.conversations.setContinuation(
@@ -1789,6 +1754,8 @@ export class RunExecutor {
               'ready',
               undefined,
               run.bindingGeneration,
+              undefined,
+              run.roleId,
             ),
           )
         }
@@ -1823,47 +1790,52 @@ export class RunExecutor {
                   !saved.nativeOutcome &&
                   !runDeliveryPossible))) ||
               capacityRefusedBeforeStartup))
-        if (
-          error instanceof NativeThreadOccupiedError ||
-          error instanceof NativeThreadArchivedError
-        ) {
-          this.core.publish(
-            this.core.conversations.setContinuation(
-              run.sessionId,
-              run.agentId,
-              'recovery_required',
-              failure.message,
-              run.bindingGeneration,
-              {
-                kind: failure.kind,
-                message: safeNativePermissionText(failure.message, 1024),
-                action: 'rebuild',
-              },
-            ),
-          )
-        } else if (failure.kind === 'context_resume_failed') {
-          this.core.publish(
-            this.core.conversations.markNativeContextsMissing(
-              run.sessionId,
-              [run.agentId],
-              safeNativePermissionText(failure.message, 1024),
-            ),
-          )
-        } else if (!unchangedReadyBinding) {
-          this.core.publish(
-            this.core.conversations.setContinuation(
-              run.sessionId,
-              run.agentId,
-              'recovery_required',
-              safeNativePermissionText(failure.message, 240),
-              run.bindingGeneration,
-              {
-                kind: failure.kind,
-                message: safeNativePermissionText(failure.message, 1024),
-                action: 'retry',
-              },
-            ),
-          )
+        if (!isEphemeralCold) {
+          if (
+            error instanceof NativeThreadOccupiedError ||
+            error instanceof NativeThreadArchivedError
+          ) {
+            this.core.publish(
+              this.core.conversations.setContinuation(
+                run.sessionId,
+                run.agentId,
+                'recovery_required',
+                failure.message,
+                run.bindingGeneration,
+                {
+                  kind: failure.kind,
+                  message: safeNativePermissionText(failure.message, 1024),
+                  action: 'rebuild',
+                },
+                run.roleId,
+              ),
+            )
+          } else if (failure.kind === 'context_resume_failed') {
+            this.core.publish(
+              this.core.conversations.markNativeContextsMissing(
+                run.sessionId,
+                [run.agentId],
+                safeNativePermissionText(failure.message, 1024),
+                [run.roleId ?? LEAD_ROLE_ID],
+              ),
+            )
+          } else if (!unchangedReadyBinding) {
+            this.core.publish(
+              this.core.conversations.setContinuation(
+                run.sessionId,
+                run.agentId,
+                'recovery_required',
+                safeNativePermissionText(failure.message, 240),
+                run.bindingGeneration,
+                {
+                  kind: failure.kind,
+                  message: safeNativePermissionText(failure.message, 1024),
+                  action: 'retry',
+                },
+                run.roleId,
+              ),
+            )
+          }
         }
       } else {
         this.core.workspaceChanges?.observeUncertainEffects(run.id)

@@ -668,23 +668,33 @@ describe.skipIf(process.platform === 'win32')('Runtime preparation utility', () 
       ],
     }
 
-    expect(RuntimePreparation.canCompleteOnboarding(twoReady)).toBe(true)
-    expect(RuntimePreparation.canCompleteOnboarding(oneReady)).toBe(false)
+    const noneReady = {
+      agents: [
+        { agentId: 'claude' as const, state: 'missing' as const, checkedAt },
+        { agentId: 'codex' as const, state: 'authentication_required' as const, checkedAt },
+        { agentId: 'agy' as const, state: 'missing' as const, checkedAt },
+      ],
+    }
 
-    expect(RuntimePreparation.validateActivePairReadiness(twoReady, 'codex', 'agy')).toEqual({
+    expect(RuntimePreparation.canCompleteOnboarding(twoReady)).toBe(true)
+    expect(RuntimePreparation.canCompleteOnboarding(oneReady)).toBe(true)
+    expect(RuntimePreparation.canCompleteOnboarding(noneReady)).toBe(false)
+
+    expect(RuntimePreparation.validateLeadReadiness(twoReady, 'codex')).toEqual({
       ok: true,
     })
-    expect(RuntimePreparation.validateActivePairReadiness(twoReady, 'agy', 'agy')).toMatchObject({
-      ok: false,
-      code: 'VALIDATION',
+    expect(RuntimePreparation.validateLeadReadiness(oneReady, 'agy')).toEqual({
+      ok: true,
     })
-    expect(RuntimePreparation.validateActivePairReadiness(twoReady, 'claude', 'agy')).toMatchObject(
-      {
-        ok: false,
-        code: 'RUNTIME_UNAVAILABLE',
-      },
-    )
-    expect(RuntimePreparation.validateActivePairReadiness(oneReady, 'codex', 'agy')).toMatchObject({
+    expect(RuntimePreparation.validateLeadReadiness(twoReady, 'claude')).toMatchObject({
+      ok: false,
+      code: 'RUNTIME_UNAVAILABLE',
+    })
+    expect(RuntimePreparation.validateLeadReadiness(oneReady, 'codex')).toMatchObject({
+      ok: false,
+      code: 'RUNTIME_UNAVAILABLE',
+    })
+    expect(RuntimePreparation.validateLeadReadiness(noneReady, 'agy')).toMatchObject({
       ok: false,
       code: 'RUNTIME_UNAVAILABLE',
     })

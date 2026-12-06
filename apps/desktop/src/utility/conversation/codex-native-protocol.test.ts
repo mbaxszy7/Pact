@@ -877,7 +877,7 @@ describe('Codex bounded native protocol', () => {
     }
   })
 
-  it.each(['peer', 'title'] as const)(
+  it.each(['title'] as const)(
     'uses one installed %s capability across resumed Turns; foreign and old completions do not consume root admission',
     async (kind) => {
       let installed: { url: string; name: string } | undefined

@@ -4,9 +4,9 @@ import { homedir } from 'node:os'
 import { resolve as resolvePath } from 'node:path'
 
 import type { AgentShutdownSettlement } from '@pact/agent-runtime'
-import type { RuntimeAgentId, SessionPermissionMode } from '@pact/contracts'
+import type { PactMcpServerName, SessionPermissionMode } from '@pact/contracts'
 
-import { nativePermissionRequestSchema } from '@pact/contracts'
+import { PACT_MCP_SERVER_NAMES, nativePermissionRequestSchema } from '@pact/contracts'
 
 import { OwnedProcessGroup } from '../../owned-process-group'
 import { AgentExecutionError, PermissionModeRejectedError } from '../agent-execution-error'
@@ -46,17 +46,31 @@ import {
   type ApprovalItem,
   type CodexAdapterRuntime,
   type CodexConnectionManagerPort,
+  type CodexLoadedThreadOwner,
   type CodexRelayPermissionInput,
   type CodexRunConfiguration,
   type CodexSettingsBarrier,
   type NativeBackground,
 } from './types'
 
+const MAX_LOADED_THREAD_OWNERS = 512
+
 /**
  * Deep connection, process-group, permission-relay, and settings manager for Codex app-server.
  */
 export class CodexConnectionManager implements CodexConnectionManagerPort {
   constructor(private readonly runtime: CodexAdapterRuntime) {}
+
+  rememberThreadOwner(threadId: string, owner: CodexLoadedThreadOwner): void {
+    this.runtime.loadedThreadOwners.delete(threadId)
+    this.runtime.loadedThreadOwners.set(threadId, owner)
+    while (this.runtime.loadedThreadOwners.size > MAX_LOADED_THREAD_OWNERS) {
+      const oldest = this.runtime.loadedThreadOwners.keys().next().value
+      if (!oldest) break
+      this.runtime.loadedThreadOwners.delete(oldest)
+      this.runtime.loadedThreadOwnersEvicted = true
+    }
+  }
 
   rememberThread(threadId: string, configuration?: CodexRunConfiguration): void {
     const value = configuration ?? this.runtime.loadedThreadConfigurations.get(threadId)
@@ -196,6 +210,13 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     }
     handled.add(key)
     if (method === 'item/tool/requestUserInput' || method === 'mcpServer/elicitation/request') {
+      if (input.readOnly && !input.promptEnvelope?.collaboration) {
+        await connection.respondError(
+          id,
+          'Interactive user questions and MCP elicitations are disabled during read-only specialist turns.',
+        )
+        return
+      }
       const endWait = connection.beginPermissionWait()
       try {
         const question =
@@ -250,6 +271,13 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
       await connection.respondError(
         id,
         'Pact does not yet have the native interaction UI required for this request. Native configuration was not changed.',
+      )
+      return
+    }
+    if (input.readOnly) {
+      await connection.respondError(
+        id,
+        'This turn is physically read-only. Workspace edits, shell commands, and permission escalations are denied.',
       )
       return
     }
@@ -451,11 +479,7 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     await connection.respond(id, response)
   }
 
-  async ensureConnection(
-    cwd: string,
-    peerTargetAgentId?: RuntimeAgentId,
-    nativeSessionId?: string,
-  ): Promise<CodexAppServerConnection> {
+  async ensureConnection(cwd: string): Promise<CodexAppServerConnection> {
     if (this.runtime.disposed || this.runtime.disposal)
       throw new AgentExecutionError('agent_process_crash', 'Codex is shutting down.', false)
     const storageRoot = resolvePath(
@@ -469,32 +493,15 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     const key = createHash('sha256')
       .update(JSON.stringify({ executable: this.runtime.executablePath, cwd, env }))
       .digest('hex')
-    const loadedThreadPeer =
-      nativeSessionId !== undefined
-        ? this.runtime.loadedThreadConfigurations.get(nativeSessionId)?.peerTargetAgentId
-        : undefined
-    const loadedPeerMismatch =
-      peerTargetAgentId !== undefined &&
-      ((this.runtime.connectionPeerTarget !== undefined &&
-        this.runtime.connectionPeerTarget !== peerTargetAgentId) ||
-        (loadedThreadPeer !== undefined && loadedThreadPeer !== peerTargetAgentId))
     if (
       this.runtime.connection?.isOpen &&
       this.runtime.processCwd === cwd &&
-      this.runtime.processEnvironmentKey === key &&
-      !loadedPeerMismatch
+      this.runtime.processEnvironmentKey === key
     ) {
-      if (peerTargetAgentId !== undefined && this.runtime.connectionPeerTarget === undefined) {
-        this.runtime.connectionPeerTarget = peerTargetAgentId
-      }
       return this.runtime.connection
     }
-    const startingKey = peerTargetAgentId !== undefined ? `${key}:${peerTargetAgentId}` : key
     if (this.runtime.connectionStarting) {
-      if (
-        this.runtime.connectionStarting.key === startingKey ||
-        this.runtime.connectionStarting.key === key
-      ) {
+      if (this.runtime.connectionStarting.key === key) {
         return this.runtime.connectionStarting.task
       }
       throw new AgentExecutionError(
@@ -503,11 +510,11 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
         false,
       )
     }
-    const task = this.openConnection(cwd, storageRoot, env, key, peerTargetAgentId).finally(() => {
+    const task = this.openConnection(cwd, storageRoot, env, key).finally(() => {
       if (this.runtime.connectionStarting?.task === task)
         this.runtime.connectionStarting = undefined
     })
-    this.runtime.connectionStarting = { key: startingKey, task }
+    this.runtime.connectionStarting = { key, task }
     return task
   }
 
@@ -516,7 +523,6 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     storageRoot: string,
     env: NodeJS.ProcessEnv,
     environmentKey: string,
-    peerTargetAgentId?: RuntimeAgentId,
   ): Promise<CodexAppServerConnection> {
     if (this.runtime.connection?.isOpen && this.runtime.hasActiveBackgroundWork())
       throw new AgentExecutionError(
@@ -527,7 +533,6 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     const previous = this.runtime.connection
     if (previous) {
       this.detachConnection(previous)
-      this.runtime.peerServerName = `pact_peer_${randomUUID().replaceAll('-', '')}`
     }
     if (previous) await this.closeConnection(previous, new Error('Codex connection replaced.'))
     await this.runtime.closingConnection
@@ -583,7 +588,8 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     this.runtime.retiredNativeChildren.clear()
     this.runtime.loadedThreadIds.clear()
     this.runtime.loadedThreadConfigurations.clear()
-    this.runtime.connectionPeerTarget = peerTargetAgentId
+    this.runtime.loadedThreadOwners.clear()
+    this.runtime.loadedThreadOwnersEvicted = false
     return connection
   }
 
@@ -722,13 +728,14 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
           (Number(version[2]) === 159 && Number(version[3]) >= 2)),
       )
       // Only an observed Native generation proves immutable request-level Thread/Turn
-      // metadata. 0.167.0 retains that contract; keep the list exact rather than a range.
+      // metadata. 0.167.0 and 0.171.0 retain that contract; keep the list exact rather than a range.
       // Unknown versions select legacy before dispatch; a refused new request is never retried.
       this.runtime.nativeSourceContextSupported = Boolean(
         version &&
         version[1] === '0' &&
         ((version[2] === '163' && version[3] === '0') ||
-          (version[2] === '167' && version[3] === '0')),
+          (version[2] === '167' && version[3] === '0') ||
+          (version[2] === '171' && version[3] === '0')),
       )
       this.runtime.initialized = true
     } catch (error) {
@@ -753,7 +760,8 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     this.runtime.nativeSourceContextSupported = false
     this.runtime.loadedThreadIds.clear()
     this.runtime.loadedThreadConfigurations.clear()
-    this.runtime.connectionPeerTarget = undefined
+    this.runtime.loadedThreadOwners.clear()
+    this.runtime.loadedThreadOwnersEvicted = false
     for (const receipt of this.runtime.nativeRebuildReceipts.values()) {
       if (receipt.executorId !== connection.executorId) continue
       // Actual transport release is not initialization completion evidence.
@@ -1186,7 +1194,18 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     cwd: string,
     signal: AbortSignal,
     mode: SessionPermissionMode = 'native',
-  ): Promise<{ config: object; nativePolicy: object; settingsPolicy?: object | undefined }> {
+    options: {
+      readonly serverName?: PactMcpServerName | undefined
+      readonly readOnly?: boolean | undefined
+    } = {},
+  ): Promise<{
+    config: object
+    nativePolicy: object
+    settingsPolicy?: object | undefined
+    hasExternalMcpServers: boolean
+  }> {
+    const serverName = options.serverName ?? PACT_MCP_SERVER_NAMES.lead
+    const readOnly = options.readOnly === true
     const response = await connection.request(
       'config/read',
       { cwd, includeLayers: false },
@@ -1201,13 +1220,19 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
         false,
       )
     const servers = Reflect.get(config, 'mcp_servers') ?? {}
-    if (
-      servers &&
-      typeof servers === 'object' &&
-      Object.hasOwn(servers, this.runtime.peerServerName)
-    )
-      this.runtime.peerServerName = `pact_peer_${randomUUID().replaceAll('-', '')}`
-    this.runtime.connectionPeerTarget = this.runtime.currentPeerTarget
+    const externalMcpNames =
+      servers && typeof servers === 'object' && !Array.isArray(servers)
+        ? Object.keys(servers).filter((existingName) => existingName !== serverName)
+        : []
+    const disabledExternalMcpOverrides: Record<string, boolean> = {}
+    if (readOnly) {
+      for (const existingName of externalMcpNames) {
+        const formattedKey = /^[A-Za-z0-9_-]+$/u.test(existingName)
+          ? `mcp_servers.${existingName}.enabled`
+          : `mcp_servers."${existingName.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}".enabled`
+        disabledExternalMcpOverrides[formattedKey] = false
+      }
+    }
     const approvalPolicy = Reflect.get(config, 'approval_policy')
     const sandbox = Reflect.get(config, 'sandbox_mode')
     const reviewer = Reflect.get(config, 'approvals_reviewer') ?? 'user'
@@ -1226,8 +1251,9 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
             .filter((root) => root !== resolvePath(cwd))
             .toSorted()
         : undefined
-    const policy =
-      mode === 'native'
+    const policy = readOnly
+      ? { type: 'readOnly', networkAccess: false }
+      : mode === 'native'
         ? sandbox === 'danger-full-access'
           ? { type: 'dangerFullAccess' }
           : sandbox === 'read-only'
@@ -1248,8 +1274,13 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
         : mode === 'full'
           ? { type: 'dangerFullAccess' }
           : undefined
-    const settingsPolicy =
-      mode === 'native'
+    const settingsPolicy = readOnly
+      ? {
+          approvalPolicy: 'never',
+          approvalsReviewer: 'user',
+          sandboxPolicy: { type: 'readOnly', networkAccess: false },
+        }
+      : mode === 'native'
         ? approvalPolicy != null && (typeof profile === 'string' || policy)
           ? {
               approvalPolicy,
@@ -1265,21 +1296,26 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
             ...(mode === 'full' ? { sandboxPolicy: policy } : { permissions: ':workspace' }),
           }
     return {
-      // Override this one fresh name only. Native feature/MCP settings remain untouched.
+      // Capability-scoped Pact endpoint; read-only turns also explicitly disable all user MCP servers.
       config: {
-        ...(Object.hasOwn(config, 'sandbox_workspace_write') && workspace != null
+        ...(!readOnly && Object.hasOwn(config, 'sandbox_workspace_write') && workspace != null
           ? { sandbox_workspace_write: workspace }
           : {}),
-        [`mcp_servers.${this.runtime.peerServerName}`]: {
+        ...disabledExternalMcpOverrides,
+        [`mcp_servers.${serverName}`]: {
           url,
           startup_timeout_sec: 10,
           tool_timeout_sec: 10,
         },
       },
-      // Native selection restores only known configuration. Explicit presets are user choices.
-      // A loaded Thread applies settingsPolicy separately; resume overrides are not an ACK.
-      nativePolicy:
-        mode === 'native'
+      // Read-only turns unconditionally force sandbox='read-only' + approvalPolicy='never' across all paths.
+      nativePolicy: readOnly
+        ? {
+            approvalPolicy: 'never',
+            approvalsReviewer: 'user',
+            sandbox: 'read-only',
+          }
+        : mode === 'native'
           ? {
               ...(approvalPolicy == null ? {} : { approvalPolicy }),
               approvalsReviewer: reviewer,
@@ -1297,6 +1333,7 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
                 : { permissions: ':workspace' }),
             },
       settingsPolicy,
+      hasExternalMcpServers: externalMcpNames.length > 0,
     }
   }
 

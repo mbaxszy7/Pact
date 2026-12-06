@@ -260,6 +260,9 @@ export class WorkspaceChanges {
   // Run lifecycle hooks (called by RunExecutor)
 
   start(run: AgentRun, signal: AbortSignal): Promise<string | undefined> {
+    if (run.turnWriteAccess === 'read_only' || run.roleCapability === 'read_only') {
+      return Promise.resolve(undefined)
+    }
     const previous = this.preparingRuns.get(run.id)
     if (previous) return previous.attempt
     const session = this.sessions.find(run.sessionId)

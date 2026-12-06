@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentRunInput, AgentSteerInput } from '@pact/agent-runtime'
 import type { NativeProbeResult, NormalizedAgentEvent } from '@pact/contracts'
 
+import { defaultBuiltInAdvisorRole } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 
 import { AgentExecutionError } from '../agent-execution-error'
@@ -172,16 +173,8 @@ async function openTestDatabase() {
   db.sessionRepository.create(
     { id: sessionId, projectId, title: 'Codex audit', createdAt: now },
     {
-      primaryAgentId: 'codex',
-      secondaryAgentId: 'claude',
-      agents: {
-        codex: { model: null, effort: null },
-        claude: { model: null, effort: null },
-        agy: { model: null, effort: null },
-      },
-      maxDiscussionRounds: 6,
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: 'codex', model: null, effort: null },
+      roles: [defaultBuiltInAdvisorRole('claude')],
     },
   )
   return { db, repo: db.conversationRepository, sessionId }

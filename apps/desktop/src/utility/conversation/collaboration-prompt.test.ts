@@ -151,7 +151,7 @@ describe('adversarial review instructions', () => {
     expect(phase1Prompt).toContain('<appDataDir>/brain/<sessionId>/implementation_plan.md')
     expect(phase1Prompt).toContain('ArtifactMetadata')
     expect(phase1Prompt).not.toContain('<proposed_plan>')
-    expect(phase1Prompt).toContain('/plan @agy or /plan @claude')
+    expect(phase1Prompt).toContain('/plan @<read_only_role>')
   })
 
   it('scopes source-reader tool descriptions and instructions strictly to the resolved 3-tier capability', () => {

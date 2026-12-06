@@ -1,10 +1,9 @@
-import { sql } from 'drizzle-orm'
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { OPENAI_DECISION_MODEL } from '@pact/contracts'
+import { defaultBuiltInAdvisorRole } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 
 import desktopPackage from '../../../package.json'
@@ -127,132 +126,10 @@ function buildAgyCatalogSettings(
   effort: 'low' | 'medium' | 'high' | 'xhigh' | null,
 ) {
   return {
-    primaryAgentId: 'codex' as const,
-    secondaryAgentId: 'agy' as const,
-    agents: {
-      claude: { model: null, effort: null },
-      codex: { model: 'gpt-5.4', effort: null },
-      agy: { model, effort },
-    },
-    maxDiscussionRounds: 6,
-    maxReviewCycles: 3,
-    maxRepairAttempts: 3,
+    lead: { agentId: 'codex' as const, model: 'gpt-5.4', effort: null },
+    roles: [{ ...defaultBuiltInAdvisorRole('agy'), model, effort }],
   }
 }
-
-describe('Relay settings persist independently from native discovery', () => {
-  it('saves global intent without loading model catalogs, readiness or starting any Turn', async () => {
-    const f = await fixture(),
-      load = vi.spyOn(f.catalogs, 'loadModelCatalogs'),
-      readiness = vi.spyOn(f.runtime, 'inspectReadiness')
-    const repo = f.db.conversationRepository
-    expect(
-      await f.flow.saveSchedulingSettings({
-        expectedRevision: repo.schedulingSettings().revision,
-        enabled: true,
-        showIndicator: false,
-      }),
-    ).toMatchObject({ ok: true })
-    expect(f.flow.getSchedulingSettings()).toMatchObject({
-      ok: true,
-      value: {
-        enabled: true,
-        provider: 'openai',
-        model: OPENAI_DECISION_MODEL,
-        credential: { configured: false, revision: 0 },
-        showIndicator: false,
-      },
-    })
-    const state = f.flow.getSchedulingState({})
-    expect(state).toMatchObject({
-      ok: true,
-      value: {
-        context: null,
-        connection: { status: 'unconfirmed', checkedAt: null, expiresAt: null },
-      },
-    })
-    if (!state.ok) throw Error('Missing global scheduling state')
-    const serialized = JSON.stringify(state.value)
-    expect(serialized).not.toContain('ciphertext')
-    expect(serialized).not.toContain('key')
-    expect(load).not.toHaveBeenCalled()
-    expect(readiness).not.toHaveBeenCalled()
-    expect(f.db.drizzle.get(sql`SELECT count(*) AS n FROM agent_runs`)).toEqual({ n: 0 })
-    expect(repo.readSchedulingActivity({}).rows).toEqual([])
-    const beforeInvalid = repo.schedulingSettings(),
-      generationBeforeInvalid = repo.schedulingConfigurationGeneration()
-    // Retired selector fields are refused by the current settings schema before any discovery.
-    // oxlint-disable no-await-in-loop -- Each retired-selector refusal is observed serially.
-    for (const invalid of [
-      { expectedRevision: repo.schedulingSettings().revision, selection: null },
-      {
-        expectedRevision: repo.schedulingSettings().revision,
-        selection: { target: 'codex_luna', provider: 'codex', modelId: 'gpt-6-luna' },
-      },
-      { expectedRevision: repo.schedulingSettings().revision, provider: 'codex' },
-      { expectedRevision: repo.schedulingSettings().revision, model: 'gpt-6-luna' },
-      { expectedRevision: repo.schedulingSettings().revision, catalogIdentity: 'abc' },
-    ])
-      await expect(
-        // oxlint-disable-next-line typescript/unbound-method -- Reflect bypasses typing only at the deliberate invalid-settings boundary.
-        Reflect.apply(f.flow.saveSchedulingSettings, f.flow, [invalid]),
-      ).resolves.toMatchObject({ ok: false })
-    // oxlint-enable no-await-in-loop
-    expect(load).not.toHaveBeenCalled()
-    expect(repo.schedulingSettings()).toEqual(beforeInvalid)
-    expect(repo.schedulingConfigurationGeneration()).toBe(generationBeforeInvalid)
-  })
-
-  it('keeps Relay settings and generation unchanged when the coding native executable changes', async () => {
-    const f = await fixture()
-    vi.spyOn(f.runtime, 'inspectReadiness').mockResolvedValue({
-      ok: true,
-      value: {
-        firstUse: false,
-        agents: [
-          {
-            agentId: 'claude',
-            executablePath: process.execPath,
-            state: 'ready',
-            checkedAt: new Date().toISOString(),
-          },
-          {
-            agentId: 'codex',
-            executablePath: process.execPath,
-            state: 'ready',
-            checkedAt: new Date().toISOString(),
-          },
-          {
-            agentId: 'agy',
-            executablePath: process.execPath,
-            state: 'ready',
-            checkedAt: new Date().toISOString(),
-          },
-        ],
-      },
-    })
-    const load = vi.spyOn(f.catalogs, 'loadModelCatalogs')
-    const repo = f.db.conversationRepository
-    await f.flow.saveSchedulingSettings({
-      expectedRevision: repo.schedulingSettings().revision,
-      enabled: true,
-    })
-    const settings = f.flow.getSchedulingSettings(),
-      state = f.flow.getSchedulingState({}),
-      generation = repo.schedulingConfigurationGeneration(),
-      identity = f.runtime.catalogIdentity(process.cwd())
-    const before = await f.runtime.selectExecutable({
-      agentId: 'codex',
-      executablePath: process.execPath,
-    })
-    expect(before.ok).toBe(true)
-    expect(f.runtime.catalogIdentity(process.cwd())).not.toBe(identity)
-    expect(f.flow.getSchedulingSettings()).toEqual(settings)
-    expect(f.flow.getSchedulingState({})).toEqual(state)
-    expect(repo.schedulingConfigurationGeneration()).toBe(generation)
-    expect(load).not.toHaveBeenCalled()
-  })
-})
 
 describe.skipIf(process.platform === 'win32')(
   'Real zero-input Codex & Antigravity catalog transport, active-pair scoping, and cleanup',
@@ -670,10 +547,10 @@ rl.on('close', () => process.exit(0))
         value: { firstUse: true, agents },
       })
 
-      // First-use initial pair helper picks ('codex', 'agy'), never hardcoding ('claude', 'codex').
+      // First-use initial helper picks lead='codex' & advisor='agy', never hardcoding ('claude', 'codex').
       expect(DefaultSessionSettings.createInitialSettings(agents)).toMatchObject({
-        primaryAgentId: 'codex',
-        secondaryAgentId: 'agy',
+        lead: { agentId: 'codex' },
+        roles: [expect.objectContaining({ slug: 'advisor', agentId: 'agy' })],
       })
 
       const result = await f.catalogs.loadEditorState(f.directory)
@@ -681,10 +558,7 @@ rl.on('close', () => process.exit(0))
       if (!result.ok) throw new Error(result.error.message)
 
       // Claude was missing and unselected; Codex and Antigravity were automatically selected and loaded!
-      expect(result.value.recommendedPair).toEqual({
-        primaryAgentId: 'codex',
-        secondaryAgentId: 'agy',
-      })
+      expect(result.value.recommendedLeadAgentId).toBe('codex')
       expect(result.value.modelCatalogs.claude.status).toBe('unavailable')
       expect(result.value.modelCatalogs.codex.status).toBe('available')
       expect(result.value.modelCatalogs.agy).toEqual({
@@ -783,11 +657,8 @@ rl.on('close', () => process.exit(0))
         },
       })
 
-      // 1. Start loading ('claude', 'codex') — codex is held in model/list, agy is NOT spawned.
-      const pendingClaudeCodex = f.catalogs.loadEditorState(f.directory, {
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'codex',
-      })
+      // 1. Start loading ['claude', 'codex'] — codex is held in model/list, agy is NOT spawned.
+      const pendingClaudeCodex = f.catalogs.loadEditorState(f.directory, ['claude', 'codex'])
       await expect
         .poll(
           async () => (await f.readJsonl(f.codexFacts)).some((e) => e.method === 'model/list'),
@@ -800,11 +671,8 @@ rl.on('close', () => process.exit(0))
       const heldCodexPid = (await f.readJsonl(f.codexFacts)).find((e) => e.event === 'spawn')?.pid
       expect(heldCodexPid).toBeDefined()
 
-      // 2. Switch active pair to ('claude', 'agy') — cancels held codex probe and loads claude + agy!
-      const switchedResult = await f.catalogs.loadEditorState(f.directory, {
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'agy',
-      })
+      // 2. Switch requested agents to ['claude', 'agy'] — cancels held codex probe and loads claude + agy!
+      const switchedResult = await f.catalogs.loadEditorState(f.directory, ['claude', 'agy'])
       expect(await pendingClaudeCodex).toMatchObject({ ok: false })
       expect(() => process.kill(heldCodexPid!, 0)).toThrow(/ESRCH/u)
       expect(switchedResult).toMatchObject({
@@ -818,19 +686,10 @@ rl.on('close', () => process.exit(0))
         },
       })
 
-      // 3. Seed saved settings including a concrete Codex model, then save ('claude', 'agy') with
-      // codex unselected (even if codex later becomes missing) and verify Codex's saved settings survive!
+      // 3. Seed saved defaults, then save Lead='claude' + @advisor='agy' even while codex is unready!
       f.repo.save({
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'codex',
-        agents: {
-          claude: { model: 'claude-sonnet-4-6', effort: 'high', speed: 'native' },
-          codex: { model: 'gpt-5.4', effort: 'medium', speed: 'fast' },
-          agy: { model: null, effort: null, speed: 'native' },
-        },
-        maxDiscussionRounds: 6,
-        maxReviewCycles: 3,
-        maxRepairAttempts: 3,
+        lead: { agentId: 'claude', model: 'claude-sonnet-4-6', effort: 'high', speed: 'native' },
+        roles: [{ ...defaultBuiltInAdvisorRole('codex'), model: 'gpt-5.4', effort: 'medium' }],
       })
 
       vi.spyOn(f.runtime, 'inspectReadiness').mockResolvedValue({
@@ -865,16 +724,8 @@ rl.on('close', () => process.exit(0))
 
       const saveResult = await f.catalogs.saveDefaults({
         settings: {
-          primaryAgentId: 'claude',
-          secondaryAgentId: 'agy',
-          agents: {
-            claude: { model: 'claude-sonnet-4-6', effort: 'low', speed: 'native' },
-            codex: { model: null, effort: null, speed: 'native' },
-            agy: { model: 'gemini-4-carbon', effort: 'max', speed: 'native' },
-          },
-          maxDiscussionRounds: 8,
-          maxReviewCycles: 4,
-          maxRepairAttempts: 2,
+          lead: { agentId: 'claude', model: 'claude-sonnet-4-6', effort: 'low', speed: 'native' },
+          roles: [{ ...defaultBuiltInAdvisorRole('agy'), model: 'gemini-4-carbon', effort: 'max' }],
         },
       })
 
@@ -882,16 +733,15 @@ rl.on('close', () => process.exit(0))
         ok: true,
         value: {
           settings: {
-            primaryAgentId: 'claude',
-            secondaryAgentId: 'agy',
-            agents: {
-              claude: { model: 'claude-sonnet-4-6', effort: 'low', speed: 'native' },
-              codex: { model: 'gpt-5.4', effort: 'medium', speed: 'fast' },
-              agy: { model: 'gemini-4-carbon', effort: 'max', speed: 'native' },
-            },
-            maxDiscussionRounds: 8,
-            maxReviewCycles: 4,
-            maxRepairAttempts: 2,
+            lead: { agentId: 'claude', model: 'claude-sonnet-4-6', effort: 'low', speed: 'native' },
+            roles: [
+              expect.objectContaining({
+                slug: 'advisor',
+                agentId: 'agy',
+                model: 'gemini-4-carbon',
+                effort: 'max',
+              }),
+            ],
           },
         },
       })
@@ -901,37 +751,24 @@ rl.on('close', () => process.exit(0))
       expect(
         await f.catalogs.validateSettings(
           {
-            primaryAgentId: 'claude',
-            secondaryAgentId: 'agy',
-            agents: {
-              claude: { model: 'claude-sonnet-4-6', effort: 'low' },
-              codex: { model: 'gpt-5.4', effort: 'medium' },
-              agy: { model: 'gpt-oss-120b', effort: 'high' },
-            },
-            maxDiscussionRounds: 6,
-            maxReviewCycles: 3,
-            maxRepairAttempts: 3,
+            lead: { agentId: 'claude', model: 'claude-sonnet-4-6', effort: 'low' },
+            roles: [{ ...defaultBuiltInAdvisorRole('agy'), model: 'gpt-oss-120b', effort: 'high' }],
           },
           f.directory,
         ),
       ).toMatchObject({
         ok: false,
-        error: { code: 'VALIDATION', message: 'Antigravity effort is unavailable for this model.' },
+        error: {
+          code: 'VALIDATION',
+          message: 'Chief Advisor (Antigravity) effort is unavailable for this model.',
+        },
       })
 
       expect(
         await f.catalogs.validateSettings(
           {
-            primaryAgentId: 'claude',
-            secondaryAgentId: 'agy',
-            agents: {
-              claude: { model: 'claude-sonnet-4-6', effort: 'low' },
-              codex: { model: 'gpt-5.4', effort: 'medium' },
-              agy: { model: 'gpt-oss-120b', effort: null },
-            },
-            maxDiscussionRounds: 6,
-            maxReviewCycles: 3,
-            maxRepairAttempts: 3,
+            lead: { agentId: 'claude', model: 'claude-sonnet-4-6', effort: 'low' },
+            roles: [{ ...defaultBuiltInAdvisorRole('agy'), model: 'gpt-oss-120b', effort: null }],
           },
           f.directory,
         ),
@@ -1380,10 +1217,7 @@ rl.on('close', () => process.exit(0))
         },
       })
 
-      const loaded = await f.catalogs.loadEditorState(f.directory, {
-        primaryAgentId: 'codex',
-        secondaryAgentId: 'agy',
-      })
+      const loaded = await f.catalogs.loadEditorState(f.directory, ['codex', 'agy'])
       expect(loaded.ok).toBe(true)
       if (!loaded.ok) throw new Error(loaded.error.message)
       // Passes through ALL real selectableModels + availableModels entries without hiding entries via coveredVariantIds!
@@ -1535,29 +1369,29 @@ setInterval(() => {}, 1000)
         },
       })
 
-      // 1. Prime cache for (claude, codex)
-      const initial = await f.catalogs.loadSessionEditorState('session-1', f.directory, {
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'codex',
-      })
+      // 1. Prime cache for ['claude', 'codex']
+      const initial = await f.catalogs.loadSessionEditorState('session-1', f.directory, [
+        'claude',
+        'codex',
+      ])
       expect(initial.ok).toBe(true)
 
-      // 2. Start slow/stalled (claude, agy) catalog probe in the same session scope
-      const pendingAgy = f.catalogs.loadSessionEditorState('session-1', f.directory, {
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'agy',
-      })
+      // 2. Start slow/stalled ['claude', 'agy'] catalog probe in the same session scope
+      const pendingAgy = f.catalogs.loadSessionEditorState('session-1', f.directory, [
+        'claude',
+        'agy',
+      ])
       await vi.waitFor(async () => {
         const raw = await readFile(agyPidFile, 'utf8')
         expect(Number(raw.trim())).toBeGreaterThan(0)
       })
       const agyPid = Number((await readFile(agyPidFile, 'utf8')).trim())
 
-      // 3. Switch back to (claude, codex) — hits completedCatalogs cache AND must abort the in-flight agy probe!
-      const cachedReturn = await f.catalogs.loadSessionEditorState('session-1', f.directory, {
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'codex',
-      })
+      // 3. Switch back to ['claude', 'codex'] — hits completedCatalogs cache AND must abort the in-flight agy probe!
+      const cachedReturn = await f.catalogs.loadSessionEditorState('session-1', f.directory, [
+        'claude',
+        'codex',
+      ])
       expect(cachedReturn.ok).toBe(true)
       expect(await pendingAgy).toMatchObject({ ok: false })
 
@@ -1697,36 +1531,34 @@ rl.on('close', () => process.exit(0))
           },
         })
 
-        // Part 1: Subscriber ref-counting — both session-A and session-B subscribe to (claude, agy).
-        // When session-A switches to (claude, codex), session-B's shared (claude, agy) probe MUST stay alive and succeed!
-        const sessionALoad = f.catalogs.loadSessionEditorState('session-A', f.directory, {
-          primaryAgentId: 'claude',
-          secondaryAgentId: 'agy',
-        })
+        // Part 1: Subscriber ref-counting — both session-A and session-B subscribe to ['claude', 'agy'].
+        const sessionALoad = f.catalogs.loadSessionEditorState('session-A', f.directory, [
+          'claude',
+          'agy',
+        ])
         await vi.waitFor(async () => {
           expect(Number((await readFile(agyStartedFile, 'utf8')).trim())).toBeGreaterThan(0)
         })
-        const sessionBLoad = f.catalogs.loadSessionEditorState('session-B', f.directory, {
-          primaryAgentId: 'claude',
-          secondaryAgentId: 'agy',
-        })
+        const sessionBLoad = f.catalogs.loadSessionEditorState('session-B', f.directory, [
+          'claude',
+          'agy',
+        ])
         await new Promise((r) => setTimeout(r, 40))
 
-        // Session A switches away to (claude, codex):
-        const sessionASwitched = await f.catalogs.loadSessionEditorState('session-A', f.directory, {
-          primaryAgentId: 'claude',
-          secondaryAgentId: 'codex',
-        })
+        // Session A switches away to ['claude', 'codex']:
+        const sessionASwitched = await f.catalogs.loadSessionEditorState('session-A', f.directory, [
+          'claude',
+          'codex',
+        ])
         expect(sessionASwitched.ok).toBe(true)
         expect(await sessionALoad).toMatchObject({ ok: false })
 
-        // Release agy gate -> Session B's shared (claude, agy) load completes undisturbed!
+        // Release agy gate -> Session B's shared ['claude', 'agy'] load completes undisturbed!
         await writeFile(agyGateFile, 'open', 'utf8')
         const sessionBResult = await sessionBLoad
         expect(sessionBResult).toMatchObject({
           ok: true,
           value: {
-            recommendedPair: { primaryAgentId: 'claude', secondaryAgentId: 'agy' },
             modelCatalogs: {
               agy: {
                 status: 'available',
@@ -1736,13 +1568,12 @@ rl.on('close', () => process.exit(0))
           },
         })
 
-        // Part 2: Auto cache invalidation on saveDefaults — prime auto load with initial (claude, codex),
-        // then saveDefaults to (claude, agy) and verify reopening loadEditorState(cwd) serves (claude, agy)!
+        // Part 2: Auto cache invalidation on saveDefaults
         const autoInitial = await f.catalogs.loadEditorState(f.directory)
         expect(autoInitial).toMatchObject({
           ok: true,
           value: {
-            recommendedPair: { primaryAgentId: 'claude', secondaryAgentId: 'codex' },
+            recommendedLeadAgentId: 'claude',
             modelCatalogs: {
               claude: { status: 'available' },
               codex: { status: 'available' },
@@ -1753,16 +1584,14 @@ rl.on('close', () => process.exit(0))
 
         const savedNewDefaults = await f.catalogs.saveDefaults({
           settings: {
-            primaryAgentId: 'claude',
-            secondaryAgentId: 'agy',
-            agents: {
-              claude: { model: 'claude-sonnet-4-6', effort: null },
-              codex: { model: null, effort: null },
-              agy: { model: 'gemini-4-carbon-high', effort: null },
-            },
-            maxDiscussionRounds: 6,
-            maxReviewCycles: 3,
-            maxRepairAttempts: 3,
+            lead: { agentId: 'claude', model: 'claude-sonnet-4-6', effort: null },
+            roles: [
+              {
+                ...defaultBuiltInAdvisorRole('agy'),
+                model: 'gemini-4-carbon-high',
+                effort: null,
+              },
+            ],
           },
         })
         expect(savedNewDefaults.ok).toBe(true)
@@ -1771,7 +1600,6 @@ rl.on('close', () => process.exit(0))
         expect(autoReopened).toMatchObject({
           ok: true,
           value: {
-            recommendedPair: { primaryAgentId: 'claude', secondaryAgentId: 'agy' },
             modelCatalogs: {
               claude: { status: 'available' },
               codex: { status: 'unavailable' },
@@ -1832,23 +1660,15 @@ rl.on('close', () => process.exit(0))
 
       const rejectedSave = await f.catalogs.saveDefaults({
         settings: {
-          primaryAgentId: 'codex',
-          secondaryAgentId: 'agy',
-          agents: {
-            claude: { model: null, effort: null },
-            codex: { model: null, effort: null },
-            agy: { model: null, effort: null },
-          },
-          maxDiscussionRounds: 6,
-          maxReviewCycles: 3,
-          maxRepairAttempts: 3,
+          lead: { agentId: 'agy', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('codex')],
         },
       })
       expect(rejectedSave).toEqual({
         ok: false,
         error: {
           code: 'RUNTIME_UNAVAILABLE',
-          message: 'Both selected Agents must be ready before saving.',
+          message: 'Antigravity must be ready before saving.',
         },
       })
       expect(readinessSpy).toHaveBeenNthCalledWith(
@@ -1862,12 +1682,6 @@ rl.on('close', () => process.exit(0))
             inspectSession: expect.any(Function),
           },
         },
-      )
-      expect(readinessSpy).toHaveBeenNthCalledWith(
-        2,
-        expect.anything(),
-        ['claude'],
-        expect.any(Number),
       )
       expect(saveSpy).not.toHaveBeenCalled()
 
@@ -1916,16 +1730,10 @@ rl.on('close', () => process.exit(0))
 
       const expiredSave = await f.catalogs.saveDefaults({
         settings: {
-          primaryAgentId: 'claude',
-          secondaryAgentId: 'agy',
-          agents: {
-            claude: { model: null, effort: null },
-            codex: { model: null, effort: null },
-            agy: { model: 'gemini-4-carbon', effort: 'high' },
-          },
-          maxDiscussionRounds: 6,
-          maxReviewCycles: 3,
-          maxRepairAttempts: 3,
+          lead: { agentId: 'claude', model: null, effort: null },
+          roles: [
+            { ...defaultBuiltInAdvisorRole('agy'), model: 'gemini-4-carbon', effort: 'high' },
+          ],
         },
       })
       expect(expiredSave).toEqual({
@@ -2112,10 +1920,7 @@ if (args[0] === 'acp') {
 
         // 1. Empty catalog must return 'unavailable' and must NOT be poisoned into completedCatalogs cache.
         await writeFile(agyReturnEmptyFile, '1', 'utf8')
-        const emptyLoaded = await f.catalogs.loadEditorState(f.directory, {
-          primaryAgentId: 'codex',
-          secondaryAgentId: 'agy',
-        })
+        const emptyLoaded = await f.catalogs.loadEditorState(f.directory, ['codex', 'agy'])
         expect(emptyLoaded.ok).toBe(true)
         if (!emptyLoaded.ok) throw new Error(emptyLoaded.error.message)
         expect(emptyLoaded.value.modelCatalogs.agy.status).toBe('unavailable')
@@ -2130,10 +1935,7 @@ if (args[0] === 'acp') {
         await rm(agyFacts, { force: true })
         const populatedDir = join(f.directory, 'proj-1')
         await mkdir(populatedDir, { recursive: true })
-        const singleLoaded = await f.catalogs.loadEditorState(populatedDir, {
-          primaryAgentId: 'codex',
-          secondaryAgentId: 'agy',
-        })
+        const singleLoaded = await f.catalogs.loadEditorState(populatedDir, ['codex', 'agy'])
         expect(singleLoaded.ok).toBe(true)
         if (!singleLoaded.ok) throw new Error(singleLoaded.error.message)
         expect(singleLoaded.value.modelCatalogs.agy).toMatchObject({
@@ -2164,10 +1966,7 @@ if (args[0] === 'acp') {
             { timeout: 5_000 },
           )
           .toBe(true)
-        const catalogPromise = f.catalogs.loadEditorState(overlappedDir, {
-          primaryAgentId: 'codex',
-          secondaryAgentId: 'agy',
-        })
+        const catalogPromise = f.catalogs.loadEditorState(overlappedDir, ['codex', 'agy'])
         await new Promise((r) => setTimeout(r, 30))
         await rm(agyGateFile, { force: true })
 

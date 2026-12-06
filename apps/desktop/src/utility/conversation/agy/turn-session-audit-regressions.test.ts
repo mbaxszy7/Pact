@@ -17,6 +17,7 @@ import type {
 } from '@pact/contracts'
 
 import { createRunStopAbortReason, type AgentRunInput } from '@pact/agent-runtime'
+import { defaultBuiltInAdvisorRole } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 import { agentRuns, conversationMessages } from '@pact/persistence/schema'
 
@@ -1257,16 +1258,8 @@ async function createSqliteRunFixture(cwd: string) {
   db.sessionRepository.create(
     { id: sessionId, projectId, title: 'Audit Session', createdAt: now },
     {
-      primaryAgentId: 'agy',
-      secondaryAgentId: 'codex',
-      agents: {
-        codex: { model: null, effort: null },
-        claude: { model: null, effort: null },
-        agy: { model: null, effort: null },
-      },
-      maxDiscussionRounds: 3,
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: 'agy', model: null, effort: null },
+      roles: [defaultBuiltInAdvisorRole('codex')],
     },
   )
   const started = db.conversationRepository.beginRun({

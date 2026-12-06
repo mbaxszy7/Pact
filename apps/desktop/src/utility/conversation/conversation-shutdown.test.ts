@@ -7,6 +7,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import type { AgentRunInput, AgentShutdownSettlement } from '@pact/agent-runtime'
 import type { NativeProbeResult, NormalizedAgentEvent } from '@pact/contracts'
 
+import { defaultBuiltInAdvisorRole } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
@@ -127,16 +128,8 @@ async function fixture(expectShutdownFailure = false) {
   db.sessionRepository.create(
     { id: sessionId, projectId, title: 'Shutdown', createdAt },
     {
-      primaryAgentId: 'codex',
-      secondaryAgentId: 'claude',
-      agents: {
-        codex: { model: null, effort: null },
-        claude: { model: null, effort: null },
-        agy: { model: null, effort: null },
-      },
-      maxDiscussionRounds: 3,
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: 'codex', model: null, effort: null },
+      roles: [defaultBuiltInAdvisorRole('claude')],
     },
   )
   const preparation = new RuntimePreparation(db.runtimePreparationRepository)

@@ -41,10 +41,9 @@ import {
   type AgentNativeContextRebuildInput,
   type AgentRunInput,
 } from '@pact/agent-runtime'
-import { collaborationSourceWireResultSchema } from '@pact/contracts'
+import { collaborationSourceWireResultSchema, defaultBuiltInAdvisorRole } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 
-import { planRevisionFixture } from '../../../../../packages/persistence/src/plan-revision-guidance.test-support.js'
 import { NativeCapacityError } from './agent-execution-error'
 import { CLAUDE_TITLE_TIMEOUT_MS, ClaudeAgentAdapter } from './claude-agent-adapter.js'
 import { phase1ReplyInput, planRunInput } from './collaboration-fixture.test-support.js'
@@ -57,6 +56,7 @@ import {
   nativeWorkingMemoryDiagnostics,
 } from './native-working-memory'
 import { PactPeerToolServer } from './pact-peer-tool-server'
+import { planRevisionFixture } from './plan-revision-fixture.test-support.js'
 
 let workerFixture: Awaited<ReturnType<typeof nativeWorkerFixture>>
 beforeAll(async () => {
@@ -5404,16 +5404,8 @@ it('roundtrips actual immutable current and historical Sources through SDK and n
     db.sessionRepository.create(
       { id: sessionId, projectId, title: 'SDK source seam', createdAt },
       {
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'codex',
-        agents: {
-          codex: { model: null, effort: null },
-          claude: { model: null, effort: null },
-          agy: { model: null, effort: null },
-        },
-        maxDiscussionRounds: 6,
-        maxReviewCycles: 3,
-        maxRepairAttempts: 3,
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('codex')],
       },
     )
     const repo = db.conversationRepository

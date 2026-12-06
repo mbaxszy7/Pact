@@ -204,37 +204,26 @@ export class RuntimePreparation {
   ) {}
 
   static canCompleteOnboarding(preparation: Pick<RuntimePreparationSnapshot, 'agents'>): boolean {
-    return preparation.agents.filter((agent) => agent.state === 'ready').length >= 2
+    return preparation.agents.filter((agent) => agent.state === 'ready').length >= 1
   }
 
-  static validateActivePairReadiness(
+  static validateLeadReadiness(
     preparation: Pick<RuntimePreparationSnapshot, 'agents'>,
-    primaryAgentId: RuntimeAgentId,
-    secondaryAgentId: RuntimeAgentId,
+    leadAgentId: RuntimeAgentId,
   ): { ok: true } | { ok: false; code: 'VALIDATION' | 'RUNTIME_UNAVAILABLE'; message: string } {
-    if (primaryAgentId === secondaryAgentId) {
-      return {
-        ok: false,
-        code: 'VALIDATION',
-        message: 'Primary and secondary Agents must be different.',
-      }
-    }
     if (!RuntimePreparation.canCompleteOnboarding(preparation)) {
       return {
         ok: false,
         code: 'RUNTIME_UNAVAILABLE',
-        message: 'At least two Agents must be ready before completing setup.',
+        message: 'At least one Agent CLI must be ready before completing setup.',
       }
     }
     const byId = new Map(preparation.agents.map((agent) => [agent.agentId, agent]))
-    if (
-      byId.get(primaryAgentId)?.state !== 'ready' ||
-      byId.get(secondaryAgentId)?.state !== 'ready'
-    ) {
+    if (byId.get(leadAgentId)?.state !== 'ready') {
       return {
         ok: false,
         code: 'RUNTIME_UNAVAILABLE',
-        message: 'Both selected Agents must be ready before saving.',
+        message: `${runtimeAgentDisplayName(leadAgentId)} must be ready before saving.`,
       }
     }
     return { ok: true }
@@ -1255,7 +1244,17 @@ export class RuntimePreparation {
         ...(cliVersion ? { cliVersion } : {}),
       })
     }
-    return { firstUse: !this.repository.hasCompletedFirstUseSetup(), agents }
+    const firstUse = !this.repository.hasCompletedFirstUseSetup()
+    const defaultConfiguredAgents = firstUse
+      ? undefined
+      : this.repository.readDefaultConfiguredAgents?.()
+    return {
+      firstUse,
+      agents,
+      ...(defaultConfiguredAgents && defaultConfiguredAgents.length > 0
+        ? { defaultConfiguredAgents }
+        : {}),
+    }
   }
 
   private async probeAgent(

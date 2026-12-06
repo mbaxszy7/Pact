@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto'
 import { lstatSync } from 'node:fs'
 import { resolve as resolvePath } from 'node:path'
 
@@ -6,6 +5,7 @@ import type { AgentRunInput } from '@pact/agent-runtime'
 import type {
   CollaborationInputObservation,
   CollaborationReviewObservation,
+  DelegateRoleInput,
   NativeUserInputRequest,
   NormalizedAgentEvent,
   SessionPermissionMode,
@@ -13,6 +13,7 @@ import type {
 
 import {
   COLLABORATION_PUBLISHED_PLAN_MAX_BYTES,
+  LEAD_ROLE_ID,
   NATIVE_PERMISSION_REQUESTS,
   buildBoundedNativePlanId,
   nativeBackgroundReportIdentitySchema,
@@ -204,6 +205,17 @@ export class AgyNotificationProjector {
     // 2. Record non-Pact call ID & token ownership before replying (independent of activeRun or prior admission).
     if (!isAuthorizedPactTool) {
       recordNegativeNonPactDecision()
+      // Fail closed on stale prior-turn or foreign Pact-owned MCP tool names (e.g. a closed
+      // `mcp_pact_lead_<prevRunHex>_delegate_role` repeated from earlier session history) so
+      // Pact never surfaces a dead approval card or stalls the turn waiting for user approval.
+      if (
+        /^(?:mcp_|mcp__)?(?:pact_lead|pact_specialist_review|pact_specialist_source|pact_peer)(?:_[a-f0-9]{8,32})?(?:_|__|\/)/u.test(
+          exactToolName,
+        )
+      ) {
+        await denyPermission()
+        return
+      }
     }
 
     // Reject contradictory, malformed, foreign-execution, terminal-status, or invalid-token
@@ -308,12 +320,14 @@ export class AgyNotificationProjector {
     }
 
     // Phase-1 native planning authorizes bounded Markdown artifact writes strictly inside
-    // `<appDataDir>/brain/<nativeSessionId>/*.md` with ArtifactMetadata, without surfacing a UI card.
+    // `<appDataDir>/brain/<nativeSessionId>/*.md` with ArtifactMetadata, strictly for Lead root turns.
+    const isLeadRole = (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID
     const isBrainPlanTool =
       !validated.explicitToolNameInvalid &&
       (validated.explicitToolName === 'write_file' || validated.explicitToolName === 'edit_file')
     if (
       planModeStage &&
+      isLeadRole &&
       activeRun &&
       !activeRun.promptRpcCompleted &&
       !activeRun.promptReplyReceived &&
@@ -705,6 +719,10 @@ export class AgyNotificationProjector {
     onPlanRetainedAccepted: () => void
     onOpenPlanPublished: (plan: { nativeId: string; text: string }) => void
     onOpenPlanPublishFailed: () => void
+    onDelegationPromoted?: (delegation: {
+      readonly nativeCallId: string
+      readonly args: DelegateRoleInput
+    }) => void
     getSessionTitleEmitted: () => boolean
     markSessionTitleEmitted: () => void
     recordSeenForegroundMessageId: (msgIdentity: string, trustedStepIdx?: number) => void
@@ -1438,16 +1456,6 @@ export class AgyNotificationProjector {
                   type: 'session.title.updated',
                   title: promoted.title,
                 })
-              } else if (promoted.type === 'peer') {
-                emitted.push({
-                  agentId: 'agy',
-                  type: 'peer.assistance.requested',
-                  turnId: input.runId,
-                  proposalId: randomUUID(),
-                  targetAgentId: promoted.targetAgentId,
-                  kind: promoted.proposalKind,
-                  ...(promoted.reason ? { reason: promoted.reason } : {}),
-                })
               } else if (promoted.type === 'review') {
                 context.onReviewAccepted(promoted.observation)
               } else if (promoted.type === 'input_result') {
@@ -1464,6 +1472,11 @@ export class AgyNotificationProjector {
                 })
               } else if (promoted.type === 'publish_plan_failed') {
                 context.onOpenPlanPublishFailed()
+              } else if (promoted.type === 'delegate_role') {
+                context.onDelegationPromoted?.({
+                  nativeCallId: promoted.nativeCallId,
+                  args: promoted.args,
+                })
               }
             }
           } else if (

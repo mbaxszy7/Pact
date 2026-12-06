@@ -13,8 +13,8 @@ import {
   encodeBoundedOpenPlanProgressToken,
   type DefaultSessionSettings,
   type NormalizedAgentEvent,
-  type PeerRequestKind,
   type RuntimeAgentId,
+  defaultBuiltInAdvisorRole,
 } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 
@@ -84,15 +84,11 @@ const harness = vi.hoisted(() => ({
   constructed: [] as Array<{
     agentId: RuntimeAgentId
     executablePath: string
-    peerTargetAgentId?: RuntimeAgentId | undefined
   }>,
   agyOptions: [] as Array<unknown>,
   runs: [] as Array<{ agentId: RuntimeAgentId; input: AgentRunInput }>,
   retiredFullAccess: [] as Array<{ cwd?: string | undefined; sessionId?: string | undefined }>,
   emitTitleByAgent: new Map<RuntimeAgentId, string>(),
-  emitPeerProposal: undefined as
-    | { from: RuntimeAgentId; target: RuntimeAgentId; kind: PeerRequestKind }
-    | undefined,
   waitOnAgent: undefined as RuntimeAgentId | undefined,
   releaseWait: undefined as (() => void) | undefined,
   nextRunBehavior: undefined as
@@ -146,16 +142,9 @@ function createMockAdapter(agentId: RuntimeAgentId) {
           typeof Reflect.get(raw, 'executablePath') === 'string'
             ? String(Reflect.get(raw, 'executablePath'))
             : ''
-        const peerRaw =
-          typeof raw === 'object' && raw !== null
-            ? Reflect.get(raw, 'peerTargetAgentId')
-            : undefined
-        const peerTargetAgentId =
-          peerRaw === 'claude' || peerRaw === 'codex' || peerRaw === 'agy' ? peerRaw : undefined
         harness.constructed.push({
           agentId,
           executablePath: execPath,
-          peerTargetAgentId,
         })
       } else {
         const execPath = typeof args[0] === 'string' ? args[0] : ''
@@ -257,18 +246,6 @@ function createMockAdapter(agentId: RuntimeAgentId) {
         }
       }
 
-      if (harness.emitPeerProposal?.from === agentId) {
-        yield {
-          agentId,
-          type: 'peer.assistance.requested',
-          turnId: input.runId,
-          proposalId: randomUUID(),
-          targetAgentId: harness.emitPeerProposal.target,
-          kind: harness.emitPeerProposal.kind,
-          reason: 'Verify boundary assumptions.',
-        }
-      }
-
       yield {
         agentId,
         type: 'text.completed',
@@ -314,7 +291,6 @@ afterEach(async () => {
   harness.runs = []
   harness.retiredFullAccess = []
   harness.emitTitleByAgent.clear()
-  harness.emitPeerProposal = undefined
   harness.waitOnAgent = undefined
   harness.releaseWait = undefined
   harness.nextRunBehavior = undefined
@@ -352,26 +328,15 @@ async function createOrchestrationFixture(options: {
     createdAt,
   })
   const settings: DefaultSessionSettings = {
-    primaryAgentId: options.primaryAgentId,
-    secondaryAgentId: options.secondaryAgentId,
-    agents: {
-      claude: { model: null, effort: null },
-      codex: { model: null, effort: null },
-      agy: { model: null, effort: null },
+    lead: {
+      agentId: options.primaryAgentId,
+      model: null,
+      effort: null,
+      ...(options.permissionModes?.[options.primaryAgentId]
+        ? { permissionMode: options.permissionModes[options.primaryAgentId] }
+        : {}),
     },
-    ...(options.permissionModes
-      ? {
-          permissionModes: {
-            claude: 'native',
-            codex: 'native',
-            agy: 'native',
-            ...options.permissionModes,
-          },
-        }
-      : {}),
-    maxDiscussionRounds: 3,
-    maxReviewCycles: 3,
-    maxRepairAttempts: 3,
+    roles: [defaultBuiltInAdvisorRole(options.secondaryAgentId)],
   }
   db.sessionRepository.create(
     { id: sessionId, projectId, title: 'New session', createdAt },
@@ -453,10 +418,11 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
       ],
     })
 
-    const sent = await f.sendMessage(f.sessionId, '@all Verify distinct executables', {
-      route: { type: 'all' },
-    })
-    expect(sent.ok).toBe(true)
+    const sentCodex = await f.sendMessage(f.sessionId, 'Verify codex executable')
+    expect(sentCodex.ok).toBe(true)
+    await f.waitForIdle()
+    const sentAgy = await f.sendMessage(f.sessionId, '@advisor Verify agy executable')
+    expect(sentAgy.ok).toBe(true)
     await f.waitForIdle()
 
     expect(harness.runs.map((r) => r.agentId)).toEqual(['codex', 'agy'])
@@ -465,16 +431,15 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
       {
         agentId: 'agy',
         executablePath: '/opt/antigravity/agy',
-        peerTargetAgentId: 'codex',
       },
     ])
 
-    // If active-pair member 'agy' becomes missing, send fails with RUNTIME_UNAVAILABLE!
-    f.readyMap.delete('agy')
+    // If Lead 'codex' becomes missing, send fails with RUNTIME_UNAVAILABLE!
+    f.readyMap.delete('codex')
     const blocked = await f.sendMessage(f.sessionId, 'Hello again')
-    expect(blocked).toEqual({
+    expect(blocked).toMatchObject({
       ok: false,
-      error: { code: 'RUNTIME_UNAVAILABLE', message: 'Both Agents must be ready.' },
+      error: { code: 'RUNTIME_UNAVAILABLE' },
     })
   })
 
@@ -484,7 +449,7 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
       secondaryAgentId: 'agy',
     })
 
-    // 1. Explicit @claude on (codex, agy) MUST be rejected before creating any Message/Run!
+    // 1. Retired @claude mention AND unknown @unknown role MUST be rejected before creating any Message/Run!
     const rejectedMention = await f.sendMessage(f.sessionId, '@claude Try inactive agent', {
       route: { type: 'agent', agentId: 'claude' },
     })
@@ -492,7 +457,17 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
       ok: false,
       error: {
         code: 'CONFLICT',
-        message: expect.stringMatching(/Claude Code[\s\S]*Your draft was preserved\./),
+        message: expect.stringMatching(/retired/),
+      },
+    })
+    const rejectedUnknownRole = await f.sendMessage(f.sessionId, '@unknown Try missing role')
+    expect(rejectedUnknownRole).toMatchObject({
+      ok: false,
+      error: {
+        code: 'CONFLICT',
+        message: expect.stringMatching(
+          /No active role named @unknown[\s\S]*Your draft was preserved\./,
+        ),
       },
     })
 
@@ -510,34 +485,30 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
     expect(f.db.conversationRepository.read(f.sessionId).messages).toHaveLength(0)
     expect(f.db.conversationRepository.read(f.sessionId).runs).toHaveLength(0)
 
-    // 3. A (codex) -> B (agy) -> idle swap to (claude, agy) -> C (claude) -> B (agy) handoff!
+    // 3. A (codex) -> B (@advisor on agy) -> idle swap Lead to claude -> C (claude) -> B (@advisor on agy) handoff!
     expect((await f.sendMessage(f.sessionId, 'Step A for codex')).ok).toBe(true)
     await f.waitForIdle()
-    expect((await f.sendMessage(f.sessionId, '@agy Step B1 for agy')).ok).toBe(true)
+    expect((await f.sendMessage(f.sessionId, '@advisor Step B1 for agy')).ok).toBe(true)
     await f.waitForIdle()
 
-    // Swap active pair from (codex, agy) -> (claude, agy) while idle!
+    // Swap Lead from codex -> claude while idle!
     const current = f.db.sessionRepository.find(f.sessionId)!
     f.db.sessionRepository.saveSettings(f.sessionId, {
-      ...current.settings,
-      primaryAgentId: 'claude',
-      secondaryAgentId: 'agy',
+      lead: { agentId: 'claude', model: null, effort: null },
+      roles: current.settings.roles,
     })
     await f.flow.reconcileSessionSettingsChanged(f.sessionId)
 
     expect((await f.sendMessage(f.sessionId, 'Step C for claude')).ok).toBe(true)
     await f.waitForIdle()
 
-    expect((await f.sendMessage(f.sessionId, '@agy Summarize after swap')).ok).toBe(true)
+    expect((await f.sendMessage(f.sessionId, '@advisor Summarize after swap')).ok).toBe(true)
     await f.waitForIdle()
 
     const finalAgyRun = harness.runs.at(-1)!
     expect(finalAgyRun.agentId).toBe('agy')
-    // B (agy) receives C (claude)'s turn in handoffContext, and peerTargetAgentId updated to 'claude'!
+    // B (agy) receives C (claude)'s turn in handoffContext without peer-target adapter churn.
     expect(finalAgyRun.input.promptEnvelope.handoffContext?.map((h) => h.speaker)).toContain(
-      'claude',
-    )
-    expect(harness.constructed.findLast((c) => c.agentId === 'agy')?.peerTargetAgentId).toBe(
       'claude',
     )
   })
@@ -601,12 +572,11 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
     harness.releaseWait?.()
     await f.waitForIdle()
 
-    // 4. Swap Parent to (claude, codex) while Side Chat stays locked to (agy, codex), and verify cross-pair @Main routes to Parent's primary ('claude')!
+    // 4. Swap Parent Lead to claude while Side Chat stays locked to agy, and verify cross-pair @Main routes to Parent's Lead ('claude')!
     const latestParent = f.db.sessionRepository.find(f.sessionId)!
     f.db.sessionRepository.saveSettings(f.sessionId, {
-      ...latestParent.settings,
-      primaryAgentId: 'claude',
-      secondaryAgentId: 'codex',
+      lead: { agentId: 'claude', model: null, effort: null },
+      roles: latestParent.settings.roles,
     })
     const sideDrafts2 = f.db.conversationRepository.readPage({
       scope: 'drafts',
@@ -627,75 +597,23 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
     expect(harness.runs.at(-1)?.agentId).toBe('claude')
   })
 
-  it('routes dynamic Peer Assistance to agy, blocks acceptPeerProposal when swapped out, and retires Full access on settings change', async () => {
+  it('retires agy Full access on settings change when Lead switches away from agy', async () => {
     const f = await createOrchestrationFixture({
-      primaryAgentId: 'codex',
-      secondaryAgentId: 'agy',
-      permissionModes: { agy: 'full', codex: 'native' },
+      primaryAgentId: 'agy',
+      secondaryAgentId: 'codex',
+      permissionModes: { agy: 'full' },
     })
 
-    // First run agy once so AgyAgentAdapter is cached in Full access, then run codex proposing peer assistance from 'agy'!
-    expect((await f.sendMessage(f.sessionId, '@agy Initial full-access check')).ok).toBe(true)
+    expect((await f.sendMessage(f.sessionId, 'Initial full-access check')).ok).toBe(true)
     await f.waitForIdle()
 
-    harness.emitPeerProposal = { from: 'codex', target: 'agy', kind: 'review' }
-    expect((await f.sendMessage(f.sessionId, 'Draft implementation in codex')).ok).toBe(true)
-    await f.waitForIdle()
-    harness.emitPeerProposal = undefined
-
-    const codexRun = f.db.conversationRepository
-      .read(f.sessionId)
-      .runs.find((r) => r.agentId === 'codex')!
-    expect(codexRun.peerProposal?.targetAgentId).toBe('agy')
-
-    const accepted = await f.flow.acceptPeerProposal({
-      sessionId: f.sessionId,
-      proposalId: codexRun.peerProposal!.id,
-      clientMessageId: randomUUID(),
-    })
-    expect(accepted.ok).toBe(true)
-    await f.waitForIdle()
-    expect(harness.runs.at(-1)?.agentId).toBe('agy')
-    expect(harness.runs.at(-1)?.input.promptEnvelope.message.content).toContain(
-      '@agy Review Codex’s previous response.',
-    )
-
-    // Emit a second peer proposal targeting 'agy', then swap 'agy' out of active pair (leaving Full access)!
-    harness.emitPeerProposal = { from: 'codex', target: 'agy', kind: 'challenge' }
-    expect((await f.sendMessage(f.sessionId, 'Second codex turn')).ok).toBe(true)
-    await f.waitForIdle()
-    const secondCodexRun = f.db.conversationRepository
-      .read(f.sessionId)
-      .runs.findLast((r) => r.agentId === 'codex')!
-
-    const current = f.db.sessionRepository.find(f.sessionId)!
     f.db.sessionRepository.saveSettings(f.sessionId, {
-      ...current.settings,
-      primaryAgentId: 'codex',
-      secondaryAgentId: 'claude',
-      permissionModes: {
-        claude: 'native',
-        codex: 'native',
-        ...current.settings.permissionModes,
-        agy: 'ask',
-      },
+      lead: { agentId: 'codex', model: null, effort: null, permissionMode: 'ask' },
+      roles: [defaultBuiltInAdvisorRole('claude')],
     })
     await f.flow.reconcileSessionSettingsChanged(f.sessionId)
     expect(harness.retiredFullAccess).toHaveLength(1)
     expect(harness.retiredFullAccess[0]?.sessionId).toBe(f.sessionId)
-
-    const staleAccept = await f.flow.acceptPeerProposal({
-      sessionId: f.sessionId,
-      proposalId: secondCodexRun.peerProposal!.id,
-      clientMessageId: randomUUID(),
-    })
-    expect(staleAccept).toMatchObject({
-      ok: false,
-      error: {
-        code: 'CONFLICT',
-        message: expect.stringContaining('Antigravity'),
-      },
-    })
   })
 
   it('bridges AgyNativeStorageClient cleanly onto NativeForkFiles cold inspection, rebuild seed, and fork methods', async () => {
@@ -1650,7 +1568,7 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
       await forkFiles.dispose()
       await rm(tempDir, { recursive: true, force: true })
     }
-  })
+  }, 15_000)
 
   it('returns CONFLICT when settingsRevision changes mid-preparation, preserving user draft without creating a Run or retaining Full access', async () => {
     const f = await createOrchestrationFixture({
@@ -1785,14 +1703,13 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
       // While agy is still in the active pair (agy, claude), its settled warning is visible in Conversation
       expect(latestPatchIssues?.agents.map((i) => i.agentId) ?? []).toContain('agy')
 
-      // 3. Immediate 3rd-agent replacement (swap agy -> codex) succeeds cleanly AND filters retired agy's warning!
+      // 3. Immediate Lead CLI replacement (agy -> codex) succeeds cleanly AND filters retired agy's warning!
       const current = f.db.sessionRepository.find(f.sessionId)!
       const swapped = f.db.sessionRepository.saveSettings(f.sessionId, {
-        ...current.settings,
-        primaryAgentId: 'codex',
-        secondaryAgentId: 'claude',
+        lead: { agentId: 'codex', model: null, effort: null },
+        roles: current.settings.roles,
       })
-      expect(swapped.session.settings.primaryAgentId).toBe('codex')
+      expect(swapped.session.settings.lead.agentId).toBe('codex')
       // Catalog issues AND Conversation snapshot issues both filter out retired agy's settled warning!
       const catalogIssues = f.db.conversationRepository.nativeIssueMetadata(f.sessionId)
       expect(catalogIssues.agents.map((i) => i.agentId)).not.toContain('agy')
@@ -2031,7 +1948,6 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
     const adapter = new RealAgyAgentAdapter({
       executablePath: '/mock/bin/agy',
       appDataDir: join(tempProject, 'app-data'),
-      peerTargetAgentId: 'codex',
       processFactory: async () => {
         const stdin = new PassThrough()
         const stdout = new PassThrough()
@@ -2139,9 +2055,9 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
                   progressToken: 'attacker-traj:0',
                 },
               )
-              mcpResponses['preBindPeer'] = await callMcp(
-                'request_peer_assistance',
-                { target: 'codex', kind: 'review', reason: 'Pre-bind spoof' },
+              mcpResponses['preBindTitle'] = await callMcp(
+                'publish_session_title',
+                { title: 'Pre-bind spoof' },
                 {
                   'antigravity.google/root_conversation_id': activeSessionId,
                   'antigravity.google/conversation_id': activeSessionId,
@@ -2212,8 +2128,8 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
                 },
               )
 
-              // 4. Valid MCP call WITHOUT matching completed tool_call_update progressToken -> withheld!
-              mcpResponses['unconfirmedPeer'] = await callMcp(
+              // 4. Retired request_peer_assistance tool call is rejected!
+              mcpResponses['retiredPeer'] = await callMcp(
                 'request_peer_assistance',
                 { target: 'codex', kind: 'review', reason: 'Unconfirmed token' },
                 {
@@ -2342,7 +2258,7 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
       }
 
       expect(readMcpIsError('preBindSource')).toBe(true)
-      expect(readMcpIsError('preBindPeer')).toBe(true)
+      expect(readMcpIsError('preBindTitle')).toBe(true)
       expect(mcpResponses['preBindSourceCalls']).toBe(0)
       expect(readMcpIsError('staleRoot')).toBe(true)
       expect(readMcpIsError('subagent')).toBe(true)
@@ -2350,11 +2266,9 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
       expect(mcpResponses['postHijackSourceCalls']).toBe(0)
       expect(readMcpIsError('confirmedSource')).toBeUndefined()
       expect(sourceReaderCalls).toBe(1)
-      expect(readMcpIsError('unconfirmedPeer')).toBeUndefined()
+      expect(readMcpIsError('retiredPeer')).toBe(true)
       expect(readMcpIsError('confirmedTitle')).toBeUndefined()
 
-      // Unconfirmed peer token ('traj-live:99') never completed in session/update -> MUST NOT emit peer.assistance.requested!
-      expect(events.filter((e) => e.type === 'peer.assistance.requested')).toEqual([])
       // Confirmed title token ('traj-live:2') completed in session/update -> MUST emit session.title.updated!
       expect(events).toContainEqual({
         agentId: 'agy',
@@ -2392,80 +2306,12 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
     }
   })
 
-  it('enforces live settingsRevision on acceptPeerProposal and uses live admission settingsRevision on queued input admission', async () => {
+  it('uses live admission settingsRevision on queued input admission', async () => {
     const f = await createOrchestrationFixture({
-      primaryAgentId: 'codex',
-      secondaryAgentId: 'agy',
+      primaryAgentId: 'agy',
+      secondaryAgentId: 'codex',
     })
-    f.db.sessionRepository.savePermission({
-      sessionId: f.sessionId,
-      agentId: 'agy',
-      mode: 'full',
-      expectedRevision: 1,
-      confirmedFullAccess: true,
-    })
-
-    // 1. Codex turn emits a pending peer proposal targeting agy
-    harness.emitPeerProposal = { from: 'codex', target: 'agy', kind: 'review' }
-    const firstTurn = await f.sendMessage(f.sessionId, 'Ask Codex then review with Agy')
-    expect(firstTurn.ok).toBe(true)
-    await f.waitForIdle()
-    harness.emitPeerProposal = undefined
-
-    const runsAfterFirst = f.db.conversationRepository.read(f.sessionId).runs
-    const proposalId = runsAfterFirst[0]?.peerProposal?.id
-    expect(typeof proposalId).toBe('string')
-    if (!proposalId) throw new Error('Expected pending peerProposal')
-
-    // Mutate settingsRevision (downgrading agy full -> ask) mid-preparation during acceptPeerProposal!
-    let mutatedDuringAccept = false
-    const origHandoffRange = f.db.conversationRepository.handoffRange.bind(
-      f.db.conversationRepository,
-    )
-    const handoffSpy = vi
-      .spyOn(f.db.conversationRepository, 'handoffRange')
-      .mockImplementation((...args) => {
-        if (!mutatedDuringAccept) {
-          mutatedDuringAccept = true
-          const cur = f.db.sessionRepository.find(f.sessionId)!
-          f.db.sessionRepository.savePermission({
-            sessionId: f.sessionId,
-            agentId: 'agy',
-            mode: 'ask',
-            expectedRevision: cur.settingsRevision,
-            confirmedFullAccess: false,
-          })
-        }
-        return origHandoffRange(...args)
-      })
-
-    const acceptConflict = await f.flow.acceptPeerProposal({
-      sessionId: f.sessionId,
-      proposalId,
-      clientMessageId: randomUUID(),
-    })
-    handoffSpy.mockRestore()
-
-    expect(acceptConflict).toEqual({
-      ok: false,
-      error: {
-        code: 'CONFLICT',
-        message: expect.stringContaining('peer request'),
-      },
-    })
-    // Proposal remains pending and no agy Run was created!
-    expect(f.db.conversationRepository.read(f.sessionId).runs).toHaveLength(1)
-    expect(f.db.conversationRepository.read(f.sessionId).runs[0]?.peerProposal?.state).toBe(
-      'pending',
-    )
-    expect(harness.retiredFullAccess).toContainEqual(
-      expect.objectContaining({ sessionId: f.sessionId }),
-    )
-
-    // Dismiss the proposal before testing queued input admission
-    expect(f.flow.dismissPeerProposal({ sessionId: f.sessionId, proposalId }).ok).toBe(true)
-
-    // 2. Grant Full access again, hold codex running, queue a message to @agy, then downgrade agy Full -> Ask + update agy model BEFORE admission!
+    // Grant Full access on Lead agy, hold codex running, queue a message to Lead agy, then downgrade agy Full -> Ask + update agy model BEFORE admission!
     const beforeQueueSession = f.db.sessionRepository.find(f.sessionId)!
     f.db.sessionRepository.savePermission({
       sessionId: f.sessionId,
@@ -2476,17 +2322,11 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
     })
 
     harness.waitOnAgent = 'codex'
-    const heldSend = await f.sendMessage(f.sessionId, 'Hold Codex running')
+    const heldSend = await f.sendMessage(f.sessionId, '@advisor Hold Codex running')
     expect(heldSend.ok).toBe(true)
     await vi.waitFor(() => expect(harness.releaseWait).toBeTypeOf('function'))
 
-    const queuedReceipt = await f.sendMessage(
-      f.sessionId,
-      '@agy Run with live admission settings',
-      {
-        route: { type: 'agent', agentId: 'agy' },
-      },
-    )
+    const queuedReceipt = await f.sendMessage(f.sessionId, 'Run with live admission settings')
     expect(queuedReceipt.ok).toBe(true)
 
     // While queued, downgrade agy Full -> Ask AND update agy model!
@@ -2499,11 +2339,11 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
       confirmedFullAccess: false,
     })
     const afterModel = f.db.sessionRepository.saveSettings(f.sessionId, {
-      ...afterPerm.session.settings,
-      agents: {
-        ...afterPerm.session.settings.agents,
-        agy: { model: 'gemini-4-neon-high', effort: null, speed: 'native' },
+      lead: {
+        ...afterPerm.session.settings.lead,
+        model: 'gemini-4-neon-high',
       },
+      roles: afterPerm.session.settings.roles,
     })
     expect(afterModel.session.settingsRevision).toBeGreaterThan(afterPerm.session.settingsRevision)
 
@@ -2519,10 +2359,8 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
     expect(admittedAgyRun).toBeDefined()
     const lastExecutedAgy = harness.runs.findLast((entry) => entry.agentId === 'agy')
     expect(lastExecutedAgy?.input.model).toBe('gemini-4-neon-high')
-    // Once fix-contracts-db merges beginRun's live-revision admission settings, admittedAgyRun.permissionMode is also 'ask'
-    expect(harness.retiredFullAccess).toContainEqual(
-      expect.objectContaining({ sessionId: f.sessionId }),
-    )
+    expect(lastExecutedAgy?.input.permissionMode).toBe('ask')
+    expect(admittedAgyRun.settingsRevision).toBe(afterModel.session.settingsRevision)
   })
 
   it('persists lease-bound dispatchedExecutorId on rebuildNativeContext and never disposes a shared AgyAcpConnectionPool while referenced by cached adapters', async () => {
@@ -2604,16 +2442,8 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
             createdAt: new Date().toISOString(),
           },
           {
-            primaryAgentId: 'agy',
-            secondaryAgentId: 'codex',
-            agents: {
-              claude: { model: null, effort: null, speed: 'native' },
-              codex: { model: null, effort: null, speed: 'native' },
-              agy: { model: null, effort: null, speed: 'native' },
-            },
-            maxDiscussionRounds: 6,
-            maxReviewCycles: 3,
-            maxRepairAttempts: 3,
+            lead: { agentId: 'agy', model: null, effort: null, speed: 'native' },
+            roles: [defaultBuiltInAdvisorRole('codex')],
           },
         )
         const optCountBefore = harness.agyOptions.length
@@ -2796,16 +2626,8 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
             createdAt: new Date().toISOString(),
           },
           {
-            primaryAgentId: 'agy',
-            secondaryAgentId: 'codex',
-            agents: {
-              claude: { model: null, effort: null, speed: 'native' },
-              codex: { model: null, effort: null, speed: 'native' },
-              agy: { model: null, effort: null, speed: 'native' },
-            },
-            maxDiscussionRounds: 6,
-            maxReviewCycles: 3,
-            maxRepairAttempts: 3,
+            lead: { agentId: 'agy', model: null, effort: null, speed: 'native' },
+            roles: [defaultBuiltInAdvisorRole('codex')],
           },
         )
 
