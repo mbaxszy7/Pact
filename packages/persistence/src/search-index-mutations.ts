@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull, ne, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, gt, inArray, isNull, ne, sql } from 'drizzle-orm'
 
 import {
   WORKSPACE_SEARCH_DOC_MAX_BYTES,
@@ -106,13 +106,23 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 function messageRoleLabel(
   role: 'user' | 'assistant' | 'system',
   agentId: 'claude' | 'codex' | 'agy' | null,
+  roleId?: string | null,
+  roleDisplayName?: string | null,
 ): string {
   if (role === 'user') return 'You'
   if (role === 'system') return 'System'
-  if (agentId === 'claude') return 'Claude'
-  if (agentId === 'codex') return 'Codex'
-  if (agentId === 'agy') return 'Antigravity'
-  return 'Assistant'
+  const agentLabel =
+    agentId === 'claude'
+      ? 'Claude'
+      : agentId === 'codex'
+        ? 'Codex'
+        : agentId === 'agy'
+          ? 'Antigravity'
+          : 'Assistant'
+  if (roleId && roleId !== 'lead' && roleDisplayName?.trim()) {
+    return `${roleDisplayName.trim()} · ${agentLabel}`
+  }
+  return agentLabel
 }
 
 /**
@@ -441,6 +451,8 @@ export function syncMessageSearchDocTx(
       isVisible: conversationMessages.isVisible,
       role: conversationMessages.role,
       agentId: conversationMessages.agentId,
+      roleId: conversationMessages.roleId,
+      roleDisplayName: conversationMessages.roleDisplayName,
       content: conversationMessages.content,
       state: conversationMessages.state,
       sequence: conversationMessages.sequence,
@@ -480,7 +492,7 @@ export function syncMessageSearchDocTx(
       filePath: null,
       lineNumber: null,
       title: row.sessionTitle,
-      subtitle: messageRoleLabel(row.role, row.agentId),
+      subtitle: messageRoleLabel(row.role, row.agentId, row.roleId, row.roleDisplayName),
       bodyText: row.content,
       isArchived: Boolean(row.sessionArchivedAt || row.sessionStatus === 'archived'),
       updatedAt: row.updatedAt,
@@ -491,6 +503,56 @@ export function syncMessageSearchDocTx(
 
 export function deleteMessageSearchDocTx(db: SearchMutationDb, messageId: string): void {
   deleteSearchDocumentTx(db, 'message', messageId)
+}
+
+const ROLE_SEARCH_REFRESH_PAGE_SIZE = 200
+
+/**
+ * Refreshes indexed `search_documents.subtitle` author labels in bounded keyset pages
+ * when an active role's displayName is edited without mutating immutable message snapshots.
+ */
+export function refreshRoleMessageSearchDocsTx(
+  db: SearchMutationDb,
+  sessionId: string,
+  roleId: string,
+  displayName: string,
+): number {
+  let updated = 0
+  let afterSequence = -1
+  for (;;) {
+    const batch = db
+      .select({
+        id: conversationMessages.id,
+        role: conversationMessages.role,
+        agentId: conversationMessages.agentId,
+        sequence: conversationMessages.sequence,
+      })
+      .from(conversationMessages)
+      .where(
+        and(
+          eq(conversationMessages.sessionId, sessionId),
+          eq(conversationMessages.roleId, roleId),
+          gt(conversationMessages.sequence, afterSequence),
+        ),
+      )
+      .orderBy(asc(conversationMessages.sequence))
+      .limit(ROLE_SEARCH_REFRESH_PAGE_SIZE)
+      .all()
+    if (batch.length === 0) break
+    for (const row of batch) {
+      const subtitle = normalizeSingleLine(
+        messageRoleLabel(row.role, row.agentId, roleId, displayName),
+      )
+      db.update(searchDocuments)
+        .set({ subtitle })
+        .where(and(eq(searchDocuments.entityKind, 'message'), eq(searchDocuments.entityId, row.id)))
+        .run()
+      updated += 1
+      afterSequence = row.sequence
+    }
+    if (batch.length < ROLE_SEARCH_REFRESH_PAGE_SIZE) break
+  }
+  return updated
 }
 
 export function syncCommentSearchDocTx(

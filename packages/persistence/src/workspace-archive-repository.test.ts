@@ -15,6 +15,7 @@ import {
   type WorkspaceArchivePreview,
   type WorkspaceArchiveScope,
   type WorkspaceArchiveTask,
+  defaultBuiltInAdvisorRole,
 } from '@pact/contracts'
 /*
  * The fixture uses production migrations, catalog mutations and Run event interfaces.
@@ -49,17 +50,8 @@ import {
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
 const createdAt = '2026-10-14T00:00:00.000Z'
 const settings: DefaultSessionSettings = {
-  primaryAgentId: 'codex',
-  secondaryAgentId: 'claude',
-  agents: {
-    claude: { model: null, effort: null },
-    codex: { model: null, effort: null },
-    agy: { model: null, effort: null },
-  },
-  maxDiscussionRounds: 6,
-
-  maxReviewCycles: 3,
-  maxRepairAttempts: 3,
+  lead: { agentId: 'codex', model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude')],
 }
 const databases = new Set<PactDatabase>()
 const directories = new Set<string>()
@@ -207,6 +199,7 @@ function settledRebuildCandidate(f: Fixture, agentId: RuntimeAgentId) {
     .insert(nativeAgentContexts)
     .values({
       sessionId: f.sessionId,
+      roleId: agentId === 'codex' ? 'lead' : `legacy:${agentId}`,
       agentId,
       nativeSessionId: `archive-original-${agentId}`,
       bindingGeneration: 7,
@@ -1133,6 +1126,7 @@ describe('Workspace archive durable native-work admission', () => {
         .insert(nativeAgentContexts)
         .values({
           sessionId: f.sessionId,
+          roleId: 'lead',
           agentId: 'codex',
           nativeSessionId: 'fixture-native-context',
           bindingGeneration: 3,

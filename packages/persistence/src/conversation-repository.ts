@@ -16,7 +16,6 @@ import type {
   CommentAnchor,
   CommentDraftRemoveInput,
   CommentDraftSaveInput,
-  ConfirmedUnsentBoundary,
   ConversationGetInput,
   ConversationMessage,
   ConversationMessageRoute,
@@ -29,9 +28,8 @@ import type {
   ConversationSnapshot,
   CreateSideChatInput,
   CreateSideChatReceipt,
+  DelegateRoleResult,
   FrozenSkillInvocation,
-  InitialTaskRolesProposal,
-  InputRoutingProposal,
   NativeAgentContext,
   NativeBackgroundReport,
   NativeContextRebuildChunk,
@@ -42,23 +40,13 @@ import type {
   NativeRecoveredOutput,
   NormalizedAgentEvent,
   OriginSideChat,
-  PreparedInputContinuation,
-  PreparedInputContinue,
-  PreparedInputMetadata,
   RebuildInputRecovery,
-  RelayDecisionAnswer,
-  RelayDecisionMaterial,
-  RelayDecisionReceipt,
-  RelaySchedulingDecision,
-  RunEffectiveExecutionSettings,
+  RoleDelegationSummary,
+  RolePersistence,
   RunFailureKind,
-  RunRequestedExecutionSettings,
   RuntimeAgentId,
-  SchedulingHandoff,
   SideChatSyncMainInput,
   SideChatSyncMainReceipt,
-  TaskStageRoles,
-  UserClarification,
   WorkspaceArchiveScope,
   WorkspaceChangeSet,
 } from '@pact/contracts'
@@ -73,13 +61,11 @@ import type {
   CompleteAnswerMetadata,
   ConversationInputReceipt,
   ConversationInputWrite,
+  EnqueueRoleDelegationInput,
   FrozenCollaborationAuthorization,
   FrozenInputBatchPage,
   HandoffBundle,
   ImageAssetRecord,
-  PreparedInputDispatch,
-  RelayWorkflowAlternative,
-  RelayWorkflowSnapshot,
   StreamDeltaEvent,
   WorkflowInputsPage,
 } from './conversation-repository/types.js'
@@ -97,7 +83,6 @@ import type {
 
 import * as forkFacts from './conversation-fork.js'
 import * as collaborationQueries from './conversation-repository/collaboration-queries.js'
-import * as confirmedUnsentQueries from './conversation-repository/confirmed-unsent-queries.js'
 import { createConversationRepositoryHost } from './conversation-repository/create-host.js'
 import * as eventStreamQueries from './conversation-repository/event-stream-queries.js'
 import * as handoffSourceQueries from './conversation-repository/handoff-source-queries.js'
@@ -106,21 +91,17 @@ import * as mediaAndBodyQueries from './conversation-repository/media-and-body-q
 import * as messageWindowQueries from './conversation-repository/message-window-queries.js'
 import * as nativeControlQueries from './conversation-repository/native-control-queries.js'
 import * as nativeRebuildQueries from './conversation-repository/native-rebuild-queries.js'
-import * as preparedInputQueries from './conversation-repository/prepared-input-queries.js'
 import * as queueAndSteerQueries from './conversation-repository/queue-and-steer-queries.js'
-import * as relayDecisionQueries from './conversation-repository/relay-decision-queries.js'
-import * as relayWorkflowSnapshotQueries from './conversation-repository/relay-workflow-snapshot-queries.js'
+import * as roleDelegationQueries from './conversation-repository/role-delegation-queries.js'
+import * as roleDelegationResumeQueries from './conversation-repository/role-delegation-resume-queries.js'
 import * as runLifecycleQueries from './conversation-repository/run-lifecycle-queries.js'
-import * as schedulingQueries from './conversation-repository/scheduling-queries.js'
 import * as workflowPlanQueries from './conversation-repository/workflow-plan-queries.js'
-import * as scheduling from './conversation-scheduling.js'
 import { WorkspaceArchiveRepository } from './workspace-archive-repository.js'
 
 export {
   RunOperationConflictError,
   HANDOFF_SAFETY_BYTES,
   HANDOFF_READ_DEADLINE_MS,
-  PreparedInformationConflictError,
   CommentLimitError,
   HandoffSourceUnavailableError,
   HandoffTooLargeError,
@@ -135,13 +116,10 @@ export {
   type ConversationInputReceipt,
   type CompleteAnswerMetadata,
   type ImageAssetRecord,
-  type RelayWorkflowTurnSource,
-  type RelayWorkflowAlternative,
-  type RelayWorkflowSnapshot,
   type BeginRunInput,
-  type PreparedInputDispatch,
   type BeginRunResult,
   type BeginRoutedContinuationInput,
+  type EnqueueRoleDelegationInput,
   type StreamDeltaEvent,
 } from './conversation-repository/types.js'
 
@@ -152,106 +130,6 @@ export class ConversationRepository {
   constructor(database: PactDrizzleDatabase) {
     this.archives = new WorkspaceArchiveRepository(database)
     this.host = createConversationRepositoryHost(database, this.archives)
-  }
-
-  beginSchedulingRecoveryEpoch(epoch: string): void {
-    return schedulingQueries.beginSchedulingRecoveryEpoch(this.host, epoch)
-  }
-
-  refreshSchedulingRecoveryFacts(sessionId: string): void {
-    return schedulingQueries.refreshSchedulingRecoveryFacts(this.host, sessionId)
-  }
-
-  takeSchedulingRecoveryFaults() {
-    return schedulingQueries.takeSchedulingRecoveryFaults(this.host)
-  }
-
-  armSchedulingRecoveryFaults(sessionId: string): void {
-    return schedulingQueries.armSchedulingRecoveryFaults(this.host, sessionId)
-  }
-
-  cancelSchedulingRecoveryFaults(sessionId: string): void {
-    return schedulingQueries.cancelSchedulingRecoveryFaults(this.host, sessionId)
-  }
-
-  reserveSchedulingRecoveryCheck(faultId: string, node: SchedulingHandoff, utilityPid: number) {
-    return schedulingQueries.reserveSchedulingRecoveryCheck(this.host, faultId, node, utilityPid)
-  }
-
-  startSchedulingRecoveryCheck(id: string): void {
-    return schedulingQueries.startSchedulingRecoveryCheck(this.host, id)
-  }
-
-  recordSchedulingCheckPhysicalOwner(id: string, owner: unknown): void {
-    return schedulingQueries.recordSchedulingCheckPhysicalOwner(this.host, id, owner)
-  }
-
-  settleSchedulingRecoveryCheck(
-    id: string,
-    input: Parameters<typeof scheduling.settleRecoveryCheck>[2],
-  ): void {
-    return schedulingQueries.settleSchedulingRecoveryCheck(this.host, id, input)
-  }
-
-  schedulingRecoveryAttempt(id: string) {
-    return schedulingQueries.schedulingRecoveryAttempt(this.host, id)
-  }
-
-  subscribeSchedulingChanges(listener: () => void): () => void {
-    return schedulingQueries.subscribeSchedulingChanges(this.host, listener)
-  }
-
-  schedulingSettings() {
-    return schedulingQueries.schedulingSettings(this.host)
-  }
-
-  schedulingConfigurationFingerprint(): string {
-    return schedulingQueries.schedulingConfigurationFingerprint(this.host)
-  }
-
-  schedulingConfigurationGeneration(): number {
-    return schedulingQueries.schedulingConfigurationGeneration(this.host)
-  }
-
-  saveSchedulingSettings(
-    input: Parameters<typeof scheduling.saveSettings>[1],
-    publishInvalidated?: (patch: ConversationPatch) => void,
-  ) {
-    return schedulingQueries.saveSchedulingSettings(this.host, input, publishInvalidated)
-  }
-
-  readSchedulingActivity(input: Parameters<typeof scheduling.readActivity>[1]) {
-    return schedulingQueries.readSchedulingActivity(this.host, input)
-  }
-
-  readRelayCredential(): { ciphertext: string | null; revision: number } {
-    return schedulingQueries.readRelayCredential(this.host)
-  }
-
-  writeRelayCredential(
-    input: import('@pact/contracts').RelayCredentialWrite,
-    publishInvalidated?: (patch: ConversationPatch) => void,
-  ): import('@pact/contracts').RelayCredentialReceipt {
-    return schedulingQueries.writeRelayCredential(this.host, input, publishInvalidated)
-  }
-
-  readRelayCredentialReceipt(
-    nonce: string,
-  ): import('@pact/contracts').RelayCredentialReceipt | undefined {
-    return schedulingQueries.readRelayCredentialReceipt(this.host, nonce)
-  }
-
-  rotateRelayCredentialCiphertext(
-    revision: number,
-    expectedCiphertext: string,
-    ciphertext: string,
-  ): boolean {
-    return schedulingQueries.rotateRelayCredentialCiphertext(
-      this.host,
-      revision,
-      expectedCiphertext,
-      ciphertext,
-    )
   }
 
   recoverAbandonedBodyInputs(): void {
@@ -442,12 +320,14 @@ export class ConversationRepository {
     sessionId: string,
     agentId: RuntimeAgentId,
     expectedBindingGeneration?: number,
+    roleId?: string,
   ): string[] {
     return mediaAndBodyQueries.deliveredCutoffIds(
       this.host,
       sessionId,
       agentId,
       expectedBindingGeneration,
+      roleId,
     )
   }
 
@@ -456,6 +336,7 @@ export class ConversationRepository {
     agentId: RuntimeAgentId,
     bindingGeneration: number,
     cutoffIds: string[],
+    roleId?: string,
   ): string[] {
     return mediaAndBodyQueries.markCutoffsDelivered(
       this.host,
@@ -463,6 +344,7 @@ export class ConversationRepository {
       agentId,
       bindingGeneration,
       cutoffIds,
+      roleId,
     )
   }
 
@@ -470,7 +352,11 @@ export class ConversationRepository {
     sessionId: string,
     agentId: RuntimeAgentId,
     expectedBindingGeneration?: number,
-    options?: { coveredHandoffMessageIds?: readonly string[] },
+    options?: {
+      coveredHandoffMessageIds?: readonly string[]
+      roleId?: string
+      ephemeralCold?: boolean
+    },
   ): import('@pact/contracts').WorkspaceStateSyncEvent[] {
     return mediaAndBodyQueries.unseenWorkspaceStateEvents(
       this.host,
@@ -486,6 +372,7 @@ export class ConversationRepository {
     agentId: RuntimeAgentId,
     bindingGeneration: number,
     throughSequence: number,
+    roleId?: string,
   ): boolean {
     return mediaAndBodyQueries.advanceWorkspaceSyncWatermark(
       this.host,
@@ -493,6 +380,7 @@ export class ConversationRepository {
       agentId,
       bindingGeneration,
       throughSequence,
+      roleId,
     )
   }
 
@@ -697,8 +585,16 @@ export class ConversationRepository {
   handoffRange(
     sessionId: string,
     targetAgentId: RuntimeAgentId,
+    targetRoleId?: string,
+    targetRolePersistence: RolePersistence = 'persistent',
   ): { afterSequence: number; throughSequence: number } {
-    return handoffSourceQueries.handoffRange(this.host, sessionId, targetAgentId)
+    return handoffSourceQueries.handoffRange(
+      this.host,
+      sessionId,
+      targetAgentId,
+      targetRoleId,
+      targetRolePersistence,
+    )
   }
 
   readHandoffPage(
@@ -706,6 +602,8 @@ export class ConversationRepository {
     targetAgentId: RuntimeAgentId,
     afterSequence: number,
     throughSequence: number,
+    targetRoleId?: string,
+    targetRolePersistence: RolePersistence = 'persistent',
   ): { messages: HandoffBundle[]; nextSequence?: number } {
     return handoffSourceQueries.readHandoffPage(
       this.host,
@@ -713,6 +611,8 @@ export class ConversationRepository {
       targetAgentId,
       afterSequence,
       throughSequence,
+      targetRoleId,
+      targetRolePersistence,
     )
   }
 
@@ -724,6 +624,8 @@ export class ConversationRepository {
     signal: AbortSignal,
     excludeMessageId?: string,
     workflow = false,
+    targetRoleId?: string,
+    targetRolePersistence: RolePersistence = 'persistent',
   ): AsyncIterable<HandoffBundle> {
     return handoffSourceQueries.readHandoffSources(
       this.host,
@@ -734,6 +636,8 @@ export class ConversationRepository {
       signal,
       excludeMessageId,
       workflow,
+      targetRoleId,
+      targetRolePersistence,
     )
   }
 
@@ -754,140 +658,6 @@ export class ConversationRepository {
 
   inputBatchForRun(runId: string): CollaborationInputBatchReference | undefined {
     return handoffSourceQueries.inputBatchForRun(this.host, runId)
-  }
-
-  assertPreparedInputRequest(input: import('@pact/contracts').ConversationSendInput): void {
-    return preparedInputQueries.assertPreparedInputRequest(this.host, input)
-  }
-
-  initialTaskRoleOpportunity(
-    input: import('@pact/contracts').ConversationSendInput,
-    allowedAgentIds: RuntimeAgentId[],
-  ): PreparedInputMetadata['taskRoles'] | undefined {
-    return preparedInputQueries.initialTaskRoleOpportunity(this.host, input, allowedAgentIds)
-  }
-
-  ordinaryInputWorthConsulting(
-    input: import('@pact/contracts').ConversationSendInput,
-    primary: RuntimeAgentId,
-  ): boolean {
-    return preparedInputQueries.ordinaryInputWorthConsulting(this.host, input, primary)
-  }
-
-  preparedInformationOpportunity(receipt: PreparedInputDispatch) {
-    return preparedInputQueries.preparedInformationOpportunity(this.host, receipt)
-  }
-
-  prepareInputDispatch(
-    input: import('@pact/contracts').ConversationSendInput,
-    ownerId: string,
-    allowedAgentIds: RuntimeAgentId[],
-    preparation?: { signal: AbortSignal; deadlineAt: number },
-    purpose: 'routing' | 'task_roles' = 'routing',
-  ): PreparedInputDispatch {
-    return preparedInputQueries.prepareInputDispatch(
-      this.host,
-      input,
-      ownerId,
-      allowedAgentIds,
-      preparation,
-      purpose,
-    )
-  }
-
-  preparedInputHandoff(batchId: string): SchedulingHandoff {
-    return preparedInputQueries.preparedInputHandoff(this.host, batchId)
-  }
-
-  async readPreparedInputDecisionSources(
-    receipt: PreparedInputDispatch,
-    candidates: import('@pact/contracts').DecisionInput['candidates'],
-    options: { signal: AbortSignal; deadlineAt: number },
-  ) {
-    return preparedInputQueries.readPreparedInputDecisionSources(
-      this.host,
-      receipt,
-      candidates,
-      options,
-    )
-  }
-
-  proposePreparedInputInformation(input: {
-    receipt: PreparedInputDispatch
-    original: import('@pact/contracts').ConversationSendInput
-    selection: import('@pact/contracts').DecisionSelection
-    evaluation: {
-      evaluationId: string
-      handoffId: string
-      configurationGeneration: number
-      configurationFingerprint: string
-      deadlineAt: number
-    }
-    inputSha256: string
-    sourceFingerprint: string
-  }): RelaySchedulingDecision {
-    return preparedInputQueries.proposePreparedInputInformation(this.host, input)
-  }
-
-  heldPreparedInputPatch(
-    input: import('@pact/contracts').ConversationSendInput,
-  ): ConversationPatch | undefined {
-    return preparedInputQueries.heldPreparedInputPatch(this.host, input)
-  }
-
-  preparedInputContinuation(sessionId: string): PreparedInputContinuation | null {
-    return preparedInputQueries.preparedInputContinuation(this.host, sessionId)
-  }
-
-  readPreparedInput(
-    input: Extract<ConversationGetInput, { scope: 'prepared-input' }>,
-  ): ConversationPage {
-    return preparedInputQueries.readPreparedInput(this.host, input)
-  }
-
-  pausePreparedInputForStop(sessionId: string): boolean {
-    return preparedInputQueries.pausePreparedInputForStop(this.host, sessionId)
-  }
-
-  pendingPreparedInformationDefaults() {
-    return preparedInputQueries.pendingPreparedInformationDefaults(this.host)
-  }
-
-  takePreparedInformationDefault(batchId: string) {
-    return preparedInputQueries.takePreparedInformationDefault(this.host, batchId)
-  }
-
-  preparedAnswerForRun(runId: string): UserClarification | undefined {
-    return preparedInputQueries.preparedAnswerForRun(this.host, runId)
-  }
-
-  readPreparedInputContinue(raw: PreparedInputContinue): ConversationPatch | undefined {
-    return preparedInputQueries.readPreparedInputContinue(this.host, raw)
-  }
-
-  continuePreparedInput(raw: PreparedInputContinue) {
-    return preparedInputQueries.continuePreparedInput(this.host, raw)
-  }
-
-  cancelPreparedInputDispatch(
-    receipt: Pick<PreparedInputDispatch, 'batchId' | 'sessionId'>,
-    reason: NonNullable<PreparedInputMetadata['cancellationReason']>,
-  ): boolean {
-    return preparedInputQueries.cancelPreparedInputDispatch(this.host, receipt, reason)
-  }
-
-  preparedInputRecipient(
-    receipt: PreparedInputDispatch,
-    proposal?: InputRoutingProposal | InitialTaskRolesProposal,
-  ): RuntimeAgentId {
-    return preparedInputQueries.preparedInputRecipient(this.host, receipt, proposal)
-  }
-
-  preparedInitialTaskRoles(
-    receipt: PreparedInputDispatch,
-    proposal?: InitialTaskRolesProposal,
-  ): TaskStageRoles | undefined {
-    return preparedInputQueries.preparedInitialTaskRoles(this.host, receipt, proposal)
   }
 
   recordWorkflowPlan(runId: string, plan: { nativeId: string; text: string }): void {
@@ -980,29 +750,23 @@ export class ConversationRepository {
   workflowInTaskReview(
     task: CollaborationTask,
     explicitReviewer?: RuntimeAgentId,
+    explicitReviewerRole?: {
+      readonly id: string
+      readonly slug: string
+      readonly displayName: string
+      readonly agentId: RuntimeAgentId
+    },
   ): CollaborationTask {
-    return workflowPlanQueries.workflowInTaskReview(this.host, task, explicitReviewer)
+    return workflowPlanQueries.workflowInTaskReview(
+      this.host,
+      task,
+      explicitReviewer,
+      explicitReviewerRole,
+    )
   }
 
   adoptOpenModeInputRecipient(sessionId: string, inputId: string, actor: RuntimeAgentId): void {
     return workflowPlanQueries.adoptOpenModeInputRecipient(this.host, sessionId, inputId, actor)
-  }
-
-  async readOpenModeRoutingSources(
-    sessionId: string,
-    task: CollaborationTask,
-    receivedId: string,
-    candidates: import('@pact/contracts').DecisionInput['candidates'],
-    options: { signal: AbortSignal; deadlineAt: number },
-  ) {
-    return workflowPlanQueries.readOpenModeRoutingSources(
-      this.host,
-      sessionId,
-      task,
-      receivedId,
-      candidates,
-      options,
-    )
   }
 
   collaborationTurnAuthorization(runId: string): FrozenCollaborationAuthorization | undefined {
@@ -1070,10 +834,11 @@ export class ConversationRepository {
     ownerKey: string,
     anchorRunId: string,
     waitingForWork = true,
-    rolePolicy?: CollaborationTask['rolePolicy'],
     options?: {
       originSideChat?: OriginSideChat
       syncMainOperationId?: string
+      targetRoleId?: string
+      targetRoleSlug?: string
     },
   ): ConversationPatch {
     return queueAndSteerQueries.receiveQueuedInput(
@@ -1084,7 +849,6 @@ export class ConversationRepository {
       ownerKey,
       anchorRunId,
       waitingForWork,
-      rolePolicy,
       options,
     )
   }
@@ -1251,10 +1015,11 @@ export class ConversationRepository {
     ownerKey: string,
     waitingForWork = false,
     anchorRunId?: string,
-    rolePolicy?: CollaborationTask['rolePolicy'],
     options?: {
       originSideChat?: OriginSideChat
       syncMainOperationId?: string
+      targetRoleId?: string
+      targetRoleSlug?: string
     },
   ): ConversationPatch {
     return collaborationQueries.receiveCollaborationInput(
@@ -1266,7 +1031,6 @@ export class ConversationRepository {
       ownerKey,
       waitingForWork,
       anchorRunId,
-      rolePolicy,
       options,
     )
   }
@@ -1354,16 +1118,6 @@ export class ConversationRepository {
     return collaborationQueries.assertWorkflowDispatch(this.host, runId)
   }
 
-  adoptSplitStageRoles(input: {
-    sessionId: string
-    taskId: string
-    revision: number
-    settingsRevision: number
-    operationId: string
-  }): ConversationPatch {
-    return collaborationQueries.adoptSplitStageRoles(this.host, input)
-  }
-
   setCollaborationState(task: CollaborationTask): ConversationPatch {
     return collaborationQueries.setCollaborationState(this.host, task)
   }
@@ -1397,6 +1151,10 @@ export class ConversationRepository {
 
   internalMessage(messageId: string, sessionId: string): ConversationMessage | undefined {
     return messageWindowQueries.internalMessage(this.host, messageId, sessionId)
+  }
+
+  messagePreview(messageId: string, sessionId: string, maxChars = 240): string | undefined {
+    return messageWindowQueries.messagePreview(this.host, messageId, sessionId, maxChars)
   }
 
   messageMetadata(
@@ -1447,111 +1205,6 @@ export class ConversationRepository {
     return messageWindowQueries.submittedRunReceipt(this.host, input)
   }
 
-  relayWorkflowAlternatives(
-    handoff: SchedulingHandoff,
-    existingDecisionId?: string,
-  ): { snapshot: RelayWorkflowSnapshot; alternatives: RelayWorkflowAlternative[] } | undefined {
-    return relayDecisionQueries.relayWorkflowAlternatives(this.host, handoff, existingDecisionId)
-  }
-
-  planReviewLimitAdviceConsidered(handoff: SchedulingHandoff): boolean {
-    return relayDecisionQueries.planReviewLimitAdviceConsidered(this.host, handoff)
-  }
-
-  recordPlanReviewLimitAdviceConsidered(handoff: SchedulingHandoff): void {
-    return relayDecisionQueries.recordPlanReviewLimitAdviceConsidered(this.host, handoff)
-  }
-
-  proposeRelayNativeRecovery(
-    sessionId: string,
-    agentId: RuntimeAgentId,
-    originFaultId?: string,
-  ): boolean {
-    return relayDecisionQueries.proposeRelayNativeRecovery(
-      this.host,
-      sessionId,
-      agentId,
-      originFaultId,
-    )
-  }
-
-  proposeRelayWorkflowAction(input: {
-    handoff: SchedulingHandoff
-    kind: 'reassign_roles' | 'extend_plan_review'
-    evaluationId: string
-    configurationGeneration: number
-    configurationFingerprint: string
-    inputSha256: string
-    sourceFingerprint: string
-    deadlineAt: number
-    sourceIds: string[]
-  }): RelaySchedulingDecision {
-    return relayDecisionQueries.proposeRelayWorkflowAction(this.host, input)
-  }
-
-  swapCodeRoles(input: CollaborationActionInput, waitingForWork: boolean): ConversationPatch {
-    return relayDecisionQueries.swapCodeRoles(this.host, input, waitingForWork)
-  }
-
-  relaySchedulingDecision(sessionId: string): RelaySchedulingDecision | null {
-    return relayDecisionQueries.relaySchedulingDecision(this.host, sessionId)
-  }
-
-  discardStaleRelaySchedulingDecision(sessionId: string): boolean {
-    return relayDecisionQueries.discardStaleRelaySchedulingDecision(this.host, sessionId)
-  }
-
-  discardUnansweredRelaySchedulingDecision(sessionId: string, includePact = true): void {
-    return relayDecisionQueries.discardUnansweredRelaySchedulingDecision(
-      this.host,
-      sessionId,
-      includePact,
-    )
-  }
-
-  relayDecisionReceipt(
-    input: import('@pact/contracts').RelayDecisionReceiptRead,
-  ): RelayDecisionReceipt | undefined {
-    return relayDecisionQueries.relayDecisionReceipt(this.host, input)
-  }
-
-  answerRelaySchedulingDecision(raw: RelayDecisionAnswer): {
-    result: RelayDecisionReceipt
-    created: boolean
-    receiptId?: string | undefined
-    draftsChanged?: boolean | undefined
-    preparedInput?:
-      | { receipt: PreparedInputDispatch; input: import('@pact/contracts').ConversationSendInput }
-      | undefined
-    nativeRebuild?: { agentId: RuntimeAgentId; operationId: string } | undefined
-  } {
-    return relayDecisionQueries.answerRelaySchedulingDecision(this.host, raw)
-  }
-
-  hasRelayDecision(sessionId: string): boolean {
-    return relayDecisionQueries.hasRelayDecision(this.host, sessionId)
-  }
-
-  assertRelayDecisionResolved(sessionId: string, receiptId?: string, newInput = false): void {
-    return relayDecisionQueries.assertRelayDecisionResolved(
-      this.host,
-      sessionId,
-      receiptId,
-      newInput,
-    )
-  }
-
-  releaseUnusedRelayWorkflowAction(
-    receiptId: string,
-    pause: boolean,
-  ): ConversationPatch | undefined {
-    return relayDecisionQueries.releaseUnusedRelayWorkflowAction(this.host, receiptId, pause)
-  }
-
-  preparedRelayWorkflowAction(receiptId: string) {
-    return relayDecisionQueries.preparedRelayWorkflowAction(this.host, receiptId)
-  }
-
   collaborationActionReceipt(input: CollaborationActionInput) {
     return collaborationQueries.collaborationActionReceipt(this.host, input)
   }
@@ -1562,187 +1215,6 @@ export class ConversationRepository {
 
   cancelPreparedCollaborationAction(id: string): void {
     return collaborationQueries.cancelPreparedCollaborationAction(this.host, id)
-  }
-
-  workflowHandoff(
-    task: CollaborationTask,
-    actor: RuntimeAgentId,
-    inputId?: string,
-  ): SchedulingHandoff {
-    return handoffWorkflowQueries.workflowHandoff(this.host, task, actor, inputId)
-  }
-
-  recoveryHandoff(fault: NonNullable<SchedulingHandoff['fault']>): SchedulingHandoff {
-    return handoffWorkflowQueries.recoveryHandoff(this.host, fault)
-  }
-
-  relayWorkflowSnapshot(
-    handoff: SchedulingHandoff,
-    requestedDecisionId?: string,
-  ): RelayWorkflowSnapshot | undefined {
-    return relayWorkflowSnapshotQueries.relayWorkflowSnapshot(
-      this.host,
-      handoff,
-      requestedDecisionId,
-    )
-  }
-
-  async readRelayWorkflowDecisionSources(
-    handoff: SchedulingHandoff,
-    candidates: import('@pact/contracts').DecisionInput['candidates'],
-    options: { signal: AbortSignal; deadlineAt: number },
-  ): Promise<RelayDecisionMaterial & { snapshot: RelayWorkflowSnapshot }> {
-    return relayWorkflowSnapshotQueries.readRelayWorkflowDecisionSources(
-      this.host,
-      handoff,
-      candidates,
-      options,
-    )
-  }
-
-  evaluationIsCurrent(node: SchedulingHandoff): boolean {
-    return schedulingQueries.evaluationIsCurrent(this.host, node)
-  }
-
-  decisionEvaluationReceipt(handoff: SchedulingHandoff): { id: string } | undefined {
-    return schedulingQueries.decisionEvaluationReceipt(this.host, handoff)
-  }
-
-  activeEvaluation() {
-    return schedulingQueries.activeEvaluation(this.host)
-  }
-
-  activeSchedulingRuntimeOwner() {
-    return schedulingQueries.activeSchedulingRuntimeOwner(this.host)
-  }
-
-  schedulingPhysicalReceiptCapacityAvailable(): boolean {
-    return schedulingQueries.schedulingPhysicalReceiptCapacityAvailable(this.host)
-  }
-
-  hasSchedulingPhysicalReceipts(): boolean {
-    return schedulingQueries.hasSchedulingPhysicalReceipts(this.host)
-  }
-
-  claimSchedulingPhysicalReceipt(after?: string) {
-    return schedulingQueries.claimSchedulingPhysicalReceipt(this.host, after)
-  }
-
-  acknowledgeSchedulingPhysicalReceipt(receiptId: string, expectedWitness: string): boolean {
-    return schedulingQueries.acknowledgeSchedulingPhysicalReceipt(
-      this.host,
-      receiptId,
-      expectedWitness,
-    )
-  }
-
-  settleSchedulingOwnerAfterPhysicalProof(
-    id: string,
-    expectedWitnessJson: string,
-    expectedGeneration = 0,
-  ): boolean {
-    return schedulingQueries.settleSchedulingOwnerAfterPhysicalProof(
-      this.host,
-      id,
-      expectedWitnessJson,
-      expectedGeneration,
-    )
-  }
-
-  reserveEvaluation(input: Parameters<typeof scheduling.reserveEvaluation>[1]) {
-    return schedulingQueries.reserveEvaluation(this.host, input)
-  }
-
-  settleEvaluationAfterPhysicalProof(id: string, expectedWitnessJson: string): boolean {
-    return schedulingQueries.settleEvaluationAfterPhysicalProof(this.host, id, expectedWitnessJson)
-  }
-
-  settleSchedulingHttpOwnerAfterExit(id: string, expectedOwnerJson: string): boolean {
-    return schedulingQueries.settleSchedulingHttpOwnerAfterExit(this.host, id, expectedOwnerJson)
-  }
-
-  settleEvaluation(id: string, input: Parameters<typeof scheduling.settleEvaluation>[2]) {
-    return schedulingQueries.settleEvaluation(this.host, id, input)
-  }
-
-  dispatchEvaluation(id: string, httpOwner: import('@pact/contracts').DecisionHttpOwner) {
-    return schedulingQueries.dispatchEvaluation(this.host, id, httpOwner)
-  }
-
-  reserveSchedulingBudget(input: Parameters<typeof scheduling.reserveBudget>[1]) {
-    return schedulingQueries.reserveSchedulingBudget(this.host, input)
-  }
-
-  settleSchedulingBudget(id: string, state: Parameters<typeof scheduling.settleBudget>[2]) {
-    return schedulingQueries.settleSchedulingBudget(this.host, id, state)
-  }
-
-  schedulingBudget(subjectId: string) {
-    return schedulingQueries.schedulingBudget(this.host, subjectId)
-  }
-
-  handoffReceipt(id: string) {
-    return schedulingQueries.handoffReceipt(this.host, id)
-  }
-
-  async captureExecutionInput(input: {
-    runId: string
-    nativeGeneration: string
-    requested: RunRequestedExecutionSettings
-    source: AsyncIterable<Uint8Array>
-    signal: AbortSignal
-  }): Promise<import('@pact/contracts').FrozenExecutionInput | undefined> {
-    return confirmedUnsentQueries.captureExecutionInput(this.host, input)
-  }
-
-  executionInput(runId: string) {
-    return confirmedUnsentQueries.executionInput(this.host, runId)
-  }
-
-  recordEffectiveExecutionSettings(
-    runId: string,
-    nativeGeneration: string,
-    raw: RunEffectiveExecutionSettings,
-    identity: { executorId: string; nativeSessionId: string },
-  ): void {
-    return confirmedUnsentQueries.recordEffectiveExecutionSettings(
-      this.host,
-      runId,
-      nativeGeneration,
-      raw,
-      identity,
-    )
-  }
-
-  recordConfirmedUnsent(
-    runId: string,
-    nativeGeneration: string,
-    boundary: ConfirmedUnsentBoundary,
-    identity: { executorId: string; nativeSessionId: string },
-  ): void {
-    return confirmedUnsentQueries.recordConfirmedUnsent(
-      this.host,
-      runId,
-      nativeGeneration,
-      boundary,
-      identity,
-    )
-  }
-
-  frozenExecutionEnvelope(runId: string) {
-    return confirmedUnsentQueries.frozenExecutionEnvelope(this.host, runId)
-  }
-
-  beginConfirmedUnsentReexecution(input: {
-    operationId: string
-    faultId: string
-    handoff: SchedulingHandoff
-  }) {
-    return confirmedUnsentQueries.beginConfirmedUnsentReexecution(this.host, input)
-  }
-
-  canDispatchReexecution(runId: string): boolean {
-    return confirmedUnsentQueries.canDispatchReexecution(this.host, runId)
   }
 
   beginRun(input: BeginRunInput): BeginRunResult {
@@ -1784,17 +1256,6 @@ export class ConversationRepository {
     )
   }
 
-  dismissPeerProposal(sessionId: string, proposalId: string): ConversationPatch {
-    return runLifecycleQueries.dismissPeerProposal(this.host, sessionId, proposalId)
-  }
-
-  peerProposal(
-    sessionId: string,
-    proposalId: string,
-  ): { run: AgentRun; sourceMessageId: string } | undefined {
-    return runLifecycleQueries.peerProposal(this.host, sessionId, proposalId)
-  }
-
   runPatch(runId: string): ConversationPatch {
     return messageWindowQueries.runPatch(this.host, runId)
   }
@@ -1830,6 +1291,7 @@ export class ConversationRepository {
     reason?: string,
     generation?: number,
     failure?: { kind: RunFailureKind; message: string; action?: 'retry' | 'rebuild' | 'none' },
+    roleId?: string,
   ): ConversationPatch {
     return nativeControlQueries.setContinuation(
       this.host,
@@ -1839,6 +1301,7 @@ export class ConversationRepository {
       reason,
       generation,
       failure,
+      roleId,
     )
   }
 
@@ -1873,24 +1336,40 @@ export class ConversationRepository {
     return nativeControlQueries.recordOutputFailure(this.host, runId, failure)
   }
 
-  nativeRecoveryRun(sessionId: string, agentId: RuntimeAgentId): AgentRun | undefined {
-    return nativeControlQueries.nativeRecoveryRun(this.host, sessionId, agentId)
+  nativeRecoveryRun(
+    sessionId: string,
+    agentId: RuntimeAgentId,
+    roleId?: string,
+  ): AgentRun | undefined {
+    return nativeControlQueries.nativeRecoveryRun(this.host, sessionId, agentId, roleId)
   }
 
   latestAgentRun(
     sessionId: string,
     agentId: RuntimeAgentId,
     generation?: number,
+    roleId?: string,
   ): AgentRun | undefined {
-    return nativeControlQueries.latestAgentRun(this.host, sessionId, agentId, generation)
+    return nativeControlQueries.latestAgentRun(this.host, sessionId, agentId, generation, roleId)
   }
 
   hasCompleteResponse(runId: string): boolean {
     return nativeControlQueries.hasCompleteResponse(this.host, runId)
   }
 
-  bindingHasUnsettledWork(sessionId: string, agentId: RuntimeAgentId, generation: number): boolean {
-    return nativeControlQueries.bindingHasUnsettledWork(this.host, sessionId, agentId, generation)
+  bindingHasUnsettledWork(
+    sessionId: string,
+    agentId: RuntimeAgentId,
+    generation: number,
+    roleId?: string,
+  ): boolean {
+    return nativeControlQueries.bindingHasUnsettledWork(
+      this.host,
+      sessionId,
+      agentId,
+      generation,
+      roleId,
+    )
   }
 
   contextPatch(sessionId: string): ConversationPatch {
@@ -1902,6 +1381,7 @@ export class ConversationRepository {
     sessionId: string,
     agentId: RuntimeAgentId,
     expectedRunId?: string | null,
+    roleId?: string,
   ): void {
     return nativeControlQueries.verifyRebuildReceipt(
       this.host,
@@ -1909,6 +1389,7 @@ export class ConversationRepository {
       sessionId,
       agentId,
       expectedRunId,
+      roleId,
     )
   }
 
@@ -1947,6 +1428,7 @@ export class ConversationRepository {
     agentId: RuntimeAgentId,
     expected: NativeRebuildOperation,
     expectedNativeSessionId: string | undefined,
+    roleId?: string,
   ): ConversationPatch {
     return nativeRebuildQueries.recordNativeRebuildCheck(
       this.host,
@@ -1954,6 +1436,7 @@ export class ConversationRepository {
       agentId,
       expected,
       expectedNativeSessionId,
+      roleId,
     )
   }
 
@@ -1961,24 +1444,40 @@ export class ConversationRepository {
     return nativeRebuildQueries.nativeRebuildOperation(this.host, id)
   }
 
+  nativeRebuildOperationRoleId(id: string): string | undefined {
+    return nativeRebuildQueries.nativeRebuildOperationRoleId(this.host, id)
+  }
+
+  abandonColdUnacknowledgedRun(input: {
+    sessionId: string
+    runId: string
+    agentId: RuntimeAgentId
+    abandon: boolean
+  }): ConversationPatch {
+    return nativeRebuildQueries.abandonColdUnacknowledgedRun(this.host, input)
+  }
+
   pendingNativeRebuild(
     sessionId: string,
     agentId: RuntimeAgentId,
+    roleId?: string,
   ): NativeRebuildOperation | undefined {
-    return nativeRebuildQueries.pendingNativeRebuild(this.host, sessionId, agentId)
+    return nativeRebuildQueries.pendingNativeRebuild(this.host, sessionId, agentId, roleId)
   }
 
   lastNativeRebuild(
     sessionId: string,
     agentId: RuntimeAgentId,
+    roleId?: string,
   ): NativeRebuildOperation | undefined {
-    return nativeRebuildQueries.lastNativeRebuild(this.host, sessionId, agentId)
+    return nativeRebuildQueries.lastNativeRebuild(this.host, sessionId, agentId, roleId)
   }
 
   beginNativeRebuild(input: {
     id: string
     sessionId: string
     agentId: RuntimeAgentId
+    roleId?: string
     expectedGeneration: number
     expectedRunId?: string | null
     abandon: boolean
@@ -2174,7 +1673,13 @@ export class ConversationRepository {
       actionId?: string
       actionKind?: 'allow' | 'decline' | 'cancel' | 'rule'
     },
-    scope?: { bindingGeneration: number; projectionAllowed: boolean },
+    scope?: {
+      bindingGeneration: number
+      projectionAllowed: boolean
+      roleId?: string
+      rolePersistence?: import('@pact/contracts').RolePersistence
+      sessionHasPendingInteractions?: boolean
+    },
   ): ConversationPatch {
     return nativeRebuildQueries.recordContextPermissions(
       this.host,
@@ -2283,16 +1788,31 @@ export class ConversationRepository {
     return nativeRebuildQueries.nativeRecoveryBlocksInput(this.host, sessionId)
   }
 
-  unacknowledgedNativeRun(sessionId: string, agentId?: RuntimeAgentId): AgentRun | undefined {
-    return nativeControlQueries.unacknowledgedNativeRun(this.host, sessionId, agentId)
+  unacknowledgedNativeRun(
+    sessionId: string,
+    agentId?: RuntimeAgentId,
+    roleId?: string,
+  ): AgentRun | undefined {
+    return nativeControlQueries.unacknowledgedNativeRun(this.host, sessionId, agentId, roleId)
+  }
+
+  unsettledColdNativeRun(sessionId: string, agentId?: RuntimeAgentId): AgentRun | undefined {
+    return nativeControlQueries.unsettledColdNativeRun(this.host, sessionId, agentId)
   }
 
   markNativeContextsMissing(
     sessionId: string,
     agentIds: RuntimeAgentId[],
     message = 'The saved Native Session is unavailable.',
+    roleIds?: string[],
   ): ConversationPatch {
-    return nativeRebuildQueries.markNativeContextsMissing(this.host, sessionId, agentIds, message)
+    return nativeRebuildQueries.markNativeContextsMissing(
+      this.host,
+      sessionId,
+      agentIds,
+      message,
+      roleIds,
+    )
   }
 
   nativeContextRebuildSource(
@@ -2306,8 +1826,12 @@ export class ConversationRepository {
     return nativeRebuildQueries.nativeContextRebuildSource(this.host, ...args)
   }
 
-  nativeContext(sessionId: string, agentId: RuntimeAgentId): NativeAgentContext | undefined {
-    return nativeControlQueries.nativeContext(this.host, sessionId, agentId)
+  nativeContext(
+    sessionId: string,
+    agentId: RuntimeAgentId,
+    roleId?: string,
+  ): NativeAgentContext | undefined {
+    return nativeControlQueries.nativeContext(this.host, sessionId, agentId, roleId)
   }
 
   recordSystemMessage(sessionId: string, runId: string, content: string): ConversationPatch {
@@ -2318,7 +1842,149 @@ export class ConversationRepository {
     return nativeRebuildQueries.rebuildOperations(this.host, sessionId)
   }
 
-  confirmedNativeInitialization(sessionId: string, agentId: RuntimeAgentId) {
-    return nativeControlQueries.confirmedNativeInitialization(this.host, sessionId, agentId)
+  confirmedNativeInitialization(sessionId: string, agentId: RuntimeAgentId, roleId?: string) {
+    return nativeControlQueries.confirmedNativeInitialization(this.host, sessionId, agentId, roleId)
+  }
+
+  validateRoleDelegation(
+    input: Omit<EnqueueRoleDelegationInput, 'nativeCallId'>,
+  ): roleDelegationQueries.ValidateRoleDelegationResult {
+    return roleDelegationQueries.validateRoleDelegation(this.host, input)
+  }
+
+  enqueueRoleDelegation(input: EnqueueRoleDelegationInput): DelegateRoleResult {
+    return roleDelegationQueries.enqueueRoleDelegation(this.host, input)
+  }
+
+  listDelegationsForParentRun(parentRunId: string): RoleDelegationSummary[] {
+    return roleDelegationResumeQueries.listDelegationsForParentRun(this.host, parentRunId)
+  }
+
+  listDelegationsForSession(sessionId: string, limit = 64): RoleDelegationSummary[] {
+    return roleDelegationResumeQueries.listDelegationsForSession(this.host, sessionId, limit)
+  }
+
+  getRoleDelegation(delegationId: string) {
+    return roleDelegationQueries.getRoleDelegation(this.host, delegationId)
+  }
+
+  findPendingDelegationForSession(sessionId: string) {
+    return roleDelegationQueries.findPendingDelegationForSession(this.host, sessionId)
+  }
+
+  hasPendingDelegationForSession(sessionId: string): boolean {
+    return roleDelegationQueries.hasPendingDelegationForSession(this.host, sessionId)
+  }
+
+  countRootDelegationUsage(sessionId: string, rootUserMessageId: string) {
+    return roleDelegationQueries.countRootDelegationUsage(this.host, sessionId, rootUserMessageId)
+  }
+
+  reconcileLeadTurnDelegations(parentRunId: string, options: { readonly planSubmitted: boolean }) {
+    return roleDelegationQueries.reconcileLeadTurnDelegations(this.host, parentRunId, options)
+  }
+
+  markDelegationAwaitingApproval(
+    delegationId: string,
+    approvalKind: import('@pact/contracts').RoleDelegationApprovalKind,
+  ) {
+    return roleDelegationQueries.markDelegationAwaitingApproval(
+      this.host,
+      delegationId,
+      approvalKind,
+    )
+  }
+
+  recordDelegationDecision(input: {
+    readonly sessionId: string
+    readonly delegationId: string
+    readonly decision: import('@pact/contracts').RoleDelegationDecision
+    readonly isGitRepo: boolean
+    readonly expectedApprovalKind?: import('@pact/contracts').RoleDelegationApprovalKind | undefined
+  }) {
+    return roleDelegationQueries.recordDelegationDecision(this.host, input)
+  }
+
+  revokeDelegationPolicy(input: import('@pact/contracts').RevokeDelegationPolicyInput) {
+    return roleDelegationQueries.revokeDelegationPolicy(this.host, input)
+  }
+
+  beginDelegatedSpecialistRun(input: {
+    readonly delegationId: string
+    readonly effectivePermissionMode?: import('@pact/contracts').SessionPermissionMode | undefined
+    readonly handoffSourceRefs?:
+      | ReadonlyArray<import('./conversation-repository/types.js').HandoffSourceRef>
+      | undefined
+    readonly inheritWorkflowScope?: boolean | undefined
+    readonly authorization:
+      | { readonly mode: 'user_approved'; readonly isGitRepo?: boolean | undefined }
+      | { readonly mode: 'auto'; readonly isGitRepo: boolean }
+  }) {
+    return roleDelegationQueries.beginDelegatedSpecialistRun(this.host, input)
+  }
+
+  settleDelegatedSpecialistRun(input: {
+    readonly delegationId: string
+    readonly status: 'completed' | 'failed' | 'cancelled'
+    readonly resultSummary?: string | undefined
+    readonly declineReason?: string | undefined
+    readonly suppressLeadResume?: boolean | undefined
+    readonly pauseNotice?: string | undefined
+  }) {
+    return roleDelegationQueries.settleDelegatedSpecialistRun(this.host, input)
+  }
+
+  beginDelegationResumeLeadRun(input: {
+    readonly delegationId: string
+    readonly handoffSourceRefs?:
+      | ReadonlyArray<import('./conversation-repository/types.js').HandoffSourceRef>
+      | undefined
+    readonly yieldOnly?: boolean | undefined
+  }) {
+    return roleDelegationResumeQueries.beginDelegationResumeLeadRun(this.host, input)
+  }
+
+  pausePlanOnDelegationResumeFailure(input: {
+    readonly delegationId: string
+    readonly reason: string
+  }) {
+    return roleDelegationResumeQueries.pausePlanOnDelegationResumeFailure(this.host, input)
+  }
+
+  workflowPlanHasUnansweredInput(runId: string): boolean {
+    return this.host.workflowPlanHasUnansweredInput(runId)
+  }
+
+  workflowInputResult(runId: string) {
+    return this.host.workflowInputResult(runId)
+  }
+
+  cancelActiveDelegationsForStop(sessionId: string, reason = 'user_stopped') {
+    return roleDelegationResumeQueries.cancelActiveDelegationsForStop(this.host, sessionId, reason)
+  }
+
+  cancelDelegationsForRunStop(sessionId: string, runId: string, reason = 'user_stopped') {
+    return roleDelegationResumeQueries.cancelDelegationsForRunStop(
+      this.host,
+      sessionId,
+      runId,
+      reason,
+    )
+  }
+
+  listExecutableDelegations(limit = 128) {
+    return roleDelegationResumeQueries.listExecutableDelegations(this.host, limit)
+  }
+
+  buildDelegationMicroLedger(sessionId: string, rootUserMessageId: string): string {
+    return roleDelegationResumeQueries.buildDelegationMicroLedger(
+      this.host,
+      sessionId,
+      rootUserMessageId,
+    )
+  }
+
+  hasCommittedUserStop(runId: string): boolean {
+    return this.host.hasCommittedUserStop(runId)
   }
 }

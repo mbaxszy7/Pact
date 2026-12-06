@@ -203,6 +203,7 @@ it('projects the complete latest Agent Run after atomic identity selection witho
           id,
           sessionId,
           agentId,
+          roleId: agentId === 'codex' ? 'lead' : 'builtin:advisor',
           userMessageId: randomUUID(),
           status: 'completed',
           attemptCount: 1,
@@ -220,7 +221,14 @@ it('projects the complete latest Agent Run after atomic identity selection witho
     const peer = insert(f.sessionId, 'claude')
     const other = insert(otherSessionId, 'codex')
     const check = (sessionId: string, agentId: 'codex' | 'claude', id: string) =>
-      expect(f.repo.latestAgentRun(sessionId, agentId)).toEqual(f.repo.findRun(id))
+      expect(
+        f.repo.latestAgentRun(
+          sessionId,
+          agentId,
+          undefined,
+          agentId === 'codex' ? undefined : 'builtin:advisor',
+        ),
+      ).toEqual(f.repo.findRun(id))
     check(f.sessionId, 'codex', latest)
     check(f.sessionId, 'claude', peer)
     check(otherSessionId, 'codex', other)

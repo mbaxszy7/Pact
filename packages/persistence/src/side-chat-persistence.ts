@@ -2,6 +2,7 @@ import { and, asc, eq, gt, gte, inArray, isNotNull, isNull, max, or, sql } from 
 
 import {
   CONVERSATION_MARKDOWN_BYTES,
+  LEAD_ROLE_ID,
   MESSAGE_ANCHOR_TEXT_BASIS,
   commentAnchorSchema,
   createSideChatReceiptSchema,
@@ -35,7 +36,6 @@ import {
   conversationImageAssets,
   conversationMessages,
   nativeAgentContexts,
-  schedulingRuntimeOwners,
   sessionCheckpoints,
   sessionForkOperations,
   sessionSettingsRevisions,
@@ -50,6 +50,7 @@ import {
   syncSessionSearchDocTx,
 } from './search-index-mutations.js'
 import { projectSessionTitle } from './session-projection.js'
+import { cloneActiveSessionRolesTx } from './session-repository/session-role-queries.js'
 import {
   buildSideChatTitle,
   captureCutoffInTransaction,
@@ -236,6 +237,9 @@ export function createSideChatInTransaction(
       queueEnabled: parent.queueEnabled,
       queueRevision: 0,
       commentsRevision: input.origin === 'selection' ? 1 : 0,
+      autoApproveReadOnlyDelegations: false,
+      autoApproveWriteGrantsJson: '[]',
+      delegationLimitDisabled: false,
       parentSessionId: input.parentSessionId,
       sideChatOrigin: input.origin,
       anchorCutoffId: cutoff.cutoffId,
@@ -265,6 +269,8 @@ export function createSideChatInTransaction(
       createdAt: now,
     })
     .run()
+
+  cloneActiveSessionRolesTx(transaction, input.parentSessionId, sideChatId, now)
 
   if (
     input.origin === 'selection' &&
@@ -1036,12 +1042,6 @@ export function discardEmptySideChatInTransaction(
       .from(sessionForkOperations)
       .where(eq(sessionForkOperations.sessionId, sideChatId))
       .limit(1)
-      .get() ||
-    database
-      .select({ id: schedulingRuntimeOwners.id })
-      .from(schedulingRuntimeOwners)
-      .where(eq(schedulingRuntimeOwners.sessionId, sideChatId))
-      .limit(1)
       .get(),
   )
   if (hasContent) return false
@@ -1371,9 +1371,10 @@ export function parseDeliveredCutoffIds(json: string | null | undefined): string
 export function mergeDeliveredCutoffIds(
   database: PactDrizzleDatabase,
   sessionId: string,
-  agentId: RuntimeAgentId,
+  _agentId: RuntimeAgentId,
   bindingGeneration: number,
   cutoffIds: string[],
+  roleId: string = LEAD_ROLE_ID,
 ): string[] {
   const context = database
     .select({
@@ -1382,7 +1383,7 @@ export function mergeDeliveredCutoffIds(
     })
     .from(nativeAgentContexts)
     .where(
-      and(eq(nativeAgentContexts.sessionId, sessionId), eq(nativeAgentContexts.agentId, agentId)),
+      and(eq(nativeAgentContexts.sessionId, sessionId), eq(nativeAgentContexts.roleId, roleId)),
     )
     .get()
   if (!context || context.bindingGeneration !== bindingGeneration) return []
@@ -1397,7 +1398,7 @@ export function mergeDeliveredCutoffIds(
     .where(
       and(
         eq(nativeAgentContexts.sessionId, sessionId),
-        eq(nativeAgentContexts.agentId, agentId),
+        eq(nativeAgentContexts.roleId, roleId),
         eq(nativeAgentContexts.bindingGeneration, bindingGeneration),
       ),
     )

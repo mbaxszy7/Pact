@@ -1,15 +1,48 @@
-import { eq } from 'drizzle-orm'
+import { asc, eq } from 'drizzle-orm'
 
-import type { DefaultSessionSettings, DefaultSessionSettingsState } from '@pact/contracts'
+import {
+  BUILTIN_ADVISOR_ROLE_ID,
+  defaultBuiltInAdvisorRole,
+  defaultSessionSettingsSchema,
+  roleWriteScopeSchema,
+  type DefaultRole,
+  type DefaultSessionSettings,
+  type DefaultSessionSettingsState,
+} from '@pact/contracts'
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
-import { appSetupState, defaultSessionSettings } from './schema/index.js'
+import { appSetupState, defaultRoles, defaultSessionSettings } from './schema/index.js'
 
 const DEFAULT_SESSION_SETTINGS_ID = 1
 
 type DefaultSessionSettingsRow = typeof defaultSessionSettings.$inferSelect
 type DefaultSessionSettingsValues = typeof defaultSessionSettings.$inferInsert
+type DefaultRoleRow = typeof defaultRoles.$inferSelect
+
+function parseWriteScope(json: string | null): DefaultRole['writeScope'] {
+  if (!json) return null
+  const parsed = roleWriteScopeSchema.safeParse(JSON.parse(json))
+  return parsed.success && parsed.data.length > 0 ? parsed.data : null
+}
+
+function toDefaultRole(row: DefaultRoleRow): DefaultRole {
+  return {
+    id: row.id,
+    slug: row.slug,
+    isBuiltin: row.isBuiltin,
+    displayName: row.displayName,
+    specialty: row.specialty,
+    capability: row.capability,
+    writeScope: row.capability === 'write' ? parseWriteScope(row.writeScopeJson) : null,
+    agentId: row.agentId,
+    model: row.model,
+    effort: row.effort,
+    speed: row.speed,
+    instructions: row.instructions,
+    position: row.position,
+  }
+}
 
 export class DefaultSessionSettingsRepository {
   constructor(private readonly database: PactDrizzleDatabase) {}
@@ -20,33 +53,32 @@ export class DefaultSessionSettingsRepository {
       .from(defaultSessionSettings)
       .where(eq(defaultSessionSettings.id, DEFAULT_SESSION_SETTINGS_ID))
       .get()
+    if (!row) return undefined
 
-    return row ? DefaultSessionSettingsRepository.toState(row) : undefined
+    const roleRows = this.database
+      .select()
+      .from(defaultRoles)
+      .orderBy(asc(defaultRoles.position), asc(defaultRoles.id))
+      .all()
+    const roles: DefaultRole[] =
+      roleRows.length > 0
+        ? roleRows.map(toDefaultRole)
+        : [defaultBuiltInAdvisorRole(row.leadAgentId)]
+
+    return DefaultSessionSettingsRepository.toState(row, roles)
   }
 
-  save(settings: DefaultSessionSettings): DefaultSessionSettingsState {
-    if (settings.primaryAgentId === settings.secondaryAgentId) {
-      throw new Error('Primary and Secondary Agents must be distinct.')
-    }
+  save(rawSettings: DefaultSessionSettings): DefaultSessionSettingsState {
+    const settings = defaultSessionSettingsSchema.parse(rawSettings)
     return this.database.transaction((transaction) => {
       const updatedAt = new Date().toISOString()
       const values: DefaultSessionSettingsValues = {
         id: DEFAULT_SESSION_SETTINGS_ID,
-        primaryAgentId: settings.primaryAgentId,
-        secondaryAgentId: settings.secondaryAgentId,
-        claudeModel: settings.agents.claude.model,
-        claudeEffort: settings.agents.claude.effort,
-        claudeSpeed: settings.agents.claude.speed ?? 'native',
-        codexModel: settings.agents.codex.model,
-        codexEffort: settings.agents.codex.effort,
-        codexSpeed: settings.agents.codex.speed ?? 'native',
-        agyModel: settings.agents.agy.model,
-        agyEffort: settings.agents.agy.effort,
-        agySpeed: settings.agents.agy.speed ?? 'native',
-        maxDiscussionRounds: settings.maxDiscussionRounds,
+        leadAgentId: settings.lead.agentId,
+        leadModel: settings.lead.model,
+        leadEffort: settings.lead.effort,
+        leadSpeed: settings.lead.speed ?? 'native',
         runningMessagePolicy: 'next_round',
-        maxReviewCycles: settings.maxReviewCycles,
-        maxRepairAttempts: settings.maxRepairAttempts,
         updatedAt,
       }
 
@@ -56,27 +88,77 @@ export class DefaultSessionSettingsRepository {
         .onConflictDoUpdate({
           target: defaultSessionSettings.id,
           set: {
-            primaryAgentId: values.primaryAgentId,
-            secondaryAgentId: values.secondaryAgentId,
-            claudeModel: values.claudeModel,
-            claudeEffort: values.claudeEffort,
-            claudeSpeed: values.claudeSpeed,
-            codexModel: values.codexModel,
-            codexEffort: values.codexEffort,
-            codexSpeed: values.codexSpeed,
-            agyModel: values.agyModel,
-            agyEffort: values.agyEffort,
-            agySpeed: values.agySpeed,
-            maxDiscussionRounds: values.maxDiscussionRounds,
+            leadAgentId: values.leadAgentId,
+            leadModel: values.leadModel,
+            leadEffort: values.leadEffort,
+            leadSpeed: values.leadSpeed,
             runningMessagePolicy: values.runningMessagePolicy,
-            maxReviewCycles: values.maxReviewCycles,
-            maxRepairAttempts: values.maxRepairAttempts,
             updatedAt: values.updatedAt,
           },
         })
         .returning()
         .get()
       if (!saved) throw new Error('Default Session Settings were not saved.')
+
+      const existingCreatedAt = new Map(
+        transaction
+          .select({ id: defaultRoles.id, createdAt: defaultRoles.createdAt })
+          .from(defaultRoles)
+          .all()
+          .map((entry) => [entry.id, entry.createdAt]),
+      )
+
+      // Hard-delete custom templates (no runtime bindings) to avoid transient slug swap conflicts;
+      // the built-in @advisor row is strictly updated in place per its DELETE trigger.
+      transaction.delete(defaultRoles).where(eq(defaultRoles.isBuiltin, false)).run()
+
+      for (const [index, role] of settings.roles.entries()) {
+        const createdAt = existingCreatedAt.get(role.id) ?? updatedAt
+        const writeScopeJson =
+          role.capability === 'write' && role.writeScope && role.writeScope.length > 0
+            ? JSON.stringify(role.writeScope)
+            : null
+        const rowValues = {
+          id: role.id,
+          slug: role.slug,
+          isBuiltin: role.isBuiltin,
+          displayName: role.displayName,
+          specialty: role.specialty,
+          capability: role.capability,
+          writeScopeJson,
+          agentId: role.agentId,
+          model: role.model,
+          effort: role.effort,
+          speed: role.speed ?? 'native',
+          instructions: role.instructions,
+          position: index,
+          createdAt,
+          updatedAt,
+        }
+        if (role.isBuiltin && role.id === BUILTIN_ADVISOR_ROLE_ID) {
+          transaction
+            .insert(defaultRoles)
+            .values(rowValues)
+            .onConflictDoUpdate({
+              target: defaultRoles.id,
+              set: {
+                displayName: rowValues.displayName,
+                specialty: rowValues.specialty,
+                writeScopeJson: null,
+                agentId: rowValues.agentId,
+                model: rowValues.model,
+                effort: rowValues.effort,
+                speed: rowValues.speed,
+                instructions: rowValues.instructions,
+                position: rowValues.position,
+                updatedAt: rowValues.updatedAt,
+              },
+            })
+            .run()
+        } else {
+          transaction.insert(defaultRoles).values(rowValues).run()
+        }
+      }
 
       const setupUpdate = transaction
         .update(appSetupState)
@@ -87,23 +169,30 @@ export class DefaultSessionSettingsRepository {
         throw new Error('App setup state is missing after migration.')
       }
 
-      return DefaultSessionSettingsRepository.toState(saved)
+      const savedRoles = transaction
+        .select()
+        .from(defaultRoles)
+        .orderBy(asc(defaultRoles.position), asc(defaultRoles.id))
+        .all()
+        .map(toDefaultRole)
+
+      return DefaultSessionSettingsRepository.toState(saved, savedRoles)
     })
   }
 
-  private static toState(row: DefaultSessionSettingsRow): DefaultSessionSettingsState {
+  private static toState(
+    row: DefaultSessionSettingsRow,
+    roles: DefaultRole[],
+  ): DefaultSessionSettingsState {
     return {
       settings: {
-        primaryAgentId: row.primaryAgentId,
-        secondaryAgentId: row.secondaryAgentId,
-        agents: {
-          claude: { model: row.claudeModel, effort: row.claudeEffort, speed: row.claudeSpeed },
-          codex: { model: row.codexModel, effort: row.codexEffort, speed: row.codexSpeed },
-          agy: { model: row.agyModel, effort: row.agyEffort, speed: row.agySpeed },
+        lead: {
+          agentId: row.leadAgentId,
+          model: row.leadModel,
+          effort: row.leadEffort,
+          speed: row.leadSpeed,
         },
-        maxDiscussionRounds: row.maxDiscussionRounds,
-        maxReviewCycles: row.maxReviewCycles,
-        maxRepairAttempts: row.maxRepairAttempts,
+        roles,
       },
       updatedAt: row.updatedAt,
     }

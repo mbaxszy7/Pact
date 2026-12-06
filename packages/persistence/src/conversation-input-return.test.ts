@@ -110,7 +110,7 @@ describe('Rebuild input return through the Conversation Repository', () => {
   )
 
   it('pages the complete body and preserves the original ordered @all route', async () => {
-    const content = '@all ' + 'x'.repeat(19_000)
+    const content = 'x'.repeat(19_000)
     const route = {
       type: 'all' as const,
       firstAgentId: 'codex' as const,

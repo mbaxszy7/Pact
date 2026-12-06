@@ -9,6 +9,8 @@ import { describe, expect, it } from 'vitest'
 
 import type { DefaultSessionSettings, NativeProbeResult, RuntimeAgentId } from '@pact/contracts'
 
+import { defaultBuiltInAdvisorRole } from '@pact/contracts'
+
 import { freezeOutputAtSteer } from './conversation-output-snapshots.js'
 import { ConversationRepository } from './conversation-repository.js'
 import { seedHistoricalAnswerAttempt } from './legacy-database.test-support.js'
@@ -21,22 +23,14 @@ import {
   nativeAgentContexts,
   nativeRebuildOperations,
   schema,
+  sessions,
 } from './schema/index.js'
 import { projectSessionIssues } from './session-issues.js'
 
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
 const settings: DefaultSessionSettings = {
-  primaryAgentId: 'codex',
-  secondaryAgentId: 'claude',
-  agents: {
-    claude: { model: null, effort: null },
-    codex: { model: 'frozen-model', effort: 'high' },
-    agy: { model: null, effort: null },
-  },
-  maxDiscussionRounds: 6,
-
-  maxReviewCycles: 3,
-  maxRepairAttempts: 3,
+  lead: { agentId: 'codex', model: 'frozen-model', effort: 'high' },
+  roles: [defaultBuiltInAdvisorRole('claude')],
 }
 
 async function fixture(filePath = ':memory:') {
@@ -198,16 +192,6 @@ describe('Native cursor health after local NoStart failures', () => {
       expect(f.db.sessionRepository.find(f.sessionId)?.title).toBe(title)
       expect(() =>
         f.repo.applyEvent(f.sessionId, f.cursor.id, {
-          type: 'peer.assistance.requested',
-          agentId: 'codex',
-          turnId: 'cursor-turn',
-          proposalId: randomUUID(),
-          targetAgentId: 'claude',
-          kind: 'review',
-        }),
-      ).toThrow(/no longer owns/iu)
-      expect(() =>
-        f.repo.applyEvent(f.sessionId, f.cursor.id, {
           type: 'text.completed',
           agentId: 'codex',
           turnId: 'cursor-turn',
@@ -215,7 +199,6 @@ describe('Native cursor health after local NoStart failures', () => {
           text: 'Late historical mutation',
         }),
       ).toThrow(/no longer owns/iu)
-      expect(f.repo.findRun(f.cursor.id)?.peerProposal).toBeUndefined()
       expect(f.repo.readPage({ scope: 'messages', sessionId: f.sessionId })).toMatchObject({
         messages: expect.arrayContaining([
           expect.objectContaining({
@@ -648,14 +631,14 @@ describe('Durable Native recovery ownership', () => {
       expect(snapshot.header.rebuildOperations).toHaveLength(2)
       expect(snapshot.header.rebuildOperations).toEqual(
         expect.arrayContaining([
-          {
+          expect.objectContaining({
             agentId: 'claude',
             operation: expect.objectContaining({ id: pending, stage: 'preparing' }),
-          },
-          {
+          }),
+          expect.objectContaining({
             agentId: 'codex',
             operation: expect.objectContaining({ id: dispatched.id, stage: 'seeding' }),
-          },
+          }),
         ]),
       )
       db.close()
@@ -801,11 +784,7 @@ describe('Session-scoped permission revisions', () => {
         effort: 'high',
         settingsRevision: 2,
       })
-      expect(f.db.sessionRepository.find(f.sessionId)?.settings.permissionModes).toEqual({
-        claude: 'ask',
-        codex: 'ask',
-        agy: 'ask',
-      })
+      expect(f.db.sessionRepository.find(f.sessionId)?.settings.lead.permissionMode).toBe('ask')
     } finally {
       f.db.close()
     }
@@ -832,13 +811,11 @@ describe('Session-scoped permission revisions', () => {
       expect(f.db.sessionRepository.find(f.sessionId)?.settingsRevision).toBe(2)
       f.db.sessionRepository.savePermission({
         ...save,
-        agentId: 'claude',
+        agentId: 'codex',
         mode: 'native',
         expectedRevision: 2,
       })
-      expect(f.db.sessionRepository.find(f.sessionId)?.settings.permissionModes?.claude).toBe(
-        'native',
-      )
+      expect(f.db.sessionRepository.find(f.sessionId)?.settings.lead.permissionMode).toBe('native')
       expect(f.db.sessionRepository.find(f.sessionId)?.settingsRevision).toBe(3)
       f.db.sessionRepository.archive(f.sessionId)
       expect(() =>
@@ -854,7 +831,7 @@ describe('Session-scoped permission revisions', () => {
     }
   })
 
-  it('persists independent Agent choices and does not leak them to new sessions or global defaults', async () => {
+  it('persists Lead permission choice and does not leak it to new sessions or global defaults', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'pact-permissions-reopen-'))
     let db: PactDatabase | undefined
     try {
@@ -864,25 +841,14 @@ describe('Session-scoped permission revisions', () => {
       const global = db.defaultSessionSettingsRepository.read()
       db.sessionRepository.savePermission({
         sessionId: f.sessionId,
-        agentId: 'claude',
+        agentId: 'codex',
         mode: 'full',
         expectedRevision: 1,
         confirmedFullAccess: true,
       })
-      db.sessionRepository.savePermission({
-        sessionId: f.sessionId,
-        agentId: 'codex',
-        mode: 'auto',
-        expectedRevision: 2,
-        confirmedFullAccess: false,
-      })
       db.close()
       db = await PactDatabase.open({ filePath: path, migrationsFolder })
-      expect(db.sessionRepository.find(f.sessionId)?.settings.permissionModes).toEqual({
-        claude: 'full',
-        codex: 'auto',
-        agy: 'ask',
-      })
+      expect(db.sessionRepository.find(f.sessionId)?.settings.lead.permissionMode).toBe('full')
       const id = randomUUID()
       db.sessionRepository.create(
         {
@@ -893,11 +859,7 @@ describe('Session-scoped permission revisions', () => {
         },
         settings,
       )
-      expect(db.sessionRepository.find(id)?.settings.permissionModes).toEqual({
-        claude: 'ask',
-        codex: 'native',
-        agy: 'ask',
-      })
+      expect(db.sessionRepository.find(id)?.settings.lead.permissionMode).toBe('native')
       expect(db.defaultSessionSettingsRepository.read()).toEqual(global)
     } finally {
       db?.close()
@@ -1281,7 +1243,10 @@ it('projects response_too_large as retry_check while recoveryAction is retry and
         title: 'Recovery Agy',
         createdAt: new Date().toISOString(),
       },
-      { ...settings, primaryAgentId: 'agy', secondaryAgentId: 'codex' },
+      {
+        lead: { agentId: 'agy', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('codex')],
+      },
     )
     const agyFixture: Fixture = { ...f, sessionId: agySessionId }
     const run = start(agyFixture, 'agy').run
@@ -1912,6 +1877,92 @@ describe('clean user stop persistence and issue projection', () => {
           }
         }),
       )
+    } finally {
+      f.db.close()
+    }
+  })
+
+  it('expireNativePermissions heals orphaned waiting_for_user sessions on startup without reordering updatedAt, and turn.completed settles to idle', async () => {
+    const f = await fixture()
+    try {
+      const completed = start(f, 'codex')
+      f.repo.applyEvent(f.sessionId, completed.run.id, {
+        type: 'session.started',
+        agentId: 'codex',
+        nativeSessionId: 'codex-completed-heal',
+      })
+      f.repo.applyEvent(f.sessionId, completed.run.id, {
+        type: 'turn.started',
+        agentId: 'codex',
+        turnId: 'turn-heal-1',
+      })
+      // Even if a session row was already stuck in waiting_for_user, turn.completed settles cleanly to idle.
+      f.db.drizzle
+        .update(sessions)
+        .set({ status: 'waiting_for_user' })
+        .where(eq(sessions.id, f.sessionId))
+        .run()
+      f.repo.applyEvent(f.sessionId, completed.run.id, {
+        type: 'turn.completed',
+        agentId: 'codex',
+        turnId: 'turn-heal-1',
+        outcome: 'completed',
+      })
+      expect(f.db.sessionRepository.find(f.sessionId)).toMatchObject({
+        status: 'idle',
+        activity: { state: 'idle' },
+      })
+
+      // Simulate an already-persisted stuck completed session before restart -> heals to idle with updatedAt preserved.
+      const stuckUpdatedAt = '2026-12-06T06:00:00.000Z'
+      f.db.drizzle
+        .update(sessions)
+        .set({ status: 'waiting_for_user', updatedAt: stuckUpdatedAt })
+        .where(eq(sessions.id, f.sessionId))
+        .run()
+      f.repo.expireNativePermissions()
+      expect(f.db.sessionRepository.find(f.sessionId)).toMatchObject({
+        status: 'idle',
+        activity: { state: 'idle' },
+        updatedAt: stuckUpdatedAt,
+      })
+
+      // Simulate a stuck session whose latest run failed -> heals to paused so error activity stays visible.
+      const failed = start(f, 'codex')
+      f.repo.failRun(failed.run.id, 'agent_process_crash', 'Crashed', false)
+      const failedUpdatedAt = '2026-12-06T06:05:00.000Z'
+      f.db.drizzle
+        .update(sessions)
+        .set({ status: 'waiting_for_user', updatedAt: failedUpdatedAt })
+        .where(eq(sessions.id, f.sessionId))
+        .run()
+      f.repo.expireNativePermissions()
+      expect(f.db.sessionRepository.find(f.sessionId)).toMatchObject({
+        status: 'paused',
+        activity: { state: 'error', agentId: 'codex' },
+        updatedAt: failedUpdatedAt,
+      })
+
+      // Archived sessions remain archived and untouched by startup waiting_for_user healing.
+      f.db.drizzle
+        .update(sessions)
+        .set({
+          status: 'waiting_for_user',
+          archivedAt: '2026-12-06T06:10:00.000Z',
+          updatedAt: failedUpdatedAt,
+        })
+        .where(eq(sessions.id, f.sessionId))
+        .run()
+      f.repo.expireNativePermissions()
+      const archivedRow = f.db.drizzle
+        .select({ status: sessions.status, archivedAt: sessions.archivedAt })
+        .from(sessions)
+        .where(eq(sessions.id, f.sessionId))
+        .get()
+      expect(archivedRow).toMatchObject({
+        status: 'waiting_for_user',
+        archivedAt: '2026-12-06T06:10:00.000Z',
+      })
     } finally {
       f.db.close()
     }

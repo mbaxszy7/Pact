@@ -14,11 +14,14 @@ import {
   sql,
   type SQL,
 } from 'drizzle-orm'
+import { randomUUID } from 'node:crypto'
 
 import type {
   CollaborationSession,
   DefaultSessionSettings,
+  SessionRole,
   SessionSettings,
+  SessionSettingsSavePayload,
   SessionPermissionSaveInput,
   SessionSpeedSaveInput,
   SessionCatalogChange,
@@ -53,17 +56,21 @@ import type {
   SideChatCursor,
   SideChatSummary,
   SessionWorktreeSummary,
+  WriteApprovalGrant,
 } from '@pact/contracts'
 
 import {
-  isAgentInPair,
-  resolveActiveAgentPair,
+  BUILTIN_ADVISOR_ROLE_ID,
+  defaultBuiltInSessionAdvisorRole,
+  defaultLeadPermissionMode,
+  LEAD_ROLE_ID,
   SESSION_CATALOG_PAGE_BYTES,
   SESSION_CATALOG_PAGE_ITEMS,
+  sessionSettingsSavePayloadSchema,
   SIDE_CHAT_LIST_PAGE_BYTES,
   SIDE_CHAT_LIST_PAGE_ITEMS,
   sideChatAnchorSchema,
-  type RuntimeAgentId,
+  writeApprovalGrantSchema,
 } from '@pact/contracts'
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
@@ -87,8 +94,9 @@ import {
   conversationMessages,
   nativeForkIntents,
   nativeRebuildOperations,
-  relayDecisions,
+  roleDelegations,
   sessionCatalogRevisions,
+  sessionRoles,
   sessionSettingsRevisions,
   sessionWorktrees,
   sessions,
@@ -134,12 +142,20 @@ import {
   updateSessionGroup as updateSessionGroupQuery,
 } from './session-repository/session-group-queries.js'
 import {
+  applySessionRoleReconciliationTx,
+  parseWriteApprovalGrants,
+  planSessionRoleReconciliation,
+  readActiveSessionRolesMapTx,
+  resetRoleNativeContextForCliSwitch,
+  toSessionRole,
+} from './session-repository/session-role-queries.js'
+import {
   SessionWorktreeConflictError,
   toSessionWorktreeSummary,
 } from './session-worktree-repository.js'
 import { trimToSurrogateSafePrefix } from './side-chat-persistence.js'
 
-export { StaleSessionGroupError }
+export { StaleSessionGroupError, toSessionRole }
 import {
   assertArchiveCommit,
   assertProjectAvailable,
@@ -202,13 +218,17 @@ const sessionForkErrorExpr = sql<number>`EXISTS (
   WHERE f.session_id=${sessions.id}
     AND (
       f.ready=0
-      OR (SELECT count(*) FROM ${nativeAgentContexts} c WHERE c.session_id=f.session_id)<2
+      OR NOT EXISTS (SELECT 1 FROM ${nativeForkIntents} i WHERE i.operation_id=f.id)
       OR EXISTS (
         SELECT 1 FROM ${nativeForkIntents} i
         WHERE i.operation_id=f.id
           AND NOT EXISTS (
             SELECT 1 FROM ${nativeAgentContexts} c
-            WHERE c.session_id=f.session_id AND c.agent_id=i.agent_id
+            WHERE c.session_id=f.session_id
+              AND (
+                (c.agent_id=i.agent_id AND c.native_session_id IS NOT NULL)
+                OR (c.role_id=${LEAD_ROLE_ID} AND c.binding_generation > 1)
+              )
           )
       )
     )
@@ -511,7 +531,7 @@ export class SessionRepository {
       const latestRunId = sql<string>`(
         SELECT id FROM agent_runs
         WHERE session_id = ${sessions.id} AND control_disposition <> 'abandoned' AND fork_source_run_id IS NULL
-          AND NOT EXISTS (SELECT 1 FROM native_agent_contexts n WHERE n.session_id=agent_runs.session_id AND n.agent_id=agent_runs.agent_id AND n.binding_generation<>agent_runs.binding_generation)
+          AND (role_persistence = 'ephemeral_cold' OR NOT EXISTS (SELECT 1 FROM native_agent_contexts n WHERE n.session_id=agent_runs.session_id AND n.role_id=agent_runs.role_id AND n.binding_generation<>agent_runs.binding_generation))
         ORDER BY created_at DESC, rowid DESC
         LIMIT 1
       )`
@@ -560,6 +580,10 @@ export class SessionRepository {
         .limit(SESSION_CATALOG_PAGE_ITEMS + 1)
         .all()
 
+      const rolesBySession = readActiveSessionRolesMapTx(
+        transaction,
+        rows.map((row) => row.session.id),
+      )
       const pageSessions: CollaborationSession[] = []
       let usedBytes = 256 // RPC envelope, cursor and JSON punctuation reserve.
       for (const row of rows) {
@@ -567,6 +591,7 @@ export class SessionRepository {
         const projected = SessionRepository.toSession(
           row.session,
           row.settings,
+          rolesBySession.get(row.session.id),
           row.latestRun ?? undefined,
           row.latestCompletedMessageSequence ?? undefined,
           row.groupId,
@@ -943,7 +968,7 @@ export class SessionRepository {
     const latestRunId = sql<string>`(
       SELECT id FROM agent_runs
       WHERE session_id = ${sessions.id} AND control_disposition <> 'abandoned' AND fork_source_run_id IS NULL
-        AND NOT EXISTS (SELECT 1 FROM native_agent_contexts n WHERE n.session_id=agent_runs.session_id AND n.agent_id=agent_runs.agent_id AND n.binding_generation<>agent_runs.binding_generation)
+        AND (role_persistence = 'ephemeral_cold' OR NOT EXISTS (SELECT 1 FROM native_agent_contexts n WHERE n.session_id=agent_runs.session_id AND n.role_id=agent_runs.role_id AND n.binding_generation<>agent_runs.binding_generation))
       ORDER BY created_at DESC, rowid DESC
       LIMIT 1
     )`
@@ -992,10 +1017,15 @@ export class SessionRepository {
           )
           .limit(limit)
           .all()
+    const rolesBySession = readActiveSessionRolesMapTx(
+      transaction,
+      rows.map((row) => row.session.id),
+    )
     const project = (row: (typeof rows)[number], position: number | null): NavigationEntry => {
       const session = SessionRepository.toSession(
         row.session,
         row.settings,
+        rolesBySession.get(row.session.id),
         row.latestRun ?? undefined,
         row.latestCompletedMessageSequence ?? undefined,
         scope.kind === 'group' ? scope.groupId : null,
@@ -1101,7 +1131,7 @@ export class SessionRepository {
           eq(agentRuns.sessionId, sessionId),
           ne(agentRuns.controlDisposition, 'abandoned'),
           sql`${agentRuns.forkSourceRunId} IS NULL`,
-          sql`NOT EXISTS (SELECT 1 FROM native_agent_contexts n WHERE n.session_id=${agentRuns.sessionId} AND n.agent_id=${agentRuns.agentId} AND n.binding_generation<>${agentRuns.bindingGeneration})`,
+          sql`(${agentRuns.rolePersistence} = 'ephemeral_cold' OR NOT EXISTS (SELECT 1 FROM native_agent_contexts n WHERE n.session_id=${agentRuns.sessionId} AND n.role_id=${agentRuns.roleId} AND n.binding_generation<>${agentRuns.bindingGeneration}))`,
         ),
       )
       .orderBy(desc(agentRuns.createdAt), sql`agent_runs.rowid DESC`)
@@ -1153,10 +1183,14 @@ export class SessionRepository {
         }
       }
     }
+    const activeRoles = row
+      ? readActiveSessionRolesMapTx(this.database, [row.session.id]).get(row.session.id)
+      : undefined
     const projected = row
       ? SessionRepository.toSession(
           row.session,
           row.settings,
+          activeRoles,
           latestRun,
           latestCompletedMessage?.sequence,
           membership?.groupId ?? null,
@@ -1179,7 +1213,84 @@ export class SessionRepository {
         ),
       )
       .get()
-    return row ? SessionRepository.toSettings(row) : undefined
+    if (!row) return undefined
+    const activeRoles = readActiveSessionRolesMapTx(this.database, [sessionId]).get(sessionId)
+    return SessionRepository.toSettings(row, activeRoles)
+  }
+
+  readRoles(sessionId: string, options?: { includeRetired?: boolean }): SessionRole[] {
+    const rows = this.database
+      .select()
+      .from(sessionRoles)
+      .where(
+        options?.includeRetired
+          ? eq(sessionRoles.sessionId, sessionId)
+          : and(eq(sessionRoles.sessionId, sessionId), isNull(sessionRoles.retiredAt)),
+      )
+      .orderBy(asc(sessionRoles.position), asc(sessionRoles.id))
+      .all()
+    return rows.map(toSessionRole)
+  }
+
+  readDelegationPolicy(sessionId: string): {
+    autoApproveReadOnlyDelegations: boolean
+    autoApproveWriteGrants: WriteApprovalGrant[]
+    delegationLimitDisabled: boolean
+  } {
+    const row = this.database
+      .select({
+        autoApproveReadOnlyDelegations: sessions.autoApproveReadOnlyDelegations,
+        autoApproveWriteGrantsJson: sessions.autoApproveWriteGrantsJson,
+        delegationLimitDisabled: sessions.delegationLimitDisabled,
+      })
+      .from(sessions)
+      .where(eq(sessions.id, sessionId))
+      .get()
+    if (!row) throw new Error('Session does not exist.')
+    return {
+      autoApproveReadOnlyDelegations: row.autoApproveReadOnlyDelegations,
+      autoApproveWriteGrants: parseWriteApprovalGrants(row.autoApproveWriteGrantsJson),
+      delegationLimitDisabled: row.delegationLimitDisabled,
+    }
+  }
+
+  setDelegationPolicy(
+    sessionId: string,
+    patch: {
+      autoApproveReadOnlyDelegations?: boolean
+      autoApproveWriteGrants?: WriteApprovalGrant[]
+      delegationLimitDisabled?: boolean
+    },
+  ): SessionCatalogChange {
+    this.database.transaction((transaction) => {
+      const current = transaction.select().from(sessions).where(eq(sessions.id, sessionId)).get()
+      if (!current) throw new Error('Session does not exist.')
+      if (current.archivedAt || current.status === 'archived') {
+        throw new SessionSettingsConflictError('This Session is archived.')
+      }
+      const nextGrants = patch.autoApproveWriteGrants
+        ? patch.autoApproveWriteGrants.map((grant) => writeApprovalGrantSchema.parse(grant))
+        : undefined
+      const updatedAt = new Date().toISOString()
+      transaction
+        .update(sessions)
+        .set({
+          ...(patch.autoApproveReadOnlyDelegations !== undefined
+            ? { autoApproveReadOnlyDelegations: patch.autoApproveReadOnlyDelegations }
+            : {}),
+          ...(nextGrants !== undefined
+            ? { autoApproveWriteGrantsJson: JSON.stringify(nextGrants) }
+            : {}),
+          ...(patch.delegationLimitDisabled !== undefined
+            ? { delegationLimitDisabled: patch.delegationLimitDisabled }
+            : {}),
+          updatedAt,
+        })
+        .where(eq(sessions.id, sessionId))
+        .run()
+      bumpCatalogRevision(transaction)
+    })
+    return this.change(sessionId)
   }
 
   create(
@@ -1266,6 +1377,7 @@ export class SessionRepository {
             .run()
         }
       }
+      const parsedSettings = sessionSettingsSavePayloadSchema.parse(settings)
       transaction
         .insert(sessions)
         .values({
@@ -1275,6 +1387,9 @@ export class SessionRepository {
           status: 'draft',
           settingsRevision: 1,
           lastSeenMessageSequence: -1,
+          autoApproveReadOnlyDelegations: false,
+          autoApproveWriteGrantsJson: '[]',
+          delegationLimitDisabled: false,
           updatedAt: record.createdAt,
         })
         .run()
@@ -1287,22 +1402,47 @@ export class SessionRepository {
             record.id,
             1,
             {
-              ...settings,
-              permissionModes: {
-                claude: 'ask',
-                codex: 'native',
-                agy: 'ask',
-              },
-              agents: {
-                claude: { ...settings.agents.claude, speed: 'native' },
-                codex: { ...settings.agents.codex, speed: 'native' },
-                agy: { ...settings.agents.agy, speed: 'native' },
+              lead: {
+                ...parsedSettings.lead,
+                speed: parsedSettings.lead.speed ?? 'native',
+                permissionMode:
+                  parsedSettings.lead.permissionMode ??
+                  defaultLeadPermissionMode(parsedSettings.lead.agentId),
               },
             },
             record.createdAt,
           ),
         )
         .run()
+      for (const [index, role] of parsedSettings.roles.entries()) {
+        const sessionRoleId = role.isBuiltin ? BUILTIN_ADVISOR_ROLE_ID : randomUUID()
+        transaction
+          .insert(sessionRoles)
+          .values({
+            id: sessionRoleId,
+            sessionId: record.id,
+            slug: role.slug,
+            isBuiltin: role.isBuiltin,
+            definitionRevision: 1,
+            displayName: role.displayName,
+            specialty: role.specialty,
+            capability: role.capability,
+            writeScopeJson:
+              role.capability === 'write' && role.writeScope && role.writeScope.length > 0
+                ? JSON.stringify(role.writeScope)
+                : null,
+            agentId: role.agentId,
+            model: role.model,
+            effort: role.effort,
+            speed: role.speed ?? 'native',
+            instructions: role.instructions,
+            position: index,
+            retiredAt: null,
+            createdAt: record.createdAt,
+            updatedAt: record.createdAt,
+          })
+          .run()
+      }
       if (groupId) {
         shiftMembers(transaction, record.projectId, groupId, 0, 1)
         transaction
@@ -1323,12 +1463,24 @@ export class SessionRepository {
     return { ...this.change(record.id), groupRevision }
   }
 
-  saveSettings(sessionId: string, settings: SessionSettings): SessionCatalogChange {
-    let pairReplaced = false
+  saveSettings(
+    sessionId: string,
+    rawSettings: SessionSettingsSavePayload | SessionSettings,
+    expectedRevision?: number,
+  ): SessionCatalogChange {
+    return this.saveSettingsInternal(sessionId, rawSettings, {
+      allowPermissionMutation: false,
+      ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+    })
+  }
+
+  private saveSettingsInternal(
+    sessionId: string,
+    rawSettings: SessionSettingsSavePayload | SessionSettings,
+    options: { allowPermissionMutation: boolean; expectedRevision?: number },
+  ): SessionCatalogChange {
+    let topologyChanged = false
     this.database.transaction((transaction) => {
-      if (settings.primaryAgentId === settings.secondaryAgentId) {
-        throw new SessionSettingsConflictError('Primary and Secondary Agents must be distinct.')
-      }
       const current = transaction.select().from(sessions).where(eq(sessions.id, sessionId)).get()
       if (!current) throw new Error('Session does not exist.')
       if (current.archivedAt || current.status === 'archived') {
@@ -1339,6 +1491,21 @@ export class SessionRepository {
           'Side chat settings are inherited from the parent Session.',
         )
       }
+      if (
+        options.expectedRevision !== undefined &&
+        current.settingsRevision !== options.expectedRevision
+      ) {
+        throw new SessionSettingsConflictError(
+          'Session settings changed while editing. Reload settings and try again.',
+        )
+      }
+      const validated = sessionSettingsSavePayloadSchema.safeParse(rawSettings)
+      if (!validated.success) {
+        throw new SessionSettingsConflictError(
+          validated.error.issues[0]?.message ?? 'Session settings are invalid.',
+        )
+      }
+      const next = validated.data
 
       const currentSettingsRow = transaction
         .select()
@@ -1354,49 +1521,45 @@ export class SessionRepository {
         throw new Error('Current Session settings revision is missing.')
       }
 
-      const previousPair = resolveActiveAgentPair({
-        primaryAgentId: currentSettingsRow.primaryAgentId,
-        secondaryAgentId: currentSettingsRow.secondaryAgentId,
-      })
-      const nextPair = resolveActiveAgentPair({
-        primaryAgentId: settings.primaryAgentId,
-        secondaryAgentId: settings.secondaryAgentId,
-      })
-      const retiredAgents = previousPair.filter((id) => !isAgentInPair(id, nextPair))
-
-      const baseModes: NonNullable<SessionSettings['permissionModes']> = {
-        claude: settings.permissionModes?.claude ?? currentSettingsRow.claudePermissionMode,
-        codex: settings.permissionModes?.codex ?? currentSettingsRow.codexPermissionMode,
-        agy: settings.permissionModes?.agy ?? currentSettingsRow.agyPermissionMode,
-      }
-
-      if (retiredAgents.length > 0) {
-        pairReplaced = true
-        SessionRepository.assertSafeAgentReplacement(transaction, sessionId, retiredAgents)
-        for (const retiredAgent of retiredAgents) {
-          if (baseModes[retiredAgent] === 'full') {
-            baseModes[retiredAgent] = 'ask'
-          }
-        }
-      }
-
-      for (const candidate of ['claude', 'codex', 'agy'] as const) {
-        if (!isAgentInPair(candidate, nextPair) && baseModes[candidate] === 'full') {
-          const previousMode =
-            candidate === 'claude'
-              ? currentSettingsRow.claudePermissionMode
-              : candidate === 'codex'
-                ? currentSettingsRow.codexPermissionMode
-                : currentSettingsRow.agyPermissionMode
-          if (previousMode !== 'full') {
-            throw new SessionSettingsConflictError('Cannot grant Full access to an inactive Agent.')
-          }
-          baseModes[candidate] = 'ask'
-        }
-      }
-
-      const revision = current.settingsRevision + 1
       const updatedAt = new Date().toISOString()
+      const leadAgentChanged = currentSettingsRow.leadAgentId !== next.lead.agentId
+      let nextLeadPermissionMode = options.allowPermissionMutation
+        ? (next.lead.permissionMode ?? currentSettingsRow.leadPermissionMode)
+        : currentSettingsRow.leadPermissionMode
+
+      const rolePlan = planSessionRoleReconciliation(transaction, sessionId, next.roles)
+      const gatedRoleIds = leadAgentChanged
+        ? [LEAD_ROLE_ID, ...rolePlan.gatedRoleIds]
+        : rolePlan.gatedRoleIds
+
+      if (gatedRoleIds.length > 0) {
+        topologyChanged = true
+        SessionRepository.assertSafeRoleReplacement(transaction, sessionId, gatedRoleIds)
+      }
+
+      if (leadAgentChanged) {
+        if (nextLeadPermissionMode === 'full') {
+          nextLeadPermissionMode = 'ask'
+        }
+        resetRoleNativeContextForCliSwitch(
+          transaction,
+          sessionId,
+          LEAD_ROLE_ID,
+          next.lead.agentId,
+          updatedAt,
+        )
+      }
+
+      const { nextGrantsJson } = applySessionRoleReconciliationTx(
+        transaction,
+        sessionId,
+        rolePlan,
+        current.autoApproveWriteGrantsJson,
+        updatedAt,
+      )
+
+      // Atomically bump sessions.settings_revision so concurrent Fork confirmations fail cleanly (I9).
+      const revision = current.settingsRevision + 1
       transaction
         .insert(sessionSettingsRevisions)
         .values(
@@ -1404,8 +1567,15 @@ export class SessionRepository {
             sessionId,
             revision,
             {
-              ...settings,
-              permissionModes: baseModes,
+              lead: {
+                agentId: next.lead.agentId,
+                model: next.lead.model,
+                effort: next.lead.effort,
+                speed: leadAgentChanged
+                  ? 'native'
+                  : (next.lead.speed ?? currentSettingsRow.leadSpeed ?? 'native'),
+                permissionMode: nextLeadPermissionMode,
+              },
             },
             updatedAt,
           ),
@@ -1413,10 +1583,14 @@ export class SessionRepository {
         .run()
       transaction
         .update(sessions)
-        .set({ settingsRevision: revision, updatedAt })
+        .set({
+          settingsRevision: revision,
+          autoApproveWriteGrantsJson: nextGrantsJson,
+          updatedAt,
+        })
         .where(eq(sessions.id, sessionId))
         .run()
-      if (pairReplaced) {
+      if (topologyChanged) {
         refreshNativeSessionMetadata(transaction, sessionId)
       }
       transaction
@@ -1429,7 +1603,7 @@ export class SessionRepository {
     return this.change(sessionId)
   }
 
-  static replacementGateQueries(sessionId: string, retiredAgents: readonly RuntimeAgentId[]) {
+  static replacementGateQueries(sessionId: string, retiredRoleIds: readonly string[]) {
     return {
       activeRun: sql`
         SELECT id FROM ${agentRuns} INDEXED BY agent_runs_one_active_per_session
@@ -1470,21 +1644,14 @@ export class SessionRepository {
           AND ${conversationInputBatches.dispatchState} = 'paused'
         LIMIT 1
       `,
-      unansweredDecision: sql`
-        SELECT id FROM ${relayDecisions} INDEXED BY relay_decisions_session_active
-        WHERE ${relayDecisions.sessionId} = ${sessionId}
-          AND ${relayDecisions.active} = 1
-          AND ${relayDecisions.state} IN ('requested', 'awaiting_answer')
-        LIMIT 1
-      `,
       activeTask: sql`
         SELECT state_json AS stateJson FROM ${collaborationTasks} INDEXED BY collaboration_tasks_active_session
         WHERE ${collaborationTasks.sessionId} = ${sessionId}
           AND ${collaborationTasks.active} = 1
         LIMIT 1
       `,
-      retired: retiredAgents.map((retiredAgent) => ({
-        retiredAgent,
+      retired: retiredRoleIds.map((retiredRoleId) => ({
+        retiredRoleId,
         unsettledRun: sql`
           SELECT id FROM ${agentRuns} INDEXED BY agent_runs_native_quit_unsettled_idx
           WHERE ${agentRuns.sessionId} = ${sessionId}
@@ -1492,7 +1659,7 @@ export class SessionRepository {
             AND ((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned')
               OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
               OR (${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${agentRuns.nativeOutcome} IS NULL))
-            AND ${agentRuns.agentId} = ${retiredAgent}
+            AND ${agentRuns.roleId} = ${retiredRoleId}
             AND (${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
               OR (${agentRuns.controlDisposition} <> 'abandoned'
                 AND ${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted')
@@ -1502,14 +1669,14 @@ export class SessionRepository {
         pendingRebuildStage: sql`
           SELECT id FROM ${nativeRebuildOperations} INDEXED BY native_rebuild_operations_one_pending_idx
           WHERE ${nativeRebuildOperations.sessionId} = ${sessionId}
-            AND ${nativeRebuildOperations.agentId} = ${retiredAgent}
+            AND ${nativeRebuildOperations.roleId} = ${retiredRoleId}
             AND ${nativeRebuildOperations.stage} IN ('preparing', 'creating', 'seeding', 'unconfirmed')
           LIMIT 1
         `,
         pendingRebuildWork: sql`
           SELECT id FROM ${nativeRebuildOperations} INDEXED BY native_rebuild_operations_unsettled_work_idx
           WHERE ${nativeRebuildOperations.sessionId} = ${sessionId}
-            AND ${nativeRebuildOperations.agentId} = ${retiredAgent}
+            AND ${nativeRebuildOperations.roleId} = ${retiredRoleId}
             AND ${nativeRebuildOperations.nativeWorkState} IN ('pending', 'unknown')
           LIMIT 1
         `,
@@ -1521,19 +1688,20 @@ export class SessionRepository {
             permission_requests_json AS permissionRequestsJson
           FROM ${nativeAgentContexts}
           WHERE ${nativeAgentContexts.sessionId} = ${sessionId}
-            AND ${nativeAgentContexts.agentId} = ${retiredAgent}
+            AND ${nativeAgentContexts.roleId} = ${retiredRoleId}
           LIMIT 1
         `,
       })),
     }
   }
 
-  private static assertSafeAgentReplacement(
+  private static assertSafeRoleReplacement(
     transaction: DrizzleTransaction,
     sessionId: string,
-    retiredAgents: readonly RuntimeAgentId[],
+    retiredRoleIds: readonly string[],
   ): void {
-    const queries = SessionRepository.replacementGateQueries(sessionId, retiredAgents)
+    const queries = SessionRepository.replacementGateQueries(sessionId, retiredRoleIds)
+    const replacingLead = retiredRoleIds.includes(LEAD_ROLE_ID)
     if (transaction.get<{ id: string }>(queries.activeRun)) {
       throw new SessionSettingsConflictError(
         'Wait until the current Agent turn finishes before replacing an Agent in this Session.',
@@ -1546,55 +1714,52 @@ export class SessionRepository {
       )
     }
 
-    if (transaction.get<{ id: string }>(queries.queuedInput)) {
+    if (replacingLead && transaction.get<{ id: string }>(queries.queuedInput)) {
       throw new SessionSettingsConflictError(
         'Send, return, or remove the queued message before replacing an Agent in this Session.',
       )
     }
 
-    if (transaction.get<{ id: string }>(queries.pendingRoute)) {
+    if (replacingLead && transaction.get<{ id: string }>(queries.pendingRoute)) {
       throw new SessionSettingsConflictError(
-        'Wait for the @all message sequence to finish before replacing an Agent in this Session.',
+        'Wait for the pending message sequence to finish before replacing an Agent in this Session.',
       )
     }
 
     if (
-      transaction.get<{ id: string }>(queries.pendingPreparedBatch) ||
-      transaction.get<{ id: string }>(queries.pendingPausedBatch)
+      replacingLead &&
+      (transaction.get<{ id: string }>(queries.pendingPreparedBatch) ||
+        transaction.get<{ id: string }>(queries.pendingPausedBatch))
     ) {
       throw new SessionSettingsConflictError(
         'Finish or cancel the pending message preparation before replacing an Agent in this Session.',
       )
     }
 
-    if (transaction.get<{ id: string }>(queries.unansweredDecision)) {
-      throw new SessionSettingsConflictError(
-        'Resolve the pending decision card before replacing an Agent in this Session.',
-      )
-    }
-
-    const activeTask = transaction.get<{ stateJson: string }>(queries.activeTask)
-    if (activeTask) {
-      const parsedTask: unknown = JSON.parse(activeTask.stateJson)
-      const status =
-        typeof parsedTask === 'object' && parsedTask !== null
-          ? Reflect.get(parsedTask, 'status')
-          : undefined
-      const ending =
-        typeof parsedTask === 'object' && parsedTask !== null
-          ? Reflect.get(parsedTask, 'ending')
-          : undefined
-      if (status !== 'complete' && !ending) {
-        throw new SessionSettingsConflictError(
-          'Finish or end the current collaboration task before replacing an Agent in this Session.',
-        )
+    if (replacingLead) {
+      const activeTask = transaction.get<{ stateJson: string }>(queries.activeTask)
+      if (activeTask) {
+        const parsedTask: unknown = JSON.parse(activeTask.stateJson)
+        const status =
+          typeof parsedTask === 'object' && parsedTask !== null
+            ? Reflect.get(parsedTask, 'status')
+            : undefined
+        const ending =
+          typeof parsedTask === 'object' && parsedTask !== null
+            ? Reflect.get(parsedTask, 'ending')
+            : undefined
+        if (status !== 'complete' && !ending) {
+          throw new SessionSettingsConflictError(
+            'Finish or end the current collaboration task before replacing the Lead Agent in this Session.',
+          )
+        }
       }
     }
 
     for (const retired of queries.retired) {
       if (transaction.get<{ id: string }>(retired.unsettledRun)) {
         throw new SessionSettingsConflictError(
-          'Wait for the retiring Agent’s background effects and turn status to settle before replacing it.',
+          'Wait for the retiring role’s background effects and turn status to settle before replacing it.',
         )
       }
 
@@ -1603,7 +1768,7 @@ export class SessionRepository {
         transaction.get<{ id: string }>(retired.pendingRebuildWork)
       ) {
         throw new SessionSettingsConflictError(
-          'Finish or resolve the retiring Agent’s session rebuild before replacing it.',
+          'Finish or resolve the retiring role’s session rebuild before replacing it.',
         )
       }
 
@@ -1625,7 +1790,7 @@ export class SessionRepository {
           })
         ) {
           throw new SessionSettingsConflictError(
-            'Resolve the retiring Agent’s pending approval, question, or recovery check before replacing it.',
+            'Resolve the retiring role’s pending approval, question, or recovery check before replacing it.',
           )
         }
       }
@@ -1648,22 +1813,23 @@ export class SessionRepository {
         throw new Error('Session settings changed. Reopen the permissions menu and try again.')
       if (input.mode === 'full' && !input.confirmedFullAccess)
         throw new Error('Full access requires explicit confirmation.')
-      const pair = resolveActiveAgentPair(current.settings)
-      if (!isAgentInPair(input.agentId, pair)) {
+      if (input.agentId !== current.settings.lead.agentId) {
         throw new SessionSettingsConflictError(
-          'Permissions can only be changed for the Session’s active Agent pair.',
+          'Permissions can only be changed for the Session’s Lead Agent.',
         )
       }
-      const modes = current.settings.permissionModes ?? {
-        claude: 'ask' as const,
-        codex: 'native' as const,
-        agy: 'ask' as const,
-      }
-      if (modes[input.agentId] === input.mode) return this.change(input.sessionId)
-      return this.saveSettings(input.sessionId, {
-        ...current.settings,
-        permissionModes: { ...modes, [input.agentId]: input.mode },
-      })
+      const currentMode =
+        current.settings.lead.permissionMode ??
+        defaultLeadPermissionMode(current.settings.lead.agentId)
+      if (currentMode === input.mode) return this.change(input.sessionId)
+      return this.saveSettingsInternal(
+        input.sessionId,
+        {
+          lead: { ...current.settings.lead, permissionMode: input.mode },
+          roles: current.settings.roles.filter((role) => !role.retiredAt),
+        },
+        { allowPermissionMutation: true },
+      )
     })
   }
 
@@ -1681,20 +1847,16 @@ export class SessionRepository {
         current.settingsRevision !== input.expectedRevision
       )
         throw new Error('Session settings changed. Reopen the Speed menu and try again.')
-      const pair = resolveActiveAgentPair(current.settings)
-      if (!isAgentInPair(input.agentId, pair)) {
+      if (input.agentId !== current.settings.lead.agentId) {
         throw new SessionSettingsConflictError(
-          'Speed can only be changed for the Session’s active Agent pair.',
+          'Speed can only be changed for the Session’s Lead Agent.',
         )
       }
-      const selected = current.settings.agents[input.agentId]
-      if ((selected.speed ?? 'native') === input.speed) return this.change(input.sessionId)
+      if ((current.settings.lead.speed ?? 'native') === input.speed)
+        return this.change(input.sessionId)
       return this.saveSettings(input.sessionId, {
-        ...current.settings,
-        agents: {
-          ...current.settings.agents,
-          [input.agentId]: { ...selected, speed: input.speed },
-        },
+        lead: { ...current.settings.lead, speed: input.speed },
+        roles: current.settings.roles.filter((role) => !role.retiredAt),
       })
     })
   }
@@ -1807,6 +1969,18 @@ export class SessionRepository {
             .run()
         }
       }
+      const archivedSessionIds = updated.map((row) => row.id)
+      transaction
+        .update(roleDelegations)
+        .set({ resumeClaimedAt: archivedAt, updatedAt: archivedAt })
+        .where(
+          and(
+            inArray(roleDelegations.sessionId, archivedSessionIds),
+            inArray(roleDelegations.status, ['completed', 'declined', 'failed']),
+            isNull(roleDelegations.resumeClaimedAt),
+          ),
+        )
+        .run()
       for (const row of updated) {
         updateSessionNativeMetadata(transaction, row.id)
         syncSessionArchiveFlagTx(transaction, row.id, true)
@@ -2022,30 +2196,19 @@ export class SessionRepository {
   private static settingsValues(
     sessionId: string,
     revision: number,
-    settings: SessionSettings,
+    settings: Pick<SessionSettings, 'lead'>,
     createdAt: string,
   ): SettingsRevisionValues {
     return {
       sessionId,
       revision,
-      primaryAgentId: settings.primaryAgentId,
-      secondaryAgentId: settings.secondaryAgentId,
-      claudeModel: settings.agents.claude.model,
-      claudeEffort: settings.agents.claude.effort,
-      claudeSpeed: settings.agents.claude.speed ?? 'native',
-      codexModel: settings.agents.codex.model,
-      codexEffort: settings.agents.codex.effort,
-      codexSpeed: settings.agents.codex.speed ?? 'native',
-      agyModel: settings.agents.agy.model,
-      agyEffort: settings.agents.agy.effort,
-      agySpeed: settings.agents.agy.speed ?? 'native',
-      claudePermissionMode: settings.permissionModes?.claude ?? 'ask',
-      codexPermissionMode: settings.permissionModes?.codex ?? 'native',
-      agyPermissionMode: settings.permissionModes?.agy ?? 'ask',
-      maxDiscussionRounds: settings.maxDiscussionRounds,
+      leadAgentId: settings.lead.agentId,
+      leadModel: settings.lead.model,
+      leadEffort: settings.lead.effort,
+      leadSpeed: settings.lead.speed ?? 'native',
+      leadPermissionMode:
+        settings.lead.permissionMode ?? defaultLeadPermissionMode(settings.lead.agentId),
       runningMessagePolicy: 'next_round',
-      maxReviewCycles: settings.maxReviewCycles,
-      maxRepairAttempts: settings.maxRepairAttempts,
       createdAt,
     }
   }
@@ -2053,6 +2216,7 @@ export class SessionRepository {
   private static toSession(
     session: SessionRow,
     settings: SettingsRevisionRow,
+    activeRoles?: SessionRole[],
     latestRun?: LatestRunActivity,
     latestCompletedMessageSequence?: number,
     groupId: string | null = null,
@@ -2064,6 +2228,7 @@ export class SessionRepository {
       session.titleSource,
       session.parentSessionId ? 'New side chat' : 'New session',
     )
+    const writeGrants = parseWriteApprovalGrants(session.autoApproveWriteGrantsJson)
     const result: CollaborationSession = {
       id: session.id,
       projectId: session.projectId,
@@ -2076,7 +2241,10 @@ export class SessionRepository {
         latestCompletedMessageSequence,
       ),
       settingsRevision: session.settingsRevision,
-      settings: SessionRepository.toSettings(settings),
+      settings: SessionRepository.toSettings(settings, activeRoles),
+      ...(session.autoApproveReadOnlyDelegations ? { autoApproveReadOnlyDelegations: true } : {}),
+      ...(writeGrants.length > 0 ? { autoApproveWriteGrants: writeGrants } : {}),
+      ...(session.delegationLimitDisabled ? { delegationLimitDisabled: true } : {}),
       createdAt: session.createdAt,
       updatedAt: session.updatedAt,
     }
@@ -2108,35 +2276,23 @@ export class SessionRepository {
     return result
   }
 
-  private static toSettings(settings: SettingsRevisionRow): SessionSettings {
+  private static toSettings(
+    settings: SettingsRevisionRow,
+    activeRoles?: SessionRole[],
+  ): SessionSettings {
+    const roles =
+      activeRoles && activeRoles.length > 0
+        ? activeRoles
+        : [defaultBuiltInSessionAdvisorRole(settings.leadAgentId)]
     return {
-      primaryAgentId: settings.primaryAgentId,
-      secondaryAgentId: settings.secondaryAgentId,
-      permissionModes: {
-        claude: settings.claudePermissionMode,
-        codex: settings.codexPermissionMode,
-        agy: settings.agyPermissionMode,
+      lead: {
+        agentId: settings.leadAgentId,
+        model: settings.leadModel,
+        effort: settings.leadEffort,
+        speed: settings.leadSpeed,
+        permissionMode: settings.leadPermissionMode,
       },
-      agents: {
-        claude: {
-          model: settings.claudeModel,
-          effort: settings.claudeEffort,
-          speed: settings.claudeSpeed,
-        },
-        codex: {
-          model: settings.codexModel,
-          effort: settings.codexEffort,
-          speed: settings.codexSpeed,
-        },
-        agy: {
-          model: settings.agyModel,
-          effort: settings.agyEffort,
-          speed: settings.agySpeed,
-        },
-      },
-      maxDiscussionRounds: settings.maxDiscussionRounds,
-      maxReviewCycles: settings.maxReviewCycles,
-      maxRepairAttempts: settings.maxRepairAttempts,
+      roles,
     }
   }
 }

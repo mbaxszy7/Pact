@@ -5,7 +5,11 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, test } from 'vitest'
 
-import { SESSION_CATALOG_PAGE_BYTES } from '@pact/contracts'
+import {
+  defaultBuiltInAdvisorRole,
+  SESSION_CATALOG_PAGE_BYTES,
+  type DefaultSessionSettings,
+} from '@pact/contracts'
 
 import { copyLegacyDatabase } from './legacy-database.test-support.js'
 import { PactDatabase } from './pact-database.js'
@@ -20,6 +24,10 @@ import { OversizedCatalogSessionError, StaleCatalogCursorError } from './session
 
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
 const createdAt = '2026-09-24T00:00:00.000Z'
+const defaultSettings: DefaultSessionSettings = {
+  lead: { agentId: 'codex', model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude')],
+}
 
 describe('SessionRepository Catalog projection', () => {
   it('rebuilds lookup indexes when an existing database receives the migrations', async () => {
@@ -58,15 +66,11 @@ describe('SessionRepository Catalog projection', () => {
         .values({
           sessionId,
           revision: 1,
-          primaryAgentId: 'codex',
-          claudeModel: null,
-          claudeEffort: null,
-          codexModel: null,
-          codexEffort: null,
-          maxDiscussionRounds: 6,
-          runningMessagePolicy: 'immediate_safe_point',
-          maxReviewCycles: 3,
-          maxRepairAttempts: 3,
+          leadAgentId: 'codex',
+          leadModel: null,
+          leadEffort: null,
+          leadSpeed: 'native',
+          leadPermissionMode: 'native',
           createdAt,
         })
         .run()
@@ -138,15 +142,11 @@ describe('SessionRepository Catalog projection', () => {
           .values({
             sessionId: id,
             revision: 1,
-            primaryAgentId: 'codex',
-            claudeModel: null,
-            claudeEffort: null,
-            codexModel: null,
-            codexEffort: null,
-            maxDiscussionRounds: 6,
-            runningMessagePolicy: 'immediate_safe_point',
-            maxReviewCycles: 3,
-            maxRepairAttempts: 3,
+            leadAgentId: 'codex',
+            leadModel: null,
+            leadEffort: null,
+            leadSpeed: 'native',
+            leadPermissionMode: 'native',
             createdAt,
           })
           .run()
@@ -265,19 +265,7 @@ describe('SessionRepository Catalog projection', () => {
             title: `Session ${index}`,
             createdAt: new Date(Date.parse(createdAt) + Math.min(index, 6)).toISOString(),
           },
-          {
-            primaryAgentId: 'codex',
-            secondaryAgentId: 'claude',
-            agents: {
-              claude: { model: null, effort: null },
-              codex: { model: null, effort: null },
-              agy: { model: null, effort: null },
-            },
-            maxDiscussionRounds: 6,
-
-            maxReviewCycles: 3,
-            maxRepairAttempts: 3,
-          },
+          defaultSettings,
         )
       }
       database.sessionRepository.archive(ids[2]!)
@@ -346,23 +334,11 @@ describe('SessionRepository Catalog projection', () => {
             title: `Session ${index}`,
             createdAt: new Date(Date.parse(createdAt) + index).toISOString(),
           },
-          {
-            primaryAgentId: 'codex',
-            secondaryAgentId: 'claude',
-            agents: {
-              claude: { model: null, effort: null },
-              codex: { model: null, effort: null },
-              agy: { model: null, effort: null },
-            },
-            maxDiscussionRounds: 6,
-
-            maxReviewCycles: 3,
-            maxRepairAttempts: 3,
-          },
+          defaultSettings,
         )
         database.drizzle
           .update(sessionSettingsRevisions)
-          .set({ codexModel: 'x'.repeat(300_000) })
+          .set({ leadModel: 'x'.repeat(300_000) })
           .where(eq(sessionSettingsRevisions.sessionId, id))
           .run()
       }
@@ -377,7 +353,7 @@ describe('SessionRepository Catalog projection', () => {
       ).toHaveLength(2)
       database.drizzle
         .update(sessionSettingsRevisions)
-        .set({ codexModel: 'x'.repeat(1_100_000) })
+        .set({ leadModel: 'x'.repeat(1_100_000) })
         .where(eq(sessionSettingsRevisions.sessionId, ids[4]!))
         .run()
       expect(() => database.sessionRepository.readPage(projectId)).toThrow(
@@ -529,15 +505,11 @@ async function seedCatalogBenchmark(
           .values({
             sessionId,
             revision: 1,
-            primaryAgentId: 'codex',
-            claudeModel: null,
-            claudeEffort: null,
-            codexModel: null,
-            codexEffort: null,
-            maxDiscussionRounds: 6,
-            runningMessagePolicy: 'immediate_safe_point',
-            maxReviewCycles: 3,
-            maxRepairAttempts: 3,
+            leadAgentId: 'codex',
+            leadModel: null,
+            leadEffort: null,
+            leadSpeed: 'native',
+            leadPermissionMode: 'native',
             createdAt,
           })
           .run()

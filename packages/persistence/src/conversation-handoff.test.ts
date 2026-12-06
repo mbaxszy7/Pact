@@ -7,6 +7,8 @@ import { describe, expect, it } from 'vitest'
 
 import type { DefaultSessionSettings, RuntimeAgentId } from '@pact/contracts'
 
+import { defaultBuiltInAdvisorRole } from '@pact/contracts'
+
 import { HandoffTooLargeError } from './conversation-repository.js'
 import { seedHistoricalAnswerAttempt } from './legacy-database.test-support.js'
 import { PactDatabase } from './pact-database.js'
@@ -14,17 +16,8 @@ import { agentRuns, anchoredComments, conversationMessages } from './schema/inde
 
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
 const settings: DefaultSessionSettings = {
-  primaryAgentId: 'codex',
-  secondaryAgentId: 'claude',
-  agents: {
-    claude: { model: null, effort: null },
-    codex: { model: null, effort: null },
-    agy: { model: null, effort: null },
-  },
-  maxDiscussionRounds: 6,
-
-  maxReviewCycles: 3,
-  maxRepairAttempts: 3,
+  lead: { agentId: 'codex', model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude')],
 }
 
 async function fixture(filePath = ':memory:') {

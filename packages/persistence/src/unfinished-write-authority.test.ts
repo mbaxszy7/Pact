@@ -7,7 +7,12 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { collaborationTaskSchema } from '@pact/contracts'
+import {
+  collaborationTaskSchema,
+  DEFAULT_COLLABORATION_LIMITS,
+  defaultBuiltInAdvisorRole,
+  type DefaultSessionSettings,
+} from '@pact/contracts'
 
 import { PactDatabase } from './pact-database.js'
 import { agentRuns, workflowTurns, collaborationTasks } from './schema/index.js'
@@ -17,18 +22,10 @@ const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
 const quote = (name: string) => `"${name.replaceAll('"', '""')}"`
 const databases: PactDatabase[] = []
 const directories: string[] = []
-const settings = {
-  primaryAgentId: 'codex',
-  secondaryAgentId: 'claude',
-  agents: {
-    codex: { model: null, effort: null },
-    claude: { model: null, effort: null },
-    agy: { model: null, effort: null },
-  },
-  maxDiscussionRounds: 6,
-  maxReviewCycles: 3,
-  maxRepairAttempts: 3,
-} as const
+const settings: DefaultSessionSettings = {
+  lead: { agentId: 'codex', model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude')],
+}
 
 afterEach(async () => {
   databases.splice(0).forEach((database) => database.close())
@@ -228,7 +225,6 @@ async function freshLegacyPlanImplement(filePath = ':memory:') {
     preserveDraftComments: true,
     collaboration: nextReview,
     expectedCollaborationRevision: reviewTask.revision,
-    schedulingHandoff: repo.workflowHandoff(reviewTask, nextReview.actor),
   }).run
   finish(db, review.id, 'completed', 'accepted')
   const acceptedTask = repo.collaboration(sessionId)!,
@@ -242,7 +238,7 @@ async function freshLegacyPlanImplement(filePath = ':memory:') {
         clientMessageId,
         action: 'execute',
       },
-      settings,
+      DEFAULT_COLLABORATION_LIMITS,
     )
   const write = repo.beginRun({
     sessionId,
@@ -257,7 +253,6 @@ async function freshLegacyPlanImplement(filePath = ':memory:') {
     preserveDraftComments: true,
     collaboration: prepared.next!,
     expectedCollaborationRevision: acceptedTask.revision,
-    schedulingHandoff: prepared.handoff,
     collaborationActionReceiptId: prepared.receipt.id,
   }).run
   // Simulate pre-open-mode implement state before interruption so Phase 1 reply & pendingWork semantics apply.
@@ -314,9 +309,8 @@ function resume(
     clientMessageId,
     action: 'retry' as const,
   }
-  const prepared = f.repo.prepareCollaborationAction(input, settings)
-  if (!prepared.task || !prepared.next || !prepared.handoff)
-    throw Error('Missing original continuation')
+  const prepared = f.repo.prepareCollaborationAction(input, DEFAULT_COLLABORATION_LIMITS)
+  if (!prepared.task || !prepared.next) throw Error('Missing original continuation')
   const admission = {
     sessionId: f.sessionId,
     clientMessageId,
@@ -330,7 +324,6 @@ function resume(
     preserveDraftComments: true,
     expectedCollaborationRevision: prepared.task.revision,
     collaboration: prepared.next,
-    schedulingHandoff: prepared.handoff,
     collaborationActionReceiptId: prepared.receipt.id,
   }
   return { input, admission, result: f.repo.beginRun(admission) }
@@ -549,7 +542,7 @@ describe('the original explicit unfinished write authority', () => {
     })
   })
 
-  it('refuses public role or policy changes while preserving an unfinished write', async () => {
+  it('refuses public role changes while preserving an unfinished write', async () => {
     const f = await legacyRepairFixture(),
       task = f.repo.collaboration(f.sessionId)!
     expect(() =>
@@ -558,13 +551,6 @@ describe('the original explicit unfinished write authority', () => {
         revision: task.revision + 1,
         owner: task.reviewer,
         reviewer: task.owner,
-      }),
-    ).toThrow(/collaboration changed/u)
-    expect(() =>
-      f.repo.setCollaborationState({
-        ...task,
-        revision: task.revision + 1,
-        rolePolicy: 'split-stages-v1',
       }),
     ).toThrow(/collaboration changed/u)
     expect(f.repo.collaboration(f.sessionId)).toEqual(task)
@@ -665,8 +651,7 @@ describe('the original explicit unfinished write authority', () => {
     const initial = collaborationTaskSchema.parse({
       id: randomUUID(),
       sessionId,
-      kind: 'build',
-      openMode: true,
+      kind: 'plan',
       revision: 0,
       protocol: 'native-workflow-v1',
       owner: 'codex',
@@ -676,7 +661,7 @@ describe('the original explicit unfinished write authority', () => {
       handledInputSequence: 0,
       task: 'Implement Open Mode cleanup.',
       taskMessageId,
-      stage: 'implement',
+      stage: 'plan',
       actor: 'codex',
       status: 'running',
       runId: taskMessageId,
@@ -685,10 +670,10 @@ describe('the original explicit unfinished write authority', () => {
       reviewCycles: 0,
       repairAttempts: 0,
     })
-    const first = repo.beginRun({
+    const planRun = repo.beginRun({
       sessionId,
       clientMessageId: taskMessageId,
-      content: '/build Implement Open Mode cleanup.',
+      content: '/plan Implement Open Mode cleanup.',
       commentIds: [],
       expectedCommentsRevision: 0,
       agentId: 'codex',
@@ -696,6 +681,62 @@ describe('the original explicit unfinished write authority', () => {
       model: null,
       effort: null,
       collaboration: initial,
+    }).run
+    repo.recordWorkflowPlan(planRun.id, {
+      nativeId: 'open-plan',
+      text: '# Plan\nOpen Mode cleanup',
+    })
+    finish(db, planRun.id, 'completed')
+    const plannedTask = repo.collaboration(sessionId)!
+    const reviewNext = {
+      ...plannedTask,
+      revision: plannedTask.revision + 1,
+      stage: 'plan_review' as const,
+      actor: plannedTask.reviewer,
+      status: 'running' as const,
+      discussionRounds: 1,
+    }
+    const reviewRun = repo.beginRun({
+      sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Review plan.',
+      commentIds: [],
+      expectedCommentsRevision: 0,
+      agentId: reviewNext.actor,
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      preserveDraftComments: true,
+      collaboration: reviewNext,
+      expectedCollaborationRevision: plannedTask.revision,
+    }).run
+    finish(db, reviewRun.id, 'completed', 'accepted')
+    const readyTask = repo.collaboration(sessionId)!
+    const execNonce = randomUUID()
+    const preparedExec = repo.prepareCollaborationAction(
+      {
+        sessionId,
+        taskId: readyTask.id,
+        revision: readyTask.revision,
+        clientMessageId: execNonce,
+        action: 'execute',
+      },
+      DEFAULT_COLLABORATION_LIMITS,
+    )
+    const first = repo.beginRun({
+      sessionId,
+      clientMessageId: execNonce,
+      content: 'Execute Open Mode cleanup.',
+      commentIds: [],
+      expectedCommentsRevision: 0,
+      agentId: preparedExec.next!.actor,
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      preserveDraftComments: true,
+      collaboration: preparedExec.next!,
+      expectedCollaborationRevision: readyTask.revision,
+      collaborationActionReceiptId: preparedExec.receipt.id,
     }).run
     finish(db, first.id, 'interrupted')
     const afterInterrupt = repo.collaboration(sessionId)!

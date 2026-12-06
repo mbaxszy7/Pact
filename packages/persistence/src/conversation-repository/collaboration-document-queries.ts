@@ -9,6 +9,7 @@ import {
   collaborationMarkdownTreeWithinBudget,
   collaborationTaskSchema,
   parseComposerCommandPrefix,
+  stripRetiredCollaborationFields,
   type AgentRun,
   type AnchoredComment,
   type CollaborationDocument,
@@ -20,7 +21,6 @@ import {
 
 import type { ConversationRepositoryHost } from './context.js'
 
-import * as scheduling from '../conversation-scheduling.js'
 import {
   collaborationActionReceipts,
   collaborationInputs,
@@ -29,7 +29,6 @@ import {
   conversationBodyInputs,
   conversationBodyParts,
   conversationQueueOperations,
-  sessions,
   workflowTurns,
 } from '../schema/index.js'
 import { storedReceivedMetadata } from './helpers.js'
@@ -151,7 +150,7 @@ export function decodedCollaboration(
   state: string,
   _hydrate?: boolean,
 ): CollaborationTask {
-  return collaborationTaskSchema.parse(JSON.parse(state))
+  return collaborationTaskSchema.parse(stripRetiredCollaborationFields(JSON.parse(state)))
 }
 
 export function collaboration(
@@ -537,10 +536,9 @@ export function assertWorkflowDispatch(repo: ConversationRepositoryHost, runId: 
     return
   const auth = repo.collaborationTurnAuthorization(runId)
   const current = collaboration(repo, run.sessionId)
-  repo.assertRelayDecisionResolved(run.sessionId)
   if (auth?.replyIntentBasis?.kind === 'ask_only') {
     const intent = auth.replyIntentBasis
-    const binding = repo.nativeContext(run.sessionId, run.agentId)
+    const binding = repo.nativeContext(run.sessionId, run.agentId, run.roleId)
     if (
       !current ||
       current.runId !== runId ||
@@ -555,8 +553,6 @@ export function assertWorkflowDispatch(repo: ConversationRepositoryHost, runId: 
       )
   }
   if (current && auth) {
-    if (!isDeepStrictEqual(current.stageRoles, auth.stageRoles))
-      throw new RunOperationConflictError('The workflow stage roles changed before dispatch.')
     if (current.planRevision && ['implement', 'repair', 'respond'].includes(auth.stage))
       throw new RunOperationConflictError(
         'The revised Plan requires a new explicit Implement action.',
@@ -577,27 +573,6 @@ export function assertWorkflowDispatch(repo: ConversationRepositoryHost, runId: 
       receipt.rootReceiptId !== auth.userAuthority.rootReceiptId
     )
       throw new RunOperationConflictError('The native Turn has no current bound action receipt.')
-    if (receipt.action === 'extend_plan_review') {
-      const extension = scheduling.confirmedPlanReviewExtension(repo.database, receipt.id),
-        session = repo.database
-          .select({ settingsRevision: sessions.settingsRevision })
-          .from(sessions)
-          .where(eq(sessions.id, run.sessionId))
-          .get()
-      if (
-        !repo.schedulingSettings().enabled ||
-        !extension ||
-        session?.settingsRevision !== run.settingsRevision ||
-        auth.stage !== 'plan_review' ||
-        extension.taskId !== auth.taskId ||
-        extension.actor !== auth.actor ||
-        extension.inputSequence !== auth.inputSequence ||
-        !isDeepStrictEqual(extension.planReference, auth.planReference)
-      )
-        throw new RunOperationConflictError(
-          'The one-review confirmation changed before native dispatch.',
-        )
-    }
   } else if (auth && ['implement', 'repair', 'respond'].includes(auth.stage))
     throw new RunOperationConflictError(
       'The native action is missing its concrete user authorization.',

@@ -2,12 +2,18 @@ import { eq } from 'drizzle-orm'
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
-import { appSetupState, runtimeCliPaths } from './schema/index.js'
+import {
+  appSetupState,
+  defaultRoles,
+  defaultSessionSettings,
+  runtimeCliPaths,
+} from './schema/index.js'
 
 export type RuntimeAgentId = 'claude' | 'codex' | 'agy'
 
 export interface RuntimePreparationRepository {
   hasCompletedFirstUseSetup(): boolean
+  readDefaultConfiguredAgents?(): RuntimeAgentId[] | undefined
   readSelectedExecutablePath(agentId: RuntimeAgentId): string | undefined
   saveSelectedExecutablePath(agentId: RuntimeAgentId, executablePath: string): void
 }
@@ -24,6 +30,22 @@ export class DrizzleRuntimePreparationRepository implements RuntimePreparationRe
 
     if (!row) throw new Error('App setup state is missing after migration.')
     return row.completedAt !== null
+  }
+
+  readDefaultConfiguredAgents(): RuntimeAgentId[] | undefined {
+    const row = this.database
+      .select({ leadAgentId: defaultSessionSettings.leadAgentId })
+      .from(defaultSessionSettings)
+      .where(eq(defaultSessionSettings.id, 1))
+      .get()
+    if (!row) return undefined
+    const roleRows = this.database
+      .select({ agentId: defaultRoles.agentId })
+      .from(defaultRoles)
+      .all()
+    return [
+      ...new Set<RuntimeAgentId>([row.leadAgentId, ...roleRows.map((entry) => entry.agentId)]),
+    ]
   }
 
   readSelectedExecutablePath(agentId: RuntimeAgentId): string | undefined {

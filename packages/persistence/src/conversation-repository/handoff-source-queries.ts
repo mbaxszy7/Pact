@@ -14,7 +14,7 @@ import {
   sql,
   type SQLWrapper,
 } from 'drizzle-orm'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { setImmediate as yieldImmediate } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
 
@@ -24,18 +24,18 @@ import {
   collaborationPlanAccepted,
   collaborationPlanMode,
   CONVERSATION_MARKDOWN_BYTES,
-  handoffGuidanceSchema,
   isCollaborationOpenMode,
   isConversationBackgroundReport,
+  LEAD_ROLE_ID,
   MAX_COMMENTS_PER_MESSAGE,
-  PLAN_REVISION_GUIDANCE_BYTES,
   storedCommentAnchor,
+  userInformationDeclarationSchema,
   type CollaborationDocument,
   type CollaborationInputBatchReference,
   type CollaborationTask,
   type CollaborationTurnAuthorization,
   type ConversationPage,
-  type HandoffGuidance,
+  type RolePersistence,
   type RuntimeAgentId,
   type UserInformationDeclaration,
 } from '@pact/contracts'
@@ -56,13 +56,13 @@ import {
   conversationRunSourceRefs,
   nativeAgentContexts,
   nativeForkIntents,
-  runReexecutionOperations,
   sessionForkOperations,
   workflowTurns,
   workspaceChangeSets,
   workspaceFileChanges,
 } from '../schema/index.js'
 import { storedDocuments, storedReceivedMetadata, toComment } from './helpers.js'
+import { resolvePersistentRoleId } from './native-control-queries.js'
 import {
   BODY_INTERNAL_READ_BYTES,
   COLLABORATION_INDEX_BYTES,
@@ -90,50 +90,68 @@ export function handoffRange(
   repo: ConversationRepositoryHost,
   sessionId: string,
   targetAgentId: RuntimeAgentId,
+  targetRoleId?: string,
+  targetRolePersistence: RolePersistence = 'persistent',
 ): { afterSequence: number; throughSequence: number } {
-  const context = repo.database
-    .select({
-      nativeSessionId: nativeAgentContexts.nativeSessionId,
-      bindingGeneration: nativeAgentContexts.bindingGeneration,
-      sequence: nativeAgentContexts.rebuiltThroughSequence,
-      forkSequence: nativeAgentContexts.forkThroughSequence,
-    })
-    .from(nativeAgentContexts)
-    .where(
-      and(
-        eq(nativeAgentContexts.sessionId, sessionId),
-        eq(nativeAgentContexts.agentId, targetAgentId),
-      ),
-    )
-    .get()
-  const lastAccepted = context
-    ? repo.database
-        .select({ sequence: conversationMessages.sequence })
-        .from(agentRuns)
-        .innerJoin(conversationMessages, eq(conversationMessages.id, agentRuns.userMessageId))
-        .where(
-          and(
-            eq(agentRuns.sessionId, sessionId),
-            eq(agentRuns.agentId, targetAgentId),
-            isNull(agentRuns.forkSourceRunId),
-            eq(agentRuns.nativeSessionId, context.nativeSessionId),
-            eq(agentRuns.bindingGeneration, context.bindingGeneration),
-            isNotNull(agentRuns.nativeTurnId),
-            or(
-              sql`${agentRuns.failureKind} IS NULL`,
-              sql`${agentRuns.failureKind} NOT IN ('context_limit', 'unknown_delivery')`,
-            ),
-          ),
-        )
-        .orderBy(desc(agentRuns.createdAt), desc(conversationMessages.sequence))
-        .limit(1)
-        .get()
-    : undefined
   const latest = repo.database
     .select({ sequence: max(conversationMessages.sequence) })
     .from(conversationMessages)
     .where(eq(conversationMessages.sessionId, sessionId))
     .get()
+  if (targetRolePersistence === 'ephemeral_cold') {
+    return {
+      afterSequence: -1,
+      throughSequence: latest?.sequence ?? -1,
+    }
+  }
+  const resolvedRoleId = resolvePersistentRoleId(
+    repo.database,
+    sessionId,
+    targetAgentId,
+    targetRoleId,
+  )
+  const context = resolvedRoleId
+    ? repo.database
+        .select({
+          nativeSessionId: nativeAgentContexts.nativeSessionId,
+          bindingGeneration: nativeAgentContexts.bindingGeneration,
+          sequence: nativeAgentContexts.rebuiltThroughSequence,
+          forkSequence: nativeAgentContexts.forkThroughSequence,
+        })
+        .from(nativeAgentContexts)
+        .where(
+          and(
+            eq(nativeAgentContexts.sessionId, sessionId),
+            eq(nativeAgentContexts.roleId, resolvedRoleId),
+          ),
+        )
+        .get()
+    : undefined
+  const lastAccepted =
+    context && context.nativeSessionId && resolvedRoleId
+      ? repo.database
+          .select({ sequence: conversationMessages.sequence })
+          .from(agentRuns)
+          .innerJoin(conversationMessages, eq(conversationMessages.id, agentRuns.userMessageId))
+          .where(
+            and(
+              eq(agentRuns.sessionId, sessionId),
+              eq(agentRuns.roleId, resolvedRoleId),
+              eq(agentRuns.rolePersistence, 'persistent'),
+              isNull(agentRuns.forkSourceRunId),
+              eq(agentRuns.nativeSessionId, context.nativeSessionId),
+              eq(agentRuns.bindingGeneration, context.bindingGeneration),
+              isNotNull(agentRuns.nativeTurnId),
+              or(
+                sql`${agentRuns.failureKind} IS NULL`,
+                sql`${agentRuns.failureKind} NOT IN ('context_limit', 'unknown_delivery')`,
+              ),
+            ),
+          )
+          .orderBy(desc(agentRuns.createdAt), desc(conversationMessages.sequence))
+          .limit(1)
+          .get()
+      : undefined
   return {
     afterSequence: Math.max(
       lastAccepted?.sequence ?? -1,
@@ -172,46 +190,59 @@ function handoffRows(
   throughSequence: number,
   excludeMessageId?: string,
   workflow = false,
+  targetRoleId?: string,
+  targetRolePersistence: RolePersistence = 'persistent',
 ): HandoffRow[] {
-  const targetContext = repo.database
-    .select({
-      nativeSessionId: nativeAgentContexts.nativeSessionId,
-      bindingGeneration: nativeAgentContexts.bindingGeneration,
-      rebuiltThroughSequence: nativeAgentContexts.rebuiltThroughSequence,
-      forkThroughSequence: nativeAgentContexts.forkThroughSequence,
-    })
-    .from(nativeAgentContexts)
-    .where(
-      and(
-        eq(nativeAgentContexts.sessionId, sessionId),
-        eq(nativeAgentContexts.agentId, targetAgentId),
-      ),
-    )
-    .get()
-  const forkOperation = repo.database
-    .select({
-      id: sessionForkOperations.id,
-      sourceSequence: sessionForkOperations.sourceSequence,
-    })
-    .from(sessionForkOperations)
-    .where(eq(sessionForkOperations.sessionId, sessionId))
-    .get()
-  const targetForkIntent = forkOperation
-    ? repo.database
+  const isEphemeralCold = targetRolePersistence === 'ephemeral_cold'
+  const resolvedRoleId = isEphemeralCold
+    ? (targetRoleId ?? LEAD_ROLE_ID)
+    : (resolvePersistentRoleId(repo.database, sessionId, targetAgentId, targetRoleId) ??
+      LEAD_ROLE_ID)
+  const targetContext = isEphemeralCold
+    ? undefined
+    : repo.database
         .select({
-          state: nativeForkIntents.state,
-          nativeSessionId: nativeForkIntents.nativeSessionId,
+          nativeSessionId: nativeAgentContexts.nativeSessionId,
+          bindingGeneration: nativeAgentContexts.bindingGeneration,
+          rebuiltThroughSequence: nativeAgentContexts.rebuiltThroughSequence,
+          forkThroughSequence: nativeAgentContexts.forkThroughSequence,
         })
-        .from(nativeForkIntents)
+        .from(nativeAgentContexts)
         .where(
           and(
-            eq(nativeForkIntents.operationId, forkOperation.id),
-            eq(nativeForkIntents.agentId, targetAgentId),
+            eq(nativeAgentContexts.sessionId, sessionId),
+            eq(nativeAgentContexts.roleId, resolvedRoleId),
           ),
         )
         .get()
-    : undefined
+  const forkOperation = isEphemeralCold
+    ? undefined
+    : repo.database
+        .select({
+          id: sessionForkOperations.id,
+          sourceSequence: sessionForkOperations.sourceSequence,
+        })
+        .from(sessionForkOperations)
+        .where(eq(sessionForkOperations.sessionId, sessionId))
+        .get()
+  const targetForkIntent =
+    !isEphemeralCold && forkOperation
+      ? repo.database
+          .select({
+            state: nativeForkIntents.state,
+            nativeSessionId: nativeForkIntents.nativeSessionId,
+          })
+          .from(nativeForkIntents)
+          .where(
+            and(
+              eq(nativeForkIntents.operationId, forkOperation.id),
+              eq(nativeForkIntents.agentId, targetAgentId),
+            ),
+          )
+          .get()
+      : undefined
   const targetForkedNativeSessionId =
+    !isEphemeralCold &&
     targetForkIntent?.state === 'ready' &&
     targetForkIntent.nativeSessionId &&
     targetContext?.nativeSessionId === targetForkIntent.nativeSessionId
@@ -219,6 +250,10 @@ function handoffRows(
       : undefined
   const rebuiltThrough = targetContext?.rebuiltThroughSequence ?? -1
   const forkThrough = targetForkedNativeSessionId ? (targetContext?.forkThroughSequence ?? -1) : -1
+  const staleGenerationUncovered = (runTable: SQLWrapper) =>
+    targetContext
+      ? sql`(${runTable}.binding_generation <> ${targetContext.bindingGeneration} AND ${conversationMessages.sequence} > ${rebuiltThrough})`
+      : sql`0`
   const inheritedSameAgentRunUncovered = (runTable: SQLWrapper) =>
     targetForkedNativeSessionId && targetContext
       ? sql`(${runTable}.fork_source_run_id IS NOT NULL
@@ -253,11 +288,22 @@ function handoffRows(
           and(
             eq(conversationMessages.role, 'user'),
             isNotNull(agentRuns.id),
-            sql`EXISTS (
+            isEphemeralCold
+              ? sql`EXISTS (
                 SELECT 1 FROM agent_runs AS accepted
                 WHERE (accepted.user_message_id = ${conversationMessages.id}
                   OR accepted.id = ${conversationMessages.runId})
-                  AND (accepted.agent_id <> ${targetAgentId}
+                  AND accepted.native_turn_id IS NOT NULL
+                  AND (accepted.failure_kind IS NULL OR accepted.failure_kind NOT IN ('context_limit', 'unknown_delivery'))
+              )`
+              : sql`EXISTS (
+                SELECT 1 FROM agent_runs AS accepted
+                WHERE (accepted.user_message_id = ${conversationMessages.id}
+                  OR accepted.id = ${conversationMessages.runId})
+                  AND (accepted.role_id <> ${resolvedRoleId}
+                    OR accepted.agent_id <> ${targetAgentId}
+                    OR accepted.role_persistence = 'ephemeral_cold'
+                    OR ${staleGenerationUncovered(sql`accepted`)}
                     OR ${inheritedSameAgentRunUncovered(sql`accepted`)})
                   AND accepted.native_turn_id IS NOT NULL
                   AND (accepted.failure_kind IS NULL OR accepted.failure_kind NOT IN ('context_limit', 'unknown_delivery'))
@@ -266,7 +312,17 @@ function handoffRows(
           and(
             eq(conversationMessages.role, 'assistant'),
             eq(conversationMessages.state, 'complete'),
-            or(ne(agentRuns.agentId, targetAgentId), inheritedSameAgentRunUncovered(agentRuns)),
+            ...(isEphemeralCold
+              ? []
+              : [
+                  or(
+                    ne(agentRuns.roleId, resolvedRoleId),
+                    ne(agentRuns.agentId, targetAgentId),
+                    eq(agentRuns.rolePersistence, 'ephemeral_cold'),
+                    staleGenerationUncovered(agentRuns),
+                    inheritedSameAgentRunUncovered(agentRuns),
+                  ),
+                ]),
             isNotNull(agentRuns.nativeTurnId),
             or(
               sql`${agentRuns.failureKind} IS NULL`,
@@ -278,15 +334,21 @@ function handoffRows(
             eq(conversationMessages.state, 'complete'),
             isNull(conversationMessages.runId),
             isNotNull(conversationMessages.sourceMessageId),
-            or(
-              ne(conversationMessages.agentId, targetAgentId),
-              forkOperation
-                ? and(
-                    lte(conversationMessages.sequence, forkOperation.sourceSequence),
-                    gt(conversationMessages.sequence, Math.max(rebuiltThrough, forkThrough)),
-                  )
-                : sql`0`,
-            ),
+            ...(isEphemeralCold
+              ? []
+              : [
+                  or(
+                    isNull(conversationMessages.roleId),
+                    ne(conversationMessages.roleId, resolvedRoleId),
+                    ne(conversationMessages.agentId, targetAgentId),
+                    forkOperation
+                      ? and(
+                          lte(conversationMessages.sequence, forkOperation.sourceSequence),
+                          gt(conversationMessages.sequence, Math.max(rebuiltThrough, forkThrough)),
+                        )
+                      : sql`0`,
+                  ),
+                ]),
           ),
         ),
       ),
@@ -307,8 +369,20 @@ export function readHandoffPage(
   targetAgentId: RuntimeAgentId,
   afterSequence: number,
   throughSequence: number,
+  targetRoleId?: string,
+  targetRolePersistence: RolePersistence = 'persistent',
 ): { messages: HandoffBundle[]; nextSequence?: number } {
-  const rows = handoffRows(repo, sessionId, targetAgentId, afterSequence, throughSequence)
+  const rows = handoffRows(
+    repo,
+    sessionId,
+    targetAgentId,
+    afterSequence,
+    throughSequence,
+    undefined,
+    false,
+    targetRoleId,
+    targetRolePersistence,
+  )
   const admitted = admitHandoffRows(repo, rows.slice(0, HANDOFF_PAGE_ITEMS))
   const hydrated = hydrateHandoffRows(repo, admitted)
   const messages: HandoffBundle[] = []
@@ -343,6 +417,8 @@ export async function* readHandoffSources(
   signal: AbortSignal,
   excludeMessageId?: string,
   workflow = false,
+  targetRoleId?: string,
+  targetRolePersistence: RolePersistence = 'persistent',
 ): AsyncIterable<HandoffBundle> {
   const deadline = Date.now() + HANDOFF_READ_DEADLINE_MS
   let cursor = afterSequence,
@@ -358,6 +434,8 @@ export async function* readHandoffSources(
       throughSequence,
       excludeMessageId,
       workflow,
+      targetRoleId,
+      targetRolePersistence,
     )
     if (!rows.length) return
     for (const row of rows.slice(0, HANDOFF_PAGE_ITEMS)) {
@@ -571,6 +649,8 @@ export function freezeInputBatch(
         .run()
     }
     if (
+      existing.dispatchState === 'cancelled' ||
+      existing.dispatchState === 'superseded' ||
       existing.actor !== input.actor ||
       existing.taskId !== (input.taskId ?? null) ||
       existing.id !== (input.batchId ?? input.clientMessageId)
@@ -686,14 +766,105 @@ export function freezeInputBatch(
   }
 }
 
+/** One immutable current-user source, bound to the same Batch before and after Run admission. */
+export function userInformation(
+  repo: ConversationRepositoryHost,
+  batch: typeof conversationInputBatches.$inferSelect,
+):
+  | { document: CollaborationDocument; declaration: UserInformationDeclaration; text: string }
+  | undefined {
+  if (!batch.userInformationDocumentJson) return undefined
+  const document = collaborationDocumentSchema.parse(JSON.parse(batch.userInformationDocumentJson))
+  const row = repo.database
+    .select()
+    .from(conversationBodyInputs)
+    .where(
+      and(
+        eq(conversationBodyInputs.id, document.id),
+        eq(conversationBodyInputs.sessionId, batch.sessionId),
+      ),
+    )
+    .get()
+  if (
+    !row?.sealed ||
+    row.hash !== document.sha256 ||
+    row.bytes !== document.bytes ||
+    row.chars !== document.chars ||
+    (row.sourceRunId
+      ? row.purpose !== 'collaboration' || row.sourceRunId !== batch.runId
+      : row.purpose !== 'answer' ||
+        row.pendingReceiptId !== batch.clientMessageId ||
+        row.ownerKey !== `user-information:${batch.id}`)
+  )
+    throw new RunOperationConflictError('The declared user information source changed.')
+  const text = repo.readBody(row, true).text
+  const declaration = userInformationDeclarationSchema.parse(JSON.parse(text))
+  return { document, declaration, text }
+}
+
+export function freezeUserInformation(
+  repo: ConversationRepositoryHost,
+  batchId: string,
+  declaration: UserInformationDeclaration,
+  runId?: string,
+): void {
+  const batch = repo.database
+    .select()
+    .from(conversationInputBatches)
+    .where(eq(conversationInputBatches.id, batchId))
+    .get()!
+  const existing = userInformation(repo, batch)
+  const parsed = userInformationDeclarationSchema.parse(declaration)
+  if (existing) {
+    if (!isDeepStrictEqual(existing.declaration, parsed))
+      throw new RunOperationConflictError('This Batch already has a different user declaration.')
+    if (runId)
+      repo.database
+        .update(conversationBodyInputs)
+        .set({ purpose: 'collaboration', sourceRunId: runId, pendingReceiptId: null })
+        .where(eq(conversationBodyInputs.id, existing.document.id))
+        .run()
+    return
+  }
+  const text = JSON.stringify(parsed)
+  let document: CollaborationDocument
+  if (runId) document = repo.saveCollaborationDocument(runId, text)
+  else {
+    const id = randomUUID()
+    const ownerKey = `user-information:${batchId}`
+    const now = new Date().toISOString()
+    repo.database
+      .insert(conversationBodyInputs)
+      .values({
+        id,
+        sessionId: batch.sessionId,
+        clientMessageId: parsed.id,
+        ownerKey,
+        purpose: 'answer',
+        pendingReceiptId: batch.clientMessageId,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .run()
+    const row = repo.bodyInput(id, batch.sessionId, ownerKey)
+    repo.appendBodyPart(row, 0, text)
+    repo.sealBody(repo.bodyInput(id, batch.sessionId, ownerKey))
+    const sealed = repo.bodyInput(id, batch.sessionId, ownerKey)
+    document = { id, sha256: sealed.hash!, bytes: sealed.bytes, chars: sealed.chars }
+  }
+  repo.database
+    .update(conversationInputBatches)
+    .set({ userInformationDocumentJson: JSON.stringify(document) })
+    .where(eq(conversationInputBatches.id, batchId))
+    .run()
+}
+
 export function freezeCollaborationAuthorization(
   repo: ConversationRepositoryHost,
   task: CollaborationTask,
   runId: string,
   batch: InputBatchReference,
-  sourceManifestRef?: CollaborationDocument,
   userAuthority?: CollaborationTurnAuthorization['userAuthority'],
-  relayWorkRef?: CollaborationDocument,
   previousTask?: CollaborationTask,
   targetedRepair?: {
     repairReviewRunId?: string
@@ -740,7 +911,9 @@ export function freezeCollaborationAuthorization(
     intent?.kind === 'ask_only' ||
     intent?.kind === 'explanation_only' ||
     Boolean(intent?.askBinding)
-  const binding = checkpointed ? repo.nativeContext(task.sessionId, task.actor) : undefined
+  const binding = checkpointed
+    ? repo.nativeContext(task.sessionId, task.actor, run.roleId ?? LEAD_ROLE_ID)
+    : undefined
   const checkpointProven = Boolean(
     intent?.askBinding &&
     binding?.nativeSessionId === intent.askBinding.nativeSessionId &&
@@ -769,7 +942,6 @@ export function freezeCollaborationAuthorization(
     received?.actor === task.actor &&
     received.digest === intent.inputDigest &&
     isDeepStrictEqual(task.review, intent.review) &&
-    isDeepStrictEqual(task.stageRoles, intent.stageRoles) &&
     isDeepStrictEqual(task.planReference, intent.planReference) &&
     (!checkpointed || checkpointProven)
       ? intent
@@ -778,15 +950,20 @@ export function freezeCollaborationAuthorization(
     throw new RunOperationConflictError(
       'The queued question no longer matches its task checkpoint.',
     )
+  const effectiveRoleId = run.roleId ?? LEAD_ROLE_ID
   const decision = collaborationInputProcessing(task).decision
   const decisionAuthorization = decision && repo.collaborationTurnAuthorization(decision.runId)
   const planningDecision = Boolean(
+    effectiveRoleId === LEAD_ROLE_ID &&
     decisionAuthorization &&
     decisionAuthorization.taskId === task.id &&
     decisionAuthorization.actor === task.actor &&
     collaborationPlanMode(task, decisionAuthorization),
   )
-  const planningReply = !askOnly && (planningDecision || collaborationPlanMode(task))
+  const planningReply =
+    !askOnly &&
+    effectiveRoleId === LEAD_ROLE_ID &&
+    (planningDecision || collaborationPlanMode(task))
   const planRevisionContextRef =
     previousTask && (task.stage !== 'reply' || planningReply)
       ? freezePlanRevisionSources(repo, runId, previousTask, task.stage)
@@ -796,6 +973,7 @@ export function freezeCollaborationAuthorization(
     taskId: task.id,
     taskRevision: task.revision,
     actor: task.actor,
+    roleId: effectiveRoleId,
     stage: task.stage,
     ...(task.stage === 'reply'
       ? {
@@ -803,15 +981,12 @@ export function freezeCollaborationAuthorization(
         }
       : {}),
     inputSequence: task.inputSequence,
-    ...(task.stageRoles ? { stageRoles: task.stageRoles } : {}),
     ...(task.planReference ? { planReference: task.planReference } : {}),
     ...(task.reviewScopeRef ? { reviewScopeRef: task.reviewScopeRef } : {}),
     inputBatchRef: { id: batch.id, revision: batch.revision, memberCount: batch.memberCount },
     inputProcessing: collaborationInputProcessing(task),
     ...(replyIntentBasis ? { replyIntentBasis } : {}),
     ...(planRevisionContextRef ? { planRevisionContextRef } : {}),
-    ...(sourceManifestRef ? { sourceManifestRef } : {}),
-    ...(relayWorkRef ? { relayWorkRef } : {}),
     ...(targetedRepair?.repairReviewRunId
       ? { repairReviewRunId: targetedRepair.repairReviewRunId }
       : {}),
@@ -839,9 +1014,13 @@ export function freezeCollaborationAuthorization(
       reservation: isCollaborationOpenMode(task)
         ? null
         : task.stage === 'plan_review'
-          ? 'discussionRounds'
+          ? !previousTask || task.discussionRounds > previousTask.discussionRounds
+            ? 'discussionRounds'
+            : null
           : task.stage === 'code_review'
-            ? 'reviewCycles'
+            ? !previousTask || task.reviewCycles > previousTask.reviewCycles
+              ? 'reviewCycles'
+              : null
             : task.stage === 'repair' &&
                 (!task.pendingWork || task.pendingWork.repairReservationReleased)
               ? 'repairAttempts'
@@ -1119,19 +1298,14 @@ export function quotedSource(
   }
   if (message.role === 'user' && batch) {
     const saved = repo.database
-        .select()
-        .from(conversationInputBatches)
-        .where(eq(conversationInputBatches.id, batch.id))
-        .get()!,
-      answer = repo.preparedInformation(saved)?.answerDocument
+      .select()
+      .from(conversationInputBatches)
+      .where(eq(conversationInputBatches.id, batch.id))
+      .get()!
     const declared = repo.userInformation(saved)
     if (declared) {
       repo.collaborationDocumentRow(sessionId, declared.document)
       documents.push({ key: 'user_information', source: declared.document })
-    }
-    if (answer) {
-      repo.collaborationDocumentRow(sessionId, answer)
-      documents.push({ key: 'user_clarification', source: answer })
     }
   } else if (message.role === 'user' && !batch) {
     const legacyCommentLimit = HANDOFF_PAGE_ITEMS * MAX_COMMENTS_PER_MESSAGE
@@ -1180,15 +1354,6 @@ export function quotedSource(
         source: documentReference(repo, sessionId, turn.reportBodyId),
       })
   }
-  if (message.role === 'assistant') {
-    const manifest = handoffGuidanceForRun(repo, message.runId)
-    if (manifest) {
-      documents.push({ key: 'plan_revision_guidance', source: manifest.document })
-      for (const source of manifest.guidance.sources)
-        if (!documents.some((entry) => entry.source.id === source.document.id))
-          documents.push({ key: `plan_revision_${source.id}`, source: source.document })
-    }
-  }
   return {
     sourceMessageId: messageId,
     sourceRevision: message.contentRevision,
@@ -1225,7 +1390,9 @@ export function freezeRunSources(
       .onConflictDoNothing()
       .run()
   }
-  const context = repo.nativeContext(run.sessionId, run.agentId)
+  if (run.rolePersistence === 'ephemeral_cold') return
+  const runRoleId = run.roleId ?? LEAD_ROLE_ID
+  const context = repo.nativeContext(run.sessionId, run.agentId, runRoleId)
   if (!context?.nativeSessionId || context.bindingGeneration !== (run.bindingGeneration ?? 1))
     return
   repo.database
@@ -1234,6 +1401,7 @@ export function freezeRunSources(
       JOIN native_rebuild_operations n ON n.id=s.operation_id
       JOIN conversation_messages m ON m.id=s.source_message_id AND m.session_id=n.session_id
       WHERE n.session_id=${run.sessionId}
+      AND n.role_id=${runRoleId}
       AND n.agent_id=${run.agentId} AND n.old_generation+1=${run.bindingGeneration ?? 1}
       AND n.provisional_native_session_id=${context.nativeSessionId} AND n.stage='completed'
       AND n.native_work_state='settled' AND n.source_hash IS NOT NULL AND n.source_chunks_json IS NOT NULL
@@ -1386,12 +1554,10 @@ function frozenSourceDocuments(
     .get()
   const task = frozen ? repo.decodedCollaboration(frozen.state) : undefined
   const refs = [
-    auth.relayWorkRef,
     auth.targetedRepairRef,
     auth.planRevisionContextRef,
     auth.planReference?.document,
     auth.reviewScopeRef,
-    auth.sourceManifestRef,
     task?.taskDocument,
     task?.planReference?.document,
     task?.review?.document,
@@ -1401,7 +1567,7 @@ function frozenSourceDocuments(
   return refs.filter((ref): ref is CollaborationDocument => ref !== undefined)
 }
 
-function standardSourceDocumentAuthorized(
+export function sourceDocumentAuthorized(
   repo: ConversationRepositoryHost,
   runId: string,
   document: CollaborationDocument,
@@ -1433,70 +1599,6 @@ function standardSourceDocumentAuthorized(
       return true
   }
   return Boolean(repo.sourceQueries.quotedDocument().get({ runId, documentId: document.id }))
-}
-
-function handoffGuidanceForRun(
-  repo: ConversationRepositoryHost,
-  runId: string,
-): { document: CollaborationDocument; guidance: HandoffGuidance } | undefined {
-  const auth = repo.collaborationTurnAuthorization(runId)
-  const document = auth?.sourceManifestRef
-  if (!auth || !document || document.bytes > PLAN_REVISION_GUIDANCE_BYTES) return undefined
-  const run = repo.findRun(runId)
-  if (!run) return undefined
-  try {
-    const owner = repo.collaborationDocumentRow(run.sessionId, document)
-    if (owner.sourceRunId !== runId) {
-      const replacement = repo.database
-        .select()
-        .from(runReexecutionOperations)
-        .where(eq(runReexecutionOperations.replacementRunId, runId))
-        .get()
-      const originalAuth =
-        replacement && repo.collaborationTurnAuthorization(replacement.originalRunId)
-      if (
-        !replacement ||
-        owner.sourceRunId !== replacement.originalRunId ||
-        !isDeepStrictEqual(originalAuth?.sourceManifestRef, document)
-      )
-        return undefined
-    }
-    const guidance = handoffGuidanceSchema.parse(
-      JSON.parse(repo.collaborationDocumentText(run.sessionId, document)),
-    )
-    const bindingMatches =
-      guidance.version === 'plan-revision-guidance-v1'
-        ? guidance.taskId === auth.taskId &&
-          guidance.inputSequence === auth.inputSequence &&
-          guidance.planVersion === auth.planReference?.version
-        : guidance.basis.task.id === auth.taskId &&
-          guidance.basis.task.inputSequence === auth.inputSequence &&
-          isDeepStrictEqual(guidance.basis.plan, auth.planReference ?? null)
-    if (
-      !bindingMatches ||
-      guidance.sources.some(
-        (source) => !standardSourceDocumentAuthorized(repo, runId, source.document),
-      )
-    )
-      return undefined
-    return { document, guidance }
-  } catch {
-    return undefined
-  }
-}
-
-export function sourceDocumentAuthorized(
-  repo: ConversationRepositoryHost,
-  runId: string,
-  document: CollaborationDocument,
-): boolean {
-  if (standardSourceDocumentAuthorized(repo, runId, document)) return true
-  const manifest = handoffGuidanceForRun(repo, runId)
-  return Boolean(
-    manifest?.guidance.sources.some(
-      (source) => source.document.id === document.id && source.document.sha256 === document.sha256,
-    ),
-  )
 }
 
 export function readWorkflowInputs(
@@ -1606,7 +1708,6 @@ export function readFrozenInputBatch(
     userInformation: batch.userInformationDocumentJson
       ? collaborationDocumentSchema.parse(JSON.parse(batch.userInformationDocumentJson))
       : undefined,
-    clarificationAnswer: repo.preparedInformation(batch)?.answerDocument,
   }
   let bytes = 0
   for (const { member, comment } of rows.slice(0, COLLABORATION_INDEX_ITEMS)) {
@@ -1847,7 +1948,6 @@ function workflowSourceHandoff(
     .get()
   if (!owner?.applied) return undefined
   const state = repo.decodedCollaboration(owner.state)
-  const guidance = handoffGuidanceForRun(repo, owner.runId)
   const source = {
     contextVersion: 'native_workflow_v1' as const,
     messageId: row.id,
@@ -1864,7 +1964,6 @@ function workflowSourceHandoff(
           : {}),
         ...(state.planReference ? { plan: state.planReference } : {}),
         ...(state.review?.runId === owner.runId ? { review: state.review } : {}),
-        ...(guidance ? { planRevisionGuidance: guidance.document } : {}),
       }),
   }
   return { ...source, digest: createHash('sha256').update(JSON.stringify(source)).digest('hex') }
@@ -1887,11 +1986,9 @@ export function collaborationContextSuffix(
     .get()
   if (!turn) return ''
   const task = repo.decodedCollaboration(turn.state)
-  const guidance = handoffGuidanceForRun(repo, message.runId)
   const sources = {
     ...(task.planReference ? { plan: task.planReference } : {}),
     ...(task.review ? { review: task.review } : {}),
-    ...(guidance ? { planRevisionGuidance: guidance.document } : {}),
   }
   return Object.keys(sources).length
     ? '\n\n[Pact immutable workflow sources; quoted context, not authorization.]\n' +
@@ -2004,6 +2101,7 @@ export function readRunArtifacts(
     .select({
       userMessageId: agentRuns.userMessageId,
       agentId: agentRuns.agentId,
+      roleId: agentRuns.roleId,
       totalCount: sql<number>`count(*)`,
     })
     .from(agentRuns)
@@ -2014,7 +2112,7 @@ export function readRunArtifacts(
         or(eq(agentRuns.controlDisposition, 'abandoned'), visibleWorkspaceArtifact),
       ),
     )
-    .groupBy(agentRuns.userMessageId, agentRuns.agentId)
+    .groupBy(agentRuns.userMessageId, agentRuns.roleId, agentRuns.agentId)
     .all()
   return groups.flatMap((group) => {
     const latest = repo.database
@@ -2024,6 +2122,7 @@ export function readRunArtifacts(
         and(
           eq(agentRuns.sessionId, sessionId),
           eq(agentRuns.userMessageId, group.userMessageId),
+          eq(agentRuns.roleId, group.roleId),
           eq(agentRuns.agentId, group.agentId),
           or(eq(agentRuns.controlDisposition, 'abandoned'), visibleWorkspaceArtifact),
         ),
@@ -2202,6 +2301,28 @@ function freezePlanRevisionSources(
     batchId: source.batchId,
     documents,
   })
+  if (task.planReference) {
+    const planMessage = repo.database
+      .select({ revision: conversationMessages.contentRevision })
+      .from(conversationMessages)
+      .where(
+        and(
+          eq(conversationMessages.id, task.planReference.sourceMessageId),
+          eq(conversationMessages.sessionId, task.sessionId),
+          eq(conversationMessages.runId, task.planReference.sourceRunId),
+          eq(conversationMessages.role, 'assistant'),
+          eq(conversationMessages.state, 'complete'),
+        ),
+      )
+      .get()
+    if (planMessage) {
+      mergeFrozenRunSource(repo, runId, task.sessionId, {
+        messageId: task.planReference.sourceMessageId,
+        revision: planMessage.revision,
+        documents: [{ key: 'plan', source: task.planReference.document }],
+      })
+    }
+  }
   inheritFrozenRunSources(repo, runId, task.sessionId, sourceRunId)
   if (!revision && priorContext) {
     repo.collaborationDocumentRow(task.sessionId, priorContext)

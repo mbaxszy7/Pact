@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import type { DefaultSessionSettings } from '@pact/contracts'
+import { defaultBuiltInAdvisorRole, type DefaultSessionSettings } from '@pact/contracts'
 
 import { copyLegacyDatabase } from './legacy-database.test-support.js'
 import { PactDatabase, DatabaseOpenError } from './pact-database.js'
@@ -199,16 +199,8 @@ describe('complete migration compatibility through PactDatabase.open', () => {
       laterGroupId = randomUUID()
     const createdAt = '2026-10-14T00:00:00.000Z'
     const settings: DefaultSessionSettings = {
-      primaryAgentId: 'codex',
-      secondaryAgentId: 'claude',
-      agents: {
-        claude: { model: null, effort: null },
-        codex: { model: null, effort: null },
-        agy: { model: null, effort: null },
-      },
-      maxDiscussionRounds: 6,
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: 'codex', model: null, effort: null },
+      roles: [defaultBuiltInAdvisorRole('claude')],
     }
     const groupInput = { projectId, groupId }
     const sessionRepository = staging.sessionRepository
@@ -564,16 +556,8 @@ describe('complete migration compatibility through PactDatabase.open', () => {
     let sideChatId = ''
     try {
       staging.defaultSessionSettingsRepository.save({
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'codex',
-        agents: {
-          claude: { model: 'claude-sonnet-4-5', effort: 'high' },
-          codex: { model: 'gpt-5.4', effort: 'medium' },
-          agy: { model: null, effort: null },
-        },
-        maxDiscussionRounds: 6,
-        maxReviewCycles: 3,
-        maxRepairAttempts: 3,
+        lead: { agentId: 'claude', model: 'claude-sonnet-4-5', effort: 'high' },
+        roles: [defaultBuiltInAdvisorRole('codex', { model: 'gpt-5.4', effort: 'medium' })],
       })
       staging.projectCatalogRepository.add({
         id: projectId,
@@ -585,31 +569,15 @@ describe('complete migration compatibility through PactDatabase.open', () => {
       staging.sessionRepository.create(
         { id: codexMainId, projectId, title: 'Codex Main', createdAt },
         {
-          primaryAgentId: 'codex',
-          secondaryAgentId: 'claude',
-          agents: {
-            claude: { model: null, effort: null },
-            codex: { model: 'gpt-5.4', effort: 'high' },
-            agy: { model: null, effort: null },
-          },
-          maxDiscussionRounds: 6,
-          maxReviewCycles: 3,
-          maxRepairAttempts: 3,
+          lead: { agentId: 'codex', model: 'gpt-5.4', effort: 'high' },
+          roles: [defaultBuiltInAdvisorRole('claude')],
         },
       )
       staging.sessionRepository.create(
         { id: claudeMainId, projectId, title: 'Claude Main', createdAt },
         {
-          primaryAgentId: 'claude',
-          secondaryAgentId: 'codex',
-          agents: {
-            claude: { model: 'claude-sonnet-4-5', effort: 'high' },
-            codex: { model: null, effort: null },
-            agy: { model: null, effort: null },
-          },
-          maxDiscussionRounds: 6,
-          maxReviewCycles: 3,
-          maxRepairAttempts: 3,
+          lead: { agentId: 'claude', model: 'claude-sonnet-4-5', effort: 'high' },
+          roles: [defaultBuiltInAdvisorRole('codex')],
         },
       )
       const drafts = staging.conversationRepository.readPage({
@@ -675,44 +643,37 @@ describe('complete migration compatibility through PactDatabase.open', () => {
     try {
       const defaults = upgraded.defaultSessionSettingsRepository.read()
       expect(defaults?.settings).toMatchObject({
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'codex',
-        agents: {
-          agy: { model: null, effort: null, speed: 'native' },
-        },
+        lead: { agentId: 'claude', model: 'claude-sonnet-4-5', effort: 'high', speed: 'native' },
+      })
+      expect(defaults?.settings.roles[0]).toMatchObject({
+        id: 'builtin:advisor',
+        slug: 'advisor',
+        agentId: 'codex',
+        model: 'gpt-5.4',
+        effort: 'medium',
       })
 
       const codexMain = upgraded.sessionRepository.find(codexMainId)!
-      expect(codexMain.settings).toMatchObject({
-        primaryAgentId: 'codex',
-        secondaryAgentId: 'claude',
-        agents: {
-          agy: { model: null, effort: null, speed: 'native' },
-        },
-        permissionModes: {
-          claude: 'ask',
-          codex: 'native',
-          agy: 'native',
-        },
+      expect(codexMain.settings.lead).toMatchObject({
+        agentId: 'codex',
+        model: 'gpt-5.4',
+        effort: 'high',
+        permissionMode: 'native',
       })
 
       const claudeMain = upgraded.sessionRepository.find(claudeMainId)!
-      expect(claudeMain.settings).toMatchObject({
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'codex',
-        permissionModes: {
-          agy: 'native',
-        },
+      expect(claudeMain.settings.lead).toMatchObject({
+        agentId: 'claude',
+        model: 'claude-sonnet-4-5',
+        effort: 'high',
+        permissionMode: 'ask',
       })
 
       const sideChat = upgraded.sessionRepository.find(sideChatId)!
       expect(sideChat.parentSessionId).toBe(codexMainId)
-      expect(sideChat.settings).toMatchObject({
-        primaryAgentId: 'codex',
-        secondaryAgentId: 'claude',
-        permissionModes: {
-          agy: 'native',
-        },
+      expect(sideChat.settings.lead).toMatchObject({
+        agentId: 'codex',
+        permissionMode: 'native',
       })
       expect(upgraded.conversationRepository.read(sideChatId).comments).toHaveLength(1)
 
@@ -722,30 +683,18 @@ describe('complete migration compatibility through PactDatabase.open', () => {
       )
       expect(agyContexts).toEqual([])
 
-      // New sessions created post-0107 default permissionModes.agy to 'ask'
+      // New sessions created post-0116 default lead permissionMode by CLI and allow same-CLI roles
       const freshId = randomUUID()
       const fresh = upgraded.sessionRepository.create(
-        { id: freshId, projectId, title: 'Post-0107 Session', createdAt },
+        { id: freshId, projectId, title: 'Post-0116 Session', createdAt },
         {
-          primaryAgentId: 'claude',
-          secondaryAgentId: 'agy',
-          agents: {
-            claude: { model: null, effort: null },
-            codex: { model: null, effort: null },
-            agy: { model: 'gemini-3.1-pro', effort: 'high' },
-          },
-          maxDiscussionRounds: 6,
-          maxReviewCycles: 3,
-          maxRepairAttempts: 3,
+          lead: { agentId: 'claude', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('agy', { model: 'gemini-3.1-pro', effort: 'high' })],
         },
       )
-      expect(fresh.session.settings.permissionModes).toEqual({
-        claude: 'ask',
-        codex: 'native',
-        agy: 'ask',
-      })
+      expect(fresh.session.settings.lead.permissionMode).toBe('ask')
 
-      // SQLite distinct-pair triggers reject primary_agent_id = secondary_agent_id
+      // SQLite built-in advisor protection triggers reject direct deletion while parent session exists
       const expectTriggerAbort = (stmt: string) => {
         let caught: unknown
         try {
@@ -758,13 +707,11 @@ describe('complete migration compatibility through PactDatabase.open', () => {
           caught instanceof Error && caught.cause instanceof Error
             ? caught.cause.message
             : String(caught)
-        expect(causeMessage).toMatch(/_distinct_pair/)
+        expect(causeMessage).toMatch(/cannot delete built-in advisor role/)
       }
+      expectTriggerAbort("DELETE FROM default_roles WHERE id = 'builtin:advisor'")
       expectTriggerAbort(
-        'UPDATE default_session_settings SET secondary_agent_id = primary_agent_id WHERE id = 1',
-      )
-      expectTriggerAbort(
-        `UPDATE session_settings_revisions SET secondary_agent_id = primary_agent_id WHERE session_id = '${codexMainId}'`,
+        `DELETE FROM session_roles WHERE session_id = '${codexMainId}' AND id = 'builtin:advisor'`,
       )
     } finally {
       upgraded.close()

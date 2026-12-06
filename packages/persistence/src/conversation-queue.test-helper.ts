@@ -3,26 +3,19 @@ import { resolve } from 'node:path'
 
 import {
   collaborationTaskSchema,
+  defaultBuiltInAdvisorRole,
   type AgentRun,
   type ConversationSendInput,
+  type DefaultSessionSettings,
   type FrozenSkillInvocation,
 } from '@pact/contracts'
 
 import { PactDatabase } from './pact-database.js'
 
-const settings = {
-  primaryAgentId: 'codex',
-  secondaryAgentId: 'claude',
-  agents: {
-    codex: { model: null, effort: null },
-    claude: { model: null, effort: null },
-    agy: { model: null, effort: null },
-  },
-  maxDiscussionRounds: 6,
-
-  maxReviewCycles: 3,
-  maxRepairAttempts: 3,
-} as const
+const settings: DefaultSessionSettings = {
+  lead: { agentId: 'codex', model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude')],
+}
 
 export const queueBodyHash = (text: string) => createHash('sha256').update(text).digest('hex')
 export type QueueRootRun = AgentRun & {

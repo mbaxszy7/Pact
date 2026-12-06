@@ -1,22 +1,25 @@
-import { and, eq, gt, sql } from 'drizzle-orm'
+import { and, eq, gt, isNull, sql } from 'drizzle-orm'
 import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 
 import {
   activeUnresolvedReview,
   advanceCollaboration,
+  BUILTIN_ADVISOR_ROLE_ID,
   collaborationActionSchema,
   collaborationActor,
   collaborationDocumentSchema,
   collaborationInputGate,
   collaborationInputProcessing,
   collaborationPlanAccepted,
-  CollaborationTransitionError,
   collaborationTurnAuthorizationSchema,
+  DEFAULT_COLLABORATION_LIMITS,
   deriveCollaborationDecision,
-  relaySchedulingDecisionProofSchema,
+  isCollaborationOpenMode,
+  LEAD_ROLE_ID,
   selectedReviewFindingIdsSchema,
   settledReviewFindingsSchema,
+  stripRetiredCollaborationFields,
   TARGETED_REPAIR_DOC_BYTES,
   TARGETED_REPAIR_PROTOCOL,
   targetedReviewRepairDocumentSchema,
@@ -27,24 +30,18 @@ import {
   type CollaborationTask,
   type CollaborationTurnAuthorization,
   type RuntimeAgentId,
-  type SchedulingHandoff,
   type SettledReviewFinding,
-  type WorkflowRelayCandidateId,
 } from '@pact/contracts'
 
 import type { ConversationRepositoryHost } from './context.js'
 
 import { appendAgentEvent } from '../agent-event-journal.js'
-import * as scheduling from '../conversation-scheduling.js'
 import {
   agentEventJournal,
-  agentRuns,
   collaborationActionReceipts,
   collaborationInputs,
   conversationInputBatches,
-  relayDecisions,
-  runReexecutionOperations,
-  schedulingBudgetReservations,
+  sessionRoles,
   sessions,
   sessionSettingsRevisions,
   workflowReviewFindings,
@@ -58,23 +55,137 @@ import {
   collaborationDocumentRow,
   workflowInputWasNotSent,
 } from './collaboration-document-queries.js'
-import { samePlanContent } from './helpers.js'
-import {
-  RunOperationConflictError,
-  type BeginRunInput,
-  type RelayWorkflowSnapshot,
-} from './types.js'
+import { canonicalFingerprint, samePlanContent } from './helpers.js'
+import { RunOperationConflictError, type BeginRunInput } from './types.js'
+
+function resolveRebindReviewerOption(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  action: string,
+): { rebindReviewer?: { agentId: RuntimeAgentId; displayName: string } } | undefined {
+  if (action !== 'rebind_plan_reviewer') return undefined
+  const advisor = repo.database
+    .select({ agentId: sessionRoles.agentId, displayName: sessionRoles.displayName })
+    .from(sessionRoles)
+    .where(and(eq(sessionRoles.sessionId, sessionId), eq(sessionRoles.id, BUILTIN_ADVISOR_ROLE_ID)))
+    .get()
+  return advisor
+    ? { rebindReviewer: { agentId: advisor.agentId, displayName: advisor.displayName } }
+    : undefined
+}
+
+function sessionCollaborationLimits(
+  _repo: ConversationRepositoryHost,
+  _sessionId: string,
+): CollaborationLimits {
+  return { ...DEFAULT_COLLABORATION_LIMITS }
+}
+
+function resolveActionNativeContext(
+  repo: ConversationRepositoryHost,
+  task: CollaborationTask,
+  stage: CollaborationTask['stage'],
+  actor: RuntimeAgentId,
+  settingsRevision: number,
+) {
+  if (
+    stage === 'plan_review' ||
+    stage === 'code_review' ||
+    (stage === 'reply' && task.kind === 'review' && !task.lastCodeActor)
+  ) {
+    return undefined
+  }
+  const leadAgentId = repo.database
+    .select({ leadAgentId: sessionSettingsRevisions.leadAgentId })
+    .from(sessionSettingsRevisions)
+    .where(
+      and(
+        eq(sessionSettingsRevisions.sessionId, task.sessionId),
+        eq(sessionSettingsRevisions.revision, settingsRevision),
+      ),
+    )
+    .get()?.leadAgentId
+  if ((stage === 'implement' || stage === 'repair') && task.pendingWork) {
+    const origRun = repo.findRun(task.pendingWork.runId)
+    const origRoleId =
+      (origRun?.roleId === LEAD_ROLE_ID || origRun?.roleId === BUILTIN_ADVISOR_ROLE_ID) &&
+      leadAgentId &&
+      leadAgentId !== actor
+        ? `legacy:${actor}`
+        : (origRun?.roleId ?? (leadAgentId === actor ? LEAD_ROLE_ID : `legacy:${actor}`))
+    if (origRun?.rolePersistence === 'ephemeral_cold' && !origRoleId.startsWith('legacy:')) {
+      return undefined
+    }
+    return repo.nativeContext(task.sessionId, actor, origRoleId)
+  }
+  if (leadAgentId === actor) {
+    return repo.nativeContext(task.sessionId, actor, LEAD_ROLE_ID)
+  }
+  const roleRow = repo.database
+    .select({ id: sessionRoles.id, capability: sessionRoles.capability })
+    .from(sessionRoles)
+    .where(
+      and(
+        eq(sessionRoles.sessionId, task.sessionId),
+        eq(sessionRoles.agentId, actor),
+        isNull(sessionRoles.retiredAt),
+      ),
+    )
+    .get()
+  if (roleRow?.capability === 'read_only') return undefined
+  return repo.nativeContext(task.sessionId, actor, roleRow?.id ?? `legacy:${actor}`)
+}
+
+function actionHandoffId(
+  repo: ConversationRepositoryHost,
+  task: CollaborationTask,
+  stage: CollaborationTask['stage'],
+  actor: RuntimeAgentId,
+): string {
+  const session = repo.database
+    .select({
+      settingsRevision: sessions.settingsRevision,
+      queueRevision: sessions.queueRevision,
+      queuePauseReason: sessions.queuePauseReason,
+    })
+    .from(sessions)
+    .where(eq(sessions.id, task.sessionId))
+    .get()
+  if (!session) throw new RunOperationConflictError('The workflow Session is unavailable.')
+  const binding = resolveActionNativeContext(repo, task, stage, actor, session.settingsRevision)
+  return canonicalFingerprint({
+    taskId: task.id,
+    runId: task.runId,
+    stage: task.stage,
+    actor,
+    taskRevision: task.revision,
+    settingsRevision: session.settingsRevision,
+    inputSequence: task.inputSequence,
+    taskDocument: task.taskDocument,
+    planReference: task.planReference,
+    review: task.review,
+    ...(task.reviewControlCoverage ? { reviewControlCoverage: task.reviewControlCoverage } : {}),
+    reviewScopeRef: task.reviewScopeRef,
+    codeRunId: task.codeRunId,
+    pendingWork: task.pendingWork,
+    ...(task.planRevision ? { planRevision: task.planRevision } : {}),
+    inputProcessing: collaborationInputProcessing(task),
+    authorization: task.authorization,
+    bindingGeneration: binding?.bindingGeneration ?? 1,
+    nativeSessionId: binding?.nativeSessionId ?? null,
+    continuationState: binding?.continuationState ?? null,
+  })
+}
 
 export function actionReceiptBasis(
   repo: ConversationRepositoryHost,
   task: CollaborationTask,
   next: CollaborationTask,
-  handoff: SchedulingHandoff,
+  handoffId: string,
 ): {
-  handoff: SchedulingHandoff
+  handoffId: string
+  sourceRunId: string
   taskId: string
-  rolePolicy?: CollaborationTask['rolePolicy']
-  stageRoles?: CollaborationTask['stageRoles']
   inputSequence: number
   stage: CollaborationTask['stage']
   actor: RuntimeAgentId
@@ -90,12 +201,17 @@ export function actionReceiptBasis(
     permissions: string
   }
 } {
-  const binding = repo.nativeContext(task.sessionId, next.actor)
+  const settingsRevision =
+    repo.database
+      .select({ settingsRevision: sessions.settingsRevision })
+      .from(sessions)
+      .where(eq(sessions.id, task.sessionId))
+      .get()?.settingsRevision ?? 1
+  const binding = resolveActionNativeContext(repo, task, next.stage, next.actor, settingsRevision)
   return {
-    handoff,
+    handoffId,
+    sourceRunId: task.runId,
     taskId: task.id,
-    ...(task.rolePolicy ? { rolePolicy: task.rolePolicy } : {}),
-    ...(task.stageRoles ? { stageRoles: task.stageRoles } : {}),
     inputSequence: task.inputSequence,
     stage: next.stage,
     actor: next.actor,
@@ -108,7 +224,7 @@ export function actionReceiptBasis(
       generation: binding?.bindingGeneration ?? 1,
       nativeSessionId: binding?.nativeSessionId ?? null,
       continuationState: binding?.continuationState ?? null,
-      permissions: scheduling.fingerprint(binding?.permissionRequests ?? []),
+      permissions: canonicalFingerprint(binding?.permissionRequests ?? []),
     },
   }
 }
@@ -126,17 +242,11 @@ export function collaborationActionProjection(
 ): {
   availableActions: import('@pact/contracts').CollaborationAction[]
 } {
-  const workflowDecision = deriveCollaborationDecision(task, repo.planReviewLimits(task.sessionId))
-  try {
-    const projected = workflowDecision.availableActions.filter(
-      (action) =>
-        action !== 'swap_code_roles' || repo.codeRoleChangeAvailable(task, undefined, true),
-    )
-    return { availableActions: projected }
-  } catch (error) {
-    if (!(error instanceof RunOperationConflictError)) throw error
-    return { availableActions: [] }
-  }
+  const workflowDecision = deriveCollaborationDecision(
+    task,
+    sessionCollaborationLimits(repo, task.sessionId),
+  )
+  return { availableActions: workflowDecision.availableActions }
 }
 
 export function collaborationActionReceipt(
@@ -153,7 +263,7 @@ export function collaborationActionReceipt(
       ),
     )
     .get()
-  if (receipt && receipt.requestDigest !== scheduling.fingerprint(input))
+  if (receipt && receipt.requestDigest !== canonicalFingerprint(input))
     throw new RunOperationConflictError('This action nonce belongs to a different request.')
   return receipt
 }
@@ -179,7 +289,9 @@ export function unfinishedWriteSource(
     .where(eq(workflowTurns.runId, runId))
     .get()
   const auth = turn
-    ? collaborationTurnAuthorizationSchema.parse(JSON.parse(turn.authorizationJson))
+    ? collaborationTurnAuthorizationSchema.parse(
+        stripRetiredCollaborationFields(JSON.parse(turn.authorizationJson)),
+      )
     : undefined
   const frozen = turn ? decodedCollaboration(repo, turn.stateJson) : undefined
   if (
@@ -205,12 +317,9 @@ export function unfinishedWriteSource(
     frozen.sessionId !== task.sessionId ||
     frozen.owner !== task.owner ||
     frozen.reviewer !== task.reviewer ||
-    frozen.rolePolicy !== task.rolePolicy ||
-    (!forPlanRevision && !isDeepStrictEqual(frozen.stageRoles, task.stageRoles)) ||
     (forPlanRevision &&
       (collaborationActor(frozen, 'plan') !== collaborationActor(task, 'plan') ||
         collaborationActor(frozen, 'plan_review') !== collaborationActor(task, 'plan_review'))) ||
-    !isDeepStrictEqual(auth.stageRoles, frozen.stageRoles) ||
     frozen.kind !== task.kind ||
     frozen.taskMessageId !== task.taskMessageId ||
     !frozen.taskDocument ||
@@ -231,70 +340,7 @@ export function unfinishedWriteSource(
     )
   // A stage alone is not a legacy grant: retain its original task, complete input Batch,
   // published Plan/review scope and host-frozen authorization together.
-  let inputOwnerRunId = run.id
-  const operationId = repo.database
-    .select({ id: agentRuns.reexecutionOperationId })
-    .from(agentRuns)
-    .where(eq(agentRuns.id, run.id))
-    .get()?.id
-  if (run.reexecutedFromRunId || operationId) {
-    const operation = repo.database
-      .select()
-      .from(runReexecutionOperations)
-      .where(eq(runReexecutionOperations.replacementRunId, run.id))
-      .get()
-    const parent =
-      operation &&
-      repo.database
-        .select({
-          id: agentRuns.id,
-          reexecutedFromRunId: agentRuns.reexecutedFromRunId,
-          reexecutionOperationId: agentRuns.reexecutionOperationId,
-          userMessageId: agentRuns.userMessageId,
-        })
-        .from(agentRuns)
-        .where(eq(agentRuns.id, operation.originalRunId))
-        .get()
-    const capture = parent && repo.executionInput(parent.id)
-    if (
-      !operation ||
-      operation.id !== operationId ||
-      operation.originalRunId !== run.reexecutedFromRunId ||
-      !parent ||
-      parent.reexecutedFromRunId ||
-      parent.reexecutionOperationId ||
-      parent.userMessageId !== run.userMessageId ||
-      !capture?.proof ||
-      capture.proof.runId !== parent.id ||
-      capture.proof.inputSha256 !== capture.input.inputSha256
-    )
-      throw new RunOperationConflictError('The original replacement input lineage is unavailable.')
-    const original = unfinishedWriteSource(repo, task, parent.id, forPlanRevision)
-    const comparable = {
-      ...auth,
-      runId: original.auth.runId,
-      taskRevision: original.auth.taskRevision,
-    }
-    for (const field of ['sourceManifestRef', 'relayWorkRef', 'targetedRepairRef'] as const) {
-      const prior = original.auth[field],
-        current = auth[field]
-      if (isDeepStrictEqual(prior, current)) continue
-      if (
-        !prior ||
-        !current ||
-        prior.sha256 !== current.sha256 ||
-        prior.bytes !== current.bytes ||
-        prior.chars !== current.chars ||
-        collaborationDocumentRow(repo, task.sessionId, prior).sourceRunId !== parent.id ||
-        collaborationDocumentRow(repo, task.sessionId, current).sourceRunId !== run.id
-      )
-        throw new RunOperationConflictError('The replacement host instruction changed.')
-      comparable[field] = prior
-    }
-    if (!isDeepStrictEqual(comparable, original.auth))
-      throw new RunOperationConflictError('The replacement write authorization changed.')
-    inputOwnerRunId = original.run.id
-  }
+  const inputOwnerRunId = run.id
   const batch =
     auth.inputBatchRef &&
     repo.database
@@ -451,10 +497,10 @@ export function originalWriteReceipt(
         taskId: task.id,
         // This reserved native Run identity is a derivation key, not fabricated user consent.
         clientNonce: source.run.id,
-        requestDigest: scheduling.fingerprint(basis),
+        requestDigest: canonicalFingerprint(basis),
         action: 'legacy_write',
         actor: collaborationActor(task, 'implement'),
-        handoffId: scheduling.fingerprint(basis),
+        handoffId: canonicalFingerprint(basis),
         rootReceiptId: id,
         basisJson: authorityJson(repo, basis),
         state: 'settled',
@@ -602,7 +648,9 @@ export function resolveCheckpointBusinessRunId(
     }
     let parsed: ReturnType<typeof collaborationTurnAuthorizationSchema.safeParse>
     try {
-      parsed = collaborationTurnAuthorizationSchema.safeParse(JSON.parse(turn.authorizationJson))
+      parsed = collaborationTurnAuthorizationSchema.safeParse(
+        stripRetiredCollaborationFields(JSON.parse(turn.authorizationJson)),
+      )
     } catch {
       if (requireFailedCheckpoint && hop > 0) {
         throw new RunOperationConflictError(
@@ -762,7 +810,7 @@ function assertPreparedActionReceiptMatchesJournal(
     receipt.selectedFindingIdsJson,
     'The stored review finding selection is malformed.',
   )
-  if (receipt.decisionId || !['fix', 'retry'].includes(receipt.action)) {
+  if (!['fix', 'retry'].includes(receipt.action)) {
     return receiptIds
   }
   const event = repo.database
@@ -859,7 +907,7 @@ function inheritedTargetedRepairForRetry(
   if (turn) {
     try {
       parsedTurnAuth = collaborationTurnAuthorizationSchema.safeParse(
-        JSON.parse(turn.authorizationJson),
+        stripRetiredCollaborationFields(JSON.parse(turn.authorizationJson)),
       )
     } catch {
       if (priorReceipt?.selectedFindingIdsJson != null) {
@@ -958,7 +1006,7 @@ function inheritedRepairReviewRunIdForRetry(
   if (!turn) return undefined
   try {
     const parsed = collaborationTurnAuthorizationSchema.safeParse(
-      JSON.parse(turn.authorizationJson),
+      stripRetiredCollaborationFields(JSON.parse(turn.authorizationJson)),
     )
     return parsed.success ? parsed.data.repairReviewRunId : undefined
   } catch {
@@ -966,171 +1014,207 @@ function inheritedRepairReviewRunIdForRetry(
   }
 }
 
-/** Capture the exact user action synchronously, before any preparation or advice await. */
+/** Capture the exact user action synchronously, before any preparation await. */
 export function prepareCollaborationAction(
   repo: ConversationRepositoryHost,
   input: CollaborationActionInput,
   limits: CollaborationLimits,
 ) {
-  let supersedeOptionalSuggestionOnLimit = false
-  try {
-    return repo.database.transaction(() => {
-      const duplicate = collaborationActionReceipt(repo, input)
-      const task = collaboration(repo, input.sessionId)
-      if (duplicate) {
-        if (duplicate.boundRunId)
-          return {
-            receipt: duplicate,
-            task,
-            next: undefined,
-            handoff: undefined,
-            selectedFindingIds: undefined,
-          }
-        if (duplicate.state !== 'available')
-          throw new RunOperationConflictError(
-            'This action was already settled or cancelled. Refresh its receipt.',
-          )
-      }
-      if (!task || task.id !== input.taskId || (!duplicate && task.revision !== input.revision))
-        throw new RunOperationConflictError('This collaboration action is no longer current.')
-      if (
-        receivedCollaborationInput(repo, input.sessionId) ||
-        repo.nativeRecoveryBlocksInput(input.sessionId)
-      )
+  return repo.database.transaction(() => {
+    const duplicate = collaborationActionReceipt(repo, input)
+    const task = collaboration(repo, input.sessionId)
+    if (duplicate) {
+      if (duplicate.boundRunId)
+        return {
+          receipt: duplicate,
+          task,
+          next: undefined,
+          selectedFindingIds: undefined,
+        }
+      if (duplicate.state !== 'available')
         throw new RunOperationConflictError(
-          'Resolve the current input or native recovery before starting this action.',
+          'This action was already settled or cancelled. Refresh its receipt.',
         )
-      if (
-        input.action === 'fix' &&
-        (input.freezeDrafts === true || (input.commentIds?.length ?? 0) > 0)
-      ) {
-        const sessionRow = repo.database
-          .select({ commentsRevision: sessions.commentsRevision })
-          .from(sessions)
-          .where(eq(sessions.id, input.sessionId))
-          .get()
-        if (!sessionRow || sessionRow.commentsRevision !== input.expectedCommentsRevision) {
-          throw new RunOperationConflictError('Comment drafts changed. Refresh and try again.')
-        }
-      }
-      repo.assertRelayDecisionResolved(task.sessionId, duplicate?.id, true)
-      let next: CollaborationTask
-      try {
-        next = advanceCollaboration(task, input.action, limits)
-      } catch (error) {
-        if (
-          input.action === 'review_plan' &&
-          error instanceof CollaborationTransitionError &&
-          error.reason.kind === 'limit'
-        ) {
-          supersedeOptionalSuggestionOnLimit = true
-        }
-        throw error
-      }
-      const handoff = repo.workflowHandoff(task, next.actor)
-      const basisJson = authorityJson(repo, actionReceiptBasis(repo, task, next, handoff))
-      let selectedFindingIdsJson: string | null = null
-      let selectedFindingIds: string[] | undefined
-      if (input.action === 'fix' && input.selectedFindingIds !== undefined) {
-        const latestReview = activeUnresolvedReview(task)
-        if (!latestReview) {
-          throw new RunOperationConflictError('There is no current review for selective repair.')
-        }
-        const resolved = resolveTargetedReviewFindings(
-          repo,
-          latestReview.runId,
-          input.selectedFindingIds,
-        )
-        if (!resolved.allSelected) {
-          selectedFindingIds = resolved.selectedFindingIds
-          selectedFindingIdsJson = JSON.stringify(resolved.selectedFindingIds)
-        }
-      } else if (input.action === 'retry') {
-        const inherited = inheritedTargetedRepairForRetry(repo, task)
-        if (inherited) {
-          selectedFindingIds = inherited.selectedFindingIds
-          selectedFindingIdsJson = JSON.stringify(inherited.selectedFindingIds)
-        }
-      }
-      if (duplicate) {
-        if (
-          duplicate.basisJson !== basisJson ||
-          (duplicate.selectedFindingIdsJson ?? null) !== selectedFindingIdsJson
-        )
-          throw new RunOperationConflictError('The authorized action changed before dispatch.')
-        repo.discardUnansweredRelaySchedulingDecision(task.sessionId, false)
-        return { receipt: duplicate, task, next, handoff, selectedFindingIds }
-      }
-      if (
-        repo.database
-          .select({ id: collaborationActionReceipts.id })
-          .from(collaborationActionReceipts)
-          .where(
-            and(
-              eq(collaborationActionReceipts.handoffId, handoff.id),
-              eq(collaborationActionReceipts.active, true),
-            ),
-          )
-          .get()
-      )
-        throw new RunOperationConflictError(
-          'Another action already owns this handoff. Read its original receipt.',
-        )
-      const continuingWrite =
-        !task.openMode &&
-        Boolean(task.pendingWork) &&
-        (next.stage === 'implement' || next.stage === 'repair') &&
-        input.action !== 'execute' &&
-        input.action !== 'fix'
-      const root = continuingWrite ? originalWriteAuthority(repo, task, true) : undefined
-      // Supersede any optional unanswered Relay suggestion atomically only after full admission validation succeeds.
-      repo.discardUnansweredRelaySchedulingDecision(task.sessionId, false)
-      const id = randomUUID(),
-        now = new Date().toISOString()
-      const receipt = repo.database
-        .insert(collaborationActionReceipts)
-        .values({
-          id,
-          sessionId: task.sessionId,
-          taskId: task.id,
-          clientNonce: input.clientMessageId,
-          requestDigest: scheduling.fingerprint(input),
-          action: input.action,
-          actor: next.actor,
-          handoffId: handoff.id,
-          rootReceiptId: root?.id ?? id,
-          basisJson,
-          selectedFindingIdsJson,
-          state: 'available',
-          createdAt: now,
-          updatedAt: now,
-        })
-        .returning()
-        .get()
-      appendAgentEvent(repo.database, {
-        sessionId: task.sessionId,
-        runId: task.runId,
-        eventType: 'collaboration.action_authorized',
-        payload: JSON.stringify({
-          receiptId: id,
-          action: input.action,
-          actor: next.actor,
-          handoffId: handoff.id,
-          rootReceiptId: receipt.rootReceiptId,
-          ...(selectedFindingIdsJson
-            ? { selectedFindingIds: JSON.parse(selectedFindingIdsJson) }
-            : {}),
-        }),
-        createdAt: now,
-      })
-      return { receipt, task, next, handoff, selectedFindingIds }
-    })
-  } catch (error) {
-    if (supersedeOptionalSuggestionOnLimit) {
-      repo.discardUnansweredRelaySchedulingDecision(input.sessionId, false)
     }
-    throw error
-  }
+    if (!task || task.id !== input.taskId || (!duplicate && task.revision !== input.revision))
+      throw new RunOperationConflictError('This collaboration action is no longer current.')
+    if (
+      receivedCollaborationInput(repo, input.sessionId) ||
+      repo.nativeRecoveryBlocksInput(input.sessionId)
+    )
+      throw new RunOperationConflictError(
+        'Resolve the current input or native recovery before starting this action.',
+      )
+    if (
+      input.action === 'fix' &&
+      (input.freezeDrafts === true || (input.commentIds?.length ?? 0) > 0)
+    ) {
+      const sessionRow = repo.database
+        .select({ commentsRevision: sessions.commentsRevision })
+        .from(sessions)
+        .where(eq(sessions.id, input.sessionId))
+        .get()
+      if (!sessionRow || sessionRow.commentsRevision !== input.expectedCommentsRevision) {
+        throw new RunOperationConflictError('Comment drafts changed. Refresh and try again.')
+      }
+    }
+    const next = advanceCollaboration(
+      task,
+      input.action,
+      limits,
+      resolveRebindReviewerOption(repo, input.sessionId, input.action),
+    )
+    if (!isCollaborationOpenMode(next) && next.stage === 'plan_review') {
+      const reviewerRoleId = next.reviewerRoleId ?? BUILTIN_ADVISOR_ROLE_ID
+      const reviewerRow = repo.database
+        .select({
+          capability: sessionRoles.capability,
+          agentId: sessionRoles.agentId,
+        })
+        .from(sessionRoles)
+        .where(
+          and(
+            eq(sessionRoles.sessionId, input.sessionId),
+            eq(sessionRoles.id, reviewerRoleId),
+            isNull(sessionRoles.retiredAt),
+          ),
+        )
+        .get()
+      if (!reviewerRow || reviewerRow.capability !== 'read_only') {
+        throw new RunOperationConflictError(
+          'The assigned plan reviewer is no longer an active read-only role. Rebind to Chief Advisor (@advisor) before reviewing.',
+        )
+      }
+      if (!next.rolePolicy && reviewerRow.agentId !== next.reviewer) {
+        next.reviewer = reviewerRow.agentId
+        next.actor = reviewerRow.agentId
+      }
+    }
+    const handoffId = actionHandoffId(repo, task, next.stage, next.actor)
+    const basisJson = authorityJson(repo, actionReceiptBasis(repo, task, next, handoffId))
+    let selectedFindingIdsJson: string | null = null
+    let selectedFindingIds: string[] | undefined
+    if (input.action === 'fix' && input.selectedFindingIds !== undefined) {
+      const latestReview = activeUnresolvedReview(task)
+      if (!latestReview) {
+        throw new RunOperationConflictError('There is no current review for selective repair.')
+      }
+      const resolved = resolveTargetedReviewFindings(
+        repo,
+        latestReview.runId,
+        input.selectedFindingIds,
+      )
+      if (!resolved.allSelected) {
+        selectedFindingIds = resolved.selectedFindingIds
+        selectedFindingIdsJson = JSON.stringify(resolved.selectedFindingIds)
+      }
+    } else if (input.action === 'retry') {
+      const inherited = inheritedTargetedRepairForRetry(repo, task)
+      if (inherited) {
+        selectedFindingIds = inherited.selectedFindingIds
+        selectedFindingIdsJson = JSON.stringify(inherited.selectedFindingIds)
+      }
+    }
+    let retryRoleOrigin:
+      | { readonly roleId: string; readonly turnWriteAccess?: 'read_only' | 'write' | undefined }
+      | undefined
+    if (input.action === 'retry') {
+      const retrySourceRunId =
+        !task.openMode &&
+        task.pendingWork &&
+        (next.stage === 'implement' || next.stage === 'repair') &&
+        task.pendingWork.stage === next.stage
+          ? task.pendingWork.runId
+          : resolveCheckpointBusinessRunId(repo, task, true)
+      const retrySourceRun = retrySourceRunId ? repo.findRun(retrySourceRunId) : undefined
+      if (retrySourceRun && retrySourceRun.agentId === next.actor && retrySourceRun.roleId) {
+        retryRoleOrigin = {
+          roleId: retrySourceRun.roleId,
+          ...(retrySourceRun.turnWriteAccess
+            ? { turnWriteAccess: retrySourceRun.turnWriteAccess }
+            : {}),
+        }
+      } else if (!retrySourceRunId && task.runId) {
+        // Failed Ask-only on top of an already-settled write checkpoint must never re-authorize write.
+        const failedAskRun = repo.findRun(task.runId)
+        if (failedAskRun?.roleId && failedAskRun.agentId === next.actor) {
+          retryRoleOrigin = {
+            roleId: failedAskRun.roleId,
+            turnWriteAccess: 'read_only',
+          }
+        }
+      }
+    }
+    if (duplicate) {
+      if (
+        duplicate.basisJson !== basisJson ||
+        (duplicate.selectedFindingIdsJson ?? null) !== selectedFindingIdsJson
+      )
+        throw new RunOperationConflictError('The authorized action changed before dispatch.')
+      return { receipt: duplicate, task, next, selectedFindingIds, retryRoleOrigin }
+    }
+    if (
+      repo.database
+        .select({ id: collaborationActionReceipts.id })
+        .from(collaborationActionReceipts)
+        .where(
+          and(
+            eq(collaborationActionReceipts.handoffId, handoffId),
+            eq(collaborationActionReceipts.active, true),
+          ),
+        )
+        .get()
+    )
+      throw new RunOperationConflictError(
+        'Another action already owns this handoff. Read its original receipt.',
+      )
+    const continuingWrite =
+      !task.openMode &&
+      Boolean(task.pendingWork) &&
+      (next.stage === 'implement' || next.stage === 'repair') &&
+      input.action !== 'execute' &&
+      input.action !== 'fix'
+    const root = continuingWrite ? originalWriteAuthority(repo, task, true) : undefined
+    const id = randomUUID()
+    const now = new Date().toISOString()
+    const receipt = repo.database
+      .insert(collaborationActionReceipts)
+      .values({
+        id,
+        sessionId: task.sessionId,
+        taskId: task.id,
+        clientNonce: input.clientMessageId,
+        requestDigest: canonicalFingerprint(input),
+        action: input.action,
+        actor: next.actor,
+        handoffId,
+        rootReceiptId: root?.id ?? id,
+        basisJson,
+        selectedFindingIdsJson,
+        state: 'available',
+        createdAt: now,
+        updatedAt: now,
+      })
+      .returning()
+      .get()
+    appendAgentEvent(repo.database, {
+      sessionId: task.sessionId,
+      runId: task.runId,
+      eventType: 'collaboration.action_authorized',
+      payload: JSON.stringify({
+        receiptId: id,
+        action: input.action,
+        actor: next.actor,
+        handoffId,
+        rootReceiptId: receipt.rootReceiptId,
+        ...(selectedFindingIdsJson
+          ? { selectedFindingIds: JSON.parse(selectedFindingIdsJson) }
+          : {}),
+      }),
+      createdAt: now,
+    })
+    return { receipt, task, next, selectedFindingIds, retryRoleOrigin }
+  })
 }
 
 export function cancelPreparedCollaborationAction(
@@ -1152,15 +1236,11 @@ export function cancelPreparedCollaborationAction(
 export function admitCollaborationAction(
   repo: ConversationRepositoryHost,
   input: BeginRunInput,
-  handoff: SchedulingHandoff | undefined,
   runId: string,
   current: CollaborationTask | undefined,
-  candidateId?: WorkflowRelayCandidateId,
-  approvedRelayScope?: RelayWorkflowSnapshot,
 ):
   | {
       userAuthority: NonNullable<CollaborationTurnAuthorization['userAuthority']>
-      relayWorkRef?: CollaborationDocument
       repairReviewRunId?: string
       selectedFindingIds?: string[]
       targetedRepairRef?: CollaborationDocument
@@ -1168,51 +1248,6 @@ export function admitCollaborationAction(
   | undefined {
   const next = input.collaboration
   if (!next) return undefined
-  if (
-    input.expectedCollaborationRevision === undefined &&
-    next.kind === 'build' &&
-    next.stage === 'implement' &&
-    next.taskMessageId === input.clientMessageId
-  ) {
-    const id = randomUUID(),
-      now = new Date().toISOString()
-    repo.database
-      .insert(collaborationActionReceipts)
-      .values({
-        id,
-        sessionId: next.sessionId,
-        taskId: next.id,
-        clientNonce: input.clientMessageId,
-        requestDigest: scheduling.fingerprint({
-          action: 'build',
-          taskId: next.id,
-          clientNonce: input.clientMessageId,
-          contentSha256: createHash('sha256').update(input.content).digest('hex'),
-        }),
-        action: 'build',
-        actor: collaborationActor(next, 'implement'),
-        handoffId: scheduling.fingerprint({
-          taskId: next.id,
-          initialBuild: input.clientMessageId,
-        }),
-        rootReceiptId: id,
-        basisJson: authorityJson(repo, {
-          taskId: next.id,
-          inputSequence: next.inputSequence,
-          stage: next.stage,
-          actor: next.actor,
-          ...(next.stageRoles ? { stageRoles: next.stageRoles } : {}),
-          planReference: null,
-          reviewScopeRef: null,
-        }),
-        state: 'bound',
-        boundRunId: runId,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .run()
-    return { userAuthority: { receiptId: id, rootReceiptId: id, purpose: 'action' } }
-  }
   let receipt = input.collaborationActionReceiptId
     ? repo.database
         .select()
@@ -1220,11 +1255,12 @@ export function admitCollaborationAction(
         .where(eq(collaborationActionReceipts.id, input.collaborationActionReceiptId))
         .get()
     : undefined
+  const handoffId = current ? actionHandoffId(repo, current, next.stage, next.actor) : undefined
   if (
     !receipt &&
     !input.collaborationActionReceiptId &&
     current &&
-    handoff &&
+    handoffId &&
     current.pendingWork?.stage === next.stage &&
     (next.stage === 'implement' || next.stage === 'repair') &&
     current.automation === 'active'
@@ -1232,9 +1268,9 @@ export function admitCollaborationAction(
     // Automatic return from a required Plan review uses the existing write authority.
     // This is an idempotent derivation, not a new user action or an extra Repair.
     const root = originalWriteAuthority(repo, current, true)
-    const id = randomUUID(),
-      now = new Date().toISOString()
-    const basisJson = authorityJson(repo, actionReceiptBasis(repo, current, next, handoff))
+    const id = randomUUID()
+    const now = new Date().toISOString()
+    const basisJson = authorityJson(repo, actionReceiptBasis(repo, current, next, handoffId))
     receipt = repo.database
       .insert(collaborationActionReceipts)
       .values({
@@ -1242,7 +1278,7 @@ export function admitCollaborationAction(
         sessionId: current.sessionId,
         taskId: current.id,
         clientNonce: input.clientMessageId,
-        requestDigest: scheduling.fingerprint({
+        requestDigest: canonicalFingerprint({
           version: 'unfinished-write-continuation-v1',
           rootReceiptId: root.id,
           clientOperationId: input.clientMessageId,
@@ -1250,7 +1286,7 @@ export function admitCollaborationAction(
         }),
         action: 'continue',
         actor: next.actor,
-        handoffId: handoff.id,
+        handoffId,
         rootReceiptId: root.id,
         basisJson,
         state: 'available',
@@ -1279,7 +1315,7 @@ export function admitCollaborationAction(
   }
   if (
     !current ||
-    !handoff ||
+    !handoffId ||
     receipt.state !== 'available' ||
     !receipt.active ||
     receipt.boundRunId ||
@@ -1287,8 +1323,8 @@ export function admitCollaborationAction(
     receipt.taskId !== next.id ||
     receipt.clientNonce !== input.clientMessageId ||
     receipt.actor !== next.actor ||
-    receipt.handoffId !== handoff.id ||
-    receipt.basisJson !== authorityJson(repo, actionReceiptBasis(repo, current, next, handoff))
+    receipt.handoffId !== handoffId ||
+    receipt.basisJson !== authorityJson(repo, actionReceiptBasis(repo, current, next, handoffId))
   )
     throw new RunOperationConflictError('The concrete user authorization is no longer current.')
   if (
@@ -1309,10 +1345,11 @@ export function admitCollaborationAction(
     Boolean(current.pendingWork) &&
     (next.stage === 'implement' || next.stage === 'repair') &&
     !['execute', 'fix'].includes(receipt.action)
-  const relayAction =
-    receipt.action === 'extend_plan_review' ? ('extend_plan_review' as const) : undefined
-  const limits = repo.database
-    .select()
+  const settingsRow = repo.database
+    .select({
+      revision: sessionSettingsRevisions.revision,
+      leadAgentId: sessionSettingsRevisions.leadAgentId,
+    })
     .from(sessionSettingsRevisions)
     .where(
       and(
@@ -1321,95 +1358,22 @@ export function admitCollaborationAction(
       ),
     )
     .get()
-  if (!limits)
+  if (!settingsRow)
     throw new RunOperationConflictError('The original collaboration limits are unavailable.')
-  const expected =
-    receipt.action === 'extend_plan_review'
-      ? repo.relayWorkflowActionNext(current, 'extend_plan_review')
-      : advanceCollaboration(current, collaborationActionSchema.parse(receipt.action), limits)
+  if (input.roleId === LEAD_ROLE_ID && settingsRow.leadAgentId !== input.agentId)
+    throw new RunOperationConflictError(
+      'The Lead role does not match the target Agent in this settings revision.',
+    )
+  const expected = advanceCollaboration(
+    current,
+    collaborationActionSchema.parse(receipt.action),
+    DEFAULT_COLLABORATION_LIMITS,
+    resolveRebindReviewerOption(repo, input.sessionId, receipt.action),
+  )
   if (!isDeepStrictEqual(next, expected))
     throw new RunOperationConflictError(
       'The authorized action, scope or original business counters changed before admission.',
     )
-  let budgetReservationId: string | undefined
-  let relayWorkRef: CollaborationDocument | undefined
-  if (relayAction) {
-    const decided = receipt.decisionId
-      ? repo.database
-          .select()
-          .from(relayDecisions)
-          .where(eq(relayDecisions.id, receipt.decisionId))
-          .get()
-      : undefined
-    const accepted =
-      decided?.formatVersion === 2 && decided.state === 'available' && decided.active
-        ? relaySchedulingDecisionProofSchema.safeParse(JSON.parse(decided.proofJson))
-        : undefined
-    const confirmed =
-      accepted?.success &&
-      accepted.data.card.request.category === 'new_authorization' &&
-      accepted.data.card.request.operation.kind === 'extend_plan_review' &&
-      accepted.data.card.request.operation.taskId === current.id &&
-      accepted.data.card.request.operation.afterRunId === current.runId &&
-      accepted.data.card.request.operation.actor === next.actor &&
-      next.stage === 'plan_review' &&
-      accepted.data.card.request.operation.expectedDiscussionRounds === current.discussionRounds &&
-      accepted.data.card.request.operation.maximum === limits.maxDiscussionRounds &&
-      accepted.data.card.request.operation.inputSequence === current.inputSequence &&
-      isDeepStrictEqual(
-        accepted.data.card.request.operation.planReference,
-        current.planReference,
-      ) &&
-      accepted.data.operationFingerprint ===
-        scheduling.fingerprint(accepted.data.card.request.operation) &&
-      accepted.data.configurationGeneration === repo.schedulingConfigurationGeneration() &&
-      accepted.data.executionFingerprint ===
-        repo.relayWorkflowActionExecutionFingerprint(current, handoff, relayAction) &&
-      accepted.data.handoff.id === handoff.id &&
-      accepted.data.sourceFingerprint === approvedRelayScope?.sourceFingerprint &&
-      decided?.answerNonce === receipt.clientNonce &&
-      decided.answerJson === authorityJson(repo, { kind: 'confirm' })
-    if (!confirmed || !repo.planReviewExtensionAvailable(current))
-      throw new RunOperationConflictError(
-        'The plan-review extension was not selected by a current decision or is unavailable.',
-      )
-    if (confirmed && accepted?.success) {
-      const card = accepted.data.card
-      const scope = approvedRelayScope
-      if (!scope)
-        throw new RunOperationConflictError('The approved scheduling sources are unavailable.')
-      const sources = card.sources.map((reference) => {
-        const source = scope.sources.find((entry) => entry.id === reference.id)
-        if (!source)
-          throw new RunOperationConflictError('An approved scheduling citation is unavailable.')
-        return { label: reference.label, document: source.document }
-      })
-      relayWorkRef = saveCollaborationDocument(
-        repo,
-        runId,
-        authorityJson(repo, {
-          version: 'relay-approved-work-v1',
-          decisionId: card.decisionId,
-          title: card.title,
-          responsibility: card.reason,
-          consequence: card.consequence,
-          operation:
-            card.request.category === 'new_authorization' ? card.request.operation : undefined,
-          sources,
-        }),
-      )
-    }
-    const reserved = scheduling.reserveBudget(repo.database, {
-      handoff,
-      budget: 'extra_plan_turn',
-      authorizationId: receipt.id,
-    })
-    if (reserved.status !== 'reserved')
-      throw new RunOperationConflictError(
-        'This plan-review extension allowance was already reserved.',
-      )
-    budgetReservationId = reserved.reservation.id
-  }
   if (continuation && originalWriteAuthority(repo, current).id !== receipt.rootReceiptId)
     throw new RunOperationConflictError('The continued write has a different authorization root.')
   const storedIds = assertPreparedActionReceiptMatchesJournal(
@@ -1484,25 +1448,16 @@ export function admitCollaborationAction(
     .set({
       state: 'bound',
       boundRunId: runId,
-      budgetReservationId,
       updatedAt: new Date().toISOString(),
     })
     .where(eq(collaborationActionReceipts.id, receipt.id))
     .run()
-  if (receipt.decisionId)
-    repo.database
-      .update(relayDecisions)
-      .set({ state: 'bound', active: false, updatedAt: new Date().toISOString() })
-      .where(eq(relayDecisions.id, receipt.decisionId))
-      .run()
-  if (receipt.decisionId) scheduling.recordRelayDecisionActivity(repo.database, receipt.decisionId)
   return {
     userAuthority: {
       receiptId: receipt.id,
       rootReceiptId: receipt.rootReceiptId,
       purpose: continuation ? 'write_continuation' : 'action',
     },
-    ...(relayWorkRef ? { relayWorkRef } : {}),
     ...(repairReviewRunId ? { repairReviewRunId } : {}),
     ...(selectedFindingIds && targetedRepairRef ? { selectedFindingIds, targetedRepairRef } : {}),
   }
@@ -1515,16 +1470,7 @@ export function settleCollaborationAction(repo: ConversationRepositoryHost, run:
     .where(eq(collaborationActionReceipts.boundRunId, run.id))
     .get()
   if (!receipt || ['settled', 'not_sent'].includes(receipt.state)) return
-  const reservation = receipt.budgetReservationId
-    ? repo.database
-        .select()
-        .from(schedulingBudgetReservations)
-        .where(eq(schedulingBudgetReservations.id, receipt.budgetReservationId))
-        .get()
-    : undefined
-  const notSent =
-    workflowInputWasNotSent(repo, run) &&
-    (!reservation || reservation.state === 'reserved' || reservation.state === 'not_sent')
+  const notSent = workflowInputWasNotSent(repo, run)
   const state = notSent
     ? 'not_sent'
     : run.dispatchPhase === 'ended' && run.nativeEffectsState === 'settled'
@@ -1542,14 +1488,6 @@ export function settleCollaborationAction(repo: ConversationRepositoryHost, run:
     })
     .where(eq(collaborationActionReceipts.id, receipt.id))
     .run()
-  if (reservation && state !== 'unknown')
-    scheduling.settleBudget(
-      repo.database,
-      reservation.id,
-      state === 'not_sent' ? 'not_sent' : 'settled',
-    )
-  if (notSent && receipt.decisionId)
-    scheduling.recordPactRepairBusinessActivity(repo.database, run.id)
 }
 
 export function reconcileCollaborationActionReceipts(repo: ConversationRepositoryHost): void {

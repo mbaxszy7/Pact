@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNotNull, isNull, max, ne, or } from 'drizzle-orm'
+import { and, desc, eq, isNotNull, isNull, max, ne } from 'drizzle-orm'
 import { isDeepStrictEqual } from 'node:util'
 
 import {
@@ -6,7 +6,6 @@ import {
   bindCollaborationQuestions,
   buildInitialSettledReviewFindings,
   collaborationActor,
-  collaborationInputGate,
   collaborationInputProcessing,
   collaborationOpenPlanPublishAllowed,
   collaborationPlanAccepted,
@@ -21,7 +20,6 @@ import {
 import type { ConversationRepositoryHost } from './context.js'
 
 import { appendAgentEvent } from '../agent-event-journal.js'
-import * as scheduling from '../conversation-scheduling.js'
 import {
   agentEventJournal,
   agentRuns,
@@ -30,15 +28,11 @@ import {
   collaborationTasks,
   conversationInputBatches,
   conversationInputBatchMembers,
-  relayDecisions,
-  runReexecutionOperations,
-  sessions,
-  sessionSettingsRevisions,
+  roleDelegations,
   workflowReviewFindings,
   workflowTurns,
 } from '../schema/index.js'
 import { syncReviewFindingsSearchDocTx } from '../search-index-mutations.js'
-import { assertSessionAvailable } from '../workspace-archive-repository.js'
 import {
   resolveCheckpointBusinessRunId,
   settleCollaborationAction,
@@ -47,12 +41,40 @@ import {
   receivedCollaborationInput,
   decodedCollaboration,
   collaboration,
-  collaborationDocumentRow,
   storedCollaboration,
   workflowInputWasNotSent,
 } from './collaboration-document-queries.js'
 import { storedReceivedMetadata } from './helpers.js'
-import { activeRunStatuses, RunOperationConflictError } from './types.js'
+import { RunOperationConflictError } from './types.js'
+
+function rootDelegationCodeChangeRunId(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  rootUserMessageId: string,
+): string | undefined {
+  const rows = repo.database
+    .select({ specialistRunId: roleDelegations.specialistRunId })
+    .from(roleDelegations)
+    .where(
+      and(
+        eq(roleDelegations.sessionId, sessionId),
+        eq(roleDelegations.rootUserMessageId, rootUserMessageId),
+        eq(roleDelegations.status, 'completed'),
+        isNotNull(roleDelegations.specialistRunId),
+      ),
+    )
+    .orderBy(desc(roleDelegations.turnSequenceOrdinal), desc(roleDelegations.updatedAt))
+    .all()
+  for (const row of rows) {
+    if (
+      row.specialistRunId !== null &&
+      repo.runHasRecordedCodeChanges(sessionId, row.specialistRunId)
+    ) {
+      return row.specialistRunId
+    }
+  }
+  return undefined
+}
 
 export function withdrawInputBatch(repo: ConversationRepositoryHost, batchId: string): void {
   const batch = repo.database
@@ -237,120 +259,6 @@ export function saveCollaboration(repo: ConversationRepositoryHost, task: Collab
 
 /** Explicit maintenance operation for an accepted plan with no code authority to transfer. */
 
-/** Explicit maintenance operation for an accepted plan with no code authority to transfer. */
-export function adoptSplitStageRoles(
-  repo: ConversationRepositoryHost,
-  input: {
-    sessionId: string
-    taskId: string
-    revision: number
-    settingsRevision: number
-    operationId: string
-  },
-): ConversationPatch {
-  return repo.database.transaction(() => {
-    assertSessionAvailable(repo.database, input.sessionId)
-    const task = collaboration(repo, input.sessionId)
-    if (!task || task.id !== input.taskId)
-      throw new RunOperationConflictError('The requested collaboration task is no longer current.')
-    if (task.rolePolicy === 'split-stages-v1') return repo.metadataPatch(input.sessionId)
-    const session = repo.database
-      .select()
-      .from(sessions)
-      .where(eq(sessions.id, input.sessionId))
-      .get()
-    const settings = repo.database
-      .select()
-      .from(sessionSettingsRevisions)
-      .where(
-        and(
-          eq(sessionSettingsRevisions.sessionId, input.sessionId),
-          eq(sessionSettingsRevisions.revision, input.settingsRevision),
-        ),
-      )
-      .get()
-    const run = repo.findRun(task.runId)
-    const live = repo.database
-      .select({ id: agentRuns.id })
-      .from(agentRuns)
-      .where(
-        and(
-          eq(agentRuns.sessionId, input.sessionId),
-          inArray(agentRuns.status, [...activeRunStatuses]),
-        ),
-      )
-      .limit(1)
-      .get()
-    const unsafeTaskRun = repo.database
-      .select({ id: agentRuns.id })
-      .from(agentRuns)
-      .where(
-        and(
-          eq(agentRuns.collaborationTaskId, task.id),
-          or(
-            inArray(agentRuns.collaborationStage, ['implement', 'repair']),
-            isNull(agentRuns.nativeEffectsState),
-            ne(agentRuns.nativeEffectsState, 'settled'),
-          ),
-        ),
-      )
-      .limit(1)
-      .get()
-    const authority = repo.database
-      .select({ id: collaborationActionReceipts.id })
-      .from(collaborationActionReceipts)
-      .where(eq(collaborationActionReceipts.taskId, task.id))
-      .limit(1)
-      .get()
-    if (
-      !/^[a-f0-9-]{36}$/u.test(input.operationId) ||
-      !session ||
-      session.settingsRevision !== input.settingsRevision ||
-      !settings ||
-      task.revision !== input.revision ||
-      task.kind !== 'plan' ||
-      task.status !== 'ready' ||
-      task.owner !== settings.primaryAgentId ||
-      task.reviewer !== settings.secondaryAgentId ||
-      !collaborationPlanAccepted(task) ||
-      task.codeRunId ||
-      task.pendingWork ||
-      collaborationInputGate(task) ||
-      receivedCollaborationInput(repo, input.sessionId) ||
-      repo.nativeRecoveryBlocksInput(input.sessionId) ||
-      repo.activeRelayDecisionRow(input.sessionId) ||
-      live ||
-      unsafeTaskRun ||
-      authority ||
-      !run ||
-      run.nativeOutcome !== 'completed' ||
-      run.dispatchPhase !== 'ended' ||
-      !repo.hasCompleteResponse(run.id)
-    )
-      throw new RunOperationConflictError(
-        'Only a settled accepted plan without existing code authority can adopt split stage roles.',
-      )
-    collaborationDocumentRow(repo, input.sessionId, task.planReference!.document)
-    const next = { ...task, rolePolicy: 'split-stages-v1' as const, revision: task.revision + 1 }
-    if (next.actor !== collaborationActor(next, next.stage))
-      throw new RunOperationConflictError(
-        'The completed stage does not match the requested responsibilities.',
-      )
-    saveCollaboration(repo, next)
-    repo.nativeFact(task.runId, 'workflow.role_policy_adopted', {
-      operationId: input.operationId,
-      taskId: task.id,
-      previousRevision: task.revision,
-      revision: next.revision,
-      settingsRevision: input.settingsRevision,
-      rolePolicy: next.rolePolicy,
-      owner: next.owner,
-      reviewer: next.reviewer,
-    })
-    return repo.metadataPatch(input.sessionId)
-  })
-}
-
 export function planRevisionBasisMatches(
   repo: ConversationRepositoryHost,
   current: CollaborationTask,
@@ -386,8 +294,6 @@ export function setCollaborationState(
       current.revision + 1 !== task.revision ||
       current.owner !== task.owner ||
       current.reviewer !== task.reviewer ||
-      current.rolePolicy !== task.rolePolicy ||
-      !isDeepStrictEqual(current.stageRoles, task.stageRoles) ||
       !isDeepStrictEqual(current.planAcceptanceCoverage, task.planAcceptanceCoverage) ||
       !isDeepStrictEqual(current.reviewControlCoverage, task.reviewControlCoverage) ||
       !planRevisionBasisMatches(repo, current, task) ||
@@ -410,7 +316,6 @@ export function pauseCollaboration(
   reason: NonNullable<CollaborationTask['pauseReason']>,
 ): ConversationPatch {
   return repo.database.transaction(() => {
-    if (reason !== 'failure') repo.cancelSchedulingRecoveryFaults(sessionId)
     const task = collaboration(repo, sessionId)
     if (task && task.status !== 'complete') {
       task.automation = 'paused'
@@ -498,33 +403,6 @@ export function replaceCollaborationTask(
       ),
     )
     .run()
-  const gate = repo.activeRelayDecisionRow(task.sessionId)
-  if (gate && gate.taskId === task.id) {
-    repo.database
-      .update(relayDecisions)
-      .set({ state: 'invalid', active: false, revision: gate.revision + 1, updatedAt: now })
-      .where(eq(relayDecisions.id, gate.id))
-      .run()
-    scheduling.recordRelayDecisionActivity(repo.database, gate.id)
-    repo.database
-      .update(collaborationActionReceipts)
-      .set({ state: 'cancelled', active: false, updatedAt: now })
-      .where(
-        and(
-          eq(collaborationActionReceipts.decisionId, gate.id),
-          eq(collaborationActionReceipts.state, 'available'),
-          isNull(collaborationActionReceipts.boundRunId),
-        ),
-      )
-      .run()
-    appendAgentEvent(repo.database, {
-      sessionId: task.sessionId,
-      runId: task.runId,
-      eventType: 'scheduling.user_decision_invalidated',
-      payload: JSON.stringify({ decisionId: gate.id, reason: 'task_replaced' }),
-      createdAt: now,
-    })
-  }
   const unreviewedChanges = collaborationUnreviewedWrite(repo, task)
   appendAgentEvent(repo.database, {
     sessionId: task.sessionId,
@@ -631,17 +509,7 @@ export function isBoundNonGitCodeFixRun(
       .limit(1)
       .get()
     if (!receipt) {
-      const replacement = repo.database
-        .select({ originalRunId: runReexecutionOperations.originalRunId })
-        .from(runReexecutionOperations)
-        .where(eq(runReexecutionOperations.replacementRunId, currentRunId))
-        .limit(1)
-        .get()
-      if (replacement) {
-        currentRunId = replacement.originalRunId
-        continue
-      }
-      // A Retry after Ask-only points handoff.freshnessGuard.runId to the settled Ask Run;
+      // A Retry after Ask-only points to the settled Ask Run;
       // follow the verified Ask checkpoint back to the underlying failed business Run.
       const askTurn = repo.database
         .select({
@@ -693,17 +561,21 @@ export function isBoundNonGitCodeFixRun(
     let previousRunId: string | undefined
     try {
       const basis: unknown = JSON.parse(receipt.basisJson)
-      if (basis && typeof basis === 'object' && 'handoff' in basis) {
-        const { handoff } = basis
-        if (handoff && typeof handoff === 'object' && 'freshnessGuard' in handoff) {
-          const { freshnessGuard } = handoff
-          if (
-            freshnessGuard &&
-            typeof freshnessGuard === 'object' &&
-            'runId' in freshnessGuard &&
-            typeof freshnessGuard.runId === 'string'
-          ) {
-            previousRunId = freshnessGuard.runId
+      if (basis && typeof basis === 'object') {
+        if ('sourceRunId' in basis && typeof basis.sourceRunId === 'string') {
+          previousRunId = basis.sourceRunId
+        } else if ('handoff' in basis) {
+          const { handoff } = basis
+          if (handoff && typeof handoff === 'object' && 'freshnessGuard' in handoff) {
+            const { freshnessGuard } = handoff
+            if (
+              freshnessGuard &&
+              typeof freshnessGuard === 'object' &&
+              'runId' in freshnessGuard &&
+              typeof freshnessGuard.runId === 'string'
+            ) {
+              previousRunId = freshnessGuard.runId
+            }
           }
         }
       }
@@ -842,10 +714,26 @@ export function finishCollaboration(
       turn.planBodyId && turn.planNativeId
         ? repo.documentReference(run.sessionId, turn.planBodyId)
         : undefined
+    const queuedDelegation =
+      auth.stage === 'plan' ||
+      auth.stage === 'implement' ||
+      (frozen.openMode && auth.stage === 'collaborate')
+        ? repo.database
+            .select({ id: roleDelegations.id })
+            .from(roleDelegations)
+            .where(
+              and(
+                eq(roleDelegations.parentRunId, runId),
+                eq(roleDelegations.status, 'queued_on_turn'),
+              ),
+            )
+            .limit(1)
+            .get()
+        : undefined
     const planner = collaborationPlanMode(frozen, auth)
     const canPublishPlan = planner || collaborationOpenPlanPublishAllowed(frozen, auth)
     if (
-      (!report && !plan) ||
+      (!report && !plan && !queuedDelegation) ||
       ((auth.stage === 'plan_review' || auth.stage === 'code_review') && !report)
     ) {
       Object.assign(task, settleCollaborationStage(task, { kind: 'unavailable', reason: 'source' }))
@@ -882,16 +770,41 @@ export function finishCollaboration(
     } else if (auth.stage === 'plan') {
       const unanswered =
         !planSettled && !supersededInput && repo.workflowPlanHasUnansweredInput(runId)
+      const planCaptureFailed = !planSettled && repo.workflowPlanCaptureFailed(runId)
+      const hasWorkflowDecision =
+        planSettled || unanswered || planCaptureFailed || Boolean(repo.workflowInputResult(runId))
+      if ((hasWorkflowDecision || supersededInput) && queuedDelegation) {
+        // Same-turn Plan/workflow-decision-wins, capture failure, or superseded input (Invariant I6):
+        // supersede undelivered delegation with zero quota burned.
+        const now = new Date().toISOString()
+        repo.database
+          .update(roleDelegations)
+          .set({
+            status: 'cancelled',
+            declineReason: supersededInput
+              ? 'superseded_by_user_input'
+              : planCaptureFailed
+                ? 'superseded_by_plan_capture_failure'
+                : 'superseded_by_plan_submission',
+            resumeClaimedAt: now,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(roleDelegations.id, queuedDelegation.id),
+              eq(roleDelegations.status, 'queued_on_turn'),
+            ),
+          )
+          .run()
+      }
+      const awaitingDelegationId =
+        !hasWorkflowDecision && !supersededInput ? queuedDelegation?.id : undefined
       const observed =
         !planSettled &&
         !supersededInput &&
         !unanswered &&
-        Boolean(
-          plan ||
-          retained ||
-          repo.workflowPlanCaptureFailed(runId) ||
-          repo.workflowInputResult(runId),
-        )
+        !awaitingDelegationId &&
+        Boolean(plan || retained || planCaptureFailed || repo.workflowInputResult(runId))
       Object.assign(
         task,
         settleCollaborationStage(task, {
@@ -900,6 +813,7 @@ export function finishCollaboration(
           settled: planSettled,
           supersededInput,
           observed,
+          ...(awaitingDelegationId ? { awaitingDelegationId } : {}),
           ...(unanswered
             ? {
                 decision: {
@@ -908,6 +822,7 @@ export function finishCollaboration(
                   ...(messageId ? { messageId } : {}),
                   questions: bindCollaborationQuestions(repo.workflowInputResult(runId)?.questions),
                   actor: auth.actor,
+                  ...(run.roleId ? { roleId: run.roleId } : {}),
                 },
               }
             : {}),
@@ -971,13 +886,49 @@ export function finishCollaboration(
       const isBoundCodeFix =
         isNonGitRecordingUnavailableReason(run.workspaceRecordingUnavailableReason) &&
         isBoundNonGitCodeFixRun(repo, runId, task.review)
+      const leadHasCodeChanges = repo.runHasRecordedCodeChanges(run.sessionId, runId)
+      const delegatedCodeRunId = rootDelegationCodeChangeRunId(
+        repo,
+        run.sessionId,
+        run.userMessageId,
+      )
       const hasCodeChanges =
-        repo.runHasRecordedCodeChanges(run.sessionId, runId) ||
+        leadHasCodeChanges ||
+        Boolean(delegatedCodeRunId) ||
         isLegacy0107CodeChangeRun(run.workspaceRecordingUnavailableReason) ||
         isBoundCodeFix
       const hasPublishedPlan = Boolean(planSettled && turn.planBodyId)
       const planCaptureFailed = !hasPublishedPlan && repo.workflowPlanCaptureFailed(runId)
       const unanswered = !supersededInput && repo.workflowPlanHasUnansweredInput(runId)
+      const openCollaborateAwaitingDelegation =
+        queuedDelegation &&
+        !hasPublishedPlan &&
+        !planCaptureFailed &&
+        !unanswered &&
+        !supersededInput
+          ? queuedDelegation.id
+          : undefined
+      if (queuedDelegation && !openCollaborateAwaitingDelegation) {
+        const now = new Date().toISOString()
+        repo.database
+          .update(roleDelegations)
+          .set({
+            status: 'cancelled',
+            declineReason: supersededInput
+              ? 'superseded_by_user_input'
+              : 'superseded_by_plan_submission',
+            resumeClaimedAt: now,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(roleDelegations.id, queuedDelegation.id),
+              eq(roleDelegations.status, 'queued_on_turn'),
+            ),
+          )
+          .run()
+      }
+      const reviewBeforeSettle = task.review
       Object.assign(
         task,
         settleCollaborationStage(task, {
@@ -994,20 +945,75 @@ export function finishCollaboration(
                   ...(messageId ? { messageId } : {}),
                   questions: bindCollaborationQuestions(repo.workflowInputResult(runId)?.questions),
                   actor: auth.actor,
+                  ...(run.roleId ? { roleId: run.roleId } : {}),
                 },
               }
             : {}),
         }),
       )
+      if (!leadHasCodeChanges && delegatedCodeRunId && task.codeRunId === runId) {
+        task.codeRunId = delegatedCodeRunId
+      }
+      if (openCollaborateAwaitingDelegation) {
+        if (
+          reviewBeforeSettle &&
+          task.review &&
+          task.review.runId === reviewBeforeSettle.runId &&
+          task.review.resolvedByRunId === runId &&
+          reviewBeforeSettle.resolvedByRunId === undefined
+        ) {
+          task.review = reviewBeforeSettle
+        }
+        task.status = 'waiting'
+        task.automation = 'paused'
+        task.pauseReason = 'user'
+        task.awaitingDelegationId = openCollaborateAwaitingDelegation
+      }
     } else if (auth.stage === 'implement' || auth.stage === 'repair' || auth.stage === 'respond') {
+      const leadHasCodeChanges = repo.runHasRecordedCodeChanges(run.sessionId, runId)
+      const delegatedCodeRunId = rootDelegationCodeChangeRunId(
+        repo,
+        run.sessionId,
+        run.userMessageId,
+      )
       const hasCodeChanges =
-        repo.runHasRecordedCodeChanges(run.sessionId, runId) ||
+        leadHasCodeChanges ||
+        Boolean(delegatedCodeRunId) ||
         isLegacy0107CodeChangeRun(run.workspaceRecordingUnavailableReason) ||
         ((auth.stage === 'implement' || auth.stage === 'repair') &&
           isNonGitRecordingUnavailableReason(run.workspaceRecordingUnavailableReason))
       const hasPublishedPlan = Boolean(planSettled && turn.planBodyId)
       const planCaptureFailed = !hasPublishedPlan && repo.workflowPlanCaptureFailed(runId)
       const unanswered = !supersededInput && repo.workflowPlanHasUnansweredInput(runId)
+      const implementAwaitingDelegation =
+        auth.stage === 'implement' &&
+        queuedDelegation &&
+        !hasPublishedPlan &&
+        !planCaptureFailed &&
+        !unanswered &&
+        !supersededInput
+          ? queuedDelegation.id
+          : undefined
+      if (auth.stage === 'implement' && queuedDelegation && !implementAwaitingDelegation) {
+        const now = new Date().toISOString()
+        repo.database
+          .update(roleDelegations)
+          .set({
+            status: 'cancelled',
+            declineReason: supersededInput
+              ? 'superseded_by_user_input'
+              : 'superseded_by_plan_submission',
+            resumeClaimedAt: now,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(roleDelegations.id, queuedDelegation.id),
+              eq(roleDelegations.status, 'queued_on_turn'),
+            ),
+          )
+          .run()
+      }
       Object.assign(
         task,
         settleCollaborationStage(task, {
@@ -1024,11 +1030,21 @@ export function finishCollaboration(
                   ...(messageId ? { messageId } : {}),
                   questions: bindCollaborationQuestions(repo.workflowInputResult(runId)?.questions),
                   actor: auth.actor,
+                  ...(run.roleId ? { roleId: run.roleId } : {}),
                 },
               }
             : {}),
         }),
       )
+      if (!leadHasCodeChanges && delegatedCodeRunId && task.codeRunId === runId) {
+        task.codeRunId = delegatedCodeRunId
+      }
+      if (implementAwaitingDelegation) {
+        task.status = 'waiting'
+        task.automation = 'paused'
+        task.pauseReason = 'user'
+        task.awaitingDelegationId = implementAwaitingDelegation
+      }
     }
     task.revision++
     const snapshot = storedCollaboration(repo, {

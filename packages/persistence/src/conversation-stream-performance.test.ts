@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
+import { defaultBuiltInAdvisorRole } from '@pact/contracts'
+
 import { PactDatabase } from './index.js'
 import { agentRunActivities, agentRuns } from './schema/index.js'
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
@@ -25,17 +27,8 @@ describe('Indexed streaming history isolation', () => {
         db.sessionRepository.create(
           { id: sessionId, projectId, title: 'Stream', createdAt },
           {
-            primaryAgentId: 'codex',
-            secondaryAgentId: 'claude',
-            agents: {
-              claude: { model: null, effort: null },
-              codex: { model: null, effort: null },
-              agy: { model: null, effort: null },
-            },
-            maxDiscussionRounds: 6,
-
-            maxReviewCycles: 3,
-            maxRepairAttempts: 3,
+            lead: { agentId: 'codex', model: null, effort: null },
+            roles: [defaultBuiltInAdvisorRole('claude')],
           },
         )
         const legacyRunId = randomUUID()

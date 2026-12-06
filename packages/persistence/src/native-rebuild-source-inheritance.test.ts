@@ -5,7 +5,7 @@ import { expect, it, vi } from 'vitest'
 
 import type { RuntimeAgentId } from '@pact/contracts'
 
-import { collaborationDocumentSchema } from '@pact/contracts'
+import { collaborationDocumentSchema, defaultBuiltInAdvisorRole } from '@pact/contracts'
 
 import { RunOperationConflictError } from './conversation-errors.js'
 import { PactDatabase } from './pact-database.js'
@@ -36,16 +36,8 @@ async function rebuiltSourceFixture(agentId: RuntimeAgentId) {
     db.sessionRepository.create(
       { id: sessionId, projectId, title: 'Rebuild sources', createdAt },
       {
-        primaryAgentId: agentId,
-        secondaryAgentId: agentId === 'codex' ? 'claude' : 'codex',
-        agents: {
-          codex: { model: null, effort: null },
-          claude: { model: null, effort: null },
-          agy: { model: null, effort: null },
-        },
-        maxDiscussionRounds: 6,
-        maxReviewCycles: 3,
-        maxRepairAttempts: 3,
+        lead: { agentId: agentId, model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole(agentId === 'codex' ? 'claude' : 'codex')],
       },
     )
     const start = (content: string) => {
