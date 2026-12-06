@@ -242,8 +242,6 @@ export function useConversation(
 
   const {
     restoringInput,
-    checkInformationCancellation,
-    cancelPreparedInformation,
     send,
     syncToMain,
     saveCommentDraft,
@@ -251,6 +249,8 @@ export function useConversation(
     undoWorkspaceChanges,
     respondNativePermission,
     respondNativeInput,
+    respondRoleDelegation,
+    revokeDelegationPolicy,
     checkNativeContext,
     checkQueuedDelivery,
     rebuildNativeContext,
@@ -259,8 +259,6 @@ export function useConversation(
     restoreReturnedInput,
     discardReturnedInput,
     stop,
-    acceptPeerProposal,
-    dismissPeerProposal,
   } = useConversationActions({
     sessionId,
     visible,
@@ -337,7 +335,8 @@ export function useConversation(
       userMessageId: string,
       agentId: RuntimeAgentId,
       before?: { createdAt: string; id: string },
-    ): Promise<void> => projection.loadRunArtifacts(userMessageId, agentId, before),
+      roleId?: string,
+    ): Promise<void> => projection.loadRunArtifacts(userMessageId, agentId, before, roleId),
     [projection],
   )
   const loadMoreActivityBody = useCallback(
@@ -385,13 +384,13 @@ export function useConversation(
     stopping: Boolean(currentOperations?.stoppingOperationId),
     error: currentOperations?.error,
     send,
-    acceptPeerProposal,
-    dismissPeerProposal,
     saveCommentDraft,
     removeCommentDraft,
     undoWorkspaceChanges,
     respondNativePermission,
     respondNativeInput,
+    respondRoleDelegation,
+    revokeDelegationPolicy,
     nativeInputDrafts: projectionSnapshot.nativeInputDrafts,
     setNativeInputDraft,
     stop,
@@ -402,16 +401,6 @@ export function useConversation(
       setDecisionDraft: (draft) => composerStore.setDecisionDraft(sessionId, draft),
       clearDecisionDraft: (keepInMessage) =>
         composerStore.clearDecisionDraft(sessionId, keepInMessage),
-      informationCancellation: currentOperations?.informationCancellation
-        ? {
-            request: currentOperations.informationCancellation.request,
-            status: currentOperations.informationCancellation.status,
-            error: currentOperations.informationCancellation.error,
-          }
-        : undefined,
-      cancelledInformationDecisionId: currentOperations?.cancelledInformationDecisionId,
-      cancelPreparedInformation,
-      checkInformationCancellation,
       queueActions: {
         pending: Boolean(currentOperations?.queueOperationId) || restoringInput,
         steer: () => performQueueAction('steer'),

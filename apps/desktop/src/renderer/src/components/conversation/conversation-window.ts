@@ -10,6 +10,7 @@ import type {
   NativeAgentContext,
   NativeRebuildOperation,
   AgentRun,
+  RoleDelegationSummary,
   RuntimeAgentId,
   SessionIssues,
   ConversationQueueState,
@@ -27,6 +28,7 @@ import {
   CONVERSATION_MARKDOWN_BYTES,
   CONVERSATION_WINDOW_MESSAGES,
   CONVERSATION_WORK_LOG_ITEMS,
+  LEAD_ROLE_ID,
 } from '@pact/contracts'
 
 export interface ActivityBodySource {
@@ -58,15 +60,15 @@ export interface ConversationViewProjection {
   runs: ConversationSnapshot['runs']
   nativeContexts: ConversationSnapshot['nativeContexts']
   pendingNativeInteractions?: ConversationSnapshot['pendingNativeInteractions']
-  relaySchedulingDecision?: ConversationSnapshot['relaySchedulingDecision']
-  preparedInputContinuation?: ConversationSnapshot['preparedInputContinuation']
   forkOperation?: ConversationSnapshot['forkOperation']
   forkBlocked?: boolean | undefined
   rebuildOperations?: ConversationSnapshot['rebuildOperations']
+  delegations?: RoleDelegationSummary[] | undefined
   rebuildInputRecovery?: ConversationSnapshot['rebuildInputRecovery']
   sessionIssues?: SessionIssues | undefined
   queue?: ConversationQueueState | undefined
   collaborationTask?: CollaborationTask | null | undefined
+  collaborationRevision?: number | undefined
 }
 
 export interface ConversationWindow {
@@ -99,6 +101,7 @@ export interface ConversationWindow {
     | {
         userMessageId: string
         agentId: ConversationSnapshot['runs'][number]['agentId']
+        roleId?: string | undefined
         runIds: string[]
         nextBefore?: { createdAt: string; id: string } | undefined
       }
@@ -188,10 +191,20 @@ export function nativeRecoveryTargets(view: ConversationViewProjection | undefin
     return view.sessionIssues.agents.map((issue) => ({
       sessionId: view.sessionId,
       agentId: issue.agentId,
-      context: view.nativeContexts.find((item) => item.agentId === issue.agentId),
+      context:
+        view.nativeContexts.find(
+          (item) =>
+            item.agentId === issue.agentId &&
+            (item.roleId ?? LEAD_ROLE_ID) === (issue.roleId ?? LEAD_ROLE_ID),
+        ) ?? view.nativeContexts.find((item) => item.agentId === issue.agentId),
       run: view.runs.find((item) => item.id === issue.runId),
-      rebuildOperation: view.rebuildOperations?.find((item) => item.agentId === issue.agentId)
-        ?.operation,
+      rebuildOperation: (
+        view.rebuildOperations?.find(
+          (item) =>
+            item.agentId === issue.agentId &&
+            (item.roleId ?? LEAD_ROLE_ID) === (issue.roleId ?? LEAD_ROLE_ID),
+        ) ?? view.rebuildOperations?.find((item) => item.agentId === issue.agentId)
+      )?.operation,
     }))
   }
   for (const agentId of AGENTS) {
@@ -350,7 +363,10 @@ function boundRunArtifacts(
     artifactHistory:
       opened &&
       groups.some(
-        (group) => group.userMessageId === opened.userMessageId && group.agentId === opened.agentId,
+        (group) =>
+          group.userMessageId === opened.userMessageId &&
+          group.agentId === opened.agentId &&
+          (group.roleId ?? LEAD_ROLE_ID) === (opened.roleId ?? LEAD_ROLE_ID),
       )
         ? opened
         : undefined,
@@ -386,11 +402,18 @@ export function mergeRunArtifactPage(
     const existing = current.view.runs.find((item) => item.id === run.id)
     runs.set(run.id, existing && existing.updatedAt > run.updatedAt ? existing : run)
   }
+  const targetRoleId = page.roleId ?? LEAD_ROLE_ID
   const groups = (current.runArtifacts ?? []).filter(
-    (group) => group.userMessageId !== page.userMessageId || group.agentId !== page.agentId,
+    (group) =>
+      group.userMessageId !== page.userMessageId ||
+      group.agentId !== page.agentId ||
+      (group.roleId ?? LEAD_ROLE_ID) !== targetRoleId,
   )
   const existingGroup = current.runArtifacts?.find(
-    (group) => group.userMessageId === page.userMessageId && group.agentId === page.agentId,
+    (group) =>
+      group.userMessageId === page.userMessageId &&
+      group.agentId === page.agentId &&
+      (group.roleId ?? LEAD_ROLE_ID) === targetRoleId,
   )
   if (existingGroup && current.view.observation.sequence > page.observation.sequence)
     groups.push({
@@ -401,6 +424,7 @@ export function mergeRunArtifactPage(
     groups.push({
       userMessageId: page.userMessageId,
       agentId: page.agentId,
+      ...(page.roleId ? { roleId: page.roleId } : {}),
       totalCount: page.totalCount,
       latestRunId: page.latestRunId,
     })
@@ -412,6 +436,7 @@ export function mergeRunArtifactPage(
       artifactHistory: {
         userMessageId: page.userMessageId,
         agentId: page.agentId,
+        ...(page.roleId ? { roleId: page.roleId } : {}),
         runIds: page.runs.map((run) => run.id),
         nextBefore: page.nextBefore,
       },
@@ -488,19 +513,43 @@ function uniqueRuns(page: MessagePage): ConversationSnapshot['runs'] {
 function sameReplySlot(
   left: Pick<
     ConversationViewProjection['messages'][number],
-    'replyToMessageId' | 'agentId' | 'runId' | 'outputSnapshot'
+    | 'replyToMessageId'
+    | 'agentId'
+    | 'runId'
+    | 'roleId'
+    | 'delegationId'
+    | 'outputSnapshot'
+    | 'state'
   >,
   right: Pick<
     ConversationViewProjection['messages'][number],
-    'replyToMessageId' | 'agentId' | 'runId' | 'outputSnapshot'
+    | 'replyToMessageId'
+    | 'agentId'
+    | 'runId'
+    | 'roleId'
+    | 'delegationId'
+    | 'outputSnapshot'
+    | 'state'
   >,
 ): boolean {
   if ((left.outputSnapshot || right.outputSnapshot) && left.runId === right.runId) return false
+  if (left.delegationId || right.delegationId) {
+    return Boolean(left.runId && right.runId && left.runId === right.runId)
+  }
+  if (
+    left.runId &&
+    right.runId &&
+    left.runId !== right.runId &&
+    (left.state === 'complete' || right.state === 'complete')
+  ) {
+    return false
+  }
   return Boolean(
     left.replyToMessageId &&
     left.replyToMessageId === right.replyToMessageId &&
     left.agentId &&
-    left.agentId === right.agentId,
+    left.agentId === right.agentId &&
+    (left.roleId ?? LEAD_ROLE_ID) === (right.roleId ?? LEAD_ROLE_ID),
   )
 }
 
@@ -534,9 +583,8 @@ export function windowFromPage(page: MessagePage): ConversationWindow {
         runs: uniqueRuns(page),
         nativeContexts: page.header.nativeContexts ?? [],
         pendingNativeInteractions: page.header.pendingNativeInteractions,
-        relaySchedulingDecision: page.header.relaySchedulingDecision,
-        preparedInputContinuation: page.header.preparedInputContinuation,
         rebuildOperations: page.header.rebuildOperations ?? [],
+        delegations: page.header.delegations,
         forkOperation: page.header.forkOperation,
         forkBlocked: page.header.forkBlocked,
         rebuildInputRecovery: page.header.rebuildInputRecovery,
@@ -677,12 +725,12 @@ export function mergeMessagePage(
   const retainedUsers = new Set(retained.map((message) => message.replyToMessageId ?? message.id))
   const artifactGroups = new Map(
     (sameIncarnation ? (current.runArtifacts ?? []) : []).map((group) => [
-      `${group.userMessageId}:${group.agentId}`,
+      `${group.userMessageId}:${group.roleId ?? LEAD_ROLE_ID}:${group.agentId}`,
       group,
     ]),
   )
   for (const group of page.runArtifacts ?? []) {
-    const key = `${group.userMessageId}:${group.agentId}`
+    const key = `${group.userMessageId}:${group.roleId ?? LEAD_ROLE_ID}:${group.agentId}`
     if (!keepCurrentValues || !artifactGroups.has(key)) artifactGroups.set(key, group)
   }
   const runArtifacts = [...artifactGroups.values()].filter((group) =>
@@ -759,12 +807,6 @@ export function mergeMessagePage(
         pendingNativeInteractions: keepCurrentValues
           ? current.view.pendingNativeInteractions
           : (page.header.pendingNativeInteractions ?? current.view.pendingNativeInteractions),
-        relaySchedulingDecision: keepCurrentValues
-          ? current.view.relaySchedulingDecision
-          : page.header.relaySchedulingDecision,
-        preparedInputContinuation: keepCurrentValues
-          ? current.view.preparedInputContinuation
-          : page.header.preparedInputContinuation,
         forkOperation: keepCurrentValues
           ? current.view.forkOperation
           : (page.header.forkOperation ?? current.view.forkOperation),
@@ -774,6 +816,9 @@ export function mergeMessagePage(
         rebuildOperations: keepCurrentValues
           ? current.view.rebuildOperations
           : (page.header.rebuildOperations ?? current.view.rebuildOperations),
+        delegations: keepCurrentValues
+          ? current.view.delegations
+          : (page.header.delegations ?? current.view.delegations),
         rebuildInputRecovery:
           keepCurrentValues || page.header.rebuildInputRecovery === undefined
             ? current.view.rebuildInputRecovery
@@ -782,6 +827,7 @@ export function mergeMessagePage(
           ? current.view.sessionIssues
           : (page.header.sessionIssues ?? current.view.sessionIssues),
         queue: keepCurrentValues ? current.view.queue : page.header.queue,
+        collaborationRevision: sameIncarnation ? current.view.collaborationRevision : undefined,
         commentsRevision,
       },
       messageMeta: meta,
@@ -1237,11 +1283,14 @@ export function mergeConversationPatch(
     )
   }
   const artifactGroups = new Map(
-    (current.runArtifacts ?? []).map((group) => [`${group.userMessageId}:${group.agentId}`, group]),
+    (current.runArtifacts ?? []).map((group) => [
+      `${group.userMessageId}:${group.roleId ?? LEAD_ROLE_ID}:${group.agentId}`,
+      group,
+    ]),
   )
   for (const run of patch.runs) {
     if (!artifactRun(run)) continue
-    const key = `${run.userMessageId}:${run.agentId}`
+    const key = `${run.userMessageId}:${run.roleId ?? LEAD_ROLE_ID}:${run.agentId}`
     const previous = artifactGroups.get(key)
     const previousRun = previous ? runs.get(previous.latestRunId) : undefined
     if (
@@ -1258,6 +1307,7 @@ export function mergeConversationPatch(
     artifactGroups.set(key, {
       userMessageId: run.userMessageId,
       agentId: run.agentId,
+      ...(run.roleId ? { roleId: run.roleId } : {}),
       latestRunId: run.id,
       totalCount: previous
         ? previous.totalCount +
@@ -1501,15 +1551,8 @@ export function mergeConversationPatch(
       nativeContexts: patch.nativeContexts ?? current.view.nativeContexts,
       pendingNativeInteractions:
         patch.pendingNativeInteractions ?? current.view.pendingNativeInteractions,
-      relaySchedulingDecision:
-        patch.relaySchedulingDecision === undefined
-          ? current.view.relaySchedulingDecision
-          : patch.relaySchedulingDecision,
-      preparedInputContinuation:
-        patch.preparedInputContinuation === undefined
-          ? current.view.preparedInputContinuation
-          : patch.preparedInputContinuation,
       rebuildOperations: patch.rebuildOperations ?? current.view.rebuildOperations,
+      delegations: patch.delegations ?? current.view.delegations,
       forkOperation: patch.forkOperation ?? current.view.forkOperation,
       forkBlocked: patch.forkBlocked ?? current.view.forkBlocked,
       rebuildInputRecovery:
@@ -1518,6 +1561,8 @@ export function mergeConversationPatch(
           : patch.rebuildInputRecovery,
       sessionIssues: patch.sessionIssues ?? current.view.sessionIssues,
       queue: patch.queue === undefined ? current.view.queue : patch.queue,
+      collaborationRevision:
+        patch.collaborationNotification?.revision ?? current.view.collaborationRevision,
     },
     messageMeta,
     activityMeta,

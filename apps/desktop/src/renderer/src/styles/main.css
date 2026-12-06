@@ -4,7 +4,6 @@
 @import './theme-dark.css';
 @import './base.css';
 @import './terminal.css';
-@import '../components/scheduling/relay-input.css';
 @import '../components/workspace/archive-confirmation.css';
 @import '../components/workspace/archive-notice.css';
 @import '../components/native-presence/native-presence.css';

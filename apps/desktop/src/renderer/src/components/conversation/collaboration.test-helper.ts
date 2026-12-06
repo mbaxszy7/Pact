@@ -7,7 +7,7 @@ import type {
   ConversationPage,
 } from '@pact/contracts'
 
-import { collaborationTaskSchema } from '@pact/contracts'
+import { collaborationTaskSchema, defaultBuiltInSessionAdvisorRole } from '@pact/contracts'
 
 const timestamp = '2026-10-10T01:00:00.000Z'
 
@@ -72,16 +72,8 @@ export function collaborationFixture() {
     createdAt: timestamp,
     updatedAt: timestamp,
     settings: {
-      primaryAgentId: 'codex' as const,
-      secondaryAgentId: 'claude' as const,
-      agents: {
-        codex: { model: null, effort: null },
-        claude: { model: null, effort: null },
-        agy: { model: null, effort: null },
-      },
-      maxDiscussionRounds: 6,
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: 'codex' as const, model: null, effort: null },
+      roles: [defaultBuiltInSessionAdvisorRole('claude' as const)],
     },
   }
   const props = {

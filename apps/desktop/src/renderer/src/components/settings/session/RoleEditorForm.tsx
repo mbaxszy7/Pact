@@ -1,0 +1,539 @@
+import { Info, Lock } from 'lucide-react'
+import { useEffect, useState } from 'react'
+
+import {
+  AGENTS,
+  agentDisplayName,
+  BUILTIN_ADVISOR_ROLE_ID,
+  BUILTIN_ADVISOR_SLUG,
+  defaultRoleSchema,
+  isReservedRoleSlug,
+  MAX_COMPACT_ROSTER_BYTES,
+  MAX_ROLE_DISPLAY_NAME_CHARS,
+  MAX_ROLE_INSTRUCTIONS_BYTES,
+  MAX_ROLE_SPECIALTY_CHARS,
+  MAX_WRITE_SCOPE_CHARS,
+  MAX_WRITE_SCOPE_GLOBS,
+  ROLE_SLUG_PATTERN,
+  serializeCompactRoster,
+  type AgentModelCatalog,
+  type DefaultRole,
+  type RoleCapability,
+  type RuntimeAgentId,
+  type SessionSettingsEditorState,
+} from '@pact/contracts'
+
+import type { AgentPairAvailability } from './SessionSettingsFields'
+
+import { SettingsSelect, visibleModelOptions } from './SettingsSelect'
+
+const utf8Encoder = new TextEncoder()
+
+export interface RoleEditorFormProps {
+  idPrefix: string
+  scope: 'app' | 'session'
+  formId?: string | undefined
+  role: DefaultRole | null
+  allActiveRoles: readonly DefaultRole[]
+  defaultAgentId: RuntimeAgentId
+  modelCatalogs: SessionSettingsEditorState['modelCatalogs']
+  agentAvailability?: AgentPairAvailability | undefined
+  disabled: boolean
+  refreshing?: boolean | undefined
+  renderFooter?: boolean | undefined
+  onActiveAgentChange?: (agentId: RuntimeAgentId) => void
+  onCancel: () => void
+  onSave: (role: DefaultRole) => void
+}
+
+const unavailableCatalog = (agentId: RuntimeAgentId): AgentModelCatalog => ({
+  agentId,
+  status: 'unavailable',
+  models: [],
+  checkedAt: new Date(0).toISOString(),
+})
+
+function sanitizeSlugDraft(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replaceAll(/[^a-z0-9-]/gu, '')
+    .slice(0, 32)
+}
+
+function stripControlChars(raw: string): string {
+  return raw.replaceAll(/\p{Cc}+/gu, ' ')
+}
+
+function parseWriteScopeInput(raw: string): {
+  readonly globs: string[] | null
+  readonly error?: string
+} {
+  const parts = raw
+    .split(',')
+    .map((item) => stripControlChars(item).trim())
+    .filter((item) => item.length > 0)
+  if (parts.length === 0) return { globs: null }
+  if (parts.length > MAX_WRITE_SCOPE_GLOBS) {
+    return {
+      globs: null,
+      error: `Suggested file scope allows at most ${MAX_WRITE_SCOPE_GLOBS} comma-separated patterns.`,
+    }
+  }
+  for (const part of parts) {
+    if (part.length > 120) {
+      return { globs: null, error: 'Each file scope pattern must be 120 characters or fewer.' }
+    }
+  }
+  if (parts.join(', ').length > MAX_WRITE_SCOPE_CHARS) {
+    return {
+      globs: null,
+      error: `Suggested file scope must be ${MAX_WRITE_SCOPE_CHARS} characters or fewer in total.`,
+    }
+  }
+  return { globs: parts }
+}
+
+export function RoleEditorForm({
+  idPrefix,
+  scope,
+  formId,
+  role,
+  allActiveRoles,
+  defaultAgentId,
+  modelCatalogs,
+  agentAvailability,
+  disabled,
+  refreshing = false,
+  renderFooter = true,
+  onActiveAgentChange,
+  onCancel,
+  onSave,
+}: RoleEditorFormProps): React.JSX.Element {
+  const isEdit = role !== null
+  const isBuiltin = Boolean(role?.isBuiltin)
+
+  const [displayName, setDisplayName] = useState(role?.displayName ?? '')
+  const [slug, setSlug] = useState(role?.slug ?? '')
+  const [specialty, setSpecialty] = useState(role?.specialty ?? '')
+  const [capability, setCapability] = useState<RoleCapability>(
+    isBuiltin ? 'read_only' : (role?.capability ?? 'read_only'),
+  )
+  const [writeScopeText, setWriteScopeText] = useState(role?.writeScope?.join(', ') ?? '')
+  const [agentId, setAgentId] = useState<RuntimeAgentId>(role?.agentId ?? defaultAgentId)
+  const [model, setModel] = useState<string | null>(role?.model ?? null)
+  const [effort, setEffort] = useState<string | null>(role?.effort ?? null)
+  const [instructions, setInstructions] = useState(role?.instructions ?? '')
+  const [validationError, setValidationError] = useState<string | undefined>()
+
+  useEffect(() => {
+    onActiveAgentChange?.(agentId)
+  }, [agentId, onActiveAgentChange])
+
+  const catalog = modelCatalogs[agentId] ?? unavailableCatalog(agentId)
+  const selectedModel = catalog.models.find((item) => item.id === model)
+  const modelUnavailable = !refreshing && model !== null && !selectedModel
+  const efforts = selectedModel?.supportedEfforts ?? []
+  const effortUnavailable = !refreshing && effort !== null && !efforts.includes(effort)
+  const effortFixed =
+    !refreshing && model !== null && !modelUnavailable && efforts.length === 0 && !effortUnavailable
+  const visibleModels = visibleModelOptions(catalog.models, model)
+
+  const duplicateDisplayNames = new Map<string, number>()
+  for (const option of visibleModels) {
+    duplicateDisplayNames.set(
+      option.displayName,
+      (duplicateDisplayNames.get(option.displayName) ?? 0) + 1,
+    )
+  }
+
+  const existingSlugs = new Set(
+    allActiveRoles.filter((entry) => entry.id !== role?.id).map((entry) => entry.slug),
+  )
+
+  const handleSubmit = (event: React.FormEvent): void => {
+    event.preventDefault()
+    event.stopPropagation()
+
+    const trimmedName = stripControlChars(displayName).trim()
+    const normalizedSlug = isEdit ? role.slug : sanitizeSlugDraft(slug.trim())
+    const trimmedSpecialty = stripControlChars(specialty).trim()
+
+    if (!trimmedName) {
+      setValidationError('Display name is required.')
+      return
+    }
+    if (trimmedName.length > MAX_ROLE_DISPLAY_NAME_CHARS) {
+      setValidationError(`Display name must be ${MAX_ROLE_DISPLAY_NAME_CHARS} characters or fewer.`)
+      return
+    }
+    if (!isEdit) {
+      if (!normalizedSlug || !ROLE_SLUG_PATTERN.test(normalizedSlug)) {
+        setValidationError(
+          '@slug must start with a lowercase letter or digit and use only a-z, 0-9, or hyphens.',
+        )
+        return
+      }
+      if (normalizedSlug === BUILTIN_ADVISOR_SLUG || isReservedRoleSlug(normalizedSlug)) {
+        setValidationError(`@${normalizedSlug} is reserved by Pact. Choose a different @slug.`)
+        return
+      }
+      if (existingSlugs.has(normalizedSlug)) {
+        setValidationError(`@${normalizedSlug} already exists. Choose a different @slug.`)
+        return
+      }
+    }
+    if (!trimmedSpecialty) {
+      setValidationError('Specialty is required so Lead knows when to consult this role.')
+      return
+    }
+    if (trimmedSpecialty.length > MAX_ROLE_SPECIALTY_CHARS) {
+      setValidationError(`Specialty must be ${MAX_ROLE_SPECIALTY_CHARS} characters or fewer.`)
+      return
+    }
+
+    const effectiveCapability: RoleCapability = isBuiltin ? 'read_only' : capability
+    let parsedScope: string[] | null = null
+    if (effectiveCapability === 'write') {
+      const scopeResult = parseWriteScopeInput(writeScopeText)
+      if (scopeResult.error) {
+        setValidationError(scopeResult.error)
+        return
+      }
+      parsedScope = scopeResult.globs
+    }
+
+    if (utf8Encoder.encode(instructions).byteLength > MAX_ROLE_INSTRUCTIONS_BYTES) {
+      setValidationError('Instructions exceed the 16 KiB limit. Shorten the role instructions.')
+      return
+    }
+
+    const nextRole: DefaultRole = {
+      id: isBuiltin ? BUILTIN_ADVISOR_ROLE_ID : (role?.id ?? crypto.randomUUID()),
+      slug: isBuiltin ? BUILTIN_ADVISOR_SLUG : normalizedSlug,
+      isBuiltin,
+      displayName: trimmedName,
+      specialty: trimmedSpecialty,
+      capability: effectiveCapability,
+      writeScope: effectiveCapability === 'write' ? parsedScope : null,
+      agentId,
+      model,
+      effort: model === null ? null : effort,
+      speed: isEdit && agentId === role.agentId ? (role.speed ?? 'native') : 'native',
+      instructions: instructions.trim(),
+      position: role?.position ?? allActiveRoles.length,
+    }
+    const parsedRole = defaultRoleSchema.safeParse(nextRole)
+    if (!parsedRole.success) {
+      setValidationError(parsedRole.error.issues[0]?.message ?? 'Invalid role settings.')
+      return
+    }
+    const mergedRoster = isEdit
+      ? allActiveRoles.map((entry) => (entry.id === parsedRole.data.id ? parsedRole.data : entry))
+      : [...allActiveRoles, parsedRole.data]
+    if (
+      utf8Encoder.encode(serializeCompactRoster(mergedRoster)).byteLength > MAX_COMPACT_ROSTER_BYTES
+    ) {
+      setValidationError(
+        'Configured roles exceed Pact’s 4 KiB roster budget. Shorten specialties/scopes or remove unused roles.',
+      )
+      return
+    }
+
+    setValidationError(undefined)
+    onSave(parsedRole.data)
+  }
+
+  const isCompact = scope === 'session'
+
+  return (
+    <form id={formId} className="flex flex-col gap-3 pt-1" onSubmit={handleSubmit}>
+      {isBuiltin ? (
+        <div className="flex items-start gap-2 rounded-control bg-surface-muted px-3 py-2 text-caption leading-relaxed text-secondary">
+          <Lock aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" strokeWidth={1.75} />
+          <span>
+            Chief Advisor (@advisor) is Pact’s built-in reviewer — you can edit its CLI, model,
+            effort, and instructions, while keeping it read-only and non-deletable.
+          </span>
+        </div>
+      ) : null}
+
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+        <label className="block min-w-0 text-caption font-medium text-secondary">
+          Display name
+          <input
+            id={`${idPrefix}-role-name`}
+            type="text"
+            className="mt-1.5 h-9 w-full rounded-control border border-border-strong bg-surface-raised px-2.5 text-body text-primary outline-none focus:border-focus focus:ring-2 focus:ring-accent-soft disabled:cursor-not-allowed disabled:opacity-60"
+            value={displayName}
+            maxLength={MAX_ROLE_DISPLAY_NAME_CHARS}
+            placeholder="Security Auditor"
+            disabled={disabled}
+            onChange={(event) => {
+              setDisplayName(stripControlChars(event.target.value))
+              if (validationError) setValidationError(undefined)
+            }}
+          />
+        </label>
+
+        <label className="block min-w-0 text-caption font-medium text-secondary">
+          @slug
+          <input
+            id={`${idPrefix}-role-slug`}
+            type="text"
+            className="mt-1.5 h-9 w-full rounded-control border border-border-strong bg-surface-raised px-2.5 font-mono text-code text-primary outline-none focus:border-focus focus:ring-2 focus:ring-accent-soft disabled:cursor-not-allowed disabled:bg-surface-muted disabled:opacity-65"
+            value={slug}
+            maxLength={32}
+            placeholder="security"
+            disabled={disabled || isEdit}
+            onChange={(event) => {
+              setSlug(sanitizeSlugDraft(event.target.value))
+              if (validationError) setValidationError(undefined)
+            }}
+          />
+        </label>
+      </div>
+
+      <div className="min-w-0">
+        <div className="flex items-center justify-between gap-2">
+          <label
+            htmlFor={`${idPrefix}-role-specialty`}
+            className="text-caption font-medium text-secondary"
+          >
+            Specialty
+          </label>
+          <span className="font-mono text-caption font-normal text-tertiary tabular-nums">
+            {specialty.length} / {MAX_ROLE_SPECIALTY_CHARS}
+          </span>
+        </div>
+        <input
+          id={`${idPrefix}-role-specialty`}
+          type="text"
+          className="mt-1.5 h-9 w-full rounded-control border border-border-strong bg-surface-raised px-2.5 text-body text-primary outline-none focus:border-focus focus:ring-2 focus:ring-accent-soft disabled:cursor-not-allowed disabled:opacity-60"
+          value={specialty}
+          maxLength={MAX_ROLE_SPECIALTY_CHARS}
+          placeholder="When Lead should consult this role"
+          disabled={disabled}
+          onChange={(event) => {
+            setSpecialty(stripControlChars(event.target.value))
+            if (validationError) setValidationError(undefined)
+          }}
+        />
+      </div>
+
+      <fieldset className="flex flex-col gap-1.5 border-0 p-0">
+        <legend className="text-caption font-medium text-secondary">Access level</legend>
+        <div className="inline-flex self-start rounded-control border border-border-strong bg-surface-muted p-0.5">
+          <button
+            type="button"
+            className={`rounded-md px-3 py-1 text-caption font-medium transition-colors ${
+              capability === 'read_only'
+                ? 'bg-surface-raised text-primary shadow-xs'
+                : 'text-secondary hover:text-primary'
+            } disabled:cursor-not-allowed disabled:opacity-50`}
+            aria-pressed={capability === 'read_only'}
+            disabled={disabled}
+            onClick={() => setCapability('read_only')}
+          >
+            Read-only
+          </button>
+          <button
+            type="button"
+            className={`rounded-md px-3 py-1 text-caption font-medium transition-colors ${
+              capability === 'write'
+                ? 'bg-surface-raised text-primary shadow-xs'
+                : 'text-secondary hover:text-primary'
+            } disabled:cursor-not-allowed disabled:opacity-50`}
+            aria-pressed={capability === 'write'}
+            disabled={disabled || isBuiltin}
+            onClick={() => {
+              if (!isBuiltin) setCapability('write')
+            }}
+          >
+            Can edit files
+          </button>
+        </div>
+      </fieldset>
+
+      {capability === 'write' && !isBuiltin ? (
+        <label className="block min-w-0 text-caption font-medium text-secondary">
+          Suggested file scope (optional)
+          <input
+            id={`${idPrefix}-role-scope`}
+            type="text"
+            className="mt-1.5 h-9 w-full rounded-control border border-border-strong bg-surface-raised px-2.5 font-mono text-code text-primary outline-none focus:border-focus focus:ring-2 focus:ring-accent-soft disabled:cursor-not-allowed disabled:opacity-60"
+            value={writeScopeText}
+            maxLength={MAX_WRITE_SCOPE_CHARS}
+            placeholder="apps/desktop/src/renderer/**"
+            disabled={disabled}
+            onChange={(event) => {
+              setWriteScopeText(event.target.value)
+              if (validationError) setValidationError(undefined)
+            }}
+          />
+        </label>
+      ) : null}
+
+      <div className={isCompact ? 'flex flex-col gap-2.5' : 'grid gap-2.5 sm:grid-cols-3'}>
+        <label className="block min-w-0 text-caption font-medium text-secondary">
+          Agent CLI
+          <SettingsSelect
+            id={`${idPrefix}-role-cli`}
+            aria-label="Role Agent CLI"
+            value={agentId}
+            disabled={disabled}
+            onChange={(event) => {
+              const nextCli = AGENTS.find((id) => id === event.target.value)
+              if (nextCli) {
+                setAgentId(nextCli)
+                if (nextCli !== agentId) {
+                  setModel(null)
+                  setEffort(null)
+                }
+              }
+            }}
+          >
+            {AGENTS.map((id) => {
+              const availability = agentAvailability?.[id]
+              const unavailable = availability ? !availability.available : false
+              const suffix = unavailable ? ` — ${availability?.reason ?? 'Not ready'}` : ''
+              return (
+                <option key={id} value={id}>
+                  {agentDisplayName(id)}
+                  {suffix}
+                </option>
+              )
+            })}
+          </SettingsSelect>
+        </label>
+
+        <div className={isCompact ? 'grid grid-cols-2 gap-2.5' : 'contents'}>
+          <label className="block min-w-0 text-caption font-medium text-secondary">
+            Model
+            <SettingsSelect
+              id={`${idPrefix}-role-model`}
+              aria-label="Role Model"
+              value={model ?? ''}
+              disabled={disabled || refreshing}
+              onChange={(event) => {
+                setModel(event.target.value || null)
+                setEffort(null)
+              }}
+            >
+              <option value="">Use CLI default</option>
+              {modelUnavailable && model ? (
+                <option value={model}>{model} — unavailable</option>
+              ) : null}
+              {visibleModels.map((option) => (
+                <option key={option.id} value={option.id}>
+                  {option.displayName}
+                  {(duplicateDisplayNames.get(option.displayName) ?? 0) > 1 &&
+                  option.id !== option.displayName
+                    ? ` (${option.id})`
+                    : ''}
+                </option>
+              ))}
+            </SettingsSelect>
+          </label>
+
+          <label
+            className="block min-w-0 text-caption font-medium text-secondary"
+            title={
+              model === null && !modelUnavailable
+                ? 'Select a specific model to adjust effort.'
+                : effortFixed
+                  ? 'This model uses a fixed effort level.'
+                  : undefined
+            }
+          >
+            Effort
+            <SettingsSelect
+              id={`${idPrefix}-role-effort`}
+              aria-label="Role Effort"
+              value={effort ?? ''}
+              disabled={disabled || refreshing || model === null || modelUnavailable || effortFixed}
+              onChange={(event) => setEffort(event.target.value || null)}
+            >
+              <option value="">
+                {model === null
+                  ? 'Select a model first'
+                  : effortFixed
+                    ? 'Fixed by model'
+                    : 'Use model default'}
+              </option>
+              {effortUnavailable && effort ? (
+                <option value={effort}>{effort} — unavailable</option>
+              ) : null}
+              {efforts.map((value) => (
+                <option key={value} value={value}>
+                  {value}
+                  {value === selectedModel?.defaultEffort ? ' — recommended' : ''}
+                </option>
+              ))}
+            </SettingsSelect>
+          </label>
+        </div>
+      </div>
+
+      {!refreshing && catalog.status === 'unavailable' && catalog.detail ? (
+        <p className="text-caption leading-relaxed text-status-warning-foreground">
+          {catalog.detail}
+        </p>
+      ) : null}
+
+      <label className="block min-w-0 text-caption font-medium text-secondary">
+        Instructions (Markdown)
+        <textarea
+          id={`${idPrefix}-role-instructions`}
+          rows={4}
+          className="mt-1.5 min-h-[84px] w-full resize-y rounded-control border border-border-strong bg-surface-raised px-2.5 py-2 font-mono text-code leading-relaxed text-primary outline-none focus:border-focus focus:ring-2 focus:ring-accent-soft disabled:cursor-not-allowed disabled:opacity-60"
+          value={instructions}
+          placeholder="Appended after Pact’s built-in safety rules."
+          disabled={disabled}
+          onChange={(event) => {
+            setInstructions(event.target.value)
+            if (validationError) setValidationError(undefined)
+          }}
+        />
+      </label>
+
+      {scope === 'session' &&
+      isEdit &&
+      !isBuiltin &&
+      (capability === 'write' || role?.capability === 'write') ? (
+        <div className="flex items-start gap-2 rounded-control bg-status-warning-muted px-2.5 py-2 text-caption leading-relaxed text-status-warning-foreground">
+          <Info aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" strokeWidth={1.75} />
+          <span>Saving changes resets any active session edit auto-approval for this role.</span>
+        </div>
+      ) : null}
+
+      {validationError ? (
+        <p
+          className="rounded-control bg-danger-muted px-2.5 py-1.5 text-caption text-danger"
+          role="alert"
+        >
+          {validationError}
+        </p>
+      ) : null}
+
+      {renderFooter ? (
+        <div className="flex items-center justify-end gap-2 pt-1">
+          <button
+            type="button"
+            className="h-8 rounded-control border border-border-strong bg-surface-raised px-3 text-caption font-medium text-primary hover:bg-surface-muted disabled:opacity-50"
+            disabled={disabled}
+            onClick={onCancel}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            className="h-8 rounded-control bg-surface-inverse px-3 text-caption font-medium text-inverse hover:opacity-90 disabled:opacity-50"
+            disabled={disabled}
+          >
+            Save role
+          </button>
+        </div>
+      ) : null}
+    </form>
+  )
+}

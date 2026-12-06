@@ -84,10 +84,19 @@ export const MessageMarkdown = memo(function MessageMarkdown({
     const ranges: SkillRange[] = []
     if (prefix.pact && !prefix.error) {
       const leading = decorationContent.slice(0, prefix.argumentsStart)
-      const command = /(?:^|\s)\/(plan|review|build)(?=\s|$)/u.exec(leading)
+      const command = /(?:^|\s)\/(plan|review)(?=\s|$)/u.exec(leading)
       if (command?.[1] === prefix.pact) {
         const start = command.index + command[0].lastIndexOf('/')
         ranges.push({ name: prefix.pact, start, end: start + prefix.pact.length + 1, pact: true })
+      }
+    } else if (prefix.error?.startsWith('/build has been retired.')) {
+      // Preserve read-only historical /build badge decoration while the Composer rejects new /build sends.
+      const command = /(?:^|\s)\/build(?=\s|$)/iu.exec(
+        decorationContent.slice(prefix.argumentsStart),
+      )
+      if (command) {
+        const start = prefix.argumentsStart + command.index + command[0].lastIndexOf('/')
+        ranges.push({ name: 'build', start, end: start + 6, pact: true })
       }
     }
     for (const entry of [...prefix.skills, ...selected]) {
@@ -250,7 +259,7 @@ function createMarkdownComponents(
                 data-pact-projection-start={projectionStart + start + 1}
                 data-pact-projection-end={projectionStart + end}
               >
-                {entry.name}
+                {text.slice(start + 1, end)}
               </span>
             </span>
           </span>,

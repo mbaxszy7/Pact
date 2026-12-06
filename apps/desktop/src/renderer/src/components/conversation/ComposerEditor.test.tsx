@@ -84,7 +84,7 @@ function beforeInput(
 }
 
 describe('native Composer editing boundary', () => {
-  it.each(['plan', 'review', 'build'])(
+  it.each(['plan', 'review'])(
     'projects pact:%s while preserving typing, original clipboard text and atom deletion',
     (name) => {
       const original = `/${name} `

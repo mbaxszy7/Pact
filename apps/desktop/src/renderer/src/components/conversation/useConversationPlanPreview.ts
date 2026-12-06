@@ -33,6 +33,8 @@ export interface UseConversationPlanPreviewOptions {
   readonly visible: boolean
   readonly planPanelOpen?: boolean | undefined
   readonly latestRun: AgentRun | undefined
+  readonly settingsRevision?: number | undefined
+  readonly collaborationRevision?: number | undefined
   readonly queueRevision: number | undefined
   readonly messageNavigation: ConversationMessageNavigation | undefined
   readonly onPlanAvailable: ((sessionId: string, taskId?: string) => void) | undefined
@@ -52,6 +54,8 @@ export function useConversationPlanPreview(options: UseConversationPlanPreviewOp
     visible,
     planPanelOpen,
     latestRun,
+    settingsRevision,
+    collaborationRevision,
     queueRevision,
     messageNavigation,
     onPlanAvailable,
@@ -91,11 +95,12 @@ export function useConversationPlanPreview(options: UseConversationPlanPreviewOp
       | Extract<ConversationPage, { scope: 'collaboration' }>['view']['replacement']
       | undefined
     planSync?: Extract<ConversationPage, { scope: 'collaboration' }>['view']['planSync'] | undefined
+    received?: Extract<ConversationPage, { scope: 'collaboration' }>['view']['received'] | undefined
     source?: { runId: string; messageId: string } | undefined
     error?: string | undefined
   }>()
   const [planRefresh, setPlanRefresh] = useState(0)
-  const planReadKey = `${latestRun?.id ?? ''}:${latestRun?.status ?? ''}:${latestRun && !['starting', 'running', 'recovering'].includes(latestRun.status) ? latestRun.updatedAt : ''}:${queueRevision ?? ''}:${planRefresh}`
+  const planReadKey = `${latestRun?.id ?? ''}:${latestRun?.status ?? ''}:${latestRun && !['starting', 'running', 'recovering'].includes(latestRun.status) ? latestRun.updatedAt : ''}:${latestRun?.workspaceChanges?.revision ?? ''}:${latestRun?.workspaceChanges?.state ?? ''}:${settingsRevision ?? ''}:${collaborationRevision ?? ''}:${queueRevision ?? ''}:${planRefresh}`
 
   if (prevPlanPanelOpen !== planPanelOpen) {
     setPrevPlanPanelOpen(planPanelOpen)
@@ -286,6 +291,7 @@ export function useConversationPlanPreview(options: UseConversationPlanPreviewOp
           replacement: view.replacement,
           source: view.planSource,
           planSync: view.planSync,
+          received: view.received,
         })
         if (!planSourceNavigationRef.current)
           planAvailableCallback.current?.(
@@ -508,6 +514,7 @@ export function useConversationPlanPreview(options: UseConversationPlanPreviewOp
     markNavigationApplied,
     openRecordedPlan,
     currentPlan,
+    currentPlanLoadedForSession,
     currentTask,
     planningTask,
     unfinishedTask,

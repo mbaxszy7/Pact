@@ -16,7 +16,11 @@ import type {
   WorkspaceSearchHit,
 } from '@pact/contracts'
 
-import { COLLABORATION_PROTOCOL, MESSAGE_ANCHOR_TEXT_BASIS } from '@pact/contracts'
+import {
+  COLLABORATION_PROTOCOL,
+  MESSAGE_ANCHOR_TEXT_BASIS,
+  defaultBuiltInSessionAdvisorRole,
+} from '@pact/contracts'
 
 import { projectCatalogQueryKeys, sessionWorkspaceQueryKeys } from '../query-client'
 import { useWorkspacePanels, type WorkspacePanelsFlow } from './useWorkspacePanels'
@@ -32,16 +36,8 @@ function makeSession(overrides: Partial<CollaborationSession> = {}): Collaborati
     activity: { state: 'idle' },
     hasUnread: false,
     settings: {
-      primaryAgentId: 'codex',
-      secondaryAgentId: 'claude',
-      agents: {
-        claude: { model: null, effort: null },
-        codex: { model: null, effort: null },
-        agy: { model: null, effort: null, speed: 'native' },
-      },
-      maxDiscussionRounds: 6,
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: 'codex', model: null, effort: null },
+      roles: [defaultBuiltInSessionAdvisorRole('claude')],
     },
     settingsRevision: 1,
     createdAt: '2026-12-03T10:00:00.000Z',

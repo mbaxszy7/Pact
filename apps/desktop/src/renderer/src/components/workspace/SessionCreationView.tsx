@@ -3,13 +3,15 @@ import { useEffect, useState } from 'react'
 
 import {
   agentDisplayName,
-  resolveActiveAgentPair,
-  type ActiveAgentPairInput,
+  resolveAdvisorRole,
+  resolveConfiguredAgents,
   type AgentModelCatalog,
+  type AgentModelSelection,
   type DefaultSessionSettings,
   type DefaultSessionSettingsEditorState,
   type Project,
   type ProjectWorktreeOverview,
+  type RequestedAgentsInput,
   type RuntimeAgentId,
   type RuntimePreparation,
   type SessionCreateWorktreeInput,
@@ -17,10 +19,11 @@ import {
 
 import {
   deriveAgentAvailability,
-  preferredReadyPair,
+  preferredReadyLeadAndAdvisor,
   resolveMergedDefaultModelCatalogs,
   SessionSettingsFields,
   useActivePairCatalogs,
+  type EditingRoleTarget,
 } from '../settings/session/SessionSettingsFields'
 import {
   resolveSessionCreateWorktreeInput,
@@ -66,6 +69,8 @@ export function SessionCreationView({
   const [settings, setSettings] = useState<DefaultSessionSettings | undefined>(
     editorState?.current?.settings,
   )
+  const [editingRole, setEditingRole] = useState<EditingRoleTarget>(null)
+  const [probeAgent, setProbeAgent] = useState<RuntimeAgentId | undefined>()
   const [worktreeOverview, setWorktreeOverview] = useState<ProjectWorktreeOverview>()
   const [worktreeDraft, setWorktreeDraft] = useState<SessionWorktreeDraft>({
     mode: 'main',
@@ -118,57 +123,48 @@ export function SessionCreationView({
     worktreeDraft.subMode === 'new' ||
     Boolean(resolvedWorktreeInput)
   const agentAvailability = deriveAgentAvailability(runtimePreparation)
-  const activePair = effectiveSettings ? resolveActiveAgentPair(effectiveSettings) : undefined
+  const configuredAgents = effectiveSettings
+    ? resolveConfiguredAgents(effectiveSettings)
+    : undefined
+  const requestedAgents =
+    configuredAgents && probeAgent && !configuredAgents.includes(probeAgent)
+      ? [...configuredAgents, probeAgent]
+      : configuredAgents
   const bridgeLoader =
     typeof window !== 'undefined' && typeof window.pact?.prepareSessionCreation === 'function'
-      ? (pair: ActiveAgentPairInput) => window.pact.prepareSessionCreation(project.id, pair)
+      ? (agents: RequestedAgentsInput) => window.pact.prepareSessionCreation(project.id, agents)
       : undefined
   const { fetchedCatalogs, sameSource, pairCatalogLoading, refreshCatalogs } =
     useActivePairCatalogs({
       editorState,
       baseCatalogs: editorState?.modelCatalogs,
-      activePair,
+      requestedAgents,
       agentAvailability,
       enabled: Boolean(editorState && effectiveSettings),
-      loadForPair: bridgeLoader,
+      loadForAgents: bridgeLoader,
       onFallbackRefresh: onRetry,
     })
   const mergedCatalogs = editorState
     ? resolveMergedDefaultModelCatalogs(editorState.modelCatalogs, fetchedCatalogs, sameSource)
     : undefined
-  const pairCliReady = Boolean(
-    activePair &&
-    (!agentAvailability ||
-      activePair.every((agentId) => agentAvailability[agentId]?.available ?? true)),
+  const leadCliReady = Boolean(
+    effectiveSettings &&
+    (!agentAvailability || (agentAvailability[effectiveSettings.lead.agentId]?.available ?? true)),
   )
-  const pairModelsAvailable = Boolean(
+  const leadModelAvailable = Boolean(
     effectiveSettings &&
     mergedCatalogs &&
-    activePair &&
-    activePair.every((agentId) =>
-      selectionIsAvailable(
-        effectiveSettings.agents[agentId],
-        mergedCatalogs[agentId] ?? unavailableCatalog(agentId),
-      ),
+    selectionIsAvailable(
+      { model: effectiveSettings.lead.model, effort: effectiveSettings.lead.effort },
+      mergedCatalogs[effectiveSettings.lead.agentId] ??
+        unavailableCatalog(effectiveSettings.lead.agentId),
     ),
   )
-  const settingsAvailable = pairCliReady && pairModelsAvailable
+  const settingsAvailable = leadCliReady && leadModelAvailable
 
   return (
     <main className="min-h-full bg-surface">
-      <form
-        className="mx-auto flex min-h-full w-full max-w-[64rem] flex-col px-section pt-section sm:px-spacious"
-        onSubmit={(event) => {
-          event.preventDefault()
-          if (effectiveSettings && settingsAvailable && worktreeSelectionValid) {
-            if (resolvedWorktreeInput) {
-              onCreate(effectiveSettings, resolvedWorktreeInput)
-            } else {
-              onCreate(effectiveSettings)
-            }
-          }
-        }}
-      >
+      <div className="mx-auto flex min-h-full w-full max-w-[48rem] flex-col px-section pt-section sm:px-spacious">
         <div className="flex-1">
           <button
             className="-ml-2 inline-flex h-8 items-center gap-2 rounded-control px-2 text-caption font-medium text-secondary hover:bg-surface-muted hover:text-primary"
@@ -235,6 +231,8 @@ export function SessionCreationView({
                     selected={scope === 'defaults'}
                     onSelect={() => {
                       setScope('defaults')
+                      setEditingRole(null)
+                      setProbeAgent(undefined)
                       setSettings(editorState.current?.settings)
                     }}
                   />
@@ -243,22 +241,30 @@ export function SessionCreationView({
                       <SlidersHorizontal aria-hidden="true" className="size-4" strokeWidth={1.75} />
                     }
                     title="Customize this Session"
-                    description="Adjust agents, models, or limits for this session"
+                    description="Adjust Lead Agent, models, or custom roles for this session"
                     selected={scope === 'custom'}
                     onSelect={() => {
                       setScope('custom')
                       if (
                         effectiveSettings &&
                         agentAvailability &&
-                        resolveActiveAgentPair(effectiveSettings).some(
-                          (agentId) => !(agentAvailability[agentId]?.available ?? true),
-                        )
+                        !(agentAvailability[effectiveSettings.lead.agentId]?.available ?? true)
                       ) {
-                        const [primaryAgentId, secondaryAgentId] = preferredReadyPair(
+                        const [nextLead] = preferredReadyLeadAndAdvisor(
                           runtimePreparation,
-                          resolveActiveAgentPair(effectiveSettings),
+                          effectiveSettings.lead.agentId,
+                          resolveAdvisorRole(effectiveSettings.roles)?.agentId ??
+                            effectiveSettings.lead.agentId,
                         )
-                        setSettings({ ...effectiveSettings, primaryAgentId, secondaryAgentId })
+                        setSettings({
+                          ...effectiveSettings,
+                          lead: {
+                            ...effectiveSettings.lead,
+                            agentId: nextLead,
+                            model: null,
+                            effort: null,
+                          },
+                        })
                       }
                     }}
                   />
@@ -274,21 +280,25 @@ export function SessionCreationView({
               ) : (
                 <SessionSettingsFields
                   idPrefix="new-session"
+                  scope="app"
                   settings={effectiveSettings}
                   modelCatalogs={mergedCatalogs}
                   agentAvailability={agentAvailability}
                   disabled={creating}
                   refreshing={loading || pairCatalogLoading}
                   showRefresh
+                  editingRole={editingRole}
+                  onEditingRoleChange={setEditingRole}
+                  onProbeAgent={setProbeAgent}
                   onChange={setSettings}
                   onRefresh={refreshCatalogs}
                 />
               )}
-              {!settingsAvailable && (!pairCatalogLoading || !pairCliReady) ? (
+              {!settingsAvailable && (!pairCatalogLoading || !leadCliReady) ? (
                 <output className="mb-section rounded-control bg-status-warning-muted px-group py-2 text-caption text-status-warning-foreground">
-                  {!pairCliReady
-                    ? 'One of the selected agents isn’t ready on this device. Customize this session or review agent setup before creating it.'
-                    : 'A saved model or effort isn’t available in this project. Customize this session before creating it.'}
+                  {!leadCliReady
+                    ? 'The selected Lead agent isn’t ready on this device. Customize this session or review agent setup before creating it.'
+                    : 'The saved Lead model or effort isn’t available in this project. Customize this session before creating it.'}
                 </output>
               ) : null}
             </>
@@ -318,17 +328,27 @@ export function SessionCreationView({
             </button>
             <button
               className="primary-action-button"
-              type="submit"
+              type="button"
               disabled={
                 !effectiveSettings ||
                 !settingsAvailable ||
                 !worktreeSelectionValid ||
+                editingRole !== null ||
                 loading ||
                 pairCatalogLoading ||
                 creating
               }
               data-busy={creating}
               aria-busy={creating}
+              onClick={() => {
+                if (effectiveSettings && settingsAvailable && worktreeSelectionValid) {
+                  if (resolvedWorktreeInput) {
+                    onCreate(effectiveSettings, resolvedWorktreeInput)
+                  } else {
+                    onCreate(effectiveSettings)
+                  }
+                }
+              }}
             >
               {creating ? <span className="primary-action-spinner" aria-hidden="true" /> : null}
               {creating
@@ -342,7 +362,7 @@ export function SessionCreationView({
             </button>
           </div>
         </footer>
-      </form>
+      </div>
     </main>
   )
 }
@@ -386,7 +406,8 @@ function DefaultSettingsSummary({
   modelCatalogs: DefaultSessionSettingsEditorState['modelCatalogs']
   onOpenAppDefaults: () => void
 }): React.JSX.Element {
-  const agentOrder = resolveActiveAgentPair(settings)
+  const activeRoles = settings.roles.filter((role) => !('retiredAt' in role && role.retiredAt))
+  const roleSlugsSummary = activeRoles.map((role) => `@${role.slug}`).join(', ')
   return (
     <section className="border-t border-border py-section" aria-labelledby="defaults-summary-title">
       <div className="flex flex-wrap items-start justify-between gap-group">
@@ -406,22 +427,19 @@ function DefaultSettingsSummary({
         aria-label="Current App default summary"
       >
         <div className="border-b border-border px-panel py-group">
-          <p className="text-tertiary">Agents</p>
-          <div className="mt-2 grid gap-group sm:grid-cols-2 sm:gap-0 sm:[&>*+*]:border-l sm:[&>*+*]:border-border sm:[&>*+*]:pl-section">
-            {agentOrder.map((agentId, index) => (
-              <AgentSummaryItem
-                key={agentId}
-                label={agentDisplayName(agentId)}
-                role={index === 0 ? 'Primary' : 'Secondary'}
-                value={`${modelDisplayName(settings.agents[agentId].model, modelCatalogs[agentId] ?? unavailableCatalog(agentId))} · ${settingValue(settings.agents[agentId].effort)}`}
-              />
-            ))}
+          <p className="text-tertiary">Lead Agent</p>
+          <div className="mt-2">
+            <AgentSummaryItem
+              label={agentDisplayName(settings.lead.agentId)}
+              roleLabel="Primary"
+              value={`${modelDisplayName(settings.lead.model, modelCatalogs[settings.lead.agentId] ?? unavailableCatalog(settings.lead.agentId))} · ${settingValue(settings.lead.effort)}`}
+            />
           </div>
         </div>
         <SummaryItem
           className="px-panel py-group"
-          label="Limits"
-          value={`${settings.maxDiscussionRounds} plan reviews · ${settings.maxReviewCycles} code reviews · ${settings.maxRepairAttempts} repairs`}
+          label={`Custom roles (${activeRoles.length})`}
+          value={roleSlugsSummary}
         />
       </div>
     </section>
@@ -441,7 +459,7 @@ function modelDisplayName(
 }
 
 function selectionIsAvailable(
-  selection: DefaultSessionSettings['agents']['claude'],
+  selection: Pick<AgentModelSelection, 'model' | 'effort'>,
   catalog: DefaultSessionSettingsEditorState['modelCatalogs']['claude'],
 ): boolean {
   if (selection.model === null) return true
@@ -472,11 +490,11 @@ function SummaryItem({
 
 function AgentSummaryItem({
   label,
-  role,
+  roleLabel,
   value,
 }: {
   label: string
-  role: 'Primary' | 'Secondary'
+  roleLabel: string
   value: string
 }): React.JSX.Element {
   return (
@@ -485,12 +503,12 @@ function AgentSummaryItem({
         <p className="text-secondary">{label}</p>
         <span
           className={
-            role === 'Primary'
-              ? 'rounded-full bg-status-info-muted px-2 py-0.5 text-caption font-medium text-status-info-foreground'
+            roleLabel === 'Primary' || roleLabel === 'Lead'
+              ? 'rounded-full bg-status-ready-muted px-2 py-0.5 text-caption font-medium text-status-ready-foreground'
               : 'rounded-full border border-border px-2 py-0.5 text-caption font-medium text-tertiary'
           }
         >
-          {role}
+          {roleLabel}
         </span>
       </div>
       <p className="mt-1 truncate font-medium text-primary" title={value}>

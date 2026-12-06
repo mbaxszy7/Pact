@@ -20,6 +20,7 @@ import {
   CONVERSATION_MARKDOWN_BYTES,
   CONVERSATION_WINDOW_MESSAGES,
   conversationMessageOrder,
+  LEAD_ROLE_ID,
 } from '@pact/contracts'
 
 import type { ConversationViewProjection } from './conversation-window'
@@ -346,14 +347,38 @@ export function useConversationTranscriptVirtualizer(
     const artifactGroups = history.window?.runArtifacts ?? []
     const latestArtifactIds = new Set(artifactGroups.map((group) => group.latestRunId))
     for (const run of snapshot?.runs ?? []) {
-      if ((!hasVisibleChanges(run) && !hasRecordingWarning(run)) || !latestArtifactIds.has(run.id))
-        continue
-      const replyIndex = result.findIndex(
+      if (!hasVisibleChanges(run) && !hasRecordingWarning(run)) continue
+      const isDelegatedSpecialistRun =
+        Boolean(run.delegationId) && (run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID
+      const exactRunRowIndex = result.findIndex(
         (row) =>
-          row.message?.replyToMessageId === run.userMessageId &&
-          row.message.agentId === run.agentId &&
+          row.message?.role === 'assistant' &&
+          row.message.runId === run.id &&
           row.message.outputSnapshot?.canonical !== false,
       )
+      // Preserve completed non-abandoned Lead turn segments along a multi-turn delegation chain
+      // so earlier Lead file edits remain visible right under their own Lead message.
+      const isDistinctCompletedSegment =
+        !isDelegatedSpecialistRun &&
+        exactRunRowIndex >= 0 &&
+        run.status === 'completed' &&
+        run.controlDisposition !== 'abandoned'
+      if (!latestArtifactIds.has(run.id) && !isDistinctCompletedSegment) continue
+      // Delegated specialist runs render their borderless WorkspaceChangesCard inside
+      // their Collapsible Expert Row rather than duplicating a separate changes row.
+      if (isDelegatedSpecialistRun && exactRunRowIndex >= 0) continue
+      const replyIndex =
+        exactRunRowIndex >= 0
+          ? exactRunRowIndex
+          : result.findIndex(
+              (row) =>
+                row.message?.replyToMessageId === run.userMessageId &&
+                row.message.agentId === run.agentId &&
+                (row.message.roleId ?? LEAD_ROLE_ID) === (run.roleId ?? LEAD_ROLE_ID) &&
+                !row.message.delegationId &&
+                !run.delegationId &&
+                row.message.outputSnapshot?.canonical !== false,
+            )
       if (run.outputSnapshots?.count && replyIndex < 0) continue
       const userIndex =
         replyIndex >= 0

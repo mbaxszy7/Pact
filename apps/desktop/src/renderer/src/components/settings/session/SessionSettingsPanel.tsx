@@ -3,12 +3,16 @@ import { useState } from 'react'
 
 import {
   agentDisplayName,
-  resolveActiveAgentPair,
-  type ActiveAgentPairInput,
+  LEAD_ROLE_ID,
+  resolveActiveRoles,
+  resolveConfiguredAgents,
   type CollaborationSession,
   type DefaultSessionSettings,
+  type RequestedAgentsInput,
+  type RevokeDelegationPolicyInput,
   type RuntimeAgentId,
   type RuntimePreparation,
+  type SessionSettings,
   type SessionSettingsEditorState,
 } from '@pact/contracts'
 
@@ -20,6 +24,7 @@ import {
   SessionSettingsFields,
   sessionSettingsEqual,
   useActivePairCatalogs,
+  type EditingRoleTarget,
   type SessionPairNotice,
 } from './SessionSettingsFields'
 
@@ -33,6 +38,9 @@ interface SessionSettingsPanelProps {
   onClose: () => void
   onRetry: () => void
   onSave: (settings: DefaultSessionSettings) => void
+  onRevokeDelegationPolicy?:
+    | ((input: Omit<RevokeDelegationPolicyInput, 'sessionId'>) => Promise<boolean>)
+    | undefined
 }
 
 const UNAMBIGUOUS_COLLABORATION_STATUSES: ReadonlySet<CollaborationSession['status']> = new Set([
@@ -44,56 +52,75 @@ const UNAMBIGUOUS_COLLABORATION_STATUSES: ReadonlySet<CollaborationSession['stat
 
 const ACTIVE_REBUILD_STAGES = new Set(['preparing', 'creating', 'seeding', 'unconfirmed'])
 
-function isAgentRetirementBlocked(
-  retiredAgent: RuntimeAgentId,
+function isLeadSwitchBlocked(
+  retiredLeadAgent: RuntimeAgentId,
   conversation?: ConversationViewProjection,
 ): boolean {
   if (!conversation) return false
-  const hasUnsettledRun = conversation.runs.some(
+
+  // Any active foreground run in this session blocks replacing the Lead CLI (mirrors assertSafeRoleReplacement).
+  const hasActiveRun = conversation.runs.some(
     (run) =>
       !run.forkSourceRunId &&
-      run.agentId === retiredAgent &&
-      ((run.controlDisposition !== 'abandoned' &&
-        ['starting', 'running', 'recovering'].includes(run.status)) ||
-        run.nativeEffectsState === 'pending' ||
+      run.controlDisposition !== 'abandoned' &&
+      ['starting', 'running', 'recovering'].includes(run.status),
+  )
+  if (hasActiveRun) return true
+
+  // Pending fork, queued message, or unfinished collaboration task blocks replacing Lead.
+  if (conversation.forkOperation?.ready === false) return true
+  if (conversation.queue?.input) return true
+  if (
+    conversation.collaborationTask &&
+    conversation.collaborationTask.status !== 'complete' &&
+    !conversation.collaborationTask.ending
+  ) {
+    return true
+  }
+
+  // Unsettled Lead runs & Lead native contexts are scoped strictly by roleId === 'lead' (I1 / I9).
+  const hasUnsettledLeadRun = conversation.runs.some(
+    (run) =>
+      !run.forkSourceRunId &&
+      (run.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
+      run.agentId === retiredLeadAgent &&
+      (run.nativeEffectsState === 'pending' ||
         run.nativeEffectsState === 'unknown' ||
         (run.controlDisposition !== 'abandoned' &&
           (run.dispatchPhase === 'possibly_sent' ||
             (run.dispatchPhase === 'accepted' && !run.nativeOutcome)))),
   )
-  if (hasUnsettledRun) return true
+  if (hasUnsettledLeadRun) return true
 
   if (
-    (conversation.pendingNativeInteractions ?? []).some((entry) => entry.agentId === retiredAgent)
+    (conversation.pendingNativeInteractions ?? []).some(
+      (entry) =>
+        (entry.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID && entry.agentId === retiredLeadAgent,
+    )
   ) {
     return true
   }
 
   if (
     (conversation.rebuildOperations ?? []).some(
-      (entry) => entry.agentId === retiredAgent && ACTIVE_REBUILD_STAGES.has(entry.operation.stage),
-    )
-  ) {
-    return true
-  }
-
-  if (conversation.rebuildInputRecovery?.agentId === retiredAgent) {
-    return true
-  }
-
-  if (
-    (conversation.sessionIssues?.agents ?? []).some(
       (entry) =>
-        entry.agentId === retiredAgent && entry.phase !== 'resolved' && entry.phase !== 'warning',
+        (entry.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
+        entry.agentId === retiredLeadAgent &&
+        ACTIVE_REBUILD_STAGES.has(entry.operation.stage),
     )
   ) {
+    return true
+  }
+
+  if (conversation.rebuildInputRecovery?.agentId === retiredLeadAgent) {
     return true
   }
 
   if (
     conversation.nativeContexts.some(
       (ctx) =>
-        ctx.agentId === retiredAgent &&
+        (ctx.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
+        ctx.agentId === retiredLeadAgent &&
         ((ctx.permissionRequests?.length ?? 0) > 0 ||
           ['responding', 'waiting_user', 'checking', 'rebuilding'].includes(
             ctx.continuationState ?? '',
@@ -107,88 +134,6 @@ function isAgentRetirementBlocked(
   return false
 }
 
-interface ThirdAgentReplacementRestriction {
-  nonRetirableAgents: readonly RuntimeAgentId[]
-  reason?: string | undefined
-}
-
-function resolveThirdAgentReplacementRestriction(
-  session: CollaborationSession,
-  currentPair: readonly [RuntimeAgentId, RuntimeAgentId],
-  conversation?: ConversationViewProjection,
-): ThirdAgentReplacementRestriction {
-  const liveSession = conversation?.session ?? session
-  const hasActiveRun =
-    liveSession.activity.state === 'agent_working' ||
-    liveSession.activity.state === 'recovering' ||
-    Boolean(
-      conversation?.runs.some(
-        (run) =>
-          !run.forkSourceRunId &&
-          run.controlDisposition !== 'abandoned' &&
-          ['starting', 'running', 'recovering'].includes(run.status),
-      ),
-    ) ||
-    conversation?.forkOperation?.ready === false ||
-    Boolean(
-      conversation?.messages.some((msg) => msg.role === 'user' && Boolean(msg.pendingAgentId)),
-    )
-  if (hasActiveRun) {
-    return {
-      nonRetirableAgents: currentPair,
-      reason:
-        'Primary and Secondary can swap anytime. Wait for active or recovering agent work to finish before bringing in the third agent.',
-    }
-  }
-
-  const hasQueuedWork =
-    Boolean(conversation?.queue?.input) ||
-    conversation?.queue?.returnedInput?.state === 'pending' ||
-    Boolean(conversation?.preparedInputContinuation) ||
-    Boolean(conversation?.relaySchedulingDecision)
-  if (hasQueuedWork) {
-    return {
-      nonRetirableAgents: currentPair,
-      reason:
-        'Primary and Secondary can swap anytime. Clear or finish queued messages before bringing in the third agent.',
-    }
-  }
-
-  const hasUnfinishedCollaboration =
-    conversation?.collaborationTask !== undefined
-      ? conversation.collaborationTask !== null &&
-        conversation.collaborationTask.status !== 'complete' &&
-        !conversation.collaborationTask.ending
-      : UNAMBIGUOUS_COLLABORATION_STATUSES.has(liveSession.status)
-  if (hasUnfinishedCollaboration) {
-    return {
-      nonRetirableAgents: currentPair,
-      reason:
-        'Primary and Secondary can swap anytime. Finish or stop the current /plan task before bringing in the third agent.',
-    }
-  }
-
-  const unsettledMembers = currentPair.filter((agentId) =>
-    isAgentRetirementBlocked(agentId, conversation),
-  )
-  if (unsettledMembers.length === currentPair.length) {
-    return {
-      nonRetirableAgents: currentPair,
-      reason:
-        'Primary and Secondary can swap anytime. Resolve pending agent approvals or recovery before bringing in the third agent.',
-    }
-  }
-  if (unsettledMembers.length === 1) {
-    const blockedName = agentDisplayName(unsettledMembers[0]!)
-    return {
-      nonRetirableAgents: unsettledMembers,
-      reason: `Primary and Secondary can swap anytime. Resolve ${blockedName}’s pending approvals or recovery before replacing ${blockedName}.`,
-    }
-  }
-
-  return { nonRetirableAgents: [] }
-}
-
 export function SessionSettingsPanel({
   editorState,
   runtimePreparation,
@@ -199,79 +144,150 @@ export function SessionSettingsPanel({
   onClose,
   onRetry,
   onSave,
+  onRevokeDelegationPolicy,
 }: SessionSettingsPanelProps): React.JSX.Element {
-  const [settings, setSettings] = useState<DefaultSessionSettings | undefined>(
+  const [settings, setSettings] = useState<SessionSettings | undefined>(
     editorState?.session.settings,
   )
+  const [editingRole, setEditingRole] = useState<EditingRoleTarget>(null)
+  const [probeAgent, setProbeAgent] = useState<RuntimeAgentId | undefined>()
+  const [revokingPolicyKey, setRevokingPolicyKey] = useState<string | null>(null)
+  const isSideChat = Boolean(editorState?.session.parentSessionId)
+  const liveSession = conversation?.session ?? editorState?.session
+  const sessionRevoking = Boolean(
+    liveSession && revokingPolicyKey?.startsWith(`${liveSession.id}:`),
+  )
+  const activeRoles = editorState ? resolveActiveRoles(editorState.session.settings.roles) : []
+  const activeWriteGrants =
+    !isSideChat && liveSession
+      ? (liveSession.autoApproveWriteGrants ?? []).flatMap((grant) => {
+          const matched = activeRoles.find(
+            (role) =>
+              role.id === grant.roleId &&
+              role.definitionRevision === grant.definitionRevision &&
+              role.agentId === grant.agentId,
+          )
+          return matched
+            ? [{ roleId: grant.roleId, slug: matched.slug, displayName: matched.displayName }]
+            : []
+        })
+      : []
+  const hasReadOnlyAutoApprove = Boolean(!isSideChat && liveSession?.autoApproveReadOnlyDelegations)
+  const hasDelegationLimitDisabled = Boolean(!isSideChat && liveSession?.delegationLimitDisabled)
+  const hasActiveSessionApprovals =
+    hasReadOnlyAutoApprove || hasDelegationLimitDisabled || activeWriteGrants.length > 0
+  const revokePolicy = (
+    key: string,
+    input: Omit<RevokeDelegationPolicyInput, 'sessionId'>,
+  ): void => {
+    if (!liveSession || !onRevokeDelegationPolicy || sessionRevoking) return
+    const scopedKey = `${liveSession.id}:${key}`
+    setRevokingPolicyKey(scopedKey)
+    void onRevokeDelegationPolicy(input).finally(() => {
+      setRevokingPolicyKey((current) => (current === scopedKey ? null : current))
+    })
+  }
   const hasChanges = Boolean(
     editorState && settings && !sessionSettingsEqual(settings, editorState.session.settings),
   )
   const agentAvailability = deriveAgentAvailability(runtimePreparation)
-  const currentPair = editorState ? resolveActiveAgentPair(editorState.session.settings) : undefined
-  const replacementRestriction =
-    editorState && currentPair
-      ? resolveThirdAgentReplacementRestriction(editorState.session, currentPair, conversation)
-      : undefined
-  const nonRetirableAgents = replacementRestriction?.nonRetirableAgents ?? []
-  const nextPair = settings ? resolveActiveAgentPair(settings) : undefined
-  const retiredDisallowed = Boolean(
-    nextPair && nonRetirableAgents.some((agentId) => !nextPair.includes(agentId)),
+  const currentLead = editorState?.session.settings.lead.agentId
+  const currentAgents = editorState ? resolveConfiguredAgents(editorState.session.settings) : []
+  const configuredNextAgents = settings ? resolveConfiguredAgents(settings) : undefined
+  const nextAgents =
+    configuredNextAgents && probeAgent && !configuredNextAgents.includes(probeAgent)
+      ? [...configuredNextAgents, probeAgent]
+      : configuredNextAgents
+  const leadSwitchBlocked = Boolean(
+    editorState &&
+    currentLead &&
+    settings &&
+    settings.lead.agentId !== currentLead &&
+    isLeadSwitchBlocked(currentLead, conversation),
   )
   const bridgeLoader =
     typeof window !== 'undefined' &&
     editorState &&
     typeof window.pact?.getSessionSettings === 'function'
-      ? (pair: ActiveAgentPairInput) => window.pact.getSessionSettings(editorState.session.id, pair)
+      ? (agents: RequestedAgentsInput) =>
+          window.pact.getSessionSettings(editorState.session.id, agents)
       : undefined
   const { fetchedCatalogs, sameSource, pairCatalogLoading, refreshCatalogs } =
     useActivePairCatalogs({
       editorState,
       baseCatalogs: editorState?.modelCatalogs,
-      activePair: nextPair,
+      requestedAgents: nextAgents,
       agentAvailability,
       enabled: Boolean(editorState && settings),
-      loadForPair: bridgeLoader,
+      loadForAgents: bridgeLoader,
       onFallbackRefresh: onRetry,
     })
   const mergedCatalogs = editorState
     ? resolveMergedSessionModelCatalogs(editorState.modelCatalogs, fetchedCatalogs, sameSource)
     : undefined
-  const retiredFullAccessAgent =
-    editorState && currentPair && nextPair && !retiredDisallowed
-      ? currentPair.find(
-          (agentId) =>
-            !nextPair.includes(agentId) &&
-            editorState.session.settings.permissionModes?.[agentId] === 'full',
-        )
-      : undefined
-  const pairNotice: SessionPairNotice | undefined =
-    nonRetirableAgents.length === 2 && replacementRestriction?.reason
-      ? { tone: 'info', text: replacementRestriction.reason }
-      : retiredFullAccessAgent
+  const switchingLeadFromFullAccess = Boolean(
+    editorState &&
+    currentLead &&
+    settings &&
+    settings.lead.agentId !== currentLead &&
+    !leadSwitchBlocked &&
+    editorState.session.settings.lead.permissionMode === 'full',
+  )
+  const pairNotice: SessionPairNotice | undefined = isSideChat
+    ? {
+        tone: 'info',
+        text: 'Side chat settings are inherited from the main session and cannot be edited.',
+      }
+    : leadSwitchBlocked
+      ? {
+          tone: 'info',
+          text: `Resolve ${agentDisplayName(currentLead!)}’s active work or recovery before switching the Lead agent.`,
+        }
+      : switchingLeadFromFullAccess
         ? {
             tone: 'warning',
-            text: `${agentDisplayName(retiredFullAccessAgent)} Full access resets to Ask when removed from this session’s active pair.`,
+            text: `${agentDisplayName(currentLead!)} Full access resets when switching the Lead agent.`,
           }
-        : replacementRestriction?.reason
-          ? { tone: 'info', text: replacementRestriction.reason }
+        : currentAgents.length > 0 &&
+            UNAMBIGUOUS_COLLABORATION_STATUSES.has(
+              (conversation?.session ?? editorState?.session)?.status ?? 'idle',
+            )
+          ? {
+              tone: 'info',
+              text: 'Active workflow turns keep their current settings until they finish.',
+            }
           : undefined
+
+  const editingRoleRecord =
+    editingRole?.kind === 'edit' && settings
+      ? resolveActiveRoles(settings.roles).find((role) => role.id === editingRole.roleId)
+      : undefined
+  const roleEditorFormId = editorState ? `session-role-editor-${editorState.session.id}` : undefined
+  const headerTitle =
+    editingRole === null
+      ? 'Session settings'
+      : editingRole.kind === 'edit' && editingRoleRecord
+        ? `Edit @${editingRoleRecord.slug}`
+        : 'Add session role'
+  const headerSubtitle =
+    editingRole === null
+      ? 'Inherited from App Settings. Changes affect this session only.'
+      : 'Applies to this session only.'
 
   return (
     <section
       className="flex h-full min-h-0 flex-col bg-surface-raised"
       aria-labelledby="session-settings-title"
     >
-      <header className="flex shrink-0 items-start justify-between gap-group border-b border-border p-section">
-        <div>
-          <h2 id="session-settings-title" className="text-subtitle font-medium tracking-[-0.015em]">
-            Session settings
+      <header className="flex shrink-0 items-start justify-between gap-group border-b border-border px-panel py-3.5">
+        <div className="min-w-0">
+          <h2 id="session-settings-title" className="text-[15px] font-medium tracking-[-0.01em]">
+            {headerTitle}
           </h2>
-          <p className="mt-1 text-caption text-secondary">
-            Applies to new turns in this session; active responses keep their current settings.
-          </p>
+          <p className="mt-0.5 text-caption leading-snug text-secondary">{headerSubtitle}</p>
         </div>
         <button
-          className="grid size-8 place-items-center rounded-control border border-border bg-surface-raised text-primary hover:bg-surface-muted"
+          className="grid size-8 shrink-0 place-items-center rounded-control border border-border bg-surface-raised text-primary hover:bg-surface-muted"
           type="button"
           aria-label="Close Session settings"
           onClick={onClose}
@@ -280,7 +296,7 @@ export function SessionSettingsPanel({
         </button>
       </header>
 
-      <div className="min-h-0 flex-1 overflow-auto px-section">
+      <div className="min-h-0 flex-1 overflow-auto px-panel">
         {loading && !editorState ? (
           <div className="space-y-group py-section" aria-busy="true">
             <div className="h-28 animate-pulse rounded-card bg-surface-muted" />
@@ -305,39 +321,178 @@ export function SessionSettingsPanel({
         ) : null}
 
         {editorState && settings && mergedCatalogs ? (
-          <SessionSettingsFields
-            idPrefix={`session-${editorState.session.id}`}
-            settings={settings}
-            modelCatalogs={mergedCatalogs}
-            agentAvailability={agentAvailability}
-            existingPair={currentPair}
-            lockedPair={nonRetirableAgents.length === 2 ? currentPair : undefined}
-            nonRetirableAgents={nonRetirableAgents.length > 0 ? nonRetirableAgents : undefined}
-            pairNotice={pairNotice}
-            disabled={saving}
-            refreshing={loading || pairCatalogLoading}
-            showRefresh
-            compact
-            onChange={setSettings}
-            onRefresh={refreshCatalogs}
-          />
+          <>
+            <SessionSettingsFields
+              idPrefix={`session-${editorState.session.id}`}
+              scope="session"
+              settings={settings}
+              modelCatalogs={mergedCatalogs}
+              agentAvailability={agentAvailability}
+              pairNotice={pairNotice}
+              disabled={saving || isSideChat}
+              refreshing={loading || pairCatalogLoading}
+              showRefresh={!isSideChat}
+              compact
+              editingRole={editingRole}
+              roleEditorFormId={roleEditorFormId}
+              onEditingRoleChange={setEditingRole}
+              onProbeAgent={setProbeAgent}
+              onChange={setSettings}
+              onRefresh={refreshCatalogs}
+            />
+            {editingRole === null && hasActiveSessionApprovals ? (
+              <section
+                aria-label="Active session approvals"
+                data-session-approvals-section
+                className="border-t border-border py-4"
+              >
+                <div className="mb-2.5">
+                  <h3 className="text-caption font-medium text-primary">
+                    Active session approvals
+                  </h3>
+                  <p className="mt-0.5 text-caption text-tertiary">
+                    Temporary overrides granted during this session.
+                  </p>
+                </div>
+                <ul className="divide-y divide-border overflow-hidden rounded-card border border-border bg-surface">
+                  {hasReadOnlyAutoApprove ? (
+                    <li
+                      data-session-approval-item="read_only_auto_approve"
+                      className="flex items-center justify-between gap-3 px-3 py-2.5"
+                    >
+                      <div className="min-w-0">
+                        <p className="truncate text-caption font-medium text-primary">
+                          Read-only consultations
+                        </p>
+                        <p className="truncate text-caption text-secondary">
+                          Auto-approved in this session
+                        </p>
+                      </div>
+                      {onRevokeDelegationPolicy ? (
+                        <button
+                          type="button"
+                          disabled={sessionRevoking}
+                          aria-label="Reset read-only consultation auto-approval"
+                          onClick={() => revokePolicy('ro', { kind: 'read_only_auto_approve' })}
+                          className="pact-pressable h-7 shrink-0 cursor-pointer rounded-control border border-border bg-surface-raised px-2.5 text-caption font-medium text-secondary transition-colors hover:border-border-strong hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
+                        >
+                          {revokingPolicyKey === `${liveSession?.id}:ro` ? 'Resetting…' : 'Reset'}
+                        </button>
+                      ) : null}
+                    </li>
+                  ) : null}
+                  {hasDelegationLimitDisabled ? (
+                    <li
+                      data-session-approval-item="delegation_limit_disabled"
+                      className="flex items-center justify-between gap-3 px-3 py-2.5"
+                    >
+                      <div className="min-w-0">
+                        <p className="truncate text-caption font-medium text-primary">
+                          Per-message delegation limit
+                        </p>
+                        <p className="truncate text-caption text-secondary">
+                          Disabled in this session
+                        </p>
+                      </div>
+                      {onRevokeDelegationPolicy ? (
+                        <button
+                          type="button"
+                          disabled={sessionRevoking}
+                          aria-label="Reset per-message delegation limits"
+                          onClick={() =>
+                            revokePolicy('limit', { kind: 'delegation_limit_disabled' })
+                          }
+                          className="pact-pressable h-7 shrink-0 cursor-pointer rounded-control border border-border bg-surface-raised px-2.5 text-caption font-medium text-secondary transition-colors hover:border-border-strong hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
+                        >
+                          {revokingPolicyKey === `${liveSession?.id}:limit`
+                            ? 'Resetting…'
+                            : 'Reset'}
+                        </button>
+                      ) : null}
+                    </li>
+                  ) : null}
+                  {activeWriteGrants.map((grant) => (
+                    <li
+                      key={grant.roleId}
+                      data-session-approval-item={`write:${grant.slug}`}
+                      className="flex items-center justify-between gap-3 px-3 py-2.5"
+                    >
+                      <div className="min-w-0">
+                        <p className="truncate text-caption font-medium text-primary">
+                          @{grant.slug} file edits
+                        </p>
+                        <p className="truncate text-caption text-secondary">
+                          Allowed without asking in this session
+                        </p>
+                      </div>
+                      {onRevokeDelegationPolicy ? (
+                        <button
+                          type="button"
+                          disabled={sessionRevoking}
+                          aria-label={`Reset edit auto-approval for @${grant.slug}`}
+                          onClick={() =>
+                            revokePolicy(`write:${grant.roleId}`, {
+                              kind: 'write_role_grant',
+                              roleId: grant.roleId,
+                            })
+                          }
+                          className="pact-pressable h-7 shrink-0 cursor-pointer rounded-control border border-border bg-surface-raised px-2.5 text-caption font-medium text-secondary transition-colors hover:border-border-strong hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
+                        >
+                          {revokingPolicyKey === `${liveSession?.id}:write:${grant.roleId}`
+                            ? 'Resetting…'
+                            : 'Reset'}
+                        </button>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            ) : null}
+          </>
         ) : null}
       </div>
 
-      {editorState && settings ? (
-        <footer className="flex shrink-0 items-center justify-end gap-group border-t border-border bg-surface-raised p-group">
-          <button
-            className="primary-action-button"
-            type="button"
-            disabled={saving || loading || pairCatalogLoading || !hasChanges || retiredDisallowed}
-            data-busy={saving}
-            aria-busy={saving}
-            onClick={() => onSave(settings)}
-          >
-            {saving ? <span className="primary-action-spinner" aria-hidden="true" /> : null}
-            {saving ? 'Saving' : 'Save changes'}
-          </button>
-        </footer>
+      {editorState && settings && !isSideChat ? (
+        editingRole !== null ? (
+          <footer className="flex shrink-0 items-center justify-between gap-group border-t border-border bg-surface-raised px-panel py-3">
+            <button
+              className="h-8 rounded-control px-3 text-caption font-medium text-secondary hover:bg-row-hover hover:text-primary"
+              type="button"
+              disabled={saving}
+              onClick={() => {
+                setEditingRole(null)
+                setProbeAgent(undefined)
+              }}
+            >
+              Cancel
+            </button>
+            <button
+              className="primary-action-button"
+              type="submit"
+              form={roleEditorFormId}
+              disabled={saving}
+            >
+              Save role
+            </button>
+          </footer>
+        ) : (
+          <footer className="flex shrink-0 items-center justify-between gap-group border-t border-border bg-surface-raised px-panel py-3">
+            <span className="text-caption text-tertiary">
+              {hasChanges ? 'Unsaved changes' : 'Up to date'}
+            </span>
+            <button
+              className="primary-action-button"
+              type="button"
+              disabled={saving || loading || pairCatalogLoading || !hasChanges || leadSwitchBlocked}
+              data-busy={saving}
+              aria-busy={saving}
+              onClick={() => onSave(settings)}
+            >
+              {saving ? <span className="primary-action-spinner" aria-hidden="true" /> : null}
+              {saving ? 'Saving' : 'Save changes'}
+            </button>
+          </footer>
+        )
       ) : null}
     </section>
   )

@@ -7,15 +7,14 @@ import {
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
-import {
-  agentDisplayName,
-  type AgentRun,
-  type CollaborationSession,
-  type RuntimeAgentId,
-  type SessionPermissionMode,
-  type SessionPermissionSaveInput,
+import type {
+  AgentRun,
+  CollaborationSession,
+  RuntimeAgentId,
+  SessionPermissionMode,
+  SessionPermissionSaveInput,
 } from '@pact/contracts'
 
 const modes = {
@@ -48,7 +47,7 @@ function focusConfirmationCancel(button: HTMLButtonElement | null): void {
 /** One next-task choice, with the active Run's frozen scope described in existing help. */
 export function PermissionMenu({
   session,
-  agent = session.settings.primaryAgentId,
+  agent = session.settings.lead.agentId,
   run,
   busy,
   disabled,
@@ -80,7 +79,7 @@ export function PermissionMenu({
       mounted.current = false
     }
   }, [])
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!visible) {
       resumeFocus.current =
         open.current &&
@@ -92,10 +91,12 @@ export function PermissionMenu({
       trigger.current?.focus({ preventScroll: true })
     }
   }, [visible])
-  const fullName = agentDisplayName(agent)
-  const shortName = agent === 'claude' ? 'Claude' : agent === 'codex' ? 'Codex' : 'Antigravity'
+  const roleLabel = 'Lead'
   const fallbackMode: SessionPermissionMode = agent === 'codex' ? 'native' : 'ask'
-  const selected = session.settings.permissionModes?.[agent] ?? fallbackMode
+  const selected: SessionPermissionMode =
+    agent === session.settings.lead.agentId
+      ? (session.settings.lead.permissionMode ?? fallbackMode)
+      : fallbackMode
   const { label, Icon } = modes[selected]
   const current =
     run?.agentId === agent && (busy || ['starting', 'running', 'recovering'].includes(run.status))
@@ -157,7 +158,7 @@ export function PermissionMenu({
         popoverTarget={id}
         disabled={disabled || saving}
         title={`Permissions for the next task: ${label}.${currentScope ? ` ${currentScope}` : ''}`}
-        aria-label={`${fullName} permissions for the next task: ${label}`}
+        aria-label={`${roleLabel} permissions for the next task: ${label}`}
         aria-haspopup="menu"
         aria-expanded={expanded}
         style={{ anchorName: anchor }}
@@ -169,7 +170,7 @@ export function PermissionMenu({
           strokeWidth={1.75}
         />
         <span className={`truncate ${selected === 'full' ? 'text-status-warning-foreground' : ''}`}>
-          {shortName} · {label}
+          {label}
         </span>
         <ChevronDown aria-hidden="true" className="pact-agent-chevron size-3 shrink-0" />
       </button>
@@ -197,9 +198,9 @@ export function PermissionMenu({
           maxHeight: 'calc(100dvh - 64px)',
         }}
         className="pact-agent-popover pact-composer-popover"
-        aria-label={`${fullName} permissions`}
+        aria-label={`${roleLabel} permissions`}
       >
-        <p className="pact-composer-menu-heading">{fullName} permissions</p>
+        <p className="pact-composer-menu-heading">{roleLabel} permissions</p>
         {!confirming &&
           (['native', 'ask', 'auto', 'full'] as const).map((mode) => {
             const option = modes[mode]
@@ -228,14 +229,14 @@ export function PermissionMenu({
         {confirming ? (
           <section id={`${id}-confirmation`} className="mt-1 px-3 pt-1 pb-1">
             <p className="font-medium text-status-warning-foreground">
-              Enable Full access for {fullName}?
+              Enable Full access for {roleLabel}?
             </p>
             <p className="mt-1.5 leading-relaxed text-secondary">
               Allow file edits and network access beyond this project without asking first. Built-in
               safety limits and plan or question prompts still apply.
             </p>
             <p className="mt-1.5 leading-relaxed text-secondary">
-              Applies only to {fullName} in this session.
+              Applies only to {roleLabel} in this session.
             </p>
             <div className="mt-2.5 flex justify-end gap-1.5">
               <button

@@ -244,7 +244,7 @@ export function RuntimePreparationView({
 }: RuntimePreparationViewProps): React.JSX.Element {
   const readiness = new Map(preparation?.agents.map((agent) => [agent.agentId, agent]))
   const readyCount = preparation?.agents.filter((agent) => agent.state === 'ready').length ?? 0
-  const ready = readyCount >= 2
+  const ready = readyCount >= 1
   return (
     <section
       className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-canvas text-primary"
@@ -279,13 +279,13 @@ export function RuntimePreparationView({
                 </h1>
                 <p className="mt-group max-w-[60ch] text-body leading-relaxed text-secondary">
                   Uses Claude Code, Codex, and Antigravity installed on this device. Connect at
-                  least 2 to get started.
+                  least 1 to get started.
                 </p>
               </div>
               <div className="justify-self-start sm:justify-self-end">
                 <AgentBridge preparation={preparation} loading={loading} />
                 <p className="mt-2 text-center text-caption text-tertiary tabular-nums">
-                  {loading ? 'Checking locally…' : `${readyCount} of 3 ready · Minimum 2 required`}
+                  {loading ? 'Checking locally…' : `${readyCount} of 3 ready · Minimum 1 required`}
                 </p>
               </div>
             </div>
@@ -341,7 +341,7 @@ export function RuntimePreparationView({
                     ? canReturnToWorkspace
                       ? 'Ready to use in your sessions.'
                       : 'Next: choose your default session settings.'
-                    : 'Connect at least two coding agents, then click Check again.'}
+                    : 'Connect at least one coding agent, then click Check again.'}
                 </span>
               </output>
               <button

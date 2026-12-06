@@ -112,14 +112,14 @@ describe('validateReviewFixComposerDraft & buildFindingsRefreshKey', () => {
       }),
     ).toEqual({ ok: true, note: '', attachDraftComments: false })
 
-    // Pure @targetActor normalizes to empty note (so Composer clears on dispatch without redundant "@codex").
+    // Retired legacy @codex mention is rejected cleanly.
     expect(
       validateReviewFixComposerDraft({
         ...baseInput,
         document: doc('@codex   '),
         hasDraftComments: true,
-      }),
-    ).toEqual({ ok: true, note: '', attachDraftComments: true })
+      }).ok,
+    ).toBe(false)
 
     // Plain user note passes cleanly.
     expect(

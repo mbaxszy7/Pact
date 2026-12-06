@@ -13,7 +13,7 @@ describe('MessageMarkdown Pact badges', () => {
   it.each(['plan', 'review', 'build'])(
     'decorates /%s while preserving original text and comment coordinates',
     (command) => {
-      const content = `@codex /${command} Inspect this change.`
+      const content = `/${command} Inspect this change.`
       const { container, rerender } = render(
         <MessageMarkdown content={content} skills={[]} onOpenProjectFile={() => undefined} />,
       )
@@ -25,8 +25,8 @@ describe('MessageMarkdown Pact badges', () => {
       selection.removeAllRanges()
       selection.addRange(range)
       expect(selectedTextRange(container, selection)).toEqual({
-        startOffset: 7,
-        endOffset: 8 + command.length,
+        startOffset: 0,
+        endOffset: 1 + command.length,
         quote: `/${command}`,
       })
       expect(
@@ -44,9 +44,19 @@ describe('MessageMarkdown Pact badges', () => {
     },
   )
 
-  it('decorates a completed command without trailing whitespace', () => {
-    render(<MessageMarkdown content="/review" skills={[]} onOpenProjectFile={() => undefined} />)
+  it('decorates a completed command without trailing whitespace and uppercase historical /BUILD', () => {
+    const { rerender } = render(
+      <MessageMarkdown content="/review" skills={[]} onOpenProjectFile={() => undefined} />,
+    )
     expect(screen.getByTitle('Pact · review').textContent).toBe('/review')
+    rerender(
+      <MessageMarkdown
+        content="/BUILD Ship legacy task"
+        skills={[]}
+        onOpenProjectFile={() => undefined}
+      />,
+    )
+    expect(screen.getByTitle('Pact · build').textContent).toBe('/BUILD')
   })
 
   it.each([
@@ -56,6 +66,7 @@ describe('MessageMarkdown Pact badges', () => {
     '> /plan quoted',
     '/plan /review conflicting commands',
     '@all /plan conflicting route',
+    '@codex /plan retired agent prefix',
   ])('does not decorate ordinary Markdown or invalid prefixes: %s', (content) => {
     const { container } = render(
       <MessageMarkdown content={content} skills={[]} onOpenProjectFile={() => undefined} />,

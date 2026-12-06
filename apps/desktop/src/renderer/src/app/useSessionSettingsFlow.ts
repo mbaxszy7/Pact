@@ -1,15 +1,16 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useRef, useState } from 'react'
 
-import type {
-  AppInfo,
-  DefaultSessionSettings,
-  DefaultSessionSettingsEditorState,
-  ProjectCatalogState,
-  RuntimeAgentId,
-  RuntimePreparation,
-  SessionCreateWorktreeInput,
-  SessionSettingsEditorState,
+import {
+  resolveConfiguredAgents,
+  type AppInfo,
+  type DefaultSessionSettings,
+  type DefaultSessionSettingsEditorState,
+  type ProjectCatalogState,
+  type RuntimeAgentId,
+  type RuntimePreparation,
+  type SessionCreateWorktreeInput,
+  type SessionSettingsEditorState,
 } from '@pact/contracts'
 
 import type { SettingsPage } from '../components/workspace/SettingsNavigation'
@@ -111,6 +112,14 @@ export function useRuntimePreparationFlow({
     if (preparation?.firstUse) {
       await runtimePreparationQuery.refetch()
       setShowFirstUseDefaults(false)
+    } else {
+      queryClient.setQueryData<RuntimePreparation>(
+        foundationQueryKeys.runtimePreparation,
+        (current) =>
+          current
+            ? { ...current, defaultConfiguredAgents: resolveConfiguredAgents(nextSettings) }
+            : current,
+      )
     }
   }
 
@@ -297,7 +306,11 @@ export function useSessionSettingsFlow({
     nextSettings: DefaultSessionSettings,
   ): Promise<void> => {
     const selectionEpoch = userSelectionEpochRef.current
-    const editor = await sessionWorkspace.saveSettings(sessionId, nextSettings)
+    const expectedRevision =
+      sessionSettingsEditorState?.session.id === sessionId
+        ? sessionSettingsEditorState.session.settingsRevision
+        : undefined
+    const editor = await sessionWorkspace.saveSettings(sessionId, nextSettings, expectedRevision)
     if (editor && selectionEpoch === userSelectionEpochRef.current)
       setSessionSettingsEditorState(editor)
   }

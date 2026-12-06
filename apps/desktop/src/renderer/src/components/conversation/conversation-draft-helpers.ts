@@ -6,6 +6,9 @@ import type {
   NativeContextRebuildInput,
   NativeInputValues,
   NativePermissionRequest,
+  RevokeDelegationPolicyInput,
+  RoleDelegationApprovalKind,
+  RoleDelegationDecision,
   RuntimeAgentId,
   SkillSelection,
 } from '@pact/contracts'
@@ -77,18 +80,6 @@ export interface ConversationHistoryControls {
   decisionDraft?: DecisionAnswerDraft | undefined
   setDecisionDraft?: ((draft: DecisionAnswerDraft) => boolean) | undefined
   clearDecisionDraft?: ((keepInMessage: boolean) => boolean) | undefined
-  informationCancellation?:
-    | {
-        request: import('@pact/contracts').RelaySchedulingDecision
-        status: 'submitting' | 'checking_receipt' | 'receipt_unconfirmed'
-        error?: string | undefined
-      }
-    | undefined
-  cancelledInformationDecisionId?: string | undefined
-  cancelPreparedInformation?:
-    | ((request: import('@pact/contracts').RelaySchedulingDecision) => Promise<boolean>)
-    | undefined
-  checkInformationCancellation?: (() => Promise<boolean>) | undefined
   collapseEarlierResponses?: ((runId: string) => Promise<void>) | undefined
   setSnapshotFoldGuard?: ((guard: (() => boolean) | undefined) => void) | undefined
   queueActions?: {
@@ -140,13 +131,15 @@ export interface ConversationHistoryControls {
     userMessageId: string,
     agentId: RuntimeAgentId,
     before?: { createdAt: string; id: string },
+    roleId?: string,
   ) => Promise<void>
   closeRunArtifacts: () => void
-  loadingArtifacts?: { userMessageId: string; agentId: RuntimeAgentId } | undefined
+  loadingArtifacts?: { userMessageId: string; agentId: RuntimeAgentId; roleId?: string } | undefined
   artifactError?:
     | {
         userMessageId: string
         agentId: RuntimeAgentId
+        roleId?: string
         message: string
         before?: { createdAt: string; id: string } | undefined
       }
@@ -493,8 +486,6 @@ export interface ConversationFlow {
     decision?: DecisionReplyContext,
     replaceTask?: ConversationSendInput['replaceTask'],
   ): Promise<boolean>
-  acceptPeerProposal(proposalId: string): Promise<boolean>
-  dismissPeerProposal(proposalId: string): Promise<boolean>
   saveCommentDraft(input: CommentDraftInputWithoutRevision): Promise<CommentDraftSaveOutcome>
   removeCommentDraft(commentId: string): Promise<boolean>
   undoWorkspaceChanges(changeSetId: string, path?: string): Promise<boolean>
@@ -504,6 +495,12 @@ export interface ConversationFlow {
     decision: import('@pact/contracts').NativePermissionDecision,
   ): Promise<boolean>
   respondNativeInput(input: import('@pact/contracts').NativeInputRespond): Promise<boolean>
+  respondRoleDelegation?(
+    delegationId: string,
+    decision: RoleDelegationDecision,
+    expectedApprovalKind?: RoleDelegationApprovalKind,
+  ): Promise<boolean>
+  revokeDelegationPolicy?(input: Omit<RevokeDelegationPolicyInput, 'sessionId'>): Promise<boolean>
   nativeInputDrafts: Record<string, NativeInputDraft>
   setNativeInputDraft(
     this: void,
@@ -634,20 +631,7 @@ export function shouldClearComposerAfterAck(
   return currentComposer === pending.composerSnapshot
 }
 
-export const INFORMATION_CANCELLATION_ITEMS = 32
-
-export interface InformationCancellation {
-  request: import('@pact/contracts').RelaySchedulingDecision
-  input: import('@pact/contracts').RelayDecisionAnswer
-  declaration?: import('@pact/contracts').UserInformationDeclaration | undefined
-  status: 'submitting' | 'checking_receipt' | 'receipt_unconfirmed'
-  busy: boolean
-  error?: string | undefined
-}
-
 export interface SessionOperationState {
-  informationCancellation?: InformationCancellation | undefined
-  cancelledInformationDecisionId?: string | undefined
   choosingImages?: boolean | undefined
   sendingOperationId?: string | undefined
   stoppingOperationId?: string | undefined

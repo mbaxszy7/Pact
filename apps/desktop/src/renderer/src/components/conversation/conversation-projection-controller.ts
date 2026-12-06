@@ -77,11 +77,14 @@ export interface ConversationProjectionSnapshot {
   readonly activityError: { runId: string; message: string } | undefined
   readonly historyResyncToken: number
   readonly gapRecoveryPending: boolean
-  readonly loadingArtifacts: { userMessageId: string; agentId: RuntimeAgentId } | undefined
+  readonly loadingArtifacts:
+    | { userMessageId: string; agentId: RuntimeAgentId; roleId?: string }
+    | undefined
   readonly artifactError:
     | {
         userMessageId: string
         agentId: RuntimeAgentId
+        roleId?: string
         message: string
         before?: { createdAt: string; id: string } | undefined
       }
@@ -205,11 +208,14 @@ export class ConversationProjectionController {
   private gapRecoveryActive = false
   private gapRecoveryExhausted = false
   private gapRecoveryBudget: GapRecoveryBudget | undefined
-  private loadingArtifacts: { userMessageId: string; agentId: RuntimeAgentId } | undefined
+  private loadingArtifacts:
+    | { userMessageId: string; agentId: RuntimeAgentId; roleId?: string }
+    | undefined
   private artifactError:
     | {
         userMessageId: string
         agentId: RuntimeAgentId
+        roleId?: string
         message: string
         before?: { createdAt: string; id: string } | undefined
       }
@@ -676,6 +682,9 @@ export class ConversationProjectionController {
       this.readPending = false
       this.failedCommentBatchKey = undefined
       this.commitWindow(next)
+      if (!pending || pending.patches.length === 0) {
+        this.callbacks.onCatalogSessionPatch?.(next.view.session)
+      }
       if (pending) {
         const bufferExpired = !pending.overflow && this.perfNow() >= pending.deadline
         const overflowed = pending.overflow || bufferExpired
@@ -1350,6 +1359,7 @@ export class ConversationProjectionController {
           this.expandedActivityBody = undefined
         }
         this.commitWindow(next)
+        this.callbacks.onCatalogSessionPatch?.(next.view.session)
         if (effectiveDirection !== 'around' || recovered) {
           if (this.pendingAroundMessage === navigationTarget) this.pendingAroundMessage = undefined
           return
@@ -1443,6 +1453,7 @@ export class ConversationProjectionController {
     userMessageId: string,
     agentId: RuntimeAgentId,
     before?: { createdAt: string; id: string },
+    roleId?: string,
   ): Promise<void> {
     const current = this.window
     const targetSessionId = this.sessionId
@@ -1450,7 +1461,7 @@ export class ConversationProjectionController {
     const generation = this.requestGeneration
     const controller = new AbortController()
     this.artifactRequest = controller
-    this.loadingArtifacts = { userMessageId, agentId }
+    this.loadingArtifacts = { userMessageId, agentId, ...(roleId ? { roleId } : {}) }
     this.artifactError = undefined
     this.emit()
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -1471,6 +1482,7 @@ export class ConversationProjectionController {
             sessionId: targetSessionId,
             userMessageId,
             agentId,
+            ...(roleId ? { roleId } : {}),
             ...(before ? { before } : {}),
             incarnation: current.view.observation.incarnation,
           }),
@@ -1504,6 +1516,7 @@ export class ConversationProjectionController {
         this.artifactError = {
           userMessageId,
           agentId,
+          ...(roleId ? { roleId } : {}),
           before,
           message: error instanceof Error ? error.message : 'Saved change history could not load.',
         }

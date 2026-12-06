@@ -13,6 +13,8 @@ import type {
   RpcResult,
 } from '@pact/contracts'
 
+import { defaultBuiltInSessionAdvisorRole } from '@pact/contracts'
+
 import type { SessionWorkspaceFlow } from '../workspace/useSessionWorkspace'
 
 import { useSideChatFlow } from '../../app/useSideChatFlow'
@@ -997,16 +999,8 @@ describe('Selected Session synchronization', () => {
       hasUnread: false,
       settingsRevision: 1,
       settings: {
-        primaryAgentId: 'codex',
-        secondaryAgentId: 'claude',
-        agents: {
-          claude: { model: null, effort: null, speed: 'native' },
-          codex: { model: null, effort: null, speed: 'native' },
-          agy: { model: null, effort: null, speed: 'native' },
-        },
-        maxDiscussionRounds: 3,
-        maxReviewCycles: 2,
-        maxRepairAttempts: 2,
+        lead: { agentId: 'codex', model: null, effort: null, speed: 'native' },
+        roles: [defaultBuiltInSessionAdvisorRole('claude')],
       },
       createdAt: timestamp,
       updatedAt: timestamp,

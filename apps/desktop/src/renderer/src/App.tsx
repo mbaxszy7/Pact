@@ -32,10 +32,6 @@ import {
 } from './components/runtime-preparation/RuntimePreparationView'
 import { AppearanceSettingsView } from './components/settings/appearance/AppearanceSettingsView'
 import {
-  DecisionSchedulingSettings,
-  useSchedulingSettings,
-} from './components/settings/scheduling/DecisionSchedulingSettings'
-import {
   DefaultSessionOnboardingView,
   DefaultSessionSettingsView,
 } from './components/settings/session/DefaultSessionSettingsView'
@@ -171,19 +167,6 @@ function App(): React.JSX.Element {
     windowFocused: presence.windowFocused,
     dismissSessionReminder: notifications.dismissSessionReminder,
   })
-
-  const schedulingSettings = useSchedulingSettings(
-    runtime.preparation?.firstUse === false &&
-      presence.documentVisible &&
-      !presence.nativeAttentionOpen &&
-      !presence.nativeQuitState &&
-      !runtime.isRuntimePreparationOpen &&
-      !runtime.showFirstUseDefaults &&
-      (settingsPage === 'decision-scheduling' ||
-        (!settingsPage && !sessionSettings.creatingProjectId)),
-    selectedSessionId,
-    settingsPage === 'decision-scheduling',
-  )
 
   const selectedMainSession = sessionWorkspace.catalog?.sessions.find(
     (session) => session.id === selectedSessionId && session.status !== 'archived',
@@ -335,13 +318,19 @@ function App(): React.JSX.Element {
   }
 
   const backToWorkspace = (): void => {
+    const returningFromAttention = presence.nativeAttentionOpen
     showWorkspace()
     window.requestAnimationFrame(() => {
       const restoredContext = document.querySelector<HTMLDialogElement>(
         '.workspace-context-dialog[open]',
       )
       if (restoredContext) restoredContext.focus({ preventScroll: true })
-      else settingsButtonRef.current?.focus({ preventScroll: true })
+      else if (
+        !returningFromAttention ||
+        !document.activeElement ||
+        document.activeElement === document.body
+      )
+        settingsButtonRef.current?.focus({ preventScroll: true })
     })
   }
 
@@ -548,18 +537,58 @@ function App(): React.JSX.Element {
       const idx = cache.sessions.findIndex((item) => item.id === liveSnapshotSession.id)
       if (idx < 0) return cache
       const existing = cache.sessions[idx]!
-      if (
+      const worktreeUnchanged =
         existing.worktree?.id === liveWorktree?.id &&
         existing.worktree?.status === liveWorktree?.status &&
         existing.worktree?.canonicalPath === liveWorktree?.canonicalPath &&
         existing.worktree?.branchName === liveWorktree?.branchName &&
         existing.worktree?.mergedCommitOid === liveWorktree?.mergedCommitOid &&
         existing.worktree?.mergedAt === liveWorktree?.mergedAt
-      ) {
+      const roUnchanged =
+        liveSnapshotSession.autoApproveReadOnlyDelegations === undefined ||
+        Boolean(existing.autoApproveReadOnlyDelegations) ===
+          liveSnapshotSession.autoApproveReadOnlyDelegations
+      const limitUnchanged =
+        liveSnapshotSession.delegationLimitDisabled === undefined ||
+        Boolean(existing.delegationLimitDisabled) === liveSnapshotSession.delegationLimitDisabled
+      const existingGrants = existing.autoApproveWriteGrants ?? []
+      const liveGrants = liveSnapshotSession.autoApproveWriteGrants
+      const grantsUnchanged =
+        liveGrants === undefined ||
+        (existingGrants.length === liveGrants.length &&
+          existingGrants.every(
+            (grant, i) =>
+              grant.roleId === liveGrants[i]?.roleId &&
+              grant.definitionRevision === liveGrants[i]?.definitionRevision &&
+              grant.agentId === liveGrants[i]?.agentId,
+          ))
+      if (worktreeUnchanged && roUnchanged && limitUnchanged && grantsUnchanged) {
         return cache
       }
+      const nextSession = { ...existing, worktree: liveWorktree }
+      if (liveSnapshotSession.autoApproveReadOnlyDelegations !== undefined) {
+        if (liveSnapshotSession.autoApproveReadOnlyDelegations) {
+          nextSession.autoApproveReadOnlyDelegations = true
+        } else {
+          delete nextSession.autoApproveReadOnlyDelegations
+        }
+      }
+      if (liveSnapshotSession.delegationLimitDisabled !== undefined) {
+        if (liveSnapshotSession.delegationLimitDisabled) {
+          nextSession.delegationLimitDisabled = true
+        } else {
+          delete nextSession.delegationLimitDisabled
+        }
+      }
+      if (liveGrants !== undefined) {
+        if (liveGrants.length > 0) {
+          nextSession.autoApproveWriteGrants = liveGrants
+        } else {
+          delete nextSession.autoApproveWriteGrants
+        }
+      }
       const nextSessions = [...cache.sessions]
-      nextSessions[idx] = { ...existing, worktree: liveWorktree }
+      nextSessions[idx] = nextSession
       return { ...cache, sessions: nextSessions }
     })
   }, [liveSnapshotSession, queryClient, syncWorktreeForParentSession])
@@ -672,7 +701,7 @@ function App(): React.JSX.Element {
     : false
   const mainRequiredAgents = selectedMainSession
     ? requiredAgentsForSession(selectedMainSession, conversation.snapshot?.sessionIssues)
-    : undefined
+    : preparation?.defaultConfiguredAgents
   const activeSideChatRequiredAgents =
     activeSideChatDetailVisibleId && activeSideChatSession && activeSideChatHasLockedSettings
       ? requiredAgentsForSession(
@@ -707,7 +736,7 @@ function App(): React.JSX.Element {
     preparation &&
     (mainRequiredAgents
       ? mainRequiredAgents.every((agentId) => readyAgentSet.has(agentId))
-      : readyAgentSet.size >= 2),
+      : readyAgentSet.size >= 1),
   )
   const handleRecreateSessionWorktree = async (sessionId: string): Promise<void> => {
     const recreated = await sessionWorkspace.recreateWorktree(sessionId, notifications.showWarning)
@@ -724,7 +753,7 @@ function App(): React.JSX.Element {
     preparation &&
     (relevantWorkspaceAgents
       ? relevantWorkspaceAgents.some((agentId) => !readyAgentSet.has(agentId))
-      : readyAgentSet.size < 2),
+      : readyAgentSet.size < 1),
   )
 
   return (
@@ -780,7 +809,6 @@ function App(): React.JSX.Element {
           sessionError={sessionWorkspace.error}
           updateAvailable={updates.state?.updateAvailable ?? false}
           settingsPage={settingsPage}
-          schedulingState={schedulingSettings.state}
           onOpenSettings={(page) => {
             presence.beginUserSelection()
             bumpInspectorNavigationEpoch()
@@ -867,7 +895,6 @@ function App(): React.JSX.Element {
                       presence.nativeAttentionOpen || Boolean(presence.nativeQuitState)
                     }
                     platform={runtime.appInfo?.platform}
-                    schedulingState={schedulingSettings.state}
                     messageNavigation={panels.messageNavigation}
                     onViewMainMessage={panels.viewSyncedMainMessage}
                     onOpenComment={panels.openSentComment}
@@ -1004,12 +1031,17 @@ function App(): React.JSX.Element {
             conversation.rebuildNativeContext(agentId, options)
           }
           onCheckNativeContext={(agentId, runId) => conversation.checkNativeContext(agentId, runId)}
-          onAcceptPeerProposal={(proposalId) => conversation.acceptPeerProposal(proposalId)}
-          onDismissPeerProposal={(proposalId) => conversation.dismissPeerProposal(proposalId)}
           onRespondNativePermission={(operationId, permissionId, decision) =>
             conversation.respondNativePermission(operationId, permissionId, decision)
           }
           onRespondNativeInput={(input) => conversation.respondNativeInput(input)}
+          onRespondRoleDelegation={(delegationId, decision, expectedApprovalKind) =>
+            conversation.respondRoleDelegation?.(delegationId, decision, expectedApprovalKind) ??
+            Promise.resolve(false)
+          }
+          onRevokeDelegationPolicy={(input) =>
+            conversation.revokeDelegationPolicy?.(input) ?? Promise.resolve(false)
+          }
           nativeInputDrafts={conversation.nativeInputDrafts}
           onNativeInputDraftChange={conversation.setNativeInputDraft}
           onUndoWorkspaceChanges={undoMainWorkspaceChanges}
@@ -1090,9 +1122,7 @@ function App(): React.JSX.Element {
             )
           }
           settingsView={
-            settingsPage === 'decision-scheduling' ? (
-              <DecisionSchedulingSettings state={schedulingSettings} />
-            ) : settingsPage === 'updates' ? (
+            settingsPage === 'updates' ? (
               <AboutUpdatesView
                 appInfo={runtime.appInfo}
                 state={updates.state}

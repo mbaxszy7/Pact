@@ -1,10 +1,11 @@
-// @vitest-environment jsdom
-
 import type { ComponentProps, ReactNode } from 'react'
+// @vitest-environment jsdom
 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import { defaultBuiltInSessionAdvisorRole } from '@pact/contracts'
 
 import { useSessionWorkspace } from '../workspace/useSessionWorkspace'
 import { WorkspaceView } from '../workspace/WorkspaceView'
@@ -133,16 +134,8 @@ function makeWorkspaceProps(): Props {
         activity: { state: 'idle' },
         hasUnread: false,
         settings: {
-          primaryAgentId: 'codex',
-          secondaryAgentId: 'claude',
-          agents: {
-            claude: { model: null, effort: null },
-            codex: { model: null, effort: null },
-            agy: { model: null, effort: null },
-          },
-          maxDiscussionRounds: 3,
-          maxReviewCycles: 3,
-          maxRepairAttempts: 3,
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInSessionAdvisorRole('claude')],
         },
         settingsRevision: 1,
         createdAt: timestamp,
@@ -227,8 +220,6 @@ function makeWorkspaceProps(): Props {
     onStopRun: succeeds,
     onRebuildNativeContext: succeeds,
     onCheckNativeContext: succeeds,
-    onAcceptPeerProposal: succeeds,
-    onDismissPeerProposal: succeeds,
     onUndoWorkspaceChanges: succeeds,
     onRespondNativeInput: succeeds,
     onNativeInputDraftChange: noop,

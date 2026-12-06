@@ -13,7 +13,11 @@ import type {
   WorkspaceSearchResult,
 } from '@pact/contracts'
 
-import { WORKSPACE_SEARCH_QUERY_MAX_CHARS, workspaceSearchInputSchema } from '@pact/contracts'
+import {
+  WORKSPACE_SEARCH_QUERY_MAX_CHARS,
+  workspaceSearchInputSchema,
+  defaultBuiltInSessionAdvisorRole,
+} from '@pact/contracts'
 
 import { WorkspaceSearchModal } from './WorkspaceSearchModal'
 
@@ -31,16 +35,8 @@ function makeSession(overrides: Partial<CollaborationSession> = {}): Collaborati
     activity: { state: 'idle' },
     hasUnread: false,
     settings: {
-      primaryAgentId: 'codex',
-      secondaryAgentId: 'claude',
-      agents: {
-        claude: { model: null, effort: null },
-        codex: { model: null, effort: null },
-        agy: { model: null, effort: null, speed: 'native' },
-      },
-      maxDiscussionRounds: 6,
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: 'codex', model: null, effort: null },
+      roles: [defaultBuiltInSessionAdvisorRole('claude')],
     },
     settingsRevision: 1,
     createdAt: '2026-12-03T10:00:00.000Z',

@@ -3,9 +3,11 @@ import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, use
 import { createPortal } from 'react-dom'
 
 import type {
+  AgentRun,
   AnchoredComment,
   CollaborationSession,
-  RelayDecisionAnswer,
+  RoleDelegationApprovalKind,
+  RoleDelegationDecision,
   RuntimeAgentId,
   SessionCatalogChange,
   SessionCreateWorktreeInput,
@@ -19,17 +21,20 @@ import type { ConversationImage } from '@pact/contracts/images'
 
 import {
   collaborationActor,
-  defaultTaskStageRoles,
   isCollaborationOpenMode,
+  isConversationBackgroundReport,
+  LEAD_ROLE_ID,
   otherAgent,
-  pactSessionEntryPrimary,
   parseComposerCommandPrefix,
-  resolveActiveAgentPair,
+  RETIRED_ALL_MENTION_ERROR,
+  resolveActiveRoles,
+  resolveAdvisorRole,
   resolveLegacyCompatibleTaskStageRoles,
+  resolveRoleById,
+  resolveRoleBySlug,
   validateSideChatMainSyncContent,
 } from '@pact/contracts'
 
-import type { RelayDecisionPresentation } from '../scheduling/RelayDecisionCard'
 import type { PlanTextSelection, ReportTextSelection } from './CollaborationReview'
 import type { ComposerEditorHandle } from './ComposerEditor'
 import type { ConversationViewProjection } from './conversation-window'
@@ -45,6 +50,7 @@ import type {
 import type { ComposerEdit, ComposerSkillOption } from './useSkillComposer'
 
 import { MESSAGE_ANCHOR_TEXT_BASIS } from '../../../../shared/message-anchor-text'
+import { CollaborationActionBar, PlanRecoveryTakeoverCard } from './CollaborationActionBar'
 import {
   composerDifference,
   composerHasContent,
@@ -80,7 +86,8 @@ import {
   nativeInputRequests,
 } from './conversation-window'
 import { CurrentPlanPanel } from './CurrentPlanPanel'
-import { EditorialMessageItem } from './EditorialMessageItem'
+import { DelegationProposalBar } from './DelegationProposalBar'
+import { EditorialMessageItem, type ConversationTranscriptRow } from './EditorialMessageItem'
 import { ImageGallery } from './ImageGallery'
 import { NativePermissionCard } from './NativePermissionCard'
 import { ActiveReviewDock } from './ReviewFindingsCard'
@@ -95,6 +102,90 @@ import { useConversationReviewRepair } from './useConversationReviewRepair'
 import { useConversationTranscriptVirtualizer } from './useConversationTranscriptVirtualizer'
 import { useConversationWorkspaceChanges } from './useConversationWorkspaceChanges'
 import { useSkillComposer } from './useSkillComposer'
+
+function isDelegatedSpecialistRow(
+  row: ConversationTranscriptRow,
+  runsById: ReadonlyMap<string, AgentRun>,
+): boolean {
+  const { message } = row
+  const run = row.run ?? (message?.runId ? runsById.get(message.runId) : undefined)
+  if (message) {
+    if (
+      message.role === 'user' ||
+      message.role === 'system' ||
+      isConversationBackgroundReport(message)
+    ) {
+      return false
+    }
+    const roleId = message.roleId ?? run?.roleId ?? LEAD_ROLE_ID
+    const delegationId = message.delegationId ?? run?.delegationId
+    return Boolean(delegationId) && roleId !== LEAD_ROLE_ID
+  }
+  if (!row.context && !row.key.startsWith('changes:') && run) {
+    return Boolean(run.delegationId) && (run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID
+  }
+  return false
+}
+
+function rowHasBottomHoverSlot(
+  row: ConversationTranscriptRow,
+  runsById: ReadonlyMap<string, AgentRun>,
+): boolean {
+  const { message } = row
+  if (!message || message.role === 'system') return false
+  if (message.role === 'user' && message.workflowHandoff) return false
+  return !isDelegatedSpecialistRow(row, runsById)
+}
+
+function transcriptRowSpacing(
+  row: ConversationTranscriptRow,
+  nextRow: ConversationTranscriptRow | undefined,
+  runsById: ReadonlyMap<string, AgentRun>,
+): { paddingClass: string; compactHoverSlot: boolean } {
+  if (!nextRow) return { paddingClass: 'pb-4', compactHoverSlot: false }
+
+  const isUser = row.message?.role === 'user'
+  const nextIsUser = nextRow.message?.role === 'user'
+  const isSystem = row.message?.role === 'system'
+  const nextIsSystem = nextRow.message?.role === 'system'
+  const hasHoverSlot = rowHasBottomHoverSlot(row, runsById)
+
+  // Clear round boundary: generous breathing room before the next user turn.
+  if (nextIsUser) {
+    if (isUser) return { paddingClass: 'pb-5', compactHoverSlot: false }
+    return {
+      paddingClass: hasHoverSlot ? 'pb-9' : 'pb-11',
+      compactHoverSlot: false,
+    }
+  }
+
+  // User prompt coupled cleanly to the first assistant response of the same round.
+  if (isUser) {
+    return {
+      paddingClass: row.message?.workflowHandoff ? 'pb-3' : 'pb-2',
+      compactHoverSlot: false,
+    }
+  }
+
+  // System dividers keep neutral editorial rhythm.
+  if (isSystem || nextIsSystem) {
+    return { paddingClass: 'pb-4', compactHoverSlot: false }
+  }
+
+  // Same-turn cluster (Lead ↔ delegated Role rows ↔ resumed Lead / reviewer).
+  const isSpecialist = isDelegatedSpecialistRow(row, runsById)
+  const nextIsSpecialist = isDelegatedSpecialistRow(nextRow, runsById)
+  if (isSpecialist && nextIsSpecialist) {
+    return { paddingClass: 'pb-2', compactHoverSlot: false }
+  }
+  if (isSpecialist) {
+    return { paddingClass: 'pb-2.5', compactHoverSlot: false }
+  }
+  if (hasHoverSlot) {
+    return { paddingClass: 'pb-0', compactHoverSlot: true }
+  }
+  return { paddingClass: 'pb-2.5', compactHoverSlot: false }
+}
 
 export interface ConversationViewProps {
   planPanelHost?: HTMLElement | null | undefined
@@ -117,9 +208,6 @@ export interface ConversationViewProps {
   sessionSettingsSaving?: boolean | undefined
   onSaveSessionPermission?: ((input: SessionPermissionSaveInput) => Promise<boolean>) | undefined
   onSaveSessionSpeed?: ((input: SessionSpeedSaveInput) => Promise<boolean>) | undefined
-  schedulingState?: import('@pact/contracts').SchedulingState | undefined
-  relayDecision?: RelayDecisionPresentation | undefined
-  onOpenRelaySettings?: (() => void) | undefined
   onOpenSessionSettings?: (() => void) | undefined
   visible: boolean
   session: CollaborationSession
@@ -164,8 +252,6 @@ export interface ConversationViewProps {
   onStop: ConversationFlow['stop']
   onRebuildNativeContext: ConversationFlow['rebuildNativeContext']
   onCheckNativeContext: ConversationFlow['checkNativeContext']
-  onAcceptPeerProposal: (proposalId: string) => Promise<boolean>
-  onDismissPeerProposal: (proposalId: string) => Promise<boolean>
   onUndoWorkspaceChanges: (changeSetId: string) => Promise<boolean>
   onUndoWorkspaceFile?: ((changeSetId: string, path: string) => Promise<boolean>) | undefined
   onRequestRestoreCheckpoint?:
@@ -181,6 +267,13 @@ export interface ConversationViewProps {
     permissionId: string,
     decision: import('@pact/contracts').NativePermissionDecision,
   ) => Promise<boolean>
+  onRespondRoleDelegation?:
+    | ((
+        delegationId: string,
+        decision: RoleDelegationDecision,
+        expectedApprovalKind?: RoleDelegationApprovalKind,
+      ) => Promise<boolean>)
+    | undefined
   onOpenWorkspaceChanges: (
     changeSetId: string,
     path: string,
@@ -231,10 +324,7 @@ export function ConversationView({
   onSaveSessionPermission,
   onSaveSessionSpeed,
   visible,
-  schedulingState,
-  relayDecision,
-  onOpenRelaySettings,
-  onOpenSessionSettings,
+  onOpenSessionSettings: _onOpenSessionSettings,
   session,
   snapshot,
   history,
@@ -277,8 +367,6 @@ export function ConversationView({
   onStop,
   onRebuildNativeContext,
   onCheckNativeContext,
-  onAcceptPeerProposal,
-  onDismissPeerProposal,
   onUndoWorkspaceChanges,
   onUndoWorkspaceFile,
   onRequestRestoreCheckpoint,
@@ -286,6 +374,7 @@ export function ConversationView({
   activeWorkspaceFilePath,
   onRespondNativePermission,
   onRespondNativeInput,
+  onRespondRoleDelegation,
   nativeInputDrafts,
   onNativeInputDraftChange,
   onOpenWorkspaceChanges,
@@ -376,6 +465,7 @@ export function ConversationView({
     markNavigationApplied,
     openRecordedPlan,
     currentPlan,
+    currentPlanLoadedForSession,
     planningTask,
     unfinishedTask,
     inputGateState,
@@ -396,6 +486,8 @@ export function ConversationView({
     visible,
     planPanelOpen,
     latestRun,
+    settingsRevision: session.settingsRevision,
+    collaborationRevision: snapshot?.collaborationRevision,
     queueRevision: snapshot?.queue?.revision,
     messageNavigation,
     onPlanAvailable,
@@ -420,163 +512,7 @@ export function ConversationView({
   const nativeQuestions = nativeRequests.filter(
     ({ request }) => request.kind && request.kind !== 'approval',
   )
-
-  const relayRequest =
-    snapshot?.relaySchedulingDecision?.sessionId === session.id &&
-    snapshot.relaySchedulingDecision.decisionId !== history.cancelledInformationDecisionId
-      ? snapshot.relaySchedulingDecision
-      : undefined
-  const relayIdentity = relayRequest
-    ? `${relayRequest.sessionId}:${relayRequest.decisionId}:${relayRequest.revision}`
-    : undefined
-  const [relayUi, setRelayUi] = useState<{
-    identity: string
-    value: string
-    status: RelayDecisionPresentation['status']
-    error?: string | undefined
-  }>()
-  const relayAnswerOwner = useRef<
-    { identity: string; input: RelayDecisionAnswer; pending: boolean } | undefined
-  >(undefined)
-  const relayUiRef = useRef(relayIdentity)
-  relayUiRef.current = relayIdentity
-
-  const readRelayReceipt = async (): Promise<void> => {
-    const owner = relayAnswerOwner.current
-    if (!owner || owner.pending || owner.identity !== relayUiRef.current) return
-    owner.pending = true
-    setRelayUi((current) =>
-      current?.identity === owner.identity ? { ...current, status: 'checking_receipt' } : current,
-    )
-    try {
-      const { reference, clientOperationId } = owner.input
-      const result = await window.pact.getRelayDecisionReceipt({
-        sessionId: reference.sessionId,
-        decisionId: reference.decisionId,
-        clientOperationId,
-      })
-      if (relayUiRef.current !== owner.identity) return
-      if (result.ok) {
-        history.retryRead()
-      } else
-        setRelayUi((current) =>
-          current?.identity === owner.identity
-            ? { ...current, status: 'receipt_unconfirmed', error: result.error.message }
-            : current,
-        )
-    } catch {
-      if (relayUiRef.current === owner.identity)
-        setRelayUi((current) =>
-          current?.identity === owner.identity
-            ? {
-                ...current,
-                status: 'receipt_unconfirmed',
-                error:
-                  'The scheduling decision is not confirmed. Check its receipt before another action.',
-              }
-            : current,
-        )
-    } finally {
-      owner.pending = false
-    }
-  }
-
-  const submitRelayAnswer = async (answer: RelayDecisionAnswer['answer']): Promise<void> => {
-    if (
-      answer.kind === 'cancel' &&
-      relayRequest?.request.category === 'necessary_information' &&
-      history.cancelPreparedInformation
-    ) {
-      await history.cancelPreparedInformation(relayRequest)
-      return
-    }
-    if (!relayRequest || !relayIdentity || relayAnswerOwner.current?.identity === relayIdentity)
-      return
-    const owner = {
-      identity: relayIdentity,
-      pending: true,
-      input: {
-        reference: {
-          sessionId: relayRequest.sessionId,
-          decisionId: relayRequest.decisionId,
-          revision: relayRequest.revision,
-        },
-        clientOperationId: crypto.randomUUID(),
-        answer,
-      },
-    }
-    relayAnswerOwner.current = owner
-    setRelayUi((current) => ({
-      identity: relayIdentity,
-      value: current?.identity === relayIdentity ? current.value : '',
-      status: 'submitting',
-    }))
-    try {
-      const result = await window.pact.answerRelayDecision(owner.input)
-      if (relayUiRef.current !== owner.identity) return
-      if (result.ok) history.retryRead()
-      else if (result.error.code === 'TIMEOUT' || result.error.code === 'UNCERTAIN') {
-        owner.pending = false
-        await readRelayReceipt()
-      } else {
-        relayAnswerOwner.current = undefined
-        setRelayUi((current) =>
-          current?.identity === owner.identity
-            ? { ...current, status: 'awaiting_confirmation', error: result.error.message }
-            : current,
-        )
-      }
-    } catch {
-      if (relayUiRef.current === owner.identity) {
-        owner.pending = false
-        await readRelayReceipt()
-      }
-    } finally {
-      owner.pending = false
-    }
-  }
-
-  const activeRelayUi = relayUi?.identity === relayIdentity ? relayUi : undefined
-  const productionRelayDecision: RelayDecisionPresentation | undefined = relayRequest
-    ? {
-        request: relayRequest,
-        status: activeRelayUi?.status ?? 'awaiting_confirmation',
-        answerValue: activeRelayUi?.value ?? '',
-        error: activeRelayUi?.error,
-        onChangeAnswer: (value) => {
-          if (relayIdentity)
-            setRelayUi({ identity: relayIdentity, value, status: 'awaiting_confirmation' })
-        },
-        onConfirm: (answer) => {
-          void submitRelayAnswer(answer)
-        },
-        onCheckReceipt: () => {
-          void readRelayReceipt()
-        },
-        onCancel: () => {
-          void submitRelayAnswer({ kind: 'cancel' })
-        },
-      }
-    : undefined
-  const cancellation = history.informationCancellation
-  const currentRelayDecision =
-    cancellation?.request.sessionId === session.id
-      ? {
-          ...cancellation,
-          cancelling: true,
-          answerValue: '',
-          onChangeAnswer: () => undefined,
-          onConfirm: () => undefined,
-          onCancel: () => undefined,
-          onCheckReceipt: () => {
-            void history.checkInformationCancellation?.()
-          },
-        }
-      : relayDecision?.request.sessionId === session.id
-        ? relayDecision
-        : productionRelayDecision
-  const inputTakeover =
-    decisionTakeover || nativeQuestions.length > 0 || Boolean(currentRelayDecision)
+  const inputTakeover = decisionTakeover || nativeQuestions.length > 0
 
   const replacementDraftToken = useMemo(
     () => ({}),
@@ -640,44 +576,24 @@ export function ConversationView({
     sameDecision(history.decisionDraft?.reference, decisionReply.reference) &&
     hasDecisionAnswers(history.decisionDraft),
   )
+  const latestRunRoleId = latestRun?.roleId ?? LEAD_ROLE_ID
   const activeRun =
     latestRun &&
     latestRun.controlDisposition !== 'abandoned' &&
     ['starting', 'running', 'recovering'].includes(latestRun.status) &&
-    !(snapshot?.nativeContexts ?? []).some(
-      (context) =>
-        context.agentId === latestRun.agentId &&
-        context.continuationState &&
-        !['responding', 'waiting_user'].includes(context.continuationState),
-    )
+    (latestRun.rolePersistence === 'ephemeral_cold' ||
+      !(snapshot?.nativeContexts ?? []).some(
+        (context) =>
+          context.agentId === latestRun.agentId &&
+          (context.roleId ?? LEAD_ROLE_ID) === latestRunRoleId &&
+          context.continuationState &&
+          !['responding', 'waiting_user'].includes(context.continuationState),
+      ))
       ? latestRun
       : undefined
 
   const sessionIssues = snapshot?.sessionIssues
-  const relayRebuild =
-    currentRelayDecision?.request.request.category === 'arrangement_change' &&
-    currentRelayDecision.request.request.operation.kind === 'rebuild_native_context' &&
-    !decisionTakeover &&
-    !nativeRequests.length &&
-    !planRecovery
-      ? currentRelayDecision.request.request.operation
-      : undefined
-  const visibleSessionIssues =
-    sessionIssues && relayRebuild
-      ? {
-          ...sessionIssues,
-          agents: sessionIssues.agents.filter(
-            (issue) =>
-              !(
-                issue.agentId === relayRebuild.agentId &&
-                issue.generation === relayRebuild.expectedGeneration &&
-                (issue.nativeSessionId ?? null) === relayRebuild.expectedNativeSessionId &&
-                (issue.runId ?? null) === relayRebuild.expectedRunId &&
-                (issue.rebuildId ?? null) === relayRebuild.expectedRebuildId
-              ),
-          ),
-        }
-      : sessionIssues
+  const visibleSessionIssues = sessionIssues
   const inputGate = sessionIssues?.inputGate ?? 'read_only'
   const recoveryLocked = inputGate === 'read_only'
 
@@ -719,8 +635,12 @@ export function ConversationView({
       (message) =>
         (message.runId === activeRun.id ||
           (message.outputSnapshot?.canonical !== false &&
+            !activeRun.delegationId &&
+            !message.delegationId &&
+            message.state !== 'complete' &&
             message.replyToMessageId === activeRun.userMessageId &&
             message.agentId === activeRun.agentId &&
+            (message.roleId ?? LEAD_ROLE_ID) === (activeRun.roleId ?? LEAD_ROLE_ID) &&
             history.window?.sourceMessageId !== message.id)) &&
         message.role === 'assistant' &&
         (message.content.trim() || history.window?.messageMeta[message.id]?.oversized),
@@ -740,7 +660,11 @@ export function ConversationView({
   const composerContentReady = useMemo(() => composerHasContent(composer), [composer])
   const composerPrefix = parseComposerCommandPrefix(composer, composerSkills)
   const isBtwReady = !isSideChat && Boolean(composerPrefix.btw && !composerPrefix.error)
-  const activePair = useMemo(() => resolveActiveAgentPair(session.settings), [session.settings])
+  const activePair = useMemo<readonly [RuntimeAgentId, RuntimeAgentId]>(() => {
+    const advisorAgentId =
+      resolveAdvisorRole(session.settings.roles)?.agentId ?? session.settings.lead.agentId
+    return [session.settings.lead.agentId, advisorAgentId]
+  }, [session.settings])
   const resolvedComposerRoute = resolveComposerRoute(
     {
       text: composer,
@@ -750,7 +674,11 @@ export function ConversationView({
       returnedInputOperationId: composerReturnedInputOperationId,
     },
     activePair[0],
-    { allowMainRoute: isSideChat, secondaryAgentId: activePair[1] },
+    {
+      allowMainRoute: isSideChat,
+      secondaryAgentId: activePair[1],
+      roles: session.settings.roles,
+    },
   ).route
   const isMainRoute = isSideChat && resolvedComposerRoute.type === 'main'
   const skillComposerDisabled =
@@ -778,6 +706,7 @@ export function ConversationView({
     queuedInput &&
     queuedInput.recipient !== 'all' &&
     queuedInput.recipient === activeRun?.agentId &&
+    (activeRun?.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
     activeRun.status === 'running' &&
     activeRun.dispatchPhase === 'accepted' &&
     !activeRun.collaboration &&
@@ -785,8 +714,8 @@ export function ConversationView({
   )
   const steerUnavailableReason = queuedInput?.workflowCommand
     ? 'New workflows wait until the current response finishes.'
-    : queuedInput?.recipient === 'all'
-      ? 'Messages for all Agents stay queued.'
+    : activeRun && (activeRun.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID
+      ? 'Steer is only available while the Lead Agent is responding.'
       : 'Steer is available only for the Agent currently responding.'
   const sharedComposerBlocked =
     recoveryLocked ||
@@ -866,22 +795,22 @@ export function ConversationView({
   const defaultRecipient =
     unfinishedTask && !composerPrefix.pact
       ? collaborationActor(unfinishedTask, 'reply')
-      : session.settings.primaryAgentId
+      : session.settings.lead.agentId
   const primaryName = agentName(activePair[0])
-  const secondaryName = agentName(activePair[1])
   const availableMentionOptions = useMemo(
-    () => buildMentionOptions(activePair, isSideChat),
-    [activePair, isSideChat],
+    () => buildMentionOptions(session.settings.roles, isSideChat),
+    [session.settings.roles, isSideChat],
   )
-  const filteredMentionOptions = availableMentionOptions.filter(
-    (option) =>
-      (option.token === '@Main' ? effectiveMainSyncEnabled : agentActionsEnabled) &&
-      option.token
-        .slice(1)
-        .toLowerCase()
-        .startsWith((mentionQuery?.query ?? '').toLowerCase()) &&
-      (!unfinishedTask || isBtwReady || option.token !== '@all'),
-  )
+  const filteredMentionOptions = availableMentionOptions.filter((option) => {
+    const allowed = option.token === '@Main' ? effectiveMainSyncEnabled : agentActionsEnabled
+    if (!allowed) return false
+    const queryText = (mentionQuery?.query ?? '').toLowerCase()
+    if (!queryText) return true
+    return (
+      option.token.slice(1).toLowerCase().startsWith(queryText) ||
+      option.label.toLowerCase().includes(queryText)
+    )
+  })
   const mentionListOpen = Boolean(
     mentionQuery &&
     filteredMentionOptions.length > 0 &&
@@ -1140,6 +1069,12 @@ export function ConversationView({
   )
   const pactCommandHint = (() => {
     if (isSideChat || !composerPrefix.pact || composerPrefix.error) return undefined
+    const activeRoles = resolveActiveRoles(session.settings.roles)
+    const advisorRole = resolveAdvisorRole(activeRoles)
+    const advisorLabel = advisorRole?.displayName ?? 'Chief Advisor'
+    const explicitRole = composerPrefix.roleSlug
+      ? resolveRoleBySlug(activeRoles, composerPrefix.roleSlug)
+      : undefined
     const inTaskReviewHint =
       composerPrefix.pact === 'review' &&
       unfinishedTask &&
@@ -1147,12 +1082,9 @@ export function ConversationView({
       isCollaborationOpenMode(unfinishedTask) &&
       (unfinishedTask.kind === 'plan' || unfinishedTask.kind === 'build')
     if (inTaskReviewHint) {
-      const explicit =
-        composerPrefix.route?.type === 'agent'
-          ? composerPrefix.route.agentId
-          : composerRoute?.type === 'agent'
-            ? composerRoute.agentId
-            : undefined
+      if (explicitRole) {
+        return `${explicitRole.displayName} (@${explicitRole.slug}) reviews code (read-only).`
+      }
       const taskRoles = resolveLegacyCompatibleTaskStageRoles(unfinishedTask)
       const taskPair: readonly [RuntimeAgentId, RuntimeAgentId] =
         unfinishedTask.owner !== unfinishedTask.reviewer
@@ -1164,19 +1096,21 @@ export function ConversationView({
           collaborationActor(unfinishedTask, 'implement'),
         taskPair,
       )
-      return `${agentName(explicit ?? fallbackReviewer)} reviews code.`
+      const fallbackLabel =
+        advisorRole && advisorRole.agentId === fallbackReviewer
+          ? advisorLabel
+          : agentName(fallbackReviewer)
+      return `${fallbackLabel} reviews code.`
     }
-    const { route } = resolveComposerRoute(editorValue, activePair[0], {
-      secondaryAgentId: activePair[1],
-    })
-    if (route.type !== 'agent' || !activePair.includes(route.agentId)) return undefined
-    const entryPrimary = pactSessionEntryPrimary(composerPrefix.pact, activePair, route.agentId)
-    const roles = defaultTaskStageRoles(entryPrimary, otherAgent(entryPrimary, activePair))
-    return composerPrefix.pact === 'plan'
-      ? `${agentName(roles.planAuthor)} drafts plan · ${agentName(roles.planReviewer)} reviews plan.`
-      : composerPrefix.pact === 'build'
-        ? `${agentName(roles.codeAuthor)} implements.`
-        : `${agentName(roles.codeReviewer)} reviews code.`
+    if (!composerPrefix.roleSlug) return undefined
+    if (!explicitRole) return undefined
+    if (composerPrefix.pact === 'plan') {
+      if (explicitRole.capability !== 'read_only') {
+        return `Plan reviewer @${explicitRole.slug} must be read-only (use @advisor or a read-only role).`
+      }
+      return `Lead drafts plan · ${explicitRole.displayName} (@${explicitRole.slug}) reviews plan.`
+    }
+    return `${explicitRole.displayName} (@${explicitRole.slug}) reviews code (read-only).`
   })()
 
   const dismissMentionMenu = (): void => {
@@ -1288,25 +1222,34 @@ export function ConversationView({
       mentionQuery.start < selectedMention.end &&
       mentionQuery.end > selectedMention.start
     const range = overlaps ? selectedMention : mentionQuery
-    const remove = selectedMention && !overlaps ? selectedMention : undefined
-    const start =
-      range.start - (remove && remove.start < range.start ? remove.end - remove.start : 0)
     const suffix = current.text.slice(range.end)
     const needsSpace = suffix.length === 0 || !/^\s/u.test(suffix)
     const insertion = `${option.token}${needsSpace ? ' ' : ''}`
-    const mention: ConversationComposerMention = {
-      route: option.route,
-      token: option.token,
-      start,
-      end: start + option.token.length,
-    }
+    const previewText = current.text.slice(0, range.start) + insertion + suffix
+    const bindsLeadingRoute =
+      option.route.type === 'main'
+        ? isSideChat && /^[ \t]*@Main(?=\s|$)/iu.test(previewText)
+        : option.route.type === 'role'
+          ? parseComposerCommandPrefix(previewText, current.skills).roleSlug ===
+            option.route.roleSlug
+          : true
+    const remove = bindsLeadingRoute && selectedMention && !overlaps ? selectedMention : undefined
+    const start =
+      range.start - (remove && remove.start < range.start ? remove.end - remove.start : 0)
     const edits: ComposerEdit[] = [{ start: range.start, end: range.end, text: insertion }]
     if (remove) edits.push({ start: remove.start, end: remove.end, text: '' })
     try {
       const nextDocument = documentAfterEdits(edits)
       if (!nextDocument) return
-      nextDocument.mention = mention
-      nextDocument.route = option.route
+      if (bindsLeadingRoute) {
+        nextDocument.mention = {
+          route: option.route,
+          token: option.token,
+          start,
+          end: start + option.token.length,
+        }
+        nextDocument.route = option.route
+      }
       const cursor = start + insertion.length
       composerRef.current?.focus()
       composerRef.current?.apply(nextDocument, { start: cursor, end: cursor }, edits)
@@ -1373,13 +1316,18 @@ export function ConversationView({
     const document = composerRef.current?.document() ?? editorValue
     const prefix = parseComposerCommandPrefix(document.text, document.skills)
     if (isSideChat && (prefix.pact || prefix.btw)) {
-      onNotice('Pact commands (/plan, /build, /review, /btw) can only be used in the main chat.')
+      onNotice('Pact commands (/plan, /review, /btw) can only be used in the main chat.')
       return
     }
     const { route: effectiveRoute, sendRoute } = resolveComposerRoute(document, defaultRecipient, {
       allowMainRoute: isSideChat,
       secondaryAgentId: activePair[1],
+      roles: session.settings.roles,
     })
+    if (effectiveRoute.type === 'all' || sendRoute?.type === 'all') {
+      onNotice(RETIRED_ALL_MENTION_ERROR)
+      return
+    }
     if (!isSideChat && reviewRepair.activeReviewSelection) {
       await reviewRepair.submitStagedReviewFix(document)
       return
@@ -1474,10 +1422,6 @@ export function ConversationView({
       return
     resetScrollForSubmit()
     const removed = document.text.length - document.text.trimStart().length
-    if (unfinishedTask && sendRoute?.type === 'all') {
-      onNotice('Choose one Agent for this feedback batch.')
-      return
-    }
     if (decisionReply && prefix.pact) {
       onNotice('Send your answers as a reply before starting another Pact command.')
       return
@@ -1549,6 +1493,7 @@ export function ConversationView({
       const removed = document.text.length - document.text.trimStart().length
       const { sendRoute } = resolveComposerRoute(document, defaultRecipient, {
         secondaryAgentId: activePair[1],
+        roles: session.settings.roles,
       })
       const sent = await onSend(
         document.text,
@@ -1655,15 +1600,17 @@ export function ConversationView({
     [session.id, recoveryLocked],
   )
 
+  const onForkSessionStartedRef = useRef(onForkSessionStarted)
+  onForkSessionStartedRef.current = onForkSessionStarted
   const requestForkForMessage = useCallback(
     (messageId: string): void => {
       setForkPoint({
         sourceSessionId: session.id,
         messageId,
-        opening: onForkSessionStarted?.(),
+        opening: onForkSessionStartedRef.current?.(),
       })
     },
-    [onForkSessionStarted, session.id],
+    [session.id],
   )
 
   const saveComment = async (): Promise<void> => {
@@ -1763,6 +1710,13 @@ export function ConversationView({
       onRemoveCommentDraft={onRemoveCommentDraft}
     />
   )
+
+  const awaitingDelegation = !isSideChat
+    ? snapshot?.delegations?.find((entry) => entry.status === 'awaiting_approval')
+    : undefined
+  const awaitingDelegationRole = awaitingDelegation
+    ? resolveRoleById(session.settings.roles, awaitingDelegation.targetRoleId)
+    : undefined
 
   return (
     <main className="@container/conversation flex h-full min-h-0 flex-col">
@@ -1931,6 +1885,12 @@ export function ConversationView({
             >
               {virtualRows.map((virtualRow, position) => {
                 const row = rows[virtualRow.index]!
+                const nextRow = rows[virtualRow.index + 1]
+                const { paddingClass, compactHoverSlot } = transcriptRowSpacing(
+                  row,
+                  nextRow,
+                  runsById,
+                )
                 const previousEnd = position === 0 ? listOffset : virtualRows[position - 1]!.end
                 return (
                   <Fragment key={virtualRow.key}>
@@ -1944,11 +1904,12 @@ export function ConversationView({
                       data-pact-row-key={virtualRow.key}
                       aria-posinset={virtualRow.index + 1}
                       aria-setsize={-1}
-                      className="pb-5"
+                      className={paddingClass}
                     >
                       <EditorialMessageItem
                         row={row}
                         rows={rows}
+                        compactBottom={compactHoverSlot}
                         session={session}
                         snapshot={snapshot}
                         history={history}
@@ -1964,15 +1925,10 @@ export function ConversationView({
                         inputTakeover={inputTakeover}
                         disabled={disabled}
                         responseInProgress={responseInProgress}
-                        continuationBlocked={continuationBlocked}
                         feedbackDraft={feedbackDraft}
-                        nativePresentationSuspended={nativePresentationSuspended}
-                        visible={visible}
                         loading={loading}
                         sending={sending}
                         stopping={stopping}
-                        hasNativeQuestions={nativeQuestions.length > 0}
-                        hasRelayDecision={Boolean(currentRelayDecision)}
                         canFork={Boolean(onForkSessionCreated)}
                         copyFeedback={copyFeedback}
                         revealReport={revealReport}
@@ -1996,11 +1952,7 @@ export function ConversationView({
                         onOpenComment={onOpenComment}
                         onOpenGallery={openMessageGallery}
                         onOpenRecordedPlan={openRecordedPlan}
-                        onOpenSessionSettings={onOpenSessionSettings}
-                        onTaskChange={refreshTaskPlan}
                         onReportReady={handlePlanReady}
-                        onAcceptPeerProposal={onAcceptPeerProposal}
-                        onDismissPeerProposal={onDismissPeerProposal}
                         onViewSavedResponse={viewSavedResponse}
                         onRequestRestoreCheckpoint={onRequestRestoreCheckpoint}
                         renderWorkspaceChanges={renderWorkspaceChanges}
@@ -2008,15 +1960,7 @@ export function ConversationView({
                         onReviewRepairSelectionChange={reviewRepair.setSelectionState}
                         draftComments={draftComments}
                         activeDockVisible={reviewRepair.showActiveReviewDock}
-                        onFixWithDraft={
-                          !isSideChat &&
-                          reviewRepair.unresolvedReview &&
-                          reviewRepair.unresolvedReviewRepairActor
-                            ? reviewRepair.dispatchFixAllWithDraft
-                            : undefined
-                        }
                         findingsRefreshKey={reviewRepair.findingsRefreshKey}
-                        suppressFixAction={Boolean(reviewRepair.storedReviewSelection)}
                       />
                     </li>
                   </Fragment>
@@ -2052,7 +1996,7 @@ export function ConversationView({
               <p className="mx-auto mt-1 max-w-[46ch] text-caption leading-relaxed text-secondary">
                 {isSideChat
                   ? 'Ask about the main chat, or type @Main to send a takeaway back.'
-                  : 'Ask a question, describe a change, or type @ to mention an agent.'}
+                  : 'Ask a question, describe a change, or type @ to mention a role.'}
               </p>
             </div>
           )}
@@ -2131,7 +2075,6 @@ export function ConversationView({
         platform={platform}
         planPanelExpanded={planPanelExpanded}
         nativePresentationSuspended={nativePresentationSuspended}
-        schedulingState={schedulingState}
         visibleSessionIssues={visibleSessionIssues}
         queuedBackgroundAgent={queuedBackgroundAgent}
         stoppingBackgroundAgent={stoppingBackgroundAgent}
@@ -2141,8 +2084,6 @@ export function ConversationView({
         latestRun={latestRun}
         runsById={runsById}
         activePair={activePair}
-        primaryName={primaryName}
-        secondaryName={secondaryName}
         respondingAgentId={respondingAgentId}
         responseInProgress={responseInProgress}
         continuationBlocked={continuationBlocked}
@@ -2182,7 +2123,6 @@ export function ConversationView({
         nativeRequests={nativeRequests}
         nativeQuestions={nativeQuestions}
         nativeInputDrafts={nativeInputDrafts}
-        currentRelayDecision={currentRelayDecision}
         composer={composer}
         composerImages={composerImages}
         choosingImages={choosingImages}
@@ -2207,7 +2147,6 @@ export function ConversationView({
         sessionSettingsSaving={sessionSettingsSaving}
         queueDockRef={queueDockRef}
         composerRef={composerRef}
-        onOpenRelaySettings={onOpenRelaySettings}
         onRebuildNativeContext={onRebuildNativeContext}
         onCheckNativeContext={onCheckNativeContext}
         onReturnQueueMessageToComposer={returnQueueMessageToComposer}
@@ -2262,6 +2201,63 @@ export function ConversationView({
               onFixAll={() => void reviewRepair.dispatchFixAllWithDraft()}
               onOpenProjectFile={openProjectFile}
               commentingDisabled={recoveryLocked || inputTakeover}
+            />
+          ) : undefined
+        }
+        delegationProposalBar={
+          awaitingDelegation && onRespondRoleDelegation ? (
+            <DelegationProposalBar
+              delegation={awaitingDelegation}
+              role={awaitingDelegationRole}
+              disabled={!agentActionsEnabled || recoveryLocked || stopping}
+              onRespond={onRespondRoleDelegation}
+            />
+          ) : undefined
+        }
+        collaborationActionBar={
+          !isSideChat && currentPlan?.sessionId === session.id && currentPlan.task ? (
+            <CollaborationActionBar
+              session={session}
+              latestRun={latestRun}
+              task={currentPlan.task}
+              actionable={Boolean(currentPlanLoadedForSession && currentPlan.actionable)}
+              availableActions={currentPlan.availableActions}
+              planSync={currentPlan.planSync}
+              received={currentPlan.received}
+              reviewFindingsCount={currentPlan.reviewFindings?.totalCount}
+              disabled={disabled || responseInProgress}
+              continuationBlocked={continuationBlocked}
+              feedbackDraft={feedbackDraft}
+              activeDockVisible={reviewRepair.showActiveReviewDock}
+              suppressFixAction={Boolean(reviewRepair.storedReviewSelection)}
+              onFixWithDraft={
+                reviewRepair.unresolvedReview && reviewRepair.unresolvedReviewRepairActor
+                  ? reviewRepair.dispatchFixAllWithDraft
+                  : undefined
+              }
+              onPatch={history.cachePatch}
+              onRefresh={refreshTaskPlan}
+            />
+          ) : undefined
+        }
+        planRecoveryCard={
+          planRecovery ? (
+            <PlanRecoveryTakeoverCard
+              sessionId={session.id}
+              task={currentPlan?.sessionId === session.id ? currentPlan.task : undefined}
+              latestRunId={latestRun?.id}
+              planSync={planRecovery}
+              actionable={Boolean(
+                currentPlanLoadedForSession &&
+                currentPlan?.sessionId === session.id &&
+                currentPlan.actionable,
+              )}
+              availableActions={
+                currentPlan?.sessionId === session.id ? currentPlan.availableActions : undefined
+              }
+              disabled={disabled || responseInProgress}
+              onPatch={history.cachePatch}
+              onRefresh={refreshTaskPlan}
             />
           ) : undefined
         }
