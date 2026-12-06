@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import { quitPact } from './native-quit.js'
 import { ReadonlyFixtureDatabase } from './readonly-fixture-database.js'
@@ -32,16 +33,8 @@ test(
       db.sessionRepository.create(
         { id: sessionId, projectId, title: 'Controlled Stop', createdAt },
         {
-          primaryAgentId: 'codex',
-          secondaryAgentId: 'claude',
-          agents: {
-            codex: { model: null, effort: null },
-            claude: { model: null, effort: null },
-            agy: { model: null, effort: null },
-          },
-          maxDiscussionRounds: 3,
-          maxReviewCycles: 3,
-          maxRepairAttempts: 3,
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('claude')],
         },
       )
       db.close()
@@ -51,7 +44,7 @@ test(
       const observed = observer
       await page.getByRole('button', { name: 'Controlled Stop', exact: true }).last().click()
       const composer = page.getByRole('combobox', { name: 'Message', exact: true })
-      await composer.fill('@all STOP_SOURCE controlled request')
+      await composer.fill('STOP_SOURCE controlled request')
       await composer.press('Enter')
       await expect(page.getByText('Controlled partial response remains visible.')).toBeVisible()
       const live = observed.conversationRepository.read(sessionId)
@@ -84,11 +77,8 @@ test(
       await page.getByRole('button', { name: 'Comment on selected text', exact: true }).click()
       const comment = page.getByRole('textbox', { name: 'Comment', exact: true })
       await comment.fill('Keep this unsaved Comment after Stop')
-      await composer.fill('@codex')
-      await page.getByRole('option', { name: /^Codex/u }).click()
-      await composer.press('End')
-      await composer.pressSequentially('One explicit continuation')
-      const draft = '@codex One explicit continuation'
+      const draft = 'One explicit continuation'
+      await composer.fill(draft)
       await expect.poll(() => composer.textContent()).toBe(draft)
       await expect(comment).toHaveValue('Keep this unsaved Comment after Stop')
       expect(observed.conversationRepository.read(sessionId).runs).toHaveLength(1)

@@ -178,7 +178,7 @@ async function createIsolatedWorktreeSession(
   // Send one deterministic turn so the session locks its isolated worktree and enables delivery actions.
   const composer = window.getByRole('combobox', { name: 'Message', exact: true })
   await expect(composer).toBeVisible()
-  await composer.fill('@codex Prepare isolated worktree baseline')
+  await composer.fill('Prepare isolated worktree baseline')
   await composer.press('Enter')
   await expect(window.getByText('Bounded lifecycle response.', { exact: true })).toBeVisible()
   // Wait for the agent run to fully settle in SQLite so WorkspaceChanges releases its lock before delivery inspection.

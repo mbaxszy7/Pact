@@ -120,9 +120,7 @@ for (const choice of ['once', 'session'] as const) {
           const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
           return bridge.getSessionSettings(id)
         }, context.sessionId)
-        expect(settings.ok && settings.value.session.settings.permissionModes?.[agentId]).toBe(
-          'ask',
-        )
+        expect(settings.ok && settings.value.session.settings.lead.permissionMode).toBe('ask')
         const second = await addRealSession(context, `New permission Session ${choice}`)
         activeSessionId = second
         await selectRealSession(context, second)
@@ -156,7 +154,7 @@ for (const choice of ['once', 'session'] as const) {
           try {
             const snapshot = await readRealConversation(context, activeSessionId)
             const binding = snapshot.nativeContexts.find((row) => row.agentId === 'codex')
-            const native = binding
+            const native = binding?.nativeSessionId
               ? await findNativeRecord(context, 'codex', binding.nativeSessionId).catch(
                   () => undefined,
                 )

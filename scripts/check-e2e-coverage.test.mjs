@@ -400,9 +400,12 @@ syncBuiltinESMExports()
       /Candidate Playwright must be installed in its own workspace/,
     )
     await rm(join(candidate, 'node_modules'))
-    const target = join(specs, 'real-peer-assistance.spec.ts')
+    const target = join(specs, 'real-settings.spec.ts')
     const source = await readFile(target, 'utf8')
-    await writeFile(target, `${source}\ntest.skip(true, 'candidate skips every peer journey')\n`)
+    await writeFile(
+      target,
+      `${source}\ntest.skip(true, 'candidate skips every settings journey')\n`,
+    )
     const skipped = invoke(['--source-only', '--json'])
     assert.equal(skipped.status, 1)
     assert.ok(JSON.parse(skipped.stdout).problems.some((item) => item.type === 'source-skip'))

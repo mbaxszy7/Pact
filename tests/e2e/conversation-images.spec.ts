@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path'
 import type { ConversationImage } from '../../packages/contracts/src/images.js'
 import type { DesktopBridge } from '../../packages/contracts/src/index.js'
 
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import { quitPact } from './native-quit.js'
 import { createRuntimeFixture, test, type RuntimeFixture } from './runtime-fixture.js'
@@ -44,16 +45,8 @@ async function createImageSession(
       db.sessionRepository.create(
         { id, projectId, title, createdAt },
         {
-          primaryAgentId: 'claude',
-          secondaryAgentId: 'codex',
-          agents: {
-            claude: { model: null, effort: null },
-            codex: { model: null, effort: null },
-            agy: { model: null, effort: null },
-          },
-          maxDiscussionRounds: 3,
-          maxReviewCycles: 3,
-          maxRepairAttempts: 3,
+          lead: { agentId: 'claude', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('codex')],
         },
       )
   } finally {

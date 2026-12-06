@@ -4,6 +4,7 @@ import { chmod, copyFile, lstat, mkdir, readdir, realpath, rm } from 'node:fs/pr
 import { createRequire } from 'node:module'
 import { delimiter, isAbsolute, join, resolve } from 'node:path'
 
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import { collaborationTaskSchema, type DesktopBridge } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import { quitPact } from './native-quit.js'
@@ -402,20 +403,13 @@ test(
       try {
         db.runtimePreparationRepository.saveSelectedExecutablePath('agy', agyExecutable)
         db.defaultSessionSettingsRepository.save({
-          primaryAgentId: 'agy',
-          secondaryAgentId: 'codex',
-          agents: {
-            claude: { model: null, effort: null, speed: 'native' },
-            codex: { model: null, effort: null, speed: 'native' },
-            agy: {
-              model: process.env.PACT_E2E_AGY_MODEL?.trim() || DEFAULT_REAL_AGY_MODEL,
-              effort: 'low',
-              speed: 'native',
-            },
+          lead: {
+            agentId: 'agy',
+            model: process.env.PACT_E2E_AGY_MODEL?.trim() || DEFAULT_REAL_AGY_MODEL,
+            effort: 'low',
+            speed: 'native',
           },
-          maxDiscussionRounds: 4,
-          maxReviewCycles: 2,
-          maxRepairAttempts: 2,
+          roles: [defaultBuiltInAdvisorRole('codex')],
         })
       } finally {
         db.close()
@@ -474,19 +468,10 @@ test(
       const composer = mainWorkspace.getByRole('combobox', { name: 'Message' })
       await expect(composer).toBeEnabled({ timeout: 15_000 })
 
-      // Establish peer Codex baseline so active-pair Fork has both sides
-      await composer.click()
-      await composer.fill('@codex Baseline check.')
-      await mainWorkspace.getByRole('button', { name: 'Send message', exact: true }).click()
-      await expect(mainWorkspace.getByText('Bounded lifecycle response.')).toBeVisible({
-        timeout: 15_000,
-      })
-      await expect(composer).toBeEnabled({ timeout: 15_000 })
-
-      // Send real @agy prompt inside isolated HOME/.gemini/antigravity-cli
+      // Send real prompt to Lead (agy) inside isolated HOME/.gemini/antigravity-cli
       await composer.click()
       await composer.fill(
-        '@agy Reply with the single token PACT_REAL_AGY_SMOKE_OK and do not edit any files.',
+        'Reply with the single token PACT_REAL_AGY_SMOKE_OK and do not edit any files.',
       )
       await mainWorkspace.getByRole('button', { name: 'Send message', exact: true }).click()
 
@@ -603,12 +588,11 @@ test(
             try {
               const childSnapshot = readDb.conversationRepository.read(childSessionId!)
               const forkOp = childSnapshot.forkOperation
-              if (!forkOp || !forkOp.ready || forkOp.sides.length !== 2) {
+              if (!forkOp || !forkOp.ready || forkOp.sides.length !== 1) {
                 return 'pending'
               }
               const agySide = forkOp.sides.find((s) => s.agentId === 'agy')
-              const codexSide = forkOp.sides.find((s) => s.agentId === 'codex')
-              if (agySide?.state !== 'ready' || codexSide?.state !== 'ready') {
+              if (agySide?.state !== 'ready') {
                 return 'sides_not_ready'
               }
               childNativeSid = childSnapshot.nativeContexts.find(
@@ -799,16 +783,8 @@ test(
       try {
         db.runtimePreparationRepository.saveSelectedExecutablePath('agy', agyExecutable)
         db.defaultSessionSettingsRepository.save({
-          primaryAgentId: 'codex',
-          secondaryAgentId: 'agy',
-          agents: {
-            claude: { model: null, effort: null, speed: 'native' },
-            codex: { model: null, effort: null, speed: 'native' },
-            agy: { model: 'gemini-pro-orchestrator', effort: null, speed: 'native' },
-          },
-          maxDiscussionRounds: 4,
-          maxReviewCycles: 2,
-          maxRepairAttempts: 2,
+          lead: { agentId: 'codex', model: null, effort: null, speed: 'native' },
+          roles: [defaultBuiltInAdvisorRole('agy', { model: 'gemini-pro-orchestrator' })],
         })
       } finally {
         db.close()
@@ -885,9 +861,16 @@ test(
         try {
           const session = readDb.sessionRepository.find(activeSessionId)
           const snapshot = readDb.conversationRepository.read(activeSessionId)
+          const agyRole = session?.settings.roles.find((role) => role.agentId === 'agy')
           return {
-            agyModel: session?.settings.agents.agy.model ?? null,
-            agyPermissionMode: session?.settings.permissionModes?.agy ?? null,
+            agyModel:
+              session?.settings.lead.agentId === 'agy'
+                ? session.settings.lead.model
+                : (agyRole?.model ?? null),
+            agyPermissionMode:
+              session?.settings.lead.agentId === 'agy'
+                ? (session.settings.lead.permissionMode ?? 'ask')
+                : 'ask',
             existingAgyContext: snapshot.nativeContexts.find((c) => c.agentId === 'agy'),
           }
         } finally {
@@ -962,9 +945,9 @@ test(
         .toBe(true)
 
       const afterTurn1 = readCollaborationState()
-      expect(afterTurn1.agyContext?.nativeSessionId).toBeDefined()
-      const nativeSid = afterTurn1.agyContext!.nativeSessionId
-      const bindingGeneration = afterTurn1.agyContext!.bindingGeneration
+      const turn1AgyRun = afterTurn1.agyPlanReviewRuns.find((run) => run.status === 'completed')
+      expect(turn1AgyRun?.nativeSessionId).toBeDefined()
+      const nativeSid = turn1AgyRun!.nativeSessionId!
       expect(afterTurn1.permissionEventsCount).toBe(0)
       await expect(
         mainWorkspace.getByRole('region', { name: 'Antigravity permission request' }),
@@ -983,7 +966,7 @@ test(
       await assertIsolatedConversationsHygiene(isolatedConversationsDir)
 
       // Turn 2: If Turn 1 accepted, request a plan revision so deterministic Codex publishes Plan v2
-      // and real Antigravity resumes Turn 2 plan_review on the EXACT SAME binding!
+      // and real Antigravity reviews Plan v2 in a fresh ephemeral cold session!
       const completedAfterTurn1Count = afterTurn1.agyPlanReviewRuns.filter(
         (run) => run.status === 'completed',
       ).length
@@ -991,7 +974,7 @@ test(
         await expect(composer).toBeEnabled({ timeout: 30_000 })
         await composer.click()
         await composer.fill(
-          '@codex Update the plan to explicitly state idempotent repeat cancellation and republish for a second review.',
+          'Update the plan to explicitly state idempotent repeat cancellation and republish for a second review.',
         )
         await mainWorkspace.getByRole('button', { name: 'Send message', exact: true }).click()
       }
@@ -1013,11 +996,12 @@ test(
         .toBe(true)
 
       const afterTurn2 = readCollaborationState()
-      expect(afterTurn2.agyContext?.nativeSessionId).toBe(nativeSid)
-      expect(afterTurn2.agyContext?.bindingGeneration).toBe(bindingGeneration)
-      expect(
-        afterTurn2.agyPlanReviewRuns.filter((run) => run.status === 'completed').length,
-      ).toBeGreaterThanOrEqual(2)
+      const completedAgyRuns = afterTurn2.agyPlanReviewRuns.filter(
+        (run) => run.status === 'completed',
+      )
+      expect(completedAgyRuns.length).toBeGreaterThanOrEqual(2)
+      const turn2NativeSid = completedAgyRuns.at(-1)!.nativeSessionId!
+      expect(turn2NativeSid).toBeDefined()
       expect(afterTurn2.permissionEventsCount).toBe(0)
       await expect(
         mainWorkspace.getByRole('region', { name: 'Antigravity permission request' }),
@@ -1039,23 +1023,21 @@ test(
       }, activeSessionId)
       expect(collaborationView.planSync).toBeUndefined()
 
+      const turn2DbPath = join(isolatedConversationsDir, `${turn2NativeSid}.db`)
       const turn2Trajectory = await readTrajectorySummaryCopy(
         fixture.directory,
-        isolatedDbPath,
+        turn2DbPath,
         'plan-review-turn2',
       )
-      expect(turn2Trajectory.stepCount).toBeGreaterThanOrEqual(4)
-      if (completedAfterTurn1Count < 2) {
-        expect(turn2Trajectory.stepCount).toBeGreaterThan(turn1Trajectory.stepCount)
-      }
-      expect(turn2Trajectory.userSteps.length).toBeGreaterThanOrEqual(2)
-      expect(turn2Trajectory.plannerSteps.length).toBeGreaterThanOrEqual(2)
+      expect(turn2Trajectory.stepCount).toBeGreaterThanOrEqual(2)
+      expect(turn2Trajectory.userSteps.length).toBeGreaterThanOrEqual(1)
+      expect(turn2Trajectory.plannerSteps.length).toBeGreaterThanOrEqual(1)
       expect(turn2Trajectory.terminalPlannerStep?.status).toBe(CORTEX_STEP_STATUS_DONE)
 
       const summaryStepCount = await readSummaryStepCountCopy(
         fixture.directory,
         summariesDbPath,
-        nativeSid,
+        turn2NativeSid,
         'plan-review-turn2',
       )
       expect(summaryStepCount).toBe(turn2Trajectory.stepCount)

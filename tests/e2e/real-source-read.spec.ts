@@ -35,7 +35,7 @@ test(
       sourceId = answer.id
       const native = await findNativeRecord(ctx, 'claude', source.runs[0]!.nativeSessionId!)
       const bodyHash = createHash('sha256').update(answer.content).digest('hex')
-      const draft = `@codex Preserve this draft ${authMarker('READ_FAILURE')}`
+      const draft = `Preserve this draft ${authMarker('READ_FAILURE')}`
       const composer = ctx.page.getByRole('combobox', { name: 'Message' })
       await composer.fill(draft)
       const healthy = await ctx.page.evaluate(async () => {

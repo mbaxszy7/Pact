@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import { quitPact } from './native-quit.js'
 import { ReadonlyFixtureDatabase } from './readonly-fixture-database.js'
@@ -183,7 +184,7 @@ test(
       await expect(menu).toBeHidden()
       await editor.click()
       await expect(menu).toBeHidden()
-      for (const command of ['plan', 'review', 'build']) {
+      for (const command of ['plan', 'review']) {
         await editor.fill('')
         await editor.fill(`/${command}`)
         await expect(menu).toBeVisible()
@@ -213,6 +214,9 @@ test(
         expect(copied.text).toBe(`/${command} Inspect without changing files.`)
         expect(copied.formats).toEqual(['text/plain'])
       }
+      await editor.fill('/build Inspect without changing files.')
+      await expect(page.getByRole('alert').filter({ hasText: 'retired' })).toBeVisible()
+      await expect.poll(() => editor.textContent()).toBe('/build Inspect without changing files.')
       await editor.fill('')
       const replacement = page.locator('.input-replacement')
       const clipping = await replacement.evaluate((element) => {
@@ -253,7 +257,7 @@ test(
       await editor.press('Escape')
       await editor.fill('')
       const recipients = page.getByRole('listbox', { name: 'Message recipients' })
-      await editor.fill('@c')
+      await editor.fill('@a')
       await expect(recipients).toBeVisible()
       const recipientBounds = await recipients.boundingBox()
       const composerBounds = await page.locator('.pact-composer-box').boundingBox()
@@ -269,22 +273,22 @@ test(
       await editor.press('ArrowRight')
       await expect(recipients).toBeHidden()
       await editor.fill('')
-      await editor.fill('@c')
+      await editor.fill('@a')
       await expect(recipients).toBeVisible()
       await page.getByRole('heading', { name: 'New session', exact: true }).click()
       await expect(recipients).toBeHidden()
       await editor.click()
       await expect(recipients).toBeHidden()
       await editor.fill('')
-      await editor.fill('@cla')
+      await editor.fill('@adv')
       await editor.press('Enter')
       await expect(recipients).toBeHidden()
-      await expect(editor).toHaveText('@claude ')
+      await expect(editor).toHaveText('@advisor ')
       await editor.fill('')
-      await editor.fill('@c')
+      await editor.fill('@a')
       await expect(recipients).toBeVisible()
-      await recipients.getByRole('option', { name: /^Codex/u }).click()
-      await expect(editor).toHaveText('@codex ')
+      await recipients.getByRole('option', { name: /@advisor/u }).click()
+      await expect(editor).toHaveText('@advisor ')
       await expect(recipients).toBeHidden()
       await editor.fill('')
       expect((await readRealConversation(ctx)).runs).toHaveLength(0)
@@ -335,16 +339,8 @@ async function prepare() {
       db.sessionRepository.create(
         { id: sessionId, projectId, title: 'Skill Composer', createdAt },
         {
-          primaryAgentId: 'codex',
-          secondaryAgentId: 'claude',
-          agents: {
-            codex: { model: null, effort: null },
-            claude: { model: null, effort: null },
-            agy: { model: null, effort: null },
-          },
-          maxDiscussionRounds: 3,
-          maxReviewCycles: 3,
-          maxRepairAttempts: 3,
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('claude')],
         },
       )
     } finally {
@@ -400,14 +396,11 @@ test(
       await window.getByRole('button', { name: 'Close Skill preview', exact: true }).click()
       await editor.focus()
       await editor.press('ControlOrMeta+ArrowLeft')
-      await window.keyboard.insertText('@claude ')
-      await expect(window.getByRole('alert').filter({ hasText: '@claude' })).toContainText(
-        '@claude',
-      )
-      await expect(window.getByRole('alert').filter({ hasText: '@claude' })).toContainText('Codex')
+      await window.keyboard.insertText('@advisor ')
+      await expect(window.getByRole('alert').filter({ hasText: 'Codex' })).toContainText('Codex')
       await expect(window.getByRole('button', { name: 'Send message', exact: true })).toBeDisabled()
       await editor.press('ControlOrMeta+Shift+ArrowLeft')
-      await window.keyboard.insertText('@codex ')
+      await editor.press('Backspace')
       await expect(window.getByRole('button', { name: 'Send message', exact: true })).toBeEnabled()
       expect((await owned.fixture.readCodexFacts()).modelStarts).toHaveLength(0)
     } finally {
@@ -448,7 +441,7 @@ test(
       await expect(window.getByRole('button', { name: 'Open Codex Skill check' })).toBeVisible()
       await expect(window.getByRole('button', { name: 'Send message', exact: true })).toBeEnabled()
       await editor.press('Enter')
-      await expect(window.getByRole('button', { name: 'Copy Codex message' })).toBeVisible()
+      await expect(window.getByRole('button', { name: 'Copy Lead message' })).toBeVisible()
       await expect(editor).toBeEmpty()
       const db = ReadonlyFixtureDatabase.open(owned.fixture)
       try {

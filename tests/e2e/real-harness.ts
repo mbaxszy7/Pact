@@ -296,27 +296,53 @@ export async function selectRealSession(context: RealWorkspace, id: string): Pro
 export async function sendRealMessage(
   context: RealWorkspace,
   content: string,
-  route: 'primary' | 'all' | 'claude' | 'codex' | 'agy' = 'primary',
+  route: 'primary' | 'claude' | 'codex' | 'agy' | { roleSlug: string } = 'primary',
 ): Promise<void> {
   if (content.length > 100_000) throw new Error('Real message exceeds the product input bound')
   const composer = context.page.getByRole('combobox', { name: 'Message' })
   await expect(composer).toBeEnabled({ timeout: 20_000 })
-  if (route === 'primary') await composer.fill(content)
-  else {
-    await composer.fill('@' + route)
+  let targetSlug: string | undefined
+  if (typeof route === 'object') {
+    targetSlug = route.roleSlug
+  } else if (route !== 'primary') {
+    const selected = context.page.locator('[data-session-menu]:has(button[data-selected="true"])')
+    const activeSessionId =
+      (await selected.count()) === 1
+        ? ((await selected.getAttribute('data-session-menu')) ?? context.sessionId)
+        : context.sessionId
+    const resolved = await context.page.evaluate(
+      async ({ sessionId, wanted }) => {
+        const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+        const state = await bridge.getSessionSettings(sessionId)
+        if (!state.ok) return { kind: 'error' as const, message: state.error.message }
+        const settings = state.value.session.settings
+        if (settings.lead.agentId === wanted) return { kind: 'lead' as const }
+        const activeRoles = settings.roles.filter((role) => !role.retiredAt)
+        const role =
+          activeRoles.find((entry) => entry.agentId === wanted && entry.capability === 'write') ??
+          activeRoles.find((entry) => entry.agentId === wanted)
+        return role
+          ? { kind: 'role' as const, slug: role.slug }
+          : { kind: 'missing' as const, message: `No active role configured for ${wanted}` }
+      },
+      { sessionId: activeSessionId, wanted: route },
+    )
+    if (resolved.kind === 'error' || resolved.kind === 'missing') {
+      throw new Error(resolved.message)
+    }
+    if (resolved.kind === 'role') targetSlug = resolved.slug
+  }
+  if (!targetSlug) {
+    await composer.fill(content)
+  } else {
+    await composer.fill('@' + targetSlug)
     await context.page
       .getByRole('option', {
-        name:
-          route === 'all'
-            ? /^All/u
-            : route === 'claude'
-              ? /^Claude Code/u
-              : route === 'codex'
-                ? /^Codex/u
-                : /^Antigravity/u,
+        name: new RegExp(`@${targetSlug}(?:\\b|\\s|$)`, 'u'),
       })
+      .first()
       .click()
-    await expect.poll(() => composer.textContent()).toBe('@' + route + ' ')
+    await expect.poll(() => composer.textContent()).toBe('@' + targetSlug + ' ')
     await context.page.evaluate(
       () => new Promise<void>((done) => requestAnimationFrame(() => done())),
     )
@@ -327,21 +353,73 @@ export async function sendRealMessage(
   await composer.press('Enter')
 }
 
+export async function ensureRealWritableRole(
+  ctx: RealWorkspace,
+  agentId: RuntimeAgentId,
+  slug = 'worker',
+  displayName = 'Worker',
+): Promise<void> {
+  const selected = ctx.page.locator('[data-session-menu]:has(button[data-selected="true"])')
+  const activeSessionId =
+    (await selected.count()) === 1
+      ? ((await selected.getAttribute('data-session-menu')) ?? ctx.sessionId)
+      : ctx.sessionId
+  const alreadyPresent = await ctx.page.evaluate(
+    async ({ sessionId, wantedAgentId, wantedSlug }) => {
+      const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+      const state = await bridge.getSessionSettings(sessionId)
+      if (!state.ok) return false
+      return state.value.session.settings.roles.some(
+        (role) =>
+          !role.retiredAt &&
+          role.slug === wantedSlug &&
+          role.agentId === wantedAgentId &&
+          role.capability === 'write',
+      )
+    },
+    { sessionId: activeSessionId, wantedAgentId: agentId, wantedSlug: slug },
+  )
+  if (alreadyPresent) return
+  const closeButton = ctx.page.getByRole('button', { name: 'Close Session settings', exact: true })
+  if ((await closeButton.count()) === 0) {
+    await ctx.page.getByRole('button', { name: 'Session settings', exact: true }).click()
+  }
+  const addRoleButton = ctx.page.getByRole('button', { name: 'Add role', exact: true })
+  await expect(addRoleButton).toBeVisible({ timeout: 30_000 })
+  await expect(addRoleButton).toBeEnabled({ timeout: 30_000 })
+  await addRoleButton.click()
+  await ctx.page.getByLabel('Display name').fill(displayName)
+  await ctx.page.getByLabel('@slug').fill(slug)
+  await ctx.page.getByLabel('Specialty').fill(`Persistent ${agentId} worker role`)
+  await ctx.page.getByRole('button', { name: 'Can edit files', exact: true }).click()
+  await ctx.page.getByLabel('Role Agent CLI').selectOption(agentId)
+  await ctx.page.getByRole('button', { name: 'Save role', exact: true }).click()
+  const saveChanges = ctx.page.getByRole('button', { name: 'Save changes', exact: true })
+  await expect(saveChanges).toBeEnabled({ timeout: 30_000 })
+  await saveChanges.click()
+  await expect(ctx.page.getByText('Up to date', { exact: true })).toBeVisible({ timeout: 30_000 })
+  await closeButton.click()
+  await expect(closeButton).toHaveCount(0)
+}
+
 /** Choose through the UI so Send observes the same committed Session revision. */
 export async function selectRealAskPermission(
   context: RealWorkspace,
   agentId: RuntimeAgentId,
 ): Promise<void> {
-  const fullName =
-    agentId === 'claude' ? 'Claude Code' : agentId === 'codex' ? 'Codex' : 'Antigravity'
+  const selected = context.page.locator('[data-session-menu]:has(button[data-selected="true"])')
+  const activeSessionId =
+    (await selected.count()) === 1
+      ? ((await selected.getAttribute('data-session-menu')) ?? context.sessionId)
+      : context.sessionId
   const trigger = context.page.locator(
-    `button[popovertarget="permissions-${context.sessionId}-${agentId}"]`,
+    `button[popovertarget="permissions-${activeSessionId}-${agentId}"]`,
   )
   await expect(trigger).toBeVisible()
-  const expectedAria = `${fullName} permissions for the next task: Ask for approval`
+  const expectedAria = 'Lead permissions for the next task: Ask for approval'
   if ((await trigger.getAttribute('aria-label')) !== expectedAria) {
     await trigger.click()
-    const menu = context.page.locator(`#permissions-${context.sessionId}-${agentId}`)
+    const menu = context.page.locator(`#permissions-${activeSessionId}-${agentId}`)
     await menu.getByRole('button', { name: /^Ask for approval/u }).click()
     await expect(menu).toBeHidden()
   }
@@ -396,25 +474,31 @@ export async function selectRealConfiguredEffort(
   }, ctx.sessionId)
   if (!state.ok) throw new Error('Actual Session settings are unavailable')
   const previous = state.value.session.settings,
-    agents = { ...previous.agents },
     models = ctx.fixture.readConfigurationModels()
+  const nextLeadAgentId = primaryAgentId ?? previous.lead.agentId
+  const counterpartAgentId =
+    primaryAgentId && agentIds.length === 2
+      ? agentIds.find((candidate) => candidate !== nextLeadAgentId)
+      : undefined
+  const selections = new Map<RuntimeAgentId, { model: string; effort: string | null }>()
   for (const agent of agentIds) {
     const catalog = state.value.modelCatalogs[agent]
     if (!catalog) throw new Error(`Missing model catalog for ${agent}`)
     const configuredModel =
       agent === 'claude' ? models.claude : agent === 'codex' ? models.codex : (models.agy ?? null)
+    const currentModel =
+      previous.lead.agentId === agent
+        ? previous.lead.model
+        : (previous.roles.find((role) => role.agentId === agent)?.model ?? null)
     const { model, effort } = resolveRealModelAndEffortTarget(
       agent,
       catalog,
       configuredModel,
-      agents[agent].model,
+      currentModel,
     )
-    if (agent === 'agy') {
-      agents.agy = { ...agents.agy, model: model.id, effort }
-    } else {
-      agents[agent] = { model: model.id, effort }
-    }
+    selections.set(agent, { model: model.id, effort })
   }
+  const leadSelection = selections.get(nextLeadAgentId)
   const saved = await ctx.page.evaluate(
     async ({ sessionId, settings }) => {
       const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
@@ -426,15 +510,50 @@ export async function selectRealConfiguredEffort(
     {
       sessionId: ctx.sessionId,
       settings: {
-        primaryAgentId: primaryAgentId ?? previous.primaryAgentId,
-        secondaryAgentId:
-          (primaryAgentId ?? previous.primaryAgentId) === previous.secondaryAgentId
-            ? previous.primaryAgentId
-            : previous.secondaryAgentId,
-        agents,
-        maxDiscussionRounds: previous.maxDiscussionRounds,
-        maxReviewCycles: previous.maxReviewCycles,
-        maxRepairAttempts: previous.maxRepairAttempts,
+        lead: {
+          ...previous.lead,
+          agentId: nextLeadAgentId,
+          ...(leadSelection ? { model: leadSelection.model, effort: leadSelection.effort } : {}),
+        },
+        roles: previous.roles
+          .filter((role) => !role.retiredAt)
+          .map((role) => {
+            const nextRoleAgentId =
+              role.isBuiltin && counterpartAgentId ? counterpartAgentId : role.agentId
+            const roleSelection = selections.get(nextRoleAgentId)
+            const next: {
+              id: string
+              slug: string
+              isBuiltin: boolean
+              displayName: string
+              specialty: string
+              capability: typeof role.capability
+              writeScope?: typeof role.writeScope
+              agentId: typeof role.agentId
+              model: string | null
+              effort: string | null
+              speed?: typeof role.speed
+              instructions: string
+              position: number
+              definitionRevision: number
+            } = {
+              id: role.id,
+              slug: role.slug,
+              isBuiltin: role.isBuiltin,
+              displayName: role.displayName,
+              specialty: role.specialty,
+              capability: role.capability,
+              agentId: nextRoleAgentId,
+              model: roleSelection ? roleSelection.model : role.model,
+              effort: roleSelection ? roleSelection.effort : role.effort,
+              instructions: role.instructions,
+              position: role.position,
+              definitionRevision: role.definitionRevision,
+            }
+            if (role.writeScope !== undefined) next.writeScope = role.writeScope
+            if (role.speed !== undefined) next.speed = role.speed
+            return next
+          }),
       },
     },
   )

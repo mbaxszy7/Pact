@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import { quitPact } from './native-quit.js'
 import { ReadonlyFixtureDatabase } from './readonly-fixture-database.js'
@@ -42,16 +43,8 @@ async function seed(fixture: RuntimeFixture) {
     database.sessionRepository.create(
       { id: id!, projectId, title: title!, createdAt },
       {
-        primaryAgentId: 'codex',
-        secondaryAgentId: 'claude',
-        agents: {
-          codex: { model: null, effort: null },
-          claude: { model: null, effort: null },
-          agy: { model: null, effort: null },
-        },
-        maxDiscussionRounds: 3,
-        maxReviewCycles: 3,
-        maxRepairAttempts: 3,
+        lead: { agentId: 'codex', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('claude')],
       },
     )
   database.close()
@@ -156,7 +149,7 @@ test(
       const page = await app.firstWindow()
       await page.getByRole('button', { name: 'First archive Session', exact: true }).click()
       const composer = page.getByRole('combobox', { name: 'Message', exact: true })
-      await composer.fill('@all Preserve the original archive input')
+      await composer.fill('Preserve the original archive input')
       await composer.press('Enter')
       await expect(page.getByText('Controlled partial response remains visible.')).toBeVisible()
       const before = f.database.conversationRepository.read(f.first)
@@ -255,7 +248,7 @@ test(
       await expect(results.getByRole('status')).toHaveText('1 archived')
       await page.getByRole('button', { name: 'First archive Session', exact: true }).click()
       const composer = page.getByRole('combobox', { name: 'Message', exact: true })
-      await composer.fill('@all Preserve Project archive output')
+      await composer.fill('Preserve Project archive output')
       await composer.press('Enter')
       await expect(page.getByText('Controlled partial response remains visible.')).toBeVisible()
       const original = f.database.conversationRepository.read(f.first)

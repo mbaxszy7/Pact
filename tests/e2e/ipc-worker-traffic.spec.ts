@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url'
 
 import type { DesktopBridge } from '../../packages/contracts/src/index.js'
 
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import { IPC_TRAFFIC_UNIT } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import { quitPact } from './native-quit.js'
@@ -73,16 +74,8 @@ test(
         database.sessionRepository.create(
           { id: sessionId, projectId, title: 'IPC worker fixture', createdAt },
           {
-            primaryAgentId: 'codex',
-            secondaryAgentId: 'claude',
-            agents: {
-              claude: { model: null, effort: null },
-              codex: { model: null, effort: null },
-              agy: { model: null, effort: null },
-            },
-            maxDiscussionRounds: 3,
-            maxReviewCycles: 2,
-            maxRepairAttempts: 2,
+            lead: { agentId: 'codex', model: null, effort: null },
+            roles: [defaultBuiltInAdvisorRole('claude')],
           },
         )
         const started = database.conversationRepository.beginRun({
@@ -150,7 +143,7 @@ test(
         })
         expect(during.ok).toBe(true)
         if (!during.ok) throw new Error('Missing measured health.')
-        expect(during.value.ipcTraffic?.owners).toHaveLength(10)
+        expect(during.value.ipcTraffic?.owners).toHaveLength(11)
         const monaco = during.value.ipcTraffic?.owners.find(
           (owner) => owner.owner === 'renderer-monaco',
         )

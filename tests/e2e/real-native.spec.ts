@@ -6,6 +6,7 @@ import type { ConversationSnapshot } from '../../packages/contracts/src/index.js
 import { quitPact } from './native-quit.js'
 import {
   closeRealWorkspace,
+  ensureRealWritableRole,
   launchRealWorkspace,
   readRealConversation,
   restartRealWorkspace,
@@ -23,16 +24,14 @@ test(
     const ctx = await launchRealWorkspace('real-all')
     try {
       const marker = `ALL_${randomUUID()}`
-      await sendRealMessage(
-        ctx,
-        `Reply briefly acknowledging ${marker}. Do not use tools, read files or write files.`,
-        'all',
-      )
+      const prompt = `Reply briefly acknowledging ${marker}. Do not use tools, read files or write files.`
+      await sendRealMessage(ctx, prompt, 'primary')
+      await waitForRealCompletion(ctx, 1)
+      await sendRealMessage(ctx, prompt, 'claude')
       const completed = await waitForRealCompletion(ctx, 2)
       expect(completed.runs.map((run) => run.agentId)).toEqual(['codex', 'claude'])
       expect(new Set(completed.runs.map((run) => run.id)).size).toBe(2)
       expect(completed.runs.every((run) => run.status === 'completed')).toBe(true)
-      expect(completed.runs.every((run) => run.peerProposal === undefined)).toBe(true)
       expect(completed.runs.every((run) => Boolean(run.nativeSessionId))).toBe(true)
       const answers = completed.messages
         .filter((message) => message.role === 'assistant')
@@ -60,11 +59,12 @@ test(
     test.setTimeout(600_000)
     const ctx = await launchRealWorkspace('real-peer-history')
     try {
-      await sendRealMessage(
-        ctx,
-        'Acknowledge this conversation briefly. Do not use tools, read files or write files.',
-        'all',
-      )
+      await ensureRealWritableRole(ctx, 'claude', 'worker', 'Worker')
+      const seedPrompt =
+        'Acknowledge this conversation briefly. Do not use tools, read files or write files.'
+      await sendRealMessage(ctx, seedPrompt, 'primary')
+      await waitForRealCompletion(ctx, 1)
+      await sendRealMessage(ctx, seedPrompt, 'claude')
       const initial = await waitForRealCompletion(ctx, 2)
       const codexRun = initial.runs.find((run) => run.agentId === 'codex')
       expect(codexRun).toBeDefined()

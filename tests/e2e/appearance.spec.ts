@@ -240,9 +240,13 @@ test(
               .toMatch(/, 0\.55\)$/)
             await expect
               .poll(() =>
-                window
-                  .getByTestId('workspace-center')
-                  .evaluate((element) => getComputedStyle(element).backgroundColor),
+                window.getByTestId('workspace-center').evaluate((element) => {
+                  const surface =
+                    element.getAttribute('data-center-sheets') === 'true'
+                      ? (element.querySelector('.pact-workspace-chat-sheet') ?? element)
+                      : element
+                  return getComputedStyle(surface).backgroundColor
+                }),
               )
               .toMatch(/, 0\.72\)$/)
             await expect(window.getByRole('heading', { name: 'Settings' })).toHaveCSS(

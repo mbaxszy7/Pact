@@ -27,6 +27,7 @@ import type { RuntimeAgentId } from '../../packages/contracts/src/index.js'
 
 import { codexProcessEnvironment } from '../../apps/desktop/src/utility/conversation/codex-process-environment.js'
 import { OwnedProcessGroup } from '../../apps/desktop/src/utility/owned-process-group.js'
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import { readCiProviderConfiguration } from '../../scripts/ci.mjs'
 import {
@@ -159,6 +160,7 @@ export interface RuntimeFixtureOptions {
     | 'fork_complete'
     | 'fork_settings_once'
     | 'collaboration'
+    | 'delegation'
   claudeResolvedModel?: string
   codexSkills?: Array<{
     name: string
@@ -187,6 +189,7 @@ export interface RuntimeFixtureOptions {
     | 'writer_rejected_once'
     | 'native_title'
     | 'collaboration'
+    | 'delegation'
 }
 
 export interface RuntimeFixture {
@@ -988,16 +991,8 @@ export async function createRuntimeFixture(
         }
         if (options.firstUse !== true) {
           database.defaultSessionSettingsRepository.save({
-            primaryAgentId: effectivePair[0],
-            secondaryAgentId: effectivePair[1],
-            agents: {
-              claude: { model: null, effort: null },
-              codex: { model: null, effort: null },
-              agy: { model: null, effort: null, speed: 'native' },
-            },
-            maxDiscussionRounds: 6,
-            maxReviewCycles: 3,
-            maxRepairAttempts: 3,
+            lead: { agentId: effectivePair[0], model: null, effort: null },
+            roles: [defaultBuiltInAdvisorRole(effectivePair[1])],
           })
         }
       } finally {
@@ -1398,6 +1393,66 @@ const readFixtureSource = async (request, call) => {
   }
   throw Error('Fixture source page capacity exceeded')
 }
+const delegationReport = async (prefix, facts, readSource) => {
+  const specMatch = prefix.match(/Delegated task for @([a-z0-9-]+)[^\\n]*\\nGoal:\\s*([^\\n]+)\\nDone criteria:\\s*([^\\n]+)/u)
+  if (specMatch) {
+    const slug = specMatch[1], goal = specMatch[2].trim(), doneCriteria = specMatch[3].trim()
+    facts.specialistCalls = (facts.specialistCalls ?? 0) + 1
+    const writeMatch = goal.match(/write_file:([^\\s\\]]+)/u)
+    if (writeMatch) {
+      const name = writeMatch[1]
+      return {
+        fileChange: { name, content: 'delegated:' + slug + ':' + doneCriteria + '\\n' },
+        text: 'Specialist @' + slug + ' wrote ' + name + ' [' + doneCriteria + '].',
+      }
+    }
+    return { text: 'Specialist @' + slug + ' report [' + doneCriteria + '] token=' + facts.specialistCalls + '.' }
+  }
+  const jsonLine = prefix.split('\\n').findLast(line => line.startsWith('{') && line.includes('"pact-agent-prompt-v1"'))
+  const context = jsonLine ? JSON.parse(jsonLine) : {}
+  const res = context.delegationResolution
+  if (res) {
+    let fullReport = ''
+    if (res.reportRef && context.sourceGrant) {
+      fullReport = await readSource({ ...context.sourceGrant, document: res.reportRef })
+    }
+    const chainMatch = String(res.doneCriteria ?? '').match(/^chain:(\\d+)\\|step:(\\d+)\\|(.+)$/u)
+    if (res.status === 'completed' && chainMatch && Number(chainMatch[2]) < Number(chainMatch[1])) {
+      const total = Number(chainMatch[1]), nextStep = Number(chainMatch[2]) + 1, task = chainMatch[3]
+      return {
+        tool: 'delegate_role',
+        args: {
+          roleSlug: res.targetRoleSlug,
+          goal: task + ' [step ' + nextStep + '/' + total + ']',
+          doneCriteria: 'chain:' + total + '|step:' + nextStep + '|' + task,
+        },
+        text: 'Delegating step ' + nextStep + '/' + total + ' to @' + res.targetRoleSlug + '.',
+      }
+    }
+    const stepLabel = chainMatch ? chainMatch[2] + '/' + chainMatch[1] : '1/1'
+    if (res.status !== 'completed') {
+      return { text: 'Lead finished directly after @' + res.targetRoleSlug + ' was ' + res.status + ' (' + stepLabel + ').' }
+    }
+    const changed = (res.workspaceChanges?.files ?? []).map(file => file.path).join(',')
+    return {
+      text: 'Lead synthesized @' + res.targetRoleSlug + ' (' + stepLabel + '): ' + (fullReport || res.summary || 'ok') + (changed ? ' [files:' + changed + ']' : ''),
+    }
+  }
+  const initMatch = prefix.match(/\\[delegate:([a-z0-9-]+)\\|chain:(\\d+)\\|([^\\]]+)\\]/u)
+  if (initMatch) {
+    const slug = initMatch[1], total = initMatch[2], task = initMatch[3]
+    return {
+      tool: 'delegate_role',
+      args: {
+        roleSlug: slug,
+        goal: task + ' [step 1/' + total + ']',
+        doneCriteria: 'chain:' + total + '|step:1|' + task,
+      },
+      text: 'Delegating step 1/' + total + ' to @' + slug + '.',
+    }
+  }
+  return { text: 'Direct Lead reply.' }
+}
 `
 
 /** Synthetic stream-json transport only; never loads real native settings, Hooks or a model. */
@@ -1438,11 +1493,14 @@ const sdkControl = async request => {
     if(reply.type==='control_request')send({type:'control_response',response:{subtype:'success',request_id:reply.request_id,response:{}}})
   }
 }
-const sdkCall = async (name,args) => {
-  const own=sdkServers.find(name=>name.startsWith('pact_peer'))
+const pactServer = () => sdkServers.find(name=>/^pact_(?:lead|specialist_|peer)/u.test(name))
+const sdkCall = async (name,args,meta) => {
+  const own=pactServer()
+  if(!own)throw Error('Missing Pact MCP server in Claude fixture')
   const call=async message=>(await sdkControl({subtype:'mcp_message',server_name:own,message})).mcp_response
-  if(!sdkCall.ready){await call({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'pact-fixture',version:'1'}}});await call({jsonrpc:'2.0',method:'notifications/initialized'});sdkCall.ready=true}
-  const response=await call({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:args}})
+  sdkCall.ready ??= new Set()
+  if(!sdkCall.ready.has(own)){await call({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'pact-fixture',version:'1'}}});await call({jsonrpc:'2.0',method:'notifications/initialized'});sdkCall.ready.add(own)}
+  const response=await call({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:args,...(meta?{_meta:meta}:{})}})
   if(!response?.result)throw Error('Source MCP call failed')
   return response.result
 }
@@ -1496,16 +1554,16 @@ for (;;) {
     const sessionId = message.session_id || fallbackSessionId
     send({ type: 'system', subtype: 'init', session_id: sessionId, uuid: randomUUID(), cwd: process.cwd(), tools: [], mcp_servers: [], model: 'claude-fixture', permissionMode, slash_commands: [], output_style: 'default', apiKeySource: 'none', claude_code_version: '2.1.272', skills: [], plugins: [] })
     // Native Skill metadata is a zero-query operation, not a Model Turn.
-    if ((scenario === 'collaboration' || sessionTitles) && message.message?.content === 'Pact native Skill metadata.') {
+    if ((scenario === 'collaboration' || scenario === 'delegation' || sessionTitles) && message.message?.content === 'Pact native Skill metadata.') {
       facts.metadataReads = (facts.metadataReads ?? 0) + 1; persist()
       send({ type: 'result', subtype: 'success', session_id: sessionId, uuid: randomUUID(), user_message_uuid: message.uuid, user_message_uuids: [message.uuid], result: '', is_error: false, duration_ms: 0, duration_api_ms: 0, num_turns: 0, total_cost_usd: 0, usage: { input_tokens: 0, output_tokens: 0 }, modelUsage: {}, permission_denials: [], stop_reason: 'end_turn' })
       continue
     }
     const count = facts.count + 1
     facts.count = count; writeFileSync(statePath, JSON.stringify(facts))
-    await new Promise((resolve) => setTimeout(resolve, 1800))
+    if (scenario !== 'delegation') await new Promise((resolve) => setTimeout(resolve, 1800))
     if (sessionTitles) {
-      const own = sdkServers.find(name => name.startsWith('pact_peer'))
+      const own = pactServer()
       const args = {title:'Title from the authorized Turn'}
       const metadataTool = 'mcp__'+own+'__publish_session_title'
       send({type:'assistant',session_id:sessionId,uuid:randomUUID(),parent_tool_use_id:'child',user_message_uuid:message.uuid,message:{id:randomUUID(),role:'assistant',type:'message',model:'claude-fixture',content:[{type:'tool_use',id:'child-title',name:metadataTool,input:{title:'Untrusted child title'}}],stop_reason:'tool_use',stop_sequence:null,usage:{input_tokens:0,output_tokens:0}}})
@@ -1515,15 +1573,17 @@ for (;;) {
       send({type:'user',session_id:sessionId,uuid:randomUUID(),parent_tool_use_id:null,message:{role:'user',content:[{type:'tool_result',tool_use_id:callId,content:'Title validated',is_error:false}]}})
     }
     let answer='Claude fixture response.'
-    if (scenario === 'collaboration') {
+    if (scenario === 'collaboration' || scenario === 'delegation') {
       const content=typeof message.message.content==='string'?message.message.content:message.message.content.filter(item=>item.type==='text').map(item=>item.text).join('\\n')
-      const report = await collaborationReport(collaborationPrefix+'\\n'+content, facts, sdkSource)
+      const report = scenario === 'delegation'
+        ? await delegationReport(collaborationPrefix+'\\n'+content, facts, sdkSource)
+        : await collaborationReport(collaborationPrefix+'\\n'+content, facts, sdkSource)
       if(report.plan)await nativePlan(sessionId,message.uuid,report.plan)
       if(report.fileChange)await nativeWrite(sessionId,message.uuid,report.fileChange)
       if(report.tool){
-        const own=sdkServers.find(name=>name.startsWith('pact_peer')),id=randomUUID(),name='mcp__'+own+'__'+report.tool
+        const own=pactServer(),id=randomUUID(),name='mcp__'+own+'__'+report.tool
         send({type:'assistant',session_id:sessionId,uuid:randomUUID(),parent_tool_use_id:null,user_message_uuid:message.uuid,message:{id:randomUUID(),role:'assistant',type:'message',model:'claude-fixture',content:[{type:'tool_use',id,name,input:report.args}],stop_reason:'tool_use',stop_sequence:null,usage:{input_tokens:0,output_tokens:0}}})
-        const result=await sdkCall(report.tool,report.args)
+        const result=await sdkCall(report.tool,report.args,report.tool==='delegate_role'?{'claudecode/toolUseId':id}:undefined)
         send({type:'user',session_id:sessionId,uuid:randomUUID(),parent_tool_use_id:null,message:{role:'user',content:[{type:'tool_result',tool_use_id:id,content:result.content,is_error:result.isError??false}]}})
       }
       answer=report.text;persist()
@@ -1609,7 +1669,7 @@ for await (const line of lines) {
     const finish = approvalComplete; approvalComplete = undefined
     finish?.()
   }
-  else if (request.method === 'initialize') send({ id: request.id, result: {} })
+  else if (request.method === 'initialize') send({ id: request.id, result: scenario === 'delegation' ? { userAgent: 'pact/0.167.0' } : {} })
   else if (request.method === 'turn/interrupt' && scenario === 'controlled_stop') {
     if (!pendingStop || pendingStop.threadId !== request.params.threadId || pendingStop.turnId !== request.params.turnId) throw new Error('Stop targeted a different fixture task')
     const stop = pendingStop; pendingStop = undefined
@@ -1628,12 +1688,12 @@ for await (const line of lines) {
   else if (request.method === 'config/read') send({ id: request.id, result: { config: { model: 'gpt-fixture', model_reasoning_effort: 'medium', approval_policy: 'on-request', approvals_reviewer: 'user', sandbox_mode: 'danger-full-access' } } })
   else if (request.method === 'thread/settings/update') {
     const params = request.params
-    if (scenario === 'collaboration' && params.sandboxPolicy) native(params.threadId).policy = {approvalPolicy:params.approvalPolicy,approvalsReviewer:params.approvalsReviewer,sandbox:params.sandboxPolicy}
+    if ((scenario === 'collaboration' || scenario === 'delegation') && params.sandboxPolicy) native(params.threadId).policy = {approvalPolicy:params.approvalPolicy,approvalsReviewer:params.approvalsReviewer,sandbox:params.sandboxPolicy}
     if (params.model) native(params.threadId).model = params.model
     if (params.effort) native(params.threadId).reasoningEffort = params.effort
     persist()
     send({ id: request.id, result: {} })
-    send({ method: 'thread/settings/updated', params: { threadId: params.threadId, threadSettings: { ...(params.model ? { model: params.model, effort: params.effort } : {}), approvalPolicy: params.approvalPolicy, approvalsReviewer: params.approvalsReviewer, sandboxPolicy: params.sandboxPolicy, ...(params.permissions ? { activePermissionProfile: { id: params.permissions } } : {}) } } })
+    send({ method: 'thread/settings/updated', params: { threadId: params.threadId, threadSettings: { ...(params.model ? { model: params.model, effort: params.effort } : {}), approvalPolicy: params.approvalPolicy, approvalsReviewer: params.approvalsReviewer, sandboxPolicy: params.sandboxPolicy ?? (params.permissions === ':workspace' ? { type: 'workspaceWrite', writableRoots: [] } : { type: 'dangerFullAccess' }), ...(params.permissions ? { activePermissionProfile: { id: params.permissions } } : {}) } } })
   }
   else if (request.method === 'thread/read' && scenario === 'native_context_recovery') {
     if (state.threads[request.params.threadId]) send({ id: request.id, result: { thread: threadView(request.params.threadId) } })
@@ -1702,7 +1762,7 @@ for await (const line of lines) {
       if (scenario === 'handoff_echo') {
         const prefix=request.params.input.filter(item=>item.type==='text').map(item=>item.text).join('\\n')
         const context=fixturePrompt(prefix)
-        const own=Object.entries(native(threadId).config).find(([name])=>name.startsWith('mcp_servers.pact_peer'))?.[1]
+        const own=Object.entries(native(threadId).config).find(([name,value])=>/^mcp_servers\\.pact_(?:lead|specialist_|peer)/u.test(name)&&value&&typeof value==='object'&&value.enabled!==false&&typeof value.url==='string')?.[1]
         const readSource=document=>readFixtureSource({...context.sourceGrant,document},async args=>{
           if(!own||!context.sourceGrant)throw Error('Missing frozen handoff source reader')
           const rpc=await fetch(own.url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'read_collaboration_source',arguments:args}}),signal:AbortSignal.timeout(5000)}).then(response=>response.json())
@@ -1735,19 +1795,36 @@ for await (const line of lines) {
         send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } })
       }
       if (sessionTitles) {
-        const key = Object.keys(native(threadId).config).find(key=>key.startsWith('mcp_servers.pact_peer'))
+        const entry = Object.entries(native(threadId).config).find(([name,value])=>/^mcp_servers\\.pact_(?:lead|specialist_|peer)/u.test(name)&&value&&typeof value==='object'&&value.enabled!==false&&typeof value.url==='string')
+        const key = entry?.[0]
         const args = {title:'Title from the authorized Turn'}
-        const rpc = await fetch(native(threadId).config[key].url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:99,method:'tools/call',params:{name:'publish_session_title',arguments:args}}),signal:AbortSignal.timeout(5000)}).then(response=>response.json())
+        const rpc = await fetch(entry[1].url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:99,method:'tools/call',params:{name:'publish_session_title',arguments:args}}),signal:AbortSignal.timeout(5000)}).then(response=>response.json())
         send({method:'item/completed',params:{threadId,turnId,item:{id:'title-'+turnId,type:'mcpToolCall',server:key.slice('mcp_servers.'.length),tool:'publish_session_title',arguments:args,result:rpc.result,error:null,status:'completed'}}})
       }
-      if (scenario === 'collaboration') {
+      if (scenario === 'collaboration' || scenario === 'delegation') {
         const prefix = request.params.input.filter(item=>item.type==='text').map(item=>item.text).join('\\n')
-        const own=Object.entries(native(threadId).config).find(([name])=>name.startsWith('mcp_servers.pact_peer'))
-        const call=async(name,args)=>{const rpc=await fetch(own[1].url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:args}}),signal:AbortSignal.timeout(5000)}).then(response=>response.json());if(!rpc.result)throw Error('Source MCP failed');return rpc.result}
-        const report = await collaborationReport(prefix, state, request=>readFixtureSource(request,args=>call('read_collaboration_source',args)))
+        const own=Object.entries(native(threadId).config).find(([name,value])=>/^mcp_servers\\.pact_(?:lead|specialist_|peer)/u.test(name)&&value&&typeof value==='object'&&value.enabled!==false&&typeof value.url==='string')
+        const call=async(name,args,meta)=>{const rpc=await fetch(own[1].url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:args,...(meta?{_meta:meta}:{})}}),signal:AbortSignal.timeout(5000)}).then(response=>response.json());if(!rpc.result)throw Error('Source MCP failed');return rpc.result}
+        const readSource = request=>readFixtureSource(request,args=>call('read_collaboration_source',args))
+        const report = scenario === 'delegation'
+          ? await delegationReport(prefix, state, readSource)
+          : await collaborationReport(prefix, state, readSource)
         if(report.plan)send({method:'item/completed',params:{threadId,turnId,item:{id:'plan-'+turnId,type:'plan',text:report.plan}}})
         if(report.fileChange){const filePath=join(request.params.cwd??process.cwd(),report.fileChange.name);writeFileSync(filePath,report.fileChange.content);send({method:'item/completed',params:{threadId,turnId,item:{id:'fc-'+turnId,type:'fileChange',status:'completed',changes:[{path:filePath,kind:{type:'add'},diff:'@@ -0,0 +1,1 @@\\n+'+report.fileChange.content.trim()}]}}})}
-        if(report.tool){const result=await call(report.tool,report.args);send({method:'item/completed',params:{threadId,turnId,item:{id:'workflow-'+turnId,type:'mcpToolCall',server:own[0].slice('mcp_servers.'.length),tool:report.tool,arguments:report.args,result,error:null,status:'completed'}}})}
+        if(report.tool){
+          const meta=report.tool==='delegate_role'?{threadId,'x-codex-turn-metadata':{thread_id:threadId,turn_id:turnId}}:undefined
+          let result=await call(report.tool,report.args,meta)
+          if(report.tool==='delegate_role'&&result.isError){
+            for(let attempt=0;attempt<12&&result.isError;attempt++){
+              await new Promise(resolve=>setTimeout(resolve,25))
+              result=await call(report.tool,report.args,meta)
+            }
+          }
+          if(report.tool==='delegate_role'&&result.isError){
+            throw Error('Fixture delegate_role failed: '+JSON.stringify(result.content))
+          }
+          send({method:'item/completed',params:{threadId,turnId,item:{id:'workflow-'+turnId,type:'mcpToolCall',server:own[0].slice('mcp_servers.'.length),tool:report.tool,arguments:report.args,result,error:null,status:'completed'}}})
+        }
         text=report.text
         persist();complete()
       } else if (scenario === 'native_question') {

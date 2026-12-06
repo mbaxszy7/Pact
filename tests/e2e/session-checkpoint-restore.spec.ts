@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { access, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import { workspaceRestoreMessageMetaSchema } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import {
@@ -162,16 +163,8 @@ async function seedMainGitSessionWithCheckpoints(fixture: RuntimeFixture): Promi
     db.sessionRepository.create(
       { id: sessionId, projectId, title: sessionTitle, createdAt: seededCreatedAt },
       {
-        primaryAgentId: 'codex',
-        secondaryAgentId: 'claude',
-        agents: {
-          claude: { model: 'opus', effort: 'high' },
-          codex: { model: 'gpt-fixture', effort: 'medium' },
-          agy: { model: null, effort: null },
-        },
-        maxDiscussionRounds: 3,
-        maxReviewCycles: 2,
-        maxRepairAttempts: 2,
+        lead: { agentId: 'codex', model: 'gpt-fixture', effort: 'medium' },
+        roles: [defaultBuiltInAdvisorRole('claude', { model: 'opus', effort: 'high' })],
       },
     )
     db.sessionRepository.rename(sessionId, sessionTitle)

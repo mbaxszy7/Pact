@@ -19,7 +19,6 @@ import {
   selectRealSession,
   sendRealMessage,
   waitForRealCompletion,
-  type RealWorkspace,
 } from './real-harness.js'
 import {
   findNativeRecord,
@@ -38,11 +37,10 @@ test(
     try {
       const sourceId = ctx.sessionId
       const sourceMarker = authMarker('FORK_SOURCE')
-      await sendRealMessage(
-        ctx,
-        `Briefly acknowledge ${sourceMarker}. Do not use tools, read files or write files.`,
-        'all',
-      )
+      const sourcePrompt = `Briefly acknowledge ${sourceMarker}. Do not use tools, read files or write files.`
+      await sendRealMessage(ctx, sourcePrompt, 'primary')
+      await waitForRealCompletion(ctx, 1)
+      await sendRealMessage(ctx, sourcePrompt, 'claude')
       const source = await waitForRealCompletion(ctx, 2)
       expect(source.runs.every((run) => run.status === 'completed')).toBe(true)
       expect(
@@ -50,11 +48,18 @@ test(
           .filter((message) => message.role === 'assistant')
           .every((message) => message.content.includes(sourceMarker)),
       ).toBe(true)
-      expect(source.nativeContexts.map((binding) => binding.agentId).toSorted()).toEqual([
-        'claude',
-        'codex',
-      ])
-      const sourceEvidence = await observeNativeEvidence(ctx, source)
+      expect(source.nativeContexts.map((binding) => binding.agentId)).toEqual(['codex'])
+      const sourceClaudeRun = source.runs.find((run) => run.agentId === 'claude')
+      if (!sourceClaudeRun?.nativeSessionId)
+        throw new Error('Real Claude advisor source Native identity is unavailable')
+      const sourceEvidence = {
+        codex: await findNativeRecord(
+          ctx,
+          'codex',
+          nativeBinding(source, 'codex').nativeSessionId!,
+        ),
+        claude: await findNativeRecord(ctx, 'claude', sourceClaudeRun.nativeSessionId),
+      }
       const sourceTasks = nativeInputs(sourceEvidence)
       expect(sourceTasks).toEqual({ claude: 1, codex: 1 })
       for (const agentId of ['claude', 'codex'] as const) {
@@ -135,54 +140,53 @@ test(
       expect(child.runs).toHaveLength(source.runs.length)
       expect(child.runs.every((run) => Boolean(run.forkSourceRunId))).toBe(true)
       expect(historyContent(child)).toEqual(historyContent(source))
-      for (const agentId of ['claude', 'codex'] as const) {
-        const childBinding = nativeBinding(child, agentId)
-        expect(childBinding.nativeSessionId).not.toBe(
-          nativeBinding(source, agentId).nativeSessionId,
-        )
-        expect(childBinding.continuationState).toBe('ready')
-      }
-      const childEvidence = await observeNativeEvidence(ctx, child)
-      const childInputs = nativeInputs(childEvidence)
+      const childCodexBinding = nativeBinding(child, 'codex')
+      expect(childCodexBinding.nativeSessionId).not.toBe(
+        nativeBinding(source, 'codex').nativeSessionId,
+      )
+      expect(childCodexBinding.continuationState).toBe('ready')
+      expect(child.nativeContexts.map((binding) => binding.agentId)).toEqual(['codex'])
+      const childCodexEvidence = await findNativeRecord(
+        ctx,
+        'codex',
+        childCodexBinding.nativeSessionId!,
+      )
       // Codex's physical fork inherits history without copying task_started bookkeeping.
       // The private history must contain the real source reply while initialization adds no task.
-      expect(childInputs).toEqual({ claude: sourceTasks.claude, codex: 0 })
+      expect(childCodexEvidence.codexModelStarts).toBe(0)
       const nativeReader = await ctx.fixture.openCodexClient()
       const nativeRead = await nativeReader.request('thread/read', {
-        threadId: nativeBinding(child, 'codex').nativeSessionId,
+        threadId: childCodexBinding.nativeSessionId,
         includeTurns: true,
       })
       expect(nativeRead.error).toBeUndefined()
       const effectiveCodexHistory = JSON.stringify(nativeRead.result)
       expect(Buffer.byteLength(effectiveCodexHistory)).toBeLessThanOrEqual(nativeByteLimit)
       await nativeReader.close()
-      for (const agentId of ['claude', 'codex'] as const) {
-        const sourceAnswer = source.messages.find(
-          (message) => message.role === 'assistant' && message.agentId === agentId,
-        )
-        if (!sourceAnswer) throw new Error('Completed real Native source reply is unavailable')
-        expect(
-          agentId === 'codex'
-            ? effectiveCodexHistory.includes(sourceMarker)
-            : childEvidence[agentId].containsText(sourceMarker),
-          `Actual ${agentId} Native fork must contain its source marker`,
-        ).toBe(true)
-        // One visible reply can join several native assistant items. Each complete paragraph
-        // must survive, while native record boundaries remain intact.
-        const paragraphs = sourceAnswer.content.split('\n\n').filter(Boolean)
-        expect(paragraphs.length).toBeGreaterThan(0)
-        for (const paragraph of paragraphs)
-          expect(
-            agentId === 'codex'
-              ? effectiveCodexHistory.includes(JSON.stringify(paragraph).slice(1, -1))
-              : childEvidence[agentId].containsText(paragraph),
-          ).toBe(true)
-        expect(childEvidence[agentId].containsText(sourceDraft)).toBe(false)
-      }
-      const sourceAfterFork = await observeNativeEvidence(
-        ctx,
-        await readRealConversation(ctx, sourceId),
+      const sourceCodexAnswer = source.messages.find(
+        (message) => message.role === 'assistant' && message.agentId === 'codex',
       )
+      if (!sourceCodexAnswer) throw new Error('Completed real Native source reply is unavailable')
+      expect(
+        effectiveCodexHistory.includes(sourceMarker),
+        'Actual codex Native fork must contain its source marker',
+      ).toBe(true)
+      // One visible reply can join several native assistant items. Each complete paragraph
+      // must survive, while native record boundaries remain intact.
+      const paragraphs = sourceCodexAnswer.content.split('\n\n').filter(Boolean)
+      expect(paragraphs.length).toBeGreaterThan(0)
+      for (const paragraph of paragraphs)
+        expect(effectiveCodexHistory.includes(JSON.stringify(paragraph).slice(1, -1))).toBe(true)
+      expect(childCodexEvidence.containsText(sourceDraft)).toBe(false)
+      const sourceAfterForkSnapshot = await readRealConversation(ctx, sourceId)
+      const sourceAfterFork = {
+        codex: await findNativeRecord(
+          ctx,
+          'codex',
+          nativeBinding(sourceAfterForkSnapshot, 'codex').nativeSessionId!,
+        ),
+        claude: await findNativeRecord(ctx, 'claude', sourceClaudeRun.nativeSessionId),
+      }
       expect(nativeInputs(sourceAfterFork)).toEqual(sourceTasks)
       expect(nativeHashes(sourceAfterFork)).toEqual(nativeHashes(sourceEvidence))
       await selectRealSession(ctx, sourceId)
@@ -195,15 +199,15 @@ test(
       })
       const coldChild = await readRealConversation(ctx)
       expect(coldChild.forkOperation?.ready).toBe(true)
-      for (const agentId of ['claude', 'codex'] as const) {
-        expect(nativeBinding(coldChild, agentId)).toMatchObject({
-          nativeSessionId: nativeBinding(child, agentId).nativeSessionId,
-          continuationState: 'ready',
-        })
-      }
+      expect(nativeBinding(coldChild, 'codex')).toMatchObject({
+        nativeSessionId: childCodexBinding.nativeSessionId,
+        continuationState: 'ready',
+      })
       expect(historyContent(coldChild)).toEqual(historyContent(source))
       expect(coldChild.runs.map((run) => run.id)).toEqual(child.runs.map((run) => run.id))
-      expect(nativeInputs(await observeNativeEvidence(ctx, coldChild))).toEqual(childInputs)
+      expect(
+        (await findNativeRecord(ctx, 'codex', childCodexBinding.nativeSessionId!)).codexModelStarts,
+      ).toBe(0)
       const branchMarker = authMarker('AUTHORIZED_FORK_TASK')
       await sendRealMessage(
         ctx,
@@ -214,17 +218,23 @@ test(
       const newRun = completedChild.runs.find((run) => !run.forkSourceRunId)
       expect(newRun).toMatchObject({ agentId: 'codex', status: 'completed' })
       expect(answerFor(completedChild, newRun?.id)).toContain(branchMarker)
-      expect(nativeInputs(await observeNativeEvidence(ctx, completedChild))).toEqual({
-        claude: childInputs.claude,
-        codex: childInputs.codex + 1,
-      })
+      expect(
+        (await findNativeRecord(ctx, 'codex', childCodexBinding.nativeSessionId!)).codexModelStarts,
+      ).toBe(1)
       const untouchedSource = await readRealConversation(ctx, sourceId)
       expect(historyContent(untouchedSource)).toEqual(historyContent(source))
       expect(untouchedSource.runs.map((run) => run.id)).toEqual(source.runs.map((run) => run.id))
       expect(
         untouchedSource.messages.some((message) => message.content.includes(branchMarker)),
       ).toBe(false)
-      const sourceAfterBranch = await observeNativeEvidence(ctx, untouchedSource)
+      const sourceAfterBranch = {
+        codex: await findNativeRecord(
+          ctx,
+          'codex',
+          nativeBinding(untouchedSource, 'codex').nativeSessionId!,
+        ),
+        claude: await findNativeRecord(ctx, 'claude', sourceClaudeRun.nativeSessionId),
+      }
       expect(nativeInputs(sourceAfterBranch)).toEqual(sourceTasks)
       expect(nativeHashes(sourceAfterBranch)).toEqual(nativeHashes(sourceEvidence))
     } finally {
@@ -252,7 +262,7 @@ test(
       const oldRun = completed.runs[0]
       if (!oldRun) throw new Error('Completed real Native Run is unavailable')
       await quitPact(ctx.app)
-      const original = await findNativeRecord(ctx, 'codex', oldBinding.nativeSessionId)
+      const original = await findNativeRecord(ctx, 'codex', oldBinding.nativeSessionId!)
       const backupDirectory = join(ctx.fixture.directory, 'native-recovery-evidence')
       await mkdir(backupDirectory, { mode: 0o700 })
       const backup = join(backupDirectory, `${oldBinding.nativeSessionId}.jsonl`)
@@ -351,7 +361,7 @@ test(
       expect(
         rebuilt.messages.filter((message) => message.content === 'Codex native session rebuilt'),
       ).toHaveLength(1)
-      const newEvidence = await findNativeRecord(ctx, 'codex', binding.nativeSessionId)
+      const newEvidence = await findNativeRecord(ctx, 'codex', binding.nativeSessionId!)
       expect(newEvidence.codexModelStarts).toBe(0)
       const operation = binding.rebuildOperation
       if (!operation || operation.stage !== 'completed')
@@ -384,9 +394,9 @@ test(
       expect(nativeBinding(await readRealConversation(ctx), 'codex').nativeSessionId).toBe(
         binding.nativeSessionId,
       )
-      expect((await findNativeRecord(ctx, 'codex', binding.nativeSessionId)).codexModelStarts).toBe(
-        0,
-      )
+      expect(
+        (await findNativeRecord(ctx, 'codex', binding.nativeSessionId!)).codexModelStarts,
+      ).toBe(0)
       await expect(ctx.page.getByText('Codex native session rebuilt', { exact: true })).toHaveCount(
         1,
       )
@@ -406,9 +416,9 @@ test(
           (message) => message.role === 'user' && message.content.includes(marker),
         ),
       ).toHaveLength(1)
-      expect((await findNativeRecord(ctx, 'codex', binding.nativeSessionId)).codexModelStarts).toBe(
-        1,
-      )
+      expect(
+        (await findNativeRecord(ctx, 'codex', binding.nativeSessionId!)).codexModelStarts,
+      ).toBe(1)
       expect((await readNativeEvidence(backup)).sha256).toBe(original.sha256)
     } finally {
       await closeRealWorkspace(ctx)
@@ -441,14 +451,6 @@ function answerFor(snapshot: ConversationSnapshot, runId: string | undefined): s
   if (!runId || !answer || answer.state !== 'complete')
     throw new Error('Completed real Agent reply is unavailable')
   return answer.content
-}
-
-async function observeNativeEvidence(ctx: RealWorkspace, snapshot: ConversationSnapshot) {
-  const [claude, codex] = await Promise.all([
-    findNativeRecord(ctx, 'claude', nativeBinding(snapshot, 'claude').nativeSessionId),
-    findNativeRecord(ctx, 'codex', nativeBinding(snapshot, 'codex').nativeSessionId),
-  ])
-  return { claude, codex }
 }
 
 function nativeInputs(evidence: { claude: NativeEvidence; codex: NativeEvidence }) {

@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { chmod, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import { quitPact } from './native-quit.js'
 import { createRuntimeFixture, test } from './runtime-fixture.js'
@@ -286,16 +287,8 @@ async function seedProjectWithSessions(
   const projectId = randomUUID()
   const createdAt = new Date().toISOString()
   const settings = {
-    primaryAgentId: 'codex' as const,
-    secondaryAgentId: 'claude' as const,
-    agents: {
-      claude: { model: null, effort: null },
-      codex: { model: null, effort: null },
-      agy: { model: null, effort: null },
-    },
-    maxDiscussionRounds: 3,
-    maxReviewCycles: 3,
-    maxRepairAttempts: 3,
+    lead: { agentId: 'codex' as const, model: null, effort: null },
+    roles: [defaultBuiltInAdvisorRole('claude' as const)],
   }
   try {
     db.runtimePreparationRepository.saveSelectedExecutablePath('codex', codexPath)

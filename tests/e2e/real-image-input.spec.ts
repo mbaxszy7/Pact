@@ -30,28 +30,32 @@ test(
         paint.fillText(digits, 320, 158)
         return canvas.toDataURL('image/png').split(',')[1]!
       }, code)
-      await ctx.page.getByRole('combobox', { name: 'Message' }).evaluate((editor, encoded) => {
-        const bytes = Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0))
-        const clipboard = new DataTransfer()
-        clipboard.items.add(new File([bytes], 'screenshot.png', { type: 'image/png' }))
-        editor.dispatchEvent(
-          new ClipboardEvent('paste', {
-            bubbles: true,
-            cancelable: true,
-            clipboardData: clipboard,
-          }),
-        )
-      }, png)
-      await expect(
-        ctx.page
-          .getByLabel('Attached images')
-          .getByRole('button', { name: 'Preview screenshot.png' }),
-      ).toBeEnabled()
-      await sendRealMessage(
-        ctx,
-        'Read the attached image and reply with only its six-digit number. Do not use tools, read files or write files.',
-        'all',
-      )
+      const pasteImage = async () => {
+        await ctx.page.getByRole('combobox', { name: 'Message' }).evaluate((editor, encoded) => {
+          const bytes = Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0))
+          const clipboard = new DataTransfer()
+          clipboard.items.add(new File([bytes], 'screenshot.png', { type: 'image/png' }))
+          editor.dispatchEvent(
+            new ClipboardEvent('paste', {
+              bubbles: true,
+              cancelable: true,
+              clipboardData: clipboard,
+            }),
+          )
+        }, png)
+        await expect(
+          ctx.page
+            .getByLabel('Attached images')
+            .getByRole('button', { name: 'Preview screenshot.png' }),
+        ).toBeEnabled()
+      }
+      const imagePrompt =
+        'Read the attached image and reply with only its six-digit number. Do not use tools, read files or write files.'
+      await pasteImage()
+      await sendRealMessage(ctx, imagePrompt, 'primary')
+      await waitForRealCompletion(ctx, 1)
+      await pasteImage()
+      await sendRealMessage(ctx, imagePrompt, 'claude')
       const saved = await waitForRealCompletion(ctx, 2)
       const answers = saved.messages.filter((message) => message.role === 'assistant')
       expect(answers).toHaveLength(2)

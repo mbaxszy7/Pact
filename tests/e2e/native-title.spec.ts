@@ -2,6 +2,7 @@ import { expect } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import { quitPact } from './native-quit.js'
 import { test } from './runtime-fixture.js'
@@ -32,16 +33,8 @@ test(
       db.sessionRepository.create(
         { id: sessionId, projectId, title: 'New session', createdAt },
         {
-          primaryAgentId: 'codex',
-          secondaryAgentId: 'claude',
-          agents: {
-            codex: { model: null, effort: null },
-            claude: { model: null, effort: null },
-            agy: { model: null, effort: null },
-          },
-          maxDiscussionRounds: 3,
-          maxReviewCycles: 2,
-          maxRepairAttempts: 2,
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('claude')],
         },
       )
     } finally {
@@ -59,7 +52,7 @@ test(
       const heading = page.getByRole('heading', { name: title, exact: true })
       await expect(heading).toBeVisible()
       await expect(
-        page.getByRole('button', { name: 'Copy Codex message', exact: true }),
+        page.getByRole('button', { name: 'Copy Lead message', exact: true }),
       ).toBeVisible()
       expect(await heading.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(
         true,
@@ -99,7 +92,7 @@ test(
   },
 )
 
-for (const command of ['ordinary', '/plan', '/build', '/review'] as const)
+for (const command of ['ordinary', '/plan', '/review'] as const)
   test(
     `same authorized ${command} Turn publishes metadata without a Native name`,
     { tag: '@deterministic' },
@@ -126,16 +119,12 @@ for (const command of ['ordinary', '/plan', '/build', '/review'] as const)
       db.sessionRepository.create(
         { id: sessionId, projectId, title: 'New session', createdAt: now },
         {
-          primaryAgentId: command === '/build' ? 'claude' : 'codex',
-          secondaryAgentId: command === '/build' ? 'codex' : 'claude',
-          agents: {
-            codex: { model: null, effort: null },
-            claude: { model: null, effort: null },
-            agy: { model: null, effort: null },
+          lead: {
+            agentId: command === '/review' ? 'claude' : 'codex',
+            model: null,
+            effort: null,
           },
-          maxDiscussionRounds: 6,
-          maxReviewCycles: 3,
-          maxRepairAttempts: 3,
+          roles: [defaultBuiltInAdvisorRole(command === '/review' ? 'codex' : 'claude')],
         },
       )
       db.close()
@@ -244,16 +233,8 @@ test(
     db.sessionRepository.create(
       { id: sessionId, projectId, title: 'New session', createdAt: now },
       {
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'codex',
-        agents: {
-          codex: { model: null, effort: null },
-          claude: { model: null, effort: null },
-          agy: { model: null, effort: null },
-        },
-        maxDiscussionRounds: 6,
-        maxReviewCycles: 3,
-        maxRepairAttempts: 3,
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('codex')],
       },
     )
     db.close()
@@ -304,16 +285,8 @@ test(
       db.sessionRepository.create(
         { id: sessionId, projectId, title: 'Title fixture', createdAt: now },
         {
-          primaryAgentId: 'codex',
-          secondaryAgentId: 'claude',
-          agents: {
-            claude: { model: null, effort: null },
-            codex: { model: null, effort: null },
-            agy: { model: null, effort: null },
-          },
-          maxDiscussionRounds: 3,
-          maxReviewCycles: 2,
-          maxRepairAttempts: 2,
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('claude')],
         },
       )
     } finally {

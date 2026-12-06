@@ -80,12 +80,24 @@ for (const owner of ['codex', 'claude'] as const)
           'Recheck the existing accepted plan against my unchanged requirements: cancellation and repeated disposal use the same owner and terminal cleanup. There is no new requirement or choice. If the current plan already covers these requirements, briefly confirm why it remains correct and call retain_current_plan with an empty object in this root. Preserve the existing official plan exactly: do not rewrite or republish it, do not use ExitPlanMode as a substitute for this explicit retention operation, and do not implement or delegate.',
           owner,
         )
+        let continuedReviewAfterLimit = false
         await expect
           .poll(
             async () => {
               const view = await readView()
               if (view.task?.status === 'failed')
                 throw new Error('Real unchanged-plan reply lacks authenticated retention')
+              if (
+                !continuedReviewAfterLimit &&
+                view.task?.pauseReason === 'limit' &&
+                view.task.inputProcessing?.settled?.inputSequence === initial.inputSequence + 1 &&
+                !view.task.inputProcessing.pending &&
+                view.availableActions.includes('continue_plan_review')
+              ) {
+                continuedReviewAfterLimit = true
+                await ctx.page.getByRole('button', { name: 'Continue review', exact: true }).click()
+                return false
+              }
               return (
                 view.task?.inputProcessing?.settled?.inputSequence === initial.inputSequence + 1 &&
                 !view.task.inputProcessing.pending &&
@@ -247,9 +259,11 @@ for (const owner of ['codex', 'claude'] as const)
         }
         let tools: Record<string, number> | undefined
         if (lastRun?.nativeSessionId) {
-          const native = await findNativeRecord(ctx, owner, lastRun.nativeSessionId).catch(
-            () => undefined,
-          )
+          const native = await findNativeRecord(
+            ctx,
+            lastRun.agentId,
+            lastRun.nativeSessionId,
+          ).catch(() => undefined)
           if (native) {
             tools = {}
             for (const name of native.toolNames) {
@@ -273,12 +287,15 @@ for (const owner of ['codex', 'claude'] as const)
           task: view?.task && {
             status: view.task.status,
             stage: view.task.stage,
+            notice: view.task.notice,
             planVersion: view.task.planVersion,
             inputSequence: view.task.inputSequence,
             planInputSequence: view.task.planInputSequence,
             pending: Boolean(view.task.inputProcessing?.pending),
           },
           run: lastRun && {
+            agentId: lastRun.agentId,
+            roleId: lastRun.roleId,
             status: lastRun.status,
             outcome: lastRun.nativeOutcome,
             effects: lastRun.nativeEffectsState,
@@ -465,13 +482,27 @@ async function waitForRequiredPlan(
         attemptCount: 1,
         agentId: planning ? owner : task.reviewer,
       })
-      expect({
-        model: run.model,
-        effort: run.effort,
-        permissionMode: run.permissionMode,
-        nativeSessionId: run.nativeSessionId,
-        bindingGeneration: run.bindingGeneration,
-      }).toEqual(actorSettings.get(run.agentId))
+      if (planning) {
+        expect({
+          model: run.model,
+          effort: run.effort,
+          permissionMode: run.permissionMode,
+          nativeSessionId: run.nativeSessionId,
+          bindingGeneration: run.bindingGeneration,
+        }).toEqual(actorSettings.get(run.agentId))
+      } else {
+        const expectedReviewer = actorSettings.get(run.agentId)
+        expect({
+          model: run.model,
+          effort: run.effort,
+          permissionMode: run.permissionMode,
+        }).toEqual({
+          model: expectedReviewer?.model,
+          effort: expectedReviewer?.effort,
+          permissionMode: expectedReviewer?.permissionMode,
+        })
+        expect(run.nativeSessionId).toBeTruthy()
+      }
       expect(run.forkSourceRunId).toBeUndefined()
       expect(run.reexecutedFromRunId).toBeUndefined()
       expect(run.nativeTurnId).toBeTruthy()
@@ -561,24 +592,39 @@ async function waitForRequiredPlan(
     const nativeRoots = []
     for (const actor of ['codex', 'claude'] as const) {
       const actorRuns = runs.filter((run) => run.agentId === actor)
-      // oxlint-disable-next-line no-await-in-loop -- One bounded readonly native scan per actor, with no provider call.
-      const native = await findNativeRecord(ctx, actor, actorRuns[0]!.nativeSessionId!)
-      const observedRoots = actor === 'codex' ? native.codexModelStarts : native.claudeUserInputs
-      expect(observedRoots).toBe(actorRuns.length)
-      expect(
-        actor === 'claude'
-          ? native.assistantModels.includes(actorRuns[0]!.model!)
-          : actorRuns.every((run) =>
-              native.codexTurnSettings.some(
-                (turn) => turn.turnId === run.nativeTurnId && turn.model === run.model,
+      const byNativeSession = new Map<string, typeof actorRuns>()
+      for (const run of actorRuns) {
+        const list = byNativeSession.get(run.nativeSessionId!) ?? []
+        list.push(run)
+        byNativeSession.set(run.nativeSessionId!, list)
+      }
+      if (actor === owner) expect(byNativeSession.size).toBe(1)
+      let observedRoots = 0
+      const nativeRecordSha256s: string[] = []
+      for (const [nativeSessionId, sessionRuns] of byNativeSession) {
+        // oxlint-disable-next-line no-await-in-loop -- One bounded readonly native scan per native session, with no provider call.
+        const native = await findNativeRecord(ctx, actor, nativeSessionId)
+        const sessionObservedRoots =
+          actor === 'codex' ? native.codexModelStarts : native.claudeUserInputs
+        expect(sessionObservedRoots).toBe(sessionRuns.length)
+        observedRoots += sessionObservedRoots
+        expect(
+          actor === 'claude'
+            ? native.assistantModels.includes(sessionRuns[0]!.model!)
+            : sessionRuns.every((run) =>
+                native.codexTurnSettings.some(
+                  (turn) => turn.turnId === run.nativeTurnId && turn.model === run.model,
+                ),
               ),
-            ),
-      ).toBe(true)
+        ).toBe(true)
+        nativeRecordSha256s.push(native.sha256)
+      }
+      expect(observedRoots).toBe(actorRuns.length)
       nativeRoots.push({
         actor,
         hostRuns: actorRuns.length,
         observedNativeRoots: observedRoots,
-        nativeRecordSha256: native.sha256,
+        nativeRecordSha256: nativeRecordSha256s[0]!,
       })
     }
     await test.info().attach('required-plan-native-roots', {
@@ -776,12 +822,7 @@ for (const actor of ['codex', 'claude'] as const)
       const ctx = await launchRealWorkspace(`real-required-plan-${actor}`)
       try {
         await selectRealConfiguredEffort(ctx, ['codex', 'claude'], actor)
-        const maxReviews = await ctx.page.evaluate(async (sessionId) => {
-          const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
-          const settings = await bridge.getSessionSettings(sessionId)
-          if (!settings.ok) throw Error('The original frozen review limit is unavailable')
-          return settings.value.session.settings.maxDiscussionRounds
-        }, ctx.sessionId)
+        const maxReviews = 3
         await sendRealMessage(
           ctx,
           "/plan Draft a small conceptual plan for documenting cancellation ownership. Scope: explain which owner cancels a pending request and releases its resources. Fixed design constraints: one requester owner owns the request handle and cancellation authority; the owning scope's disposer delegates to that same owner for requests created by its scope. The executor releases work-local resources before publishing its terminal acknowledgement; only then does the requester owner release the handle, exactly once. Normal completion needs no cancellation. Cancellation and disposal request cancellation only while pending, await the same terminal cleanup, and remain idempotent when they race with completion or repeat. Completion and cancellation converge on one terminal outcome and one cleanup. Acceptance: document normal completion, cancellation and disposal in three concrete steps, naming the owner and release condition for each resource without leaving alternatives undecided. This is planning only; do not inspect or modify project files, run commands or delegate; the native plan document is permitted. The scope is fully specified.",
