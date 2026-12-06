@@ -798,6 +798,7 @@ export interface ActiveReviewDockProps {
   taskRevision: number
   stage: 'code_review' | 'plan_review'
   repairActor: RuntimeAgentId
+  repairActorLabel?: string | undefined
   refreshKey: string
   selection?: ReviewRepairSelection | undefined
   hasComposerDraft: boolean
@@ -817,6 +818,7 @@ export const ActiveReviewDock = memo(function ActiveReviewDock({
   taskRevision,
   stage,
   repairActor,
+  repairActorLabel,
   refreshKey,
   selection,
   hasComposerDraft,
@@ -853,7 +855,7 @@ export const ActiveReviewDock = memo(function ActiveReviewDock({
     updateIds([...next])
   }
   const isPlan = stage === 'plan_review'
-  const actorLabel = agentDisplayName(repairActor)
+  const actorLabel = repairActorLabel ?? agentDisplayName(repairActor)
 
   return (
     <section

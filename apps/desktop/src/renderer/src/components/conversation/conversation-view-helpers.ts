@@ -10,6 +10,7 @@ import type {
   RoleCapability,
   RuntimeAgentId,
   SessionRole,
+  SessionSettings,
   SkillSelection,
 } from '@pact/contracts'
 
@@ -19,8 +20,10 @@ import {
   counterpartAgent,
   DEFAULT_COLLABORATION_LIMITS,
   isCollaborationOpenMode,
+  LEAD_ROLE_ID,
   parseComposerCommandPrefix,
   resolveActiveRoles,
+  resolveAdvisorRole,
 } from '@pact/contracts'
 
 import type { ComposerDocument } from './composer-document'
@@ -236,6 +239,65 @@ export const messageDateTimeFormatter = new Intl.DateTimeFormat(undefined, {
 
 export const agentName = (id: RuntimeAgentId): string => agentDisplayName(id)
 
+export function resolveSessionRoleLabel(
+  settings: Pick<SessionSettings, 'lead' | 'roles'> | undefined,
+  input: {
+    roleId?: string | null | undefined
+    roleSlug?: string | null | undefined
+    roleDisplayName?: string | null | undefined
+    agentId?: RuntimeAgentId | undefined
+  },
+  options: { readonly style?: 'display' | 'badge'; readonly preferAdvisor?: boolean } = {},
+): string {
+  const style = options.style ?? 'display'
+  const formatRole = (role: {
+    slug?: string | null | undefined
+    displayName?: string | null | undefined
+  }): string | undefined => {
+    if (style === 'badge') {
+      if (role.slug) return `@${role.slug}`
+      if (role.displayName) return role.displayName
+      return undefined
+    }
+    if (role.displayName) return role.displayName
+    if (role.slug) return `@${role.slug}`
+    return undefined
+  }
+
+  if (input.roleId === LEAD_ROLE_ID) return 'Lead'
+  if (input.roleSlug || input.roleDisplayName) {
+    const formatted = formatRole({ slug: input.roleSlug, displayName: input.roleDisplayName })
+    if (formatted) return formatted
+  }
+  const roles = settings?.roles ?? []
+  if (input.roleId) {
+    const byId = roles.find((role) => role.id === input.roleId)
+    const formatted = byId ? formatRole(byId) : undefined
+    if (formatted) return formatted
+  }
+  if (input.agentId) {
+    const activeRoles = resolveActiveRoles(roles)
+    if (options.preferAdvisor) {
+      const advisor = resolveAdvisorRole(activeRoles)
+      if (advisor && advisor.agentId === input.agentId) {
+        const formatted = formatRole(advisor)
+        if (formatted) return formatted
+      }
+    }
+    if (settings && input.agentId === settings.lead.agentId) return 'Lead'
+    const matchingActive = activeRoles.filter((role) => role.agentId === input.agentId)
+    const matched =
+      resolveAdvisorRole(matchingActive) ??
+      (matchingActive.length === 1 ? matchingActive[0] : undefined) ??
+      matchingActive[0] ??
+      roles.find((role) => role.agentId === input.agentId)
+    const formatted = matched ? formatRole(matched) : undefined
+    if (formatted) return formatted
+    return agentDisplayName(input.agentId)
+  }
+  return 'Lead'
+}
+
 export const speakerCrestClasses = (id: RuntimeAgentId | undefined): string =>
   id === 'claude'
     ? 'bg-speaker-claude text-speaker-claude-foreground'
@@ -415,6 +477,7 @@ export function resolvePlanStatusLabel(
 export function validateReviewFixComposerDraft(input: {
   document: ComposerDocument
   targetActor: RuntimeAgentId
+  targetActorLabel?: string | undefined
   defaultRecipient: RuntimeAgentId
   secondaryAgentId: RuntimeAgentId
   staged: boolean
@@ -453,16 +516,17 @@ export function validateReviewFixComposerDraft(input: {
     allowMainRoute: false,
     secondaryAgentId: input.secondaryAgentId,
   })
+  const targetLabel = input.targetActorLabel ?? agentDisplayName(input.targetActor)
   if (sendRoute?.type === 'all') {
     return {
       ok: false,
-      notice: `Review fixes target ${agentDisplayName(input.targetActor)}. Remove @all${input.staged ? ' or clear the selected review findings' : ''}.`,
+      notice: `Review fixes target ${targetLabel}. Remove @all${input.staged ? ' or clear the selected review findings' : ''}.`,
     }
   }
   if (sendRoute?.type === 'agent' && sendRoute.agentId !== input.targetActor) {
     return {
       ok: false,
-      notice: `Review fixes target ${agentDisplayName(input.targetActor)}. Remove @${sendRoute.agentId}${input.staged ? ' or clear the selected review findings' : ''}.`,
+      notice: `Review fixes target ${targetLabel}. Remove @${sendRoute.agentId}${input.staged ? ' or clear the selected review findings' : ''}.`,
     }
   }
   const rawNote = composerHasContent(input.document.text) ? input.document.text.trim() : ''

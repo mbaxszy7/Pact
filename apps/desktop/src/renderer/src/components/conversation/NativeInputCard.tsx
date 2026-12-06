@@ -34,12 +34,14 @@ const secondaryAction =
 export function NativeInputCard({
   request,
   agentId,
+  speakerLabel,
   onRespond,
   draft,
   onDraftChange,
 }: {
   request: NativePermissionRequest
   agentId: RuntimeAgentId
+  speakerLabel?: string | undefined
   onRespond: (input: NativeInputRespond) => Promise<boolean>
   draft?: NativeInputDraft | undefined
   onDraftChange: (
@@ -57,7 +59,8 @@ export function NativeInputCard({
   const error = actionError ?? reader.error
   const identity = { operationId: request.operationId!, requestId: request.id }
   const agentName = agentDisplayName(agentId)
-  const heading = `${agentName} needs ${request.kind === 'url' ? 'authorization' : 'your input'}`
+  const speaker = speakerLabel ?? agentName
+  const heading = `${speaker} needs ${request.kind === 'url' ? 'authorization' : 'your input'}`
   const load = (): void => {
     setError(undefined)
     reader.retry()

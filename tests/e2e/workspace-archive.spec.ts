@@ -168,7 +168,7 @@ test(
         (await fixture.readCodexFacts()).methods.filter((method) => method === 'turn/interrupt'),
       ).toHaveLength(0)
       await expect(
-        page.getByRole('button', { name: 'Stop Codex response', exact: true }),
+        page.getByRole('button', { name: 'Stop Lead response', exact: true }),
       ).toBeVisible()
       await archive.focus()
       await archive.click()

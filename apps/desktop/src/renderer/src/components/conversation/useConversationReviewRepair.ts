@@ -19,6 +19,7 @@ import type { ConversationHistoryControls } from './useConversation'
 
 import {
   buildFindingsRefreshKey,
+  resolveSessionRoleLabel,
   resolveUnresolvedReviewRepairActor,
   validateReviewFixComposerDraft,
 } from './conversation-view-helpers'
@@ -240,6 +241,7 @@ export function useConversationReviewRepair({
     const result = validateReviewFixComposerDraft({
       document,
       targetActor,
+      targetActorLabel: resolveSessionRoleLabel(session.settings, { agentId: targetActor }),
       defaultRecipient,
       secondaryAgentId,
       staged,

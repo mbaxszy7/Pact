@@ -20,15 +20,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentRun, ConversationPage, DesktopBridge, WorkspaceChangeSet } from '@pact/contracts'
 
 import {
+  BUILTIN_ADVISOR_ROLE_ID,
+  BUILTIN_ADVISOR_SLUG,
   collaborationActor,
   collaborationTaskSchema,
   DEFAULT_COLLABORATION_LIMITS,
+  LEAD_ROLE_ID,
   MESSAGE_ANCHOR_TEXT_BASIS,
   defaultBuiltInSessionAdvisorRole,
 } from '@pact/contracts'
 
 import { collaborationFixture, reportPage, markdownPage } from './collaboration.test-helper'
 import { composerBridgeFixture } from './composer.test-helper'
+import { resolveSessionRoleLabel } from './conversation-view-helpers'
 import { windowFromPage } from './conversation-window'
 import { ConversationView } from './ConversationView'
 import { CurrentPlanPanel, type CurrentPlanDocument } from './CurrentPlanPanel'
@@ -1975,7 +1979,7 @@ it.each([false, true])(
 )
 
 it.each([true, false])(
-  'labels decision replies with their actual Codex recipient despite a Claude primary (route recorded: %s)',
+  'labels decision replies with their role badge instead of raw CLI name despite a Claude primary (route recorded: %s)',
   async (recorded) => {
     const { props, run } = recordingFixture()
     props.session.settings = {
@@ -2009,7 +2013,8 @@ it.each([true, false])(
     })
     const view = render(<ConversationView {...props} />)
     const userReply = view.container.querySelector<HTMLElement>('[data-pact-speaker="user"]')!
-    expect(await within(userReply).findByText('@codex')).toBeDefined()
+    expect(await within(userReply).findByText('@advisor')).toBeDefined()
+    expect(within(userReply).queryByText('@codex')).toBeNull()
     expect(within(userReply).queryByText('@claude')).toBeNull()
     expect(screen.getByText('Replies to your questions').closest('strong')).not.toBeNull()
     expect(screen.getByText('1. Preserve rules?').closest('p')).not.toBe(
@@ -2017,6 +2022,78 @@ it.each([true, false])(
     )
   },
 )
+
+it('omits the reply recipient badge for default Lead replies (no Lead or @agy pill) and resolves same-CLI Lead vs Advisor roles cleanly', async () => {
+  const { props, run } = recordingFixture()
+  const settings = {
+    lead: { agentId: 'agy' as const, model: null, effort: null },
+    roles: [
+      defaultBuiltInSessionAdvisorRole('agy'),
+      {
+        id: 'role-coder',
+        slug: 'coder',
+        isBuiltin: false,
+        displayName: 'Coder',
+        specialty: 'Implements changes',
+        capability: 'write' as const,
+        writeScope: null,
+        agentId: 'codex' as const,
+        model: null,
+        effort: null,
+        speed: 'native' as const,
+        instructions: '',
+        position: 1,
+        definitionRevision: 1,
+      },
+    ],
+  }
+  props.session.settings = settings
+  run.agentId = 'agy'
+  run.roleId = LEAD_ROLE_ID
+  run.collaboration = { taskId: crypto.randomUUID(), kind: 'plan', stage: 'reply' }
+  delete run.workspaceChanges
+  props.snapshot!.nativeContexts = []
+  const message = props.snapshot!.messages[0]!
+  message.runId = run.id
+  message.route = { type: 'agent', agentId: 'agy' }
+  message.content = 'Why did the plan review not pass?'
+  vi.stubGlobal('pact', {
+    ...composerBridgeFixture(),
+    getConversation: vi.fn<DesktopBridge['getConversation']>().mockResolvedValue({
+      ok: true,
+      value: {
+        scope: 'collaboration',
+        sessionId: props.session.id,
+        view: {
+          task: null,
+          actionable: false,
+          accepted: false,
+          reportAvailable: false,
+          availableActions: [],
+        },
+      },
+    }),
+  })
+  const view = render(<ConversationView {...props} />)
+  const userReply = view.container.querySelector<HTMLElement>('[data-pact-speaker="user"]')!
+  expect(await within(userReply).findByText('Why did the plan review not pass?')).toBeDefined()
+  expect(within(userReply).queryByText('Lead')).toBeNull()
+  expect(within(userReply).queryByText('@lead')).toBeNull()
+  expect(within(userReply).queryByText('@agy')).toBeNull()
+
+  expect(resolveSessionRoleLabel(settings, { roleId: LEAD_ROLE_ID, agentId: 'agy' })).toBe('Lead')
+  expect(
+    resolveSessionRoleLabel(
+      settings,
+      { agentId: 'agy' },
+      { style: 'display', preferAdvisor: true },
+    ),
+  ).toBe('Chief Advisor')
+  expect(resolveSessionRoleLabel(settings, { agentId: 'codex' }, { style: 'badge' })).toBe('@coder')
+  expect(resolveSessionRoleLabel(settings, { agentId: 'codex' }, { style: 'display' })).toBe(
+    'Coder',
+  )
+})
 
 const sourcePlanFixture = (): CurrentPlanDocument => ({
   runId: crypto.randomUUID(),
@@ -2193,7 +2270,7 @@ it('adapts the /review composer slash hint between new task and Open Mode in-tas
     }),
   })
   const openView = render(<ConversationView {...openProps} />)
-  expect(await screen.findByText('Codex reviews code.')).toBeDefined()
+  expect(await screen.findByText('Lead reviews code.')).toBeDefined()
   openView.rerender(
     <ConversationView {...openProps} composer="/review @advisor Audit the Open Mode fix" />,
   )
@@ -2349,7 +2426,7 @@ describe('task replacement confirmation', () => {
       name: 'Queue a new task?',
     })
     expect(within(dialog).getByRole('button', { name: 'Queue new task' })).toBeDefined()
-    expect(within(dialog).getByText(/Codex finishes this response first\./u)).toBeDefined()
+    expect(within(dialog).getByText(/Lead finishes this response first\./u)).toBeDefined()
     expect(props.onSend).not.toHaveBeenCalled()
   })
 
@@ -3046,6 +3123,128 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     expect(screen.queryByText(/from Antigravity/u)).toBeNull()
   })
 
+  it('hides Included N earlier messages on ephemeral_cold runs while preserving it on persistent runs', () => {
+    const base = fixture()
+    const createdAt = base.session.createdAt
+    const user1Id = crypto.randomUUID()
+    const advisorMsgId = crypto.randomUUID()
+    const advisorRunId = crypto.randomUUID()
+    const user2Id = crypto.randomUUID()
+    const leadMsgId = crypto.randomUUID()
+    const leadRunId = crypto.randomUUID()
+
+    base.snapshot!.messages = [
+      {
+        id: user1Id,
+        sessionId: base.session.id,
+        runId: advisorRunId,
+        role: 'user',
+        content: 'Review plan v5',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 1,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: advisorMsgId,
+        sessionId: base.session.id,
+        runId: advisorRunId,
+        replyToMessageId: user1Id,
+        role: 'assistant',
+        agentId: 'codex',
+        roleId: BUILTIN_ADVISOR_ROLE_ID,
+        roleSlug: BUILTIN_ADVISOR_SLUG,
+        roleDisplayName: 'Chief Advisor',
+        rolePersistence: 'ephemeral_cold',
+        content: 'Cold review output.',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 2,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: user2Id,
+        sessionId: base.session.id,
+        runId: leadRunId,
+        role: 'user',
+        content: 'Follow up with Lead',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 3,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: leadMsgId,
+        sessionId: base.session.id,
+        runId: leadRunId,
+        replyToMessageId: user2Id,
+        role: 'assistant',
+        agentId: 'agy',
+        roleId: LEAD_ROLE_ID,
+        rolePersistence: 'persistent',
+        content: 'Persistent Lead response.',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 4,
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+    base.snapshot!.runs = [
+      {
+        id: advisorRunId,
+        sessionId: base.session.id,
+        userMessageId: user1Id,
+        responseMessageId: advisorMsgId,
+        agentId: 'codex',
+        roleId: BUILTIN_ADVISOR_ROLE_ID,
+        roleSlug: BUILTIN_ADVISOR_SLUG,
+        roleDisplayName: 'Chief Advisor',
+        rolePersistence: 'ephemeral_cold',
+        status: 'completed',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: 'gpt-6.2-astra',
+        effort: 'xhigh',
+        dispatchPhase: 'ended',
+        nativeTurnId: 'advisor-turn-1',
+        nativeOutcome: 'completed',
+        nativeEffectsState: 'settled',
+        handoffMessageCount: 25,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: leadRunId,
+        sessionId: base.session.id,
+        userMessageId: user2Id,
+        responseMessageId: leadMsgId,
+        agentId: 'agy',
+        roleId: LEAD_ROLE_ID,
+        rolePersistence: 'persistent',
+        status: 'completed',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: 'gemini-4-neon',
+        effort: 'xhigh',
+        dispatchPhase: 'ended',
+        nativeTurnId: 'lead-turn-2',
+        nativeOutcome: 'completed',
+        nativeEffectsState: 'settled',
+        handoffMessageCount: 2,
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+
+    render(<ConversationView {...base} />)
+    expect(screen.queryByText('Included 25 earlier messages')).toBeNull()
+    expect(screen.getByText('Included 2 earlier messages')).toBeTruthy()
+  })
+
   it('gates Side Chat ordinary Send and @Main sync independently in both directions via button and Enter key', async () => {
     const base = fixture()
     base.session = {
@@ -3487,8 +3686,8 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     // ActiveReviewDock renders "No plan update yet" and lets user select f1.
     await screen.findByText('No plan update yet')
     fireEvent.click(screen.getByRole('checkbox', { name: /Select f1: Add canary rollback step/u }))
-    expect(screen.getByText('Update plan · f1 · Codex')).toBeTruthy()
-    expect(screen.getByRole('button', { name: 'Update plan (1) with Codex' })).toBeTruthy()
+    expect(screen.getByText('Update plan · f1 · Lead')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Update plan (1) with Lead' })).toBeTruthy()
 
     // Expanding the Plan Panel suspends ActiveReviewDock & scope chip while preserving the underlying selection.
     view.rerender(
@@ -3500,7 +3699,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
       />,
     )
     expect(screen.queryByText('No plan update yet')).toBeNull()
-    expect(screen.queryByText('Update plan · f1 · Codex')).toBeNull()
+    expect(screen.queryByText('Update plan · f1 · Lead')).toBeNull()
 
     // Collapsing the Plan Panel restores the staged selection cleanly.
     view.rerender(
@@ -3511,10 +3710,10 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
         planPanelExpanded={false}
       />,
     )
-    expect(screen.getByText('Update plan · f1 · Codex')).toBeTruthy()
+    expect(screen.getByText('Update plan · f1 · Lead')).toBeTruthy()
 
     // Submitting with a user note dispatches targeted fix with that note AND clears Composer text (A2).
-    fireEvent.click(screen.getByRole('button', { name: 'Update plan (1) with Codex' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Update plan (1) with Lead' }))
     await waitFor(() => expect(actOnCollaboration).toHaveBeenCalledTimes(1))
     expect(actOnCollaboration).toHaveBeenCalledWith(
       expect.objectContaining({

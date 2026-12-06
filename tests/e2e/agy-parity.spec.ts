@@ -2041,7 +2041,7 @@ test(
       await expect(permCard).toContainText('Antigravity needs approval')
       await permCard.getByRole('button', { name: 'Allow once', exact: true }).click()
 
-      await expect(mainWorkspace.getByText('Antigravity needs your input')).toBeVisible()
+      await expect(mainWorkspace.getByText('Lead needs your input')).toBeVisible()
       await mainWorkspace.getByRole('button', { name: 'Submit details', exact: true }).click()
 
       await expect(

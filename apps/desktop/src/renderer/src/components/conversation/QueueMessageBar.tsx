@@ -11,10 +11,18 @@ import {
 } from 'lucide-react'
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react'
 
-import { agentDisplayName, type ConversationQueueState, type RuntimeAgentId } from '@pact/contracts'
+import {
+  agentDisplayName,
+  type ConversationQueueState,
+  type RuntimeAgentId,
+  type SessionSettings,
+} from '@pact/contracts'
+
+import { resolveSessionRoleLabel } from './conversation-view-helpers'
 
 interface QueueMessageBarProps {
   queue: ConversationQueueState
+  sessionSettings?: Pick<SessionSettings, 'lead' | 'roles'> | undefined
   pending: boolean
   disabled: boolean
   canSteer: boolean
@@ -23,6 +31,7 @@ interface QueueMessageBarProps {
   backgroundStatus?: 'waiting' | 'waiting_incomplete' | 'stopping' | undefined
   steerUnavailableReason: string
   respondingAgentId?: RuntimeAgentId | undefined
+  respondingRoleLabel?: string | undefined
   onSteer: () => Promise<boolean>
   onRemove: () => Promise<boolean>
   onEdit?: (() => Promise<boolean>) | undefined
@@ -34,6 +43,7 @@ interface QueueMessageBarProps {
 /** A disposable view of the single durable queue entry; actions remain owned by useConversation. */
 export function QueueMessageBar({
   queue,
+  sessionSettings,
   pending,
   disabled,
   canSteer,
@@ -42,6 +52,7 @@ export function QueueMessageBar({
   backgroundStatus,
   steerUnavailableReason,
   respondingAgentId,
+  respondingRoleLabel,
   onSteer,
   onRemove,
   onEdit,
@@ -124,13 +135,19 @@ export function QueueMessageBar({
       </div>
     ) : null
   }
-  const name = entry.recipient === 'all' ? 'All Agents' : agentDisplayName(entry.recipient)
+  const formatAgentOrRole = (agentId: RuntimeAgentId): string =>
+    sessionSettings
+      ? resolveSessionRoleLabel(sessionSettings, { agentId })
+      : agentDisplayName(agentId)
+  const name = entry.recipient === 'all' ? 'All Agents' : formatAgentOrRole(entry.recipient)
+  const respondingLabel =
+    respondingRoleLabel ?? (respondingAgentId ? formatAgentOrRole(respondingAgentId) : undefined)
   const agentMismatchReason =
     respondingAgentId &&
     entry.recipient !== 'all' &&
     entry.recipient !== respondingAgentId &&
     !entry.workflowCommand
-      ? `${agentDisplayName(respondingAgentId)} is replying right now, so this message for ${name} can’t be steered.`
+      ? `${respondingLabel ?? agentDisplayName(respondingAgentId)} is replying right now, so this message for ${name} can’t be steered.`
       : undefined
   const steerInfoId = `queue-steer-info-${id}`
   const stoppingBackground = backgroundStatus === 'stopping'
@@ -280,7 +297,7 @@ export function QueueMessageBar({
           <span>
             {replacementWait ? (
               <>
-                {`Waiting for ${agentDisplayName(replacementWait.actor)}'s current response.`}
+                {`Waiting for ${formatAgentOrRole(replacementWait.actor)}'s current response.`}
                 <br />
                 {`Then start this task instead of continuing /${replacementWait.kind}.`}
               </>

@@ -18,6 +18,7 @@ type QuestionCardProps = {
   runId: string
   messageId?: string | undefined
   actor?: RuntimeAgentId | undefined
+  speakerLabel?: string | undefined
   disabled: boolean
   onOpenProjectFile: (target: ProjectFileTarget) => void
   decision: DecisionReplyContext
@@ -41,6 +42,7 @@ function DecisionQuestions({
   decision,
   draft,
   actor,
+  speakerLabel,
   disabled,
   onDraftChange,
   onClearDraft,
@@ -50,7 +52,7 @@ function DecisionQuestions({
   const [error, setError] = useState<string>()
   const stale = hasDecisionAnswers(draft) && !sameDecision(draft?.reference, decision.reference)
   const answers = !stale ? (draft?.answers ?? {}) : {}
-  const speaker = actor ? agentDisplayName(actor) : 'Agent'
+  const speaker = speakerLabel ?? (actor ? agentDisplayName(actor) : 'Agent')
   const change = (id: string, value: { optionIds: string[]; text: string }): void => {
     if (!onDraftChange?.({ ...decision, answers: { ...answers, [id]: value } }))
       setError('Couldn’t save your edit. Earlier answers are kept.')
@@ -197,6 +199,7 @@ function LegacyQuestionCard({
   messageId,
   disabled,
   actor,
+  speakerLabel,
   onOpenProjectFile,
   decision,
   draft,
@@ -244,7 +247,7 @@ function LegacyQuestionCard({
     }
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Retry explicitly reissues the failed immutable-source read.
   }, [sessionId, runId, retry, expanded])
-  const speaker = actor ? agentDisplayName(actor) : 'Agent'
+  const speaker = speakerLabel ?? (actor ? agentDisplayName(actor) : 'Agent')
   return (
     <section
       aria-label="Collaboration questions"

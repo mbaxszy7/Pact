@@ -76,6 +76,7 @@ import {
   ignoreSkillChanges,
   mentionQueryAt,
   resolvePlanStatusLabel,
+  resolveSessionRoleLabel,
   sha256Hex,
   type MentionOption,
   type MentionQuery,
@@ -621,10 +622,15 @@ export function ConversationView({
   const stopping = stopRequested || backgroundStopping || foregroundStopping
   const responseInProgress = Boolean(respondingAgentId) || stopping
   const showStop = stopping || (!recoveryLocked && Boolean(respondingAgentId || backgroundStop))
+  const respondingRoleLabel = activeRun
+    ? resolveSessionRoleLabel(session.settings, activeRun)
+    : respondingAgentId
+      ? resolveSessionRoleLabel(session.settings, { agentId: respondingAgentId })
+      : undefined
   const stopLabel = stopping
     ? 'Stopping…'
-    : respondingAgentId
-      ? `Stop ${agentName(respondingAgentId)} response`
+    : respondingRoleLabel
+      ? `Stop ${respondingRoleLabel} response`
       : 'Stop background work'
   const requestStop = (): Promise<boolean> => onStop(respondingAgentId ? undefined : backgroundStop)
   const continuationBlocked =
@@ -1099,7 +1105,11 @@ export function ConversationView({
       const fallbackLabel =
         advisorRole && advisorRole.agentId === fallbackReviewer
           ? advisorLabel
-          : agentName(fallbackReviewer)
+          : resolveSessionRoleLabel(
+              session.settings,
+              { agentId: fallbackReviewer },
+              { preferAdvisor: true },
+            )
       return `${fallbackLabel} reviews code.`
     }
     if (!composerPrefix.roleSlug) return undefined
@@ -1991,7 +2001,7 @@ export function ConversationView({
                     : sideChatSettingsState === 'error'
                       ? 'Ask in this side chat'
                       : `Ask ${primaryName}`
-                  : `Start with ${primaryName}`}
+                  : 'Start with Lead'}
               </h2>
               <p className="mx-auto mt-1 max-w-[46ch] text-caption leading-relaxed text-secondary">
                 {isSideChat
@@ -2192,6 +2202,9 @@ export function ConversationView({
               taskRevision={reviewRepair.activeTaskForReview.revision}
               stage={reviewRepair.unresolvedReview.stage}
               repairActor={reviewRepair.unresolvedReviewRepairActor}
+              repairActorLabel={resolveSessionRoleLabel(session.settings, {
+                agentId: reviewRepair.unresolvedReviewRepairActor,
+              })}
               refreshKey={reviewRepair.findingsRefreshKey}
               selection={reviewRepair.activeReviewSelection}
               hasComposerDraft={hasDraft}
@@ -2283,6 +2296,18 @@ export function ConversationView({
           command={replacement.command}
           running={responseInProgress}
           actor={respondingAgentId ?? collaborationActor(replacementTask, replacementTask.stage)}
+          actorLabel={
+            respondingRoleLabel ??
+            resolveSessionRoleLabel(
+              session.settings,
+              { agentId: collaborationActor(replacementTask, replacementTask.stage) },
+              {
+                preferAdvisor:
+                  replacementTask.stage === 'plan_review' ||
+                  replacementTask.stage === 'code_review',
+              },
+            )
+          }
           summary={replacementDetails?.summary}
           unreviewedChanges={replacementDetails?.unreviewedChanges ?? false}
           busy={replacementBusy}

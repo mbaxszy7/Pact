@@ -44,6 +44,7 @@ import {
   hasVisibleChanges,
   messageDateTimeFormatter,
   messageTimeFormatter,
+  resolveSessionRoleLabel,
   speakerCrestClasses,
   speakerForegroundClass,
   speakerLineClass,
@@ -159,7 +160,7 @@ function formatDelegatedRoleCrestLabel(input: {
   }
   if (input.roleSlug) return `@${input.roleSlug}`
   if (input.roleDisplayName) return input.roleDisplayName
-  return agentName(input.agentId ?? 'codex')
+  return 'Specialist'
 }
 
 function formatElapsedDuration(createdAt: string, updatedAt: string): string | undefined {
@@ -285,7 +286,7 @@ export function EditorialMessageItem({
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-caption">
           <SpeakerCrest agentId={run.agentId} label={contextCrestLabel} />
           <RunConfiguration run={run} />
-          {run.handoffMessageCount ? (
+          {run.handoffMessageCount && run.rolePersistence !== 'ephemeral_cold' ? (
             <ContextReceipt count={run.handoffMessageCount} accepted={Boolean(run.nativeTurnId)} />
           ) : null}
         </div>
@@ -414,7 +415,8 @@ export function EditorialMessageItem({
             <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-caption">
               <SpeakerCrest agentId={placeholderRun.agentId} label={placeholderRoleLabel} />
               <RunConfiguration run={placeholderRun} />
-              {placeholderRun.handoffMessageCount ? (
+              {placeholderRun.handoffMessageCount &&
+              placeholderRun.rolePersistence !== 'ephemeral_cold' ? (
                 <ContextReceipt
                   count={placeholderRun.handoffMessageCount}
                   accepted={Boolean(placeholderRun.nativeTurnId)}
@@ -552,11 +554,22 @@ export function EditorialMessageItem({
     : message.runId
       ? runsById.get(message.runId)
       : undefined
-  const replyRecipient =
+  const replyRecipientBadge =
     isUser && messageRun?.collaboration?.stage === 'reply'
-      ? message.route?.type === 'agent'
-        ? message.route.agentId
-        : messageRun.agentId
+      ? (() => {
+          const targetInput = {
+            roleId: messageRun.roleId ?? message.roleId,
+            roleSlug: messageRun.roleSlug ?? message.roleSlug,
+            roleDisplayName: messageRun.roleDisplayName ?? message.roleDisplayName,
+            agentId: message.route?.type === 'agent' ? message.route.agentId : messageRun.agentId,
+          }
+          const label = resolveSessionRoleLabel(session.settings, targetInput, { style: 'badge' })
+          if (label === 'Lead') return undefined
+          return {
+            label,
+            ariaLabel: `Reply to ${resolveSessionRoleLabel(session.settings, targetInput, { style: 'display' })}`,
+          }
+        })()
       : undefined
   const activityRunId = messageRun?.id ?? message.runId
   const visibleContent = message.content
@@ -745,14 +758,14 @@ export function EditorialMessageItem({
             {isUser ? (
               <>
                 <span className="sr-only">You</span>
-                {replyRecipient || showUserSideChatBadge ? (
+                {replyRecipientBadge || showUserSideChatBadge ? (
                   <div className="mb-1.5 flex min-w-0 flex-wrap items-center gap-1.5 text-caption">
-                    {replyRecipient ? (
+                    {replyRecipientBadge ? (
                       <span
                         className="rounded-md bg-accent-soft px-1.5 py-0.5 font-mono text-[11px] font-medium text-focus"
-                        aria-label={`Reply to ${agentName(replyRecipient)}`}
+                        aria-label={replyRecipientBadge.ariaLabel}
                       >
-                        @{replyRecipient}
+                        {replyRecipientBadge.label}
                       </span>
                     ) : null}
                     {showUserSideChatBadge && message.originSideChat && onOpenSideChat ? (
@@ -790,7 +803,9 @@ export function EditorialMessageItem({
                 ) : messageRun ? (
                   <RunConfiguration run={messageRun} />
                 ) : null}
-                {ownsRunActivity && messageRun?.handoffMessageCount ? (
+                {ownsRunActivity &&
+                messageRun?.handoffMessageCount &&
+                messageRun.rolePersistence !== 'ephemeral_cold' ? (
                   <ContextReceipt
                     count={messageRun.handoffMessageCount}
                     accepted={Boolean(messageRun.nativeTurnId)}
