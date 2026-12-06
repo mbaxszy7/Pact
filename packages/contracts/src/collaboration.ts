@@ -2,6 +2,8 @@ import { z } from 'zod'
 
 import { MAX_COMMENTS_PER_MESSAGE } from './anchored-comments.js'
 import {
+  COLLABORATION_BOUNDED_IDENTITY_MAX_CHARS,
+  COLLABORATION_NATIVE_PLAN_ID_MAX_CHARS,
   COLLABORATION_PAGE_BYTES,
   collaborationDocumentSchema,
   type CollaborationDocument,
@@ -15,11 +17,9 @@ import {
   selectedReviewFindingIdsSchema,
   type CollaborationReviewVerdict,
 } from './review-findings.js'
-import { schedulingHandoffSchema } from './scheduling.js'
 
 export * from './collaboration-documents.js'
 export * from './review-findings.js'
-export * from './scheduling.js'
 
 export const AGENTS = ['claude', 'codex', 'agy'] as const
 const agent = z.enum(AGENTS)
@@ -53,10 +53,19 @@ export function resolveActiveAgentPair(settings: {
   }
   return [settings.primaryAgentId, secondary]
 }
-export const PACT_SKILLS = ['plan', 'build', 'review'] as const
+export const PACT_SKILLS = ['plan', 'review'] as const
 export type PactSkill = (typeof PACT_SKILLS)[number]
 export const pactSkillSchema = z.enum(PACT_SKILLS)
+export const HISTORICAL_PACT_SKILLS = ['plan', 'build', 'review'] as const
+export type HistoricalPactSkill = (typeof HISTORICAL_PACT_SKILLS)[number]
+export const historicalPactSkillSchema = z.enum(HISTORICAL_PACT_SKILLS)
 export const COLLABORATION_PROTOCOL = 'native-workflow-v1' as const
+export const DEFAULT_PLAN_REVIEW_LIMIT = 3
+export const DEFAULT_COLLABORATION_LIMITS = {
+  maxDiscussionRounds: DEFAULT_PLAN_REVIEW_LIMIT,
+  maxReviewCycles: 3,
+  maxRepairAttempts: 3,
+} as const
 export const COLLABORATION_BYTES = COLLABORATION_PAGE_BYTES
 
 export const collaborationStageSchema = z.enum([
@@ -73,116 +82,6 @@ export type CollaborationStage = z.infer<typeof collaborationStageSchema>
 export const collaborationWorkStageSchema = collaborationStageSchema.exclude(['reply'])
 
 const utf8Bytes = (value: string): number => new TextEncoder().encode(value).byteLength
-
-const SHA256_K = new Uint32Array([
-  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-])
-
-function sha256HexUtf8(value: string): string {
-  const bytes = new TextEncoder().encode(value)
-  const bitLen = bytes.length * 8
-  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64
-  const padded = new Uint8Array(paddedLen)
-  padded.set(bytes)
-  padded[bytes.length] = 0x80
-  const view = new DataView(padded.buffer)
-  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false)
-  view.setUint32(paddedLen - 4, bitLen >>> 0, false)
-
-  let h0 = 0x6a09e667
-  let h1 = 0xbb67ae85
-  let h2 = 0x3c6ef372
-  let h3 = 0xa54ff53a
-  let h4 = 0x510e527f
-  let h5 = 0x9b05688c
-  let h6 = 0x1f83d9ab
-  let h7 = 0x5be0cd19
-  const w = new Uint32Array(64)
-
-  for (let offset = 0; offset < paddedLen; offset += 64) {
-    for (let i = 0; i < 16; i += 1) {
-      w[i] = view.getUint32(offset + i * 4, false)
-    }
-    for (let i = 16; i < 64; i += 1) {
-      const w15 = w[i - 15]!
-      const w2 = w[i - 2]!
-      const s0 = ((w15 >>> 7) | (w15 << 25)) ^ ((w15 >>> 18) | (w15 << 14)) ^ (w15 >>> 3)
-      const s1 = ((w2 >>> 17) | (w2 << 15)) ^ ((w2 >>> 19) | (w2 << 13)) ^ (w2 >>> 10)
-      w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0
-    }
-    let a = h0
-    let b = h1
-    let c = h2
-    let d = h3
-    let e = h4
-    let f = h5
-    let g = h6
-    let h = h7
-    for (let i = 0; i < 64; i += 1) {
-      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7))
-      const ch = (e & f) ^ (~e & g)
-      const temp1 = (h + S1 + ch + SHA256_K[i]! + w[i]!) >>> 0
-      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10))
-      const maj = (a & b) ^ (a & c) ^ (b & c)
-      const temp2 = (S0 + maj) >>> 0
-      h = g
-      g = f
-      f = e
-      e = (d + temp1) >>> 0
-      d = c
-      c = b
-      b = a
-      a = (temp1 + temp2) >>> 0
-    }
-    h0 = (h0 + a) >>> 0
-    h1 = (h1 + b) >>> 0
-    h2 = (h2 + c) >>> 0
-    h3 = (h3 + d) >>> 0
-    h4 = (h4 + e) >>> 0
-    h5 = (h5 + f) >>> 0
-    h6 = (h6 + g) >>> 0
-    h7 = (h7 + h) >>> 0
-  }
-  return [h0, h1, h2, h3, h4, h5, h6, h7].map((word) => word.toString(16).padStart(8, '0')).join('')
-}
-
-export const COLLABORATION_BOUNDED_IDENTITY_MAX_CHARS = 256
-export const COLLABORATION_NATIVE_PLAN_ID_MAX_CHARS = 1024
-
-/** Deterministic bounded encoding shared by adapter admission, persistence, and cold recovery. */
-export function encodeBoundedCollaborationIdentity(
-  raw: string,
-  maxChars = COLLABORATION_BOUNDED_IDENTITY_MAX_CHARS,
-): string {
-  if (raw.length <= maxChars) return raw
-  const digest = sha256HexUtf8(raw)
-  const suffix = `:sha256:${digest}`
-  const prefixLimit = Math.max(0, maxChars - suffix.length)
-  return `${raw.slice(0, prefixLimit)}${suffix}`
-}
-
-export function encodeBoundedOpenPlanCallKey(rawCallKey: string): string {
-  return encodeBoundedCollaborationIdentity(rawCallKey, COLLABORATION_BOUNDED_IDENTITY_MAX_CHARS)
-}
-
-export function encodeBoundedOpenPlanProgressToken(rawToken: string): string {
-  return encodeBoundedCollaborationIdentity(rawToken, COLLABORATION_BOUNDED_IDENTITY_MAX_CHARS)
-}
-
-/** Single canonical native Plan ID shared by live promotion and cold Open-mode recovery. */
-export function buildBoundedNativePlanId(nativeSessionId: string, suffixId: string): string {
-  const direct = `${nativeSessionId}:${suffixId}`
-  if (direct.length <= COLLABORATION_NATIVE_PLAN_ID_MAX_CHARS) return direct
-  const digest = sha256HexUtf8(`${nativeSessionId}\0${suffixId}`)
-  return `${nativeSessionId.slice(0, 480)}:sha256:${digest}`
-}
 
 export const COLLABORATION_PLAN_CHUNK_BYTES = 48 * 1024
 export const COLLABORATION_PUBLISHED_PLAN_MAX_BYTES = 2 * 1024 * 1024
@@ -266,26 +165,6 @@ export const taskStageRolesSchema = z
   )
 export type TaskStageRoles = z.infer<typeof taskStageRolesSchema>
 
-export const initialTaskRoleCandidateIdSchema = z.enum([
-  'roles_codex_codex',
-  'roles_codex_claude',
-  'roles_codex_agy',
-  'roles_claude_codex',
-  'roles_claude_claude',
-  'roles_claude_agy',
-  'roles_agy_codex',
-  'roles_agy_claude',
-  'roles_agy_agy',
-])
-export type InitialTaskRoleCandidateId = z.infer<typeof initialTaskRoleCandidateIdSchema>
-export const initialTaskRoleCandidateSchema = z.strictObject({
-  id: initialTaskRoleCandidateIdSchema,
-  roles: taskStageRolesSchema.refine((roles) => roles.revision === 0, {
-    message: 'Initial candidates always start at revision 0.',
-  }),
-})
-export type InitialTaskRoleCandidate = z.infer<typeof initialTaskRoleCandidateSchema>
-
 export function otherAgent(id: AgentId, pair?: readonly [AgentId, AgentId]): AgentId {
   if (pair) {
     if (pair[0] === pair[1]) {
@@ -340,7 +219,7 @@ export function resolveLegacyCompatibleTaskStageRoles(task: {
 }
 
 export function pactEntryPrimary(
-  kind: PactSkill,
+  kind: HistoricalPactSkill,
   primary: AgentId,
   entryActor?: AgentId,
   secondary?: AgentId,
@@ -350,11 +229,11 @@ export function pactEntryPrimary(
   if (!isAgentInPair(entryActor, pair)) {
     throw new Error(`Agent ${entryActor} is not a member of active pair [${pair[0]}, ${pair[1]}].`)
   }
-  return kind === 'build' ? otherAgent(entryActor, pair) : entryActor
+  return kind === 'review' ? otherAgent(entryActor, pair) : entryActor
 }
 
 export function pactSessionEntryPrimary(
-  kind: PactSkill,
+  kind: HistoricalPactSkill,
   pair: readonly [AgentId, AgentId],
   entryActor?: AgentId,
 ): AgentId {
@@ -374,37 +253,7 @@ export function pactCommandRouteAllowed(
       route.agentId === prefixRoute.agentId)
   )
 }
-const CANONICAL_CANDIDATE_AGENT_ORDER: readonly AgentId[] = ['codex', 'claude', 'agy']
-
-export function initialTaskRoleCandidates(
-  kind: PactSkill,
-  primary: AgentId,
-  secondary: AgentId = defaultSecondaryAgent(primary),
-): InitialTaskRoleCandidate[] {
-  const pair = resolveActiveAgentPair({ primaryAgentId: primary, secondaryAgentId: secondary })
-  const defaults = defaultTaskStageRoles(primary, secondary)
-  const pairMembers = CANONICAL_CANDIDATE_AGENT_ORDER.filter((id) => isAgentInPair(id, pair))
-  const planAuthors: AgentId[] = kind === 'plan' ? pairMembers : [defaults.planAuthor]
-  const candidates: InitialTaskRoleCandidate[] = []
-  for (const planAuthor of planAuthors) {
-    for (const codeAuthor of pairMembers) {
-      if (planAuthor === defaults.planAuthor && codeAuthor === defaults.codeAuthor) continue
-      candidates.push({
-        id: `roles_${planAuthor}_${codeAuthor}`,
-        roles: {
-          version: 'task-stage-roles-v1',
-          revision: 0,
-          planAuthor,
-          planReviewer: otherAgent(planAuthor, pair),
-          codeAuthor,
-          codeReviewer: otherAgent(codeAuthor, pair),
-        },
-      })
-    }
-  }
-  return candidates
-}
-export function collaborationInitialStage(kind: PactSkill): CollaborationStage {
+export function collaborationInitialStage(kind: HistoricalPactSkill): CollaborationStage {
   return kind === 'plan' ? 'plan' : kind === 'build' ? 'implement' : 'code_review'
 }
 
@@ -602,6 +451,7 @@ const collaborationInputProcessingSchema = z.strictObject({
       messageId: z.string().uuid().optional(),
       questions: collaborationDecisionQuestionsSchema.optional(),
       actor: agent.optional(),
+      roleId: z.string().min(1).max(128).optional(),
     })
     .optional(),
   pending: z
@@ -640,6 +490,7 @@ export const collaborationTurnAuthorizationSchema = z.strictObject({
   taskId: z.string().uuid(),
   taskRevision: z.number().int().nonnegative(),
   actor: agent,
+  roleId: z.string().min(1).max(64).optional(),
   stage: collaborationStageSchema,
   stageRoles: taskStageRolesSchema.optional(),
   /** Host-frozen reply execution mode. Missing on historical Runs retains their original policy. */
@@ -701,7 +552,7 @@ export const collaborationTaskSchema = z
     protocol: z.literal(COLLABORATION_PROTOCOL),
     id: z.string().uuid(),
     sessionId: z.string().uuid(),
-    kind: pactSkillSchema,
+    kind: historicalPactSkillSchema,
     revision: z.number().int().nonnegative(),
     /** With split stages these are the frozen Primary and Secondary identities. */
     owner: agent,
@@ -758,6 +609,17 @@ export const collaborationTaskSchema = z
     unreviewedCodeActor: agent.optional(),
     unreviewedPlanActor: agent.optional(),
     lastCodeActor: agent.optional(),
+    /** Pending role delegation pausing Phase 1 /plan drafting without failing or spending review rounds. */
+    awaitingDelegationId: z.string().uuid().optional(),
+    /** Deterministic frozen read-only reviewer role for Phase 1 /plan review (defaults to builtin:advisor). */
+    reviewerRoleId: z.string().min(1).max(64).optional(),
+    reviewerRoleSlug: z
+      .string()
+      .regex(/^[a-z0-9][a-z0-9-]{0,31}$/u)
+      .optional(),
+    reviewerRoleDisplayName: z.string().min(1).max(48).optional(),
+    /** True when an explicit /plan @role reviewer was retired or changed to write mid-review and needs rebind to @advisor. */
+    reviewerRebindRequired: z.boolean().optional(),
     /** Terminal lifecycle record; distinct from a successful Complete outcome. */
     ending: z
       .strictObject({
@@ -814,6 +676,9 @@ export const collaborationTaskSchema = z
         pushOptional(task.authorization.replyIntentBasis?.review?.planReference?.author)
         pushOptional(task.authorization.replyIntentBasis?.planReference?.author)
         pushRoles(task.authorization.replyIntentBasis?.stageRoles)
+      }
+      if (!task.rolePolicy) {
+        return true
       }
       if (task.owner !== task.reviewer) {
         const pair: readonly [AgentId, AgentId] = [task.owner, task.reviewer]
@@ -889,7 +754,9 @@ export function collaborationPlanMode(
   task: CollaborationTask | undefined,
   authorization?: CollaborationTurnAuthorization,
 ): boolean {
-  if (!task || collaborationAskMode(task, authorization ?? task.authorization)) return false
+  const effectiveAuth = authorization ?? task?.authorization
+  if (!task || collaborationAskMode(task, effectiveAuth)) return false
+  if ((effectiveAuth?.roleId ?? 'lead') !== 'lead') return false
   if (isCollaborationOpenMode(task)) return false
   const stage = authorization?.stage ?? task.stage
   const actor = authorization?.actor ?? task.actor
@@ -910,6 +777,7 @@ export function collaborationOpenPlanPublishAllowed(
 ): boolean {
   if (!task || !isCollaborationOpenMode(task) || collaborationAskMode(task, authorization))
     return false
+  if ((authorization?.roleId ?? 'lead') !== 'lead') return false
   const stage = authorization?.stage ?? task.stage
   if (['plan', 'plan_review', 'code_review'].includes(stage)) return false
   const actor = authorization?.actor ?? task.actor
@@ -939,8 +807,9 @@ export const collaborationActionSchema = z.enum([
   'execute',
   'review_code',
   'review_plan',
+  'continue_plan_review',
+  'rebind_plan_reviewer',
   'fix',
-  'swap_code_roles',
   'resume',
   'retry',
   'recover_plan',
@@ -1000,9 +869,11 @@ export const collaborationActionInputSchema = z
 export type CollaborationActionInput = z.infer<typeof collaborationActionInputSchema>
 
 export const collaborationActionBasisSchema = z.strictObject({
-  handoff: schedulingHandoffSchema,
-  rolePolicy: z.literal('split-stages-v1').optional(),
-  stageRoles: taskStageRolesSchema.optional(),
+  handoffId: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/u)
+    .optional(),
+  sourceRunId: z.string().uuid().optional(),
   taskId: z.string().uuid(),
   inputSequence: z.number().int().nonnegative(),
   stage: collaborationStageSchema,
@@ -1050,16 +921,28 @@ export function collaborationRequiresPlan(task: CollaborationTask): boolean {
   )
 }
 
+export function counterpartAgent(
+  task: Pick<CollaborationTask, 'owner' | 'reviewer'>,
+  actor: AgentId,
+): AgentId {
+  if (task.owner === task.reviewer) return task.owner
+  if (actor === task.owner) return task.reviewer
+  return task.owner
+}
+
 function acceptedPlanReview(task: CollaborationTask) {
   const plan = task.planReference
   const review = task.review
   const reference = review?.planReference
   if (
     !plan ||
+    task.awaitingDelegationId ||
+    task.reviewerRebindRequired ||
     review?.stage !== 'plan_review' ||
     review.supplementPlanReturn ||
     review.actor !== collaborationActor(task, 'plan_review') ||
     review.verdict !== 'accepted' ||
+    !review.document?.chars ||
     reference?.version !== plan.version ||
     reference.document.sha256 !== plan.document.sha256
   )
@@ -1148,22 +1031,44 @@ function samePlanReference(
   )
 }
 
-export function collaborationCanSwapCodeRoles(task: CollaborationTask): boolean {
-  return (
-    !isCollaborationOpenMode(task) &&
-    task.kind === 'plan' &&
-    task.rolePolicy === 'split-stages-v1' &&
-    !task.ending &&
-    task.status === 'ready' &&
-    !task.planRevision &&
-    !task.codeRunId &&
-    !task.pendingWork &&
-    task.reviewCycles === 0 &&
-    task.repairAttempts === 0 &&
-    !collaborationInputGate(task) &&
-    collaborationPlanAccepted(task) &&
-    (task.stageRoles?.revision ?? 0) < Number.MAX_SAFE_INTEGER
-  )
+function copyPlainRecord(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  return Object.fromEntries(Object.entries(value))
+}
+
+/** Strips retired Relay fields and malformed legacy role fragments while preserving valid historical split-stages decoding. */
+export function stripRetiredCollaborationFields(value: unknown): unknown {
+  const copy = copyPlainRecord(value)
+  if (!copy) return value
+  delete copy.relayWorkRef
+  if (copy.rolePolicy !== undefined && copy.rolePolicy !== 'split-stages-v1') {
+    delete copy.rolePolicy
+  }
+  if (copy.stageRoles !== undefined && !taskStageRolesSchema.safeParse(copy.stageRoles).success) {
+    delete copy.stageRoles
+  }
+  const authCopy = copyPlainRecord(copy.authorization)
+  if (authCopy) {
+    delete authCopy.relayWorkRef
+    if (
+      authCopy.stageRoles !== undefined &&
+      !taskStageRolesSchema.safeParse(authCopy.stageRoles).success
+    ) {
+      delete authCopy.stageRoles
+    }
+    const basisCopy = copyPlainRecord(authCopy.replyIntentBasis)
+    if (basisCopy) {
+      if (
+        basisCopy.stageRoles !== undefined &&
+        !taskStageRolesSchema.safeParse(basisCopy.stageRoles).success
+      ) {
+        delete basisCopy.stageRoles
+      }
+      authCopy.replyIntentBasis = basisCopy
+    }
+    copy.authorization = authCopy
+  }
+  return copy
 }
 
 /** One action basis for both the review's own input and a settled role-control input. */
@@ -1331,8 +1236,6 @@ export function collaborationActor(
   stage: CollaborationStage,
 ) {
   const roles = task.stageRoles
-  const taskPair: readonly [AgentId, AgentId] | undefined =
-    task.owner !== task.reviewer ? [task.owner, task.reviewer] : undefined
   const defaultCodeAuthor = roles
     ? roles.codeAuthor
     : task.rolePolicy === 'split-stages-v1'
@@ -1353,15 +1256,15 @@ export function collaborationActor(
         : (task.lastCodeActor ?? defaultCodeAuthor)
     if (stage === 'code_review')
       return task.unreviewedCodeActor
-        ? otherAgent(task.unreviewedCodeActor, taskPair)
+        ? counterpartAgent(task, task.unreviewedCodeActor)
         : task.lastCodeActor
-          ? otherAgent(task.lastCodeActor, taskPair)
+          ? counterpartAgent(task, task.lastCodeActor)
           : defaultCodeReviewer
     if (stage === 'plan_review')
       return task.unreviewedPlanActor
-        ? otherAgent(task.unreviewedPlanActor, taskPair)
+        ? counterpartAgent(task, task.unreviewedPlanActor)
         : task.planAuthor
-          ? otherAgent(task.planAuthor, taskPair)
+          ? counterpartAgent(task, task.planAuthor)
           : defaultPlanReviewer
     if (stage === 'implement')
       return task.status === 'running'
@@ -1369,7 +1272,7 @@ export function collaborationActor(
         : task.review?.stage === 'plan_review' &&
             task.review.verdict === 'accepted' &&
             (!task.runId || task.review.runId === task.runId)
-          ? otherAgent(task.review.actor, taskPair)
+          ? counterpartAgent(task, task.review.actor)
           : (task.lastCodeActor ?? defaultCodeAuthor)
     return task.planAuthor ?? defaultPlanAuthor
   }
@@ -1429,7 +1332,10 @@ export function resolveMainChatSyncTarget(
   return task ? collaborationActor(task, 'reply') : primaryAgentId
 }
 
-export function collaborationStageLabel(stage: CollaborationStage, kind?: PactSkill): string {
+export function collaborationStageLabel(
+  stage: CollaborationStage,
+  kind?: HistoricalPactSkill,
+): string {
   return {
     plan: 'Update the plan',
     plan_review: 'Review the current plan',
@@ -1566,6 +1472,42 @@ export function activeUnresolvedReview(
   return undefined
 }
 
+function isLegacyPendingBuildWrite(task: CollaborationTask): boolean {
+  return (
+    task.kind === 'build' &&
+    !task.openMode &&
+    Boolean(
+      task.pendingWork &&
+      (task.pendingWork.stage === 'implement' || task.pendingWork.stage === 'repair'),
+    )
+  )
+}
+
+/**
+ * True when an inactive Phase 1 `plan_review` task paused with a retired reviewer still holds
+ * an unanswered `needs_reply` decision from that retired reviewer and no pending user input.
+ */
+export function collaborationRebindClearsRetiredReviewerDecision(task: CollaborationTask): boolean {
+  const decision = task.inputProcessing?.decision
+  return Boolean(
+    !isCollaborationOpenMode(task) &&
+    !task.ending &&
+    task.status !== 'complete' &&
+    !task.awaitingDelegationId &&
+    task.reviewerRebindRequired &&
+    task.automation === 'paused' &&
+    collaborationInputGate(task) === 'needs_reply' &&
+    Boolean(decision) &&
+    (task.stage === 'plan_review' ||
+      (task.stage === 'reply' &&
+        decision?.actor === task.reviewer &&
+        (decision?.roleId !== undefined
+          ? decision.roleId === (task.reviewerRoleId ?? 'builtin:advisor')
+          : task.owner !== task.reviewer))) &&
+    !task.inputProcessing?.pending,
+  )
+}
+
 /** Resolve next step and available user Proposal actions from current task facts. */
 export function deriveCollaborationDecision(
   task: CollaborationTask,
@@ -1573,17 +1515,38 @@ export function deriveCollaborationDecision(
 ): CollaborationDecision {
   const inputGate = collaborationInputGate(task)
   const open = isCollaborationOpenMode(task)
-  const gated = Boolean(task.ending || task.status === 'complete' || inputGate)
-  const nextStage = gated || open ? undefined : collaborationResolvedNextStage(task)
+  const retiredBuild = task.kind === 'build'
+  const legacyPendingBuild = isLegacyPendingBuildWrite(task)
+  const gated = Boolean(
+    task.ending ||
+    task.status === 'complete' ||
+    inputGate ||
+    retiredBuild ||
+    task.awaitingDelegationId,
+  )
+  const nextStage =
+    gated || open || task.reviewerRebindRequired ? undefined : collaborationResolvedNextStage(task)
   const continuationLimit =
-    limits && !open && !gated && task.status !== 'running' && task.status !== 'failed'
-      ? collaborationStageLimit(task, nextStage, limits)
+    limits && !open && !gated && !task.reviewerRebindRequired && task.status !== 'running'
+      ? collaborationStageLimit(task, task.status === 'failed' ? task.stage : nextStage, limits)
       : undefined
   const availableActions: CollaborationAction[] = []
 
-  if (!task.ending && task.status !== 'complete' && !inputGate) {
-    if (task.status === 'failed') {
-      if (!continuationLimit) availableActions.push('retry')
+  if (!task.ending && task.status !== 'complete' && !inputGate && retiredBuild) {
+    if (legacyPendingBuild && task.status === 'failed') availableActions.push('retry')
+  } else if (collaborationRebindClearsRetiredReviewerDecision(task)) {
+    availableActions.push('rebind_plan_reviewer')
+  } else if (
+    !task.ending &&
+    task.status !== 'complete' &&
+    !inputGate &&
+    !task.awaitingDelegationId
+  ) {
+    if (!open && task.reviewerRebindRequired && task.automation === 'paused') {
+      availableActions.push('rebind_plan_reviewer')
+    } else if (task.status === 'failed') {
+      if (continuationLimit?.stage === 'plan_review') availableActions.push('continue_plan_review')
+      else if (!continuationLimit) availableActions.push('retry')
     } else if (task.status !== 'running') {
       if (open) {
         const latestReview = activeUnresolvedReview(task)
@@ -1611,9 +1574,8 @@ export function deriveCollaborationDecision(
         }
       } else if (collaborationPlanAccepted(task)) {
         availableActions.push('execute')
-        if (collaborationCanSwapCodeRoles(task)) availableActions.push('swap_code_roles')
       } else if (nextStage === 'plan_review') {
-        if (continuationLimit) availableActions.push('execute')
+        if (continuationLimit) availableActions.push('continue_plan_review')
         else availableActions.push('review_plan')
       } else if (nextStage === 'plan' && task.automation === 'paused') {
         availableActions.push('resume')
@@ -1674,6 +1636,11 @@ export function advanceAutomaticCollaboration(
   task: CollaborationTask,
   limits: CollaborationLimits,
 ): CollaborationTask {
+  if (task.kind === 'build')
+    throw new CollaborationTransitionError(
+      { kind: 'no_next_step' },
+      '/build has been retired; historical /build tasks are read-only.',
+    )
   if (isCollaborationOpenMode(task))
     throw new CollaborationTransitionError(
       { kind: 'no_next_step' },
@@ -1733,7 +1700,13 @@ export function advanceCollaboration(
   task: CollaborationTask,
   action: CollaborationAction,
   limits: CollaborationLimits,
+  options?: { rebindReviewer?: { agentId: AgentId; displayName: string } },
 ): CollaborationTask {
+  if (task.kind === 'build' && !(action === 'retry' && isLegacyPendingBuildWrite(task)))
+    throw new CollaborationTransitionError(
+      { kind: 'unavailable_action' },
+      '/build has been retired; historical /build tasks are read-only.',
+    )
   if (task.ending)
     throw new CollaborationTransitionError(
       { kind: 'ended' },
@@ -1744,11 +1717,6 @@ export function advanceCollaboration(
       { kind: 'complete' },
       'This collaboration is already complete.',
     )
-  if (action === 'swap_code_roles')
-    throw new CollaborationTransitionError(
-      { kind: 'recorded_control_action' },
-      'Swapping initial implementer is a recorded control action, not a workflow turn.',
-    )
   if (action === 'recover_plan')
     throw new CollaborationTransitionError(
       { kind: 'recovery_only' },
@@ -1757,7 +1725,9 @@ export function advanceCollaboration(
   const decision = deriveCollaborationDecision(task, limits)
   const next = structuredClone(task)
   const open = isCollaborationOpenMode(next)
-  if (decision.inputGate)
+  const rebindClearsRetiredReviewerDecision =
+    action === 'rebind_plan_reviewer' && collaborationRebindClearsRetiredReviewerDecision(next)
+  if (decision.inputGate && !rebindClearsRetiredReviewerDecision)
     throw new CollaborationTransitionError(
       { kind: 'input_pending' },
       'Reply to the questions and wait until your reply has been processed before continuing collaboration.',
@@ -1766,6 +1736,11 @@ export function advanceCollaboration(
     throw new CollaborationTransitionError(
       { kind: 'running' },
       'The current Agent is still working.',
+    )
+  if (task.awaitingDelegationId)
+    throw new CollaborationTransitionError(
+      { kind: 'running' },
+      'Wait for the delegated role to finish before advancing this task.',
     )
 
   if (action === 'retry') {
@@ -1783,12 +1758,15 @@ export function advanceCollaboration(
     if (legacyPendingAfterReply && next.pendingWork) {
       next.stage = next.pendingWork.stage
       next.actor = collaborationActor(next, next.pendingWork.stage)
-    } else if (
-      !open &&
-      next.stage === 'plan_review' &&
-      next.discussionRounds < limits.maxDiscussionRounds
-    )
+    } else if (!open && next.stage === 'plan_review') {
+      const limit = collaborationStageLimit(next, 'plan_review', limits)
+      if (limit)
+        throw new CollaborationTransitionError(
+          { kind: 'limit', limit },
+          'Plan review limit reached.',
+        )
       next.discussionRounds++
+    }
     if (open && next.stage === 'reply') next.stage = 'collaborate'
     next.automation = 'active'
     next.pauseReason = undefined
@@ -1802,8 +1780,6 @@ export function advanceCollaboration(
 
   let stage: CollaborationStage | undefined
   let actor: AgentId | undefined
-  const nextPair: readonly [AgentId, AgentId] | undefined =
-    next.owner !== next.reviewer ? [next.owner, next.reviewer] : undefined
 
   if (action === 'resume') {
     if (task.automation !== 'paused' || open || decision.nextStage !== 'plan')
@@ -1816,27 +1792,71 @@ export function advanceCollaboration(
     next.automation = 'active'
     next.pauseReason = undefined
   } else if (action === 'execute') {
-    const phase1AtLimit =
-      !open &&
-      Boolean(next.planReference) &&
-      next.planInputSequence === collaborationWorkflowInputBasis(next).inputSequence &&
-      next.discussionRounds >= limits.maxDiscussionRounds
     const openPlanAccepted =
       open &&
+      !next.awaitingDelegationId &&
+      !next.reviewerRebindRequired &&
       next.review?.runId === next.runId &&
       next.review.stage === 'plan_review' &&
-      next.review.verdict === 'accepted'
-    if (!((!open && (collaborationPlanAccepted(next) || phase1AtLimit)) || openPlanAccepted))
+      next.review.verdict === 'accepted' &&
+      Boolean(next.review.document?.chars)
+    if (!((!open && collaborationPlanAccepted(next)) || openPlanAccepted))
       throw new CollaborationTransitionError(
         { kind: 'plan_not_accepted' },
         'The current plan is not ready for implementation.',
       )
-    actor = open ? otherAgent(next.review!.actor, nextPair) : collaborationActor(next, 'implement')
+    actor = open
+      ? Boolean(next.reviewerRoleId) || next.owner === next.reviewer
+        ? next.owner
+        : counterpartAgent(next, next.review!.actor)
+      : collaborationActor(next, 'implement')
     stage = 'implement'
     next.openMode = true
     next.lastCodeActor = actor
     next.unreviewedPlanActor = undefined
     next.pendingWork = undefined
+    next.automation = 'active'
+    next.pauseReason = undefined
+  } else if (action === 'rebind_plan_reviewer') {
+    if (open || !next.reviewerRebindRequired || task.automation !== 'paused')
+      throw new CollaborationTransitionError(
+        { kind: 'unavailable_action' },
+        'Plan reviewer rebinding is not required.',
+      )
+    if (options?.rebindReviewer) {
+      next.reviewer = options.rebindReviewer.agentId
+      next.reviewerRoleDisplayName = options.rebindReviewer.displayName
+    } else {
+      next.reviewerRoleDisplayName = 'Chief Advisor'
+    }
+    next.reviewerRoleId = 'builtin:advisor'
+    next.reviewerRoleSlug = 'advisor'
+    next.reviewerRebindRequired = undefined
+    next.review = undefined
+    next.reviewControlCoverage = undefined
+    if (rebindClearsRetiredReviewerDecision && next.inputProcessing) {
+      next.inputProcessing.decision = undefined
+    }
+    stage = next.planReference ? 'plan_review' : 'plan'
+    actor = stage === 'plan_review' ? next.reviewer : collaborationActor(next, 'plan')
+    next.automation = 'active'
+    next.pauseReason = undefined
+  } else if (action === 'continue_plan_review') {
+    const atLimit =
+      !open &&
+      !next.reviewerRebindRequired &&
+      Boolean(next.planReference) &&
+      (decision.nextStage === 'plan_review' ||
+        (task.status === 'failed' && task.stage === 'plan_review')) &&
+      Boolean(decision.continuationLimit)
+    if (!atLimit)
+      throw new CollaborationTransitionError(
+        { kind: 'unavailable_action' },
+        'Plan review continuation is only available after the review cycle limit is reached.',
+      )
+    actor = collaborationActor(next, 'plan_review')
+    stage = 'plan_review'
+    next.discussionRounds++
     next.automation = 'active'
     next.pauseReason = undefined
   } else if (action === 'review_plan') {
@@ -1851,7 +1871,9 @@ export function advanceCollaboration(
           { kind: 'unavailable_action' },
           'The current plan revision does not need review.',
         )
-      actor = otherAgent(next.unreviewedPlanActor!, nextPair)
+      actor = next.reviewerRoleId
+        ? next.reviewer
+        : counterpartAgent(next, next.unreviewedPlanActor!)
       next.automation = 'active'
       next.pauseReason = undefined
     } else {
@@ -1873,7 +1895,7 @@ export function advanceCollaboration(
         { kind: 'review_not_current' },
         'There are no unreviewed code changes.',
       )
-    actor = otherAgent(next.unreviewedCodeActor, nextPair)
+    actor = next.reviewerRoleId ? next.reviewer : counterpartAgent(next, next.unreviewedCodeActor)
     stage = 'code_review'
     next.openMode = true
     next.reviewCycles++
@@ -1896,7 +1918,10 @@ export function advanceCollaboration(
         { kind: 'review_not_current' },
         'There is no review requesting changes.',
       )
-    actor = otherAgent(latestReview.actor, nextPair)
+    actor =
+      Boolean(next.reviewerRoleId) || next.owner === next.reviewer
+        ? next.owner
+        : counterpartAgent(next, latestReview.actor)
     stage = 'collaborate'
     next.openMode = true
     if (latestReview.stage === 'code_review') {
@@ -1956,6 +1981,7 @@ export type CollaborationStageSettlement =
       settled: boolean
       supersededInput: boolean
       observed: boolean
+      awaitingDelegationId?: string
       decision?: CollaborationSettlementDecision
     }
   | {
@@ -2100,22 +2126,31 @@ export function settleCollaborationStage(
       if (settlement.settled) {
         next.status = 'waiting'
         next.nextStage = 'plan_review'
+        next.awaitingDelegationId = undefined
         next.unreviewedPlanActor = undefined
         next.notice = undefined
       } else if (settlement.supersededInput) {
         next.status = 'waiting'
         next.nextStage = 'plan'
+        next.awaitingDelegationId = undefined
       } else if (settlement.decision) {
         next.status = 'questions'
         next.nextStage = 'plan'
+        next.awaitingDelegationId = undefined
         next.inputProcessing = {
           ...collaborationInputProcessing(next),
           decision: settlement.decision,
         }
         next.notice = undefined
+      } else if (settlement.awaitingDelegationId) {
+        next.status = 'waiting'
+        next.nextStage = 'plan'
+        next.awaitingDelegationId = settlement.awaitingDelegationId
+        next.notice = undefined
       } else {
         next.status = 'failed'
         next.nextStage = 'plan'
+        next.awaitingDelegationId = undefined
         next.automation = 'paused'
         next.pauseReason = 'failure'
         next.notice = settlement.observed

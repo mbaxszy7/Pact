@@ -1,17 +1,33 @@
 import { describe, expect, it } from 'vitest'
 
 import {
-  activeAgentPairInputSchema,
+  advanceCollaboration,
   agentModelOptionSchema,
   appearanceSettingsUpdateSchema,
   appearanceSnapshotSchema,
   appInfoSchema,
+  buildBoundedDelegationSummary,
+  buildLeadCompactRosterPrompt,
+  BUILTIN_ADVISOR_ROLE_ID,
+  collaborationOpenPlanPublishAllowed,
+  collaborationPlanMode,
+  collaborationReceivedMetadataSchema,
+  collaborationTaskSchema,
   conversationSendInputSchema,
+  defaultBuiltInAdvisorRole,
+  defaultBuiltInSessionAdvisorRole,
   defaultSessionSettingsGetInputSchema,
+  LEAD_ROLE_ID,
+  MAX_COMPACT_ROSTER_BYTES,
+  MAX_DELEGATION_SUMMARY_BYTES,
+  MAX_ROLE_INSTRUCTIONS_BYTES,
+  requestedAgentsInputSchema,
   runtimePreparationSchema,
   runtimeHealthSchema,
+  serializeCompactRoster,
   sessionCreationPrepareInputSchema,
   sessionSettingsInputSchema,
+  utf8ByteLength,
   IPC_TRAFFIC_UNIT,
   ipcTrafficSchema,
   monacoIpcObservationSchema,
@@ -352,7 +368,6 @@ import {
   AGENTS,
   RUNTIME_MINIMUM_VERSIONS,
   agentDisplayName,
-  agentIdForRouteCandidate,
   agentRunSchema,
   confirmedUnsentBoundarySchema,
   defaultSessionSettingsSchema,
@@ -361,12 +376,9 @@ import {
   nativeForkWitnessSchema,
   nativeInitializationWitnessSchema,
   otherAgent,
-  pactEntryPrimary,
   pactSessionEntryPrimary,
-  preparedInputMetadataSchema,
   providerUsageProviderSchema,
   resolveLegacyCompatibleTaskStageRoles,
-  routeCandidateIdForAgent,
   runEffectiveExecutionSettingsSchema,
   sessionSettingsSchema,
   unsentBoundaryMatchesProvider,
@@ -420,57 +432,153 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
     ).toBe(false)
   })
 
-  it('enforces distinct (primaryAgentId, secondaryAgentId) across all 6 permutations and agy settings', () => {
-    const base = {
-      agents: {
-        claude: { model: null, effort: null },
-        codex: { model: null, effort: null },
-        agy: { model: 'gemini-3.1-pro', effort: 'high' },
-      },
-      maxDiscussionRounds: 6,
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
-    }
-    for (const primaryAgentId of AGENTS) {
-      expect(
-        defaultSessionSettingsSchema.safeParse({
-          ...base,
-          primaryAgentId,
-          secondaryAgentId: primaryAgentId,
-        }).success,
-      ).toBe(false)
-      for (const secondaryAgentId of AGENTS) {
-        if (primaryAgentId === secondaryAgentId) continue
+  it('supports unified Lead + Custom Roles including same-CLI, built-in @advisor invariants, and UTF-8 budgets', () => {
+    for (const leadAgentId of AGENTS) {
+      for (const advisorAgentId of AGENTS) {
         const parsedDefault = defaultSessionSettingsSchema.parse({
-          ...base,
-          primaryAgentId,
-          secondaryAgentId,
+          lead: { agentId: leadAgentId, model: null, effort: null, speed: 'native' },
+          roles: [
+            defaultBuiltInAdvisorRole(advisorAgentId, {
+              model: advisorAgentId === 'agy' ? 'gemini-3.1-pro' : null,
+              effort: advisorAgentId === 'agy' ? 'high' : null,
+            }),
+          ],
         })
-        expect(parsedDefault.secondaryAgentId).toBe(secondaryAgentId)
-        expect(otherAgent(primaryAgentId, [primaryAgentId, secondaryAgentId])).toBe(
-          secondaryAgentId,
-        )
-        expect(otherAgent(secondaryAgentId, [primaryAgentId, secondaryAgentId])).toBe(
-          primaryAgentId,
-        )
-        expect(pactEntryPrimary('plan', primaryAgentId, undefined, secondaryAgentId)).toBe(
-          primaryAgentId,
-        )
+        expect(parsedDefault.lead.agentId).toBe(leadAgentId)
+        expect(parsedDefault.roles[0]?.id).toBe(BUILTIN_ADVISOR_ROLE_ID)
+        expect(parsedDefault.roles[0]?.agentId).toBe(advisorAgentId)
 
         const parsedSession = sessionSettingsSchema.parse({
-          ...base,
-          primaryAgentId,
-          secondaryAgentId,
-          agents: {
-            claude: { model: null, effort: null, speed: 'native' },
-            codex: { model: null, effort: null, speed: 'native' },
-            agy: { model: 'gemini-3.1-pro', effort: 'high', speed: 'native' },
+          lead: {
+            agentId: leadAgentId,
+            model: null,
+            effort: null,
+            speed: 'native',
+            permissionMode: 'ask',
           },
-          permissionModes: { claude: 'ask', codex: 'native', agy: 'ask' },
+          roles: [
+            defaultBuiltInSessionAdvisorRole(advisorAgentId),
+            {
+              id: uuid(401),
+              slug: 'frontend',
+              isBuiltin: false,
+              displayName: 'Frontend Engineer',
+              specialty: 'React components, Tailwind CSS, accessibility',
+              capability: 'write',
+              writeScope: ['apps/desktop/src/renderer/**'],
+              agentId: leadAgentId,
+              model: null,
+              effort: null,
+              speed: 'native',
+              instructions: 'Keep UI minimal.',
+              position: 1,
+              definitionRevision: 1,
+              retiredAt: null,
+            },
+          ],
         })
-        expect(parsedSession.permissionModes?.agy).toBe('ask')
+        expect(parsedSession.lead.permissionMode).toBe('ask')
+        expect(parsedSession.roles).toHaveLength(2)
       }
     }
+
+    // Built-in advisor cannot be removed, renamed, made writable, or retired.
+    expect(
+      defaultSessionSettingsSchema.safeParse({
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [
+          {
+            id: uuid(402),
+            slug: 'security',
+            isBuiltin: false,
+            displayName: 'Security',
+            specialty: 'Audit boundaries',
+            capability: 'read_only',
+            agentId: 'claude',
+            model: null,
+            effort: null,
+            instructions: '',
+            position: 0,
+          },
+        ],
+      }).success,
+    ).toBe(false)
+    expect(
+      defaultSessionSettingsSchema.safeParse({
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [{ ...defaultBuiltInAdvisorRole('claude'), capability: 'write' }],
+      }).success,
+    ).toBe(false)
+    expect(
+      sessionSettingsSchema.safeParse({
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [
+          { ...defaultBuiltInSessionAdvisorRole('claude'), retiredAt: '2026-01-01T00:00:00.000Z' },
+        ],
+      }).success,
+    ).toBe(false)
+
+    // Reserved slugs & UTF-8 budgets (16 KiB instructions, 4 KiB compact roster, <= 4 globs / 240 chars).
+    expect(
+      defaultSessionSettingsSchema.safeParse({
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [
+          defaultBuiltInAdvisorRole('claude'),
+          {
+            id: uuid(403),
+            slug: 'lead',
+            isBuiltin: false,
+            displayName: 'Fake Lead',
+            specialty: 'Reserved slug test',
+            capability: 'read_only',
+            agentId: 'claude',
+            model: null,
+            effort: null,
+            instructions: '',
+            position: 1,
+          },
+        ],
+      }).success,
+    ).toBe(false)
+    expect(
+      defaultSessionSettingsSchema.safeParse({
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [
+          defaultBuiltInAdvisorRole('claude', {
+            instructions: 'a'.repeat(MAX_ROLE_INSTRUCTIONS_BYTES + 1),
+          }),
+        ],
+      }).success,
+    ).toBe(false)
+
+    // 25 verbose roles exceed 4 KiB compact roster budget and fail validation cleanly.
+    const oversizedRoles = [
+      defaultBuiltInAdvisorRole('claude'),
+      ...Array.from({ length: 24 }, (_, idx) => ({
+        id: uuid(500 + idx),
+        slug: `specialist-${idx}`,
+        isBuiltin: false,
+        displayName: `Specialist Role Number ${idx}`,
+        specialty: 'S'.repeat(115),
+        capability: 'write' as const,
+        writeScope: ['src/module-a/**', 'src/module-b/**'],
+        agentId: 'claude' as const,
+        model: null,
+        effort: null,
+        instructions: '',
+        position: idx + 1,
+      })),
+    ]
+    expect(
+      new TextEncoder().encode(serializeCompactRoster(oversizedRoles)).byteLength,
+    ).toBeGreaterThan(MAX_COMPACT_ROSTER_BYTES)
+    expect(
+      defaultSessionSettingsSchema.safeParse({
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: oversizedRoles,
+      }).success,
+    ).toBe(false)
+
     expect(() => otherAgent('agy')).toThrow(/explicit 2-member Agent pair/)
   })
 
@@ -686,47 +794,18 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       ).toBe(false)
     }
 
-    expect(pactSessionEntryPrimary('build', ['claude', 'agy'], 'claude')).toBe('agy')
+    expect(pactSessionEntryPrimary('build', ['claude', 'agy'], 'claude')).toBe('claude')
+    expect(pactSessionEntryPrimary('review', ['claude', 'agy'], 'claude')).toBe('agy')
     expect(
       resolveLegacyCompatibleTaskStageRoles({ owner: 'claude', reviewer: 'claude' }).planReviewer,
     ).toBe('codex')
 
-    expect(routeCandidateIdForAgent('agy')).toBe('route_agy')
-    expect(agentIdForRouteCandidate('route_agy')).toBe('agy')
-    const basePrepared = {
-      version: 'prepared-input-v1' as const,
-      ownerId: uuid(50),
-      requestFingerprint: 'a'.repeat(64),
-      inputId: uuid(51),
-      routeSpecified: false,
-      defaultAgentId: 'claude' as const,
-      allowedAgentIds: ['claude', 'agy'] as const,
-      routeIntent: 'implicit' as const,
-      composerRevision: 1,
-      settingsRevision: 1,
-      sourceFingerprint: 'b'.repeat(64),
-    }
-    expect(preparedInputMetadataSchema.safeParse(basePrepared).success).toBe(true)
-    expect(
-      preparedInputMetadataSchema.safeParse({
-        ...basePrepared,
-        allowedAgentIds: ['claude', 'codex', 'agy'],
-      }).success,
-    ).toBe(false)
-
-    // Optional activePair input schemas for active-pair model catalog loading
-    expect(
-      activeAgentPairInputSchema.safeParse({
-        primaryAgentId: 'claude',
-        secondaryAgentId: 'agy',
-      }).success,
-    ).toBe(true)
-    expect(
-      activeAgentPairInputSchema.safeParse({
-        primaryAgentId: 'agy',
-        secondaryAgentId: 'agy',
-      }).success,
-    ).toBe(false)
+    // Optional requestedAgents input schemas for model catalog loading (1..3 unique CLIs)
+    expect(requestedAgentsInputSchema.safeParse(['claude']).success).toBe(true)
+    expect(requestedAgentsInputSchema.safeParse(['claude', 'agy']).success).toBe(true)
+    expect(requestedAgentsInputSchema.safeParse(['claude', 'codex', 'agy']).success).toBe(true)
+    expect(requestedAgentsInputSchema.safeParse(['agy', 'agy']).success).toBe(false)
+    expect(requestedAgentsInputSchema.safeParse([]).success).toBe(false)
     expect(defaultSessionSettingsGetInputSchema.safeParse({}).success).toBe(true)
     expect(
       utilityRequestSchema.safeParse({
@@ -738,26 +817,174 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       utilityRequestSchema.safeParse({
         type: 'default-session-settings.get.request',
         requestId: uuid(61),
-        input: { activePair: { primaryAgentId: 'claude', secondaryAgentId: 'agy' } },
+        input: { requestedAgents: ['claude', 'agy'] },
       }).success,
     ).toBe(true)
     expect(
       utilityRequestSchema.safeParse({
         type: 'default-session-settings.get.request',
         requestId: uuid(62),
-        input: { activePair: { primaryAgentId: 'claude', secondaryAgentId: 'claude' } },
+        input: { requestedAgents: ['claude', 'claude'] },
       }).success,
     ).toBe(false)
     expect(
       sessionCreationPrepareInputSchema.safeParse({
         projectId: uuid(63),
-        activePair: { primaryAgentId: 'codex', secondaryAgentId: 'agy' },
+        requestedAgents: ['codex', 'agy'],
       }).success,
     ).toBe(true)
     expect(
       sessionSettingsInputSchema.safeParse({
         sessionId: uuid(64),
-        activePair: { primaryAgentId: 'agy', secondaryAgentId: 'claude' },
+        requestedAgents: ['agy'],
+      }).success,
+    ).toBe(true)
+  })
+
+  it('enforces full rendered roster 4 KiB budget, bounded delegation summary <= 1536 B, planless rebind_plan_reviewer, non-Lead plan gating, and frozen queued target role metadata', () => {
+    // 1. Adv 1: validateRolesCollection measures the actual rendered buildLeadCompactRosterPrompt bytes (including header/footer)
+    const rolesNearLimit = [
+      defaultBuiltInAdvisorRole('codex'),
+      ...Array.from({ length: 12 }, (_, idx) => ({
+        id: uuid(200 + idx),
+        slug: `specialist-${idx}`,
+        isBuiltin: false,
+        displayName: `Specialist ${idx}`,
+        specialty: 'A'.repeat(240),
+        capability: 'read_only' as const,
+        agentId: 'codex' as const,
+        model: null,
+        effort: null,
+        instructions: 'Inspect carefully.',
+        position: idx + 1,
+      })),
+    ]
+    const renderedPrompt = buildLeadCompactRosterPrompt([defaultBuiltInAdvisorRole('codex')])
+    expect(renderedPrompt).toContain('Respect user-configured role ownership')
+    expect(renderedPrompt).not.toContain('only when an isolated submodule')
+
+    const renderedBytes = utf8ByteLength(buildLeadCompactRosterPrompt(rolesNearLimit))
+    expect(renderedBytes).toBeGreaterThan(MAX_COMPACT_ROSTER_BYTES)
+    const rosterCheck = defaultSessionSettingsSchema.safeParse({
+      lead: { agentId: 'claude', model: null, effort: null },
+      roles: rolesNearLimit,
+    })
+    expect(rosterCheck.success).toBe(false)
+
+    // 2. S1-F8 / S2-F3: buildBoundedDelegationSummary always caps JSON UTF-8 bytes <= 1536 even with CJK text
+    const boundedSummary = buildBoundedDelegationSummary({
+      id: uuid(250),
+      sessionId: uuid(248),
+      rootUserMessageId: uuid(249),
+      parentRunId: uuid(251),
+      turnSequenceOrdinal: 1,
+      specialistRunId: uuid(252),
+      resumeLeadRunId: uuid(253),
+      targetRoleId: BUILTIN_ADVISOR_ROLE_ID,
+      targetRoleSlug: 'advisor',
+      targetRoleDisplayName: '首席顾问角色名称'.repeat(8),
+      targetRoleRevision: 1,
+      targetAgentId: 'claude',
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      status: 'completed',
+      approvalKind: 'limit_read_only',
+      goal: '深入审查核心并发状态机与权限隔离边界'.repeat(30),
+      doneCriteria: '输出完整根因与验证清单'.repeat(30),
+      declineReason: '用户主动拒绝或达到上限'.repeat(20),
+      createdAt: '2026-12-05T00:00:00.000Z',
+      updatedAt: '2026-12-05T00:00:01.000Z',
+    })
+    expect(utf8ByteLength(JSON.stringify(boundedSummary))).toBeLessThanOrEqual(
+      MAX_DELEGATION_SUMMARY_BYTES,
+    )
+
+    // 3. S1-F6: rebind_plan_reviewer when !planReference keeps stage='plan' and Lead actor
+    const planlessTask = collaborationTaskSchema.parse({
+      id: uuid(260),
+      sessionId: uuid(261),
+      kind: 'plan',
+      protocol: 'native-workflow-v1',
+      revision: 2,
+      owner: 'claude',
+      reviewer: 'codex',
+      automation: 'paused',
+      pauseReason: 'user',
+      inputSequence: 0,
+      handledInputSequence: 0,
+      stage: 'plan',
+      actor: 'claude',
+      status: 'waiting',
+      task: 'Draft architecture plan',
+      taskMessageId: uuid(262),
+      runId: uuid(259),
+      planVersion: 0,
+      discussionRounds: 0,
+      reviewCycles: 0,
+      repairAttempts: 0,
+      reviewerRebindRequired: true,
+    })
+    const rebound = advanceCollaboration(
+      planlessTask,
+      'rebind_plan_reviewer',
+      { maxDiscussionRounds: 6, maxReviewCycles: 3, maxRepairAttempts: 3 },
+      { rebindReviewer: { agentId: 'agy', displayName: 'Chief Advisor' } },
+    )
+    expect(rebound.stage).toBe('plan')
+    expect(rebound.actor).toBe('claude')
+    expect(rebound.reviewer).toBe('agy')
+    expect(rebound.reviewerRebindRequired).toBeUndefined()
+
+    // 4. S3-F5: Non-Lead roleId on same CLI as Lead MUST NOT authorize plan mode or open-mode publish_plan
+    const leadPlanTask = collaborationTaskSchema.parse({
+      ...planlessTask,
+      reviewerRebindRequired: undefined,
+      automation: 'active',
+      status: 'running',
+      stage: 'reply',
+    })
+    const advisorAuth = {
+      runId: uuid(263),
+      taskId: leadPlanTask.id,
+      taskRevision: leadPlanTask.revision,
+      stage: 'reply' as const,
+      actor: 'claude' as const,
+      roleId: BUILTIN_ADVISOR_ROLE_ID,
+      inputSequence: 0,
+    }
+    expect(collaborationPlanMode(leadPlanTask, advisorAuth)).toBe(false)
+    const leadAuth = { ...advisorAuth, roleId: LEAD_ROLE_ID }
+    expect(collaborationPlanMode(leadPlanTask, leadAuth)).toBe(true)
+
+    const openPlanTask = collaborationTaskSchema.parse({
+      ...leadPlanTask,
+      stage: 'collaborate',
+      openMode: true,
+    })
+    expect(
+      collaborationOpenPlanPublishAllowed(openPlanTask, {
+        ...advisorAuth,
+        stage: 'collaborate',
+      }),
+    ).toBe(false)
+    expect(
+      collaborationOpenPlanPublishAllowed(openPlanTask, {
+        ...leadAuth,
+        stage: 'collaborate',
+      }),
+    ).toBe(true)
+
+    // 5. S4-F2: collaborationReceivedMetadataSchema accepts frozen targetRoleId & targetRoleSlug (including 'lead')
+    expect(
+      collaborationReceivedMetadataSchema.safeParse({
+        targetRoleId: LEAD_ROLE_ID,
+        targetRoleSlug: LEAD_ROLE_ID,
+      }).success,
+    ).toBe(true)
+    expect(
+      collaborationReceivedMetadataSchema.safeParse({
+        targetRoleId: BUILTIN_ADVISOR_ROLE_ID,
+        targetRoleSlug: 'advisor',
       }).success,
     ).toBe(true)
   })

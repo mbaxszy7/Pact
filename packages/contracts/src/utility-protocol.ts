@@ -49,8 +49,6 @@ import {
   conversationInputWriteSchema,
   conversationInputStateSchema,
   conversationSendInputSchema,
-  peerProposalAcceptInputSchema,
-  peerProposalDismissInputSchema,
   conversationRetryInputSchema,
   conversationStopInputSchema,
   nativeContextRebuildInputSchema,
@@ -93,8 +91,6 @@ import {
   type ConversationInputWrite,
   type ConversationInputState,
   type ConversationSendInput,
-  type PeerProposalAcceptInput,
-  type PeerProposalDismissInput,
   type ConversationRetryInput,
   type ConversationStopInput,
   type NativeContextRebuildInput,
@@ -157,7 +153,6 @@ import {
   type NativeInputRespond,
   type NativeInteractionDetails,
 } from './native-user-input.js'
-import { preparedInputContinueSchema, type PreparedInputContinue } from './prepared-input.js'
 import {
   providerUsageCancelResultSchema,
   providerUsageReadInputSchema,
@@ -173,23 +168,11 @@ import {
   type ProviderUsageSnapshot,
 } from './provider-usage.js'
 import {
-  relayCredentialWriteSchema,
-  relayCredentialReceiptSchema,
-  relayCredentialReceiptReadSchema,
-  relayCredentialRevealSchema,
-  relayCredentialStoredSchema,
-  type RelayCredentialSave,
-  type RelayCredentialRemove,
-  type RelayCredentialReceiptRead,
-  type RelayCredentialReceipt,
-  type RelayCredentialReveal,
-  type RelayCredentialRevealed,
-} from './relay-credential.js'
-import {
-  relayDecisionAnswerSchema,
-  relayDecisionReceiptReadSchema,
-  relayDecisionReceiptSchema,
-} from './relay-decisions.js'
+  revokeDelegationPolicyInputSchema,
+  roleDelegationRespondInputSchema,
+  type RevokeDelegationPolicyInput,
+  type RoleDelegationRespondInput,
+} from './roles.js'
 import {
   runtimePreparationSchema,
   runtimePreparationGetInputSchema,
@@ -225,7 +208,7 @@ import {
   type RuntimePreparation,
   type RuntimePreparationGetInput,
   type DefaultSessionSettingsState,
-  type ActiveAgentPairInput,
+  type RequestedAgentsInput,
   type DefaultSessionSettingsEditorState,
   type DefaultSessionSettingsSaveInput,
   type ProjectCatalogState,
@@ -250,20 +233,6 @@ import {
   type CreateSessionGroupInput,
   type UpdateSessionGroupInput,
 } from './runtime-and-sessions.js'
-import {
-  schedulingSettingsSchema,
-  schedulingSettingsSaveSchema,
-  schedulingStateSchema,
-  schedulingStateInputSchema,
-  schedulingActivityReadSchema,
-  schedulingActivityPageSchema,
-  type SchedulingSettings,
-  type SchedulingSettingsSave,
-  type SchedulingState,
-  type SchedulingStateInput,
-  type SchedulingActivityRead,
-  type SchedulingActivityPage,
-} from './scheduling-settings.js'
 import {
   workspaceSearchInputSchema,
   workspaceSearchResultSchema,
@@ -405,57 +374,6 @@ import {
 } from './workspace-changes.js'
 
 export const utilityRequestSchema = z.discriminatedUnion('type', [
-  z.strictObject({
-    type: z.literal('conversation.prepared-input.continue.request'),
-    requestId: z.string().uuid(),
-    input: preparedInputContinueSchema,
-  }),
-  z.strictObject({
-    type: z.literal('relay.decision.answer.request'),
-    requestId: z.string().uuid(),
-    input: relayDecisionAnswerSchema,
-  }),
-  z.strictObject({
-    type: z.literal('relay.decision.receipt.request'),
-    requestId: z.string().uuid(),
-    input: relayDecisionReceiptReadSchema,
-  }),
-  z.strictObject({
-    type: z.literal('scheduling.state.get.request'),
-    requestId: z.string().uuid(),
-    input: schedulingStateInputSchema,
-  }),
-
-  z.strictObject({
-    type: z.literal('scheduling.settings.get.request'),
-    requestId: z.string().uuid(),
-  }),
-  z.strictObject({
-    type: z.literal('scheduling.settings.save.request'),
-    requestId: z.string().uuid(),
-    input: schedulingSettingsSaveSchema,
-  }),
-
-  z.strictObject({
-    type: z.literal('relay.credential.write.request'),
-    requestId: z.string().uuid(),
-    input: relayCredentialWriteSchema,
-  }),
-  z.strictObject({
-    type: z.literal('relay.credential.receipt.read.request'),
-    requestId: z.string().uuid(),
-    input: relayCredentialReceiptReadSchema,
-  }),
-  z.strictObject({
-    type: z.literal('relay.credential.read.request'),
-    requestId: z.string().uuid(),
-    input: relayCredentialRevealSchema,
-  }),
-  z.strictObject({
-    type: z.literal('scheduling.activity.read.request'),
-    requestId: z.string().uuid(),
-    input: schedulingActivityReadSchema,
-  }),
   z.strictObject({ type: z.literal('updates.get.request'), requestId: z.string().uuid() }),
   z.strictObject({ type: z.literal('updates.check.request'), requestId: z.string().uuid() }),
   z.strictObject({
@@ -839,14 +757,14 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     input: collaborationActionInputSchema,
   }),
   z.object({
-    type: z.literal('peer-proposal.accept.request'),
+    type: z.literal('delegation.respond.request'),
     requestId: z.string().uuid(),
-    input: peerProposalAcceptInputSchema,
+    input: roleDelegationRespondInputSchema,
   }),
   z.object({
-    type: z.literal('peer-proposal.dismiss.request'),
+    type: z.literal('delegation.policy.revoke.request'),
     requestId: z.string().uuid(),
-    input: peerProposalDismissInputSchema,
+    input: revokeDelegationPolicyInputSchema,
   }),
   z.object({
     type: z.literal('conversation.retry.request'),
@@ -1044,47 +962,6 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
 export type UtilityRequest = z.infer<typeof utilityRequestSchema>
 
 export const utilityResponseSchema = z.discriminatedUnion('type', [
-  z.strictObject({
-    type: z.literal('conversation.prepared-input.continue.response'),
-    requestId: z.string().uuid(),
-    result: rpcResultSchema(conversationPatchSchema),
-  }),
-  z.strictObject({
-    type: z.literal('relay.decision.receipt.response'),
-    requestId: z.string().uuid(),
-    result: rpcResultSchema(relayDecisionReceiptSchema),
-  }),
-  z.strictObject({
-    type: z.literal('scheduling.state.response'),
-    requestId: z.string().uuid(),
-    result: rpcResultSchema(schedulingStateSchema),
-  }),
-  z.strictObject({
-    type: z.literal('scheduling.settings.response'),
-    requestId: z.string().uuid(),
-    result: rpcResultSchema(schedulingSettingsSchema),
-  }),
-
-  z.strictObject({
-    type: z.literal('relay.credential.write.response'),
-    requestId: z.string().uuid(),
-    result: rpcResultSchema(relayCredentialReceiptSchema),
-  }),
-  z.strictObject({
-    type: z.literal('relay.credential.receipt.read.response'),
-    requestId: z.string().uuid(),
-    result: rpcResultSchema(relayCredentialReceiptSchema.nullable()),
-  }),
-  z.strictObject({
-    type: z.literal('relay.credential.read.response'),
-    requestId: z.string().uuid(),
-    result: rpcResultSchema(relayCredentialStoredSchema),
-  }),
-  z.strictObject({
-    type: z.literal('scheduling.activity.response'),
-    requestId: z.string().uuid(),
-    result: rpcResultSchema(schedulingActivityPageSchema),
-  }),
   z.strictObject({
     type: z.literal('updates.state.response'),
     requestId: z.string().uuid(),
@@ -1507,7 +1384,6 @@ export const runtimeStartupFailureAckSchema = z.strictObject({
 })
 
 export const utilityEventSchema = z.discriminatedUnion('type', [
-  z.strictObject({ type: z.literal('scheduling.changed.event') }),
   z.strictObject({ type: z.literal('runtime.ready.event') }),
   z.strictObject({
     type: z.literal('native-presence.quit-recent.event'),
@@ -1540,20 +1416,6 @@ export const utilityEventSchema = z.discriminatedUnion('type', [
 export type UtilityEvent = z.infer<typeof utilityEventSchema>
 
 export interface DesktopBridge {
-  continuePreparedConversationInput(
-    input: PreparedInputContinue,
-  ): Promise<RpcResult<ConversationPatch>>
-  getSchedulingState(input: SchedulingStateInput): Promise<RpcResult<SchedulingState>>
-  getSchedulingSettings(): Promise<RpcResult<SchedulingSettings>>
-  saveSchedulingSettings(input: SchedulingSettingsSave): Promise<RpcResult<SchedulingSettings>>
-  saveRelayApiKey(input: RelayCredentialSave): Promise<RpcResult<RelayCredentialReceipt>>
-  removeRelayApiKey(input: RelayCredentialRemove): Promise<RpcResult<RelayCredentialReceipt>>
-  revealRelayApiKey(input: RelayCredentialReveal): Promise<RpcResult<RelayCredentialRevealed>>
-  readRelayCredentialReceipt(
-    input: RelayCredentialReceiptRead,
-  ): Promise<RpcResult<RelayCredentialReceipt | null>>
-  readSchedulingActivity(input: SchedulingActivityRead): Promise<RpcResult<SchedulingActivityPage>>
-  onSchedulingChanged(listener: () => void): () => void
   getUpdateState(): Promise<RpcResult<UpdateState>>
   checkForUpdates(): Promise<RpcResult<UpdateState>>
   setUpdatePreferences(input: UpdatePreferencesInput): Promise<RpcResult<UpdateState>>
@@ -1604,7 +1466,7 @@ export interface DesktopBridge {
   getRuntimePreparation(input?: RuntimePreparationGetInput): Promise<RpcResult<RuntimePreparation>>
   chooseRuntimeExecutable(agentId: RuntimeAgentId): Promise<RpcResult<RuntimePreparation>>
   getDefaultSessionSettingsEditorState(
-    activePair?: ActiveAgentPairInput,
+    requestedAgents?: RequestedAgentsInput,
   ): Promise<RpcResult<DefaultSessionSettingsEditorState>>
   saveDefaultSessionSettings(
     input: DefaultSessionSettingsSaveInput,
@@ -1643,7 +1505,7 @@ export interface DesktopBridge {
   setSessionGroup(input: SetSessionGroupInput): Promise<RpcResult<SessionGroupMutation>>
   prepareSessionCreation(
     projectId: string,
-    activePair?: ActiveAgentPairInput,
+    requestedAgents?: RequestedAgentsInput,
   ): Promise<RpcResult<DefaultSessionSettingsEditorState>>
   createSession(input: SessionCreateInput): Promise<RpcResult<SessionCatalogChange>>
   renameSession(input: SessionRenameInput): Promise<RpcResult<SessionCatalogChange>>
@@ -1676,7 +1538,7 @@ export interface DesktopBridge {
   ): Promise<RpcResult<SessionCatalogChange>>
   getSessionSettings(
     sessionId: string,
-    activePair?: ActiveAgentPairInput,
+    requestedAgents?: RequestedAgentsInput,
   ): Promise<RpcResult<SessionSettingsEditorState>>
   saveSessionSettings(
     input: SessionSettingsSaveInput,
@@ -1701,12 +1563,8 @@ export interface DesktopBridge {
   actOnCollaboration(
     input: import('./collaboration.js').CollaborationActionInput,
   ): Promise<RpcResult<ConversationPatch>>
-  answerRelayDecision(
-    input: import('./relay-decisions.js').RelayDecisionAnswer,
-  ): Promise<RpcResult<import('./relay-decisions.js').RelayDecisionReceipt>>
-  getRelayDecisionReceipt(
-    input: import('./relay-decisions.js').RelayDecisionReceiptRead,
-  ): Promise<RpcResult<import('./relay-decisions.js').RelayDecisionReceipt>>
+  respondRoleDelegation(input: RoleDelegationRespondInput): Promise<RpcResult<ConversationPatch>>
+  revokeDelegationPolicy(input: RevokeDelegationPolicyInput): Promise<RpcResult<ConversationPatch>>
   getConversation(input: ConversationGetInput): Promise<RpcResult<ConversationPage>>
   setConversationInterest(
     sessionId: string | readonly string[] | null,
@@ -1750,8 +1608,6 @@ export interface DesktopBridge {
     input: ConversationQueueEnabledInput,
   ): Promise<RpcResult<ConversationPatch>>
   sendConversationMessage(input: ConversationSendInput): Promise<RpcResult<ConversationPatch>>
-  acceptPeerProposal(input: PeerProposalAcceptInput): Promise<RpcResult<ConversationPatch>>
-  dismissPeerProposal(input: PeerProposalDismissInput): Promise<RpcResult<ConversationPatch>>
   saveCommentDraft(input: CommentDraftSaveInput): Promise<RpcResult<ConversationPatch>>
   removeCommentDraft(input: CommentDraftRemoveInput): Promise<RpcResult<ConversationPatch>>
   resolveCommentSource(

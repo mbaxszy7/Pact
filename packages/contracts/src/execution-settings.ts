@@ -93,11 +93,3 @@ export const frozenExecutionInputSchema = z
   })
   .refine((value) => value.document.sha256 === value.inputSha256)
 export type FrozenExecutionInput = z.infer<typeof frozenExecutionInputSchema>
-
-export const reexecutionDispatchGuardSchema = z.strictObject({
-  version: z.literal(1),
-  settingsRevision: z.number().int().nonnegative(),
-  queueRevision: z.number().int().nonnegative(),
-  receivedInputId: z.string().uuid().nullable(),
-  taskFingerprint: digest.nullable(),
-})

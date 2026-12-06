@@ -1,6 +1,7 @@
 import { z } from 'zod'
 
 import { PACT_SKILLS, pactSkillSchema, type PactSkill } from './collaboration.js'
+import { isReservedRoleSlug, ROLE_SLUG_PATTERN } from './roles.js'
 
 export const PACT_COMPOSER_SKILLS = [...PACT_SKILLS, 'btw'] as const
 export type PactComposerSkill = (typeof PACT_COMPOSER_SKILLS)[number]
@@ -190,12 +191,19 @@ export interface ComposerCommandPrefix {
   pact?: PactSkill
   btw?: { start: number; end: number }
   route?: AgentRoute
+  roleSlug?: string
   skills: Array<{ name: string; start: number; end: number }>
   argumentsStart: number
   error?: string
 }
 
 /** Only the leading command area is syntax. History and quoted context never enter this parser. */
+export const RETIRED_ALL_MENTION_ERROR =
+  '@all has been retired. Send directly to the Lead Agent or mention a configured @role.'
+
+export const RETIRED_AGENT_MENTION_ERROR =
+  '@claude, @codex, and @agy have been retired. Mention a configured @role (for example @advisor) or send directly to the Lead Agent.'
+
 export function parseComposerCommandPrefix(
   content: string,
   selections: readonly Pick<SkillSelection, 'name' | 'start' | 'end'>[] = [],
@@ -238,27 +246,36 @@ export function parseComposerCommandPrefix(
     }
     const unsupportedGemini = /^@gemini(?=\s|$)/iu.exec(content.slice(offset))
     if (unsupportedGemini) {
-      result.error = 'Use @agy to route to Antigravity; @gemini is not supported.'
+      result.error = RETIRED_AGENT_MENTION_ERROR
       break
     }
-    const token = /^(?:@(claude|codex|agy|all)|\/([\p{L}\p{N}_.:-]+))(?=\s|$)/iu.exec(
+    const token = /^(?:@([a-z0-9][a-z0-9-]{0,31})|\/([\p{L}\p{N}_.:-]+))(?=\s|$)/iu.exec(
       content.slice(offset),
     )
     if (!token) break
     const pact = pactSkillSchema.safeParse(token[2])
     if (token[1]) {
-      if (result.route) {
-        result.error = 'Choose one target Agent for this message.'
+      const target = token[1].toLowerCase()
+      if (target === 'all') {
+        result.error = RETIRED_ALL_MENTION_ERROR
         break
       }
-      const target = token[1].toLowerCase()
-      result.route =
-        target === 'all'
-          ? { type: 'all' }
-          : {
-              type: 'agent',
-              agentId: target === 'claude' ? 'claude' : target === 'codex' ? 'codex' : 'agy',
-            }
+      if (target === 'claude' || target === 'codex' || target === 'agy') {
+        result.error = RETIRED_AGENT_MENTION_ERROR
+        break
+      }
+      if (isReservedRoleSlug(target) || !ROLE_SLUG_PATTERN.test(target)) {
+        break
+      }
+      if (result.roleSlug || result.route) {
+        result.error = 'Choose one target role for this message.'
+        break
+      }
+      result.roleSlug = target
+    } else if (token[2]?.toLowerCase() === 'build') {
+      result.error =
+        '/build has been retired. Send your request directly to the Lead Agent, or use /plan or /review.'
+      break
     } else if (token[2] === 'btw') {
       if (result.pact || result.btw) {
         result.error = 'Choose one Pact Skill for this task.'
@@ -266,6 +283,24 @@ export function parseComposerCommandPrefix(
       }
       result.btw = { start: offset, end: offset + token[0].length }
       offset += token[0].length
+      const afterBtw = content.slice(offset)
+      if (/^\s*@all(?=\s|$)/iu.test(afterBtw)) {
+        result.error = RETIRED_ALL_MENTION_ERROR
+      } else if (/^\s*@(?:claude|codex|agy|gemini)(?=\s|$)/iu.test(afterBtw)) {
+        result.error = RETIRED_AGENT_MENTION_ERROR
+      } else {
+        const btwRole = /^\s*@([a-z0-9][a-z0-9-]{0,31})(?=\s|$)/iu.exec(afterBtw)
+        if (btwRole?.[1]) {
+          const slug = btwRole[1].toLowerCase()
+          if (!isReservedRoleSlug(slug) && ROLE_SLUG_PATTERN.test(slug)) {
+            if (result.roleSlug) {
+              result.error = 'Choose one target role for this message.'
+            } else {
+              result.roleSlug = slug
+            }
+          }
+        }
+      }
       break
     } else if (pact.success) {
       if (result.pact) {
@@ -321,13 +356,14 @@ export function validateSideChatMainSyncContent(
   if (prefix.pact) {
     return {
       ok: false,
-      message: 'Pact commands (/plan, /build, /review) can only be used directly in the main chat.',
+      message: 'Pact commands (/plan, /review) can only be used directly in the main chat.',
     }
   }
-  if (prefix.route) {
+  if (prefix.route || prefix.roleSlug) {
     return {
       ok: false,
-      message: 'Remove @claude, @codex, @agy, or @all after @Main before sending to the main chat.',
+      message:
+        'Remove @role or retired agent mentions after @Main before sending to the main chat.',
     }
   }
   return { ok: true }

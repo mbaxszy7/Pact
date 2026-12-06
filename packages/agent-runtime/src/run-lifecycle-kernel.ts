@@ -122,7 +122,6 @@ export type RunEffectKind =
   | 'user_input_request'
   | 'in_turn_steer'
   | 'open_plan_publish'
-  | 'peer_assistance_request'
   | 'mcp_tool_call'
   | 'session_title_sync'
   | 'stream_delta'
@@ -140,7 +139,6 @@ export const RUN_EFFECT_DISPOSITION = {
   user_input_request: 'PROCESS_BOUND',
   in_turn_steer: 'PROCESS_BOUND',
   open_plan_publish: 'PROCESS_BOUND',
-  peer_assistance_request: 'PROCESS_BOUND',
   mcp_tool_call: 'PROCESS_BOUND',
   session_title_sync: 'PROCESS_BOUND',
   stream_delta: 'PROCESS_BOUND',
