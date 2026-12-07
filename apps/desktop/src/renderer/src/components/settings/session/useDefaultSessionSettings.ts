@@ -17,7 +17,10 @@ interface DefaultSessionSettingsFlow {
   loadError: string | undefined
   saveError: string | undefined
   retry(): void
-  save(settings: DefaultSessionSettings): Promise<boolean>
+  save(
+    settings: DefaultSessionSettings,
+    options?: { confirmedFullAccess?: boolean | undefined },
+  ): Promise<boolean>
 }
 
 export function useDefaultSessionSettings(enabled: boolean): DefaultSessionSettingsFlow {
@@ -32,12 +35,18 @@ export function useDefaultSessionSettings(enabled: boolean): DefaultSessionSetti
     staleTime: 0,
   })
 
-  const save = async (settings: DefaultSessionSettings): Promise<boolean> => {
+  const save = async (
+    settings: DefaultSessionSettings,
+    options?: { confirmedFullAccess?: boolean | undefined },
+  ): Promise<boolean> => {
     if (saving) return false
     setSaving(true)
     setSaveError(undefined)
     try {
-      const result = await window.pact.saveDefaultSessionSettings({ settings })
+      const result = await window.pact.saveDefaultSessionSettings({
+        settings,
+        ...(options?.confirmedFullAccess ? { confirmedFullAccess: true } : {}),
+      })
       if (!result.ok) {
         setSaveError(result.error.message)
         return false

@@ -2,12 +2,15 @@ import { useState } from 'react'
 
 import {
   defaultBuiltInAdvisorRole,
+  hasActiveWritableRole,
   resolveConfiguredAgents,
+  sessionPermissionModeSchema,
   type DefaultSessionSettings,
   type DefaultSessionSettingsEditorState,
   type RequestedAgentsInput,
   type RuntimeAgentId,
   type RuntimePreparation,
+  type SessionPermissionMode,
 } from '@pact/contracts'
 
 import { useI18n } from '../../../i18n/LocaleProvider'
@@ -21,6 +24,7 @@ import {
   useActivePairCatalogs,
   type EditingRoleTarget,
 } from './SessionSettingsFields'
+import { SettingsSelect } from './SettingsSelect'
 
 interface DefaultSessionSettingsViewProps {
   editorState?: DefaultSessionSettingsEditorState | undefined
@@ -31,7 +35,10 @@ interface DefaultSessionSettingsViewProps {
   loadError?: string | undefined
   firstUse: boolean
   onRetry: () => void
-  onSave: (settings: DefaultSessionSettings) => void
+  onSave: (
+    settings: DefaultSessionSettings,
+    options?: { confirmedFullAccess?: boolean | undefined },
+  ) => void
 }
 
 function resolveInitialDefaults(
@@ -94,7 +101,16 @@ export function DefaultSessionSettingsView({
   )
   const [editingRole, setEditingRole] = useState<EditingRoleTarget>(null)
   const [probeAgent, setProbeAgent] = useState<RuntimeAgentId | undefined>()
+  const savedPermissionMode = editorState?.current?.settings.permissionMode
+  const [fullAccessConfirmed, setFullAccessConfirmed] = useState<boolean | undefined>(undefined)
+  const isFullAccessConfirmed = fullAccessConfirmed ?? savedPermissionMode === 'full'
   const settings = draft ?? resolveInitialDefaults(editorState, runtimePreparation)
+  const hasWritableRole =
+    (settings.lead.capability ?? 'write') === 'write' || hasActiveWritableRole(settings.roles)
+  const effectivePermissionMode: SessionPermissionMode =
+    settings.permissionMode ?? (settings.lead.agentId === 'codex' ? 'native' : 'ask')
+  const showFullAccessConfirm = hasWritableRole && settings.permissionMode === 'full'
+  const needsFullAccessConfirmation = showFullAccessConfirm && !isFullAccessConfirmed
   const agentAvailability = deriveAgentAvailability(runtimePreparation, t)
   const configuredAgents = resolveConfiguredAgents(settings)
   const requestedAgents =
@@ -191,6 +207,60 @@ export function DefaultSessionSettingsView({
             onRefresh={refreshCatalogs}
           />
 
+          <section
+            data-pact-default-permission-card
+            aria-labelledby="default-session-permission-title"
+            className={`mb-section rounded-card border border-border bg-surface-raised p-panel transition-opacity ${hasWritableRole ? '' : 'opacity-50'}`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-group">
+              <div className="min-w-0">
+                <label
+                  id="default-session-permission-title"
+                  htmlFor="default-session-permission-select"
+                  className="block text-body font-medium tracking-[-0.01em] text-primary"
+                >
+                  {t('session_settings.default_permission')}
+                </label>
+                <p className="mt-0.5 text-caption text-secondary">
+                  {hasWritableRole
+                    ? t('session_settings.default_permission_scope')
+                    : t('session_settings.default_permission_all_readonly')}
+                </p>
+              </div>
+              <div className="-mt-1.5 w-48 shrink-0">
+                <SettingsSelect
+                  id="default-session-permission-select"
+                  aria-label={t('session_settings.default_permission_aria')}
+                  value={effectivePermissionMode}
+                  disabled={saving || !hasWritableRole}
+                  onChange={(event) => {
+                    const parsed = sessionPermissionModeSchema.safeParse(event.target.value)
+                    if (!parsed.success) return
+                    setFullAccessConfirmed(false)
+                    setDraft({ ...settings, permissionMode: parsed.data })
+                  }}
+                >
+                  <option value="native">{t('session_settings.default_permission_native')}</option>
+                  <option value="ask">{t('session_settings.default_permission_ask')}</option>
+                  <option value="auto">{t('session_settings.default_permission_auto')}</option>
+                  <option value="full">{t('session_settings.default_permission_full')}</option>
+                </SettingsSelect>
+              </div>
+            </div>
+            {showFullAccessConfirm ? (
+              <label className="mt-3 flex cursor-pointer items-center gap-2 rounded-control border border-status-warning/35 bg-status-warning-muted px-3 py-2 text-caption text-status-warning-foreground">
+                <input
+                  type="checkbox"
+                  checked={isFullAccessConfirmed}
+                  disabled={saving}
+                  onChange={(event) => setFullAccessConfirmed(event.target.checked)}
+                  className="size-3.5 shrink-0 accent-current"
+                />
+                <span>{t('session_settings.confirm_full_default')}</span>
+              </label>
+            ) : null}
+          </section>
+
           <footer className="flex flex-wrap items-center justify-between gap-group border-t border-border py-section">
             <div className="text-caption text-tertiary">
               {saveError ? (
@@ -210,11 +280,26 @@ export function DefaultSessionSettingsView({
                 pairCatalogLoading ||
                 editingRole !== null ||
                 !hasChanges ||
-                !leadReady
+                !leadReady ||
+                needsFullAccessConfirmation
               }
               data-busy={saving}
               aria-busy={saving}
-              onClick={() => onSave(settings)}
+              onClick={() => {
+                const payload: DefaultSessionSettings =
+                  !hasWritableRole &&
+                  settings.permissionMode === 'full' &&
+                  savedPermissionMode !== 'full'
+                    ? savedPermissionMode
+                      ? { ...settings, permissionMode: savedPermissionMode }
+                      : { lead: settings.lead, roles: settings.roles }
+                    : settings
+                if (payload.permissionMode === 'full') {
+                  onSave(payload, { confirmedFullAccess: true })
+                } else {
+                  onSave(payload)
+                }
+              }}
             >
               {saving ? <span className="primary-action-spinner" aria-hidden="true" /> : null}
               {saving

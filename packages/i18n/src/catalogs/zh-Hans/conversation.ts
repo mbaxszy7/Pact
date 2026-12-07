@@ -962,4 +962,44 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.mention.status_deleted': '已删除',
   'conversation.composer.mention_menu_aria': '角色与文件',
   'conversation.composer.mention_button_aria': '提及角色或文件 (@)',
+  'conversation.permission.writable_roles': '可写角色',
+
+  // Context & multi-role usage observability (4A)
+  'conversation.usage.trigger_aria': '上下文与用量：{summary}',
+  'conversation.usage.popover_aria': '会话上下文与用量',
+  'conversation.usage.context_title': '{role} 上下文',
+  'conversation.usage.used_only': '已用 {used}',
+  'conversation.usage.compacted': '已完成上下文压缩',
+  'conversation.usage.near_limit': '接近上限',
+  'conversation.usage.fork_session': '分叉会话',
+  'conversation.usage.roles_heading': '各角色用量',
+  'conversation.usage.cache_hit': '{percent}% 缓存',
+  'conversation.usage.runs_count': {
+    other: '{count} 轮',
+  },
+  'conversation.usage.compaction_tick_title': '约 80% 压缩参考线',
+
+  // Loop circuit breaker (4B)
+  'conversation.breaker.aria': '循环保护',
+  'conversation.breaker.paused_badge': '已暂停',
+  'conversation.breaker.repeat_tool': '重复执行 {tool}（{count} 次）',
+  'conversation.breaker.repeat_error': '连续出错（{count} 次）',
+  'conversation.breaker.repeat_delegation': '重复委派 {role} 失败（{count} 次）',
+  'conversation.breaker.repeat_generic': '重复操作（{count} 次）',
+  'conversation.breaker.action.steer': '引导',
+  'conversation.breaker.action.ignore': '忽略',
+  'conversation.breaker.action.continue': '继续',
+  'conversation.breaker.action.stop': '停止',
+  'conversation.breaker.action.dismiss': '关闭',
+  'conversation.breaker.auto_pause': '自动暂停',
+  'conversation.breaker.auto_pause_title': '循环重复时自动暂停',
+  'conversation.breaker.action_failed': '无法更新循环保护状态，请重试。',
+
+  // Composer single-line role roster bar (4E)
+  'conversation.composer.roster_aria': '会话角色',
+  'conversation.composer.roster_more_aria': '查看全部 {count} 个角色',
+  'conversation.composer.roster_all_roles': '全部角色 ({count})',
+  'conversation.composer.roster_default_model': '默认',
+  'conversation.composer.roster_edit_aria': '会话设置',
+  'conversation.composer.roster_popover_aria': '全部已配置角色',
 }

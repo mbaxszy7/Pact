@@ -34,7 +34,10 @@ export interface RuntimePreparationFlow {
   chooseRuntimeExecutable: (agentId: RuntimeAgentId) => Promise<void>
   refetchRuntimePreparation: () => Promise<unknown>
   defaultSessionSettings: ReturnType<typeof useDefaultSessionSettings>
-  saveDefaultSessionSettings: (nextSettings: DefaultSessionSettings) => Promise<void>
+  saveDefaultSessionSettings: (
+    nextSettings: DefaultSessionSettings,
+    options?: { confirmedFullAccess?: boolean | undefined },
+  ) => Promise<void>
 }
 
 export function useRuntimePreparationFlow({
@@ -107,8 +110,9 @@ export function useRuntimePreparationFlow({
 
   const saveDefaultSessionSettings = async (
     nextSettings: DefaultSessionSettings,
+    options?: { confirmedFullAccess?: boolean | undefined },
   ): Promise<void> => {
-    if (!(await defaultSessionSettings.save(nextSettings))) return
+    if (!(await defaultSessionSettings.save(nextSettings, options))) return
     if (preparation?.firstUse) {
       await runtimePreparationQuery.refetch()
       setShowFirstUseDefaults(false)

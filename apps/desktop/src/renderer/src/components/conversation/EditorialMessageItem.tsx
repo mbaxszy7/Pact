@@ -62,6 +62,7 @@ import { ConversationImages } from './ConversationImages'
 import { LargeMessagePreview } from './LargeBodyPreview'
 import { MessageMarkdown, type ProjectFileTarget } from './MessageMarkdown'
 import { SentComments } from './SentComments'
+import { formatCompactDuration, formatCompactTokens } from './SessionUsageControl'
 
 export interface ConversationTranscriptRow {
   key: string
@@ -249,7 +250,16 @@ function formatExpertRowMeta(
     parts.push(t('conversation.expert.read_only'))
   }
   if (input.run) {
-    const elapsed = formatElapsedDuration(input.run.createdAt, input.run.updatedAt, t)
+    const usage = input.run.usage
+    if (usage) {
+      const workTokens =
+        (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0) + (usage.cacheWriteTokens ?? 0)
+      if (workTokens > 0) parts.push(formatCompactTokens(workTokens))
+    }
+    const elapsed =
+      usage?.durationMs !== undefined && usage.durationMs > 0
+        ? formatCompactDuration(usage.durationMs)
+        : formatElapsedDuration(input.run.createdAt, input.run.updatedAt, t)
     if (elapsed) parts.push(elapsed)
   }
   return parts.join(' · ')

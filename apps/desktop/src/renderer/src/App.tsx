@@ -686,7 +686,9 @@ function App(): React.JSX.Element {
           saveError={runtime.defaultSessionSettings.saveError}
           loadError={runtime.defaultSessionSettings.loadError}
           onRetry={() => runtime.defaultSessionSettings.retry()}
-          onSave={(nextSettings) => void runtime.saveDefaultSessionSettings(nextSettings)}
+          onSave={(nextSettings, options) =>
+            void runtime.saveDefaultSessionSettings(nextSettings, options)
+          }
         />
         {toastNotice}
         {quitConfirmation}
@@ -1167,7 +1169,9 @@ function App(): React.JSX.Element {
                 loadError={runtime.defaultSessionSettings.loadError}
                 firstUse={false}
                 onRetry={() => runtime.defaultSessionSettings.retry()}
-                onSave={(nextSettings) => void runtime.saveDefaultSessionSettings(nextSettings)}
+                onSave={(nextSettings, options) =>
+                  void runtime.saveDefaultSessionSettings(nextSettings, options)
+                }
               />
             ) : undefined
           }

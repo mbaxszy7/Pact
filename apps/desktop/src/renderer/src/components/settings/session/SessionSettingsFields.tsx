@@ -520,6 +520,7 @@ export function sessionSettingsEqual(
     left.lead.model === right.lead.model &&
     left.lead.effort === right.lead.effort &&
     (left.lead.capability ?? 'write') === (right.lead.capability ?? 'write') &&
+    (left.permissionMode ?? null) === (right.permissionMode ?? null) &&
     rolesEqual(left.roles, right.roles)
   )
 }

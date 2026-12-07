@@ -107,6 +107,15 @@ export const enSettingsShellCatalog = {
   'session_settings.read_only': 'Read-only',
   'session_settings.lead_readonly_hint':
     'Lead won’t edit files directly. Add a role with file edit access to let Lead delegate code changes.',
+  'session_settings.default_permission': 'Default permission',
+  'session_settings.default_permission_scope': 'Applies to writable roles',
+  'session_settings.default_permission_all_readonly': 'All roles are read-only',
+  'session_settings.default_permission_aria': 'Default permission for new sessions',
+  'session_settings.default_permission_native': 'CLI default',
+  'session_settings.default_permission_ask': 'Ask',
+  'session_settings.default_permission_auto': 'Auto',
+  'session_settings.default_permission_full': 'Full access',
+  'session_settings.confirm_full_default': 'Confirm Full access for new sessions',
   'session_settings.custom_roles': 'Custom roles',
   'session_settings.custom_roles_desc_prefix':
     'Specialists Lead can delegate to or you can mention with ',

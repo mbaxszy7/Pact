@@ -30,12 +30,15 @@ import {
   type AnchoredComment,
   type CollaborationSession,
   type CommentAnchor,
+  type LoopBreakerActionInput,
+  type LoopBreakerState,
   type NativeInputRespond,
   type NativePermissionDecision,
   type RuntimeAgentId,
   type SessionCreateWorktreeInput,
   type SessionPermissionSaveInput,
   type SessionSpeedSaveInput,
+  type SessionUsageSnapshot,
   type SideChatSyncMainReceipt,
   type WorkspaceFileSearchHit,
 } from '@pact/contracts'
@@ -57,6 +60,7 @@ import { InputReplacement } from '../ui/InputReplacement'
 import { CollaborationQuestionCard } from './CollaborationQuestionCard'
 import { extractComposerFileMentions, type ComposerDocument } from './composer-document'
 import { ComposerEditor } from './ComposerEditor'
+import { ComposerRoleStrip } from './ComposerRoleStrip'
 import {
   agentName,
   commentSourceLabel,
@@ -67,6 +71,7 @@ import {
   type MentionQuery,
 } from './conversation-view-helpers'
 import { ConversationImages } from './ConversationImages'
+import { LoopBreakerBar } from './LoopBreakerBar'
 import { NativeInputCard } from './NativeInputCard'
 import { PermissionMenu } from './PermissionMenu'
 import { ProjectContextMenu } from './ProjectContextMenu'
@@ -76,6 +81,7 @@ import {
   formatReviewRepairSendLabel,
   type ReviewRepairSelection,
 } from './ReviewFindingsCard'
+import { SessionUsageControl } from './SessionUsageControl'
 import { SessionWarningCard } from './SessionWarningCard'
 import { SpeedMenu } from './SpeedMenu'
 import { hasDecisionAnswers } from './useConversation'
@@ -461,6 +467,12 @@ export interface ComposerIslandProps {
   reviewRepairSelection?: ReviewRepairSelection | undefined
   onClearReviewRepairSelection?: (() => void) | undefined
   fixSubmitting?: boolean | undefined
+  sessionUsage?: SessionUsageSnapshot | undefined
+  usageTargetRoleId?: string | undefined
+  onRefreshSessionUsage?: (() => void) | undefined
+  onForkFromUsage?: (() => void) | undefined
+  loopBreaker?: LoopBreakerState | undefined
+  onRespondLoopBreaker?: ((input: LoopBreakerActionInput) => Promise<boolean>) | undefined
 }
 
 const EMPTY_FILE_MENTION_HITS: readonly WorkspaceFileSearchHit[] = []
@@ -598,6 +610,12 @@ export function ComposerIsland({
   reviewRepairSelection,
   onClearReviewRepairSelection,
   fixSubmitting = false,
+  sessionUsage,
+  usageTargetRoleId = LEAD_ROLE_ID,
+  onRefreshSessionUsage,
+  onForkFromUsage,
+  loopBreaker,
+  onRespondLoopBreaker,
 }: ComposerIslandProps): React.JSX.Element {
   const { t } = useI18n()
   const [imageDropActive, setImageDropActive] = useState(false)
@@ -1100,6 +1118,19 @@ export function ComposerIsland({
                 </div>
               ) : null}
 
+              {!planPanelExpanded && loopBreaker && onRespondLoopBreaker ? (
+                <LoopBreakerBar
+                  sessionId={session.id}
+                  state={loopBreaker}
+                  responseInProgress={responseInProgress}
+                  stopping={stopping}
+                  disabled={recoveryLocked || inputTakeover || !agentActionsEnabled}
+                  onSteer={() => composerRef.current?.focus()}
+                  onStop={onRequestStop}
+                  onRespond={onRespondLoopBreaker}
+                />
+              ) : null}
+
               <div
                 ref={composerBoxRef}
                 style={{ anchorName: composerMenuAnchor }}
@@ -1147,6 +1178,15 @@ export function ComposerIsland({
                 }}
                 aria-disabled={recoveryLocked}
               >
+                {!isSideChat ? (
+                  <ComposerRoleStrip
+                    sessionId={session.id}
+                    settings={session.settings}
+                    disabled={sessionSettingsSaving || recoveryLocked}
+                    visible={visible && !nativePresentationSuspended && !inputTakeover}
+                    onOpenSessionSettings={onOpenSessionSettings}
+                  />
+                ) : null}
                 <div className="pact-composer-editing flex min-h-16 w-full flex-col gap-1.5">
                   {!planPanelExpanded && reviewRepairSelection ? (
                     <div
@@ -1871,6 +1911,15 @@ export function ComposerIsland({
                   ) : null}
 
                   <div className="ml-auto flex shrink-0 items-center gap-1.5">
+                    <SessionUsageControl
+                      sessionId={session.id}
+                      usage={sessionUsage}
+                      targetRoleId={usageTargetRoleId}
+                      isSideChat={isSideChat}
+                      visible={visible && !nativePresentationSuspended && !inputTakeover}
+                      onRefresh={onRefreshSessionUsage}
+                      onForkLatest={onForkFromUsage}
+                    />
                     {showStop ? (
                       <button
                         type="button"
