@@ -944,6 +944,7 @@ export async function createRuntimeFixture(
       environment.env.NODE_ENV = 'test'
       environment.env.PACT_TEST_DB_FILE = databaseFile
       environment.env.PACT_E2E_ROOT = directory
+      environment.env.PACT_TEST_SYSTEM_LOCALE = 'en'
       if (options.measureIpcTraffic) {
         if (realProtected)
           throw new Error('IPC performance fixtures cannot authorize real provider generation')
@@ -1149,7 +1150,7 @@ export async function createRuntimeFixture(
                 'PACT_TEST_APPEARANCE_WRITE_FAILURE',
                 'PACT_TEST_DIRECTORY_READ_DELAY',
                 'PACT_TEST_DIRECTORY_FAIL_ONCE',
-                ...(realProtected ? [] : ['PACT_TEST_RECOVERY_RUN_ID']),
+                ...(realProtected ? [] : ['PACT_TEST_RECOVERY_RUN_ID', 'PACT_TEST_SYSTEM_LOCALE']),
               ])
               for (const key of Object.keys(extraEnvironment)) {
                 if (permitted.has(key)) continue

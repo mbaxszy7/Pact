@@ -1,52 +1,43 @@
 export const enNativeCatalog = {
   // Application Menu
   'native.menu.check_for_updates': 'Check for Updates…',
-  'native.menu.edit': 'Edit',
   'native.menu.undo': 'Undo',
   'native.menu.redo': 'Redo',
-  'native.menu.cut': 'Cut',
-  'native.menu.copy': 'Copy',
-  'native.menu.paste': 'Paste',
-  'native.menu.select_all': 'Select All',
-  'native.menu.view': 'View',
-  'native.menu.window': 'Window',
   'native.menu.diagnostics': 'Diagnostics',
   'native.menu.debug_logging_30m': 'Debug logging (30 minutes)',
-  'native.menu.open_logs_folder': 'Open logs folder',
+  'native.menu.open_logs_folder': 'Open log folder',
 
   // Tray / Dock / JumpList / Overlay
   'native.presence.group.attention': 'Needs attention',
   'native.presence.group.running': 'Running',
-  'native.presence.group.recent': 'Recent',
-  'native.presence.open_app': 'Open {appName}',
-  'native.presence.quit_app': 'Quit {appName}',
-  'native.presence.more_attention': {
-    one: '{count} more session needs attention…',
-    other: '{count} more sessions need attention…',
+  'native.presence.group.recent': 'Recent sessions',
+  'native.presence.exiting': 'Pact is exiting…',
+  'native.presence.unavailable': 'Session status is unavailable',
+  'native.presence.loading': 'Loading sessions…',
+  'native.presence.empty': 'No recently opened sessions',
+  'native.presence.view_all': 'View all in Pact…',
+  'native.presence.show_app': 'Show {appName}',
+  'native.presence.exit': 'Exit',
+  'native.presence.state.starting': 'Starting · ',
+  'native.presence.state.approval': 'Approval needed · ',
+  'native.presence.state.input': 'Input needed · ',
+  'native.presence.state.recovery': 'Recovery · ',
+  'native.presence.tooltip.exiting': '{appName}\nExiting…',
+  'native.presence.tooltip.summary': {
+    one: '{appName}\n{running} running · {attention} needs attention',
+    other: '{appName}\n{running} running · {attention} need attention',
   },
-  'native.presence.tooltip.attention': {
-    one: '{appName} — {count} session needs attention',
-    other: '{appName} — {count} sessions need attention',
+  'native.presence.overlay.unread': {
+    one: '{count} unread Session notification',
+    other: '{count} unread Session notifications',
   },
-  'native.presence.tooltip.running': {
-    one: '{appName} — {count} session running',
-    other: '{appName} — {count} sessions running',
-  },
-  'native.presence.overlay.attention': {
-    one: '{count} session needs attention',
-    other: '{count} sessions need attention',
-  },
+  'native.presence.overlay.unread_overflow': '99+ unread Session notifications',
+  'native.presence.jumplist.open': 'Open {title}',
 
   // Privacy-strict background OS notifications (never include session/project titles)
-  'native.notification.needs_input.title': '{appName}',
-  'native.notification.needs_input.body': 'An agent needs your input.',
-  'native.notification.needs_input.body_agent': '{agent} needs your input.',
-  'native.notification.failure.title': '{appName}',
-  'native.notification.failure.body': 'An agent task needs attention.',
-  'native.notification.failure.body_agent': '{agent} needs attention.',
-  'native.notification.completed.title': '{appName}',
-  'native.notification.completed.body': 'An agent finished its reply.',
-  'native.notification.completed.body_agent': '{agent} finished its reply.',
+  'native.notification.needs_input.body': '{agent} needs your input',
+  'native.notification.failure.body': '{agent} could not finish',
+  'native.notification.completed.body': '{agent} finished a reply',
 
   // Native dialogs & file pickers
   'native.dialog.startup_failed.title': '{productName} couldn’t start',
@@ -72,14 +63,35 @@ export const enNativeCatalog = {
     'Your data is safe. Pact will quit without changing or clearing it.',
   'native.dialog.startup_failed.open_data_folder': 'Open data folder',
   'native.dialog.startup_failed.quit': 'Quit',
+  'native.dialog.startup_retry.message': 'Pact couldn’t load your window settings.',
+  'native.dialog.startup_retry.detail_running':
+    'Your saved settings are intact. Click Retry to wait for the background service and try again.',
+  'native.dialog.startup_retry.detail_stopped':
+    'The background service has stopped. Your saved settings are intact—exit Pact and open it again.',
+  'native.dialog.retry': 'Retry',
+  'native.dialog.exit_pact': 'Exit Pact',
+  'native.dialog.cancel': 'Cancel',
+  'native.dialog.ok': 'OK',
+  'native.dialog.close': 'Close',
+  'native.dialog.closing.title': 'Pact is still closing',
+  'native.dialog.closing.message': 'Pact is waiting for background tasks to exit.',
+  'native.dialog.closing.detail':
+    'Cleanup is still finishing. Pact will close automatically when done.',
+  'native.dialog.fallback_quit.title': 'Exit Pact?',
+  'native.dialog.fallback_quit.message': 'Exiting Pact may interrupt active tasks.',
+  'native.dialog.fallback_quit.active_items': 'Active items: {count}',
+  'native.dialog.fallback_quit.default_detail':
+    'The Pact interface is unavailable. Saved conversations and files remain on your device.',
   'native.dialog.terminal_cleanup.message':
     'Background terminal cleanup could not be recorded cleanly.',
   'native.dialog.terminal_cleanup.detail':
     'Some terminal processes may still need manual inspection after Pact exits.',
-  'native.dialog.close': 'Close',
-  'native.dialog.choose_project_folder': 'Choose project folder',
-  'native.dialog.choose_cli_executable': 'Choose {agent} CLI executable',
-  'native.dialog.choose_images': 'Attach images',
+  'native.dialog.add_project.title': 'Add a project',
+  'native.dialog.add_project.button': 'Add project',
+  'native.dialog.choose_cli_executable': 'Choose {agent} executable',
+  'native.dialog.choose_cli.filter': 'Executable',
+  'native.dialog.choose_images': 'Add images',
+  'native.dialog.choose_images.filter': 'Images',
 
   // Placeholder defaults used in native menus when paired placeholder marker is set
   'native.placeholder.session': 'New session',

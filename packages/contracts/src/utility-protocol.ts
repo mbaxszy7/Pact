@@ -119,7 +119,6 @@ import {
 import {
   localeSettingsSchema,
   localeUpdateInputSchema,
-  type LocaleGetInput,
   type LocaleSnapshot,
   type LocaleUpdateInput,
 } from './locale.js'
@@ -1668,7 +1667,7 @@ export interface DesktopBridge {
   updateAppearanceSettings(input: AppearanceSettingsUpdate): Promise<RpcResult<AppearanceSnapshot>>
   resetAppearanceSettings(input: AppearanceSettingsReset): Promise<RpcResult<AppearanceSnapshot>>
   onAppearanceSettingsChanged(listener: (snapshot: AppearanceSnapshot) => void): () => void
-  getLocaleSettings(input?: LocaleGetInput): Promise<RpcResult<LocaleSnapshot>>
+  getLocaleSettings(): Promise<RpcResult<LocaleSnapshot>>
   updateLocaleSettings(input: LocaleUpdateInput): Promise<RpcResult<LocaleSnapshot>>
   onLocaleChanged(listener: (snapshot: LocaleSnapshot) => void): () => void
   listTerminals(input: TerminalListInput): Promise<RpcResult<TerminalListResult>>

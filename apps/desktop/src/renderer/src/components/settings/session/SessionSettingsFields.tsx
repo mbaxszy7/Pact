@@ -1,6 +1,8 @@
 import { Plus, X } from 'lucide-react'
 import { useEffect, useEffectEvent, useRef, useState } from 'react'
 
+import type { I18nRuntime } from '@pact/i18n'
+
 import {
   AGENTS,
   agentDisplayName,
@@ -18,6 +20,7 @@ import {
   type SessionSettingsEditorState,
 } from '@pact/contracts'
 
+import { useI18n } from '../../../i18n/LocaleProvider'
 import { runtimeReadinessUnavailableReason } from '../../runtime-preparation/RuntimePreparationView'
 import { RoleEditorForm } from './RoleEditorForm'
 import { SettingsSelect, visibleModelOptions } from './SettingsSelect'
@@ -444,6 +447,7 @@ export const initialSessionSettings: DefaultSessionSettings = {
 
 export function deriveAgentAvailability(
   preparation?: RuntimePreparation,
+  t?: I18nRuntime['t'],
 ): AgentPairAvailability | undefined {
   if (!preparation) return undefined
   const byId = new Map(preparation.agents.map((entry) => [entry.agentId, entry]))
@@ -452,7 +456,7 @@ export function deriveAgentAvailability(
     const entry = byId.get(agentId)
     result[agentId] = {
       available: entry?.state === 'ready',
-      reason: runtimeReadinessUnavailableReason(entry),
+      reason: runtimeReadinessUnavailableReason(entry, t),
     }
   }
   return result
@@ -520,11 +524,6 @@ export function sessionSettingsEqual(
   )
 }
 
-function formatModelLabel(modelId: string | null, catalog: AgentModelCatalog | undefined): string {
-  if (modelId === null) return 'CLI default'
-  return catalog?.models.find((option) => option.id === modelId)?.displayName ?? modelId
-}
-
 function formatEffortLabel(effort: string | null): string {
   if (!effort) return 'Default'
   if (effort === 'xhigh') return 'Extra High'
@@ -549,6 +548,13 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
   onChange,
   onRefresh,
 }: SessionSettingsFieldsProps<T>): React.JSX.Element {
+  const { t } = useI18n()
+  const formatModel = (modelId: string | null, catalog: AgentModelCatalog | undefined): string =>
+    modelId === null
+      ? t('session_settings.cli_default')
+      : (catalog?.models.find((option) => option.id === modelId)?.displayName ?? modelId)
+  const formatEffort = (effort: string | null): string =>
+    effort ? formatEffortLabel(effort) : t('common.default')
   const effectiveScope = scope ?? (compact ? 'session' : 'app')
   const [internalEditingRole, setInternalEditingRole] = useState<EditingRoleTarget>(null)
   const editingTarget =
@@ -668,7 +674,7 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
   }
 
   const leadCapability = settings.lead.capability ?? 'write'
-  const leadSummary = `${agentDisplayName(settings.lead.agentId)} · ${formatModelLabel(settings.lead.model, leadCatalog)}${leadEffortFixed ? '' : ` · ${formatEffortLabel(settings.lead.effort)}`}${leadCapability === 'read_only' ? ' · Read-only' : ''}`
+  const leadSummary = `${agentDisplayName(settings.lead.agentId)} · ${formatModel(settings.lead.model, leadCatalog)}${leadEffortFixed ? '' : ` · ${formatEffort(settings.lead.effort)}`}${leadCapability === 'read_only' ? ` · ${t('session_settings.read_only')}` : ''}`
 
   const leadSectionClasses = compact
     ? 'py-panel border-b border-border flex flex-col gap-3'
@@ -692,10 +698,10 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
                   : 'text-body font-medium tracking-[-0.01em] text-primary'
               }
             >
-              Lead Agent
+              {t('session_settings.lead_title')}
             </h2>
             <span className="inline-flex items-center rounded-pill bg-status-ready-muted px-2 py-0.5 text-[11px] font-medium text-status-ready-foreground">
-              Primary
+              {t('session_settings.primary_badge')}
             </span>
           </div>
           <div className="flex items-center gap-2">
@@ -711,7 +717,9 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
                 disabled={refreshing}
                 onClick={onRefresh}
               >
-                {refreshing ? 'Refreshing…' : 'Refresh options'}
+                {refreshing
+                  ? t('session_settings.refreshing')
+                  : t('session_settings.refresh_options')}
               </button>
             ) : null}
           </div>
@@ -719,10 +727,10 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
 
         <div className={compact ? 'flex flex-col gap-2.5' : 'grid gap-3 sm:grid-cols-3'}>
           <label className="block min-w-0 text-caption font-medium text-secondary">
-            Agent CLI
+            {t('session_settings.agent_cli')}
             <SettingsSelect
               id={`${idPrefix}-lead-cli`}
-              aria-label="Lead Agent CLI"
+              aria-label={t('session_settings.lead_cli_aria')}
               value={settings.lead.agentId}
               disabled={disabled}
               onChange={(event) => {
@@ -734,7 +742,9 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
                 const availability = agentAvailability?.[agentId]
                 const unavailable = availability ? !availability.available : false
                 const optionDisabled = unavailable && agentId !== settings.lead.agentId
-                const suffix = unavailable ? ` — ${availability?.reason ?? 'Not ready'}` : ''
+                const suffix = unavailable
+                  ? ` — ${availability?.reason ?? t('session_settings.not_ready')}`
+                  : ''
                 return (
                   <option key={agentId} value={agentId} disabled={optionDisabled}>
                     {agentDisplayName(agentId)}
@@ -747,10 +757,10 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
 
           <div className={compact ? 'grid grid-cols-2 gap-2.5' : 'contents'}>
             <label className="block min-w-0 text-caption font-medium text-secondary">
-              Model
+              {t('session_settings.model')}
               <SettingsSelect
                 id={`${idPrefix}-lead-model`}
-                aria-label="Lead Agent Model"
+                aria-label={t('session_settings.lead_model_aria')}
                 value={settings.lead.model ?? ''}
                 disabled={disabled || leadLoading}
                 onChange={(event) =>
@@ -764,9 +774,15 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
                   })
                 }
               >
-                <option value="">{leadLoading ? 'Loading models…' : 'Use CLI default'}</option>
+                <option value="">
+                  {leadLoading
+                    ? t('session_settings.loading_models')
+                    : t('session_settings.use_cli_default')}
+                </option>
                 {leadModelUnavailable && settings.lead.model ? (
-                  <option value={settings.lead.model}>{settings.lead.model} — unavailable</option>
+                  <option value={settings.lead.model}>
+                    {t('session_settings.unavailable_suffix', { value: settings.lead.model })}
+                  </option>
                 ) : null}
                 {visibleLeadModels.map((option) => (
                   <option key={option.id} value={option.id}>
@@ -784,16 +800,16 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
               className="block min-w-0 text-caption font-medium text-secondary"
               title={
                 settings.lead.model === null && !leadModelUnavailable
-                  ? 'Select a specific model to adjust effort.'
+                  ? t('session_settings.effort_title_select_model')
                   : leadEffortFixed
-                    ? 'This model uses a fixed effort level.'
+                    ? t('session_settings.effort_title_fixed')
                     : undefined
               }
             >
-              Effort
+              {t('session_settings.effort')}
               <SettingsSelect
                 id={`${idPrefix}-lead-effort`}
-                aria-label="Lead Agent Effort"
+                aria-label={t('session_settings.lead_effort_aria')}
                 value={settings.lead.effort ?? ''}
                 disabled={
                   disabled ||
@@ -814,18 +830,21 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
               >
                 <option value="">
                   {settings.lead.model === null
-                    ? 'Select a model first'
+                    ? t('session_settings.select_model_first')
                     : leadEffortFixed
-                      ? 'Fixed by model'
-                      : 'Use model default'}
+                      ? t('session_settings.fixed_by_model')
+                      : t('session_settings.use_model_default')}
                 </option>
                 {leadEffortUnavailable && settings.lead.effort ? (
-                  <option value={settings.lead.effort}>{settings.lead.effort} — unavailable</option>
+                  <option value={settings.lead.effort}>
+                    {t('session_settings.unavailable_suffix', { value: settings.lead.effort })}
+                  </option>
                 ) : null}
                 {leadEfforts.map((effort) => (
                   <option key={effort} value={effort}>
-                    {effort}
-                    {effort === selectedLeadModel?.defaultEffort ? ' — recommended' : ''}
+                    {effort === selectedLeadModel?.defaultEffort
+                      ? t('session_settings.recommended_suffix', { value: effort })
+                      : effort}
                   </option>
                 ))}
               </SettingsSelect>
@@ -834,7 +853,9 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
         </div>
 
         <fieldset className="flex flex-col gap-1.5 border-0 p-0">
-          <legend className="text-caption font-medium text-secondary">Access level</legend>
+          <legend className="text-caption font-medium text-secondary">
+            {t('session_settings.access_level')}
+          </legend>
           <div className="inline-flex self-start rounded-control border border-border-strong bg-surface-muted p-0.5">
             <button
               type="button"
@@ -855,7 +876,7 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
                 })
               }
             >
-              Can edit files
+              {t('session_settings.can_edit_files')}
             </button>
             <button
               type="button"
@@ -876,7 +897,7 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
                 })
               }
             >
-              Read-only
+              {t('session_settings.read_only')}
             </button>
           </div>
           {leadCapability === 'read_only' && !hasActiveWritableRole(activeRoles) ? (
@@ -884,8 +905,7 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
               data-pact-lead-readonly-hint
               className="mt-1 rounded-control bg-status-warning-muted px-3 py-2 text-caption leading-relaxed text-status-warning-foreground"
             >
-              Lead won’t edit files directly. Add a role with file edit access to let Lead delegate
-              code changes.
+              {t('session_settings.lead_readonly_hint')}
             </p>
           ) : null}
         </fieldset>
@@ -918,17 +938,17 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
                 id={`${idPrefix}-roles-title`}
                 className="text-body font-medium tracking-[-0.01em] text-primary"
               >
-                Custom roles
+                {t('session_settings.custom_roles')}
               </h2>
               <span className="text-caption text-tertiary tabular-nums">{activeRoles.length}</span>
             </div>
             {!compact ? (
               <p className="mt-1 text-caption leading-relaxed text-secondary">
-                Specialists Lead can delegate to or you can mention with{' '}
+                {t('session_settings.custom_roles_desc_prefix')}
                 <code className="rounded bg-code-surface px-1 py-0.5 font-mono text-[11.5px] text-primary">
                   @slug
                 </code>
-                . Stored locally in Pact.
+                {t('session_settings.custom_roles_desc_suffix')}
               </p>
             ) : null}
           </div>
@@ -941,7 +961,7 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
               onClick={() => setEditingTarget({ kind: 'add' })}
             >
               <Plus aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-              Add role
+              {t('session_settings.add_role')}
             </button>
           ) : null}
         </div>
@@ -964,7 +984,10 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
             onSave={handleSaveRole}
           />
         ) : (
-          <ul className="divide-y divide-border" aria-label="Configured roles">
+          <ul
+            className="divide-y divide-border"
+            aria-label={t('session_settings.configured_roles_aria')}
+          >
             {activeRoles.map((role) => {
               const roleCatalog = modelCatalogs[role.agentId]
               const roleModelOption =
@@ -976,9 +999,20 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
                 roleModelOption.supportedEfforts.length === 0 &&
                 !role.effort
               const roleMeta = roleEffortFixed
-                ? `${agentDisplayName(role.agentId)} · ${formatModelLabel(role.model, roleCatalog)}`
-                : `${agentDisplayName(role.agentId)} · ${formatModelLabel(role.model, roleCatalog)} · ${formatEffortLabel(role.effort)}`
+                ? `${agentDisplayName(role.agentId)} · ${formatModel(role.model, roleCatalog)}`
+                : `${agentDisplayName(role.agentId)} · ${formatModel(role.model, roleCatalog)} · ${formatEffort(role.effort)}`
               const isWrite = role.capability === 'write'
+              const builtinDefault = role.isBuiltin
+                ? defaultBuiltInAdvisorRole(role.agentId)
+                : undefined
+              const displayName =
+                builtinDefault && role.displayName === builtinDefault.displayName
+                  ? t('session_settings.builtin_advisor_name')
+                  : role.displayName
+              const displaySpecialty =
+                builtinDefault && role.specialty === builtinDefault.specialty
+                  ? t('session_settings.builtin_advisor_specialty')
+                  : role.specialty
               return (
                 <li
                   key={role.id}
@@ -990,7 +1024,7 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-body font-medium text-primary">{role.displayName}</span>
+                      <span className="text-body font-medium text-primary">{displayName}</span>
                       <span className="font-mono text-[11.5px] text-secondary">@{role.slug}</span>
                       <span
                         className={`inline-flex items-center rounded-pill px-2 py-0.5 text-[11px] font-medium ${
@@ -999,17 +1033,21 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
                             : 'bg-status-info-muted text-status-info-foreground'
                         }`}
                       >
-                        {isWrite ? (compact ? 'Can edit' : 'Can edit files') : 'Read-only'}
+                        {isWrite
+                          ? compact
+                            ? t('session_settings.can_edit_short')
+                            : t('session_settings.can_edit_files')
+                          : t('session_settings.read_only')}
                       </span>
                       {role.isBuiltin ? (
                         <span className="inline-flex items-center rounded-pill bg-surface-muted px-2 py-0.5 text-[11px] font-medium text-secondary">
-                          Default
+                          {t('common.default')}
                         </span>
                       ) : null}
                     </div>
                     {!compact ? (
                       <p className="mt-1 text-caption leading-relaxed text-secondary">
-                        {role.specialty}
+                        {displaySpecialty}
                       </p>
                     ) : null}
                     <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11.5px] text-tertiary">
@@ -1027,15 +1065,15 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
                       disabled={disabled}
                       onClick={() => setEditingTarget({ kind: 'edit', roleId: role.id })}
                     >
-                      Edit
+                      {t('common.edit')}
                     </button>
                     {!role.isBuiltin ? (
                       compact ? (
                         <button
                           type="button"
                           className="grid size-7 place-items-center rounded-control text-danger hover:bg-danger-muted/60 disabled:cursor-not-allowed disabled:opacity-45"
-                          title={`Remove @${role.slug} from this session`}
-                          aria-label={`Remove @${role.slug}`}
+                          title={t('session_settings.remove_role_title', { slug: role.slug })}
+                          aria-label={t('session_settings.remove_role_aria', { slug: role.slug })}
                           disabled={disabled}
                           onClick={() => handleDeleteRole(role.id)}
                         >
@@ -1048,7 +1086,7 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
                           disabled={disabled}
                           onClick={() => handleDeleteRole(role.id)}
                         >
-                          Delete
+                          {t('common.delete')}
                         </button>
                       )
                     ) : null}

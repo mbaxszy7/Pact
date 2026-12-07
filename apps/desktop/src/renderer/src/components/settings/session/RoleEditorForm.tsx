@@ -25,6 +25,7 @@ import {
 
 import type { AgentPairAvailability } from './SessionSettingsFields'
 
+import { useI18n } from '../../../i18n/LocaleProvider'
 import { SettingsSelect, visibleModelOptions } from './SettingsSelect'
 
 const utf8Encoder = new TextEncoder()
@@ -64,7 +65,10 @@ function stripControlChars(raw: string): string {
   return raw.replaceAll(/\p{Cc}+/gu, ' ')
 }
 
-function parseWriteScopeInput(raw: string): {
+function parseWriteScopeInput(
+  raw: string,
+  t: ReturnType<typeof useI18n>['t'],
+): {
   readonly globs: string[] | null
   readonly error?: string
 } {
@@ -76,18 +80,18 @@ function parseWriteScopeInput(raw: string): {
   if (parts.length > MAX_WRITE_SCOPE_GLOBS) {
     return {
       globs: null,
-      error: `Suggested file scope allows at most ${MAX_WRITE_SCOPE_GLOBS} comma-separated patterns.`,
+      error: t('role_editor.err.scope_max_globs', { max: MAX_WRITE_SCOPE_GLOBS }),
     }
   }
   for (const part of parts) {
     if (part.length > 120) {
-      return { globs: null, error: 'Each file scope pattern must be 120 characters or fewer.' }
+      return { globs: null, error: t('role_editor.err.scope_pattern_long') }
     }
   }
   if (parts.join(', ').length > MAX_WRITE_SCOPE_CHARS) {
     return {
       globs: null,
-      error: `Suggested file scope must be ${MAX_WRITE_SCOPE_CHARS} characters or fewer in total.`,
+      error: t('role_editor.err.scope_too_long', { max: MAX_WRITE_SCOPE_CHARS }),
     }
   }
   return { globs: parts }
@@ -109,6 +113,7 @@ export function RoleEditorForm({
   onCancel,
   onSave,
 }: RoleEditorFormProps): React.JSX.Element {
+  const { t } = useI18n()
   const isEdit = role !== null
   const isBuiltin = Boolean(role?.isBuiltin)
 
@@ -159,42 +164,40 @@ export function RoleEditorForm({
     const trimmedSpecialty = stripControlChars(specialty).trim()
 
     if (!trimmedName) {
-      setValidationError('Display name is required.')
+      setValidationError(t('role_editor.err.name_required'))
       return
     }
     if (trimmedName.length > MAX_ROLE_DISPLAY_NAME_CHARS) {
-      setValidationError(`Display name must be ${MAX_ROLE_DISPLAY_NAME_CHARS} characters or fewer.`)
+      setValidationError(t('role_editor.err.name_too_long', { max: MAX_ROLE_DISPLAY_NAME_CHARS }))
       return
     }
     if (!isEdit) {
       if (!normalizedSlug || !ROLE_SLUG_PATTERN.test(normalizedSlug)) {
-        setValidationError(
-          '@slug must start with a lowercase letter or digit and use only a-z, 0-9, or hyphens.',
-        )
+        setValidationError(t('role_editor.err.slug_invalid'))
         return
       }
       if (normalizedSlug === BUILTIN_ADVISOR_SLUG || isReservedRoleSlug(normalizedSlug)) {
-        setValidationError(`@${normalizedSlug} is reserved by Pact. Choose a different @slug.`)
+        setValidationError(t('role_editor.err.slug_reserved', { slug: normalizedSlug }))
         return
       }
       if (existingSlugs.has(normalizedSlug)) {
-        setValidationError(`@${normalizedSlug} already exists. Choose a different @slug.`)
+        setValidationError(t('role_editor.err.slug_duplicate', { slug: normalizedSlug }))
         return
       }
     }
     if (!trimmedSpecialty) {
-      setValidationError('Specialty is required so Lead knows when to consult this role.')
+      setValidationError(t('role_editor.err.specialty_required'))
       return
     }
     if (trimmedSpecialty.length > MAX_ROLE_SPECIALTY_CHARS) {
-      setValidationError(`Specialty must be ${MAX_ROLE_SPECIALTY_CHARS} characters or fewer.`)
+      setValidationError(t('role_editor.err.specialty_too_long', { max: MAX_ROLE_SPECIALTY_CHARS }))
       return
     }
 
     const effectiveCapability: RoleCapability = isBuiltin ? 'read_only' : capability
     let parsedScope: string[] | null = null
     if (effectiveCapability === 'write') {
-      const scopeResult = parseWriteScopeInput(writeScopeText)
+      const scopeResult = parseWriteScopeInput(writeScopeText, t)
       if (scopeResult.error) {
         setValidationError(scopeResult.error)
         return
@@ -203,7 +206,7 @@ export function RoleEditorForm({
     }
 
     if (utf8Encoder.encode(instructions).byteLength > MAX_ROLE_INSTRUCTIONS_BYTES) {
-      setValidationError('Instructions exceed the 16 KiB limit. Shorten the role instructions.')
+      setValidationError(t('role_editor.err.instructions_too_long'))
       return
     }
 
@@ -224,7 +227,7 @@ export function RoleEditorForm({
     }
     const parsedRole = defaultRoleSchema.safeParse(nextRole)
     if (!parsedRole.success) {
-      setValidationError(parsedRole.error.issues[0]?.message ?? 'Invalid role settings.')
+      setValidationError(parsedRole.error.issues[0]?.message ?? t('role_editor.err.invalid'))
       return
     }
     const mergedRoster = isEdit
@@ -233,9 +236,7 @@ export function RoleEditorForm({
     if (
       utf8Encoder.encode(serializeCompactRoster(mergedRoster)).byteLength > MAX_COMPACT_ROSTER_BYTES
     ) {
-      setValidationError(
-        'Configured roles exceed Pact’s 4 KiB roster budget. Shorten specialties/scopes or remove unused roles.',
-      )
+      setValidationError(t('role_editor.err.roster_budget'))
       return
     }
 
@@ -250,23 +251,20 @@ export function RoleEditorForm({
       {isBuiltin ? (
         <div className="flex items-start gap-2 rounded-control bg-surface-muted px-3 py-2 text-caption leading-relaxed text-secondary">
           <Lock aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" strokeWidth={1.75} />
-          <span>
-            Chief Advisor (@advisor) is Pact’s built-in reviewer — you can edit its CLI, model,
-            effort, and instructions, while keeping it read-only and non-deletable.
-          </span>
+          <span>{t('role_editor.builtin_notice')}</span>
         </div>
       ) : null}
 
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
         <label className="block min-w-0 text-caption font-medium text-secondary">
-          Display name
+          {t('role_editor.display_name')}
           <input
             id={`${idPrefix}-role-name`}
             type="text"
             className="mt-1.5 h-9 w-full rounded-control border border-border-strong bg-surface-raised px-2.5 text-body text-primary outline-none focus:border-focus focus:ring-2 focus:ring-accent-soft disabled:cursor-not-allowed disabled:opacity-60"
             value={displayName}
             maxLength={MAX_ROLE_DISPLAY_NAME_CHARS}
-            placeholder="Security Auditor"
+            placeholder={t('role_editor.display_name_placeholder')}
             disabled={disabled}
             onChange={(event) => {
               setDisplayName(stripControlChars(event.target.value))
@@ -276,14 +274,14 @@ export function RoleEditorForm({
         </label>
 
         <label className="block min-w-0 text-caption font-medium text-secondary">
-          @slug
+          {t('role_editor.slug')}
           <input
             id={`${idPrefix}-role-slug`}
             type="text"
             className="mt-1.5 h-9 w-full rounded-control border border-border-strong bg-surface-raised px-2.5 font-mono text-code text-primary outline-none focus:border-focus focus:ring-2 focus:ring-accent-soft disabled:cursor-not-allowed disabled:bg-surface-muted disabled:opacity-65"
             value={slug}
             maxLength={32}
-            placeholder="security"
+            placeholder={t('role_editor.slug_placeholder')}
             disabled={disabled || isEdit}
             onChange={(event) => {
               setSlug(sanitizeSlugDraft(event.target.value))
@@ -299,7 +297,7 @@ export function RoleEditorForm({
             htmlFor={`${idPrefix}-role-specialty`}
             className="text-caption font-medium text-secondary"
           >
-            Specialty
+            {t('role_editor.specialty')}
           </label>
           <span className="font-mono text-caption font-normal text-tertiary tabular-nums">
             {specialty.length} / {MAX_ROLE_SPECIALTY_CHARS}
@@ -311,7 +309,7 @@ export function RoleEditorForm({
           className="mt-1.5 h-9 w-full rounded-control border border-border-strong bg-surface-raised px-2.5 text-body text-primary outline-none focus:border-focus focus:ring-2 focus:ring-accent-soft disabled:cursor-not-allowed disabled:opacity-60"
           value={specialty}
           maxLength={MAX_ROLE_SPECIALTY_CHARS}
-          placeholder="When Lead should consult this role"
+          placeholder={t('role_editor.specialty_placeholder')}
           disabled={disabled}
           onChange={(event) => {
             setSpecialty(stripControlChars(event.target.value))
@@ -321,7 +319,9 @@ export function RoleEditorForm({
       </div>
 
       <fieldset className="flex flex-col gap-1.5 border-0 p-0">
-        <legend className="text-caption font-medium text-secondary">Access level</legend>
+        <legend className="text-caption font-medium text-secondary">
+          {t('session_settings.access_level')}
+        </legend>
         <div className="inline-flex self-start rounded-control border border-border-strong bg-surface-muted p-0.5">
           <button
             type="button"
@@ -334,7 +334,7 @@ export function RoleEditorForm({
             disabled={disabled}
             onClick={() => setCapability('read_only')}
           >
-            Read-only
+            {t('session_settings.read_only')}
           </button>
           <button
             type="button"
@@ -349,14 +349,14 @@ export function RoleEditorForm({
               if (!isBuiltin) setCapability('write')
             }}
           >
-            Can edit files
+            {t('session_settings.can_edit_files')}
           </button>
         </div>
       </fieldset>
 
       {capability === 'write' && !isBuiltin ? (
         <label className="block min-w-0 text-caption font-medium text-secondary">
-          Suggested file scope (optional)
+          {t('role_editor.write_scope')}
           <input
             id={`${idPrefix}-role-scope`}
             type="text"
@@ -375,10 +375,10 @@ export function RoleEditorForm({
 
       <div className={isCompact ? 'flex flex-col gap-2.5' : 'grid gap-2.5 sm:grid-cols-3'}>
         <label className="block min-w-0 text-caption font-medium text-secondary">
-          Agent CLI
+          {t('session_settings.agent_cli')}
           <SettingsSelect
             id={`${idPrefix}-role-cli`}
-            aria-label="Role Agent CLI"
+            aria-label={t('role_editor.role_cli_aria')}
             value={agentId}
             disabled={disabled}
             onChange={(event) => {
@@ -395,7 +395,9 @@ export function RoleEditorForm({
             {AGENTS.map((id) => {
               const availability = agentAvailability?.[id]
               const unavailable = availability ? !availability.available : false
-              const suffix = unavailable ? ` — ${availability?.reason ?? 'Not ready'}` : ''
+              const suffix = unavailable
+                ? ` — ${availability?.reason ?? t('session_settings.not_ready')}`
+                : ''
               return (
                 <option key={id} value={id}>
                   {agentDisplayName(id)}
@@ -408,10 +410,10 @@ export function RoleEditorForm({
 
         <div className={isCompact ? 'grid grid-cols-2 gap-2.5' : 'contents'}>
           <label className="block min-w-0 text-caption font-medium text-secondary">
-            Model
+            {t('session_settings.model')}
             <SettingsSelect
               id={`${idPrefix}-role-model`}
-              aria-label="Role Model"
+              aria-label={t('role_editor.role_model_aria')}
               value={model ?? ''}
               disabled={disabled || refreshing}
               onChange={(event) => {
@@ -419,9 +421,11 @@ export function RoleEditorForm({
                 setEffort(null)
               }}
             >
-              <option value="">Use CLI default</option>
+              <option value="">{t('session_settings.use_cli_default')}</option>
               {modelUnavailable && model ? (
-                <option value={model}>{model} — unavailable</option>
+                <option value={model}>
+                  {t('session_settings.unavailable_suffix', { value: model })}
+                </option>
               ) : null}
               {visibleModels.map((option) => (
                 <option key={option.id} value={option.id}>
@@ -439,34 +443,37 @@ export function RoleEditorForm({
             className="block min-w-0 text-caption font-medium text-secondary"
             title={
               model === null && !modelUnavailable
-                ? 'Select a specific model to adjust effort.'
+                ? t('session_settings.effort_title_select_model')
                 : effortFixed
-                  ? 'This model uses a fixed effort level.'
+                  ? t('session_settings.effort_title_fixed')
                   : undefined
             }
           >
-            Effort
+            {t('session_settings.effort')}
             <SettingsSelect
               id={`${idPrefix}-role-effort`}
-              aria-label="Role Effort"
+              aria-label={t('role_editor.role_effort_aria')}
               value={effort ?? ''}
               disabled={disabled || refreshing || model === null || modelUnavailable || effortFixed}
               onChange={(event) => setEffort(event.target.value || null)}
             >
               <option value="">
                 {model === null
-                  ? 'Select a model first'
+                  ? t('session_settings.select_model_first')
                   : effortFixed
-                    ? 'Fixed by model'
-                    : 'Use model default'}
+                    ? t('session_settings.fixed_by_model')
+                    : t('session_settings.use_model_default')}
               </option>
               {effortUnavailable && effort ? (
-                <option value={effort}>{effort} — unavailable</option>
+                <option value={effort}>
+                  {t('session_settings.unavailable_suffix', { value: effort })}
+                </option>
               ) : null}
               {efforts.map((value) => (
                 <option key={value} value={value}>
-                  {value}
-                  {value === selectedModel?.defaultEffort ? ' — recommended' : ''}
+                  {value === selectedModel?.defaultEffort
+                    ? t('session_settings.recommended_suffix', { value })
+                    : value}
                 </option>
               ))}
             </SettingsSelect>
@@ -481,13 +488,13 @@ export function RoleEditorForm({
       ) : null}
 
       <label className="block min-w-0 text-caption font-medium text-secondary">
-        Instructions (Markdown)
+        {t('role_editor.instructions')}
         <textarea
           id={`${idPrefix}-role-instructions`}
           rows={4}
           className="mt-1.5 min-h-[84px] w-full resize-y rounded-control border border-border-strong bg-surface-raised px-2.5 py-2 font-mono text-code leading-relaxed text-primary outline-none focus:border-focus focus:ring-2 focus:ring-accent-soft disabled:cursor-not-allowed disabled:opacity-60"
           value={instructions}
-          placeholder="Appended after Pact’s built-in safety rules."
+          placeholder={t('role_editor.instructions_placeholder')}
           disabled={disabled}
           onChange={(event) => {
             setInstructions(event.target.value)
@@ -502,7 +509,7 @@ export function RoleEditorForm({
       (capability === 'write' || role?.capability === 'write') ? (
         <div className="flex items-start gap-2 rounded-control bg-status-warning-muted px-2.5 py-2 text-caption leading-relaxed text-status-warning-foreground">
           <Info aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" strokeWidth={1.75} />
-          <span>Saving changes resets any active session edit auto-approval for this role.</span>
+          <span>{t('role_editor.session_write_warning')}</span>
         </div>
       ) : null}
 
@@ -523,14 +530,14 @@ export function RoleEditorForm({
             disabled={disabled}
             onClick={onCancel}
           >
-            Cancel
+            {t('common.cancel')}
           </button>
           <button
             type="submit"
             className="h-8 rounded-control bg-surface-inverse px-3 text-caption font-medium text-inverse hover:opacity-90 disabled:opacity-50"
             disabled={disabled}
           >
-            Save role
+            {t('session_settings.save_role')}
           </button>
         </div>
       ) : null}

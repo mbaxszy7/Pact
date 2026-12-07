@@ -1,3 +1,4 @@
+import { ChevronDown } from 'lucide-react'
 import { useRef } from 'react'
 
 import type {
@@ -5,10 +6,17 @@ import type {
   AppearanceSettings,
   AppearanceTheme,
   AppInfo,
+  SupportedLocalePreference,
   WindowMaterial,
 } from '@pact/contracts'
 
-import { MATERIAL_OPACITY_MAX, MATERIAL_OPACITY_MIN } from '@pact/contracts'
+import {
+  MATERIAL_OPACITY_MAX,
+  MATERIAL_OPACITY_MIN,
+  UI_LANGUAGE_NATIVE_LABELS,
+} from '@pact/contracts'
+
+import { useI18n } from '../../../i18n/LocaleProvider'
 
 interface AppearanceSettingsViewProps {
   settings: AppearanceSettings | undefined
@@ -24,47 +32,6 @@ interface AppearanceSettingsViewProps {
   onReset: () => void
   onRetry: () => void
   platform: AppInfo['platform'] | undefined
-}
-
-const themeOptions: ReadonlyArray<{
-  value: AppearanceTheme
-  label: string
-  description?: string
-}> = [
-  { value: 'system', label: 'Follow system' },
-  { value: 'light', label: 'Light' },
-  { value: 'dark', label: 'Dark' },
-]
-
-const materialOptions: ReadonlyArray<{
-  value: WindowMaterial
-  label: string
-  description?: string
-}> = [
-  {
-    value: 'system',
-    label: 'Automatic',
-    description: 'Translucent when supported by your device and accessibility settings.',
-  },
-  { value: 'solid', label: 'Solid' },
-  { value: 'translucent', label: 'Translucent' },
-]
-
-function fallbackDetail(reason: AppearanceEffectiveSettings['fallbackReason']): string | undefined {
-  switch (reason) {
-    case 'reduced_transparency':
-      return 'Your system is reducing transparency.'
-    case 'high_contrast':
-      return 'High contrast is on.'
-    case 'forced_colors':
-      return 'System colors are overriding Pact.'
-    case 'native_material_initialization_failed':
-      return 'The background effect could not be applied.'
-    case 'native_material_not_supported':
-      return 'This background is unavailable on this device.'
-    default:
-      return undefined
-  }
 }
 
 function toEffectStrength(opacity: number): number {
@@ -136,13 +103,63 @@ export function AppearanceSettingsView({
   onRetry,
   platform,
 }: AppearanceSettingsViewProps): React.JSX.Element {
+  const {
+    t,
+    preference: localePreference,
+    systemLocale,
+    saving: localeSaving,
+    saveError: localeSaveError,
+    setPreference: setLocalePreference,
+  } = useI18n()
   const lastCommittedOpacity = useRef<number | undefined>(undefined)
+
+  const themeOptions: ReadonlyArray<{
+    value: AppearanceTheme
+    label: string
+  }> = [
+    { value: 'system', label: t('appearance.theme.system') },
+    { value: 'light', label: t('appearance.theme.light') },
+    { value: 'dark', label: t('appearance.theme.dark') },
+  ]
+
+  const materialOptions: ReadonlyArray<{
+    value: WindowMaterial
+    label: string
+    description?: string
+  }> = [
+    {
+      value: 'system',
+      label: t('appearance.material.system'),
+      description: t('appearance.material.system_desc'),
+    },
+    { value: 'solid', label: t('appearance.material.solid') },
+    { value: 'translucent', label: t('appearance.material.translucent') },
+  ]
+
+  const fallbackDetail = (
+    reason: AppearanceEffectiveSettings['fallbackReason'],
+  ): string | undefined => {
+    switch (reason) {
+      case 'reduced_transparency':
+        return t('appearance.fallback.reduced_transparency')
+      case 'high_contrast':
+        return t('appearance.fallback.high_contrast')
+      case 'forced_colors':
+        return t('appearance.fallback.forced_colors')
+      case 'native_material_initialization_failed':
+        return t('appearance.fallback.init_failed')
+      case 'native_material_not_supported':
+        return t('appearance.fallback.not_supported')
+      default:
+        return undefined
+    }
+  }
+
   const defaultValues =
     settings?.theme === 'system' &&
     settings.windowMaterial === 'system' &&
     settings.materialOpacity === 85
   const backgroundEffectActive = effective?.windowMaterial === 'translucent'
-  const backgroundOptions = materialOptions
   const effectStrength = settings ? toEffectStrength(settings.materialOpacity) : 50
   const fallbackMessage =
     settings?.windowMaterial === 'translucent' || settings?.windowMaterial === 'system'
@@ -154,33 +171,89 @@ export function AppearanceSettingsView({
     onMaterialOpacityCommit(opacity)
   }
 
+  const selectedLanguageValue: SupportedLocalePreference =
+    localePreference === 'en' || localePreference === 'zh-Hans' ? localePreference : 'system'
+
   return (
     <main className="mx-auto flex min-h-full w-full max-w-[52rem] flex-col p-section sm:p-spacious">
       <header className="border-b border-border pb-section">
-        <h2 className="text-title font-medium tracking-[-0.025em] text-primary">Appearance</h2>
+        <h2 className="text-title font-medium tracking-[-0.025em] text-primary">
+          {t('appearance.title')}
+        </h2>
         <p className="mt-2 max-w-prose text-body text-secondary">
-          {platform === 'win32'
-            ? 'Theme updates immediately. Changing the window background requires restarting Pact.'
-            : 'Theme and transparency apply immediately.'}
+          {platform === 'win32' ? t('appearance.subtitle_win') : t('appearance.subtitle_mac')}
         </p>
       </header>
 
+      <section
+        className="mt-section border-b border-border pb-section"
+        aria-labelledby="appearance-language-heading"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-group">
+          <div className="min-w-0">
+            <label
+              id="appearance-language-heading"
+              htmlFor="appearance-language-select"
+              className="block text-subtitle font-medium text-primary"
+            >
+              {t('appearance.language.label')}
+            </label>
+            <p className="mt-0.5 text-caption text-secondary">
+              {selectedLanguageValue === 'system'
+                ? t('appearance.language.follow_system_resolved', {
+                    language: UI_LANGUAGE_NATIVE_LABELS[systemLocale],
+                  })
+                : t('appearance.language.description')}
+            </p>
+          </div>
+          <span className="relative inline-block min-w-[10.5rem] shrink-0">
+            <select
+              id="appearance-language-select"
+              aria-labelledby="appearance-language-heading"
+              value={selectedLanguageValue}
+              disabled={localeSaving}
+              onChange={(event) => {
+                const next = event.currentTarget.value
+                if (next === 'system' || next === 'en' || next === 'zh-Hans') {
+                  void setLocalePreference(next)
+                }
+              }}
+              className="h-9 w-full cursor-pointer appearance-none rounded-control border border-border-strong bg-surface-raised py-0 pl-3 pr-8 text-body font-medium text-primary outline-none focus:border-focus focus:ring-2 focus:ring-accent-soft disabled:cursor-not-allowed disabled:bg-surface-muted disabled:opacity-60"
+            >
+              <option value="system">{t('appearance.language.follow_system')}</option>
+              <option value="en">{UI_LANGUAGE_NATIVE_LABELS.en}</option>
+              <option value="zh-Hans">{UI_LANGUAGE_NATIVE_LABELS['zh-Hans']}</option>
+            </select>
+            <ChevronDown
+              aria-hidden="true"
+              className={`pointer-events-none absolute right-2.5 top-1/2 size-4 -translate-y-1/2 text-secondary ${localeSaving ? 'opacity-45' : ''}`}
+              strokeWidth={1.75}
+            />
+          </span>
+        </div>
+        {localeSaveError ? (
+          <p className="mt-2 text-caption text-danger" role="alert">
+            {localeSaveError}
+          </p>
+        ) : null}
+      </section>
+
       {loading ? (
         <output className="mt-section block text-body text-secondary">
-          Loading appearance settings…
+          {t('appearance.loading')}
         </output>
       ) : null}
 
       {loadError ? (
         <div className="mt-section border-y border-border py-group" role="alert">
-          <p className="text-body font-medium text-danger">Couldn’t load appearance.</p>
+          <p className="text-body font-medium text-danger">{t('appearance.load_error')}</p>
           <p className="mt-1 text-caption text-secondary">{loadError}</p>
           <button
             className="mt-group h-9 rounded-control border border-border bg-surface-raised px-4 text-body font-medium text-primary hover:bg-surface-muted"
             type="button"
             onClick={onRetry}
           >
-            Try again
+            {t('common.retry')}
           </button>
         </div>
       ) : null}
@@ -189,7 +262,7 @@ export function AppearanceSettingsView({
         <div className="flex-1">
           <section className="mt-section" aria-labelledby="appearance-theme-heading">
             <h3 id="appearance-theme-heading" className="text-subtitle font-medium text-primary">
-              Theme
+              {t('appearance.theme.heading')}
             </h3>
             <PreferenceOptions
               name="appearance-theme"
@@ -202,25 +275,34 @@ export function AppearanceSettingsView({
 
           <section className="mt-spacious" aria-labelledby="appearance-material-heading">
             <h3 id="appearance-material-heading" className="text-subtitle font-medium text-primary">
-              Window background
+              {t('appearance.material.heading')}
             </h3>
             <PreferenceOptions
               name="appearance-material"
               value={settings.windowMaterial}
-              options={backgroundOptions}
+              options={materialOptions}
               disabled={saving}
               onChange={onMaterialChange}
             />
             {effective.restartRequired ? (
               <output className="mt-group block rounded-control bg-surface-muted px-group py-2 text-caption text-secondary">
-                <span className="font-medium text-primary">Restart required.</span> Currently using{' '}
-                {effective.windowMaterial === 'solid' ? 'Solid' : 'Translucent'}. Choose Exit from
-                the tray menu, then reopen Pact. Closing the window keeps Pact running.
+                <span className="font-medium text-primary">
+                  {t('appearance.material.restart_required')}
+                </span>{' '}
+                {t('appearance.material.restart_detail', {
+                  material:
+                    effective.windowMaterial === 'solid'
+                      ? t('appearance.material.solid')
+                      : t('appearance.material.translucent'),
+                })}
               </output>
             ) : null}
             {fallbackMessage ? (
               <output className="mt-group block rounded-control bg-surface-muted px-group py-2 text-caption text-secondary">
-                <span className="font-medium text-primary">Using Solid.</span> {fallbackMessage}
+                <span className="font-medium text-primary">
+                  {t('appearance.material.using_solid')}
+                </span>{' '}
+                {fallbackMessage}
               </output>
             ) : null}
           </section>
@@ -234,7 +316,7 @@ export function AppearanceSettingsView({
                 id="appearance-opacity-heading"
                 className="text-subtitle font-medium text-primary"
               >
-                Transparency strength
+                {t('appearance.opacity.heading')}
               </h3>
               <output className="text-body font-medium text-primary" htmlFor="appearance-opacity">
                 {effectStrength}
@@ -250,7 +332,7 @@ export function AppearanceSettingsView({
               disabled={!backgroundEffectActive}
               aria-labelledby="appearance-opacity-heading"
               aria-describedby={backgroundEffectActive ? undefined : 'appearance-opacity-help'}
-              aria-valuetext={`${effectStrength} out of 100`}
+              aria-valuetext={t('appearance.opacity.valuetext', { value: effectStrength })}
               onInput={(event) => {
                 lastCommittedOpacity.current = undefined
                 onMaterialOpacityPreview(toMaterialOpacity(Number(event.currentTarget.value)))
@@ -268,26 +350,26 @@ export function AppearanceSettingsView({
               }
             />
             <div className="flex justify-between gap-group text-caption text-secondary">
-              <span>Subtle</span>
-              <span>Strong</span>
+              <span>{t('appearance.opacity.subtle')}</span>
+              <span>{t('appearance.opacity.strong')}</span>
             </div>
             {!backgroundEffectActive ? (
               <p id="appearance-opacity-help" className="mt-2 text-caption text-secondary">
                 {effective.restartRequired
                   ? settings.windowMaterial === 'translucent' ||
                     settings.windowMaterial === 'system'
-                    ? 'Restart Pact to enable transparency.'
-                    : 'Restart Pact to use your selected background.'
+                    ? t('appearance.opacity.help_restart_translucent')
+                    : t('appearance.opacity.help_restart_other')
                   : fallbackMessage
-                    ? 'Unavailable while using Solid fallback.'
-                    : 'Choose Translucent or Automatic to adjust this.'}
+                    ? t('appearance.opacity.help_solid_fallback')
+                    : t('appearance.opacity.help_choose_translucent')}
               </p>
             ) : null}
           </section>
 
           <footer className="mt-spacious flex flex-wrap items-center justify-between gap-group border-t border-border pt-section">
             <output className="text-caption text-secondary">
-              {saving ? 'Saving…' : saveError ? 'Not saved' : 'Saved'}
+              {saving ? t('common.saving') : saveError ? t('common.not_saved') : t('common.saved')}
             </output>
             <button
               className="h-9 rounded-control border border-border bg-surface-raised px-4 text-body font-medium text-primary hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-50"
@@ -295,7 +377,7 @@ export function AppearanceSettingsView({
               disabled={saving || defaultValues}
               onClick={onReset}
             >
-              Restore defaults
+              {t('appearance.restore_defaults')}
             </button>
           </footer>
 

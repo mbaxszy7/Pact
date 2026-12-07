@@ -209,7 +209,7 @@
   html[data-material='translucent'] [data-context-inspector],
   html[data-material='translucent'] [data-context-inspector] [data-inspector-pane],
   html[data-material='translucent'] [data-context-inspector] .pact-side-chat-stage-layer,
-  html[data-material='translucent'] [data-context-inspector] [aria-label='Side chats'] {
+  html[data-material='translucent'] [data-context-inspector] [data-side-chats-panel] {
     background-color: transparent;
   }
 

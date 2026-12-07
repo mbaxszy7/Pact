@@ -6,7 +6,10 @@ import type {
   ProjectNameChange,
   ProjectContextInput,
   RpcResult,
+  SupportedUiLocale,
 } from '@pact/contracts'
+
+import { createNativeTranslator } from '@pact/i18n/native'
 
 import type { UtilityProcessClient } from '../../utility-process/client'
 
@@ -31,6 +34,7 @@ class ElectronProjectCatalogController implements ProjectCatalogController {
   constructor(
     private readonly utilityClient: UtilityProcessClient,
     private readonly nativeDialog: Dialog,
+    private readonly getLocale: () => SupportedUiLocale = () => 'en',
   ) {}
 
   load(): Promise<RpcResult<ProjectCatalogState>> {
@@ -38,9 +42,10 @@ class ElectronProjectCatalogController implements ProjectCatalogController {
   }
 
   async chooseAndAdd(owner?: BrowserWindow): Promise<RpcResult<ProjectCatalogState>> {
+    const { t } = createNativeTranslator(this.getLocale())
     const options: OpenDialogOptions = {
-      title: 'Add a project',
-      buttonLabel: 'Add project',
+      title: t('native.dialog.add_project.title'),
+      buttonLabel: t('native.dialog.add_project.button'),
       properties: ['openDirectory'],
     }
     const selection = owner
@@ -125,6 +130,7 @@ class ElectronProjectCatalogController implements ProjectCatalogController {
 export function createProjectCatalogController(
   utilityClient: UtilityProcessClient,
   nativeDialog: Dialog = dialog,
+  getLocale: () => SupportedUiLocale = () => 'en',
 ): ProjectCatalogController {
-  return new ElectronProjectCatalogController(utilityClient, nativeDialog)
+  return new ElectronProjectCatalogController(utilityClient, nativeDialog, getLocale)
 }

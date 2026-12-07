@@ -1,7 +1,7 @@
 import { BrowserWindow, ipcMain, dialog, type WebContents } from 'electron'
 import { randomUUID } from 'node:crypto'
 
-import type { RpcResult } from '@pact/contracts'
+import type { RpcResult, SupportedUiLocale } from '@pact/contracts'
 
 import {
   collaborationActionInputSchema,
@@ -41,6 +41,7 @@ import {
   utf8ByteLength,
   IPC_CHANNELS,
 } from '@pact/contracts'
+import { createNativeTranslator } from '@pact/i18n/native'
 
 import type { RendererTrust } from '../../renderer-trust'
 import type { UtilityProcessClient } from '../../utility-process/client'
@@ -53,6 +54,7 @@ export type ConversationIpcRegistration = (() => void) & {
 export function registerConversationIpcHandlers(
   trust: RendererTrust,
   utilityClient: UtilityProcessClient,
+  getLocale: () => SupportedUiLocale = () => 'en',
 ): ConversationIpcRegistration {
   // Each trusted renderer document owns only its unsubmitted input parts.
   // A new UUID on navigation/restart prevents recycled WebContents IDs from taking ownership.
@@ -106,10 +108,16 @@ export function registerConversationIpcHandlers(
     const window = BrowserWindow.fromWebContents(event.sender)
     if (!input.success || !owner || !window)
       return { ok: false, error: { code: 'VALIDATION', message: 'Choose a valid image window.' } }
+    const { t } = createNativeTranslator(getLocale())
     const result = await dialog.showOpenDialog(window, {
-      title: 'Add images',
+      title: t('native.dialog.choose_images'),
       properties: ['openFile', 'multiSelections'],
-      filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp'] }],
+      filters: [
+        {
+          name: t('native.dialog.choose_images.filter'),
+          extensions: ['png', 'jpg', 'jpeg', 'webp'],
+        },
+      ],
     })
     if (result.canceled) return { ok: true, value: [] }
     if (inputOwners.get(event.sender)?.key !== owner)

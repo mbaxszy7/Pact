@@ -8,7 +8,6 @@ import {
   errorMessageKeySchema,
   errorMessageParamsSchema,
   IPC_CHANNELS,
-  localeGetInputSchema,
   localePreferenceSchema,
   localeSnapshotSchema,
   localeUpdateInputSchema,
@@ -42,20 +41,10 @@ describe('@pact/contracts locale & structured i18n schemas', () => {
     expect(localePreferenceSchema.safeParse('a'.repeat(36)).success).toBe(false)
     expect(localePreferenceSchema.safeParse('zh_CN.UTF-8').success).toBe(false)
 
-    expect(
-      localeUpdateInputSchema.safeParse({ expectedRevision: 0, preference: 'system' }).success,
-    ).toBe(true)
-    expect(
-      localeUpdateInputSchema.safeParse({ expectedRevision: 1, preference: 'zh-Hans' }).success,
-    ).toBe(true)
-    expect(
-      localeUpdateInputSchema.safeParse({ expectedRevision: 1, preference: 'zh-CN' }).success,
-    ).toBe(false)
-    expect(
-      localeUpdateInputSchema.safeParse({ expectedRevision: 1, preference: 'fr' }).success,
-    ).toBe(false)
-    expect(localeGetInputSchema.parse({})).toEqual({})
-    expect(localeGetInputSchema.parse({ refresh: true })).toEqual({ refresh: true })
+    expect(localeUpdateInputSchema.safeParse({ preference: 'system' }).success).toBe(true)
+    expect(localeUpdateInputSchema.safeParse({ preference: 'zh-Hans' }).success).toBe(true)
+    expect(localeUpdateInputSchema.safeParse({ preference: 'zh-CN' }).success).toBe(false)
+    expect(localeUpdateInputSchema.safeParse({ preference: 'fr' }).success).toBe(false)
   })
 
   it('validates LocaleSnapshot and Utility locale RPC envelopes with requestId', () => {
@@ -71,12 +60,12 @@ describe('@pact/contracts locale & structured i18n schemas', () => {
       utilityRequestSchema.parse({
         type: 'locale.update.request',
         requestId,
-        input: { expectedRevision: 2, preference: 'zh-Hans' },
+        input: { preference: 'zh-Hans' },
       }),
     ).toEqual({
       type: 'locale.update.request',
       requestId,
-      input: { expectedRevision: 2, preference: 'zh-Hans' },
+      input: { preference: 'zh-Hans' },
     })
 
     expect(
@@ -100,12 +89,9 @@ describe('@pact/contracts locale & structured i18n schemas', () => {
           direction: 'ltr',
           revision: 0,
         },
-        projectionVersion: 1,
-        reconciliationRequired: false,
       }),
     ).toMatchObject({
       effective: { locale: 'zh-Hans', direction: 'ltr' },
-      reconciliationRequired: false,
     })
   })
 

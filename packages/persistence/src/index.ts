@@ -13,7 +13,6 @@ export {
 
 export {
   DEFAULT_LOCALE_SETTINGS,
-  type LocaleSettingsMutation,
   type LocaleSettingsRepository,
 } from './locale-settings-repository.js'
 

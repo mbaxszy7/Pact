@@ -10,6 +10,7 @@ const BASE_TIME = '2026-11-16T10:00:00.000Z'
 function makePatch(overrides: {
   sessionId?: string
   title?: string
+  titlePlaceholderKind?: ConversationPatch['session']['titlePlaceholderKind']
   status?: ConversationPatch['session']['status']
   activity?: ConversationPatch['session']['activity']
   updatedAt?: string
@@ -28,6 +29,9 @@ function makePatch(overrides: {
     session: {
       id: sessionId,
       title: overrides.title ?? 'Auth fix',
+      ...(overrides.titlePlaceholderKind
+        ? { titlePlaceholderKind: overrides.titlePlaceholderKind }
+        : {}),
       titleSource: 'local',
       status: overrides.status ?? 'idle',
       activity: overrides.activity ?? { state: 'idle' },
@@ -762,5 +766,63 @@ describe('SessionNotificationProjector', () => {
       false,
     )
     expect(revoked).toEqual([{ kind: 'revoke', id: `native:${sessionId}:${requestId}`, sessionId }])
+  })
+
+  it('forwards sessionTitlePlaceholderKind on both first-observation and subsequent live pendingNativeInteractions', () => {
+    const projector = new SessionNotificationProjector()
+    const firstSession = randomUUID()
+    const firstRequest = randomUUID()
+
+    const firstEvents = projector.observe(
+      makePatch({
+        sessionId: firstSession,
+        title: 'New session',
+        titlePlaceholderKind: 'session',
+        status: 'waiting_for_user',
+        activity: { state: 'waiting_for_user', agentId: 'codex' },
+        pendingNativeInteractions: [makePendingInteraction(firstRequest, 'codex')],
+      }),
+      false,
+    )
+    expect(firstEvents).toMatchObject([
+      {
+        kind: 'raise',
+        id: `native:${firstSession}:${firstRequest}`,
+        sessionTitle: 'New session',
+        sessionTitlePlaceholderKind: 'session',
+      },
+    ])
+
+    const secondSession = randomUUID()
+    const secondRequest = randomUUID()
+    expect(
+      projector.observe(
+        makePatch({
+          sessionId: secondSession,
+          title: 'New session',
+          titlePlaceholderKind: 'session',
+        }),
+        false,
+      ),
+    ).toEqual([])
+    const liveEvents = projector.observe(
+      makePatch({
+        sessionId: secondSession,
+        title: 'New session',
+        titlePlaceholderKind: 'session',
+        status: 'waiting_for_user',
+        activity: { state: 'waiting_for_user', agentId: 'claude' },
+        pendingNativeInteractions: [makePendingInteraction(secondRequest, 'claude')],
+      }),
+      false,
+    )
+    expect(liveEvents).toMatchObject([
+      {
+        kind: 'raise',
+        id: `native:${secondSession}:${secondRequest}`,
+        sessionTitle: 'New session',
+        sessionTitlePlaceholderKind: 'session',
+      },
+    ])
   })
 })

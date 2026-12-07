@@ -101,7 +101,7 @@ export async function quitPact(
     const currentPage = page ?? (await app.firstWindow())
     const deadline = Date.now() + 15_000
     const closed = app.waitForEvent('close', { timeout: 15_000 })
-    const exit = currentPage.getByRole('button', { name: 'Exit Pact', exact: true })
+    const exit = currentPage.getByRole('button', { name: /^(?:Exit Pact|退出 Pact)$/u })
     await app.evaluate(({ app: nativeApp }) => {
       setImmediate(() => nativeApp.quit())
     })

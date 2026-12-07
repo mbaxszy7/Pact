@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import type { LocaleSettings, LocaleSnapshot, RpcResult } from '@pact/contracts'
+import type { LocaleSettings, RpcResult } from '@pact/contracts'
 
 import { IPC_CHANNELS } from '@pact/contracts'
 
@@ -55,48 +55,19 @@ function localeResponse(result: RpcResult<LocaleSettings>): UtilityTransportResu
 
 function createFakeUtilityClient(
   handler: (payload: UtilityRequestPayload) => Promise<UtilityTransportResult>,
-) {
-  const exitListeners = new Set<() => void>()
-  const recoveredListeners = new Set<() => void>()
-  const client: Pick<
-    UtilityProcessClient,
-    'request' | 'subscribeUtilityExit' | 'subscribeUtilityRecovered'
-  > = {
-    request: async (payload) => handler(payload),
-    subscribeUtilityExit: (listener) => {
-      exitListeners.add(listener)
-      return () => {
-        exitListeners.delete(listener)
-      }
-    },
-    subscribeUtilityRecovered: (listener) => {
-      recoveredListeners.add(listener)
-      return () => {
-        recoveredListeners.delete(listener)
-      }
-    },
-  }
+): Pick<UtilityProcessClient, 'request'> {
   return {
-    client,
-    emitExit: () => {
-      for (const listener of Array.from(exitListeners)) listener()
-    },
-    emitRecovered: () => {
-      for (const listener of Array.from(recoveredListeners)) listener()
-    },
-    exitListenerCount: () => exitListeners.size,
-    recoveredListenerCount: () => recoveredListeners.size,
+    request: async (payload) => handler(payload),
   }
 }
 
 describe('LocaleController, IPC trust & Utility locale handler', () => {
   it('resolves strict OS primary language, respects PACT_TEST_SYSTEM_LOCALE only when unpackaged, and handles empty OS list', () => {
-    const fake = createFakeUtilityClient(async () =>
+    const client = createFakeUtilityClient(async () =>
       localeResponse({ ok: true, value: { preference: 'system', revision: 0 } }),
     )
 
-    // Unpackaged honours PACT_TEST_SYSTEM_LOCALE.
-    const unpackaged = createLocaleController(fake.client, {
+    const unpackaged = createLocaleController(client, {
       isPackaged: false,
       getPreferredSystemLanguages: () => ['en-US'],
       env: { PACT_TEST_SYSTEM_LOCALE: 'zh-CN' },
@@ -105,18 +76,15 @@ describe('LocaleController, IPC trust & Utility locale handler', () => {
     expect(unpackaged.getSnapshot().effective.systemLocale).toBe('zh-Hans')
     unpackaged.dispose()
 
-    // Packaged strictly ignores PACT_TEST_SYSTEM_LOCALE and falls back to 'en' on empty preferred list.
-    const packagedEmpty = createLocaleController(fake.client, {
+    const packagedEmpty = createLocaleController(client, {
       isPackaged: true,
       getPreferredSystemLanguages: () => [],
       env: { PACT_TEST_SYSTEM_LOCALE: 'zh-Hans' },
     })
     expect(packagedEmpty.getEffectiveLocale()).toBe('en')
-    expect(packagedEmpty.getSnapshot().effective.systemLocale).toBe('en')
     packagedEmpty.dispose()
 
-    // Secondary Chinese in OS list still resolves to 'en'.
-    const secondaryZh = createLocaleController(fake.client, {
+    const secondaryZh = createLocaleController(client, {
       isPackaged: true,
       getPreferredSystemLanguages: () => ['en-US', 'zh-Hans-CN'],
       env: {},
@@ -125,20 +93,20 @@ describe('LocaleController, IPC trust & Utility locale handler', () => {
     secondaryZh.dispose()
   })
 
-  it('rejects untrusted frames BEFORE parsing input, returns cached snapshot by default, and coalesces refresh reads', async () => {
-    let getCalls = 0
-    let resolveRead: ((result: UtilityTransportResult) => void) | undefined
-    const fake = createFakeUtilityClient(async (payload) => {
+  it('rejects untrusted frames BEFORE parsing input, updates last-write-wins, and broadcasts changes', async () => {
+    let saved: LocaleSettings = { preference: 'system', revision: 0 }
+    const client = createFakeUtilityClient(async (payload) => {
       if (payload.type === 'locale.get.request') {
-        getCalls += 1
-        return new Promise<UtilityTransportResult>((resolve) => {
-          resolveRead = resolve
-        })
+        return localeResponse({ ok: true, value: saved })
       }
-      return localeResponse({ ok: true, value: { preference: 'zh-Hans', revision: 1 } })
+      if (payload.type === 'locale.update.request') {
+        saved = { preference: payload.input.preference, revision: saved.revision + 1 }
+        return localeResponse({ ok: true, value: saved })
+      }
+      throw new Error(`Unexpected payload: ${payload.type}`)
     })
 
-    const controller = createLocaleController(fake.client, {
+    const controller = createLocaleController(client, {
       isPackaged: false,
       getPreferredSystemLanguages: () => ['en-US'],
     })
@@ -160,173 +128,46 @@ describe('LocaleController, IPC trust & Utility locale handler', () => {
     }
 
     const disposeIpc = registerLocaleIpcHandlers(trust, controller)
-
     const getHandler = ipcHarness.handlers.get(IPC_CHANNELS.localeGet)!
     const updateHandler = ipcHarness.handlers.get(IPC_CHANNELS.localeUpdate)!
 
-    // Untrusted frame must fail BEFORE schema parsing even on malformed payload.
-    await expect(getHandler({}, { invalid: true })).rejects.toThrow('Untrusted frame rejected')
+    expect(() => getHandler({})).toThrow('Untrusted frame rejected')
     await expect(updateHandler({}, 'malformed')).rejects.toThrow('Untrusted frame rejected')
-    expect(getCalls).toBe(0)
 
     trustShouldThrow = false
 
-    // Default localeGet returns cached snapshot immediately without hitting Utility.
-    const cached = await getHandler({})
-    expect(cached).toMatchObject({
+    expect(getHandler({})).toMatchObject({
       ok: true,
       value: {
         requested: { preference: 'system', revision: 0 },
         effective: { locale: 'en' },
-        reconciliationRequired: false,
       },
     })
-    expect(getCalls).toBe(0)
 
-    // Parallel refresh: true calls share a single in-flight readback.
-    const refreshA = getHandler({}, { refresh: true })
-    const refreshB = getHandler({}, { refresh: true })
-    expect(getCalls).toBe(1)
-    resolveRead?.(localeResponse({ ok: true, value: { preference: 'zh-Hans', revision: 2 } }))
-    const [resA, resB] = await Promise.all([refreshA, refreshB])
-    expect(resA).toEqual(resB)
-    expect(resA).toMatchObject({
+    await expect(updateHandler({}, { preference: 'zh-Hans' })).resolves.toMatchObject({
       ok: true,
       value: {
-        requested: { preference: 'zh-Hans', revision: 2 },
-        effective: { locale: 'zh-Hans', revision: 2 },
-        reconciliationRequired: false,
+        requested: { preference: 'zh-Hans', revision: 1 },
+        effective: { locale: 'zh-Hans', revision: 1 },
       },
     })
     expect(sentPayloads).toHaveLength(1)
 
-    // Invalid input from trusted frame returns structured VALIDATION error.
-    await expect(
-      updateHandler({}, { expectedRevision: -1, preference: 'fr' }),
-    ).resolves.toMatchObject({
+    await expect(updateHandler({}, { preference: 'fr' })).resolves.toMatchObject({
       ok: false,
-      error: { code: 'VALIDATION', messageKey: 'locale.error.invalid' },
+      error: { code: 'VALIDATION' },
     })
 
     disposeIpc()
     expect(ipcHarness.handlers.size).toBe(0)
     controller.dispose()
-    expect(fake.exitListenerCount()).toBe(0)
-    expect(fake.recoveredListenerCount()).toBe(0)
   })
 
-  it('locks writes on startup timeout, Utility exit, and UNCERTAIN reply until zero-write readback reconciles', async () => {
-    let saved: LocaleSettings = { preference: 'zh-Hans', revision: 1 }
-    let reads = 0
-    let writes = 0
-    let failNextRead = true
-    let uncertainNextWrite = false
-
-    const fake = createFakeUtilityClient(async (payload) => {
-      if (payload.type === 'locale.get.request') {
-        reads += 1
-        if (failNextRead) {
-          failNextRead = false
-          return {
-            kind: 'unknown-delivery',
-            error: { code: 'TIMEOUT', message: 'Startup locale read timed out.' },
-          }
-        }
-        return localeResponse({ ok: true, value: saved })
-      }
-      if (payload.type !== 'locale.update.request') {
-        throw new Error(`Unexpected payload type: ${payload.type}`)
-      }
-      writes += 1
-      if (uncertainNextWrite) {
-        uncertainNextWrite = false
-        return {
-          kind: 'unknown-delivery',
-          error: { code: 'TIMEOUT', message: 'Lost reply.' },
-        }
-      }
-      saved = { preference: payload.input.preference, revision: saved.revision + 1 }
-      return localeResponse({ ok: true, value: saved })
-    })
-
-    const controller = createLocaleController(fake.client, {
-      isPackaged: false,
-      getPreferredSystemLanguages: () => ['en-US'],
-    })
-    const published: LocaleSnapshot[] = []
-    controller.subscribe((snapshot) => published.push(snapshot))
-
-    // Startup read timeout marks reconciliationRequired=true and blocks blind writes.
-    await expect(controller.refresh()).resolves.toMatchObject({
-      ok: false,
-      error: { code: 'TIMEOUT' },
-    })
-    expect(controller.getSnapshot().reconciliationRequired).toBe(true)
-    await expect(
-      controller.update({ expectedRevision: 0, preference: 'zh-Hans' }),
-    ).resolves.toMatchObject({
-      ok: false,
-      error: { code: 'UNCERTAIN', messageKey: 'locale.error.uncertain' },
-    })
-    expect(writes).toBe(0)
-
-    // Zero-write readback reconciles confirmed zh-Hans and unlocks writes.
-    await expect(controller.refresh()).resolves.toMatchObject({
-      ok: true,
-      value: {
-        requested: { preference: 'zh-Hans', revision: 1 },
-        effective: { locale: 'zh-Hans', revision: 1 },
-        reconciliationRequired: false,
-      },
-    })
-
-    // Lost-reply UNCERTAIN locks writes until reconciled.
-    uncertainNextWrite = true
-    await expect(
-      controller.update({ expectedRevision: 1, preference: 'en' }),
-    ).resolves.toMatchObject({
-      ok: false,
-      error: { code: 'UNCERTAIN', messageKey: 'locale.error.uncertain' },
-    })
-    expect(controller.getSnapshot().reconciliationRequired).toBe(true)
-    expect(controller.getEffectiveLocale()).toBe('zh-Hans')
-    await expect(
-      controller.update({ expectedRevision: 1, preference: 'en' }),
-    ).resolves.toMatchObject({
-      ok: false,
-      error: { code: 'UNCERTAIN' },
-    })
-    expect(writes).toBe(1)
-
-    // Utility exit keeps cached zh-Hans intact with writes locked; recovery triggers 1 readback to unlock.
-    fake.emitExit()
-    expect(controller.getEffectiveLocale()).toBe('zh-Hans')
-    expect(controller.getSnapshot().reconciliationRequired).toBe(true)
-    const readsBeforeRecovery = reads
-    fake.emitRecovered()
-    await vi.waitFor(() => expect(controller.getSnapshot().reconciliationRequired).toBe(false))
-    expect(reads).toBe(readsBeforeRecovery + 1)
-
-    // Subsequent update succeeds.
-    await expect(
-      controller.update({ expectedRevision: 1, preference: 'en' }),
-    ).resolves.toMatchObject({
-      ok: true,
-      value: {
-        requested: { preference: 'en', revision: 2 },
-        effective: { locale: 'en', revision: 2 },
-        reconciliationRequired: false,
-      },
-    })
-    expect(published.at(-1)?.effective.locale).toBe('en')
-    controller.dispose()
-  })
-
-  it('enforces the <= 16 Main listener cap and validates Utility handleLocaleRequest CAS conflicts', () => {
-    const fake = createFakeUtilityClient(async () =>
+  it('enforces the <= 16 Main listener cap and validates Utility handleLocaleRequest', () => {
+    const client = createFakeUtilityClient(async () =>
       localeResponse({ ok: true, value: { preference: 'system', revision: 0 } }),
     )
-    const controller = createLocaleController(fake.client, {
+    const controller = createLocaleController(client, {
       isPackaged: false,
       getPreferredSystemLanguages: () => ['en-US'],
     })
@@ -342,7 +183,7 @@ describe('LocaleController, IPC trust & Utility locale handler', () => {
 
     const mockRepo = {
       get: () => ({ preference: 'zh-Hans' as const, revision: 3 }),
-      update: () => ({ status: 'conflict' as const, currentRevision: 3 }),
+      update: () => ({ preference: 'en' as const, revision: 4 }),
     }
     expect(
       handleLocaleRequest(mockRepo, {
@@ -354,16 +195,8 @@ describe('LocaleController, IPC trust & Utility locale handler', () => {
       handleLocaleRequest(mockRepo, {
         type: 'locale.update.request',
         requestId: randomUUID(),
-        input: { expectedRevision: 2, preference: 'en' },
+        input: { preference: 'en' },
       }),
-    ).toEqual({
-      ok: false,
-      error: {
-        code: 'CONFLICT',
-        message: 'Language settings changed elsewhere (revision 3). Try again.',
-        messageKey: 'locale.error.conflict',
-        messageParams: { revision: '3' },
-      },
-    })
+    ).toEqual({ ok: true, value: { preference: 'en', revision: 4 } })
   })
 })

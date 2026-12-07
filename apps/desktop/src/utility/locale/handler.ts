@@ -12,12 +12,11 @@ type LocaleRepository = PactDatabase['localeSettingsRepository']
 const unavailable: AppError = {
   code: 'INTERNAL',
   message: 'Language settings are temporarily unavailable.',
-  messageKey: 'locale.error.unavailable',
 }
 
 /**
  * Bridges Utility locale RPC requests to SQLite.
- * Strictly zero-translation: returns only authoritative persisted settings and structured keys.
+ * Strictly zero-translation: returns only authoritative persisted settings.
  */
 export function handleLocaleRequest(
   repository: LocaleRepository,
@@ -27,21 +26,7 @@ export function handleLocaleRequest(
     if (request.type === 'locale.get.request') {
       return { ok: true, value: repository.get() }
     }
-
-    const outcome = repository.update(request.input)
-    if (outcome.status === 'conflict') {
-      return {
-        ok: false,
-        error: {
-          code: 'CONFLICT',
-          message: `Language settings changed elsewhere (revision ${outcome.currentRevision}). Try again.`,
-          messageKey: 'locale.error.conflict',
-          messageParams: { revision: String(outcome.currentRevision) },
-        },
-      }
-    }
-
-    return { ok: true, value: outcome.settings }
+    return { ok: true, value: repository.update(request.input) }
   } catch {
     return { ok: false, error: unavailable }
   }
