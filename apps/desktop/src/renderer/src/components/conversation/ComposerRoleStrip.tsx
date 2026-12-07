@@ -258,11 +258,12 @@ export function ComposerRoleStrip({
           {onOpenSessionSettings ? (
             <button
               type="button"
+              disabled={disabled}
               onClick={() => {
                 hidePopoverSafely(popoverRef.current)
                 onOpenSessionSettings()
               }}
-              className="cursor-pointer font-medium text-focus hover:underline focus-visible:outline-2 focus-visible:outline-focus"
+              className="cursor-pointer font-medium text-focus hover:underline focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45 disabled:no-underline"
             >
               {t('conversation.composer.roster_edit_aria')}
             </button>

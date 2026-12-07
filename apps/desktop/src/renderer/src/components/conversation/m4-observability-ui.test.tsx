@@ -6,7 +6,9 @@ import {
   BUILTIN_ADVISOR_ROLE_ID,
   defaultBuiltInAdvisorRole,
   LEAD_ROLE_ID,
+  type AgentRun,
   type CollaborationSession,
+  type ConversationMessage,
   type DefaultSessionSettings,
   type DefaultSessionSettingsEditorState,
   type DesktopBridge,
@@ -15,13 +17,15 @@ import {
 } from '@pact/contracts'
 
 import { DefaultSessionSettingsView } from '../settings/session/DefaultSessionSettingsView'
-import { buildComposerRoleSummaries, ComposerRoleStrip } from './ComposerRoleStrip'
+import { ComposerRoleStrip, buildComposerRoleSummaries } from './ComposerRoleStrip'
+import { findLatestForkableMessageId } from './conversation-view-helpers'
 import { LoopBreakerBar, useLoopBreakerControl } from './LoopBreakerBar'
 import { PermissionMenu } from './PermissionMenu'
 import {
   formatCompactDuration,
   formatCompactTokens,
   SessionUsageControl,
+  useSessionUsage,
 } from './SessionUsageControl'
 
 afterEach(() => {
@@ -621,4 +625,604 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
     // Must STILL keep 2 items (336 <= 376), NOT double-deduct 56px (376 - 56 = 320 < 336 -> 1)
     expect(container.querySelectorAll('[data-pact-role-strip-item]').length).toBe(2)
   })
+
+  it('4D: PermissionMenu Full access confirmation covers writable specialist roles alongside writable Lead', () => {
+    const session = makeSession({
+      lead: {
+        agentId: 'claude',
+        model: null,
+        effort: null,
+        speed: 'native',
+        capability: 'write',
+        permissionMode: 'ask',
+      },
+      roles: [
+        {
+          id: '55555555-5555-4555-8555-555555555555',
+          slug: 'frontend',
+          isBuiltin: false,
+          displayName: 'Frontend',
+          specialty: 'UI',
+          capability: 'write',
+          agentId: 'codex',
+          model: null,
+          effort: null,
+          instructions: '',
+          position: 0,
+          definitionRevision: 1,
+          retiredAt: null,
+        },
+      ],
+    })
+    render(
+      <PermissionMenu
+        session={session}
+        onSave={vi.fn<() => Promise<boolean>>(async () => true)}
+        onNotice={vi.fn<(msg: string) => void>()}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: /Full access/, hidden: true }))
+    expect(screen.getByText(/Applies only to Writable roles in this session\./)).toBeTruthy()
+  })
+
+  it('4D: DefaultSessionSettingsView omits permissionMode instead of forging confirmedFullAccess when switched all-readonly', () => {
+    const now = '2026-12-08T00:00:00.000Z'
+    const onSave =
+      vi.fn<
+        (
+          settings: DefaultSessionSettings,
+          options?: { confirmedFullAccess?: boolean | undefined },
+        ) => void
+      >()
+    const baseSettings: DefaultSessionSettings = {
+      lead: {
+        agentId: 'claude',
+        model: null,
+        effort: null,
+        speed: 'native',
+        capability: 'write',
+      },
+      roles: [],
+      permissionMode: 'full',
+    }
+    const editorState: DefaultSessionSettingsEditorState = {
+      current: {
+        settings: baseSettings,
+        updatedAt: now,
+      },
+      modelCatalogs: {
+        claude: { agentId: 'claude', status: 'available', models: [], checkedAt: now },
+        codex: { agentId: 'codex', status: 'available', models: [], checkedAt: now },
+        agy: { agentId: 'agy', status: 'available', models: [], checkedAt: now },
+      },
+    }
+    render(
+      <DefaultSessionSettingsView
+        editorState={editorState}
+        loading={false}
+        saving={false}
+        firstUse={false}
+        onRetry={vi.fn<() => void>()}
+        onSave={onSave}
+      />,
+    )
+    // Uncheck full access confirmation, then change Lead to read-only so Save becomes enabled.
+    const checkbox = screen.getByRole('checkbox')
+    fireEvent.click(checkbox)
+    fireEvent.click(screen.getByRole('button', { name: 'Read-only' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save defaults' }))
+    expect(onSave).toHaveBeenCalledTimes(1)
+    expect(onSave.mock.calls[0]?.[0].permissionMode).toBeUndefined()
+    expect(onSave.mock.calls[0]?.[1]).toBeUndefined()
+  })
+
+  it('4A: popover root omits flex display override, single-flights usage reads, overlays live ticks, and follows typed @role', async () => {
+    const getSessionUsage = vi.fn<NonNullable<DesktopBridge['getSessionUsage']>>(async () => ({
+      ok: true as const,
+      value: {
+        sessionId: '11111111-1111-4111-8111-111111111111',
+        roleContexts: [
+          {
+            roleId: LEAD_ROLE_ID,
+            roleSlug: LEAD_ROLE_ID,
+            roleDisplayName: 'Lead',
+            agentId: 'claude',
+            contextUsedTokens: 40_000,
+            contextWindowTokens: 200_000,
+            updatedAt: '2026-12-08T00:00:00.000Z',
+          },
+        ],
+        roleTotals: [],
+      },
+    }))
+    Reflect.set(window, 'pact', { getSessionUsage })
+    const session = makeSession({
+      roles: [
+        {
+          id: '55555555-5555-4555-8555-555555555555',
+          slug: 'frontend',
+          isBuiltin: false,
+          displayName: 'Frontend',
+          specialty: 'UI',
+          capability: 'write',
+          agentId: 'codex',
+          model: null,
+          effort: null,
+          instructions: '',
+          position: 0,
+          definitionRevision: 1,
+          retiredAt: null,
+        },
+      ],
+    })
+    const baseRun: AgentRun = {
+      id: 'run-1',
+      sessionId: session.id,
+      userMessageId: 'msg-1',
+      agentId: 'claude',
+      roleId: LEAD_ROLE_ID,
+      status: 'running',
+      attemptCount: 1,
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      createdAt: '2026-12-08T00:00:00.000Z',
+      updatedAt: '2026-12-08T00:00:01.000Z',
+      usage: { contextUsedTokens: 60_000, contextWindowTokens: 200_000 },
+    }
+    const view = render(
+      <SessionUsageProbe
+        session={session}
+        latestRun={baseRun}
+        activeRun={baseRun}
+        roleSlug="frontend"
+      />,
+    )
+    await waitFor(() => {
+      expect(getSessionUsage).toHaveBeenCalledTimes(1)
+    })
+    // Streaming usage ticks on the same running run must NOT trigger additional DB snapshot fetches.
+    view.rerender(
+      <SessionUsageProbe
+        session={session}
+        latestRun={{ ...baseRun, updatedAt: '2026-12-08T00:00:02.000Z' }}
+        activeRun={{
+          ...baseRun,
+          updatedAt: '2026-12-08T00:00:02.000Z',
+          usage: { contextUsedTokens: 100_000, contextWindowTokens: 200_000 },
+        }}
+        roleSlug="frontend"
+      />,
+    )
+    expect(getSessionUsage).toHaveBeenCalledTimes(1)
+    expect(
+      view.container.querySelector('[data-probe-target]')?.getAttribute('data-probe-target'),
+    ).toBe('55555555-5555-4555-8555-555555555555')
+    expect(view.container.querySelector('[data-probe-used]')?.getAttribute('data-probe-used')).toBe(
+      '100000',
+    )
+
+    // Popover root itself must NOT have Tailwind `flex` class so `[popover]:not(:popover-open)` keeps `display: none`.
+    const usageView = render(
+      <SessionUsageControl
+        sessionId={session.id}
+        usage={{
+          sessionId: session.id,
+          roleContexts: [
+            {
+              roleId: LEAD_ROLE_ID,
+              roleSlug: LEAD_ROLE_ID,
+              roleDisplayName: 'Lead',
+              agentId: 'claude',
+              contextUsedTokens: 160_000,
+              contextWindowTokens: 200_000,
+              updatedAt: '2026-12-08T00:00:00.000Z',
+            },
+          ],
+          roleTotals: [],
+        }}
+        targetRoleId={LEAD_ROLE_ID}
+        isSideChat={false}
+      />,
+    )
+    const popoverEl = usageView.container.querySelector('[data-pact-usage-popover]')
+    expect(popoverEl?.className.split(/\s+/u)).not.toContain('flex')
+  })
+
+  it('4A: findLatestForkableMessageId excludes background reports, non-canonical snapshots, and blocked sessions', () => {
+    const now = '2026-12-08T00:00:00.000Z'
+    const canonical: ConversationMessage = {
+      id: 'msg-canonical',
+      sessionId: '11111111-1111-4111-8111-111111111111',
+      role: 'assistant',
+      agentId: 'claude',
+      content: 'ok',
+      contentRevision: 1,
+      sequence: 1,
+      state: 'complete',
+      createdAt: now,
+      updatedAt: now,
+    }
+    const bgReport: ConversationMessage = {
+      ...canonical,
+      id: 'msg-bg',
+      sequence: 2,
+      sourceMessageId: 'msg-user-1',
+    }
+    const nonCanonical: ConversationMessage = {
+      ...canonical,
+      id: 'msg-noncanon',
+      outputSnapshot: {
+        ordinal: 1,
+        frozen: false,
+        canonical: false,
+        order: { sequence: 3, rank: 1, id: 'msg-noncanon' },
+      },
+    }
+    expect(
+      findLatestForkableMessageId({
+        isSideChat: false,
+        canFork: true,
+        forkBlocked: false,
+        busy: false,
+        hasNewer: false,
+        messages: [canonical, bgReport, nonCanonical],
+      }),
+    ).toBe('msg-canonical')
+    expect(
+      findLatestForkableMessageId({
+        isSideChat: false,
+        canFork: true,
+        forkBlocked: true,
+        busy: false,
+        hasNewer: false,
+        messages: [canonical],
+      }),
+    ).toBeUndefined()
+  })
+
+  it('4A: findLatestForkableMessageId skips delegated specialist replies (via message or runsById) while keeping direct @role replies', () => {
+    const now = '2026-12-08T00:00:00.000Z'
+    const sessionId = '11111111-1111-4111-8111-111111111111'
+    const roleId = '55555555-5555-4555-8555-555555555555'
+    const leadReply: ConversationMessage = {
+      id: 'msg-lead',
+      sessionId,
+      role: 'assistant',
+      agentId: 'claude',
+      roleId: LEAD_ROLE_ID,
+      content: 'Lead reply',
+      contentRevision: 1,
+      sequence: 1,
+      state: 'complete',
+      createdAt: now,
+      updatedAt: now,
+    }
+    const directRoleReply: ConversationMessage = {
+      ...leadReply,
+      id: 'msg-direct-role',
+      roleId,
+      roleSlug: 'frontend',
+      sequence: 2,
+    }
+    const delegatedByMessage: ConversationMessage = {
+      ...leadReply,
+      id: 'msg-delegated-msg',
+      roleId,
+      delegationId: 'del-1',
+      sequence: 3,
+    }
+    const delegatedByRun: ConversationMessage = {
+      ...leadReply,
+      id: 'msg-delegated-run',
+      roleId: undefined,
+      runId: 'run-delegated',
+      sequence: 4,
+    }
+    const runsById = new Map<string, AgentRun>([
+      [
+        'run-delegated',
+        {
+          id: 'run-delegated',
+          sessionId,
+          userMessageId: 'msg-user',
+          agentId: 'codex',
+          roleId,
+          delegationId: 'del-2',
+          status: 'completed',
+          attemptCount: 1,
+          settingsRevision: 1,
+          model: null,
+          effort: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    ])
+    expect(
+      findLatestForkableMessageId({
+        isSideChat: false,
+        canFork: true,
+        forkBlocked: false,
+        busy: false,
+        hasNewer: false,
+        messages: [leadReply, directRoleReply, delegatedByMessage, delegatedByRun],
+        runsById,
+      }),
+    ).toBe('msg-direct-role')
+  })
+
+  it('4A: single-flights session usage across view remounts (A -> B -> A) and avoids unmounted follow-up reads', async () => {
+    type UsageRes = Awaited<ReturnType<NonNullable<DesktopBridge['getSessionUsage']>>>
+    const resolvers: Array<(value: UsageRes) => void> = []
+    const getSessionUsage = vi.fn<NonNullable<DesktopBridge['getSessionUsage']>>(
+      () =>
+        new Promise<UsageRes>((resolve) => {
+          resolvers.push(resolve)
+        }),
+    )
+    Reflect.set(window, 'pact', { getSessionUsage })
+    const sessionA = { ...makeSession(), id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }
+    const sessionB = { ...makeSession(), id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' }
+    const runA: AgentRun = {
+      id: 'run-a',
+      sessionId: sessionA.id,
+      userMessageId: 'u1',
+      agentId: 'claude',
+      roleId: LEAD_ROLE_ID,
+      status: 'completed',
+      attemptCount: 1,
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      createdAt: '2026-12-08T00:00:00.000Z',
+      updatedAt: '2026-12-08T00:00:00.000Z',
+    }
+    const runB: AgentRun = { ...runA, id: 'run-b', sessionId: sessionB.id }
+
+    const firstA = render(
+      <SessionUsageProbe session={sessionA} latestRun={runA} activeRun={undefined} roleSlug="" />,
+    )
+    await waitFor(() => expect(getSessionUsage).toHaveBeenCalledTimes(1))
+    // Unmount A (switch to B) and remount fresh A while A's first RPC is still in flight.
+    firstA.unmount()
+    const mountB = render(
+      <SessionUsageProbe session={sessionB} latestRun={runB} activeRun={undefined} roleSlug="" />,
+    )
+    await waitFor(() => expect(getSessionUsage).toHaveBeenCalledTimes(2))
+    mountB.unmount()
+    const secondA = render(
+      <SessionUsageProbe session={sessionA} latestRun={runA} activeRun={undefined} roleSlug="" />,
+    )
+    // Must reuse in-flight A request instead of issuing a second concurrent A read.
+    expect(
+      getSessionUsage.mock.calls.filter(([input]) => input.sessionId === sessionA.id),
+    ).toHaveLength(1)
+
+    // Unmount secondA BEFORE resolving A's first RPC -> no follow-up read should fire after unmount.
+    secondA.unmount()
+    await act(async () => {
+      resolvers[0]?.({
+        ok: true,
+        value: { sessionId: sessionA.id, roleContexts: [], roleTotals: [] },
+      })
+      resolvers[1]?.({
+        ok: true,
+        value: { sessionId: sessionB.id, roleContexts: [], roleTotals: [] },
+      })
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(
+      getSessionUsage.mock.calls.filter(([input]) => input.sessionId === sessionA.id),
+    ).toHaveLength(1)
+  })
+
+  it('4A: overlayLiveRunUsage omits stale window, preserves newer compacted snapshot, ignores ephemeral roles, and renders 0%/100% cache boundaries', async () => {
+    const session = {
+      ...makeSession({
+        roles: [
+          {
+            ...defaultBuiltInAdvisorRole('codex'),
+            model: 'gpt-5.4',
+            definitionRevision: 1,
+            retiredAt: null,
+          },
+        ],
+      }),
+      id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+    }
+    const getSessionUsage = vi.fn<NonNullable<DesktopBridge['getSessionUsage']>>(async () => ({
+      ok: true as const,
+      value: {
+        sessionId: session.id,
+        roleContexts: [
+          {
+            roleId: LEAD_ROLE_ID,
+            roleSlug: LEAD_ROLE_ID,
+            roleDisplayName: 'Lead',
+            agentId: 'claude',
+            contextUsedTokens: 45_000,
+            contextWindowTokens: 200_000,
+            updatedAt: '2026-12-08T00:00:05.000Z',
+          },
+        ],
+        roleTotals: [],
+      },
+    }))
+    Reflect.set(window, 'pact', { getSessionUsage })
+
+    // 1. Older live run sample (00:00:03) must NOT overwrite newer compacted snapshot (00:00:05).
+    const olderLive: AgentRun = {
+      id: 'run-live',
+      sessionId: session.id,
+      userMessageId: 'u1',
+      agentId: 'claude',
+      roleId: LEAD_ROLE_ID,
+      status: 'running',
+      attemptCount: 1,
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      createdAt: '2026-12-08T00:00:00.000Z',
+      updatedAt: '2026-12-08T00:00:03.000Z',
+      usage: { contextUsedTokens: 150_000, contextWindowTokens: 200_000 },
+    }
+    const view = render(
+      <SessionUsageProbe
+        session={session}
+        latestRun={olderLive}
+        activeRun={olderLive}
+        roleSlug=""
+      />,
+    )
+    await waitFor(() =>
+      expect(
+        view.container.querySelector('[data-probe-used]')?.getAttribute('data-probe-used'),
+      ).toBe('45000'),
+    )
+
+    // 2. Newer live run without contextWindowTokens must NOT borrow stale 200k window.
+    const newerUnknownWindow: AgentRun = {
+      ...olderLive,
+      updatedAt: '2026-12-08T00:00:06.000Z',
+      usage: { contextUsedTokens: 80_000 },
+    }
+    view.rerender(
+      <SessionUsageProbe
+        session={session}
+        latestRun={newerUnknownWindow}
+        activeRun={newerUnknownWindow}
+        roleSlug=""
+      />,
+    )
+    expect(view.container.querySelector('[data-probe-used]')?.getAttribute('data-probe-used')).toBe(
+      '80000',
+    )
+    expect(
+      view.container.querySelector('[data-probe-window]')?.getAttribute('data-probe-window'),
+    ).toBe('')
+
+    // 3. Ephemeral cold specialist live run must NOT enter roleContexts.
+    const ephemeralRun: AgentRun = {
+      ...olderLive,
+      id: 'run-ephemeral',
+      roleId: 'builtin:advisor',
+      roleSlug: 'advisor',
+      rolePersistence: 'ephemeral_cold',
+      updatedAt: '2026-12-08T00:00:07.000Z',
+      usage: { contextUsedTokens: 12_000, contextWindowTokens: 128_000 },
+    }
+    view.rerender(
+      <SessionUsageProbe
+        session={session}
+        latestRun={olderLive}
+        activeRun={ephemeralRun}
+        roleSlug=""
+      />,
+    )
+    expect(
+      view.container.querySelector('[data-probe-contexts]')?.getAttribute('data-probe-contexts'),
+    ).toBe(LEAD_ROLE_ID)
+
+    // 4. Cache hit percent boundaries: exact 0%, rounded 0%, 100%, and zero-denominator omitted.
+    const boundaries = render(
+      <SessionUsageControl
+        sessionId={session.id}
+        targetRoleId={LEAD_ROLE_ID}
+        isSideChat={false}
+        usage={{
+          sessionId: session.id,
+          roleContexts: [],
+          roleTotals: [
+            {
+              roleId: LEAD_ROLE_ID,
+              roleSlug: LEAD_ROLE_ID,
+              roleDisplayName: 'ExactZero',
+              agentId: 'claude',
+              capability: 'write',
+              runCount: 1,
+              inputTokens: 100,
+              outputTokens: 50,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 20,
+              durationMs: 500,
+            },
+            {
+              roleId: 'role-round-zero',
+              roleSlug: 'round-zero',
+              roleDisplayName: 'RoundZero',
+              agentId: 'codex',
+              capability: 'read_only',
+              runCount: 1,
+              inputTokens: 10_000,
+              outputTokens: 10,
+              cacheReadTokens: 1,
+              cacheWriteTokens: 0,
+              durationMs: 500,
+            },
+            {
+              roleId: 'role-full',
+              roleSlug: 'full',
+              roleDisplayName: 'FullCache',
+              agentId: 'agy',
+              capability: 'read_only',
+              runCount: 1,
+              inputTokens: 0,
+              outputTokens: 10,
+              cacheReadTokens: 500,
+              cacheWriteTokens: 0,
+              durationMs: 500,
+            },
+            {
+              roleId: 'role-empty',
+              roleSlug: 'empty',
+              roleDisplayName: 'NoDenom',
+              agentId: 'claude',
+              capability: 'read_only',
+              runCount: 1,
+              inputTokens: 0,
+              outputTokens: 25,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              durationMs: 500,
+            },
+          ],
+        }}
+      />,
+    )
+    expect(boundaries.getAllByText('0% cached')).toHaveLength(2)
+    expect(boundaries.getByText('100% cached')).toBeTruthy()
+    const noDenomRow = boundaries.container.querySelector('[data-pact-usage-role-row="role-empty"]')
+    expect(noDenomRow?.textContent).not.toContain('cached')
+  })
 })
+
+function SessionUsageProbe({
+  session,
+  latestRun,
+  activeRun,
+  roleSlug,
+}: {
+  session: CollaborationSession
+  latestRun: AgentRun
+  activeRun: AgentRun | undefined
+  roleSlug: string
+}): React.JSX.Element {
+  const result = useSessionUsage({
+    session,
+    isSideChat: false,
+    latestRun,
+    activeRun,
+    resolvedComposerRoute: roleSlug ? { type: 'role', roleSlug } : undefined,
+  })
+  const leadCtx = result.usage?.roleContexts.find((item) => item.roleId === LEAD_ROLE_ID)
+  return (
+    <div
+      data-probe-target={result.targetRoleId}
+      data-probe-used={String(leadCtx?.contextUsedTokens ?? '')}
+      data-probe-window={String(leadCtx?.contextWindowTokens ?? '')}
+      data-probe-contexts={(result.usage?.roleContexts ?? []).map((c) => c.roleId).join(',')}
+    />
+  )
+}

@@ -286,15 +286,18 @@ export function DefaultSessionSettingsView({
               data-busy={saving}
               aria-busy={saving}
               onClick={() => {
-                const payload: DefaultSessionSettings =
-                  !hasWritableRole &&
-                  settings.permissionMode === 'full' &&
-                  savedPermissionMode !== 'full'
-                    ? savedPermissionMode
-                      ? { ...settings, permissionMode: savedPermissionMode }
-                      : { lead: settings.lead, roles: settings.roles }
-                    : settings
-                if (payload.permissionMode === 'full') {
+                if (needsFullAccessConfirmation) return
+                const preserveExistingPermission =
+                  !hasWritableRole ||
+                  (settings.permissionMode === savedPermissionMode &&
+                    savedPermissionMode !== undefined)
+                const permissionChangedToFull =
+                  !preserveExistingPermission && settings.permissionMode === 'full'
+                if (permissionChangedToFull && !isFullAccessConfirmed) return
+                const payload: DefaultSessionSettings = preserveExistingPermission
+                  ? { lead: settings.lead, roles: settings.roles }
+                  : settings
+                if (permissionChangedToFull) {
                   onSave(payload, { confirmedFullAccess: true })
                 } else {
                   onSave(payload)

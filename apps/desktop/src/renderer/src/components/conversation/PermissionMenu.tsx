@@ -127,8 +127,10 @@ export function PermissionMenu({
       </div>
     )
   }
+  const hasWritableSpecialist = hasActiveWritableRole(session.settings.roles)
   const roleLabel =
-    agent === session.settings.lead.agentId && session.settings.lead.capability === 'read_only'
+    agent === session.settings.lead.agentId &&
+    (session.settings.lead.capability === 'read_only' || hasWritableSpecialist)
       ? t('conversation.permission.writable_roles')
       : t('conversation.role.lead')
   const fallbackMode: SessionPermissionMode = agent === 'codex' ? 'native' : 'ask'

@@ -689,7 +689,8 @@ export const enWorkspaceCatalog = {
   'scripts.error.draft_too_large': 'Draft is too large to insert terminal output.',
   'scripts.error.draft_locked': 'Couldn’t update the draft right now.',
   'scripts.draft.command_exit': '`$ {command}` (exit {code})',
-  'scripts.draft.terminal_exit': '{title} (exit {code})',
+  'scripts.draft.terminal_exit': 'Terminal `{title}` (exit {code})',
+  'scripts.draft.terminal_only': 'Terminal `{title}`',
   'scripts.draft.truncated_note': '(showing last output)',
   'scripts.draft.empty_output': '(no terminal output)',
 } as const

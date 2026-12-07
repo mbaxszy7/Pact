@@ -26,6 +26,7 @@ import {
   counterpartAgent,
   DEFAULT_COLLABORATION_LIMITS,
   isCollaborationOpenMode,
+  isConversationBackgroundReport,
   LEAD_ROLE_ID,
   parseComposerCommandPrefix,
   resolveActiveRoles,
@@ -34,11 +35,17 @@ import {
 import { getCachedDateTimeFormat } from '@pact/i18n'
 
 import type { ComposerDocument } from './composer-document'
+import type { ComposerEditorHandle } from './ComposerEditor'
 import type { DraftImage } from './image-client'
 import type { ConversationComposerMention } from './useConversation'
 import type { WorkspaceChangesList } from './WorkspaceChangesCard'
 
-import { composerHasContent, resolveComposerRoute } from './composer-document'
+import { assertComposerEditCapacity } from './composer-capacity'
+import {
+  composerHasContent,
+  replaceComposerDocument,
+  resolveComposerRoute,
+} from './composer-document'
 
 export const EMPTY_SKILLS: SkillSelection[] = []
 export const EMPTY_IMAGES: readonly DraftImage[] = []
@@ -755,4 +762,100 @@ export function buildFindingsRefreshKey(input: {
     workspaceStamp,
     restoreStamp,
   ].join('|')
+}
+
+export type AppendComposerDraftOutcome = 'applied' | 'locked' | 'too_large'
+export type AppendTerminalDraftHandler = (
+  block: string,
+  options?: { preserveExternalFocus?: boolean | undefined },
+) => AppendComposerDraftOutcome
+
+export function appendTextToComposerEditor(
+  editor: ComposerEditorHandle | null,
+  block: string,
+  allowed: boolean,
+  options?: { preserveExternalFocus?: boolean | undefined },
+): AppendComposerDraftOutcome {
+  if (!allowed || !editor || editor.isComposing()) return 'locked'
+  const current = editor.document()
+  const separator = current.text.length > 0 ? (current.text.endsWith('\n') ? '\n' : '\n\n') : ''
+  const inserted = `${separator}${block}`
+  try {
+    assertComposerEditCapacity(
+      current.text,
+      current.text.length,
+      current.text.length,
+      `${current.text}${inserted}`,
+    )
+    const nextDoc = replaceComposerDocument(current, {
+      start: current.text.length,
+      end: current.text.length,
+      text: inserted,
+    })
+    const applied = editor.apply(
+      nextDoc,
+      { start: nextDoc.text.length, end: nextDoc.text.length },
+      [{ start: current.text.length, end: current.text.length, text: inserted }],
+      { preserveExternalFocus: options?.preserveExternalFocus, rethrowCapacity: true },
+    )
+    return applied ? 'applied' : 'locked'
+  } catch {
+    return 'too_large'
+  }
+}
+
+export function isDelegatedSpecialistMessage(
+  message: import('@pact/contracts').ConversationMessage,
+  messageRun?: AgentRun,
+): boolean {
+  if (message.role !== 'assistant' || isConversationBackgroundReport(message)) return false
+  const resolvedRoleId = message.roleId ?? messageRun?.roleId ?? LEAD_ROLE_ID
+  const resolvedDelegationId = message.delegationId ?? messageRun?.delegationId
+  return Boolean(resolvedDelegationId) && resolvedRoleId !== LEAD_ROLE_ID
+}
+
+export function isMessageForkEligible(input: {
+  message: import('@pact/contracts').ConversationMessage
+  messageRun?: AgentRun | undefined
+  isSideChat: boolean
+  canFork: boolean
+}): boolean {
+  return (
+    !input.isSideChat &&
+    input.canFork &&
+    input.message.role === 'assistant' &&
+    input.message.state === 'complete' &&
+    !isConversationBackgroundReport(input.message) &&
+    input.message.outputSnapshot?.canonical !== false &&
+    !isDelegatedSpecialistMessage(input.message, input.messageRun)
+  )
+}
+
+export function findLatestForkableMessageId(input: {
+  isSideChat: boolean
+  canFork: boolean
+  forkBlocked: boolean | undefined
+  busy: boolean
+  hasNewer: boolean
+  messages: readonly import('@pact/contracts').ConversationMessage[] | undefined
+  runsById?: ReadonlyMap<string, AgentRun> | undefined
+}): string | undefined {
+  if (
+    input.isSideChat ||
+    !input.canFork ||
+    input.forkBlocked !== false ||
+    input.busy ||
+    input.hasNewer ||
+    !input.messages?.length
+  ) {
+    return undefined
+  }
+  return [...input.messages].toReversed().find((message) =>
+    isMessageForkEligible({
+      message,
+      messageRun: message.runId ? input.runsById?.get(message.runId) : undefined,
+      isSideChat: input.isSideChat,
+      canFork: input.canFork,
+    }),
+  )?.id
 }

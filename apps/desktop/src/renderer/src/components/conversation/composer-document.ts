@@ -301,7 +301,8 @@ export function replaceComposerDocument(
     }),
     mention,
     route:
-      (value.mention && !mention) || (edit.start === 0 && edit.end === value.text.length)
+      (value.mention && !mention) ||
+      (value.text.length > 0 && edit.start === 0 && edit.end === value.text.length)
         ? value.route
           ? { type: 'primary' }
           : undefined
@@ -495,7 +496,8 @@ export function indexComposerLists(text: string): ComposerListIndex {
   let start = 0,
     group: number | undefined,
     parent: number | undefined,
-    fence = '',
+    fenceChar = '',
+    fenceLength = 0,
     items = 0,
     overflow = false
   while (start <= text.length) {
@@ -503,11 +505,23 @@ export function indexComposerLists(text: string): ComposerListIndex {
     const newline = text.indexOf('\n', start)
     const end = newline < 0 ? text.length : newline
     const line = text.slice(start, end)
-    const boundary = /^\s*(`{3,}|~{3,})/u.exec(line)
-    const protectedLine = Boolean(fence || boundary)
-    if (boundary) {
-      if (!fence) fence = boundary[1]![0]!
-      else if (fence === boundary[1]![0]) fence = ''
+    const openMatch = !fenceChar ? /^\s*(`{3,}|~{3,})/u.exec(line) : null
+    const openBoundary =
+      openMatch && !(openMatch[1]![0] === '`' && line.slice(openMatch[0].length).includes('`'))
+        ? openMatch
+        : null
+    const closeBoundary = fenceChar ? /^\s*(`{3,}|~{3,})[ \t]*$/u.exec(line) : null
+    const protectedLine = Boolean(fenceChar || openBoundary)
+    if (openBoundary) {
+      fenceChar = openBoundary[1]![0]!
+      fenceLength = openBoundary[1]!.length
+    } else if (
+      closeBoundary &&
+      closeBoundary[1]![0] === fenceChar &&
+      closeBoundary[1]!.length >= fenceLength
+    ) {
+      fenceChar = ''
+      fenceLength = 0
     }
     const numeric = protectedLine ? null : /^(\d+)\.[ \t]/u.exec(line)
     const number = numeric?.[1]?.replace(/^0+/u, '')

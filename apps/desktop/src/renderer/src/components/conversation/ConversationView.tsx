@@ -73,6 +73,9 @@ import {
   EMPTY_COMMENTS,
   EMPTY_IMAGES,
   EMPTY_SKILLS,
+  appendTextToComposerEditor,
+  findLatestForkableMessageId,
+  type AppendTerminalDraftHandler,
   ignoreSkillChanges,
   localizeBuiltinAdvisorName,
   mentionQueryAt,
@@ -206,6 +209,7 @@ export interface ConversationViewProps {
   planRestoreFocusRef?: React.RefObject<HTMLButtonElement | null> | undefined
   showPlanHeaderButton?: boolean | undefined
   onRegisterShowCurrentPlan?: ((fn: (() => void) | undefined) => void) | undefined
+  onRegisterAppendTerminalDraft?: ((fn: AppendTerminalDraftHandler | undefined) => void) | undefined
   onPlanAvailable?: ((sessionId: string, taskId?: string) => void) | undefined
   onOpenPlan?: (() => void) | undefined
   onClosePlan?: (() => void) | undefined
@@ -323,6 +327,7 @@ export function ConversationView({
   planRestoreFocusRef,
   showPlanHeaderButton = true,
   onRegisterShowCurrentPlan,
+  onRegisterAppendTerminalDraft,
   onPlanAvailable,
   onOpenPlan,
   onClosePlan,
@@ -1697,19 +1702,39 @@ export function ConversationView({
     isSideChat,
     latestRun,
     activeRun,
-    composerMention,
+    resolvedComposerRoute,
   })
   const loopBreaker = useLoopBreakerControl({
     sessionId: session.id,
     snapshotState: snapshot?.loopBreaker,
     onNotice,
   })
-  const latestForkableMessageId = useMemo(() => {
-    if (isSideChat || !onForkSessionCreated || !snapshot?.messages.length) return undefined
-    return [...snapshot.messages]
-      .toReversed()
-      .find((item) => item.role === 'assistant' && item.state === 'complete')?.id
-  }, [isSideChat, onForkSessionCreated, snapshot?.messages])
+  const appendTerminalDraftRef = useRef<AppendTerminalDraftHandler>(() => 'locked')
+  useLayoutEffect(() => {
+    appendTerminalDraftRef.current = (block, options) =>
+      appendTextToComposerEditor(
+        composerRef.current,
+        block,
+        !composerDisabled && !inputTakeover,
+        options,
+      )
+  }, [composerDisabled, inputTakeover])
+  useEffect(() => {
+    if (!onRegisterAppendTerminalDraft) return undefined
+    const forward: AppendTerminalDraftHandler = (block, options) =>
+      appendTerminalDraftRef.current(block, options)
+    onRegisterAppendTerminalDraft(forward)
+    return () => onRegisterAppendTerminalDraft(undefined)
+  }, [onRegisterAppendTerminalDraft])
+  const latestForkableMessageId = findLatestForkableMessageId({
+    isSideChat,
+    canFork: Boolean(onForkSessionCreated),
+    forkBlocked: snapshot?.forkBlocked,
+    busy: sending || stopping || responseInProgress || loading,
+    hasNewer: Boolean(history.window?.hasNewer),
+    messages: snapshot?.messages,
+    runsById,
+  })
 
   const saveComment = async (): Promise<void> => {
     if (!commentEditor?.body.trim() || disabled || savingComment) return

@@ -662,7 +662,8 @@ export const zhHansWorkspaceCatalog: LocaleCatalog<WorkspaceCatalog> = {
   'scripts.error.draft_too_large': '当前草稿过长，无法填入终端输出。',
   'scripts.error.draft_locked': '暂时无法更新草稿。',
   'scripts.draft.command_exit': '`$ {command}`（退出码 {code}）',
-  'scripts.draft.terminal_exit': '{title}（退出码 {code}）',
+  'scripts.draft.terminal_exit': '终端 `{title}`（退出码 {code}）',
+  'scripts.draft.terminal_only': '终端 `{title}`',
   'scripts.draft.truncated_note': '（仅显示末尾输出）',
   'scripts.draft.empty_output': '（无终端输出）',
 }

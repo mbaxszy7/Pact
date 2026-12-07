@@ -121,7 +121,7 @@ export function formatTerminalFailureDraft(
       : `\`$ ${input.command}\``
     : input.exitCode !== null
       ? t('scripts.draft.terminal_exit', { title: input.terminalTitle, code: input.exitCode })
-      : input.terminalTitle
+      : t('scripts.draft.terminal_only', { title: input.terminalTitle })
   const header = input.truncated ? `${headerBase} ${t('scripts.draft.truncated_note')}` : headerBase
   const body = input.text.trimEnd() || t('scripts.draft.empty_output')
   const fence = safeBacktickFence(body)
@@ -154,41 +154,93 @@ export function useProjectScripts(projectId: string | undefined): ProjectScripts
   const [state, setState] = useState<{
     projectId: string | undefined
     scripts: ProjectScript[]
+    loadStatus: 'idle' | 'loaded' | 'error'
     error: string | undefined
   }>({
     projectId: undefined,
     scripts: [],
+    loadStatus: 'idle',
     error: undefined,
   })
   const [saving, setSaving] = useState(false)
   const [runningScriptId, setRunningScriptId] = useState<string | undefined>()
   const savingRef = useRef(false)
+  const loadSeqRef = useRef(0)
+  const mutationSeqRef = useRef(0)
+  const loadStatusRef = useRef<{
+    projectId: string | undefined
+    status: 'idle' | 'loaded' | 'error'
+  }>({
+    projectId: undefined,
+    status: 'idle',
+  })
   const activeProjectIdRef = useRef(projectId)
   useLayoutEffect(() => {
     activeProjectIdRef.current = projectId
-  }, [projectId])
+    loadStatusRef.current = { projectId: state.projectId, status: state.loadStatus }
+  }, [projectId, state.projectId, state.loadStatus])
 
-  useEffect(() => {
-    if (!projectId || typeof window.pact?.listProjectScripts !== 'function') return undefined
-    let cancelled = false
-    void (async () => {
+  const loadScripts = useCallback(
+    async (targetProjectId: string): Promise<void> => {
+      if (typeof window.pact?.listProjectScripts !== 'function') return
+      const reqSeq = ++loadSeqRef.current
+      const startMutationSeq = mutationSeqRef.current
       try {
-        const result = await window.pact.listProjectScripts?.({ projectId })
-        if (!result || cancelled || activeProjectIdRef.current !== projectId) return
+        const result = await window.pact.listProjectScripts({ projectId: targetProjectId })
+        if (
+          reqSeq !== loadSeqRef.current ||
+          activeProjectIdRef.current !== targetProjectId ||
+          mutationSeqRef.current !== startMutationSeq
+        ) {
+          return
+        }
         setState(
           result.ok
-            ? { projectId, scripts: result.value.scripts, error: undefined }
-            : { projectId, scripts: [], error: result.error.message },
+            ? {
+                projectId: targetProjectId,
+                scripts: result.value.scripts,
+                loadStatus: 'loaded',
+                error: undefined,
+              }
+            : {
+                projectId: targetProjectId,
+                scripts: [],
+                loadStatus: 'error',
+                error: result.error.message,
+              },
         )
       } catch {
-        if (cancelled || activeProjectIdRef.current !== projectId) return
-        setState({ projectId, scripts: [], error: t('scripts.error.load_failed') })
+        if (
+          reqSeq !== loadSeqRef.current ||
+          activeProjectIdRef.current !== targetProjectId ||
+          mutationSeqRef.current !== startMutationSeq
+        ) {
+          return
+        }
+        setState({
+          projectId: targetProjectId,
+          scripts: [],
+          loadStatus: 'error',
+          error: t('scripts.error.load_failed'),
+        })
       }
-    })()
+    },
+    [t],
+  )
+
+  useEffect(() => {
+    if (!projectId) return undefined
+    const targetProjectId = projectId
+    void Promise.resolve().then(() => {
+      if (activeProjectIdRef.current === targetProjectId) {
+        return loadScripts(targetProjectId)
+      }
+      return undefined
+    })
     return () => {
-      cancelled = true
+      loadSeqRef.current += 1
     }
-  }, [projectId, t])
+  }, [projectId, loadScripts])
 
   const scripts = useMemo(
     () => (projectId && state.projectId === projectId ? state.scripts : []),
@@ -202,17 +254,28 @@ export function useProjectScripts(projectId: string | undefined): ProjectScripts
   const error = projectId && state.projectId === projectId ? state.error : undefined
   const primaryScript = useMemo(() => selectPrimaryProjectScript(scripts), [scripts])
 
-  const applyRunSuccess = useCallback((script: ProjectScript): void => {
-    if (activeProjectIdRef.current !== script.projectId) return
-    setState((prev) => {
-      if (prev.projectId !== script.projectId) return prev
-      const exists = prev.scripts.some((item) => item.id === script.id)
-      const next = exists
-        ? prev.scripts.map((item) => (item.id === script.id ? script : item))
-        : [...prev.scripts, script].toSorted((a, b) => a.sortOrder - b.sortOrder)
-      return { ...prev, scripts: next }
-    })
-  }, [])
+  const applyRunSuccess = useCallback(
+    (script: ProjectScript): void => {
+      if (activeProjectIdRef.current !== script.projectId) return
+      const hasCompleteBaseline =
+        loadStatusRef.current.projectId === script.projectId &&
+        loadStatusRef.current.status === 'loaded'
+      mutationSeqRef.current += 1
+      if (hasCompleteBaseline) {
+        setState((prev) => {
+          if (prev.projectId !== script.projectId || prev.loadStatus !== 'loaded') return prev
+          const exists = prev.scripts.some((item) => item.id === script.id)
+          const next = exists
+            ? prev.scripts.map((item) => (item.id === script.id ? script : item))
+            : [...prev.scripts, script].toSorted((a, b) => a.sortOrder - b.sortOrder)
+          return { ...prev, scripts: next }
+        })
+      } else {
+        void loadScripts(script.projectId)
+      }
+    },
+    [loadScripts],
+  )
 
   const runMutation = useCallback(
     async <T,>(
@@ -244,17 +307,24 @@ export function useProjectScripts(projectId: string | undefined): ProjectScripts
         if (!result.ok) return { ok: false as const, message: result.error.message }
         const saved = result.value
         if (activeProjectIdRef.current === pid) {
-          setState((prev) => {
-            const base = prev.projectId === pid ? prev.scripts : []
-            const next = base.some((item) => item.id === saved.id)
-              ? base.map((item) => (item.id === saved.id ? saved : item))
-              : [...base, saved].toSorted((a, b) => a.sortOrder - b.sortOrder)
-            return { projectId: pid, scripts: next, error: undefined }
-          })
+          mutationSeqRef.current += 1
+          const hasCompleteBaseline =
+            loadStatusRef.current.projectId === pid && loadStatusRef.current.status === 'loaded'
+          if (hasCompleteBaseline) {
+            setState((prev) => {
+              const base = prev.projectId === pid ? prev.scripts : []
+              const next = base.some((item) => item.id === saved.id)
+                ? base.map((item) => (item.id === saved.id ? saved : item))
+                : [...base, saved].toSorted((a, b) => a.sortOrder - b.sortOrder)
+              return { projectId: pid, scripts: next, loadStatus: 'loaded', error: undefined }
+            })
+          } else {
+            await loadScripts(pid)
+          }
         }
         return { ok: true as const, script: saved }
       }),
-    [runMutation, t],
+    [loadScripts, runMutation, t],
   )
 
   const deleteScript = useCallback(
@@ -266,7 +336,13 @@ export function useProjectScripts(projectId: string | undefined): ProjectScripts
         const result = await window.pact.deleteProjectScript({ projectId: pid, scriptId })
         if (!result.ok) return { ok: false as const, message: result.error.message }
         if (activeProjectIdRef.current === pid) {
-          setState({ projectId: pid, scripts: result.value.scripts, error: undefined })
+          mutationSeqRef.current += 1
+          setState({
+            projectId: pid,
+            scripts: result.value.scripts,
+            loadStatus: 'loaded',
+            error: undefined,
+          })
         }
         return { ok: true as const }
       }),
@@ -282,7 +358,13 @@ export function useProjectScripts(projectId: string | undefined): ProjectScripts
         const result = await window.pact.reorderProjectScripts({ projectId: pid, orderedIds })
         if (!result.ok) return { ok: false as const, message: result.error.message }
         if (activeProjectIdRef.current === pid) {
-          setState({ projectId: pid, scripts: result.value.scripts, error: undefined })
+          mutationSeqRef.current += 1
+          setState({
+            projectId: pid,
+            scripts: result.value.scripts,
+            loadStatus: 'loaded',
+            error: undefined,
+          })
         }
         return { ok: true as const }
       }),

@@ -568,11 +568,12 @@ export function TerminalPanel({
         activeTerminal.exitCode !== undefined &&
         activeTerminal.exitCode !== 0)),
   )
+  const attributableScriptRun = activeScriptRun?.phase === 'settled' ? activeScriptRun : undefined
   const canShowFixError = Boolean(
     activeTerminal &&
     onFixError &&
     (activeTerminalFailed ||
-      (Boolean(activeScriptRun) &&
+      ((activeScriptRun?.phase === 'settled' || activeScriptRun?.phase === 'output_observed') &&
         activeTerminal.state === 'running' &&
         !activeTerminal.hasActiveChild)),
   )
@@ -830,7 +831,7 @@ export function TerminalPanel({
                   data-terminal-fix-error
                   aria-label={t('scripts.fix_error_aria')}
                   disabled={fixingError}
-                  onClick={() => onFixError(activeTerminal, activeScriptRun)}
+                  onClick={() => onFixError(activeTerminal, attributableScriptRun)}
                   className={`pact-pressable inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-control border px-2 text-caption font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus disabled:cursor-wait disabled:opacity-60 ${
                     activeTerminalFailed
                       ? 'border-status-danger/30 bg-status-danger-muted text-status-danger-foreground hover:opacity-90'

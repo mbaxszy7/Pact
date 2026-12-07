@@ -41,6 +41,7 @@ import type {
   WorkspaceChangesNavigationTarget,
   WorkspaceProjectFilePanelState,
 } from '../../app/useWorkspacePanels'
+import type { ComposerDocument } from '../conversation/composer-document'
 import type { ConversationViewProjection } from '../conversation/conversation-window'
 import type { ProjectFileTarget } from '../conversation/MessageMarkdown'
 import type { MessageTextSelection } from '../conversation/MessageSelectionSurface'
@@ -59,7 +60,6 @@ import {
   CheckpointRestoreModal,
   type CheckpointRestoreRequest,
 } from '../conversation/CheckpointRestoreModal'
-import { replaceComposerDocument, type ComposerDocument } from '../conversation/composer-document'
 import { nativeRecoveryTargets } from '../conversation/conversation-window'
 import { ConversationView, type ConversationViewProps } from '../conversation/ConversationView'
 import {
@@ -439,6 +439,19 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   const registerShowCurrentPlan = useCallback((fn: (() => void) | undefined): void => {
     showCurrentPlanHandlerRef.current = fn
   }, [])
+  const appendTerminalDraftHandlerRef = useRef<
+    import('../conversation/conversation-view-helpers').AppendTerminalDraftHandler | undefined
+  >(undefined)
+  const registerAppendTerminalDraft = useCallback(
+    (
+      fn:
+        | import('../conversation/conversation-view-helpers').AppendTerminalDraftHandler
+        | undefined,
+    ): void => {
+      appendTerminalDraftHandlerRef.current = fn
+    },
+    [],
+  )
   const [uncommittedChangesSessionId, setUncommittedChangesSessionId] = useState<
     string | undefined
   >()
@@ -700,32 +713,16 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   const runningScriptRef = useRef(false)
   const fixingErrorRef = useRef(false)
   const selectedSessionIdRef = useRef(selectedSession?.id)
-  const composerDraftRef = useRef<ComposerDocument>({
-    text: props.conversationComposer,
-    skills: props.conversationComposerSkills,
-    mention: props.conversationComposerMention,
-    route: props.conversationComposerRoute,
-    returnedInputOperationId: props.conversationComposerReturnedInputOperationId,
-  })
   useLayoutEffect(() => {
     selectedSessionIdRef.current = selectedSession?.id
-    composerDraftRef.current = {
-      text: props.conversationComposer,
-      skills: props.conversationComposerSkills,
-      mention: props.conversationComposerMention,
-      route: props.conversationComposerRoute,
-      returnedInputOperationId: props.conversationComposerReturnedInputOperationId,
-    }
-  }, [
-    selectedSession?.id,
-    props.conversationComposer,
-    props.conversationComposerSkills,
-    props.conversationComposerMention,
-    props.conversationComposerRoute,
-    props.conversationComposerReturnedInputOperationId,
-  ])
+  }, [selectedSession?.id])
 
-  const { onNotice, onConversationComposerDocumentChange } = props
+  const { onNotice } = props
+  const canEditConversationComposer = Boolean(
+    selectedSession &&
+    props.agentActionsEnabled &&
+    (props.conversation?.sessionIssues?.inputGate ?? 'read_only') !== 'read_only',
+  )
 
   const handleRunProjectScript = async (script: ProjectScript): Promise<void> => {
     if (runningScriptRef.current) return
@@ -757,6 +754,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
       ) {
         return
       }
+      const startNavEpoch = workspaceTerminals.getProjectNavEpoch(terminal.projectId)
       fixingErrorRef.current = true
       setFixingErrorTerminalId(terminal.id)
       try {
@@ -782,38 +780,40 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
           },
           t,
         )
-        const current = composerDraftRef.current
-        const separator =
-          current.text.length > 0 ? (current.text.endsWith('\n') ? '\n' : '\n\n') : ''
-        try {
-          const nextDoc = replaceComposerDocument(current, {
-            start: current.text.length,
-            end: current.text.length,
-            text: `${separator}${block}`,
-          })
-          const applied = onConversationComposerDocumentChange(nextDoc)
-          if (applied === false) {
-            onNotice(t('scripts.error.draft_locked'))
-            return
-          }
-        } catch {
+        const navEpochMatches =
+          workspaceTerminals.getProjectNavEpoch(terminal.projectId) === startNavEpoch
+        const outcome =
+          appendTerminalDraftHandlerRef.current?.(block, {
+            preserveExternalFocus: !navEpochMatches,
+          }) ?? 'locked'
+        if (outcome === 'too_large') {
           onNotice(t('scripts.error.draft_too_large'))
           return
         }
-        if (workspaceTerminals.uiByProject[terminal.projectId]?.maximized) {
-          workspaceTerminals.setProjectMaximized(terminal.projectId, false)
+        if (outcome !== 'applied') {
+          onNotice(t('scripts.error.draft_locked'))
+          return
         }
-        window.requestAnimationFrame(() => {
-          const composer = document.querySelector<HTMLElement>('.pact-composer-editor')
-          if (
-            composer &&
-            composer.isConnected &&
-            !composer.closest('[hidden]') &&
-            !composer.closest('[inert]')
-          ) {
-            composer.focus({ preventScroll: true })
-          }
-        })
+        if (navEpochMatches) {
+          workspaceTerminals.unmaximizeIfCurrent(terminal.projectId, startNavEpoch)
+          window.requestAnimationFrame(() => {
+            if (
+              selectedSessionIdRef.current !== targetSessionId ||
+              workspaceTerminals.getProjectNavEpoch(terminal.projectId) !== startNavEpoch
+            ) {
+              return
+            }
+            const composer = document.querySelector<HTMLElement>('.pact-composer-editor')
+            if (
+              composer &&
+              composer.isConnected &&
+              !composer.closest('[hidden]') &&
+              !composer.closest('[inert]')
+            ) {
+              composer.focus({ preventScroll: true })
+            }
+          })
+        }
       } catch {
         onNotice(t('scripts.error.read_tail_failed'))
       } finally {
@@ -821,7 +821,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
         setFixingErrorTerminalId((curr) => (curr === terminal.id ? undefined : curr))
       }
     },
-    [onConversationComposerDocumentChange, onNotice, selectedSession?.id, t, workspaceTerminals],
+    [onNotice, selectedSession?.id, t, workspaceTerminals],
   )
 
   const manageScriptsOpen = Boolean(
@@ -1572,6 +1572,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
             activeProject={activeProject}
             isChangesActive={isInspectorOpen && effectiveActiveTab === 'changes'}
             onRegisterShowCurrentPlan={registerShowCurrentPlan}
+            onRegisterAppendTerminalDraft={registerAppendTerminalDraft}
             onRequestRestoreCheckpoint={handleRequestRestoreCheckpoint}
             onUndoWorkspaceChanges={handleUndoWorkspaceChangesWithRefresh}
             onUndoWorkspaceFile={handleUndoWorkspaceFileWithRefresh}
@@ -1580,7 +1581,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
             onRunProjectScript={(script) => void handleRunProjectScript(script)}
             onOpenManageScripts={(projectId) => setManageScriptsProjectId(projectId)}
             onFixTerminalError={
-              selectedSession
+              canEditConversationComposer
                 ? (terminal, scriptRun) => void handleFixTerminalError(terminal, scriptRun)
                 : undefined
             }
@@ -1665,6 +1666,7 @@ function WorkspaceContentWithTerminals({
   activeProject,
   isChangesActive,
   onRegisterShowCurrentPlan,
+  onRegisterAppendTerminalDraft,
   onRequestRestoreCheckpoint,
   onUndoWorkspaceChanges,
   onUndoWorkspaceFile,
@@ -1686,6 +1688,9 @@ function WorkspaceContentWithTerminals({
   activeProject: Project | undefined
   isChangesActive: boolean
   onRegisterShowCurrentPlan: (fn: (() => void) | undefined) => void
+  onRegisterAppendTerminalDraft: (
+    fn: import('../conversation/conversation-view-helpers').AppendTerminalDraftHandler | undefined,
+  ) => void
   onRequestRestoreCheckpoint: (
     checkpointId: string,
     options?: { fromForkedDivider?: boolean },
@@ -1756,6 +1761,7 @@ function WorkspaceContentWithTerminals({
               isChangesActive={isChangesActive}
               terminalMaximized={activeTerminalMaximized}
               onRegisterShowCurrentPlan={onRegisterShowCurrentPlan}
+              onRegisterAppendTerminalDraft={onRegisterAppendTerminalDraft}
               onRequestRestoreCheckpoint={onRequestRestoreCheckpoint}
               onUndoWorkspaceChanges={onUndoWorkspaceChanges}
               onUndoWorkspaceFile={onUndoWorkspaceFile}
@@ -1873,6 +1879,7 @@ function WorkspaceContent({
   isChangesActive,
   terminalMaximized,
   onRegisterShowCurrentPlan,
+  onRegisterAppendTerminalDraft,
   onRequestRestoreCheckpoint,
   onUndoWorkspaceChanges,
   onUndoWorkspaceFile,
@@ -1887,6 +1894,9 @@ function WorkspaceContent({
   isChangesActive: boolean
   terminalMaximized: boolean
   onRegisterShowCurrentPlan: (fn: (() => void) | undefined) => void
+  onRegisterAppendTerminalDraft: (
+    fn: import('../conversation/conversation-view-helpers').AppendTerminalDraftHandler | undefined,
+  ) => void
   onRequestRestoreCheckpoint: (
     checkpointId: string,
     options?: { fromForkedDivider?: boolean },
@@ -1963,6 +1973,7 @@ function WorkspaceContent({
               planRestoreFocusRef={planPane.restoreFocusRef}
               showPlanHeaderButton={false}
               onRegisterShowCurrentPlan={onRegisterShowCurrentPlan}
+              onRegisterAppendTerminalDraft={onRegisterAppendTerminalDraft}
               onPlanAvailable={planPane.onAvailable}
               onOpenPlan={planPane.onOpen}
               onClosePlan={planPane.onClose}

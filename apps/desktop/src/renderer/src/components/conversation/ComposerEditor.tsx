@@ -40,17 +40,24 @@ import {
   type ComposerListIndex,
 } from './composer-document'
 
+export interface ComposerApplyOptions {
+  preserveExternalFocus?: boolean | undefined
+  rethrowCapacity?: boolean | undefined
+}
+
 export interface ComposerEditorHandle {
   focus(): void
   selection(): ComposerRange
   select(start: number, end?: number): void
   document(): ComposerDocument
+  isComposing(): boolean
   refuseEdit(message: string): void
   apply(
     value: ComposerDocument,
     selection: ComposerRange,
     replacements?: ComposerReplacement[],
-  ): void
+    options?: ComposerApplyOptions,
+  ): boolean
 }
 interface HistoryEntry {
   start: number
@@ -526,10 +533,23 @@ export function ComposerEditor({
       record = true,
       render = true,
       origin?: { document: ComposerDocument; range: ComposerRange },
+      options?: ComposerApplyOptions,
     ): boolean => {
+      const hostFocused =
+        typeof document !== 'undefined' &&
+        hostRef.current !== null &&
+        document.activeElement === hostRef.current
+      const projectedRange = options?.preserveExternalFocus && !hostFocused ? undefined : range
+      const fallbackRange =
+        options?.preserveExternalFocus && !hostFocused ? undefined : lastRange.current
       if (!skillSelectionsSchema.safeParse(next.skills).success) {
-        notifyEditingFailure(callbacks.current.t('conversation.composer.exceeds_capacity'))
-        if (!composing.current) project(model.current, lastRange.current)
+        if (!options?.rethrowCapacity) {
+          notifyEditingFailure(callbacks.current.t('conversation.composer.exceeds_capacity'))
+        }
+        if (!composing.current) project(model.current, fallbackRange)
+        if (options?.rethrowCapacity) {
+          throw new Error(callbacks.current.t('conversation.composer.exceeds_capacity'))
+        }
         return false
       }
       if (
@@ -539,7 +559,7 @@ export function ComposerEditor({
             next.text.slice(next.mention.start, next.mention.end) !== next.mention.token))
       ) {
         notifyEditingFailure(callbacks.current.t('conversation.composer.label_mismatch'))
-        if (!composing.current) project(model.current, lastRange.current)
+        if (!composing.current) project(model.current, fallbackRange)
         return false
       }
       const previous = origin?.document ?? model.current
@@ -551,17 +571,18 @@ export function ComposerEditor({
             : undefined
         // The Hook owns cross-Session residency and may refuse before DOM/history installation.
         if (callbacks.current.onChange(next, range.end, composing.current) === false) {
-          if (!composing.current) project(model.current, lastRange.current)
+          if (!composing.current) project(model.current, fallbackRange)
           return false
         }
         installHistory?.()
       } catch (error) {
+        if (!composing.current) project(model.current, fallbackRange)
+        if (options?.rethrowCapacity) throw error
         notifyEditingFailure(
           error instanceof Error
             ? error.message
             : callbacks.current.t('conversation.composer.draft_kept'),
         )
-        if (!composing.current) project(model.current, lastRange.current)
         return false
       }
       if (!sameComposerDocument(previous, next)) {
@@ -571,7 +592,7 @@ export function ComposerEditor({
       model.current = next
       published.current = next
       lastRange.current = range
-      if (render) project(next, range)
+      if (render) project(next, projectedRange)
       reportedCursor.current = range.end
       return true
     },
@@ -786,19 +807,22 @@ export function ComposerEditor({
     selection,
     select,
     document: () => model.current,
+    isComposing: () => composing.current,
     refuseEdit: notifyEditingFailure,
-    apply: (next, range, replacements = []) => {
-      if (composing.current) return
+    apply: (next, range, replacements = [], options) => {
+      if (composing.current) return false
       try {
         assertComposerEditCapacity(model.current.text, 0, model.current.text.length, next.text)
         const edited = formatComposerLists(model.current, next, replacements, range)
-        commit(edited.document, edited.selection)
+        return commit(edited.document, edited.selection, true, true, undefined, options)
       } catch (error) {
+        if (options?.rethrowCapacity) throw error
         notifyEditingFailure(
           error instanceof Error
             ? error.message
             : callbacks.current.t('conversation.composer.draft_kept'),
         )
+        return false
       }
     },
   }))
