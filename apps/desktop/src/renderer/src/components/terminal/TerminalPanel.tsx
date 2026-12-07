@@ -2,19 +2,27 @@ import {
   ChevronDown,
   Folder,
   GitBranch,
+  LoaderCircle,
   Maximize2,
   Minimize2,
   Plus,
   SquareTerminal,
+  Wrench,
   X,
 } from 'lucide-react'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import type { I18nRuntime } from '@pact/i18n'
 
-import { MAX_TERMINALS_PER_PROJECT, type TerminalSummary } from '@pact/contracts'
+import {
+  MAX_TERMINALS_PER_PROJECT,
+  type ProjectScript,
+  type TerminalSummary,
+} from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { hidePopoverSafely } from '../conversation/conversation-view-helpers'
+import { ProjectScriptsSplitButton } from './ProjectScriptsControl'
 import {
   attachTerminalViewToSlot,
   detachTerminalView,
@@ -28,6 +36,7 @@ import {
   TERMINAL_SEPARATOR_GAP,
   type PendingCloseConfirmation,
   type ProjectTerminalUiState,
+  type TerminalScriptRunInfo,
 } from './useWorkspaceTerminals'
 
 interface TerminalPanelProps {
@@ -52,6 +61,16 @@ interface TerminalPanelProps {
   onCollapse: () => void
   onHeightChange: (height: number) => void
   onInputError: (terminalId: string, message: string | undefined) => void
+  onManualInput?: ((terminalId: string) => void) | undefined
+  nativePresentationSuspended?: boolean | undefined
+  scripts?: readonly ProjectScript[] | undefined
+  primaryScript?: ProjectScript | undefined
+  runningScriptId?: string | undefined
+  onRunScript?: ((script: ProjectScript) => void) | undefined
+  onOpenManageScripts?: (() => void) | undefined
+  activeScriptRun?: TerminalScriptRunInfo | undefined
+  onFixError?: ((terminal: TerminalSummary, scriptRun?: TerminalScriptRunInfo) => void) | undefined
+  fixingError?: boolean | undefined
 }
 
 function prefersReducedMotion(): boolean {
@@ -88,7 +107,9 @@ function statusDotClass(terminal: TerminalSummary): string {
   if (terminal.state === 'error' || terminal.state === 'unconfirmed') return 'bg-status-danger'
   if (terminal.state === 'closing') return 'bg-status-warning'
   if (terminal.state === 'exited') {
-    return terminal.exitCode && terminal.exitCode !== 0 ? 'bg-status-warning' : 'bg-text-tertiary'
+    return terminal.exitCode !== null && terminal.exitCode !== undefined && terminal.exitCode !== 0
+      ? 'bg-status-danger'
+      : 'bg-status-ready'
   }
   if (terminal.state === 'starting') return 'bg-status-info'
   return terminal.hasActiveChild ? 'bg-focus' : 'bg-status-ready'
@@ -116,6 +137,16 @@ export function TerminalPanel({
   onCollapse,
   onHeightChange,
   onInputError,
+  onManualInput,
+  nativePresentationSuspended = false,
+  scripts,
+  primaryScript,
+  runningScriptId,
+  onRunScript,
+  onOpenManageScripts,
+  activeScriptRun,
+  onFixError,
+  fixingError = false,
 }: TerminalPanelProps): React.JSX.Element {
   const { t } = useI18n()
   const panelRef = useRef<HTMLElement>(null)
@@ -146,6 +177,7 @@ export function TerminalPanel({
   const activeTerminalIdRef = useRef(activeTerminalId)
   const activeSummaryRef = useRef(activeTerminal)
   const onInputErrorRef = useRef(onInputError)
+  const onManualInputRef = useRef(onManualInput)
   const prevSnapshotRef = useRef<{
     visible: boolean
     maximized: boolean
@@ -164,7 +196,13 @@ export function TerminalPanel({
     activeTerminalIdRef.current = activeTerminalId
     activeSummaryRef.current = activeTerminal
     onInputErrorRef.current = onInputError
-  }, [visible, activeTerminalId, activeTerminal, onInputError])
+    onManualInputRef.current = onManualInput
+  }, [visible, activeTerminalId, activeTerminal, onInputError, onManualInput])
+
+  const popoversSuspended = !visible || nativePresentationSuspended
+  useEffect(() => {
+    if (popoversSuspended) hidePopoverSafely(createMenuRef.current)
+  }, [popoversSuspended])
 
   const clampedHeight = clampTerminalHeight(
     uiState.height || DEFAULT_TERMINAL_HEIGHT,
@@ -184,6 +222,9 @@ export function TerminalPanel({
       },
       onInputError: (message) => {
         onInputErrorRef.current(activeTerminalId, message)
+      },
+      onManualInput: () => {
+        onManualInputRef.current?.(activeTerminalId)
       },
     })
     return () => {
@@ -519,6 +560,22 @@ export function TerminalPanel({
   const terminalStateError =
     activeTerminal?.state === 'error' ? activeTerminal.errorMessage : undefined
   const activeBannerError = inputError ?? terminalStateError ?? error
+  const activeTerminalFailed = Boolean(
+    activeTerminal &&
+    (activeTerminal.state === 'error' ||
+      (activeTerminal.state === 'exited' &&
+        activeTerminal.exitCode !== null &&
+        activeTerminal.exitCode !== undefined &&
+        activeTerminal.exitCode !== 0)),
+  )
+  const canShowFixError = Boolean(
+    activeTerminal &&
+    onFixError &&
+    (activeTerminalFailed ||
+      (Boolean(activeScriptRun) &&
+        activeTerminal.state === 'running' &&
+        !activeTerminal.hasActiveChild)),
+  )
 
   return (
     <section
@@ -645,8 +702,16 @@ export function TerminalPanel({
                         {tab.state === 'exited' &&
                         tab.exitCode !== null &&
                         tab.exitCode !== undefined ? (
-                          <span className="text-caption font-normal text-tertiary">
-                            ({tab.exitCode})
+                          <span
+                            aria-hidden="true"
+                            data-terminal-exit-badge={tab.exitCode === 0 ? 'ok' : 'error'}
+                            className={`rounded-[5px] px-1 py-0.5 font-mono text-[10.5px] leading-none font-medium tabular-nums ${
+                              tab.exitCode === 0
+                                ? 'bg-status-ready-muted text-status-ready-foreground'
+                                : 'bg-status-danger-muted text-status-danger-foreground'
+                            }`}
+                          >
+                            {tab.exitCode === 0 ? `✓ ${tab.exitCode}` : `✕ ${tab.exitCode}`}
                           </span>
                         ) : null}
                         <span className="sr-only">{statusAriaLabel(tab, t)}</span>
@@ -714,7 +779,7 @@ export function TerminalPanel({
                       role="menuitem"
                       className="pact-composer-menu-item"
                       onClick={() => {
-                        createMenuRef.current?.hidePopover()
+                        hidePopoverSafely(createMenuRef.current)
                         onCreateTab()
                       }}
                     >
@@ -737,7 +802,7 @@ export function TerminalPanel({
                       role="menuitem"
                       className="pact-composer-menu-item"
                       onClick={() => {
-                        createMenuRef.current?.hidePopover()
+                        hidePopoverSafely(createMenuRef.current)
                         onCreateMainTab()
                       }}
                     >
@@ -758,30 +823,69 @@ export function TerminalPanel({
               ) : null}
             </div>
 
-            <div className="flex shrink-0 items-center gap-0.5">
-              <button
-                type="button"
-                className="pact-terminal-icon-btn"
-                aria-label={uiState.maximized ? t('terminal.restore') : t('terminal.maximize')}
-                aria-pressed={uiState.maximized}
-                title={uiState.maximized ? t('terminal.restore') : t('terminal.maximize')}
-                onClick={onToggleMaximize}
-              >
-                {uiState.maximized ? (
-                  <Minimize2 aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-                ) : (
-                  <Maximize2 aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-                )}
-              </button>
-              <button
-                type="button"
-                className="pact-terminal-icon-btn"
-                aria-label={t('terminal.hide')}
-                title={t('terminal.hide_tooltip')}
-                onClick={onCollapse}
-              >
-                <ChevronDown aria-hidden="true" className="size-4" strokeWidth={1.75} />
-              </button>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {canShowFixError && activeTerminal && onFixError ? (
+                <button
+                  type="button"
+                  data-terminal-fix-error
+                  aria-label={t('scripts.fix_error_aria')}
+                  disabled={fixingError}
+                  onClick={() => onFixError(activeTerminal, activeScriptRun)}
+                  className={`pact-pressable inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-control border px-2 text-caption font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus disabled:cursor-wait disabled:opacity-60 ${
+                    activeTerminalFailed
+                      ? 'border-status-danger/30 bg-status-danger-muted text-status-danger-foreground hover:opacity-90'
+                      : 'border-border bg-surface-raised text-secondary hover:bg-row-hover hover:text-primary'
+                  }`}
+                >
+                  {fixingError ? (
+                    <LoaderCircle
+                      aria-hidden="true"
+                      className="size-3 animate-spin"
+                      strokeWidth={2}
+                    />
+                  ) : (
+                    <Wrench aria-hidden="true" className="size-3" strokeWidth={1.9} />
+                  )}
+                  <span>{t('scripts.fix_error')}</span>
+                </button>
+              ) : null}
+              {onRunScript && onOpenManageScripts ? (
+                <ProjectScriptsSplitButton
+                  projectId={projectId}
+                  scripts={scripts ?? []}
+                  primaryScript={primaryScript}
+                  runningScriptId={runningScriptId}
+                  disabled={busy}
+                  suspended={popoversSuspended}
+                  onRunScript={onRunScript}
+                  onOpenManage={onOpenManageScripts}
+                />
+              ) : null}
+              <div className="flex shrink-0 items-center gap-0.5">
+                <button
+                  type="button"
+                  className="pact-terminal-icon-btn"
+                  aria-label={uiState.maximized ? t('terminal.restore') : t('terminal.maximize')}
+                  aria-pressed={uiState.maximized}
+                  title={uiState.maximized ? t('terminal.restore') : t('terminal.maximize')}
+                  onClick={onToggleMaximize}
+                >
+                  {uiState.maximized ? (
+                    <Minimize2 aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                  ) : (
+                    <Maximize2 aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className="pact-terminal-icon-btn"
+                  aria-label={t('terminal.hide')}
+                  title={t('terminal.hide_tooltip')}
+                  onClick={onCollapse}
+                >
+                  <ChevronDown aria-hidden="true" className="size-4" strokeWidth={1.75} />
+                </button>
+              </div>
             </div>
           </div>
 

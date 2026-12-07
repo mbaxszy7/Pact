@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
-import type { TerminalStateEvent, TerminalSummary } from '@pact/contracts'
+import type { ProjectScriptRunResult, TerminalStateEvent, TerminalSummary } from '@pact/contracts'
 
 import {
   disposeProjectTerminalViews,
@@ -28,12 +28,20 @@ export interface PendingCloseConfirmation {
   foregroundCommand?: string | null | undefined
 }
 
+export interface TerminalScriptRunInfo {
+  scriptId: string
+  scriptName: string
+  command: string
+  startedAtMs: number
+}
+
 export interface WorkspaceTerminalsState {
   terminalsByProject: Record<string, TerminalSummary[]>
   uiByProject: Record<string, ProjectTerminalUiState>
   busyByProject: Record<string, boolean>
   errorByProject: Record<string, string | undefined>
   inputErrorByTerminal: Record<string, string | undefined>
+  scriptRunsByTerminal: Record<string, TerminalScriptRunInfo>
   pendingClose?: PendingCloseConfirmation | undefined
   openProjectTerminal(
     projectId: string,
@@ -54,10 +62,19 @@ export interface WorkspaceTerminalsState {
       target?: 'session_workspace' | 'main_directory'
     },
   ): Promise<void>
+  runProjectScript(
+    projectId: string,
+    scriptId: string,
+    options?: {
+      sessionId?: string | undefined
+      target?: 'session_workspace' | 'main_directory'
+    },
+  ): Promise<{ ok: true; value: ProjectScriptRunResult } | { ok: false; message: string }>
   requestCloseTab(projectId: string, terminalId: string): Promise<void>
   confirmPendingClose(): Promise<void>
   cancelPendingClose(): void
   setTerminalInputError(terminalId: string, message: string | undefined): void
+  clearTerminalScriptRun(terminalId: string): void
   disposeProject(projectId: string): void
 }
 
@@ -88,6 +105,9 @@ export function useWorkspaceTerminals(
   const [errorByProject, setErrorByProject] = useState<Record<string, string | undefined>>({})
   const [inputErrorByTerminal, setInputErrorByTerminal] = useState<
     Record<string, string | undefined>
+  >({})
+  const [scriptRunsByTerminal, setScriptRunsByTerminal] = useState<
+    Record<string, TerminalScriptRunInfo>
   >({})
   const [pendingClose, setPendingClose] = useState<PendingCloseConfirmation | undefined>()
 
@@ -173,6 +193,12 @@ export function useWorkspaceTerminals(
         delete copy[event.terminalId]
         return copy
       })
+      setScriptRunsByTerminal((prev) => {
+        if (!(event.terminalId in prev)) return prev
+        const copy = { ...prev }
+        delete copy[event.terminalId]
+        return copy
+      })
       setPendingClose((curr) => (curr?.terminalId === event.terminalId ? undefined : curr))
       setTerminalsByProject((prev) => {
         const existing = prev[event.projectId] ?? []
@@ -238,6 +264,69 @@ export function useWorkspaceTerminals(
         })
       } finally {
         creatingProjectsRef.current.delete(projectId)
+        setBusyByProject((prev) => ({ ...prev, [projectId]: false }))
+      }
+    },
+    [],
+  )
+
+  const runProjectScript = useCallback(
+    async (
+      projectId: string,
+      scriptId: string,
+      options?: {
+        sessionId?: string | undefined
+        target?: 'session_workspace' | 'main_directory'
+      },
+    ): Promise<{ ok: true; value: ProjectScriptRunResult } | { ok: false; message: string }> => {
+      if (typeof window.pact?.runProjectScript !== 'function') {
+        return { ok: false, message: '' }
+      }
+      setBusyByProject((prev) => ({ ...prev, [projectId]: true }))
+      setErrorByProject((prev) => ({ ...prev, [projectId]: undefined }))
+      try {
+        const result = await window.pact.runProjectScript({
+          projectId,
+          scriptId,
+          ...(options?.sessionId ? { sessionId: options.sessionId } : {}),
+          ...(options?.target ? { target: options.target } : {}),
+        })
+        if (!result.ok) {
+          setErrorByProject((prev) => ({ ...prev, [projectId]: result.error.message }))
+          return { ok: false, message: result.error.message }
+        }
+        const { script, terminal } = result.value
+        loadedProjectsRef.current.add(projectId)
+        updateCachedTerminalSummary(terminal)
+        setTerminalsByProject((prev) => {
+          const list = prev[projectId] ?? []
+          const next = list.some((t) => t.id === terminal.id)
+            ? list.map((t) => (t.id === terminal.id ? terminal : t))
+            : [...list, terminal].toSorted((a, b) => a.index - b.index)
+          return { ...prev, [projectId]: next }
+        })
+        setScriptRunsByTerminal((prev) => ({
+          ...prev,
+          [terminal.id]: {
+            scriptId: script.id,
+            scriptName: script.name,
+            command: script.command,
+            startedAtMs: Date.now(),
+          },
+        }))
+        setUiByProject((prev) => {
+          const cur = prev[projectId] ?? DEFAULT_UI_STATE
+          return {
+            ...prev,
+            [projectId]: { ...cur, open: true, activeTerminalId: terminal.id },
+          }
+        })
+        return { ok: true, value: result.value }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : ''
+        if (message) setErrorByProject((prev) => ({ ...prev, [projectId]: message }))
+        return { ok: false, message }
+      } finally {
         setBusyByProject((prev) => ({ ...prev, [projectId]: false }))
       }
     },
@@ -334,6 +423,15 @@ export function useWorkspaceTerminals(
     [],
   )
 
+  const clearTerminalScriptRun = useCallback((terminalId: string): void => {
+    setScriptRunsByTerminal((prev) => {
+      if (!(terminalId in prev)) return prev
+      const copy = { ...prev }
+      delete copy[terminalId]
+      return copy
+    })
+  }, [])
+
   const performClose = useCallback(
     async (projectId: string, terminalId: string, force: boolean): Promise<void> => {
       if (typeof window.pact?.closeTerminal !== 'function') return
@@ -355,6 +453,12 @@ export function useWorkspaceTerminals(
       setPendingClose((curr) => (curr?.terminalId === terminalId ? undefined : curr))
       disposeTerminalView(terminalId)
       setInputErrorByTerminal((prev) => {
+        if (!(terminalId in prev)) return prev
+        const copy = { ...prev }
+        delete copy[terminalId]
+        return copy
+      })
+      setScriptRunsByTerminal((prev) => {
         if (!(terminalId in prev)) return prev
         const copy = { ...prev }
         delete copy[terminalId]
@@ -416,6 +520,20 @@ export function useWorkspaceTerminals(
       void window.pact.releaseProjectTerminalViews({ projectId }).catch(() => undefined)
     }
     loadedProjectsRef.current.delete(projectId)
+    const disposedIds = new Set((terminalsRef.current[projectId] ?? []).map((t) => t.id))
+    if (disposedIds.size > 0) {
+      setScriptRunsByTerminal((prev) => {
+        let changed = false
+        const copy = { ...prev }
+        for (const id of disposedIds) {
+          if (id in copy) {
+            delete copy[id]
+            changed = true
+          }
+        }
+        return changed ? copy : prev
+      })
+    }
     setTerminalsByProject((prev) => {
       if (!(projectId in prev)) return prev
       const copy = { ...prev }
@@ -436,6 +554,7 @@ export function useWorkspaceTerminals(
     busyByProject,
     errorByProject,
     inputErrorByTerminal,
+    scriptRunsByTerminal,
     pendingClose,
     openProjectTerminal,
     toggleProjectTerminal,
@@ -444,10 +563,12 @@ export function useWorkspaceTerminals(
     setProjectHeight,
     selectTerminalTab,
     createTab,
+    runProjectScript,
     requestCloseTab,
     confirmPendingClose,
     cancelPendingClose,
     setTerminalInputError,
+    clearTerminalScriptRun,
     disposeProject,
   }
 }
