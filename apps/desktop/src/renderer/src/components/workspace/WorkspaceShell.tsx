@@ -9,6 +9,8 @@ import {
   usePanelRef,
 } from 'react-resizable-panels'
 
+import { useI18n } from '../../i18n/LocaleProvider'
+
 export interface WorkspaceLayoutState {
   navigationPanel: 'open' | 'closed'
   contextPanel: 'open' | 'closed'
@@ -159,8 +161,12 @@ function PrimaryPane({
   children: ReactNode
   managed?: boolean | undefined
 }): React.JSX.Element {
+  const { t } = useI18n()
   return (
-    <section className="flex h-full min-h-0 flex-col" aria-label="Workspace">
+    <section
+      className="flex h-full min-h-0 flex-col"
+      aria-label={t('workspace.shell.workspace_aria')}
+    >
       <div className={managed ? 'min-h-0 flex-1 overflow-hidden' : 'min-h-0 flex-1 overflow-auto'}>
         {children}
       </div>
@@ -190,6 +196,7 @@ export function WorkspaceShell({
   centerSheetManaged = false,
   initialState = defaultLayoutState,
 }: WorkspaceShellProps): React.JSX.Element {
+  const { t } = useI18n()
   const initialViewport = getWorkspaceViewport()
   const hasContextPanel = Boolean(providedContextPanel)
   const [layoutState, setLayoutState] = useState<WorkspaceLayoutState>(initialState)
@@ -582,10 +589,12 @@ export function WorkspaceShell({
   useEffect(() => {
     notifyNavigationVisibility(isNavigationContentVisible)
   }, [isNavigationContentVisible])
-  const contextToggleLabel = isContextOpen ? 'Close context panel' : 'Open context panel'
+  const contextToggleLabel = isContextOpen
+    ? t('workspace.shell.close_context_panel')
+    : t('workspace.shell.open_context_panel')
   const navigationToggleLabel = isNavigationVisible
-    ? 'Hide navigation panel'
-    : 'Show navigation panel'
+    ? t('workspace.shell.hide_navigation_panel')
+    : t('workspace.shell.show_navigation_panel')
   const shellSubtitle =
     workspaceSubtitle === undefined
       ? viewport === 'wide'
@@ -598,7 +607,7 @@ export function WorkspaceShell({
       <section
         ref={shellRef}
         className="pact-silk-surface relative flex h-full min-h-0 w-full flex-col overflow-hidden bg-canvas text-primary"
-        aria-label={workspaceTitle ? undefined : 'Pact workspace'}
+        aria-label={workspaceTitle ? undefined : t('workspace.shell.pact_workspace_aria')}
         aria-labelledby={workspaceTitle ? 'workspace-title' : undefined}
         data-workspace-shell
         data-workspace-viewport={viewport}
@@ -645,7 +654,7 @@ export function WorkspaceShell({
             <aside
               className="h-full overflow-auto"
               aria-hidden={!isNavigationContentVisible}
-              aria-label="Navigation"
+              aria-label={t('workspace.shell.navigation_aria')}
               inert={!isNavigationContentVisible}
             >
               {navigation}
@@ -653,7 +662,7 @@ export function WorkspaceShell({
           </Panel>
           <ResizeSeparator
             isVisible={isNavigationVisible && !isContextExpanded}
-            label="Resize navigation"
+            label={t('workspace.shell.resize_navigation_aria')}
           />
           <Panel
             className={centerSheetManaged ? 'min-w-0 bg-transparent' : 'workspace-sheet min-w-0'}
@@ -668,7 +677,7 @@ export function WorkspaceShell({
           </Panel>
           <ResizeSeparator
             isVisible={isContextVisible && !isContextExpanded}
-            label="Resize context panel"
+            label={t('workspace.shell.resize_context_panel_aria')}
           />
           <Panel
             className="workspace-panel-content workspace-sheet min-w-0 overflow-hidden"
@@ -686,7 +695,7 @@ export function WorkspaceShell({
             <aside
               className="h-full overflow-hidden"
               aria-hidden={!isContextVisible}
-              aria-label="Context panel"
+              aria-label={t('workspace.shell.context_panel_aria')}
               inert={!isContextVisible}
             >
               {contextPanel}
@@ -748,7 +757,7 @@ export function WorkspaceShell({
             <aside
               className="h-full overflow-auto"
               aria-hidden={!isNavigationContentVisible}
-              aria-label="Navigation"
+              aria-label={t('workspace.shell.navigation_aria')}
               inert={!isNavigationContentVisible}
             >
               {navigation}
@@ -756,7 +765,7 @@ export function WorkspaceShell({
           </Panel>
           <ResizeSeparator
             isVisible={isNavigationVisible && !isContextExpanded}
-            label="Resize navigation"
+            label={t('workspace.shell.resize_navigation_aria')}
           />
           <Panel
             className={centerSheetManaged ? 'min-w-0 bg-transparent' : 'workspace-sheet min-w-0'}
@@ -780,7 +789,7 @@ export function WorkspaceShell({
               className="workspace-context-dialog border-border bg-surface text-primary shadow-dialog"
               data-expanded={isContextExpanded}
               data-open={isContextOpen}
-              aria-label="Context panel"
+              aria-label={t('workspace.shell.context_panel_aria')}
               aria-modal="true"
               inert={!isContextOpen}
               open

@@ -52,6 +52,7 @@ import type {
 import type { NavigationIntent } from './ProjectNavigation'
 import type { SessionWorkspaceFlow } from './useSessionWorkspace'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import {
   CheckpointRestoreModal,
   type CheckpointRestoreRequest,
@@ -317,6 +318,7 @@ interface InspectorSyncSignals {
 }
 
 export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
+  const { t } = useI18n()
   const selectedSession = props.sessions.find(
     (session) => session.id === props.selectedSessionId && session.status !== 'archived',
   )
@@ -1232,7 +1234,11 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
                   }}
                   fileAvailable={Boolean(props.projectFilePanel || props.skillDocumentPanel)}
                   fileOpen={isInspectorOpen && effectiveActiveTab === 'file'}
-                  fileLabel={props.skillDocumentPanel ? 'Skill' : 'File'}
+                  fileLabel={
+                    props.skillDocumentPanel
+                      ? t('workspace.shell.tab_skill')
+                      : t('workspace.shell.tab_file')
+                  }
                   onToggleFile={() => {
                     if (isInspectorOpen && effectiveActiveTab === 'file') closeInspector()
                     else handleSelectInspectorTab('file')
@@ -1276,9 +1282,9 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
               <button
                 ref={terminalButtonRef}
                 type="button"
-                aria-label="Terminal"
+                aria-label={t('workspace.shell.terminal')}
                 aria-expanded={activeTerminalOpen}
-                title="Terminal (Ctrl+`)"
+                title={t('workspace.shell.terminal_tooltip')}
                 onClick={handleToggleActiveProjectTerminal}
                 data-titlebar-interactive
                 className={`pact-pressable relative inline-flex h-8 shrink-0 items-center justify-center rounded-xl border text-caption font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus ${
@@ -1799,7 +1805,7 @@ function WorkspaceContent({
         className="flex min-h-full items-center justify-center gap-group text-body text-secondary"
         aria-busy="true"
       >
-        <span className="primary-action-spinner" aria-hidden="true" /> Loading projects
+        <span className="primary-action-spinner" aria-hidden="true" /> <LoadingProjectsLabel />
       </main>
     )
   }
@@ -1824,4 +1830,9 @@ function WorkspaceContent({
       settingsButtonRef={props.settingsButtonRef}
     />
   )
+}
+
+function LoadingProjectsLabel(): React.JSX.Element {
+  const { t } = useI18n()
+  return <>{t('workspace.loading_projects')}</>
 }

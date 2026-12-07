@@ -7,8 +7,12 @@ import type {
   ProviderUsageSnapshot,
   ProviderUsageStatus,
   ProviderUsageWindow,
+  SupportedUiLocale,
 } from '@pact/contracts'
 
+import { getCachedDateTimeFormat, type I18nRuntime } from '@pact/i18n'
+
+import { useI18n } from '../../i18n/LocaleProvider'
 import { isUsageSnapshotStale, useProviderUsage } from './useProviderUsage'
 
 const PROVIDERS: readonly { id: ProviderUsageProvider; label: string }[] = [
@@ -57,37 +61,39 @@ function isSilentLoading(snapshot: ProviderUsageSnapshot, status: ProviderUsageS
   )
 }
 
-function formatResetTime(timestamp: string, nowMs: number): string {
+function formatResetTime(
+  timestamp: string,
+  nowMs: number,
+  locale: SupportedUiLocale,
+  t: I18nRuntime['t'],
+): string {
   const targetMs = Date.parse(timestamp)
-  if (!Number.isFinite(targetMs)) return 'Resets soon'
+  if (!Number.isFinite(targetMs)) return t('usage.reset.soon')
   const diffMs = targetMs - nowMs
-  if (diffMs <= 0) return 'Resets now'
+  if (diffMs <= 0) return t('usage.reset.now')
   const totalMinutes = Math.ceil(diffMs / 60_000)
-  if (totalMinutes < 60) return `Resets in ${totalMinutes}m`
+  if (totalMinutes < 60) return t('usage.reset.in_m', { minutes: totalMinutes })
   if (totalMinutes < 24 * 60) {
     const hours = Math.floor(totalMinutes / 60)
     const minutes = totalMinutes % 60
-    return hours < 6 && minutes > 0 ? `Resets in ${hours}h ${minutes}m` : `Resets in ${hours}h`
+    return hours < 6 && minutes > 0
+      ? t('usage.reset.in_hm', { hours, minutes })
+      : t('usage.reset.in_h', { hours })
   }
-  const parts = new Intl.DateTimeFormat('en-US', {
+  const formatter = getCachedDateTimeFormat(locale, {
     weekday: 'short',
     hour: '2-digit',
     minute: '2-digit',
     hourCycle: 'h23',
-  }).formatToParts(new Date(targetMs))
+  })
+  const parts = formatter.formatToParts(new Date(targetMs))
   const weekday = parts.find((part) => part.type === 'weekday')?.value
   const hour = parts.find((part) => part.type === 'hour')?.value
   const minute = parts.find((part) => part.type === 'minute')?.value
   if (weekday && hour && minute) {
-    return `Resets ${weekday} ${hour}:${minute}`
+    return t('usage.reset.at', { time: `${weekday} ${hour}:${minute}` })
   }
-  const formatted = new Intl.DateTimeFormat('en-US', {
-    weekday: 'short',
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23',
-  }).format(new Date(targetMs))
-  return `Resets ${formatted}`
+  return t('usage.reset.at', { time: formatter.format(new Date(targetMs)) })
 }
 
 function toRemainingPercent(usedPercent: number): number {
@@ -108,20 +114,50 @@ function valueTextClass(remainingPercent: number, stale: boolean): string {
   return 'text-secondary'
 }
 
-function shortStatusLabel(snapshot: ProviderUsageSnapshot, status: ProviderUsageStatus): string {
+function localizeUsageStatusMessage(
+  message: string | undefined,
+  t: I18nRuntime['t'],
+): string | undefined {
+  if (!message) return undefined
+  switch (message) {
+    case 'Sign in required':
+      return t('usage.status.sign_in_required')
+    case 'No plan limits':
+      return t('usage.status.no_plan_limits')
+    case 'API key':
+      return t('usage.status.api_key')
+    case 'Cloud billing':
+      return t('usage.status.cloud_billing')
+    case 'Update CLI':
+      return t('usage.status.update_cli')
+    case 'Wait to retry':
+      return t('usage.status.wait_to_retry')
+    case 'Unavailable':
+      return t('usage.status.unavailable')
+    default:
+      return message
+  }
+}
+
+function shortStatusLabel(
+  snapshot: ProviderUsageSnapshot,
+  status: ProviderUsageStatus,
+  t: I18nRuntime['t'],
+): string {
+  const localizedMessage = localizeUsageStatusMessage(snapshot.message, t)
   switch (status) {
     case 'unauthenticated':
-      return snapshot.message ?? 'Sign in required'
+      return localizedMessage ?? t('usage.status.sign_in_required')
     case 'not_applicable':
-      return snapshot.message ?? 'No plan limits'
+      return localizedMessage ?? t('usage.status.no_plan_limits')
     case 'unsupported':
-      return snapshot.message ?? 'Update CLI'
+      return localizedMessage ?? t('usage.status.update_cli')
     case 'close_unconfirmed':
-      return snapshot.message ?? 'Wait to retry'
+      return localizedMessage ?? t('usage.status.wait_to_retry')
     case 'unavailable':
-      return snapshot.message ?? 'Unavailable'
+      return localizedMessage ?? t('usage.status.unavailable')
     default:
-      return snapshot.message ?? 'Unavailable'
+      return localizedMessage ?? t('usage.status.unavailable')
   }
 }
 
@@ -168,6 +204,7 @@ function UsageWindowBar({
   showResetTime: boolean
   nowMs: number
 }): React.JSX.Element {
+  const { locale, t } = useI18n()
   const remainingPercent = toRemainingPercent(window.usedPercent)
   const fillWidth = remainingPercent > 0 ? Math.max(4, Math.min(100, remainingPercent)) : 0
 
@@ -190,15 +227,19 @@ function UsageWindowBar({
           aria-hidden="true"
           className={`whitespace-nowrap text-right text-caption font-medium leading-none tabular-nums ${valueTextClass(remainingPercent, stale)}`}
         >
-          {`${remainingPercent}% left`}
+          {t('usage.percent_left', { percent: remainingPercent })}
         </span>
         <span className="sr-only">
-          {`${providerLabel} ${windowLabel}: ${remainingPercent}% left`}
+          {t('usage.window_sr', {
+            provider: providerLabel,
+            window: windowLabel,
+            percent: remainingPercent,
+          })}
         </span>
       </div>
       {showResetTime && window.resetsAt ? (
         <p className="pl-8 text-caption leading-tight text-tertiary tabular-nums">
-          {formatResetTime(window.resetsAt, nowMs)}
+          {formatResetTime(window.resetsAt, nowMs, locale, t)}
         </p>
       ) : null}
     </div>
@@ -220,6 +261,7 @@ function ProviderUsageSection({
   nowMs: number
   onRefresh: () => void
 }): React.JSX.Element {
+  const { t } = useI18n()
   const status = effectiveStatus(snapshot, nowMs)
   const stale = status === 'stale'
   const showWindows = shouldShowWindows(snapshot, status)
@@ -238,16 +280,16 @@ function ProviderUsageSection({
       <div className="flex min-h-5 items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">
           <span className="truncate text-caption font-medium text-primary">{label}</span>
-          {stale ? <span className="text-caption text-tertiary">Outdated</span> : null}
+          {stale ? <span className="text-caption text-tertiary">{t('usage.outdated')}</span> : null}
         </div>
         {detailed ? (
           <button
             type="button"
             className="grid size-6 shrink-0 place-items-center rounded-control text-tertiary transition-colors hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40"
-            aria-label={`Refresh ${label}`}
+            aria-label={t('usage.refresh_aria', { provider: label })}
             title={
               remainingCooldownSeconds > 0
-                ? `Refresh available in ${remainingCooldownSeconds}s`
+                ? t('usage.refresh_cooldown', { seconds: remainingCooldownSeconds })
                 : undefined
             }
             disabled={refreshBlocked}
@@ -319,7 +361,11 @@ function ProviderUsageSection({
           </div>
         )
       ) : silentLoading ? (
-        <output className="mt-1.5 block" aria-busy="true" aria-label={`${label} usage loading`}>
+        <output
+          className="mt-1.5 block"
+          aria-busy="true"
+          aria-label={t('usage.loading_aria', { provider: label })}
+        >
           <span
             aria-hidden="true"
             className="block h-1.5 w-full rounded-pill bg-border/85 motion-safe:animate-pulse"
@@ -327,7 +373,7 @@ function ProviderUsageSection({
         </output>
       ) : (
         <p className={`mt-1 truncate text-caption leading-snug ${statusToneClass(status)}`}>
-          {shortStatusLabel(snapshot, status)}
+          {shortStatusLabel(snapshot, status, t)}
         </p>
       )}
     </div>
@@ -341,6 +387,7 @@ export function ProviderUsagePanel({
   visible: boolean
   onInteract?: () => void
 }): React.JSX.Element {
+  const { t } = useI18n()
   const { snapshots, refreshing, nowMs, refresh } = useProviderUsage(visible)
   const [pinned, setPinned] = useState(false)
   const [hovered, setHovered] = useState(false)
@@ -518,7 +565,7 @@ export function ProviderUsagePanel({
         ref={triggerRef}
         type="button"
         className="flex min-h-9 w-full items-center gap-group rounded-xl px-group py-2 text-left text-body font-medium text-secondary transition-colors duration-150 hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus data-[active=true]:bg-surface-raised data-[active=true]:text-primary"
-        aria-label="Usage"
+        aria-label={t('usage.trigger')}
         aria-haspopup="dialog"
         aria-expanded={mode === 'detailed'}
         data-active={isOpen}
@@ -539,7 +586,7 @@ export function ProviderUsagePanel({
         onClick={handleTriggerClick}
       >
         <Gauge aria-hidden="true" className="size-4 shrink-0" strokeWidth={1.75} />
-        <span className="truncate">Usage</span>
+        <span className="truncate">{t('usage.trigger')}</span>
         {dotTone ? (
           <span
             aria-hidden="true"
@@ -553,7 +600,7 @@ export function ProviderUsagePanel({
             <dialog
               open
               ref={popoverRef}
-              aria-label="Usage"
+              aria-label={t('usage.trigger')}
               data-provider-usage-popover={mode}
               className="fixed z-50 m-0 border-0 bg-transparent p-0 pb-2 text-inherit"
               style={anchorStyle}

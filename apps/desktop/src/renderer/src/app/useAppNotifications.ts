@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { DiagnosticStatus, SessionReminder as SessionReminderModel } from '@pact/contracts'
 
 import { APP_TOAST_DURATION_MS, type AppToastTone } from '../components/workspace/AppToast'
+import { useI18n } from '../i18n/LocaleProvider'
 
 export interface AppToastState {
   id: number
@@ -27,6 +28,7 @@ export interface AppNotificationsFlow {
 }
 
 export function useAppNotifications(): AppNotificationsFlow {
+  const { t } = useI18n()
   const [toast, setToast] = useState<AppToastState | undefined>()
   const [sessionReminder, setSessionReminder] = useState<SessionReminderState | undefined>()
   const toastTimerRef = useRef<number | undefined>(undefined)
@@ -76,9 +78,9 @@ export function useAppNotifications(): AppNotificationsFlow {
           if (!result.ok) showWarning(result.error.message)
           return undefined
         })
-        .catch(() => showWarning('Couldn’t open this session. Open it from the sidebar.'))
+        .catch(() => showWarning(t('app.notice.open_session_failed')))
     },
-    [showWarning],
+    [showWarning, t],
   )
 
   const dismissSessionReminder = useCallback((reminder: SessionReminderModel): void => {
@@ -91,7 +93,7 @@ export function useAppNotifications(): AppNotificationsFlow {
     const receive = (status: DiagnosticStatus): void => {
       if (active && !notified && status.state === 'unavailable') {
         notified = true
-        showWarning('Diagnostic logs couldn’t be saved. Pact will keep running normally.')
+        showWarning(t('app.notice.diagnostics_unavailable'))
       }
     }
     const remove = window.pact.onDiagnosticStatusChanged?.(receive)
@@ -109,7 +111,7 @@ export function useAppNotifications(): AppNotificationsFlow {
       window.removeEventListener('error', onError)
       window.removeEventListener('unhandledrejection', onRejection)
     }
-  }, [showWarning])
+  }, [showWarning, t])
 
   return {
     toast,

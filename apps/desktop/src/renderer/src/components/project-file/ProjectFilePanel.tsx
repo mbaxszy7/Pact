@@ -19,6 +19,8 @@ import {
   type ReactNode,
 } from 'react'
 
+import type { I18nRuntime } from '@pact/i18n'
+
 import {
   buildFileLineRangeCommentAnchor,
   type FileCommentAnchor,
@@ -28,6 +30,7 @@ import {
 import type { ProjectFileTarget } from '../conversation/MessageMarkdown'
 import type { FileLocation } from './file-location'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import { NATIVE_PLAIN_LINE_LIMIT, PlainFileViewer } from './PlainFileViewer'
 import { projectFileLanguage } from './project-file-language'
 
@@ -163,6 +166,7 @@ export function ProjectFilePanel({
   onCreateComment,
   commentingDisabled = false,
 }: ProjectFilePanelProps): React.JSX.Element {
+  const { t } = useI18n()
   const [wrapPlain, setWrapPlain] = useState(false)
   const viewerLanguage = resolveViewerLanguage(state.file)
   // Retain the last loaded Monaco file across transient loading transitions so the persistent
@@ -204,7 +208,7 @@ export function ProjectFilePanel({
   const showContent = Boolean(state.file && !state.loading && !state.error)
   const displayPath = state.file?.absolutePath ?? state.target.path
   const fileLabel = state.file?.relativePath ?? state.target.path
-  const lineLabel = formatLineLabel(state.file?.lineStart, state.file?.lineEnd)
+  const lineLabel = formatLineLabel(state.file?.lineStart, state.file?.lineEnd, t)
 
   return (
     <section className="flex h-full min-h-0 flex-col" aria-labelledby="project-file-title">
@@ -216,7 +220,7 @@ export function ProjectFilePanel({
             onClick={onBackToSideChat}
           >
             <ChevronLeft aria-hidden="true" className="size-4" strokeWidth={1.75} />
-            Back to side chat
+            {t('file.back_to_side_chat')}
           </button>
         </div>
       ) : null}
@@ -240,17 +244,9 @@ export function ProjectFilePanel({
             <button
               className={`pact-pressable grid size-8 cursor-pointer place-items-center rounded-control hover:bg-surface-muted hover:text-primary ${wrapPlain ? 'bg-surface-muted text-primary' : 'text-secondary'}`}
               type="button"
-              aria-label={
-                wrapPlain
-                  ? 'Show line numbers and stop wrapping'
-                  : 'Wrap lines and hide line numbers'
-              }
+              aria-label={wrapPlain ? t('file.wrap.stop_aria') : t('file.wrap.start_aria')}
               aria-pressed={wrapPlain}
-              title={
-                wrapPlain
-                  ? 'Show line numbers (turns off wrapping)'
-                  : 'Wrap lines (hides line numbers)'
-              }
+              title={wrapPlain ? t('file.wrap.stop_title') : t('file.wrap.start_title')}
               onClick={() => setWrapPlain((current) => !current)}
             >
               <TextWrap aria-hidden="true" className="size-4" strokeWidth={1.75} />
@@ -259,8 +255,8 @@ export function ProjectFilePanel({
           <button
             className="pact-pressable grid size-8 cursor-pointer place-items-center rounded-control text-secondary hover:bg-surface-muted hover:text-primary"
             type="button"
-            aria-label={expanded ? 'Restore file preview' : 'Expand file preview'}
-            title={expanded ? 'Restore preview' : 'Expand preview'}
+            aria-label={expanded ? t('file.preview.restore_aria') : t('file.preview.expand_aria')}
+            title={expanded ? t('file.preview.restore_title') : t('file.preview.expand_title')}
             onClick={() => onExpandedChange(!expanded)}
           >
             {expanded ? (
@@ -272,8 +268,8 @@ export function ProjectFilePanel({
           <button
             className="pact-pressable grid size-8 cursor-pointer place-items-center rounded-control text-secondary hover:bg-surface-muted hover:text-primary"
             type="button"
-            aria-label="Close file preview"
-            title="Close preview"
+            aria-label={t('file.preview.close_aria')}
+            title={t('file.preview.close_title')}
             onClick={onClose}
           >
             <X aria-hidden="true" className="size-4" strokeWidth={1.75} />
@@ -281,7 +277,9 @@ export function ProjectFilePanel({
         </div>
       </header>
 
-      {state.loading && !activeContent ? <FileLoadingState label="Loading file preview" /> : null}
+      {state.loading && !activeContent ? (
+        <FileLoadingState label={t('file.preview.loading')} />
+      ) : null}
       {state.error && !state.loading ? (
         <div className="flex min-h-0 flex-1 items-center justify-center p-section">
           <div className="w-full max-w-72 text-center" role="alert">
@@ -289,7 +287,7 @@ export function ProjectFilePanel({
               <AlertTriangle aria-hidden="true" className="size-5" strokeWidth={1.65} />
             </span>
             <h3 className="mt-group text-body font-medium text-primary">
-              File preview unavailable
+              {t('file.preview.unavailable')}
             </h3>
             <p className="mt-1 text-caption leading-relaxed text-secondary">{state.error}</p>
             <button
@@ -298,7 +296,7 @@ export function ProjectFilePanel({
               onClick={onRetry}
             >
               <RotateCcw aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-              Try again
+              {t('common.retry')}
             </button>
           </div>
         </div>
@@ -331,7 +329,7 @@ export function ProjectFilePanel({
           </div>
           {state.loading && activeContent.target.path !== state.target.path ? (
             <div className="absolute inset-0 z-10 flex bg-surface" aria-busy="true">
-              <FileLoadingState label="Loading file preview" />
+              <FileLoadingState label={t('file.preview.loading')} />
             </div>
           ) : null}
         </div>
@@ -361,6 +359,7 @@ function FileContent({
   ) => Promise<FileCommentSaveOutcome>
   commentingDisabled: boolean
 }): React.JSX.Element {
+  const { t } = useI18n()
   const autoStartLine = target.autoComment?.startLine
   const autoEndLine = target.autoComment?.endLine
   const clampTargetStartLine = target.clampLineRange ? target.lineStart : undefined
@@ -488,9 +487,7 @@ function FileContent({
     }
     const preview = putBoundedCommentDraft(draftsByKey, fileKey, newDraft)
     if (preview.evictedBlocked) {
-      setDraftLimitNotice(
-        `You have ${MAX_COMMENT_DRAFTS} unsaved comment drafts. Save or discard one before starting another.`,
-      )
+      setDraftLimitNotice(t('file.comment.draft_limit', { max: MAX_COMMENT_DRAFTS }))
       return
     }
     setPendingReplacement(undefined)
@@ -649,7 +646,7 @@ function FileContent({
           resetKey={`${file.relativePath}:${file.updatedAt}`}
           fallback={plainTextFallback}
         >
-          <Suspense fallback={<FileLoadingState label="Loading code view" />}>
+          <Suspense fallback={<FileLoadingState label={t('file.code_viewer.loading_label')} />}>
             <ProjectCodeViewer
               path={file.relativePath}
               content={file.content}
@@ -690,7 +687,7 @@ function FileContent({
           <span>{draftLimitNotice}</span>
           <button
             type="button"
-            aria-label="Dismiss notice"
+            aria-label={t('file.comment.dismiss_notice_aria')}
             className="pact-pressable grid size-6 shrink-0 cursor-pointer place-items-center rounded-control text-secondary hover:bg-surface-muted hover:text-primary"
             onClick={() => setDraftLimitNotice(undefined)}
           >
@@ -708,7 +705,7 @@ function FileContent({
               <span>{draftLimitNotice}</span>
               <button
                 type="button"
-                aria-label="Dismiss notice"
+                aria-label={t('file.comment.dismiss_notice_aria')}
                 className="pact-pressable grid size-6 shrink-0 cursor-pointer place-items-center rounded-control text-secondary hover:bg-surface-raised hover:text-primary"
                 onClick={() => setDraftLimitNotice(undefined)}
               >
@@ -718,16 +715,14 @@ function FileContent({
           ) : null}
           {activePendingReplacement ? (
             <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface-muted px-2.5 py-2 text-caption">
-              <span className="text-primary">
-                Replace your unsaved comment with the new selection?
-              </span>
+              <span className="text-primary">{t('file.comment.replace_prompt')}</span>
               <div className="flex gap-1.5">
                 <button
                   type="button"
                   className="pact-pressable h-7 cursor-pointer rounded-control px-2 text-secondary hover:bg-surface-raised hover:text-primary"
                   onClick={() => setPendingReplacement(undefined)}
                 >
-                  Keep editing
+                  {t('file.comment.keep_editing')}
                 </button>
                 <button
                   type="button"
@@ -752,14 +747,14 @@ function FileContent({
                     })
                   }}
                 >
-                  Discard & replace
+                  {t('file.comment.discard_replace')}
                 </button>
               </div>
             </div>
           ) : null}
           {selection.changedAfterReview ? (
             <div className="mb-2 rounded-lg bg-status-warning-muted px-2.5 py-1.5 text-caption text-status-warning-foreground">
-              File changed since review — verify the highlighted live lines before saving.
+              {t('file.comment.changed_since_review')}
             </div>
           ) : null}
           <div className="flex items-center justify-between gap-2">
@@ -767,7 +762,7 @@ function FileContent({
               className="min-w-0 flex-1 line-clamp-2 text-caption text-secondary"
               title={selection.quote}
             >
-              Comment on “{selection.quote}”
+              {t('file.comment.on_quote', { quote: selection.quote })}
             </p>
             {selection.findingId ? (
               <span className="shrink-0 rounded-md bg-surface-muted px-1.5 py-0.5 font-mono text-[11px] text-secondary">
@@ -783,7 +778,7 @@ function FileContent({
             className="mt-2 min-h-16 w-full resize-y rounded-control bg-surface-muted p-2 text-caption text-primary outline-none focus:outline-2 focus:outline-focus"
             value={selection.body}
             disabled={commentingDisabled}
-            placeholder="What should the Agent notice?"
+            placeholder={t('file.comment.placeholder')}
             onChange={(event) => {
               const body = event.target.value
               setDraftsByKey((current) => {
@@ -810,7 +805,7 @@ function FileContent({
             }}
           />
           <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
-            <p className="text-caption text-tertiary">Enter to save · Shift+Enter for a new line</p>
+            <p className="text-caption text-tertiary">{t('file.comment.shortcut_hint')}</p>
             <div className="flex gap-2">
               <button
                 className="pact-pressable h-8 cursor-pointer rounded-control px-3 text-caption text-secondary hover:bg-surface-muted"
@@ -818,7 +813,7 @@ function FileContent({
                 disabled={commentingDisabled || savingCurrent}
                 onClick={() => clearDraftForKey(fileKey)}
               >
-                Cancel
+                {t('common.cancel')}
               </button>
               <button
                 className="pact-pressable h-8 cursor-pointer rounded-control bg-surface-inverse px-3 text-caption font-medium text-inverse disabled:opacity-40"
@@ -826,7 +821,7 @@ function FileContent({
                 disabled={!selection.body.trim() || commentingDisabled || savingCurrent}
                 onClick={() => void saveSelection()}
               >
-                {savingCurrent ? 'Saving…' : 'Save comment'}
+                {savingCurrent ? t('common.saving') : t('file.comment.save')}
               </button>
             </div>
           </div>
@@ -857,7 +852,13 @@ function fileName(path: string): string {
   return name || path
 }
 
-function formatLineLabel(lineStart?: number, lineEnd?: number): string | undefined {
+function formatLineLabel(
+  lineStart: number | undefined,
+  lineEnd: number | undefined,
+  t: I18nRuntime['t'],
+): string | undefined {
   if (!lineStart) return undefined
-  return lineEnd && lineEnd !== lineStart ? `lines ${lineStart}–${lineEnd}` : `line ${lineStart}`
+  return lineEnd && lineEnd !== lineStart
+    ? t('file.line_range', { start: lineStart, end: lineEnd })
+    : t('file.line_single', { line: lineStart })
 }

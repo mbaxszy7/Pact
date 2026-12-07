@@ -10,8 +10,11 @@ import {
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 
 import type { WorktreeDeliveryStatus } from '@pact/contracts'
+import type { I18nRuntime } from '@pact/i18n'
 
 import type { WorktreeDeliveryModalMode } from './WorktreeDeliveryBar'
+
+import { useI18n } from '../../i18n/LocaleProvider'
 
 const secondaryButtonClass =
   'pact-pressable inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-control px-3 text-caption font-medium text-secondary hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-40'
@@ -19,13 +22,19 @@ const secondaryButtonClass =
 const outlineButtonClass =
   'pact-pressable inline-flex h-7 cursor-pointer items-center justify-center gap-1.5 rounded-control border border-border bg-surface px-2.5 text-caption font-medium text-primary hover:bg-row-hover focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45'
 
-function formatDirtyBreakdown(status: WorktreeDeliveryStatus): string {
+function formatDirtyBreakdown(status: WorktreeDeliveryStatus, t: I18nRuntime['t']): string {
   const parts: string[] = []
-  if (status.modifiedCount > 0) parts.push(`${status.modifiedCount} modified`)
-  if (status.addedCount > 0) parts.push(`${status.addedCount} added`)
-  if (status.deletedCount > 0) parts.push(`${status.deletedCount} deleted`)
+  if (status.modifiedCount > 0) {
+    parts.push(t('delivery.modal.dirty_modified', { count: status.modifiedCount }))
+  }
+  if (status.addedCount > 0) {
+    parts.push(t('delivery.modal.dirty_added', { count: status.addedCount }))
+  }
+  if (status.deletedCount > 0) {
+    parts.push(t('delivery.modal.dirty_deleted', { count: status.deletedCount }))
+  }
   if (parts.length === 0) {
-    return `${status.dirtyFileCount} ${status.dirtyFileCount === 1 ? 'change' : 'changes'}`
+    return t('delivery.modal.dirty_fallback', { count: status.dirtyFileCount })
   }
   return parts.join(' · ')
 }
@@ -158,6 +167,7 @@ export function WorktreeDeliveryModal({
   onCompleted,
   onOpenTerminal,
 }: WorktreeDeliveryModalProps): React.JSX.Element {
+  const { t } = useI18n()
   const dialogRef = useRef<HTMLDialogElement>(null)
   const headingId = useId()
   const messageInputId = useId()
@@ -218,7 +228,7 @@ export function WorktreeDeliveryModal({
       onCompleted(result.value.status)
       onClose()
     } catch {
-      setError('Couldn’t commit worktree changes. Recheck status and try again.')
+      setError(t('delivery.modal.commit_error'))
     } finally {
       setSubmitting(false)
     }
@@ -251,7 +261,7 @@ export function WorktreeDeliveryModal({
       onCompleted(result.value.status)
       onClose()
     } catch {
-      setError('Couldn’t complete the squash merge. Recheck status and try again.')
+      setError(t('delivery.modal.merge_error'))
     } finally {
       setSubmitting(false)
     }
@@ -275,18 +285,19 @@ export function WorktreeDeliveryModal({
       onCompleted(result.value.status)
       onClose()
     } catch {
-      setError('Couldn’t undo the squash merge. Recheck status and try again.')
+      setError(t('delivery.modal.undo_error'))
     } finally {
       setSubmitting(false)
     }
   }
 
+  const baseBranchLabel = status?.baseRef ?? t('delivery.modal.base_branch_fallback')
   const title =
     mode === 'commit'
-      ? 'Commit worktree changes'
+      ? t('delivery.modal.commit_title')
       : mode === 'merge'
-        ? `Squash merge into ${status?.baseRef ?? 'base branch'}`
-        : `Undo squash merge on ${status?.baseRef ?? 'base branch'}?`
+        ? t('delivery.modal.merge_title', { baseRef: baseBranchLabel })
+        : t('delivery.modal.undo_title', { baseRef: baseBranchLabel })
 
   return (
     <dialog
@@ -314,29 +325,31 @@ export function WorktreeDeliveryModal({
           </div>
           {status && mode === 'commit' ? (
             <p className="mt-1 text-caption text-secondary">
-              Stages and commits all changes on{' '}
-              <span className="font-mono text-primary">{status.branchName}</span>.
+              {t('delivery.modal.commit_desc_prefix')}
+              <span className="font-mono text-primary">{status.branchName}</span>
+              {t('delivery.modal.commit_desc_suffix')}
             </p>
           ) : status && mode === 'merge' ? (
             <p className="mt-1 text-caption text-secondary">
               {status.canSquashMerge ? (
                 <>
-                  Combines <span className="font-mono text-primary">{status.branchName}</span> (
-                  {status.aheadCommitCount} {status.aheadCommitCount === 1 ? 'commit' : 'commits'})
-                  into one commit on{' '}
-                  <span className="font-mono text-primary">{status.baseRef}</span>.
+                  {t('delivery.modal.merge_desc_prefix')}
+                  <span className="font-mono text-primary">{status.branchName}</span>
+                  {t('delivery.modal.merge_desc_commits', { count: status.aheadCommitCount })}
+                  <span className="font-mono text-primary">{status.baseRef}</span>
+                  {t('delivery.modal.merge_desc_suffix')}
                 </>
               ) : status.mergeBlockCode === 'conflicts' ? (
-                'Merge conflicts detected during zero-write preflight.'
+                t('delivery.modal.merge_conflicts_subtitle')
               ) : (
-                'Cannot merge right now — review the preflight status below.'
+                t('delivery.modal.merge_blocked_subtitle')
               )}
             </p>
           ) : null}
         </div>
         <button
           type="button"
-          aria-label="Close"
+          aria-label={t('common.close')}
           disabled={busy}
           onClick={onClose}
           className="pact-pressable grid size-7 shrink-0 cursor-pointer place-items-center rounded-lg text-secondary hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-40"
@@ -349,21 +362,21 @@ export function WorktreeDeliveryModal({
         {loading && !status ? (
           <output className="flex items-center gap-2 py-2 text-secondary">
             <LoaderCircle aria-hidden="true" className="size-4 animate-spin" />
-            Checking worktree status…
+            {t('delivery.modal.checking')}
           </output>
         ) : !status ? (
           <p
             role="alert"
             className="rounded-xl bg-status-warning-muted px-3 py-2.5 text-status-warning-foreground"
           >
-            Couldn’t inspect worktree status. Try again.
+            {t('delivery.modal.inspect_failed')}
           </p>
         ) : mode === 'commit' ? (
           <>
             <div className="flex items-center justify-between gap-2 rounded-xl border border-border bg-surface-muted px-3 py-2">
-              <span className="text-secondary">Uncommitted changes</span>
+              <span className="text-secondary">{t('delivery.modal.uncommitted_changes')}</span>
               <span className="font-mono font-medium text-primary">
-                {formatDirtyBreakdown(status)}
+                {formatDirtyBreakdown(status, t)}
               </span>
             </div>
             {!status.canCommit && status.commitBlockReason ? (
@@ -383,7 +396,7 @@ export function WorktreeDeliveryModal({
                       className={outlineButtonClass}
                     >
                       <SquareTerminal aria-hidden="true" className="size-3.5" />
-                      Open terminal
+                      {t('delivery.modal.open_terminal')}
                     </button>
                   ) : null}
                   <button
@@ -396,21 +409,21 @@ export function WorktreeDeliveryModal({
                       aria-hidden="true"
                       className={`size-3.5 ${rechecking ? 'animate-spin' : ''}`}
                     />
-                    Recheck
+                    {t('delivery.modal.recheck')}
                   </button>
                 </div>
               </div>
             ) : (
               <div>
                 <label htmlFor={messageInputId} className="mb-1.5 block font-medium text-primary">
-                  Commit message
+                  {t('delivery.modal.commit_message_label')}
                 </label>
                 <textarea
                   id={messageInputId}
                   rows={3}
                   disabled={busy}
                   value={message}
-                  placeholder="Describe your changes…"
+                  placeholder={t('delivery.modal.commit_message_placeholder')}
                   onChange={(event) => {
                     setMessageTouched(true)
                     setMessage(event.target.value)
@@ -418,7 +431,7 @@ export function WorktreeDeliveryModal({
                   className="w-full resize-y rounded-control border border-border bg-surface px-2.5 py-2 text-body leading-relaxed text-primary placeholder:text-tertiary focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-55"
                 />
                 <p className="mt-1.5 text-[11.5px] text-tertiary">
-                  Local commit only (offline, no hooks or remote push).
+                  {t('delivery.modal.commit_hint')}
                 </p>
               </div>
             )}
@@ -430,26 +443,40 @@ export function WorktreeDeliveryModal({
                 <div className="flex items-center gap-1.5 font-medium">
                   <Check aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={2} />
                   <span>
-                    Preflight passed — clean merge into{' '}
-                    <span className="font-mono">{status.baseRef}</span>
+                    {(() => {
+                      const [preflightPrefix, preflightSuffix = ''] = t(
+                        'delivery.modal.preflight_passed',
+                        { baseRef: '\uE000' },
+                      ).split('\uE000')
+                      return (
+                        <>
+                          {preflightPrefix}
+                          <span className="font-mono">{status.baseRef}</span>
+                          {preflightSuffix}
+                        </>
+                      )
+                    })()}
                   </span>
                 </div>
                 <p className="text-[11.5px] leading-relaxed opacity-90">
                   {status.behindCommitCount > 0
-                    ? `Main directory is clean on ${status.baseRef} (${status.behindCommitCount} ${status.behindCommitCount === 1 ? 'commit' : 'commits'} behind handled cleanly via three-way merge).`
-                    : `Main directory is clean on ${status.baseRef}.`}
+                    ? t('delivery.modal.main_clean_behind', {
+                        baseRef: status.baseRef,
+                        count: status.behindCommitCount,
+                      })
+                    : t('delivery.modal.main_clean', { baseRef: status.baseRef })}
                 </p>
               </div>
               <div>
                 <label htmlFor={messageInputId} className="mb-1.5 block font-medium text-primary">
-                  Squash commit message
+                  {t('delivery.modal.squash_message_label')}
                 </label>
                 <textarea
                   id={messageInputId}
                   rows={3}
                   disabled={busy}
                   value={message}
-                  placeholder="Enter a squash commit message…"
+                  placeholder={t('delivery.modal.squash_message_placeholder')}
                   onChange={(event) => {
                     setMessageTouched(true)
                     setMessage(event.target.value)
@@ -457,9 +484,11 @@ export function WorktreeDeliveryModal({
                   className="w-full resize-y rounded-control border border-border bg-surface px-2.5 py-2 text-body leading-relaxed text-primary placeholder:text-tertiary focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-55"
                 />
                 <p className="mt-1.5 text-[11.5px] text-tertiary">
-                  Updates your local <span className="font-mono">{status.baseRef}</span> checkout
-                  only. You can undo this merge while{' '}
-                  <span className="font-mono">{status.baseRef}</span> stays clean.
+                  {t('delivery.modal.squash_hint_prefix')}
+                  <span className="font-mono">{status.baseRef}</span>
+                  {t('delivery.modal.squash_hint_mid')}
+                  <span className="font-mono">{status.baseRef}</span>
+                  {t('delivery.modal.squash_hint_suffix')}
                 </p>
               </div>
             </>
@@ -472,8 +501,8 @@ export function WorktreeDeliveryModal({
                 <TriangleAlert aria-hidden="true" className="size-4 shrink-0" />
                 <span>
                   {status.conflictPaths.length > 0
-                    ? `Conflicts in ${status.conflictPaths.length} ${status.conflictPaths.length === 1 ? 'file' : 'files'} (no files were touched)`
-                    : 'Merge conflicts detected (no files were touched)'}
+                    ? t('delivery.modal.conflicts_count', { count: status.conflictPaths.length })
+                    : t('delivery.modal.conflicts_generic')}
                 </span>
               </div>
               {status.conflictPaths.length > 0 ? (
@@ -486,9 +515,11 @@ export function WorktreeDeliveryModal({
                 </ul>
               ) : null}
               <p className="leading-relaxed opacity-90">
-                Rebase <span className="font-mono">{status.branchName}</span> onto{' '}
-                <span className="font-mono">{status.baseRef}</span> in the terminal to resolve
-                conflicts, then recheck.
+                {t('delivery.modal.rebase_hint_prefix')}
+                <span className="font-mono">{status.branchName}</span>
+                {t('delivery.modal.rebase_hint_mid')}
+                <span className="font-mono">{status.baseRef}</span>
+                {t('delivery.modal.rebase_hint_suffix')}
               </p>
               <div className="flex flex-wrap items-center gap-2 pt-0.5">
                 {onOpenTerminal ? (
@@ -501,7 +532,7 @@ export function WorktreeDeliveryModal({
                     className={outlineButtonClass}
                   >
                     <SquareTerminal aria-hidden="true" className="size-3.5" />
-                    Open worktree terminal
+                    {t('delivery.modal.open_worktree_terminal')}
                   </button>
                 ) : null}
                 <button
@@ -514,7 +545,7 @@ export function WorktreeDeliveryModal({
                     aria-hidden="true"
                     className={`size-3.5 ${rechecking ? 'animate-spin' : ''}`}
                   />
-                  Recheck
+                  {t('delivery.modal.recheck')}
                 </button>
               </div>
             </div>
@@ -525,11 +556,9 @@ export function WorktreeDeliveryModal({
             >
               <div className="flex items-center gap-1.5 font-medium">
                 <TriangleAlert aria-hidden="true" className="size-4 shrink-0" />
-                <span>{status.mergeBlockReason ?? 'Cannot squash merge right now.'}</span>
+                <span>{status.mergeBlockReason ?? t('delivery.modal.merge_blocked_fallback')}</span>
               </div>
-              <p className="leading-relaxed opacity-90">
-                No files were modified. Resolve the condition above, then recheck.
-              </p>
+              <p className="leading-relaxed opacity-90">{t('delivery.modal.merge_blocked_hint')}</p>
               <div className="flex flex-wrap items-center gap-2 pt-0.5">
                 {onOpenTerminal ? (
                   <button
@@ -541,7 +570,7 @@ export function WorktreeDeliveryModal({
                     className={outlineButtonClass}
                   >
                     <SquareTerminal aria-hidden="true" className="size-3.5" />
-                    Open terminal
+                    {t('delivery.modal.open_terminal')}
                   </button>
                 ) : null}
                 <button
@@ -554,7 +583,7 @@ export function WorktreeDeliveryModal({
                     aria-hidden="true"
                     className={`size-3.5 ${rechecking ? 'animate-spin' : ''}`}
                   />
-                  Recheck
+                  {t('delivery.modal.recheck')}
                 </button>
               </div>
             </div>
@@ -564,19 +593,22 @@ export function WorktreeDeliveryModal({
             {status.canUndoMerge && status.preMergeBaseOid && status.mergedCommitOid ? (
               <>
                 <p className="leading-relaxed text-secondary">
-                  Resets local <span className="font-mono text-primary">{status.baseRef}</span> from{' '}
+                  {t('delivery.modal.undo_desc_prefix')}
+                  <span className="font-mono text-primary">{status.baseRef}</span>
+                  {t('delivery.modal.undo_desc_from')}
                   <span className="font-mono text-primary">
                     {status.mergedCommitOid.slice(0, 7)}
-                  </span>{' '}
-                  back to{' '}
+                  </span>
+                  {t('delivery.modal.undo_desc_back_to')}
                   <span className="font-mono text-primary">
                     {status.preMergeBaseOid.slice(0, 7)}
                   </span>
-                  .
+                  {t('delivery.modal.undo_desc_suffix')}
                 </p>
                 <p className="leading-relaxed text-tertiary">
-                  Your worktree branch <span className="font-mono">{status.branchName}</span> and
-                  its commits remain untouched.
+                  {t('delivery.modal.undo_untouched_prefix')}
+                  <span className="font-mono">{status.branchName}</span>
+                  {t('delivery.modal.undo_untouched_suffix')}
                 </p>
               </>
             ) : (
@@ -585,7 +617,7 @@ export function WorktreeDeliveryModal({
                 className="space-y-2 rounded-xl bg-status-warning-muted px-3 py-2.5 text-status-warning-foreground"
               >
                 <p className="leading-relaxed">
-                  {status.undoBlockReason ?? 'This squash merge can no longer be undone.'}
+                  {status.undoBlockReason ?? t('delivery.modal.undo_blocked_fallback')}
                 </p>
                 <button
                   type="button"
@@ -597,7 +629,7 @@ export function WorktreeDeliveryModal({
                     aria-hidden="true"
                     className={`size-3.5 ${rechecking ? 'animate-spin' : ''}`}
                   />
-                  Recheck
+                  {t('delivery.modal.recheck')}
                 </button>
               </div>
             )}
@@ -613,7 +645,9 @@ export function WorktreeDeliveryModal({
 
       <div className="mt-5 flex justify-end gap-2 border-t border-border pt-4">
         <button type="button" className={secondaryButtonClass} disabled={busy} onClick={onClose}>
-          {mode === 'merge' && status && !status.canSquashMerge ? 'Close' : 'Cancel'}
+          {mode === 'merge' && status && !status.canSquashMerge
+            ? t('common.close')
+            : t('common.cancel')}
         </button>
         {mode === 'commit' ? (
           <button
@@ -623,7 +657,7 @@ export function WorktreeDeliveryModal({
             onClick={() => void handleCommit()}
           >
             {submitting ? <span className="primary-action-spinner" aria-hidden="true" /> : null}
-            {submitting ? 'Committing…' : 'Commit changes'}
+            {submitting ? t('delivery.modal.committing') : t('delivery.modal.commit_cta')}
           </button>
         ) : mode === 'merge' ? (
           <button
@@ -633,7 +667,11 @@ export function WorktreeDeliveryModal({
             onClick={() => void handleSquashMerge()}
           >
             {submitting ? <span className="primary-action-spinner" aria-hidden="true" /> : null}
-            {submitting ? 'Merging…' : `Squash merge into ${status?.baseRef ?? 'base'}`}
+            {submitting
+              ? t('delivery.modal.merging')
+              : t('delivery.modal.merge_cta', {
+                  baseRef: status?.baseRef ?? t('delivery.modal.base_short_fallback'),
+                })}
           </button>
         ) : (
           <button
@@ -643,7 +681,7 @@ export function WorktreeDeliveryModal({
             onClick={() => void handleUndoMerge()}
           >
             {submitting ? <span className="primary-action-spinner" aria-hidden="true" /> : null}
-            {submitting ? 'Undoing…' : 'Undo merge'}
+            {submitting ? t('changes.undoing') : t('delivery.bar.undo_merge')}
           </button>
         )}
       </div>

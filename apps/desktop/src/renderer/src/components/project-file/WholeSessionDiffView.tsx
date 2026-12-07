@@ -38,9 +38,15 @@ import {
 
 import type { DiffHunkState, ProjectDiffViewerHandle } from './ProjectCodeViewer'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import { projectFileLanguage } from './project-file-language'
 import { readError } from './useWorkspaceChangesData'
-import { FILE_KIND_BADGE, putBoundedPreviewCache, splitFilePath } from './workspace-changes-helpers'
+import {
+  FILE_KIND_BADGE,
+  getFileKindBadgeLabel,
+  putBoundedPreviewCache,
+  splitFilePath,
+} from './workspace-changes-helpers'
 
 const ProjectCodeViewer = lazy(async () => {
   const module = await import('./ProjectCodeViewer')
@@ -130,6 +136,7 @@ function useSessionDiffSidePreview(
   onEvict: (key: string) => void,
   enabled: boolean,
 ): SessionPreviewEntry & { loading: boolean; retry: () => void } {
+  const { t } = useI18n()
   const [attempt, setAttempt] = useState(0)
   const key = JSON.stringify([sessionId, path ?? '', side, refreshToken, attempt])
   const cached = enabled && path ? cache.get(key) : undefined
@@ -144,7 +151,7 @@ function useSessionDiffSidePreview(
       if (!cancelled) setRead({ key, error: { message, retryable } })
     }
     const timeout = window.setTimeout(() => {
-      fail('Loading this preview took too long. Try again.', true)
+      fail(t('changes.preview.timeout'), true)
       cancelled = true
     }, WORKSPACE_OPERATION_TIMEOUT_MS)
 
@@ -174,7 +181,7 @@ function useSessionDiffSidePreview(
         }
         setRead(entry)
       } catch {
-        fail('Couldn’t load this file preview. Try again.', true)
+        fail(t('changes.preview.load_error'), true)
       } finally {
         window.clearTimeout(timeout)
       }
@@ -185,7 +192,7 @@ function useSessionDiffSidePreview(
       cancelled = true
       window.clearTimeout(timeout)
     }
-  }, [sessionId, path, side, key, enabled, cached, onCache])
+  }, [sessionId, path, side, key, enabled, cached, onCache, t])
 
   const active = cached ?? (read.key === key ? read : { key })
   return {
@@ -221,6 +228,7 @@ export function WorkspaceChangesScopeBar({
   onExpandedChange: (expanded: boolean) => void
   onClose: () => void
 }): React.JSX.Element {
+  const { t } = useI18n()
   const replyTabRef = useRef<HTMLButtonElement>(null)
   const sessionTabRef = useRef<HTMLButtonElement>(null)
 
@@ -245,7 +253,7 @@ export function WorkspaceChangesScopeBar({
       <div
         className="inline-flex items-center gap-0.5 rounded-xl border border-border bg-surface p-0.5 text-caption"
         role="tablist"
-        aria-label="Diff scope"
+        aria-label={t('changes.scope_aria')}
       >
         <button
           ref={replyTabRef}
@@ -263,7 +271,7 @@ export function WorkspaceChangesScopeBar({
               : 'text-secondary hover:text-primary'
           }`}
         >
-          This reply
+          {t('changes.scope.reply')}
         </button>
         <button
           ref={sessionTabRef}
@@ -281,7 +289,7 @@ export function WorkspaceChangesScopeBar({
               : 'text-secondary hover:text-primary'
           }`}
         >
-          Whole session
+          {t('changes.scope.session')}
           {wholeSessionCount !== null && wholeSessionCount > 0 ? (
             <span className="ml-1 font-mono tabular-nums opacity-70">{wholeSessionCount}</span>
           ) : null}
@@ -291,8 +299,10 @@ export function WorkspaceChangesScopeBar({
         <button
           className="pact-pressable grid size-7 cursor-pointer place-items-center rounded-lg text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
           type="button"
-          aria-label={expanded ? 'Restore changes preview' : 'Expand changes preview'}
-          title={expanded ? 'Restore preview' : 'Expand preview'}
+          aria-label={
+            expanded ? t('changes.preview.restore_aria') : t('changes.preview.expand_aria')
+          }
+          title={expanded ? t('file.preview.restore_title') : t('file.preview.expand_title')}
           onClick={() => onExpandedChange(!expanded)}
         >
           {expanded ? (
@@ -304,8 +314,8 @@ export function WorkspaceChangesScopeBar({
         <button
           className="pact-pressable grid size-7 cursor-pointer place-items-center rounded-lg text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
           type="button"
-          aria-label="Close changes preview"
-          title="Close preview"
+          aria-label={t('changes.preview.close_aria')}
+          title={t('file.preview.close_title')}
           onClick={onClose}
         >
           <X aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
@@ -344,18 +354,19 @@ export function DiffControlsStrip({
   onChangePrefs: (updater: (current: DiffViewerPreferences) => DiffViewerPreferences) => void
   onGoToHunk: (direction: -1 | 1) => void
 }): React.JSX.Element {
+  const { t } = useI18n()
   return (
     <div
       className="flex shrink-0 items-center gap-0.5"
       role="toolbar"
-      aria-label="Diff view options"
+      aria-label={t('changes.controls.toolbar_aria')}
     >
       {hunkState.total > 0 ? (
         <>
           <button
             type="button"
-            aria-label="Previous change"
-            title="Previous change (Alt+Up)"
+            aria-label={t('changes.controls.prev_aria')}
+            title={t('changes.controls.prev_title')}
             onClick={() => onGoToHunk(-1)}
             className={diffControlButtonClass(false)}
           >
@@ -371,8 +382,8 @@ export function DiffControlsStrip({
           </span>
           <button
             type="button"
-            aria-label="Next change"
-            title="Next change (Alt+Down)"
+            aria-label={t('changes.controls.next_aria')}
+            title={t('changes.controls.next_title')}
             onClick={() => onGoToHunk(1)}
             className={diffControlButtonClass(false)}
           >
@@ -383,9 +394,13 @@ export function DiffControlsStrip({
       ) : null}
       <button
         type="button"
-        aria-label={prefs.split ? 'Switch to unified diff' : 'Switch to split diff'}
+        aria-label={
+          prefs.split ? t('changes.controls.to_unified_aria') : t('changes.controls.to_split_aria')
+        }
         aria-pressed={prefs.split}
-        title={prefs.split ? 'Split diff (click for unified)' : 'Unified diff (click for split)'}
+        title={
+          prefs.split ? t('changes.controls.split_title') : t('changes.controls.unified_title')
+        }
         onClick={() => onChangePrefs((current) => ({ ...current, split: !current.split }))}
         className={diffControlButtonClass(prefs.split)}
       >
@@ -397,9 +412,9 @@ export function DiffControlsStrip({
       </button>
       <button
         type="button"
-        aria-label="Toggle word wrap"
+        aria-label={t('changes.controls.wrap_aria')}
         aria-pressed={prefs.wordWrap}
-        title={prefs.wordWrap ? 'Word wrap on' : 'Word wrap off'}
+        title={prefs.wordWrap ? t('changes.controls.wrap_on') : t('changes.controls.wrap_off')}
         onClick={() => onChangePrefs((current) => ({ ...current, wordWrap: !current.wordWrap }))}
         className={diffControlButtonClass(prefs.wordWrap)}
       >
@@ -407,9 +422,13 @@ export function DiffControlsStrip({
       </button>
       <button
         type="button"
-        aria-label="Ignore whitespace changes"
+        aria-label={t('changes.controls.ignore_ws_aria')}
         aria-pressed={prefs.ignoreWhitespace}
-        title={prefs.ignoreWhitespace ? 'Ignoring whitespace changes' : 'Ignore whitespace changes'}
+        title={
+          prefs.ignoreWhitespace
+            ? t('changes.controls.ignore_ws_on')
+            : t('changes.controls.ignore_ws_aria')
+        }
         onClick={() =>
           onChangePrefs((current) => ({
             ...current,
@@ -447,6 +466,7 @@ export function WholeSessionDiffView({
   onFileCountChange?: ((count: number | null) => void) | undefined
   onRequestRevertAll?: ((baselineCheckpointId: string) => void) | undefined
 }): React.JSX.Element {
+  const { t } = useI18n()
   const bridgeAvailable = typeof window.pact?.readSessionDiff === 'function'
   const [reloadNonce, setReloadNonce] = useState(0)
   const loadKey = `${sessionId}:${refreshToken}:${reloadNonce}:${diffPrefs.ignoreWhitespace ? 'ws1' : 'ws0'}`
@@ -538,7 +558,7 @@ export function WholeSessionDiffView({
             key,
             files: [],
             nextPath: null,
-            error: 'Couldn’t load session changes. Try again.',
+            error: t('changes.session.load_error'),
           })
           onFileCountChange?.(null)
         }
@@ -555,6 +575,7 @@ export function WholeSessionDiffView({
     preferredPath,
     onFileCountChange,
     diffPrefs.ignoreWhitespace,
+    t,
   ])
 
   const settled = diffState.key === loadKey
@@ -563,7 +584,7 @@ export function WholeSessionDiffView({
   const files = settled ? diffState.files : []
   const nextPath = settled ? diffState.nextPath : null
   const error = !bridgeAvailable
-    ? 'Whole-session diff is unavailable.'
+    ? t('changes.session.unavailable_bridge')
     : settled
       ? diffState.error
       : undefined
@@ -611,7 +632,7 @@ export function WholeSessionDiffView({
       setLoadMoreState({
         key,
         loading: false,
-        error: 'Couldn’t load more files. Try again.',
+        error: t('changes.session.load_more_error'),
       })
     }
   }
@@ -735,8 +756,8 @@ export function WholeSessionDiffView({
   const displayFile = mode === 'after' ? afterFile : (afterFile ?? beforeFile)
   const previewLoading =
     mode === 'diff' ? beforeRead.loading || afterRead.loading : afterRead.loading
-  const beforeError = mode === 'diff' ? readError(beforeRead) : undefined
-  const afterError = readError(afterRead)
+  const beforeError = mode === 'diff' ? readError(beforeRead, t) : undefined
+  const afterError = readError(afterRead, t)
   const previewError = mode === 'diff' ? (afterError ?? beforeError) : afterError
 
   const totalCount = page?.fileCount ?? files.length
@@ -763,14 +784,14 @@ export function WholeSessionDiffView({
             aria-expanded={files.length > 0 ? drawerOpen : undefined}
             aria-controls={files.length > 0 ? drawerId : undefined}
             disabled={files.length === 0}
-            title={activePath ?? 'No changed files'}
+            title={activePath ?? t('changes.no_changed_files')}
             onClick={() => setDrawerOpen((open) => !open)}
             className="pact-pressable flex h-8 min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-lg border border-border bg-surface-raised px-2.5 text-left text-caption transition-colors hover:bg-row-hover focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-60"
           >
-            {badge ? (
+            {badge && activeFile ? (
               <span
                 className={`inline-grid size-5 shrink-0 place-items-center rounded-md font-mono text-[10px] font-semibold ${badge.className}`}
-                aria-label={badge.label}
+                aria-label={getFileKindBadgeLabel(activeFile.kind, t)}
               >
                 {badge.code}
               </span>
@@ -782,7 +803,11 @@ export function WholeSessionDiffView({
               />
             )}
             <span className="min-w-0 truncate font-mono font-medium text-primary">
-              {activeSplit ? activeSplit.name : loading ? 'Loading changes…' : 'No changed files'}
+              {activeSplit
+                ? activeSplit.name
+                : loading
+                  ? t('changes.loading')
+                  : t('changes.no_changed_files')}
             </span>
             {totalCount > 0 ? (
               <span className="ml-auto flex shrink-0 items-center gap-1 font-mono text-[11px] tabular-nums text-tertiary">
@@ -800,8 +825,12 @@ export function WholeSessionDiffView({
 
           <button
             type="button"
-            aria-label="Previous changed file"
-            title={prevPath ? `Previous: ${prevPath} (Alt+[)` : 'First changed file (Alt+[)'}
+            aria-label={t('changes.prev_file_aria')}
+            title={
+              prevPath
+                ? t('changes.prev_file_title', { path: prevPath })
+                : t('changes.first_file_title')
+            }
             disabled={!prevPath}
             onClick={() => {
               if (prevPath) setSelectedPath(prevPath)
@@ -812,8 +841,12 @@ export function WholeSessionDiffView({
           </button>
           <button
             type="button"
-            aria-label="Next changed file"
-            title={nextFilePath ? `Next: ${nextFilePath} (Alt+])` : 'Last changed file (Alt+])'}
+            aria-label={t('changes.next_file_aria')}
+            title={
+              nextFilePath
+                ? t('changes.next_file_title', { path: nextFilePath })
+                : t('changes.last_file_title')
+            }
             disabled={!nextFilePath}
             onClick={() => {
               if (nextFilePath) setSelectedPath(nextFilePath)
@@ -856,7 +889,7 @@ export function WholeSessionDiffView({
                   >
                     <span
                       className={`inline-grid size-4 shrink-0 place-items-center rounded font-mono text-[10px] font-semibold ${itemBadge.className}`}
-                      aria-label={itemBadge.label}
+                      aria-label={getFileKindBadgeLabel(file.kind, t)}
                     >
                       {itemBadge.code}
                     </span>
@@ -890,7 +923,7 @@ export function WholeSessionDiffView({
                     onClick={() => void loadMore()}
                     className="pact-pressable shrink-0 cursor-pointer rounded-md px-2 py-0.5 font-medium text-primary hover:bg-surface-raised disabled:opacity-50"
                   >
-                    Retry
+                    {t('side_chats.retry')}
                   </button>
                 </div>
               ) : nextPath ? (
@@ -901,7 +934,7 @@ export function WholeSessionDiffView({
                   onClick={() => void loadMore()}
                   className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-caption font-medium text-secondary hover:bg-row-hover hover:text-primary disabled:opacity-50"
                 >
-                  {loadingMore ? 'Loading more…' : 'Load more files'}
+                  {loadingMore ? t('changes.loading_more') : t('changes.load_more_files')}
                 </button>
               ) : null}
             </div>
@@ -933,7 +966,7 @@ export function WholeSessionDiffView({
                   mode === option ? 'text-primary' : 'text-secondary hover:text-primary'
                 }`}
               >
-                {option === 'diff' ? 'Diff' : 'After'}
+                {option === 'diff' ? t('changes.mode.diff') : t('changes.mode.after')}
               </button>
             ))}
           </div>
@@ -941,12 +974,12 @@ export function WholeSessionDiffView({
           {canRevertAll && page?.baselineCheckpointId ? (
             <button
               type="button"
-              title="Revert all changes made during this session"
+              title={t('changes.revert_all_title')}
               onClick={() => onRequestRevertAll?.(page.baselineCheckpointId!)}
               className="pact-pressable inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-caption font-medium text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
             >
               <RotateCcw aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-              <span>Revert all</span>
+              <span>{t('changes.revert_all')}</span>
             </button>
           ) : null}
         </div>
@@ -984,7 +1017,7 @@ export function WholeSessionDiffView({
             className="grid min-h-0 flex-1 place-items-center text-caption text-secondary"
             aria-busy="true"
           >
-            Loading session changes…
+            {t('changes.session.loading')}
           </div>
         ) : error || page?.unavailableReason ? (
           <div className="flex min-h-0 flex-1 items-center justify-center p-section" role="alert">
@@ -995,7 +1028,7 @@ export function WholeSessionDiffView({
                 strokeWidth={1.75}
               />
               <h3 className="mt-group text-body font-medium text-primary">
-                Session diff unavailable
+                {t('changes.session.unavailable_title')}
               </h3>
               <p className="mt-1 text-caption leading-relaxed text-secondary">
                 {error ?? page?.unavailableReason}
@@ -1007,7 +1040,7 @@ export function WholeSessionDiffView({
                   className="pact-pressable mt-section inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-control border border-border px-3 text-caption font-medium text-primary hover:bg-surface-muted"
                 >
                   <RotateCcw aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-                  Try again
+                  {t('common.retry')}
                 </button>
               ) : null}
             </div>
@@ -1015,8 +1048,8 @@ export function WholeSessionDiffView({
         ) : files.length === 0 ? (
           <div className="grid min-h-0 flex-1 place-items-center p-section text-center text-caption text-secondary">
             <div>
-              <p className="font-medium text-primary">No changes in this session</p>
-              <p className="mt-1 text-tertiary">Workspace files match the start of this session.</p>
+              <p className="font-medium text-primary">{t('changes.session.empty_title')}</p>
+              <p className="mt-1 text-tertiary">{t('changes.session.empty_desc')}</p>
             </div>
           </div>
         ) : previewLoading ? (
@@ -1024,7 +1057,7 @@ export function WholeSessionDiffView({
             className="grid min-h-0 flex-1 place-items-center text-caption text-secondary"
             aria-busy="true"
           >
-            Loading file diff…
+            {t('changes.session.loading_file_diff')}
           </div>
         ) : previewError ? (
           <div className="flex min-h-0 flex-1 items-center justify-center p-section" role="alert">
@@ -1034,7 +1067,9 @@ export function WholeSessionDiffView({
                 className="mx-auto size-5 text-status-warning-foreground"
                 strokeWidth={1.75}
               />
-              <h3 className="mt-group text-body font-medium text-primary">Preview unavailable</h3>
+              <h3 className="mt-group text-body font-medium text-primary">
+                {t('changes.preview.unavailable_title')}
+              </h3>
               <p className="mt-1 text-caption leading-relaxed text-secondary">
                 {previewError.message}
               </p>
@@ -1048,7 +1083,7 @@ export function WholeSessionDiffView({
                   className="pact-pressable mt-section inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-control border border-border px-3 text-caption font-medium text-primary hover:bg-surface-muted"
                 >
                   <RotateCcw aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-                  Try again
+                  {t('common.retry')}
                 </button>
               ) : null}
             </div>
@@ -1068,10 +1103,10 @@ export function WholeSessionDiffView({
                     strokeWidth={1.75}
                   />
                   <h3 className="mt-group text-body font-medium text-primary">
-                    Code viewer unavailable
+                    {t('changes.code_viewer.unavailable_title')}
                   </h3>
                   <p className="mt-1 text-caption leading-relaxed text-secondary">
-                    Couldn’t display this file diff right now. Switch files or try again.
+                    {t('changes.code_viewer.unavailable_desc')}
                   </p>
                 </div>
               </div>
@@ -1083,7 +1118,7 @@ export function WholeSessionDiffView({
                   className="grid h-full place-items-center text-caption text-secondary"
                   aria-busy="true"
                 >
-                  Loading code view…
+                  {t('file.code_viewer.loading')}
                 </div>
               }
             >

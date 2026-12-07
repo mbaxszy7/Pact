@@ -10,8 +10,11 @@ import {
 } from 'lucide-react'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
+import type { I18nRuntime } from '@pact/i18n'
+
 import { MAX_TERMINALS_PER_PROJECT, type TerminalSummary } from '@pact/contracts'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import {
   attachTerminalViewToSlot,
   detachTerminalView,
@@ -55,17 +58,30 @@ function prefersReducedMotion(): boolean {
   return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false
 }
 
-function statusAriaLabel(terminal: TerminalSummary): string {
-  if (terminal.state === 'starting') return 'starting'
-  if (terminal.state === 'closing') return 'closing'
-  if (terminal.state === 'unconfirmed') return 'cleanup unconfirmed'
-  if (terminal.state === 'error') return 'error'
+function resolveTerminalTitle(
+  tab: Pick<TerminalSummary, 'title' | 'defaultTitleIndex'>,
+  t: I18nRuntime['t'],
+): string {
+  return tab.defaultTitleIndex
+    ? t('placeholder.terminal', { index: String(tab.defaultTitleIndex) })
+    : tab.title
+}
+
+function statusAriaLabel(terminal: TerminalSummary, t: I18nRuntime['t']): string {
+  if (terminal.state === 'starting') return t('terminal.status.starting')
+  if (terminal.state === 'closing') return t('terminal.status.closing')
+  if (terminal.state === 'unconfirmed') return t('terminal.status.unconfirmed')
+  if (terminal.state === 'error') return t('terminal.status.error')
   if (terminal.state === 'exited') {
     return terminal.exitCode !== null && terminal.exitCode !== undefined
-      ? `exited ${terminal.exitCode}`
-      : 'exited'
+      ? t('terminal.status.exited_code', { code: terminal.exitCode })
+      : t('terminal.status.exited')
   }
-  return terminal.hasActiveChild ? `running ${terminal.foregroundCommand ?? 'command'}` : 'ready'
+  return terminal.hasActiveChild
+    ? t('terminal.status.running', {
+        command: terminal.foregroundCommand ?? t('terminal.status.command_fallback'),
+      })
+    : t('terminal.status.ready')
 }
 
 function statusDotClass(terminal: TerminalSummary): string {
@@ -101,6 +117,7 @@ export function TerminalPanel({
   onHeightChange,
   onInputError,
 }: TerminalPanelProps): React.JSX.Element {
+  const { t } = useI18n()
   const panelRef = useRef<HTMLElement>(null)
   const sheetFrameRef = useRef<HTMLDivElement>(null)
   const slotRef = useRef<HTMLDivElement>(null)
@@ -513,7 +530,7 @@ export function TerminalPanel({
       data-animating="false"
       hidden={!isShown}
       inert={!visible || undefined}
-      aria-label="Project Terminal"
+      aria-label={t('terminal.panel_aria')}
       style={
         uiState.maximized ? undefined : { height: `${clampedHeight + TERMINAL_SEPARATOR_GAP}px` }
       }
@@ -524,7 +541,7 @@ export function TerminalPanel({
           role="separator"
           tabIndex={visible ? 0 : -1}
           aria-orientation="horizontal"
-          aria-label="Resize terminal height"
+          aria-label={t('terminal.resize_aria')}
           aria-valuemin={MIN_TERMINAL_HEIGHT}
           aria-valuemax={Math.max(
             MIN_TERMINAL_HEIGHT,
@@ -554,9 +571,14 @@ export function TerminalPanel({
                 className="mr-0.5 size-3.5 shrink-0 text-tertiary"
                 strokeWidth={1.75}
               />
-              <div className="pact-terminal-tablist" role="tablist" aria-label="Terminal tabs">
+              <div
+                className="pact-terminal-tablist"
+                role="tablist"
+                aria-label={t('terminal.tabs_aria')}
+              >
                 {terminals.map((tab, idx) => {
                   const isSelected = activeTerminal?.id === tab.id
+                  const tabTitle = resolveTerminalTitle(tab, t)
                   return (
                     <div
                       key={tab.id}
@@ -573,8 +595,10 @@ export function TerminalPanel({
                         aria-controls={`terminal-tabpanel-${projectId}`}
                         tabIndex={isSelected ? 0 : -1}
                         title={[
-                          tab.title,
-                          tab.worktreeBranch ? `Worktree: ${tab.worktreeBranch}` : undefined,
+                          tabTitle,
+                          tab.worktreeBranch
+                            ? t('terminal.tab.worktree_prefix', { branch: tab.worktreeBranch })
+                            : undefined,
                           tab.foregroundCommand,
                           tab.cwd,
                         ]
@@ -611,7 +635,7 @@ export function TerminalPanel({
                           />
                         ) : null}
                         <span className={tab.worktreeBranch ? 'shrink-0' : 'truncate'}>
-                          {tab.title}
+                          {tabTitle}
                         </span>
                         {tab.worktreeBranch ? (
                           <span className="max-w-32 truncate font-mono text-[11px] font-normal text-tertiary">
@@ -625,13 +649,13 @@ export function TerminalPanel({
                             ({tab.exitCode})
                           </span>
                         ) : null}
-                        <span className="sr-only">{statusAriaLabel(tab)}</span>
+                        <span className="sr-only">{statusAriaLabel(tab, t)}</span>
                       </button>
                       <button
                         type="button"
                         className="pact-terminal-tab-close"
-                        aria-label={`Close ${tab.title}`}
-                        title={`Close ${tab.title}`}
+                        aria-label={t('terminal.tab.close', { title: tabTitle })}
+                        title={t('terminal.tab.close', { title: tabTitle })}
                         onClick={(event) => {
                           event.stopPropagation()
                           onRequestCloseTab(tab.id)
@@ -648,15 +672,15 @@ export function TerminalPanel({
                 className="pact-terminal-icon-btn"
                 aria-label={
                   activeWorktreeBranch
-                    ? `New terminal in worktree ${activeWorktreeBranch}`
-                    : 'New terminal'
+                    ? t('terminal.new_in_worktree_aria', { branch: activeWorktreeBranch })
+                    : t('terminal.new')
                 }
                 title={
                   !canAddMore
-                    ? `Maximum ${MAX_TERMINALS_PER_PROJECT} tabs open`
+                    ? t('terminal.max_tabs', { max: MAX_TERMINALS_PER_PROJECT })
                     : activeWorktreeBranch
-                      ? `New terminal in worktree (${activeWorktreeBranch})`
-                      : 'New terminal'
+                      ? t('terminal.new_in_worktree_title', { branch: activeWorktreeBranch })
+                      : t('terminal.new')
                 }
                 disabled={busy || !canAddMore}
                 onClick={onCreateTab}
@@ -670,8 +694,8 @@ export function TerminalPanel({
                     popoverTarget={createMenuId}
                     className="pact-terminal-icon-btn -ml-1"
                     style={{ anchorName: `--${createMenuId}` }}
-                    aria-label="Choose new terminal directory"
-                    title="Choose terminal directory"
+                    aria-label={t('terminal.choose_dir_aria')}
+                    title={t('terminal.choose_dir_title')}
                     disabled={busy || !canAddMore}
                   >
                     <ChevronDown aria-hidden="true" className="size-3" strokeWidth={1.9} />
@@ -681,7 +705,7 @@ export function TerminalPanel({
                     ref={createMenuRef}
                     popover="auto"
                     role="menu"
-                    aria-label="New terminal directory"
+                    aria-label={t('terminal.dir_menu_aria')}
                     className="pact-project-popover pact-composer-popover !w-64"
                     style={{ positionAnchor: `--${createMenuId}` }}
                   >
@@ -700,9 +724,11 @@ export function TerminalPanel({
                         strokeWidth={1.75}
                       />
                       <span className="min-w-0 text-left">
-                        <span className="block font-medium">New terminal in worktree</span>
+                        <span className="block font-medium">{t('terminal.dir_menu.worktree')}</span>
                         <span className="block truncate font-mono text-[11px] text-secondary">
-                          {activeWorktreeBranch} (default)
+                          {t('terminal.dir_menu.worktree_default', {
+                            branch: activeWorktreeBranch,
+                          })}
                         </span>
                       </span>
                     </button>
@@ -721,8 +747,10 @@ export function TerminalPanel({
                         strokeWidth={1.75}
                       />
                       <span className="min-w-0 text-left">
-                        <span className="block font-medium">New terminal in main directory</span>
-                        <span className="block text-[11px] text-tertiary">Project root</span>
+                        <span className="block font-medium">{t('terminal.dir_menu.main')}</span>
+                        <span className="block text-[11px] text-tertiary">
+                          {t('terminal.dir_menu.project_root')}
+                        </span>
                       </span>
                     </button>
                   </div>
@@ -734,9 +762,9 @@ export function TerminalPanel({
               <button
                 type="button"
                 className="pact-terminal-icon-btn"
-                aria-label={uiState.maximized ? 'Restore terminal' : 'Maximize terminal'}
+                aria-label={uiState.maximized ? t('terminal.restore') : t('terminal.maximize')}
                 aria-pressed={uiState.maximized}
-                title={uiState.maximized ? 'Restore terminal' : 'Maximize terminal'}
+                title={uiState.maximized ? t('terminal.restore') : t('terminal.maximize')}
                 onClick={onToggleMaximize}
               >
                 {uiState.maximized ? (
@@ -748,8 +776,8 @@ export function TerminalPanel({
               <button
                 type="button"
                 className="pact-terminal-icon-btn"
-                aria-label="Hide terminal"
-                title="Hide terminal (Ctrl+`)"
+                aria-label={t('terminal.hide')}
+                title={t('terminal.hide_tooltip')}
                 onClick={onCollapse}
               >
                 <ChevronDown aria-hidden="true" className="size-4" strokeWidth={1.75} />
@@ -761,12 +789,25 @@ export function TerminalPanel({
             <div
               className="pact-terminal-confirm-strip"
               role="alertdialog"
-              aria-label="Active process confirmation"
+              aria-label={t('terminal.close_confirm.aria')}
             >
               <span className="min-w-0 truncate">
                 {pendingClose.foregroundCommand
-                  ? `${pendingClose.title}: "${pendingClose.foregroundCommand}" is still active.`
-                  : `${pendingClose.title} has an active subprocess running.`}
+                  ? t('terminal.close_confirm.with_command', {
+                      title: pendingClose.defaultTitleIndex
+                        ? t('placeholder.terminal', {
+                            index: String(pendingClose.defaultTitleIndex),
+                          })
+                        : pendingClose.title || t('workspace.shell.terminal'),
+                      command: pendingClose.foregroundCommand,
+                    })
+                  : t('terminal.close_confirm.generic', {
+                      title: pendingClose.defaultTitleIndex
+                        ? t('placeholder.terminal', {
+                            index: String(pendingClose.defaultTitleIndex),
+                          })
+                        : pendingClose.title || t('workspace.shell.terminal'),
+                    })}
               </span>
               <span className="flex shrink-0 items-center gap-1.5">
                 <button
@@ -775,14 +816,14 @@ export function TerminalPanel({
                   onClick={onCancelCloseTab}
                   className="h-6 cursor-pointer rounded-control border border-border bg-surface-raised px-2 text-caption font-medium text-primary hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus"
                 >
-                  Keep open
+                  {t('terminal.close_confirm.keep_open')}
                 </button>
                 <button
                   type="button"
                   onClick={onConfirmCloseTab}
                   className="h-6 cursor-pointer rounded-control bg-danger px-2 text-caption font-medium text-inverse hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus"
                 >
-                  Close terminal
+                  {t('terminal.close_confirm.close')}
                 </button>
               </span>
             </div>
@@ -797,7 +838,7 @@ export function TerminalPanel({
                   onClick={() => onInputError(activeTerminalId, undefined)}
                   className="h-5 shrink-0 cursor-pointer rounded-control px-1.5 text-caption font-medium text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus"
                 >
-                  Dismiss
+                  {t('terminal.dismiss')}
                 </button>
               ) : null}
             </div>
@@ -813,7 +854,7 @@ export function TerminalPanel({
               <div ref={slotRef} className="pact-terminal-slot" />
             ) : (
               <div className="flex h-full items-center justify-center text-caption text-secondary">
-                {busy ? 'Starting shell…' : 'Open a terminal tab with +.'}
+                {busy ? t('terminal.starting_shell') : t('terminal.empty_hint')}
               </div>
             )}
           </div>

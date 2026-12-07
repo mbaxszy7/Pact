@@ -19,6 +19,7 @@ import {
   type ConversationViewProps,
 } from '../components/conversation/ConversationView'
 import { ConversationErrorBoundary } from '../components/workspace/ConversationErrorBoundary'
+import { useI18n } from '../i18n/LocaleProvider'
 import { requiredAgentsForSession } from './session-issues'
 
 export interface ActiveWorkspaceDiffTarget {
@@ -103,6 +104,7 @@ export function SideChatDetailView({
   activeWorkspaceDiff,
   activeWorkspaceFilePath,
 }: SideChatDetailViewProps): React.JSX.Element | null {
+  const { t } = useI18n()
   if (!sideSession || sideSession.parentSessionId !== mainParentSessionId) {
     return null
   }
@@ -162,7 +164,7 @@ export function SideChatDetailView({
               type="button"
               onClick={() => onRetrySideChatSettings(sideChatId)}
             >
-              Try again
+              {t('common.retry')}
             </button>
           </div>
         ) : null}
@@ -176,8 +178,13 @@ export function SideChatDetailView({
               }`}
               title={
                 effectiveSideWorktree.status === 'missing'
-                  ? `Worktree directory missing on disk: ${effectiveSideWorktree.canonicalPath}`
-                  : `Inherited isolated worktree: ${effectiveSideWorktree.branchName}\n${effectiveSideWorktree.canonicalPath}`
+                  ? t('side_chats.worktree.missing', {
+                      path: effectiveSideWorktree.canonicalPath,
+                    })
+                  : t('side_chats.worktree.inherited', {
+                      branch: effectiveSideWorktree.branchName,
+                      path: effectiveSideWorktree.canonicalPath,
+                    })
               }
             >
               <GitBranch

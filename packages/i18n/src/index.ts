@@ -5,9 +5,11 @@ import type { LocaleCatalog } from './translator.js'
 import { enFoundationCatalog } from './catalogs/en/foundation.js'
 import { enNativeCatalog } from './catalogs/en/native.js'
 import { enSettingsShellCatalog } from './catalogs/en/settings-shell.js'
+import { enWorkspaceCatalog } from './catalogs/en/workspace.js'
 import { zhHansFoundationCatalog } from './catalogs/zh-Hans/foundation.js'
 import { zhHansNativeCatalog } from './catalogs/zh-Hans/native.js'
 import { zhHansSettingsShellCatalog } from './catalogs/zh-Hans/settings-shell.js'
+import { zhHansWorkspaceCatalog } from './catalogs/zh-Hans/workspace.js'
 import { createFormatters, type LocaleFormatters } from './formatters.js'
 import { createTranslator, type Translator } from './translator.js'
 
@@ -53,6 +55,7 @@ export {
 export const enCatalog = {
   ...enFoundationCatalog,
   ...enSettingsShellCatalog,
+  ...enWorkspaceCatalog,
   ...enNativeCatalog,
 } as const
 
@@ -62,6 +65,7 @@ export type PactCatalogKey = keyof PactCatalog
 export const zhHansCatalog: LocaleCatalog<PactCatalog> = {
   ...zhHansFoundationCatalog,
   ...zhHansSettingsShellCatalog,
+  ...zhHansWorkspaceCatalog,
   ...zhHansNativeCatalog,
 }
 

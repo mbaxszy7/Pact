@@ -10,6 +10,7 @@ import type { SessionCatalogCache } from '../components/workspace/session-catalo
 import type { WorkspacePanelsFlow } from './useWorkspacePanels'
 
 import { acceptSessionCatalogChange } from '../components/workspace/session-catalog-cache'
+import { useI18n } from '../i18n/LocaleProvider'
 import { projectCatalogQueryKeys, sessionWorkspaceQueryKeys } from '../query-client'
 
 interface ConversationMessageSummary {
@@ -72,6 +73,7 @@ function clearStaleTextSelection(): void {
 export function useWorkspaceSearchNavigation(
   deps: WorkspaceSearchNavigationDeps,
 ): (hit: WorkspaceSearchHit) => void {
+  const { t } = useI18n()
   const searchNavigationSeqRef = useRef(0)
 
   const openSessionForSearch = (
@@ -128,9 +130,7 @@ export function useWorkspaceSearchNavigation(
       if (!isCurrent(epoch, resolveInspectorEpoch)) return
       if (!resolved || !resolved.ok) {
         deps.showWarning(
-          resolved && !resolved.ok
-            ? resolved.error.message
-            : 'This Session is no longer available.',
+          resolved && !resolved.ok ? resolved.error.message : t('search.nav.session_unavailable'),
         )
         return
       }
@@ -146,16 +146,14 @@ export function useWorkspaceSearchNavigation(
         accepted.status === 'archived' ||
         (projects && !projects.projects.some((project) => project.id === accepted.projectId))
       ) {
-        deps.showWarning(
-          'This Session is no longer available. Open its Project to review its status.',
-        )
+        deps.showWarning(t('app.notice.session_unavailable'))
         return
       }
 
       if (isSideChat) {
         const sideChat = resolved.value.resolvedSideChat
         if (!sideChat || sideChat.status === 'archived') {
-          deps.showWarning('The source side chat is no longer available.')
+          deps.showWarning(t('search.nav.side_chat_unavailable'))
           return
         }
         const switched = deps.selectedSessionIdRef.current !== accepted.id
@@ -346,7 +344,7 @@ export function useWorkspaceSearchNavigation(
               !view.planSource ||
               view.planSource.runId !== hit.runId
             ) {
-              deps.showToast('This plan is no longer available.')
+              deps.showToast(t('search.nav.plan_unavailable'))
               return
             }
             if (!switched) {
@@ -468,7 +466,7 @@ export function useWorkspaceSearchNavigation(
           deps.panels.dismissInspectorForMainFocus({ clearMessageNavigation: true })
         })
       } else {
-        deps.showToast(`Branch “${hit.title}” is preserved without an active session.`)
+        deps.showToast(t('search.nav.preserved_branch', { branch: hit.title }))
       }
       return
     }
@@ -502,7 +500,7 @@ export function useWorkspaceSearchNavigation(
         return
       }
       if (!window.pact?.getSessionCatalog) {
-        deps.showToast('Create a session in this project to preview files.')
+        deps.showToast(t('search.nav.create_session_for_files'))
         return
       }
       const epoch = deps.beginUserSelection()
@@ -527,7 +525,7 @@ export function useWorkspaceSearchNavigation(
               .at(0)
           : undefined
         if (!fallback) {
-          deps.showToast('Create a session in this project to preview files.')
+          deps.showToast(t('search.nav.create_session_for_files'))
           return
         }
         openSessionForSearch(fallback.id, false, seq, ({ targetSessionId }) => {

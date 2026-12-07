@@ -12,10 +12,13 @@ import {
   type ReactNode,
 } from 'react'
 
-import type { SideChatSummary } from '@pact/contracts'
+import type { SideChatSummary, SupportedUiLocale, TitlePlaceholderKind } from '@pact/contracts'
+
+import { getCachedDateTimeFormat, type I18nRuntime } from '@pact/i18n'
 
 import type { useSideChats } from './useSideChats'
 
+import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
 import { SideChatStage } from './SideChatStage'
 
 export const SIDE_CHAT_ROW_HEIGHT = 84
@@ -35,6 +38,7 @@ export interface SideChatsPanelProps {
   parentSessionId: string
   activeSideChatId?: string | undefined
   activeSideChatTitle?: string | undefined
+  activeSideChatTitlePlaceholderKind?: TitlePlaceholderKind | undefined
   sideChats: SideChatsController
   panelOpen: boolean
   embeddedInInspector?: boolean | undefined
@@ -46,18 +50,18 @@ export interface SideChatsPanelProps {
   renderDetail: (sideChatId: string) => ReactNode
 }
 
-function formatSideChatTime(iso: string): string {
+function formatSideChatTime(iso: string, locale: SupportedUiLocale, t: I18nRuntime['t']): string {
   const timestamp = Date.parse(iso)
   if (Number.isNaN(timestamp)) return ''
   const diffSeconds = Math.max(0, Math.floor((Date.now() - timestamp) / 1000))
-  if (diffSeconds < 45) return 'Just now'
+  if (diffSeconds < 45) return t('side_chats.time.just_now')
   const diffMinutes = Math.floor(diffSeconds / 60)
-  if (diffMinutes < 60) return `${diffMinutes}m ago`
+  if (diffMinutes < 60) return t('side_chats.time.minutes_ago', { count: diffMinutes })
   const diffHours = Math.floor(diffMinutes / 60)
-  if (diffHours < 24) return `${diffHours}h ago`
+  if (diffHours < 24) return t('side_chats.time.hours_ago', { count: diffHours })
   const diffDays = Math.floor(diffHours / 24)
-  if (diffDays < 7) return `${diffDays}d ago`
-  return new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' }).format(timestamp)
+  if (diffDays < 7) return t('side_chats.time.days_ago', { count: diffDays })
+  return getCachedDateTimeFormat(locale, { month: 'short', day: 'numeric' }).format(timestamp)
 }
 
 function SideChatsListView({
@@ -83,6 +87,7 @@ function SideChatsListView({
   onSelectSideChat: (sideChatId: string) => void
   onClose: () => void
 }): React.JSX.Element {
+  const { locale, t } = useI18n()
   const scrollRef = useRef<HTMLDivElement>(null)
   const [viewportHeight, setViewportHeight] = useState(DEFAULT_VIEWPORT_HEIGHT)
   const [staggerActive, setStaggerActive] = useState(false)
@@ -267,19 +272,19 @@ function SideChatsListView({
               type="button"
               disabled={creatingSideChat}
               className="pact-pressable inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-caption font-medium text-secondary transition-colors hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
-              aria-label="New side chat"
-              title="New side chat"
+              aria-label={t('side_chats.new')}
+              title={t('side_chats.new')}
               onClick={onNewSideChat}
             >
               <Plus aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.75} />
-              <span>New side chat</span>
+              <span>{t('side_chats.new')}</span>
             </button>
           ) : null}
           <button
             type="button"
             className="pact-pressable inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-secondary transition-colors hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-            aria-label="Close side chats"
-            title="Close side chats"
+            aria-label={t('side_chats.close')}
+            title={t('side_chats.close')}
             onClick={onClose}
           >
             <X aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
@@ -293,7 +298,7 @@ function SideChatsListView({
               className="size-4 shrink-0 text-secondary"
               strokeWidth={1.75}
             />
-            <h2 className="truncate text-body font-medium text-primary">Side chats</h2>
+            <h2 className="truncate text-body font-medium text-primary">{t('side_chats.title')}</h2>
           </div>
           <div className="flex shrink-0 items-center gap-1">
             {onNewSideChat ? (
@@ -301,8 +306,8 @@ function SideChatsListView({
                 type="button"
                 disabled={creatingSideChat}
                 className="inline-flex size-8 shrink-0 items-center justify-center rounded-control text-secondary transition-colors hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
-                aria-label="New side chat"
-                title="New side chat"
+                aria-label={t('side_chats.new')}
+                title={t('side_chats.new')}
                 onClick={onNewSideChat}
               >
                 <Plus aria-hidden="true" className="size-4" strokeWidth={1.75} />
@@ -311,8 +316,8 @@ function SideChatsListView({
             <button
               type="button"
               className="inline-flex size-8 shrink-0 items-center justify-center rounded-control text-secondary transition-colors hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-              aria-label="Close side chats"
-              title="Close side chats"
+              aria-label={t('side_chats.close')}
+              title={t('side_chats.close')}
               onClick={onClose}
             >
               <X aria-hidden="true" className="size-4" strokeWidth={1.75} />
@@ -336,7 +341,7 @@ function SideChatsListView({
       >
         {sideChats.loadingInitial && sideChats.items.length === 0 ? (
           <div className="flex h-full min-h-40 items-center justify-center px-4 text-center text-caption text-secondary">
-            Loading side chats...
+            {t('side_chats.loading')}
           </div>
         ) : sideChats.initialError && sideChats.items.length === 0 ? (
           <div className="flex h-full min-h-40 flex-col items-center justify-center gap-3 px-4 text-center">
@@ -347,7 +352,7 @@ function SideChatsListView({
               onClick={sideChats.retryInitial}
             >
               <RefreshCw aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-              Retry
+              {t('side_chats.retry')}
             </button>
           </div>
         ) : sideChats.initialized && sideChats.items.length === 0 ? (
@@ -357,10 +362,8 @@ function SideChatsListView({
               className="mb-1 size-5 text-tertiary"
               strokeWidth={1.75}
             />
-            <p className="text-body font-medium text-primary">No side chats yet</p>
-            <p className="text-caption text-secondary">
-              Use /btw in the composer or select text in the main chat to start one.
-            </p>
+            <p className="text-body font-medium text-primary">{t('side_chats.empty.title')}</p>
+            <p className="text-caption text-secondary">{t('side_chats.empty.desc')}</p>
           </div>
         ) : (
           <div className="relative w-full" style={{ height: `${virtualizer.getTotalSize()}px` }}>
@@ -390,12 +393,12 @@ function SideChatsListView({
                           onClick={onRetry}
                         >
                           <RefreshCw aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-                          Retry
+                          {t('side_chats.retry')}
                         </button>
                       </>
                     ) : (
                       <span className="text-caption text-tertiary">
-                        Loading {isOlder ? 'older' : 'newer'} side chats...
+                        {isOlder ? t('side_chats.loading_older') : t('side_chats.loading_newer')}
                       </span>
                     )}
                   </div>
@@ -403,8 +406,10 @@ function SideChatsListView({
               }
 
               const { item, itemIndex } = row
-              const preview = item.previewText ?? item.anchorQuotePreview ?? 'Started with /btw'
-              const timestamp = formatSideChatTime(item.updatedAt || item.createdAt)
+              const displayTitle = resolveDisplayTitle(item.title, item.titlePlaceholderKind, t)
+              const preview =
+                item.previewText ?? item.anchorQuotePreview ?? t('side_chats.started_with_btw')
+              const timestamp = formatSideChatTime(item.updatedAt || item.createdAt, locale, t)
               const staggerDelayMs = staggerActive ? Math.min(itemIndex * 18, 90) : undefined
               const rowStyle =
                 staggerDelayMs !== undefined ? { animationDelay: `${staggerDelayMs}ms` } : undefined
@@ -429,22 +434,22 @@ function SideChatsListView({
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="min-w-0 flex-1 truncate text-body font-medium text-primary">
-                          {item.title}
+                          {displayTitle}
                         </span>
                         <div className="flex shrink-0 items-center gap-1.5">
                           {item.needsAttention ? (
                             <span className="pact-badge-pop inline-flex items-center rounded-pill border border-status-warning/40 bg-status-warning-muted px-1.5 py-0.5 text-caption font-medium leading-none text-status-warning-foreground">
-                              Needs attention
+                              {t('side_chats.badge.needs_attention')}
                             </span>
                           ) : item.isRunning ? (
                             <span className="pact-badge-pop inline-flex items-center rounded-pill border border-status-info/40 bg-status-info-muted px-1.5 py-0.5 text-caption font-medium leading-none text-status-info-foreground">
-                              Running
+                              {t('side_chats.badge.running')}
                             </span>
                           ) : item.hasUnread ? (
                             <output
                               className="pact-badge-pop grid size-4 shrink-0 place-items-center"
-                              aria-label="New reply"
-                              title="New reply"
+                              aria-label={t('nav.activity.new_reply')}
+                              title={t('nav.activity.new_reply')}
                             >
                               <span aria-hidden="true" className="size-1.5 rounded-pill bg-focus" />
                             </output>
@@ -458,7 +463,9 @@ function SideChatsListView({
                       </div>
                       <p className="truncate text-caption text-secondary">{preview}</p>
                       <div className="flex items-center gap-1.5 text-caption text-tertiary">
-                        <span>{item.origin === 'btw' ? '/btw' : 'Selection'}</span>
+                        <span>
+                          {item.origin === 'btw' ? '/btw' : t('side_chats.origin.selection')}
+                        </span>
                         {timestamp ? (
                           <>
                             <span aria-hidden="true">·</span>
@@ -486,6 +493,7 @@ export function SideChatsPanel({
   parentSessionId,
   activeSideChatId,
   activeSideChatTitle,
+  activeSideChatTitlePlaceholderKind,
   sideChats,
   panelOpen,
   embeddedInInspector,
@@ -496,6 +504,7 @@ export function SideChatsPanel({
   onClose,
   renderDetail,
 }: SideChatsPanelProps): React.JSX.Element {
+  const { t } = useI18n()
   const inInspectorContext = useContext(SideChatsInspectorContext)
   const isEmbedded = embeddedInInspector ?? inInspectorContext
   const scrollTopsRef = useRef(new Map<string, number>())
@@ -517,12 +526,15 @@ export function SideChatsPanel({
 
   const stageKey = activeSideChatId ? `detail:${activeSideChatId}` : 'list'
   const depth = activeSideChatId ? 1 : 0
+  const detailTitle = activeSideChatTitle
+    ? resolveDisplayTitle(activeSideChatTitle, activeSideChatTitlePlaceholderKind, t)
+    : t('placeholder.side_chat')
 
   return (
     <section
       className="flex h-full min-h-0 flex-col bg-surface"
       data-side-chats-panel
-      aria-label="Side chats"
+      aria-label={t('side_chats.title')}
     >
       <SideChatStage stageKey={stageKey} depth={depth}>
         {activeSideChatId ? (
@@ -531,23 +543,23 @@ export function SideChatsPanel({
               <button
                 type="button"
                 className="inline-flex h-8 shrink-0 items-center gap-1 rounded-control px-2 text-caption font-medium text-secondary transition-colors hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-                aria-label="Back to side chats"
+                aria-label={t('side_chats.back_aria')}
                 onClick={onBackToList}
               >
                 <ChevronLeft aria-hidden="true" className="size-4" strokeWidth={1.75} />
-                Side chats
+                {t('side_chats.title')}
               </button>
               <h2
                 className="min-w-0 flex-1 truncate text-center text-caption font-medium text-primary"
-                title={activeSideChatTitle ?? 'New side chat'}
+                title={detailTitle}
               >
-                {activeSideChatTitle ?? 'New side chat'}
+                {detailTitle}
               </h2>
               <button
                 type="button"
                 className="inline-flex size-8 shrink-0 items-center justify-center rounded-control text-secondary transition-colors hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-                aria-label="Close side chats"
-                title="Close side chats"
+                aria-label={t('side_chats.close')}
+                title={t('side_chats.close')}
                 onClick={onClose}
               >
                 <X aria-hidden="true" className="size-4" strokeWidth={1.75} />

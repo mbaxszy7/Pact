@@ -92,6 +92,8 @@ export const enNativeCatalog = {
   'native.dialog.choose_cli.filter': 'Executable',
   'native.dialog.choose_images': 'Add images',
   'native.dialog.choose_images.filter': 'Images',
+  'native.dialog.open_link_failed.title': 'Could not open link',
+  'native.dialog.open_link_failed.body': 'Try opening the link in your browser.',
 
   // Placeholder defaults used in native menus when paired placeholder marker is set
   'native.placeholder.session': 'New session',
