@@ -91,13 +91,13 @@ type ResultValueMap = {
     : never
 }
 
-function isResponseOfType<TType extends ResultUtilityResponse['type']>(
+function extractResponseResult<TType extends ResultUtilityResponse['type']>(
   response: UtilityResponse,
   expectedType: TType,
-): response is Extract<ResultUtilityResponse, { type: TType }> & {
-  readonly result: RpcResult<ResultValueMap[TType]>
-} {
-  return response.type === expectedType && 'result' in response
+): RpcResult<ResultValueMap[TType]> | undefined {
+  if (response.type !== expectedType || !('result' in response)) return undefined
+  // oxlint-disable-next-line typescript/no-unnecessary-type-assertion -- Prevents tsc TS2590 union explosion across UtilityResponse.
+  return response.result as RpcResult<ResultValueMap[TType]>
 }
 
 interface InFlightRequest {
@@ -552,10 +552,11 @@ export class UtilityTransportCore {
   ): Promise<RpcResult<ResultValueMap[TType]>> {
     const result = await this.request(payload, expectedResponseType, timeoutMs)
     if (result.kind !== 'response') return { ok: false, error: result.error }
-    if (!isResponseOfType(result.response, expectedResponseType)) {
+    const extracted = extractResponseResult(result.response, expectedResponseType)
+    if (!extracted) {
       return { ok: false, error: { code: 'INTERNAL', message: unexpectedMessage } }
     }
-    return result.response.result
+    return extracted
   }
 
   async callUncertain<TType extends ResultUtilityResponse['type']>(
@@ -573,10 +574,11 @@ export class UtilityTransportCore {
       }
     }
     if (result.kind !== 'response') return { ok: false, error: result.error }
-    if (!isResponseOfType(result.response, expectedResponseType)) {
+    const extracted = extractResponseResult(result.response, expectedResponseType)
+    if (!extracted) {
       return { ok: false, error: { code: 'INTERNAL', message: unexpectedMessage } }
     }
-    return result.response.result
+    return extracted
   }
 
   callPatch(

@@ -9,6 +9,10 @@ import {
   conversationPatchSchema,
   diagnosticStatusSchema,
   composerEditCommandSchema,
+  externalEditorListInputSchema,
+  externalEditorListResultSchema,
+  externalEditorOpenInputSchema,
+  externalEditorOpenResultSchema,
   IPC_CHANNELS,
   localeSnapshotSchema,
   localeUpdateInputSchema,
@@ -73,6 +77,8 @@ import {
   terminalSummarySchema,
   terminalWriteInputSchema,
   terminalWriteResultSchema,
+  workspaceFileSearchInputSchema,
+  workspaceFileSearchResultSchema,
   workspaceSearchInputSchema,
   workspaceSearchResultSchema,
 } from '@pact/contracts'
@@ -617,6 +623,19 @@ const bridge: DesktopBridge = {
     invoke(IPC_CHANNELS.sessionCheckpointRestoreAndFork, input),
   readSessionDiff: (input) => invoke(IPC_CHANNELS.sessionDiffRead, input),
   readSessionDiffFile: (input) => invoke(IPC_CHANNELS.sessionDiffFileRead, input),
+  readWorkingTreeDiff: (input) => invoke(IPC_CHANNELS.workingTreeDiffRead, input),
+  readWorkingTreeDiffFile: (input) => invoke(IPC_CHANNELS.workingTreeDiffFileRead, input),
+  listInstalledEditors: async (input) =>
+    rpcResultSchema(externalEditorListResultSchema).parse(
+      await invoke(
+        IPC_CHANNELS.externalEditorsList,
+        externalEditorListInputSchema.parse(input === undefined ? {} : input),
+      ),
+    ),
+  openInEditor: async (input) =>
+    rpcResultSchema(externalEditorOpenResultSchema).parse(
+      await invoke(IPC_CHANNELS.externalEditorOpen, externalEditorOpenInputSchema.parse(input)),
+    ),
   onConversationChanged,
   getAppearanceSettings: () => invoke(IPC_CHANNELS.appearanceGet),
   updateAppearanceSettings: (input) => invoke(IPC_CHANNELS.appearanceUpdate, input),
@@ -678,6 +697,10 @@ const bridge: DesktopBridge = {
   searchWorkspace: async (input) =>
     rpcResultSchema(workspaceSearchResultSchema).parse(
       await invoke(IPC_CHANNELS.workspaceSearch, workspaceSearchInputSchema.parse(input)),
+    ),
+  searchWorkspaceFiles: async (input) =>
+    rpcResultSchema(workspaceFileSearchResultSchema).parse(
+      await invoke(IPC_CHANNELS.workspaceSearchFiles, workspaceFileSearchInputSchema.parse(input)),
     ),
 }
 

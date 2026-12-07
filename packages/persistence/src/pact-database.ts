@@ -30,6 +30,10 @@ import {
   DrizzleLocaleSettingsRepository,
   type LocaleSettingsRepository,
 } from './locale-settings-repository.js'
+import {
+  DrizzlePreferredEditorRepository,
+  type PreferredEditorRepository,
+} from './preferred-editor-repository.js'
 import { ProjectCatalogRepository } from './project-catalog-repository.js'
 import {
   DrizzleRuntimePreparationRepository,
@@ -143,6 +147,7 @@ export class PactDatabase {
   readonly appUpdatesRepository: AppUpdatesRepository
   readonly appearanceSettingsRepository: AppearanceSettingsRepository
   readonly localeSettingsRepository: LocaleSettingsRepository
+  readonly preferredEditorRepository: PreferredEditorRepository
   readonly conversationRepository: ConversationRepository
   readonly defaultSessionSettingsRepository: DefaultSessionSettingsRepository
   readonly projectCatalogRepository: ProjectCatalogRepository
@@ -165,6 +170,7 @@ export class PactDatabase {
     this.appUpdatesRepository = new AppUpdatesRepository(drizzle)
     this.appearanceSettingsRepository = new DrizzleAppearanceSettingsRepository(drizzle)
     this.localeSettingsRepository = new DrizzleLocaleSettingsRepository(drizzle)
+    this.preferredEditorRepository = new DrizzlePreferredEditorRepository(drizzle)
     this.conversationRepository = new ConversationRepository(drizzle)
     this.conversationRepository.recoverAbandonedBodyInputs()
     this.defaultSessionSettingsRepository = new DefaultSessionSettingsRepository(drizzle)

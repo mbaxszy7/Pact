@@ -3,6 +3,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   IPC_CHANNELS,
+  type WorkspaceFileSearchInput,
+  type WorkspaceFileSearchResult,
   type WorkspaceSearchInput,
   type WorkspaceSearchResult,
 } from '@pact/contracts'
@@ -47,11 +49,28 @@ describe('registerSearchIpcHandlers', () => {
       hits: [],
       truncated: false,
     }
+    const sampleFileResult: WorkspaceFileSearchResult = {
+      query: 'diff',
+      hits: [
+        {
+          path: 'src/diff.ts',
+          name: 'diff.ts',
+          parentDir: 'src',
+          gitStatus: 'M',
+          matchStart: 0,
+          matchLength: 4,
+        },
+      ],
+      truncated: false,
+    }
     const searchWorkspace = vi.fn<
       (input: WorkspaceSearchInput) => Promise<{ ok: true; value: WorkspaceSearchResult }>
     >(async () => ({ ok: true, value: sampleResult }))
+    const searchWorkspaceFiles = vi.fn<
+      (input: WorkspaceFileSearchInput) => Promise<{ ok: true; value: WorkspaceFileSearchResult }>
+    >(async () => ({ ok: true, value: sampleFileResult }))
 
-    const dispose = registerSearchIpcHandlers(trust, { searchWorkspace })
+    const dispose = registerSearchIpcHandlers(trust, { searchWorkspace, searchWorkspaceFiles })
 
     try {
       const handler = harness.handlers.get(IPC_CHANNELS.workspaceSearch)
@@ -87,10 +106,26 @@ describe('registerSearchIpcHandlers', () => {
         projectId,
         query: 'terminal',
       })
+
+      const filesHandler = harness.handlers.get(IPC_CHANNELS.workspaceSearchFiles)
+      expect(filesHandler).toBeTypeOf('function')
+      expect(() => filesHandler!(untrustedEvent, {})).toThrow(/untrusted|origin|frame|renderer/iu)
+
+      const invalidFiles = await filesHandler!(trustedEvent, { projectId: 'bad', query: 'diff' })
+      expect(invalidFiles).toEqual({
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Invalid workspace file search request.' },
+      })
+      expect(searchWorkspaceFiles).not.toHaveBeenCalled()
+
+      const validFiles = await filesHandler!(trustedEvent, { projectId, query: 'diff', limit: 12 })
+      expect(validFiles).toEqual({ ok: true, value: sampleFileResult })
+      expect(searchWorkspaceFiles).toHaveBeenCalledWith({ projectId, query: 'diff', limit: 12 })
     } finally {
       dispose()
     }
 
     expect(harness.handlers.has(IPC_CHANNELS.workspaceSearch)).toBe(false)
+    expect(harness.handlers.has(IPC_CHANNELS.workspaceSearchFiles)).toBe(false)
   })
 })

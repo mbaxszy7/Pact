@@ -8,7 +8,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { WORKSPACE_SEARCH_MAX_FILE_RESULTS } from '@pact/contracts'
 
-import { WorkspaceFileSearch, type WorkspaceFileListingResult } from './workspace-file-search'
+import {
+  parseGitPorcelainStatusZ,
+  WorkspaceFileSearch,
+  type WorkspaceFileListingResult,
+} from './workspace-file-search'
 
 const execFileAsync = promisify(execFile)
 const cleanupDirs: string[] = []
@@ -201,6 +205,87 @@ describe('WorkspaceFileSearch', () => {
         signal: new AbortController().signal,
       })
       expect(enumerateRoot).toHaveBeenCalledTimes(6)
+    } finally {
+      fileSearch.dispose()
+    }
+  })
+
+  it('parses NUL-delimited git porcelain status including rename pairs and prioritizes changed files on empty @ mention queries', async () => {
+    const raw = Buffer.from(
+      [
+        ' M src/router.ts',
+        '?? src/new-file.ts',
+        'D  src/deleted.ts',
+        'R  src/renamed-new.ts',
+        'src/renamed-old.ts',
+        '',
+      ].join('\0'),
+      'utf8',
+    )
+    const parsed = parseGitPorcelainStatusZ(raw)
+    expect(parsed.statusByPath.get('src/router.ts')).toBe('M')
+    expect(parsed.statusByPath.get('src/new-file.ts')).toBe('A')
+    expect(parsed.statusByPath.get('src/deleted.ts')).toBe('D')
+    expect(parsed.statusByPath.get('src/renamed-new.ts')).toBe('R')
+    expect(parsed.statusByPath.has('src/renamed-old.ts')).toBe(false)
+
+    const repoDir = await createTempDir('pact-file-mention-git-')
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: repoDir })
+    await mkdir(join(repoDir, 'src', 'views'), { recursive: true })
+    await writeFile(join(repoDir, 'src', 'a-clean.ts'), 'export const a = 1\n', 'utf8')
+    await writeFile(join(repoDir, 'src', 'views', 'diff-view.tsx'), 'export const d = 1\n', 'utf8')
+    await execFileAsync('git', ['add', '.'], { cwd: repoDir })
+    await execFileAsync('git', ['commit', '-m', 'init'], {
+      cwd: repoDir,
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 'test@example.com',
+      },
+    })
+    // Modify diff-view.tsx and add untracked z-fresh.ts
+    await writeFile(join(repoDir, 'src', 'views', 'diff-view.tsx'), 'export const d = 2\n', 'utf8')
+    await writeFile(join(repoDir, 'src', 'z-fresh.ts'), 'export const z = 1\n', 'utf8')
+
+    const fileSearch = new WorkspaceFileSearch()
+    try {
+      const zeroQuery = await fileSearch.searchFilesForMention({
+        effectiveCwd: repoDir,
+        query: '',
+        limit: 10,
+        signal: new AbortController().signal,
+      })
+      expect(zeroQuery.query).toBe('')
+      expect(
+        zeroQuery.hits.slice(0, 2).map((h) => ({ path: h.path, status: h.gitStatus })),
+      ).toEqual([
+        { path: 'src/views/diff-view.tsx', status: 'M' },
+        { path: 'src/z-fresh.ts', status: 'A' },
+      ])
+      expect(zeroQuery.hits[2]).toMatchObject({
+        path: 'src/a-clean.ts',
+        name: 'a-clean.ts',
+        parentDir: 'src',
+      })
+
+      const filtered = await fileSearch.searchFilesForMention({
+        effectiveCwd: repoDir,
+        query: 'diff',
+        limit: 10,
+        signal: new AbortController().signal,
+      })
+      expect(filtered.hits).toEqual([
+        {
+          path: 'src/views/diff-view.tsx',
+          name: 'diff-view.tsx',
+          parentDir: 'src/views',
+          gitStatus: 'M',
+          matchStart: 0,
+          matchLength: 4,
+        },
+      ])
     } finally {
       fileSearch.dispose()
     }

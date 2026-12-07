@@ -64,6 +64,10 @@ import {
   type NativeSessionOpenInput,
   type NativeSessionResolveInput,
   type NativeSessionRow,
+  type ExternalEditorTargetRootInput,
+  type ExternalEditorTargetRootResult,
+  type PersistableExternalEditorId,
+  type PreferredEditorUpdateInput,
   type ProjectArchiveInput,
   type ProjectCatalogState,
   type ProjectContext,
@@ -154,6 +158,9 @@ import {
   type TerminalWriteResult,
   type UpdateSessionGroupInput,
   type UtilityResponse,
+  type WorkingTreeDiffFileReadInput,
+  type WorkingTreeDiffPage,
+  type WorkingTreeDiffReadInput,
   type WorkspaceArchiveOperationInput,
   type WorkspaceArchivePrepareInput,
   type WorkspaceArchivePreview,
@@ -163,6 +170,8 @@ import {
   type WorkspaceChangesPage,
   type WorkspaceChangesReadInput,
   type WorkspaceChangesUndoInput,
+  type WorkspaceFileSearchInput,
+  type WorkspaceFileSearchResult,
   type WorkspaceSearchInput,
   type WorkspaceSearchResult,
   type WorktreeCommitInput,
@@ -245,6 +254,17 @@ export interface UtilityProcessClient {
   readSessionDiffFile?(
     input: SessionDiffFileReadInput,
   ): Promise<RpcResult<WorkspaceChangeFilePreview>>
+  readWorkingTreeDiff?(input: WorkingTreeDiffReadInput): Promise<RpcResult<WorkingTreeDiffPage>>
+  readWorkingTreeDiffFile?(
+    input: WorkingTreeDiffFileReadInput,
+  ): Promise<RpcResult<WorkspaceChangeFilePreview>>
+  getPreferredEditor?(): Promise<RpcResult<PersistableExternalEditorId | null>>
+  setPreferredEditor?(
+    input: PreferredEditorUpdateInput,
+  ): Promise<RpcResult<PersistableExternalEditorId | null>>
+  resolveExternalEditorRoot?(
+    input: ExternalEditorTargetRootInput,
+  ): Promise<RpcResult<ExternalEditorTargetRootResult>>
   listProjectWorktrees?(
     input: ProjectWorktreeListInput,
   ): Promise<RpcResult<ProjectWorktreeOverview>>
@@ -468,6 +488,9 @@ export interface UtilityProcessClient {
     }>
   >
   searchWorkspace(input: WorkspaceSearchInput): Promise<RpcResult<WorkspaceSearchResult>>
+  searchWorkspaceFiles?(
+    input: WorkspaceFileSearchInput,
+  ): Promise<RpcResult<WorkspaceFileSearchResult>>
   settlement(): Promise<void>
 }
 
@@ -1417,6 +1440,52 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
       'Unexpected session diff file response.',
     )
   }
+  readWorkingTreeDiff(input: WorkingTreeDiffReadInput): Promise<RpcResult<WorkingTreeDiffPage>> {
+    return this.transport.callResult(
+      { type: 'working-tree-diff.read.request', input },
+      'working-tree-diff.response',
+      WORKSPACE_IPC_READ_TIMEOUT_MS,
+      'Unexpected working tree diff response.',
+    )
+  }
+  readWorkingTreeDiffFile(
+    input: WorkingTreeDiffFileReadInput,
+  ): Promise<RpcResult<WorkspaceChangeFilePreview>> {
+    return this.transport.callResult(
+      { type: 'working-tree-diff.file-read.request', input },
+      'workspace-changes.file-response',
+      WORKSPACE_IPC_READ_TIMEOUT_MS,
+      'Unexpected working tree diff file response.',
+    )
+  }
+  getPreferredEditor(): Promise<RpcResult<PersistableExternalEditorId | null>> {
+    return this.transport.callResult(
+      { type: 'preferred-editor.get.request' },
+      'preferred-editor.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected preferred editor response.',
+    )
+  }
+  setPreferredEditor(
+    input: PreferredEditorUpdateInput,
+  ): Promise<RpcResult<PersistableExternalEditorId | null>> {
+    return this.transport.callResult(
+      { type: 'preferred-editor.set.request', input },
+      'preferred-editor.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected preferred editor response.',
+    )
+  }
+  resolveExternalEditorRoot(
+    input: ExternalEditorTargetRootInput,
+  ): Promise<RpcResult<ExternalEditorTargetRootResult>> {
+    return this.transport.callResult(
+      { type: 'external-editor.resolve-root.request', input },
+      'external-editor.resolve-root.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected external editor root response.',
+    )
+  }
   listProjectWorktrees(
     input: ProjectWorktreeListInput,
   ): Promise<RpcResult<ProjectWorktreeOverview>> {
@@ -1573,6 +1642,16 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
       'workspace-search.query.response',
       WORKSPACE_IPC_READ_TIMEOUT_MS,
       'Unexpected workspace search response.',
+    )
+  }
+  searchWorkspaceFiles(
+    input: WorkspaceFileSearchInput,
+  ): Promise<RpcResult<WorkspaceFileSearchResult>> {
+    return this.transport.callResult(
+      { type: 'workspace-search.files.request', input },
+      'workspace-search.files.response',
+      WORKSPACE_IPC_READ_TIMEOUT_MS,
+      'Unexpected workspace file search response.',
     )
   }
 

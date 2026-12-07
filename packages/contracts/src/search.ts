@@ -97,3 +97,46 @@ export const workspaceSearchResultSchema = z.strictObject({
   truncated: z.boolean(),
 })
 export type WorkspaceSearchResult = z.infer<typeof workspaceSearchResultSchema>
+
+/** Maximum workspace files returned for a single Composer `@` mention query. */
+export const WORKSPACE_FILE_MENTION_MAX_RESULTS = 20
+
+export const workspaceFileMentionStatusSchema = z.enum(['M', 'A', 'D', 'R'])
+export type WorkspaceFileMentionStatus = z.infer<typeof workspaceFileMentionStatusSchema>
+
+export const workspaceFileSearchInputSchema = z.strictObject({
+  projectId: z.string().uuid(),
+  /** Active session used to resolve worktree-aware file root; falls back to project root when omitted. */
+  activeSessionId: z.string().uuid().optional(),
+  query: z.string().max(WORKSPACE_SEARCH_QUERY_MAX_CHARS),
+  limit: z.number().int().min(1).max(WORKSPACE_FILE_MENTION_MAX_RESULTS).optional(),
+})
+export type WorkspaceFileSearchInput = z.infer<typeof workspaceFileSearchInputSchema>
+
+export const workspaceFileSearchHitSchema = z
+  .strictObject({
+    path: z.string().min(1).max(4096),
+    name: z.string().min(1).max(WORKSPACE_SEARCH_MAX_TITLE_CHARS),
+    parentDir: z.string().max(WORKSPACE_SEARCH_MAX_TITLE_CHARS),
+    gitStatus: workspaceFileMentionStatusSchema.optional(),
+    /** UTF-16 start offset inside `name` for safe Filename-First bold highlighting. */
+    matchStart: z.number().int().min(0).max(WORKSPACE_SEARCH_MAX_TITLE_CHARS).optional(),
+    /** UTF-16 length inside `name` for safe Filename-First bold highlighting. */
+    matchLength: z.number().int().min(1).max(WORKSPACE_SEARCH_MAX_TITLE_CHARS).optional(),
+  })
+  .refine(
+    (hit) =>
+      (hit.matchStart === undefined && hit.matchLength === undefined) ||
+      (hit.matchStart !== undefined &&
+        hit.matchLength !== undefined &&
+        hit.matchStart + hit.matchLength <= hit.name.length),
+    { message: 'File mention highlight bounds must fall within file name length.' },
+  )
+export type WorkspaceFileSearchHit = z.infer<typeof workspaceFileSearchHitSchema>
+
+export const workspaceFileSearchResultSchema = z.strictObject({
+  query: z.string().max(WORKSPACE_SEARCH_QUERY_MAX_CHARS),
+  hits: z.array(workspaceFileSearchHitSchema).max(WORKSPACE_FILE_MENTION_MAX_RESULTS),
+  truncated: z.boolean(),
+})
+export type WorkspaceFileSearchResult = z.infer<typeof workspaceFileSearchResultSchema>

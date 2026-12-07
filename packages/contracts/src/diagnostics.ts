@@ -113,6 +113,11 @@ export const diagnosticRequestTypeSchema = z.enum([
   'session-checkpoints.restore-and-fork.request',
   'session-diff.read.request',
   'session-diff.file-read.request',
+  'working-tree-diff.read.request',
+  'working-tree-diff.file-read.request',
+  'preferred-editor.get.request',
+  'preferred-editor.set.request',
+  'external-editor.resolve-root.request',
   'project-worktrees.list.request',
   'session-worktree.bind.request',
   'session-worktree.recreate.request',
@@ -138,6 +143,7 @@ export const diagnosticRequestTypeSchema = z.enum([
   'terminal.close.request',
   'terminal.snapshot.request',
   'workspace-search.query.request',
+  'workspace-search.files.request',
 ])
 export const diagnosticNativeMethodSchema = z.enum([
   'initialize',

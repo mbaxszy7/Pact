@@ -759,6 +759,33 @@ export function dispatchUtilityRpcRequest(
         conversation.readSessionDiffFile(request.input),
       )
       return
+    case 'working-tree-diff.read.request':
+      replyAsync('working-tree-diff.response', request.requestId, () =>
+        conversation.readWorkingTreeDiff(request.input),
+      )
+      return
+    case 'working-tree-diff.file-read.request':
+      replyAsync('workspace-changes.file-response', request.requestId, () =>
+        conversation.readWorkingTreeDiffFile(request.input),
+      )
+      return
+    case 'preferred-editor.get.request':
+      replySync('preferred-editor.response', request.requestId, () => ({
+        ok: true,
+        value: openedDatabase.preferredEditorRepository.get(),
+      }))
+      return
+    case 'preferred-editor.set.request':
+      replySync('preferred-editor.response', request.requestId, () => ({
+        ok: true,
+        value: openedDatabase.preferredEditorRepository.set(request.input),
+      }))
+      return
+    case 'external-editor.resolve-root.request':
+      replyAsync('external-editor.resolve-root.response', request.requestId, () =>
+        projectCatalog.resolveExternalEditorRoot(request.input),
+      )
+      return
     case 'side-chat.create.request':
       replyAsync('side-chat.create.response', request.requestId, () =>
         conversation.createSideChat(request.input),
@@ -836,6 +863,11 @@ export function dispatchUtilityRpcRequest(
     case 'workspace-search.query.request':
       replyAsync('workspace-search.query.response', request.requestId, () =>
         workspaceSearch.search(request.input),
+      )
+      return
+    case 'workspace-search.files.request':
+      replyAsync('workspace-search.files.response', request.requestId, () =>
+        workspaceSearch.searchFiles(request.input),
       )
       return
     default: {

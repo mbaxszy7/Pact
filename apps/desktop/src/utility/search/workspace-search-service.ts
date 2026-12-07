@@ -1,11 +1,16 @@
 import { performance } from 'node:perf_hooks'
 
 import {
+  WORKSPACE_FILE_MENTION_MAX_RESULTS,
   WORKSPACE_SEARCH_MAX_FILE_RESULTS,
   WORKSPACE_SEARCH_MAX_RESULTS,
   WORKSPACE_SEARCH_TIMEOUT_MS,
   WORKSPACE_SEARCH_WIRE_BUDGET_BYTES,
+  workspaceFileSearchInputSchema,
+  workspaceFileSearchResultSchema,
   type RpcResult,
+  type WorkspaceFileSearchInput,
+  type WorkspaceFileSearchResult,
   type WorkspaceSearchHit,
   type WorkspaceSearchInput,
   type WorkspaceSearchResult,
@@ -157,6 +162,67 @@ export class WorkspaceSearchService {
         hits: merged.hits,
         truncated: merged.truncated,
       },
+    }
+  }
+
+  async searchFiles(
+    input: WorkspaceFileSearchInput,
+  ): Promise<RpcResult<WorkspaceFileSearchResult>> {
+    const parsed = workspaceFileSearchInputSchema.safeParse(input)
+    if (!parsed.success) {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Invalid workspace file search query.' },
+      }
+    }
+    const project = this.options.projects.find(parsed.data.projectId)
+    if (!project) {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Project does not exist.' },
+      }
+    }
+    if (project.archivedAt) {
+      return {
+        ok: false,
+        error: { code: 'CONFLICT', message: 'Archived Projects cannot be searched.' },
+      }
+    }
+
+    const effectiveCwd = this.resolveEffectiveCwd(
+      project.id,
+      project.directoryPath,
+      parsed.data.activeSessionId,
+    )
+    const limit = Math.min(WORKSPACE_FILE_MENTION_MAX_RESULTS, Math.max(1, parsed.data.limit ?? 12))
+    const controller = new AbortController()
+    const deadline = setTimeout(
+      () => controller.abort(new Error('Workspace file search deadline exceeded.')),
+      Math.max(this.timeoutMs, 1_500),
+    )
+    deadline.unref?.()
+    try {
+      const result = await this.options.fileSearch.searchFilesForMention({
+        effectiveCwd,
+        query: parsed.data.query,
+        limit,
+        signal: controller.signal,
+      })
+      return {
+        ok: true,
+        value: workspaceFileSearchResultSchema.parse(result),
+      }
+    } catch {
+      return {
+        ok: true,
+        value: {
+          query: parsed.data.query.trim(),
+          hits: [],
+          truncated: true,
+        },
+      }
+    } finally {
+      clearTimeout(deadline)
     }
   }
 
