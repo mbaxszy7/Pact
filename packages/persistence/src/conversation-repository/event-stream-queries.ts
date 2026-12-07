@@ -878,6 +878,19 @@ function applyEventWithinTransaction(
       })
       .where(eq(agentRuns.id, runId))
       .run()
+  } else if (event.type === 'run.usage.updated') {
+    const u = event.usage
+    const updates: Partial<typeof agentRuns.$inferInsert> = { updatedAt: now }
+    if (u.inputTokens !== undefined) updates.inputTokens = u.inputTokens
+    if (u.outputTokens !== undefined) updates.outputTokens = u.outputTokens
+    if (u.cacheReadTokens !== undefined) updates.cacheReadTokens = u.cacheReadTokens
+    if (u.cacheWriteTokens !== undefined) updates.cacheWriteTokens = u.cacheWriteTokens
+    if (u.contextUsedTokens !== undefined) updates.contextUsedTokens = u.contextUsedTokens
+    if (u.contextWindowTokens !== undefined) updates.contextWindowTokens = u.contextWindowTokens
+    if (u.durationMs !== undefined) updates.durationMs = u.durationMs
+    transaction.update(agentRuns).set(updates).where(eq(agentRuns.id, runId)).run()
+  } else if (event.type === 'run.compaction') {
+    // Transient compaction phase notification; observed in-memory by the loop circuit breaker.
   } else if (event.type === 'session.title.updated') {
     if (archive) return { activityStates, removedMessageIds }
     if (event.origin !== 'turn_result') {
@@ -1348,6 +1361,8 @@ function applyEventWithinTransaction(
         nativeOutcome: agentRuns.nativeOutcome,
         failureKind: agentRuns.failureKind,
         failureMessage: agentRuns.failureMessage,
+        durationMs: agentRuns.durationMs,
+        createdAt: agentRuns.createdAt,
       })
       .from(agentRuns)
       .where(eq(agentRuns.id, runId))
@@ -1397,6 +1412,14 @@ function applyEventWithinTransaction(
       : userStopped && nativeFailed
         ? 'The native Turn failed before Stop settled.'
         : (existingRunOutcome?.failureMessage ?? null)
+    const computedDurationMs =
+      existingRunOutcome?.durationMs ??
+      (existingRunOutcome?.createdAt
+        ? Math.min(
+            86_400_000,
+            Math.max(0, Date.parse(now) - Date.parse(existingRunOutcome.createdAt)),
+          )
+        : null)
     transaction
       .update(agentRuns)
       .set({
@@ -1405,6 +1428,9 @@ function applyEventWithinTransaction(
         dispatchPhase: 'ended',
         failureKind: nextFailureKind,
         failureMessage: nextFailureMessage,
+        ...(computedDurationMs !== null && Number.isFinite(computedDurationMs)
+          ? { durationMs: computedDurationMs }
+          : {}),
         updatedAt: now,
       })
       .where(eq(agentRuns.id, runId))

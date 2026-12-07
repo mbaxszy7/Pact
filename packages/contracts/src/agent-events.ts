@@ -17,6 +17,7 @@ import {
   collaborationReviewVerdictSchema,
   collaborationQuestionsSchema,
 } from './collaboration.js'
+import { runUsageMetricsSchema } from './observability.js'
 
 const agentId = z.enum(['claude', 'codex', 'agy'])
 const opaqueId = z.string().min(1)
@@ -107,6 +108,11 @@ export const normalizedAgentEventSchema = z.discriminatedUnion('type', [
     toolName: z.string().trim().min(1).max(120),
     title: z.string().trim().min(1).max(160),
     detail: z.string().trim().max(500).optional(),
+    /** One-way SHA-256 hex digest of bounded real tool arguments (never contains raw args). */
+    argSignature: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/u)
+      .optional(),
   }),
   z.strictObject({
     ...turnEvent,
@@ -138,6 +144,17 @@ export const normalizedAgentEventSchema = z.discriminatedUnion('type', [
     // Codex request ID when present; otherwise assigned by the Adapter.
     requestId: opaqueId,
     category: z.enum(['approval', 'question']),
+  }),
+  z.strictObject({
+    ...turnEvent,
+    type: z.literal('run.usage.updated'),
+    usage: runUsageMetricsSchema,
+    compacted: z.boolean().optional(),
+  }),
+  z.strictObject({
+    ...turnEvent,
+    type: z.literal('run.compaction'),
+    phase: z.enum(['started', 'completed']),
   }),
   z.strictObject({
     ...turnEvent,

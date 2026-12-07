@@ -25,6 +25,32 @@ export const projects = sqliteTable('projects', {
   nextSessionGroupOrdinal: integer('next_session_group_ordinal').notNull().default(1),
 })
 
+export const projectScripts = sqliteTable(
+  'project_scripts',
+  {
+    id: text('id').primaryKey(),
+    projectId: text('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    command: text('command').notNull(),
+    icon: text('icon', { enum: ['play', 'test', 'lint', 'build', 'configure', 'debug'] })
+      .notNull()
+      .default('play'),
+    sortOrder: integer('sort_order').notNull().default(0),
+    lastUsedAt: text('last_used_at'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    index('idx_project_scripts_project').on(table.projectId, table.sortOrder, table.id),
+    check(
+      'project_scripts_icon_check',
+      sql.raw("icon IN ('play','test','lint','build','configure','debug')"),
+    ),
+  ],
+)
+
 export const sessionWorktrees = sqliteTable(
   'session_worktrees',
   {

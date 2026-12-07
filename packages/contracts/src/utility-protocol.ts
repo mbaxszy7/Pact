@@ -170,6 +170,44 @@ import {
   type NativeInteractionDetails,
 } from './native-user-input.js'
 import {
+  loopBreakerActionInputSchema,
+  loopBreakerActionResultSchema,
+  sessionUsageGetInputSchema,
+  sessionUsageSnapshotSchema,
+  type LoopBreakerActionInput,
+  type LoopBreakerActionResult,
+  type SessionUsageGetInput,
+  type SessionUsageSnapshot,
+} from './observability.js'
+import {
+  projectScriptDeleteInputSchema,
+  projectScriptDeleteResultSchema,
+  projectScriptPackageJsonPreviewInputSchema,
+  projectScriptPackageJsonPreviewResultSchema,
+  projectScriptReorderInputSchema,
+  projectScriptRunInputSchema,
+  projectScriptRunResultSchema,
+  projectScriptSaveInputSchema,
+  projectScriptSchema,
+  projectScriptsListInputSchema,
+  projectScriptsListResultSchema,
+  terminalTailReadInputSchema,
+  terminalTailReadResultSchema,
+  type ProjectScript,
+  type ProjectScriptDeleteInput,
+  type ProjectScriptDeleteResult,
+  type ProjectScriptPackageJsonPreviewInput,
+  type ProjectScriptPackageJsonPreviewResult,
+  type ProjectScriptReorderInput,
+  type ProjectScriptRunInput,
+  type ProjectScriptRunResult,
+  type ProjectScriptSaveInput,
+  type ProjectScriptsListInput,
+  type ProjectScriptsListResult,
+  type TerminalTailReadInput,
+  type TerminalTailReadResult,
+} from './project-scripts.js'
+import {
   providerUsageCancelResultSchema,
   providerUsageReadInputSchema,
   providerUsageReadyResultSchema,
@@ -1021,6 +1059,51 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     requestId: z.string().uuid(),
     input: workspaceFileSearchInputSchema,
   }),
+  z.strictObject({
+    type: z.literal('conversation.usage.get.request'),
+    requestId: z.string().uuid(),
+    input: sessionUsageGetInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('conversation.breaker.respond.request'),
+    requestId: z.string().uuid(),
+    input: loopBreakerActionInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('terminal.tail.request'),
+    requestId: z.string().uuid(),
+    input: terminalTailReadInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('project-scripts.list.request'),
+    requestId: z.string().uuid(),
+    input: projectScriptsListInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('project-scripts.save.request'),
+    requestId: z.string().uuid(),
+    input: projectScriptSaveInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('project-scripts.delete.request'),
+    requestId: z.string().uuid(),
+    input: projectScriptDeleteInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('project-scripts.reorder.request'),
+    requestId: z.string().uuid(),
+    input: projectScriptReorderInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('project-scripts.preview-package-json.request'),
+    requestId: z.string().uuid(),
+    input: projectScriptPackageJsonPreviewInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('project-scripts.run.request'),
+    requestId: z.string().uuid(),
+    input: projectScriptRunInputSchema,
+  }),
 ])
 
 export type UtilityRequest = z.infer<typeof utilityRequestSchema>
@@ -1441,6 +1524,51 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
     requestId: z.string().uuid(),
     result: rpcResultSchema(workspaceFileSearchResultSchema),
   }),
+  z.strictObject({
+    type: z.literal('conversation.usage.get.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(sessionUsageSnapshotSchema),
+  }),
+  z.strictObject({
+    type: z.literal('conversation.breaker.respond.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(loopBreakerActionResultSchema),
+  }),
+  z.strictObject({
+    type: z.literal('terminal.tail.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(terminalTailReadResultSchema),
+  }),
+  z.strictObject({
+    type: z.literal('project-scripts.list.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(projectScriptsListResultSchema),
+  }),
+  z.strictObject({
+    type: z.literal('project-scripts.save.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(projectScriptSchema),
+  }),
+  z.strictObject({
+    type: z.literal('project-scripts.delete.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(projectScriptDeleteResultSchema),
+  }),
+  z.strictObject({
+    type: z.literal('project-scripts.reorder.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(projectScriptsListResultSchema),
+  }),
+  z.strictObject({
+    type: z.literal('project-scripts.preview-package-json.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(projectScriptPackageJsonPreviewResultSchema),
+  }),
+  z.strictObject({
+    type: z.literal('project-scripts.run.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(projectScriptRunResultSchema),
+  }),
 ])
 
 export type UtilityResponse = z.infer<typeof utilityResponseSchema>
@@ -1768,4 +1896,19 @@ export interface DesktopBridge {
   searchWorkspaceFiles?(
     input: WorkspaceFileSearchInput,
   ): Promise<RpcResult<WorkspaceFileSearchResult>>
+  getSessionUsage?(input: SessionUsageGetInput): Promise<RpcResult<SessionUsageSnapshot>>
+  respondLoopBreaker?(input: LoopBreakerActionInput): Promise<RpcResult<LoopBreakerActionResult>>
+  readTerminalTail?(input: TerminalTailReadInput): Promise<RpcResult<TerminalTailReadResult>>
+  listProjectScripts?(input: ProjectScriptsListInput): Promise<RpcResult<ProjectScriptsListResult>>
+  saveProjectScript?(input: ProjectScriptSaveInput): Promise<RpcResult<ProjectScript>>
+  deleteProjectScript?(
+    input: ProjectScriptDeleteInput,
+  ): Promise<RpcResult<ProjectScriptDeleteResult>>
+  reorderProjectScripts?(
+    input: ProjectScriptReorderInput,
+  ): Promise<RpcResult<ProjectScriptsListResult>>
+  previewPackageJsonScripts?(
+    input: ProjectScriptPackageJsonPreviewInput,
+  ): Promise<RpcResult<ProjectScriptPackageJsonPreviewResult>>
+  runProjectScript?(input: ProjectScriptRunInput): Promise<RpcResult<ProjectScriptRunResult>>
 }

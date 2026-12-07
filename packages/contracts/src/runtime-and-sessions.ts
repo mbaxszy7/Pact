@@ -1,7 +1,7 @@
 import { z } from 'zod'
 
 import { AGENTS } from './collaboration.js'
-import { agentSpeedSchema } from './execution-settings.js'
+import { agentSpeedSchema, sessionPermissionModeSchema } from './execution-settings.js'
 import {
   errorMessageKeySchema,
   errorMessageParamsSchema,
@@ -96,6 +96,8 @@ export const defaultSessionSettingsSchema = z
   .strictObject({
     lead: leadAgentSettingsSchema,
     roles: z.array(defaultRoleSchema).min(1).max(MAX_ROLES_PER_SCOPE),
+    /** Session-level default write permission inherited by newly created sessions (applies to all writable roles). */
+    permissionMode: sessionPermissionModeSchema.optional(),
   })
   .superRefine((settings, ctx) => validateRolesCollection(settings.roles, ctx))
 export type DefaultSessionSettings = z.infer<typeof defaultSessionSettingsSchema>
@@ -170,9 +172,15 @@ export type DefaultSessionSettingsEditorState = z.infer<
   typeof defaultSessionSettingsEditorStateSchema
 >
 
-export const defaultSessionSettingsSaveInputSchema = z.strictObject({
-  settings: defaultSessionSettingsSchema,
-})
+export const defaultSessionSettingsSaveInputSchema = z
+  .strictObject({
+    settings: defaultSessionSettingsSchema,
+    confirmedFullAccess: z.boolean().optional(),
+  })
+  .refine(
+    (input) => input.settings.permissionMode !== 'full' || input.confirmedFullAccess === true,
+    'Full access requires explicit confirmation.',
+  )
 export type DefaultSessionSettingsSaveInput = z.infer<typeof defaultSessionSettingsSaveInputSchema>
 
 export const projectKindSchema = z.enum(['git', 'directory'])

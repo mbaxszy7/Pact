@@ -989,7 +989,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     ).toBe(true)
     await nonGit.waitForIdle()
 
-    // Part B: Git repo -> write_git, cross-CLI full->ask cap, double-click idempotency, 6-edit limit, and role-edit invalidation
+    // Part B: Git repo -> write_git, unified 4D session write permission inheritance, double-click idempotency, 6-edit limit, and role-edit invalidation
     harness.runs.length = 0
     const gitFix = await createDelegationFixture({
       leadAgent: 'codex',
@@ -997,7 +997,8 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       extraRoles: [frontendRole],
       gitRepo: true,
     })
-    // Enable 'full' permission mode on Lead (codex); @frontend is on 'claude' (cross-CLI -> MUST cap to 'ask')
+    // Enable 'full' session permission mode on Lead (codex); under 4D unified session permission,
+    // writable @frontend (even cross-CLI on 'claude') inherits 'full' after delegation approval.
     const initialSession = gitFix.db.sessionRepository.find(gitFix.sessionId)!
     gitFix.db.sessionRepository.savePermission({
       sessionId: gitFix.sessionId,
@@ -1066,11 +1067,12 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       .find(gitFix.sessionId)!
       .settings.roles.find((r) => r.slug === 'frontend')!.id
 
-    // Verify cross-CLI write permission cap (Lead codex = 'full', specialist claude = 'ask'!)
+    // Verify 4D unified session write permission: writable @frontend inherits session 'full'
+    // uniformly across CLIs after explicit write delegation approval (while read-only roles stay 'ask').
     const frontendRuns = harness.runs.filter((r) => r.roleId === persistedGitFrontendId)
     expect(frontendRuns).toHaveLength(DELEGATION_WRITE_MAX_LIMIT)
     for (const run of frontendRuns) {
-      expect(run.permissionMode).toBe('ask')
+      expect(run.permissionMode).toBe('full')
     }
 
     // Editing @frontend while w7 is awaiting_approval MUST invalidate BOTH write grant AND pending card!

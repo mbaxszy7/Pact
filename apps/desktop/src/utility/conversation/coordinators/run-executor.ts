@@ -1564,6 +1564,13 @@ export class RunExecutor {
       for await (const event of adapter.run(runInput, signal)) {
         if (this.core.disposed) return
         await archiver.admitEvent(event, 'foreground', signal)
+        this.core.observeBreakerEvent(
+          run.sessionId,
+          run.id,
+          effectiveRoleId,
+          effectiveRoleSlug,
+          event,
+        )
       }
 
       archiver.flushForeground()

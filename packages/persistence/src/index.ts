@@ -41,6 +41,11 @@ export {
   type HandoffSourceRef,
 } from './conversation-repository.js'
 export { ProjectCatalogRepository } from './project-catalog-repository.js'
+export {
+  ProjectScriptsLimitError,
+  ProjectScriptsNotFoundError,
+  ProjectScriptsRepository,
+} from './project-scripts-repository.js'
 export { isRetiredAgentRecoverySettled, projectSessionIssues } from './session-issues.js'
 export {
   SideChatPersistenceError,
@@ -72,6 +77,7 @@ export {
 } from './workspace-changes-repository.js'
 export {
   OversizedCatalogSessionError,
+  SessionPermissionConfirmationError,
   SessionRepository,
   SessionSettingsConflictError,
   StaleCatalogCursorError,

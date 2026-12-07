@@ -44,6 +44,7 @@ import {
   SessionWorktreeManager,
 } from './session-worktree/session-worktree-manager'
 import { WorktreeDeliveryService } from './session-worktree/worktree-delivery-service'
+import { ProjectScriptsService } from './terminal/project-scripts-service'
 import { TerminalManager, type TerminalDisposeSummary } from './terminal/terminal-manager'
 import { UtilityDirectoryFileClient } from './workspace-changes/directory-file-client'
 import { GitLockPool } from './workspace-changes/git-lock-pool'
@@ -322,8 +323,8 @@ async function bootstrap(
         return { cwd: project.directoryPath, worktreeId: null, worktreeBranch: null }
       }
       const session = openedDatabase.sessionRepository.find(sessionId)
-      if (!session || session.projectId !== project.id) {
-        return { cwd: project.directoryPath, worktreeId: null, worktreeBranch: null }
+      if (!session || session.projectId !== project.id || session.status === 'archived') {
+        return { cwd: '', worktreeId: null, worktreeBranch: null }
       }
       const resolved = resolveSessionWorkspaceRoot(session, project)
       return {
@@ -401,6 +402,12 @@ async function bootstrap(
   const appUpdates = new AppUpdates(openedDatabase.appUpdatesRepository)
   const conversationOwner = conversation
   let closing = false
+  const projectScripts = new ProjectScriptsService({
+    projectCatalog: openedDatabase.projectCatalogRepository,
+    scripts: openedDatabase.projectScriptsRepository,
+    terminals: terminalManager,
+    isClosing: () => closing,
+  })
   const workspaceFileSearch = new WorkspaceFileSearch()
   workspaceFileSearchOwner = workspaceFileSearch
   const workspaceSearch = new WorkspaceSearchService({
@@ -732,6 +739,7 @@ async function bootstrap(
     sessionWorktrees,
     worktreeDelivery,
     terminalManager,
+    projectScripts,
     workspaceSearch,
     workspaceFileSearch,
     searchBackfill,

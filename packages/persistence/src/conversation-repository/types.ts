@@ -115,6 +115,13 @@ export const publicRunColumns = {
   failureMessage: agentRuns.failureMessage,
   handoffMessageCount: agentRuns.handoffMessageCount,
   workspaceChangesJson: agentRuns.workspaceChangesJson,
+  inputTokens: agentRuns.inputTokens,
+  outputTokens: agentRuns.outputTokens,
+  cacheReadTokens: agentRuns.cacheReadTokens,
+  cacheWriteTokens: agentRuns.cacheWriteTokens,
+  contextUsedTokens: agentRuns.contextUsedTokens,
+  contextWindowTokens: agentRuns.contextWindowTokens,
+  durationMs: agentRuns.durationMs,
   createdAt: agentRuns.createdAt,
   updatedAt: agentRuns.updatedAt,
 }

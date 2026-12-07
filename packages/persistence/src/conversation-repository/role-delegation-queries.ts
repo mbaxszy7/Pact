@@ -1800,14 +1800,13 @@ export function beginDelegatedSpecialistRun(
 
     const runId = randomUUID()
     const turnWriteAccess = delegation.turnWriteAccess
-    // Compute specialist permission atomically from the committed settingsRevision so a concurrent
-    // full->ask downgrade or Lead CLI switch during handoff prep can never leak stale 'full' (I12).
+    // Compute specialist permission atomically from the committed settingsRevision:
+    // read-only turns/roles stay clamped to 'ask'; writable specialists inherit the
+    // session-level write permission uniformly (including cross-CLI).
     const computedPermissionMode: SessionPermissionMode =
-      turnWriteAccess === 'read_only'
+      turnWriteAccess === 'read_only' || activeRole.capability !== 'write'
         ? 'ask'
-        : activeRole.agentId !== revRow.leadAgentId && revRow.leadPermissionMode === 'full'
-          ? 'ask'
-          : (revRow.leadPermissionMode ?? defaultLeadPermissionMode(activeRole.agentId))
+        : (revRow.leadPermissionMode ?? defaultLeadPermissionMode(activeRole.agentId))
     const rolePersistence = deriveRolePersistence(
       activeRole.id,
       activeRole.capability,

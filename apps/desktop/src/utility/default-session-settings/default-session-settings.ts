@@ -216,10 +216,20 @@ export class DefaultSessionSettings {
     }
   }
 
+  currentDefaultPermissionMode(): 'native' | 'ask' | 'auto' | 'full' | undefined {
+    return this.repository.read()?.settings.permissionMode
+  }
+
   async saveDefaults(
     input: DefaultSessionSettingsSaveInput,
   ): Promise<RpcResult<DefaultSessionSettingsState>> {
     try {
+      if (input.settings.permissionMode === 'full' && input.confirmedFullAccess !== true) {
+        return {
+          ok: false,
+          error: { code: 'VALIDATION', message: 'Full access requires explicit confirmation.' },
+        }
+      }
       const saveDeadlineAt = Date.now() + OPERATION_TIMEOUT_MS
       const configuredAgents = resolveConfiguredAgents(input.settings)
       const { editorState, preparation } = await this.collectEditorState(
@@ -256,7 +266,9 @@ export class DefaultSessionSettings {
         throw new Error('Default session settings save deadline was reached.')
       }
 
-      const savedState = this.repository.save(input.settings)
+      const savedState = this.repository.save(input.settings, {
+        confirmedFullAccess: input.confirmedFullAccess,
+      })
       for (const [cacheKey, entry] of this.completedCatalogs) {
         if (entry.isAuto) {
           this.completedCatalogs.delete(cacheKey)

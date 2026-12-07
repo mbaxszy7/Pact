@@ -162,7 +162,8 @@ export class RunOutputArchiver {
       type === 'collaboration.review' ||
       type === 'peer.assistance.requested' ||
       type === 'session.title.updated' ||
-      type === 'interaction.requested'
+      type === 'interaction.requested' ||
+      type === 'run.compaction'
     )
   }
 
@@ -254,6 +255,9 @@ export class RunOutputArchiver {
         return
       }
       // Late facts preserve their answer, but never establish workflow acceptance.
+      if (fact.type === 'run.compaction') {
+        return
+      }
       if (fact.type === 'collaboration.plan') {
         this.host.recordWorkflowPlan(fact)
         return
@@ -567,6 +571,9 @@ export class RunOutputArchiver {
     if (this.outputFailureValue) throw this.outputFailureValue
     if (fact.type === 'session.title.updated' && this.reportedTitleValue) return
 
+    if (fact.type === 'run.compaction') {
+      return
+    }
     if (fact.type === 'collaboration.plan') {
       this.foregroundBuffer.flush()
       this.host.recordWorkflowPlan(fact)

@@ -106,6 +106,17 @@ export function hasActiveWritableRole(
   return roles.some((role) => !role.retiredAt && role.capability === 'write')
 }
 
+/** True if either Lead or any active non-retired role can write to the workspace. */
+export function hasAnyWritableParticipant(settings: {
+  readonly lead: { readonly capability?: RoleCapability | undefined }
+  readonly roles: readonly {
+    readonly capability: RoleCapability
+    readonly retiredAt?: string | null | undefined
+  }[]
+}): boolean {
+  return (settings.lead.capability ?? 'write') === 'write' || hasActiveWritableRole(settings.roles)
+}
+
 export const ROLE_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/u
 
 export const RESERVED_ROLE_SLUGS = [

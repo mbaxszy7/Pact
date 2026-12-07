@@ -341,6 +341,12 @@ async function createOrchestrationFixture(options: {
   db.sessionRepository.create(
     { id: sessionId, projectId, title: 'New session', createdAt },
     settings,
+    null,
+    undefined,
+    undefined,
+    options.permissionModes?.[options.primaryAgentId] === 'full'
+      ? { confirmedFullAccess: true }
+      : undefined,
   )
 
   const readyMap = new Map(

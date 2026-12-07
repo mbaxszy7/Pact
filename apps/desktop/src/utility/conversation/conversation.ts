@@ -20,6 +20,8 @@ import type {
   DiscardEmptySideChatResult,
   ListSideChatsInput,
   ListSideChatsPage,
+  LoopBreakerActionInput,
+  LoopBreakerActionResult,
   NativeAttentionPage,
   NativeAttentionReadInput,
   NativeContextRebuildInput,
@@ -49,6 +51,8 @@ import type {
   SessionForkInput,
   SessionForkResult,
   SessionNotificationEvent,
+  SessionUsageGetInput,
+  SessionUsageSnapshot,
   SideChatSyncMainInput,
   SideChatSyncMainReceipt,
   SkillCatalogPage,
@@ -309,6 +313,14 @@ export class Conversation {
 
   load(input: ConversationGetInput): Promise<RpcResult<ConversationPage>> {
     return this.core.load(input)
+  }
+
+  getSessionUsage(input: SessionUsageGetInput): RpcResult<SessionUsageSnapshot> {
+    return this.core.getSessionUsage(input)
+  }
+
+  respondLoopBreaker(input: LoopBreakerActionInput): RpcResult<LoopBreakerActionResult> {
+    return this.core.respondLoopBreaker(input)
   }
 
   writeImage(input: ImageWriteInput, owner: string): Promise<RpcResult<ImageWriteState>> {
