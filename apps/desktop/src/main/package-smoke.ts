@@ -1,4 +1,4 @@
-import { app, type BrowserWindow } from 'electron'
+import { app, Menu, type BrowserWindow } from 'electron'
 import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { Worker } from 'node:worker_threads'
@@ -7,6 +7,7 @@ import { collaborationMarkdownPageSchema } from '@pact/contracts'
 import { imageCodecResultSchema } from '@pact/contracts/images'
 
 import type { AppearanceController } from './modules/appearance/controller'
+import type { LocaleController } from './modules/locale/controller'
 import type { UtilityProcessClient } from './utility-process/client'
 
 import { defaultProductPaths, readProductIdentity } from './product-identity'
@@ -512,11 +513,39 @@ export function completePackagedProductionPathProbe(): boolean {
   return true
 }
 
+function waitForRendererLocale(window: BrowserWindow, expectedLocale: string): Promise<boolean> {
+  return window.webContents.executeJavaScript(`
+    new Promise((resolve) => {
+      const deadline = Date.now() + 5000
+      const check = () => {
+        const matched = document.documentElement.lang === ${JSON.stringify(expectedLocale)}
+        if (matched || Date.now() >= deadline) {
+          resolve(matched)
+          return
+        }
+        requestAnimationFrame(check)
+      }
+      check()
+    })
+  `)
+}
+
+function hasNativeMenuLabel(label: string): boolean {
+  const menu = Menu.getApplicationMenu()
+  if (!menu) return false
+  for (const item of menu.items) {
+    if (item.label === label) return true
+    if (item.submenu?.items.some((child) => child.label === label)) return true
+  }
+  return false
+}
+
 export async function completePackagedSmoke(
   window: BrowserWindow,
   pageLoad: Promise<void>,
   utilityClient: UtilityProcessClient,
   appearanceSettings: AppearanceController,
+  localeSettings: LocaleController,
 ): Promise<void> {
   process.stdout.write(`PACT_PACKAGE_IDENTITY:${JSON.stringify(readPackagedSmokeIdentity())}\n`)
 
@@ -533,8 +562,12 @@ export async function completePackagedSmoke(
   await verifyPackagedMarkdownProjection()
 
   const phase = process.env[PACKAGE_SMOKE_PHASE_ENV]
-  const appearance = await appearanceSettings.refresh()
+  const [appearance, locale] = await Promise.all([
+    appearanceSettings.refresh(),
+    localeSettings.refresh(),
+  ])
   if (!appearance.ok) throw new Error('Packaged appearance settings could not be read.')
+  if (!locale.ok) throw new Error('Packaged locale settings could not be read.')
 
   if (phase === 'seed') {
     if (
@@ -544,6 +577,9 @@ export async function completePackagedSmoke(
     ) {
       throw new Error('Packaged appearance defaults are invalid.')
     }
+    if (locale.value.requested.preference !== 'system') {
+      throw new Error('Packaged locale defaults are invalid.')
+    }
 
     const seeded = await appearanceSettings.update({
       expectedRevision: appearance.value.requested.revision,
@@ -552,6 +588,16 @@ export async function completePackagedSmoke(
       materialOpacity: 92,
     })
     if (!seeded.ok) throw new Error('Packaged appearance update failed.')
+
+    const seededLocale = await localeSettings.update({
+      preference: 'zh-Hans',
+    })
+    if (!seededLocale.ok || seededLocale.value.effective.locale !== 'zh-Hans') {
+      throw new Error('Packaged locale update failed.')
+    }
+    if (!(await waitForRendererLocale(window, 'zh-Hans'))) {
+      throw new Error('Packaged renderer did not switch to zh-Hans.')
+    }
   } else if (phase === 'verify') {
     if (
       appearance.value.requested.theme !== 'dark' ||
@@ -560,6 +606,18 @@ export async function completePackagedSmoke(
       !['solid', 'translucent'].includes(appearance.value.effective.windowMaterial)
     ) {
       throw new Error('Packaged appearance settings did not survive restart.')
+    }
+    if (
+      locale.value.requested.preference !== 'zh-Hans' ||
+      locale.value.effective.locale !== 'zh-Hans'
+    ) {
+      throw new Error('Packaged locale settings did not survive restart.')
+    }
+    if (!(await waitForRendererLocale(window, 'zh-Hans'))) {
+      throw new Error('Packaged renderer did not restore zh-Hans on cold start.')
+    }
+    if (process.platform === 'darwin' && !hasNativeMenuLabel('检查更新…')) {
+      throw new Error('Packaged macOS application menu did not restore zh-Hans on cold start.')
     }
   } else {
     throw new Error('Packaged smoke phase is missing or invalid.')

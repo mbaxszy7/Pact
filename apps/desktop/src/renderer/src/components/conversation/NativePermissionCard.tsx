@@ -8,6 +8,7 @@ import {
   type RuntimeAgentId,
 } from '@pact/contracts'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import { useNativeInteractionDetails } from './useNativeInteractionDetails'
 
 function focusConfirmationCancel(button: HTMLButtonElement | null): void {
@@ -29,6 +30,7 @@ export function NativePermissionCard({
     decision: NativePermissionDecision,
   ) => Promise<boolean>
 }): React.JSX.Element {
+  const { t } = useI18n()
   const [responding, setResponding] = useState(false)
   const [confirming, setConfirming] = useState<string | null>(null)
   const reader = useNativeInteractionDetails(operationId, request.id)
@@ -44,7 +46,7 @@ export function NativePermissionCard({
   return (
     <section
       className="mt-group rounded-message border border-border bg-surface-raised p-group text-caption"
-      aria-label={`${agentName} permission request`}
+      aria-label={t('conversation.native_permission.aria', { agent: agentName })}
       data-pact-native-permission={request.id}
       aria-busy={responding}
     >
@@ -57,13 +59,15 @@ export function NativePermissionCard({
         <div className="min-w-0 flex-1">
           <p className="font-medium text-primary">
             {confirmation
-              ? `Confirm ${agentName} permission change`
-              : `${agentName} needs approval`}
+              ? t('conversation.native_permission.confirm_heading', { agent: agentName })
+              : t('conversation.native_permission.needs_approval', { agent: agentName })}
           </p>
           {!confirmation ? (
             <p className="mt-1 break-words text-primary">
               {details?.title ??
-                (reader.loading ? 'Loading request details…' : 'Request details unavailable')}
+                (reader.loading
+                  ? t('conversation.native_permission.loading')
+                  : t('conversation.native_permission.unavailable'))}
             </p>
           ) : null}
           {!confirmation && details?.detail ? (
@@ -81,7 +85,7 @@ export function NativePermissionCard({
             className="ml-2 cursor-pointer rounded-control px-2 font-medium text-primary hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus"
             onClick={reader.retry}
           >
-            Try again
+            {t('common.retry')}
           </button>
         </p>
       ) : null}
@@ -108,7 +112,10 @@ export function NativePermissionCard({
         </div>
       ) : null}
       {confirmation ? (
-        <fieldset className="mt-group" aria-label="Confirm native permission scope">
+        <fieldset
+          className="mt-group"
+          aria-label={t('conversation.native_permission.confirm_scope_aria')}
+        >
           <p className="whitespace-pre-wrap break-words text-primary">
             {confirmation.confirmation}
           </p>
@@ -125,7 +132,7 @@ export function NativePermissionCard({
               onClick={() => setConfirming(null)}
               className="h-8 cursor-pointer rounded-control px-3 text-secondary hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-50"
             >
-              Back
+              {t('conversation.native_permission.back')}
             </button>
             <button
               type="button"
@@ -133,7 +140,7 @@ export function NativePermissionCard({
               onClick={() => respond(confirmation.id)}
               className="primary-action-button"
             >
-              Confirm native action
+              {t('conversation.native_permission.confirm_action')}
             </button>
           </div>
         </fieldset>

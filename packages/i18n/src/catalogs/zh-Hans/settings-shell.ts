@@ -21,6 +21,7 @@ export const zhHansSettingsShellCatalog: LocaleCatalog<SettingsShellCatalog> = {
   'appearance.language.follow_system': '跟随系统',
   'appearance.language.follow_system_resolved': '当前跟随系统：{language}',
   'appearance.language.description': '应用界面显示语言',
+  'appearance.language.save_failed': '无法保存语言设置，请重试。',
   'appearance.theme.heading': '主题',
   'appearance.theme.system': '跟随系统',
   'appearance.theme.light': '浅色',

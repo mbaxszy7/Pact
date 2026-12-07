@@ -3,6 +3,8 @@ import { useId, useState } from 'react'
 
 import type { WorkspaceChangeSet, WorkspaceFileChange } from '@pact/contracts'
 
+import { useI18n } from '../../i18n/LocaleProvider'
+
 export interface WorkspaceChangesList {
   changeSetId: string
   revision?: number | undefined
@@ -16,27 +18,27 @@ export interface WorkspaceChangesList {
 const FILE_KIND_BADGE = {
   added: {
     code: 'A',
-    label: 'Added',
+    labelKey: 'changes.kind.added',
     className: 'bg-diff-added text-diff-added-foreground',
   },
   modified: {
     code: 'M',
-    label: 'Modified',
+    labelKey: 'changes.kind.modified',
     className: 'bg-status-info-muted text-status-info-foreground',
   },
   deleted: {
     code: 'D',
-    label: 'Deleted',
+    labelKey: 'changes.kind.deleted',
     className: 'bg-diff-removed text-diff-removed-foreground',
   },
   renamed: {
     code: 'R',
-    label: 'Renamed',
+    labelKey: 'changes.kind.renamed',
     className: 'bg-status-warning-muted text-status-warning-foreground',
   },
 } as const satisfies Record<
   WorkspaceFileChange['kind'],
-  { code: string; label: string; className: string }
+  { code: string; labelKey: string; className: string }
 >
 
 function splitFilePath(path: string): { name: string; directory: string } {
@@ -78,6 +80,7 @@ export function WorkspaceChangesCard({
   onShowFiles: (changeSetId: string) => void
   onOpenFile: (changeSetId: string, path: string) => void
 }): React.JSX.Element {
+  const { t } = useI18n()
   const undoableCount = changeSet.undoableFileCount
   const canAttemptRoundUndoState =
     changeSet.state === 'ready' &&
@@ -95,38 +98,44 @@ export function WorkspaceChangesCard({
   const shortReason = reason?.startsWith(
     'The Agent did not provide complete original and final file versions.',
   )
-    ? 'Original or final file versions are missing.'
+    ? t('conversation.changes_card.versions_missing')
     : reason?.split(/(?<=[.!?])\s/u)[0]?.trim()
   const undoTooltipId = useId()
   const [undoTooltipDismissed, setUndoTooltipDismissed] = useState(false)
   const undoDisabled = unavailable || disabled || undoing
   const undoReason = undoing
-    ? 'Undo in progress.'
+    ? t('conversation.changes_card.undo_in_progress')
     : changeSet.state === 'undone'
-      ? 'Already undone.'
+      ? t('conversation.changes_card.already_undone')
       : changeSet.state === 'recording'
-        ? 'Waiting for file changes to finish.'
+        ? t('conversation.changes_card.waiting_finish')
         : shortReason ||
           (changeSet.state === 'recovery_required'
-            ? 'Recover files before Undo.'
+            ? t('conversation.changes_card.recover_first')
             : disabled && canAttemptRoundUndoState
-              ? 'Wait for the current operation to finish.'
-              : 'Undo is unavailable for these changes.')
+              ? t('conversation.changes_card.wait_current_op')
+              : t('conversation.changes_card.undo_unavailable_desc'))
   const undoLabel = undoing
-    ? 'Undoing'
+    ? t('conversation.changes_card.undoing')
     : partialUndoable
-      ? `Undo (${undoableCount}/${changeSet.fileCount})`
-      : 'Undo'
+      ? t('conversation.changes_card.undo_partial', {
+          undoable: undoableCount,
+          total: changeSet.fileCount,
+        })
+      : t('common.undo')
   const undoTitle = partialUndoable
-    ? `Undo ${undoableCount} of ${changeSet.fileCount} undoable files in this card`
-    : 'Undo all changes listed in this card'
+    ? t('conversation.changes_card.undo_partial_title', {
+        undoable: undoableCount,
+        total: changeSet.fileCount,
+      })
+    : t('conversation.changes_card.undo_all_title')
   const files = list?.files.slice(0, list.expanded ? list.files.length : 3) ?? []
   const remaining = Math.max(0, changeSet.fileCount - files.length)
 
   return (
     <section
       className="pact-silk-surface mt-2 w-full min-w-0 rounded-2xl border border-border bg-surface-muted/70 p-1.5 text-caption"
-      aria-label="Changes from this response"
+      aria-label={t('conversation.changes_card.aria')}
       data-pact-workspace-changes={changeSet.id}
     >
       <header className="flex flex-wrap items-center gap-x-2.5 gap-y-2 px-2.5 py-1.5">
@@ -135,10 +144,10 @@ export function WorkspaceChangesCard({
         </span>
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-0.5">
           <p className="font-medium text-primary">
-            Edited {changeSet.fileCount} {changeSet.fileCount === 1 ? 'file' : 'files'}
+            {t('conversation.changes_card.edited_files', { count: changeSet.fileCount })}
             {changeSet.state === 'undone' ? (
               <span className="ml-2 inline-flex items-center rounded-pill bg-surface-raised px-2 py-0.5 text-[11px] font-normal text-tertiary">
-                Undone
+                {t('changes.undone_badge')}
               </span>
             ) : null}
           </p>
@@ -155,7 +164,9 @@ export function WorkspaceChangesCard({
             className="group/undo relative inline-flex rounded-lg focus-visible:outline-2 focus-visible:outline-focus"
             tabIndex={undoDisabled ? 0 : undefined}
             role={undoDisabled ? 'group' : undefined}
-            aria-label={undoDisabled ? 'Undo unavailable' : undefined}
+            aria-label={
+              undoDisabled ? t('conversation.changes_card.undo_unavailable_aria') : undefined
+            }
             aria-describedby={undoDisabled && !undoTooltipDismissed ? undoTooltipId : undefined}
             onMouseEnter={() => setUndoTooltipDismissed(false)}
             onFocus={() => setUndoTooltipDismissed(false)}
@@ -197,11 +208,11 @@ export function WorkspaceChangesCard({
               className="pact-pressable inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-surface-raised px-2.5 font-medium text-primary hover:bg-row-hover focus-visible:outline-2 focus-visible:outline-focus disabled:pointer-events-none disabled:cursor-default disabled:opacity-50"
               type="button"
               disabled={disabled || undoing}
-              title="Restore workspace files back to the end of this reply"
+              title={t('conversation.changes_card.restore_title')}
               onClick={() => onRestore(changeSet.postCheckpointId!)}
             >
               <History aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-              <span>Restore</span>
+              <span>{t('conversation.changes_card.restore')}</span>
             </button>
           ) : null}
           <button
@@ -210,7 +221,7 @@ export function WorkspaceChangesCard({
             disabled={Boolean(list?.loading)}
             onClick={() => onView(changeSet.id)}
           >
-            View changes
+            {t('conversation.changes_card.view_changes')}
           </button>
         </div>
       </header>
@@ -253,7 +264,7 @@ export function WorkspaceChangesCard({
                 >
                   <span
                     className={`inline-grid size-5 shrink-0 place-items-center rounded-md font-mono text-[10px] font-semibold ${badge.className}`}
-                    aria-label={badge.label}
+                    aria-label={t(badge.labelKey)}
                   >
                     {badge.code}
                   </span>
@@ -282,7 +293,7 @@ export function WorkspaceChangesCard({
                   </span>
                   {isUndone ? (
                     <span className="shrink-0 rounded-pill bg-surface-raised px-2 py-0.5 text-[10px] font-medium text-tertiary">
-                      Undone
+                      {t('changes.undone_badge')}
                     </span>
                   ) : null}
                   {file.additions !== null && file.deletions !== null ? (
@@ -301,8 +312,8 @@ export function WorkspaceChangesCard({
                     }`}
                     type="button"
                     disabled={disabled || undoing || isUndoingThisFile}
-                    aria-label={`Undo ${file.path}`}
-                    title={`Undo ${file.path}`}
+                    aria-label={t('conversation.changes_card.undo_file_aria', { path: file.path })}
+                    title={t('conversation.changes_card.undo_file_aria', { path: file.path })}
                     onClick={() => {
                       void onUndoFile(changeSet.id, file.path)
                     }}
@@ -312,7 +323,11 @@ export function WorkspaceChangesCard({
                     ) : (
                       <RotateCcw aria-hidden="true" className="size-3" strokeWidth={1.75} />
                     )}
-                    <span>{isUndoingThisFile ? 'Undoing' : 'Undo'}</span>
+                    <span>
+                      {isUndoingThisFile
+                        ? t('conversation.changes_card.undoing')
+                        : t('common.undo')}
+                    </span>
                   </button>
                 ) : null}
               </li>
@@ -331,7 +346,7 @@ export function WorkspaceChangesCard({
             type="button"
             onClick={() => onShowFiles(changeSet.id)}
           >
-            Retry
+            {t('side_chats.retry')}
           </button>
         </div>
       ) : remaining > 0 || list?.loading ? (
@@ -343,12 +358,14 @@ export function WorkspaceChangesCard({
         >
           {list?.loading ? (
             <>
-              <span className="primary-action-spinner" aria-hidden="true" /> Loading files…
+              <span className="primary-action-spinner" aria-hidden="true" />{' '}
+              {t('conversation.changes_card.loading_files')}
             </>
           ) : (
             <>
-              Show {remaining} {files.length ? 'more ' : ''}
-              {remaining === 1 ? 'file' : 'files'}
+              {files.length
+                ? t('conversation.changes_card.show_more_files', { count: remaining })
+                : t('conversation.changes_card.show_files', { count: remaining })}
               <ChevronDown aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
             </>
           )}

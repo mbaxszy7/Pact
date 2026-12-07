@@ -16,6 +16,7 @@ import type {
   ConversationPatch,
   ConversationGetInput,
 } from '@pact/contracts'
+import type { I18nRuntime } from '@pact/i18n'
 
 import type {
   DocumentSelectionAdapter,
@@ -28,6 +29,7 @@ import {
   readableCollaborationText,
   type CollaborationDisplayContext,
 } from '../../../../shared/collaboration-display-text'
+import { useI18n } from '../../i18n/LocaleProvider'
 import { MessageMarkdown, type ProjectFileTarget } from './MessageMarkdown'
 
 type Page = Extract<ConversationPage, { scope: 'collaboration-markdown' }>
@@ -39,6 +41,7 @@ async function readDocumentPage(
   input: DocumentRequest,
   signal: AbortSignal,
   request: typeof window.pact.getConversation = (value) => window.pact.getConversation(value),
+  t?: I18nRuntime['t'],
 ): Promise<Page> {
   let terminal: NonNullable<ConversationPatch['documentProjection']> | undefined
   let preparationId: string | undefined
@@ -73,7 +76,7 @@ async function readDocumentPage(
         pending.document.id !== input.document.id ||
         pending.document.sha256 !== input.document.sha256
       )
-        throw new Error('The document source changed.')
+        throw new Error(t ? t('conversation.doc.source_changed') : 'The document source changed.')
       preparationId = pending.preparationId
       if (terminal?.preparationId !== preparationId) {
         terminal = undefined
@@ -82,16 +85,23 @@ async function readDocumentPage(
       }
       signal.throwIfAborted()
       if (terminal?.status === 'failed')
-        throw new Error(terminal.message ?? 'Plan could not be loaded.')
+        throw new Error(
+          terminal.message ??
+            (t ? t('conversation.doc.plan_load_failed') : 'Plan could not be loaded.'),
+        )
       // One receipt read also handles a lost notification. It cannot start another compilation.
       response = await request({ ...input, preparationId })
       signal.throwIfAborted()
     }
     if (!response.ok) throw new Error(response.error.message)
     if (response.value.scope !== 'collaboration-markdown')
-      throw new Error('The plan is still being prepared. Try again.')
+      throw new Error(
+        t ? t('conversation.doc.plan_preparing') : 'The plan is still being prepared. Try again.',
+      )
     if (input.basis && response.value.basis !== input.basis)
-      throw new Error('The requested document view is unavailable.')
+      throw new Error(
+        t ? t('conversation.doc.view_unavailable') : 'The requested document view is unavailable.',
+      )
     return response.value
   } finally {
     if (timer !== undefined) clearTimeout(timer)
@@ -101,18 +111,24 @@ async function readDocumentPage(
 }
 
 /** Plain-source cursors can overlap after an aroundOffset read. Keep each character once. */
-function clipPlainPage(page: Page, start: number, end: number): Page {
+function clipPlainPage(page: Page, start: number, end: number, t?: I18nRuntime['t']): Page {
   if (
     page.basis !== 'plain-visible-v1' ||
     start < page.visibleStart ||
     end > page.visibleEnd ||
     end <= start
   )
-    throw new Error('Document pages are not contiguous.')
+    throw new Error(
+      t ? t('conversation.doc.pages_not_contiguous') : 'Document pages are not contiguous.',
+    )
   const span = page.tree.children?.[0]
   const text = span?.children?.[0]?.value
   if (typeof text !== 'string' || text.length !== page.visibleEnd - page.visibleStart)
-    throw new Error('The document source range is unavailable.')
+    throw new Error(
+      t
+        ? t('conversation.doc.source_range_unavailable')
+        : 'The document source range is unavailable.',
+    )
   return {
     ...page,
     offset: start,
@@ -140,7 +156,12 @@ function clipPlainPage(page: Page, start: number, end: number): Page {
   }
 }
 
-function extendProjectionWindow(pages: Page[], page: Page, direction: 'previous' | 'next'): Page[] {
+function extendProjectionWindow(
+  pages: Page[],
+  page: Page,
+  direction: 'previous' | 'next',
+  t?: I18nRuntime['t'],
+): Page[] {
   const edge = direction === 'previous' ? pages[0] : pages.at(-1)
   if (!edge) return [page]
   if (
@@ -148,19 +169,21 @@ function extendProjectionWindow(pages: Page[], page: Page, direction: 'previous'
     page.document.sha256 !== edge.document.sha256 ||
     page.basis !== edge.basis
   )
-    throw new Error('The document source changed.')
+    throw new Error(t ? t('conversation.doc.source_changed') : 'The document source changed.')
   if (page.basis === 'plain-visible-v1') {
     page =
       direction === 'previous'
-        ? clipPlainPage(page, page.visibleStart, edge.visibleStart)
-        : clipPlainPage(page, edge.visibleEnd, page.visibleEnd)
+        ? clipPlainPage(page, page.visibleStart, edge.visibleStart, t)
+        : clipPlainPage(page, edge.visibleEnd, page.visibleEnd, t)
   }
   if (
     direction === 'previous'
       ? page.visibleEnd !== edge.visibleStart || page.nextOffset !== edge.offset
       : page.visibleStart !== edge.visibleEnd || edge.nextOffset !== page.offset
   )
-    throw new Error('Document pages are not contiguous.')
+    throw new Error(
+      t ? t('conversation.doc.pages_not_contiguous') : 'Document pages are not contiguous.',
+    )
   return direction === 'previous' ? [page, ...pages].slice(0, 3) : [...pages, page].slice(-3)
 }
 
@@ -227,6 +250,11 @@ function ContinuousDocumentView({
   onCreateComment,
   displayContext,
 }: DocumentViewProps & ContinuousOptions): React.JSX.Element {
+  const { t } = useI18n()
+  const tRef = useRef(t)
+  useLayoutEffect(() => {
+    tRef.current = t
+  }, [t])
   const sourceKey = `${sessionId}:${runId}:${source.id}:${source.sha256}:${basis ?? ''}`
   const hostRef = useRef<HTMLDivElement>(null)
   const [state, setState] = useState<WindowState>({ key: sourceKey, revision: 0, pages: [] })
@@ -337,6 +365,7 @@ function ContinuousDocumentView({
       },
       signal ?? new AbortController().signal,
       (request) => schedule(() => window.pact.getConversation(request), signal),
+      tRef.current,
     )
     checkCurrent(signal)
     if (
@@ -344,7 +373,7 @@ function ContinuousDocumentView({
       page.document.id !== source.id ||
       page.document.sha256 !== source.sha256
     )
-      throw new Error('The document source changed.')
+      throw new Error(tRef.current('conversation.doc.source_changed'))
     return page
   }
   const commit = async (pages: Page[], preserve: boolean, signal?: AbortSignal): Promise<void> => {
@@ -402,7 +431,7 @@ function ContinuousDocumentView({
           const offset = target === 'previous' ? edge?.previousOffset : edge?.nextOffset
           if (offset === null || offset === undefined) return
           const page = await readPage(offset, undefined, signal)
-          await commit(extendProjectionWindow(pages, page, target), true, signal)
+          await commit(extendProjectionWindow(pages, page, target, tRef.current), true, signal)
         },
         signal,
         movements.current,
@@ -413,7 +442,8 @@ function ContinuousDocumentView({
         failedMove.current = target
         setState((old) => ({
           ...old,
-          error: error instanceof Error ? error.message : 'Document unavailable.',
+          error:
+            error instanceof Error ? error.message : tRef.current('conversation.doc.unavailable'),
         }))
       }
       throw error
@@ -428,7 +458,7 @@ function ContinuousDocumentView({
         range.endOffset <= range.startOffset ||
         range.endOffset - range.startOffset > 20_000
       )
-        throw new Error('The selected source range is unavailable.')
+        throw new Error(tRef.current('conversation.doc.selected_range_unavailable'))
       for (let offset = range.startOffset; offset < range.endOffset;) {
         checkCurrent(signal)
         // oxlint-disable-next-line no-await-in-loop -- Verify consecutive quote fragments in the shared read slot.
@@ -443,7 +473,9 @@ function ContinuousDocumentView({
         })
         checkCurrent(signal)
         if (!reply.ok || reply.value.scope !== 'collaboration-quote')
-          throw new Error(reply.ok ? 'The selection could not be verified.' : reply.error.message)
+          throw new Error(
+            reply.ok ? tRef.current('conversation.selection.verify_failed') : reply.error.message,
+          )
         const value = reply.value
         if (
           value.document.id !== source.id ||
@@ -456,11 +488,11 @@ function ContinuousDocumentView({
           !value.text.length ||
           offset + value.text.length > range.endOffset
         )
-          throw new Error('The selection source changed.')
+          throw new Error(tRef.current('conversation.doc.selection_source_changed'))
         quote += value.text
         offset += value.text.length
         if (value.nextOffset !== (offset < range.endOffset ? offset : null))
-          throw new Error('The selection source is incomplete.')
+          throw new Error(tRef.current('conversation.doc.selection_source_incomplete'))
       }
     }, signal)
     return quote
@@ -483,7 +515,8 @@ function ContinuousDocumentView({
       if (controller.signal.aborted || current.key !== sourceKey) return
       setState((old) => ({
         ...old,
-        error: error instanceof Error ? error.message : 'Document unavailable.',
+        error:
+          error instanceof Error ? error.message : tRef.current('conversation.doc.unavailable'),
       }))
     })
     return () => {
@@ -511,7 +544,10 @@ function ContinuousDocumentView({
           old.key === sourceKey
             ? {
                 ...old,
-                error: error instanceof Error ? error.message : 'Couldn’t load this section.',
+                error:
+                  error instanceof Error
+                    ? error.message
+                    : tRef.current('conversation.doc.section_load_failed'),
               }
             : old,
         )
@@ -550,7 +586,10 @@ function ContinuousDocumentView({
           if (!controller.signal.aborted)
             setState((old) => ({
               ...old,
-              error: error instanceof Error ? error.message : 'Document unavailable.',
+              error:
+                error instanceof Error
+                  ? error.message
+                  : tRef.current('conversation.doc.unavailable'),
             }))
         })
         .finally(() => {
@@ -612,12 +651,13 @@ function ContinuousDocumentView({
           tree,
           { ...displayContext, runId, documentId: source.id, documentHash: source.sha256 },
           true,
+          t,
         ),
       }
     } catch (error) {
-      return { error: error instanceof Error ? error.message : 'Document unavailable.' }
+      return { error: error instanceof Error ? error.message : t('conversation.doc.unavailable') }
     }
-  }, [tree, displayContext, runId, source.id, source.sha256])
+  }, [tree, displayContext, runId, source.id, source.sha256, t])
   return (
     <div
       ref={hostRef}
@@ -625,12 +665,12 @@ function ContinuousDocumentView({
     >
       {pages[0]?.basis === 'plain-visible-v1' ? (
         <p className="mb-group whitespace-normal text-caption text-secondary">
-          Formatting unavailable; full text is shown.
+          {t('conversation.doc.formatting_unavailable')}
         </p>
       ) : null}
       {!pages.length && !state.error ? (
         <p aria-busy="true" className="text-caption text-secondary">
-          Loading…
+          {t('nav.loading')}
         </p>
       ) : null}
       {pages.length && readable.tree ? (
@@ -671,7 +711,7 @@ function ContinuousDocumentView({
               setRetry((value) => ({ key: sourceKey, sequence: (value?.sequence ?? 0) + 1 }))
             }
           >
-            Try again
+            {t('common.retry')}
           </button>
         </div>
       ) : null}
@@ -710,6 +750,11 @@ function PagedDocumentView({
   onReady?: (() => (() => void) | undefined) | undefined
   displayContext?: CollaborationDisplayContext | undefined
 }): React.JSX.Element {
+  const { t } = useI18n()
+  const tRef = useRef(t)
+  useLayoutEffect(() => {
+    tRef.current = t
+  }, [t])
   const [offset, setOffset] = useState(aroundOffset !== undefined ? -1 : 0)
   const [retry, setRetry] = useState(0)
   const [state, setState] = useState<{ key: string; pages: Page[]; error?: string }>()
@@ -734,6 +779,8 @@ function PagedDocumentView({
               ...(i === 0 && offset === -1 && aroundOffset !== undefined ? { aroundOffset } : {}),
             },
             controller.signal,
+            undefined,
+            tRef.current,
           )
           if (!current) return
           pages.push(page)
@@ -746,7 +793,8 @@ function PagedDocumentView({
           setState({
             key,
             pages: [],
-            error: error instanceof Error ? error.message : 'Couldn’t read document.',
+            error:
+              error instanceof Error ? error.message : tRef.current('conversation.doc.read_failed'),
           })
       }
     }
@@ -766,15 +814,22 @@ function PagedDocumentView({
   const readable = useMemo(() => {
     try {
       return {
-        tree: readableCollaborationTree(tree, {
-          ...displayContext,
-          runId,
-          documentId: source.id,
-          documentHash: source.sha256,
-        }),
+        tree: readableCollaborationTree(
+          tree,
+          {
+            ...displayContext,
+            runId,
+            documentId: source.id,
+            documentHash: source.sha256,
+          },
+          false,
+          t,
+        ),
       }
     } catch (error) {
-      return { error: error instanceof Error ? error.message : 'Document could not be displayed.' }
+      return {
+        error: error instanceof Error ? error.message : t('conversation.doc.display_failed'),
+      }
     }
     // Context values are immutable identities; a new wrapper object must not reinterpret the page.
     // oxlint-disable-next-line react-hooks/exhaustive-deps
@@ -786,11 +841,12 @@ function PagedDocumentView({
     displayContext?.taskId,
     displayContext?.todoId,
     displayContext?.questionId,
+    t,
   ])
   if (state?.key !== key)
     return (
       <p aria-busy="true" className="text-caption text-secondary">
-        Loading…
+        {t('nav.loading')}
       </p>
     )
   if (state.error || readable.error)
@@ -802,7 +858,7 @@ function PagedDocumentView({
           onClick={() => setRetry((value) => value + 1)}
           className="mt-2 underline"
         >
-          Try again
+          {t('common.retry')}
         </button>
       </div>
     )
@@ -814,7 +870,7 @@ function PagedDocumentView({
     >
       {state.pages[0]?.basis === 'plain-visible-v1' ? (
         <p className="mb-group whitespace-normal text-caption text-secondary">
-          Formatting unavailable; full text is shown.
+          {t('conversation.doc.formatting_unavailable')}
         </p>
       ) : null}
       <MessageMarkdown
@@ -835,7 +891,7 @@ function PagedDocumentView({
       />
       {(previous !== null && previous !== undefined) || (next !== null && next !== undefined) ? (
         <nav
-          aria-label="Document pages"
+          aria-label={t('conversation.doc.pages_aria')}
           className="mt-panel flex items-center justify-between gap-group text-caption text-secondary"
         >
           <button
@@ -852,7 +908,7 @@ function PagedDocumentView({
             }
           >
             <ChevronLeft aria-hidden="true" className="size-4" />
-            Previous
+            {t('common.previous')}
           </button>
           <button
             type="button"
@@ -860,7 +916,7 @@ function PagedDocumentView({
             className="inline-flex min-h-8 items-center gap-1 rounded-control px-2 hover:bg-surface-muted disabled:opacity-40"
             onClick={() => setOffset(next ?? offset)}
           >
-            Next
+            {t('common.next')}
             <ChevronRight aria-hidden="true" className="size-4" />
           </button>
         </nav>
@@ -904,6 +960,7 @@ export function readableCollaborationTree(
   tree: CollaborationMarkdownNode,
   context: CollaborationDisplayContext,
   splitAliases = false,
+  t?: I18nRuntime['t'],
 ): CollaborationMarkdownNode {
   const fragments: Array<{ start: number; end: number; text: string }> = []
   const collect = (node: CollaborationMarkdownNode): void => {
@@ -915,10 +972,18 @@ export function readableCollaborationTree(
         !Number.isSafeInteger(end) ||
         !node.children?.every((child) => child.type === 'text' && typeof child.value === 'string')
       )
-        throw new Error('The document text source is unavailable.')
+        throw new Error(
+          t
+            ? t('conversation.doc.text_source_unavailable')
+            : 'The document text source is unavailable.',
+        )
       const text = node.children.map((child) => child.value!).join('')
       if (start + text.length !== end || (fragments.length && fragments.at(-1)!.end !== start))
-        throw new Error('The document text source is not contiguous.')
+        throw new Error(
+          t
+            ? t('conversation.doc.text_source_not_contiguous')
+            : 'The document text source is not contiguous.',
+        )
       fragments.push({ start, end, text })
       return
     }

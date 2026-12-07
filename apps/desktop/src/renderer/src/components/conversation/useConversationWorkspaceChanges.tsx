@@ -6,6 +6,7 @@ import { WORKSPACE_CHANGE_FILES, WORKSPACE_OPERATION_TIMEOUT_MS } from '@pact/co
 
 import type { ConversationViewProjection } from './conversation-window'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import {
   cancelWorkspaceFileLoadWaiters,
   coalesceWorkspaceLoadIntent,
@@ -83,6 +84,7 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
     onOpenWorkspaceChanges,
     onNotice,
   } = options
+  const { t } = useI18n()
 
   const snapshotRef = useRef(snapshot)
   useLayoutEffect(() => {
@@ -308,8 +310,8 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
             if (!workspaceOwnerActiveRef.current || !intent) return
             const message =
               reason === 'queue_full'
-                ? 'Too many changed file lists are loading right now. Try again.'
-                : 'Loading changed files took too long. Try again.'
+                ? t('conversation.changes_card.load_queue_full')
+                : t('conversation.changes_card.load_timeout')
             const existingEntry = workspaceFilesMapRef.current.get(changeSetId)
             const latestRev =
               currentWorkspaceChangeSetRevision(changeSetId) ?? intent.targetRevision
@@ -362,9 +364,9 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
         upsertWorkspaceFiles(changeSetId, {
           ...initial,
           loading: false,
-          error: 'Loading changed files took too long. Try again.',
+          error: t('conversation.changes_card.load_timeout'),
         })
-        if (open) onNotice('Loading changed files took too long. Try again.')
+        if (open) onNotice(t('conversation.changes_card.load_timeout'))
       }, WORKSPACE_OPERATION_TIMEOUT_MS)
       activeSlot.timeout = localTimeout
       try {
@@ -406,18 +408,18 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
           result.value.changeSet.id !== changeSetId ||
           result.value.changeSet.sessionId !== sessionId
         )
-          throw new Error('These file changes do not belong to this session.')
+          throw new Error(t('conversation.changes_card.load_wrong_session'))
         if ((result.value.changeSet.revision ?? 0) !== revision)
-          throw new Error('Changed files were updated while loading. Try again.')
+          throw new Error(t('conversation.changes_card.load_stale'))
         const files = [...initial.files, ...result.value.files]
         if (files.length > WORKSPACE_CHANGE_FILES)
-          throw new Error('Too many changed files to display at once.')
+          throw new Error(t('conversation.changes_card.load_too_many'))
         if (new Set(files.map((file) => file.path)).size !== files.length)
-          throw new Error('Changed file list contained duplicate paths.')
+          throw new Error(t('conversation.changes_card.load_duplicates'))
         if (!result.value.nextPath && files.length !== result.value.changeSet.fileCount)
-          throw new Error('Changed file list is incomplete. Try again.')
+          throw new Error(t('conversation.changes_card.load_incomplete'))
         if (result.value.nextPath && result.value.nextPath === current?.nextPath)
-          throw new Error('Couldn’t load the next page of changed files.')
+          throw new Error(t('conversation.changes_card.load_next_failed'))
         upsertWorkspaceFiles(changeSetId, {
           ...initial,
           revision: result.value.changeSet.revision ?? 0,
@@ -434,7 +436,7 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
               contextGeneration,
               result.value.changeSet.revision,
             )
-          else onNotice('No changed files were recorded for this turn.')
+          else onNotice(t('conversation.changes_card.load_empty'))
         }
       } catch (failure) {
         if (
@@ -458,7 +460,8 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
           )
           return
         }
-        const message = failure instanceof Error ? failure.message : 'Couldn’t load changed files.'
+        const message =
+          failure instanceof Error ? failure.message : t('conversation.changes_card.load_failed')
         upsertWorkspaceFiles(changeSetId, { ...initial, loading: false, error: message })
         if (open) onNotice(message)
       } finally {
@@ -491,6 +494,7 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
       onNotice,
       onOpenWorkspaceChanges,
       sessionId,
+      t,
       upsertWorkspaceFiles,
     ],
   )

@@ -1,5 +1,7 @@
 import { History, LoaderCircle, TriangleAlert, X } from 'lucide-react'
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+
+import type { I18nRuntime, LocaleFormatters } from '@pact/i18n'
 
 import {
   agentDisplayName,
@@ -16,6 +18,7 @@ import {
 
 import type { NativeInputDraft } from './useConversation'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import { NativeInputCard } from './NativeInputCard'
 import { NativePermissionCard } from './NativePermissionCard'
 import { NativeForkStates, type SessionForkOpening } from './SessionFork'
@@ -26,25 +29,25 @@ const secondaryButtonClass =
 const ACTION_BADGE = {
   modify: {
     code: 'M',
-    label: 'Modify',
+    labelKey: 'conversation.checkpoint.action.modify' as const,
     className: 'bg-status-info-muted text-status-info-foreground',
   },
   restore: {
     code: 'R',
-    label: 'Restore',
+    labelKey: 'conversation.checkpoint.action.restore' as const,
     className: 'bg-diff-added text-diff-added-foreground',
   },
   delete: {
     code: 'D',
-    label: 'Delete',
+    labelKey: 'conversation.checkpoint.action.delete' as const,
     className: 'bg-diff-removed text-diff-removed-foreground',
   },
 } as const
 
-function formatShortTime(iso: string): string {
+function formatShortTime(iso: string, formatters: LocaleFormatters): string {
   const date = new Date(iso)
   if (Number.isNaN(date.getTime())) return ''
-  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  return formatters.formatTime(date, { hour: '2-digit', minute: '2-digit' })
 }
 
 function isForkWorking(operation: SessionForkOperation | undefined): boolean {
@@ -54,11 +57,14 @@ function isForkWorking(operation: SessionForkOperation | undefined): boolean {
   )
 }
 
-function impactSummaryText(preview: SessionCheckpointRestorePreview): string {
+function impactSummaryText(preview: SessionCheckpointRestorePreview, t: I18nRuntime['t']): string {
   const parts: string[] = []
-  if (preview.modifiedCount > 0) parts.push(`${preview.modifiedCount} modified`)
-  if (preview.restoredCount > 0) parts.push(`${preview.restoredCount} restored`)
-  if (preview.deletedCount > 0) parts.push(`${preview.deletedCount} deleted`)
+  if (preview.modifiedCount > 0)
+    parts.push(t('conversation.checkpoint.impact.modified', { count: preview.modifiedCount }))
+  if (preview.restoredCount > 0)
+    parts.push(t('conversation.checkpoint.impact.restored', { count: preview.restoredCount }))
+  if (preview.deletedCount > 0)
+    parts.push(t('conversation.checkpoint.impact.deleted', { count: preview.deletedCount }))
   return parts.join(' · ')
 }
 
@@ -87,6 +93,11 @@ export function CheckpointRestoreModal({
     | ((change: SessionCatalogChange, enter: boolean, opening?: SessionForkOpening) => void)
     | undefined
 }): React.JSX.Element {
+  const { t, formatters } = useI18n()
+  const tRef = useRef(t)
+  useLayoutEffect(() => {
+    tRef.current = t
+  }, [t])
   const { sessionId, checkpointId, fromForkedDivider = false } = request
   const forkCheckboxId = useId()
   const dialogRef = useRef<HTMLDialogElement>(null)
@@ -134,7 +145,7 @@ export function CheckpointRestoreModal({
     let active = true
     const loadPreview = async (): Promise<void> => {
       if (typeof window.pact?.previewSessionCheckpointRestore !== 'function') {
-        setLoadError('Checkpoint restore is unavailable.')
+        setLoadError(tRef.current('conversation.checkpoint.unavailable'))
         setLoading(false)
         return
       }
@@ -152,7 +163,7 @@ export function CheckpointRestoreModal({
         setLoading(false)
       } catch {
         if (!aliveRef.current || !active) return
-        setLoadError('Couldn’t inspect this checkpoint right now. Try again.')
+        setLoadError(tRef.current('conversation.checkpoint.inspect_failed'))
         setLoading(false)
       }
     }
@@ -240,7 +251,7 @@ export function CheckpointRestoreModal({
 
       if (wantsFork && eligibility?.targetMessageId && eligibility.sourceRevision) {
         if (typeof window.pact?.restoreAndForkSessionCheckpoint !== 'function') {
-          setSubmitError('Restore and fork is unavailable.')
+          setSubmitError(t('conversation.checkpoint.restore_fork_unavailable'))
           return
         }
         forkOpeningRef.current = onForkStarted?.()
@@ -279,7 +290,7 @@ export function CheckpointRestoreModal({
       }
 
       if (typeof window.pact?.restoreSessionCheckpoint !== 'function') {
-        setSubmitError('Checkpoint restore is unavailable.')
+        setSubmitError(t('conversation.checkpoint.unavailable'))
         return
       }
       const result = await window.pact.restoreSessionCheckpoint({
@@ -296,7 +307,7 @@ export function CheckpointRestoreModal({
       onClose()
     } catch {
       if (aliveRef.current) {
-        setSubmitError('Couldn’t complete the restore request. Try again.')
+        setSubmitError(t('conversation.checkpoint.restore_failed'))
       }
     } finally {
       if (aliveRef.current) setSubmitting(false)
@@ -315,7 +326,9 @@ export function CheckpointRestoreModal({
       })
       if (!aliveRef.current) return
       if (!prepared.ok || prepared.value.kind !== 'prepared') {
-        setSubmitError(prepared.ok ? 'Could not prepare fork.' : prepared.error.message)
+        setSubmitError(
+          prepared.ok ? t('conversation.checkpoint.prepare_fork_failed') : prepared.error.message,
+        )
         return
       }
       const retryOperationId = retryOperationIdRef.current ?? crypto.randomUUID()
@@ -343,7 +356,9 @@ export function CheckpointRestoreModal({
         ) {
           retryOperationIdRef.current = crypto.randomUUID()
         }
-        setSubmitError(created.ok ? 'Could not create fork.' : created.error.message)
+        setSubmitError(
+          created.ok ? t('conversation.checkpoint.create_fork_failed') : created.error.message,
+        )
         return
       }
       retryOperationIdRef.current = undefined
@@ -354,7 +369,7 @@ export function CheckpointRestoreModal({
       await readLatestForkOperation(created.value.operation.sessionId)
     } catch {
       if (aliveRef.current) {
-        setSubmitError('Couldn’t create the forked session. Try again or stay in this session.')
+        setSubmitError(t('conversation.checkpoint.create_fork_retry'))
       }
     } finally {
       if (aliveRef.current) setRetryingFork(false)
@@ -411,10 +426,10 @@ export function CheckpointRestoreModal({
   const checkpointKind = preview?.checkpoint.kind
   const modalTitle =
     checkpointKind === 'task_baseline'
-      ? 'Revert all session changes?'
+      ? t('conversation.checkpoint.title.revert_all')
       : checkpointKind === 'protective_restore'
-        ? 'Undo last restore?'
-        : 'Restore files to this point?'
+        ? t('conversation.checkpoint.title.undo_restore')
+        : t('conversation.checkpoint.title.restore')
 
   const showForkSection =
     Boolean(onForkCreated) &&
@@ -432,15 +447,30 @@ export function CheckpointRestoreModal({
 
   const confirmLabel = submitting
     ? alsoFork
-      ? 'Restoring & forking…'
-      : 'Restoring…'
+      ? t('conversation.checkpoint.cta.restoring_forking')
+      : t('conversation.composer.restoring')
     : alsoFork && forkEligible
-      ? 'Restore & fork'
+      ? t('conversation.checkpoint.cta.restore_fork')
       : checkpointKind === 'task_baseline'
-        ? 'Revert all changes'
+        ? t('conversation.checkpoint.cta.revert_all')
         : checkpointKind === 'protective_restore'
-          ? 'Undo restore'
-          : 'Restore files'
+          ? t('conversation.system.undo_restore')
+          : t('conversation.checkpoint.cta.restore_files')
+
+  const inheritedAgentsText =
+    alsoFork && forkEligible && fullAccessAgents.length > 0
+      ? formatters.formatList(
+          fullAccessAgents.map((agentId) => agentDisplayName(agentId)),
+          { style: 'long', type: 'conjunction' },
+        )
+      : ''
+  const inheritFullAccessParts = inheritedAgentsText
+    ? t('conversation.checkpoint.inherits_full_access', { agents: '\uE000' }).split('\uE000')
+    : []
+  const targetAnchorTime = preview?.targetAnchor
+    ? formatShortTime(preview.targetAnchor.createdAt, formatters)
+    : ''
+  const checkpointTime = preview ? formatShortTime(preview.checkpoint.createdAt, formatters) : ''
 
   return (
     <dialog
@@ -466,7 +496,7 @@ export function CheckpointRestoreModal({
         </div>
         <button
           type="button"
-          aria-label="Close"
+          aria-label={t('common.close')}
           disabled={blockedClose}
           onClick={onClose}
           className="pact-pressable grid size-7 shrink-0 cursor-pointer place-items-center rounded-lg text-secondary hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-40"
@@ -479,7 +509,7 @@ export function CheckpointRestoreModal({
         {loading ? (
           <output className="flex items-center gap-2 py-2 text-secondary">
             <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
-            Checking files to update…
+            {t('conversation.checkpoint.checking_files')}
           </output>
         ) : loadError ? (
           <p
@@ -491,7 +521,7 @@ export function CheckpointRestoreModal({
         ) : forkOperation ? (
           <div className="space-y-3">
             <p className="leading-relaxed text-secondary">
-              Files restored and safety snapshot saved. Finishing native fork…
+              {t('conversation.checkpoint.finishing_fork')}
             </p>
             <NativeForkStates operation={forkOperation} />
             {interactions.map(({ agentId, request: interactionRequest }) =>
@@ -528,11 +558,10 @@ export function CheckpointRestoreModal({
             >
               <p className="flex items-center gap-1.5 font-medium">
                 <TriangleAlert className="size-4 shrink-0" aria-hidden="true" />
-                Files were restored, but forking failed
+                {t('conversation.checkpoint.partial_title')}
               </p>
               <p className="leading-relaxed opacity-90">
-                A safety snapshot was saved, and both agents will be notified automatically if you
-                stay in this session.
+                {t('conversation.checkpoint.partial_desc')}
               </p>
               <p className="rounded-md bg-black/10 px-2 py-1 font-mono text-[11px] break-words">
                 {partialFailure.message}
@@ -551,9 +580,7 @@ export function CheckpointRestoreModal({
               <div className="space-y-1 rounded-xl border border-border bg-surface-muted/70 px-3 py-2.5">
                 <div className="font-medium text-primary">
                   {agentDisplayName(preview.targetAnchor.agentId)}
-                  {formatShortTime(preview.targetAnchor.createdAt)
-                    ? ` · ${formatShortTime(preview.targetAnchor.createdAt)}`
-                    : ''}
+                  {targetAnchorTime ? ` · ${targetAnchorTime}` : ''}
                 </div>
                 {preview.targetAnchor.preview ? (
                   <blockquote className="line-clamp-2 leading-relaxed text-secondary">
@@ -564,27 +591,24 @@ export function CheckpointRestoreModal({
             ) : checkpointKind === 'task_baseline' ? (
               <div className="space-y-1 rounded-xl border border-border bg-surface-muted/70 px-3 py-2.5">
                 <div className="font-medium text-primary">
-                  Before this session started
-                  {formatShortTime(preview.checkpoint.createdAt)
-                    ? ` · ${formatShortTime(preview.checkpoint.createdAt)}`
-                    : ''}
+                  {t('conversation.checkpoint.before_session')}
+                  {checkpointTime ? ` · ${checkpointTime}` : ''}
                 </div>
                 <p className="leading-relaxed text-secondary">
-                  Reverts every file changed in this session back to its original state.
+                  {t('conversation.checkpoint.before_session_desc')}
                 </p>
               </div>
             ) : checkpointKind === 'protective_restore' ? (
               <div className="space-y-1 rounded-xl border border-border bg-surface-muted/70 px-3 py-2.5">
                 <div className="font-medium text-primary">
-                  Safety snapshot
-                  {formatShortTime(preview.checkpoint.createdAt)
-                    ? ` · saved at ${formatShortTime(preview.checkpoint.createdAt)}`
-                    : ''}
+                  {checkpointTime
+                    ? t('conversation.checkpoint.safety_snapshot_time', { time: checkpointTime })
+                    : t('conversation.checkpoint.safety_snapshot')}
                 </div>
                 <p className="leading-relaxed text-secondary">
                   {fromForkedDivider
-                    ? 'Only workspace files in this session will be restored to the state before the last restore. Any forked session remains unchanged.'
-                    : 'Returns your workspace files to the exact state right before the last restore.'}
+                    ? t('conversation.checkpoint.safety_desc_forked')
+                    : t('conversation.checkpoint.safety_desc')}
                 </p>
               </div>
             ) : null}
@@ -607,19 +631,22 @@ export function CheckpointRestoreModal({
             <div>
               {preview.alreadyMatches ? (
                 <p className="rounded-xl border border-border bg-surface-muted/50 px-3 py-2.5 text-secondary">
-                  Workspace files already match this checkpoint.
+                  {t('conversation.checkpoint.already_matches')}
                 </p>
               ) : (
                 <>
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-medium text-primary">Files to update on disk</span>
+                    <span className="font-medium text-primary">
+                      {t('conversation.checkpoint.files_to_update')}
+                    </span>
                     <span className="tabular-nums text-secondary">
-                      {impactSummaryText(preview)}
+                      {impactSummaryText(preview, t)}
                     </span>
                   </div>
                   <ul className="mt-2 max-h-36 divide-y divide-border overflow-y-auto rounded-xl border border-border bg-surface">
                     {preview.files.map((file) => {
                       const badge = ACTION_BADGE[file.action]
+                      const badgeLabel = t(badge.labelKey)
                       return (
                         <li
                           key={`${file.action}:${file.path}`}
@@ -627,7 +654,7 @@ export function CheckpointRestoreModal({
                         >
                           <span
                             className={`inline-grid size-4 shrink-0 place-items-center rounded font-mono text-[10px] font-semibold ${badge.className}`}
-                            aria-label={badge.label}
+                            aria-label={badgeLabel}
                           >
                             {badge.code}
                           </span>
@@ -637,21 +664,23 @@ export function CheckpointRestoreModal({
                           >
                             {file.path}
                           </span>
-                          <span className="shrink-0 text-[11px] text-tertiary">{badge.label}</span>
+                          <span className="shrink-0 text-[11px] text-tertiary">{badgeLabel}</span>
                         </li>
                       )
                     })}
                   </ul>
                   {preview.truncated ? (
                     <p className="mt-1.5 text-[11px] text-tertiary">
-                      Showing the first {preview.files.length} of {preview.fileCount} files.
+                      {t('conversation.checkpoint.showing_first', {
+                        shown: preview.files.length,
+                        total: preview.fileCount,
+                      })}
                     </p>
                   ) : null}
                 </>
               )}
               <p className="mt-2 leading-relaxed text-secondary">
-                A safety snapshot is saved automatically. Agents are notified of restored files on
-                your next message.
+                {t('conversation.checkpoint.safety_auto_note')}
               </p>
             </div>
 
@@ -680,25 +709,23 @@ export function CheckpointRestoreModal({
                         forkEligible ? 'cursor-pointer' : 'cursor-default'
                       }`}
                     >
-                      Also fork to a new session
+                      {t('conversation.checkpoint.also_fork')}
                     </label>
                     <p className="mt-0.5 leading-relaxed text-secondary">
                       {forkEligible
-                        ? 'Start a new session from this reply so agent memory matches the restored files. Original session stays unchanged.'
+                        ? t('conversation.checkpoint.also_fork_desc')
                         : (preview.forkEligibility?.reason ??
-                          'Forking is unavailable at this checkpoint.')}
+                          t('conversation.checkpoint.fork_unavailable'))}
                     </p>
                   </div>
                 </div>
-                {alsoFork && forkEligible && fullAccessAgents.length > 0 ? (
+                {inheritedAgentsText ? (
                   <div className="mt-2.5 flex items-center gap-2 rounded-lg bg-status-warning-muted px-3 py-2 text-status-warning-foreground">
                     <TriangleAlert className="size-3.5 shrink-0" aria-hidden="true" />
                     <span>
-                      New session inherits Full access for{' '}
-                      <strong>
-                        {fullAccessAgents.map((agentId) => agentDisplayName(agentId)).join(' and ')}
-                      </strong>
-                      .
+                      {inheritFullAccessParts[0]}
+                      <strong>{inheritedAgentsText}</strong>
+                      {inheritFullAccessParts[1] ?? ''}
                     </span>
                   </div>
                 ) : null}
@@ -729,7 +756,7 @@ export function CheckpointRestoreModal({
                 })
               }
             >
-              Undo restore
+              {t('conversation.system.undo_restore')}
             </button>
           ) : null}
           <button
@@ -738,7 +765,7 @@ export function CheckpointRestoreModal({
             className={secondaryButtonClass}
             onClick={onClose}
           >
-            Stay here
+            {t('conversation.checkpoint.stay_here')}
           </button>
           {onForkCreated ? (
             <button
@@ -748,7 +775,9 @@ export function CheckpointRestoreModal({
               onClick={() => void handleRetryFork()}
             >
               {retryingFork ? <span className="primary-action-spinner" aria-hidden="true" /> : null}
-              {retryingFork ? 'Retrying…' : 'Retry fork'}
+              {retryingFork
+                ? t('conversation.checkpoint.retrying')
+                : t('conversation.checkpoint.retry_fork')}
             </button>
           ) : null}
         </div>
@@ -760,7 +789,7 @@ export function CheckpointRestoreModal({
             disabled={blockedClose}
             onClick={onClose}
           >
-            {forkOperation ? 'Close' : 'Cancel'}
+            {forkOperation ? t('common.close') : t('common.cancel')}
           </button>
           {!forkOperation ? (
             <button

@@ -1,5 +1,5 @@
 import { AlertCircle, FileText } from 'lucide-react'
-import { memo, useCallback, useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import type {
   AgentRun,
@@ -21,6 +21,7 @@ import {
 import type { ProjectFileTarget } from './MessageMarkdown'
 import type { MessageTextSelection } from './MessageSelectionSurface'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import { CollaborationDocumentView } from './CollaborationDocumentView'
 import {
   formatReviewRepairScopeLabel,
@@ -39,12 +40,6 @@ export type ReportTextSelection = MessageTextSelection & {
   content: string
   textBasis?: 'markdown-visible-v2' | 'plain-visible-v1' | undefined
   contentHash?: string | undefined
-}
-const verdictLabel = {
-  accepted: 'Accepted',
-  changes_requested: 'Changes requested',
-  needs_user: 'Waiting for your input',
-  incomplete: 'Review incomplete',
 }
 
 /**
@@ -97,6 +92,17 @@ export const CollaborationReview = memo(function CollaborationReview({
   findingsRefreshKey?: string | undefined
   collaborationRevision?: number | undefined
 }) {
+  const { t } = useI18n()
+  const tRef = useRef(t)
+  useLayoutEffect(() => {
+    tRef.current = t
+  }, [t])
+  const verdictLabel = {
+    accepted: t('conversation.collab.verdict.accepted'),
+    changes_requested: t('conversation.collab.verdict.changes_requested'),
+    needs_user: t('conversation.collab.verdict.needs_user'),
+    incomplete: t('conversation.collab.verdict.incomplete'),
+  }
   const [view, setView] = useState<Extract<ConversationPage, { scope: 'collaboration' }>['view']>()
   const [loadedAt, setLoadedAt] = useState('')
   const [refresh, setRefresh] = useState(0)
@@ -143,7 +149,7 @@ export const CollaborationReview = memo(function CollaborationReview({
         return undefined
       })
       .catch(() => {
-        if (current) setReadError('The collaboration result could not be loaded. Try again.')
+        if (current) setReadError(tRef.current('conversation.collab.result_load_failed'))
       })
       .finally(() => {
         if (current) setRefreshing(false)
@@ -160,7 +166,7 @@ export const CollaborationReview = memo(function CollaborationReview({
       <p role="alert" className="mt-2 text-caption text-status-danger-foreground">
         {readError}{' '}
         <button type="button" className="underline" onClick={() => refreshStatus()}>
-          Retry read
+          {t('conversation.collab.retry_read')}
         </button>
       </p>
     ) : null
@@ -197,16 +203,23 @@ export const CollaborationReview = memo(function CollaborationReview({
     !inputGate
 
   let label: string | undefined
-  if (!historical && planSync) label = 'Plan recovery required'
-  else if (runFailedOrStopped) label = runStopped ? 'Stopped' : 'Failed'
+  if (!historical && planSync) label = t('conversation.composer.plan_recovery_required')
+  else if (runFailedOrStopped)
+    label = runStopped ? t('conversation.run.status.stopped') : t('conversation.run.status.failed')
   else if (stage === 'plan_review') {
-    if (!questionCardActive) label = `Plan review${planVersion ? ` · v${planVersion}` : ''}`
+    if (!questionCardActive)
+      label = planVersion
+        ? t('conversation.collab.stage.plan_review_version', { version: planVersion })
+        : t('conversation.collab.stage.plan_review')
   } else if (stage === 'code_review') {
-    if (!questionCardActive) label = 'Code review'
+    if (!questionCardActive) label = t('conversation.collab.stage.code_review')
   } else if (runPublishedPlan) {
-    if (!questionCardActive) label = planVersion ? `Plan v${planVersion}` : 'Plan'
+    if (!questionCardActive)
+      label = planVersion
+        ? t('conversation.comment_source.plan_version', { version: planVersion })
+        : t('conversation.plan_button')
   } else if (showRestartPaused) {
-    label = 'Paused'
+    label = t('conversation.collab.stage.paused')
   }
   const showStageLabel = Boolean(label)
 
@@ -237,9 +250,18 @@ export const CollaborationReview = memo(function CollaborationReview({
     reportDocument && (revealKey || !renderedMessageId) && stage !== 'plan',
   )
 
+  const stagedParts = stagedSelection
+    ? t(
+        feedbackDraft
+          ? 'conversation.collab.staged_with_draft'
+          : 'conversation.collab.staged_empty',
+        { scope: '\uE000' },
+      ).split('\uE000')
+    : []
+
   return (
     <section
-      aria-label="Pact collaboration result"
+      aria-label={t('conversation.collab.result_aria')}
       data-pact-collaboration-run-id={run.id}
       className="pact-review-card mt-2.5 mb-2 w-full min-w-0 self-start text-caption empty:hidden"
     >
@@ -260,7 +282,7 @@ export const CollaborationReview = memo(function CollaborationReview({
               }`}
             >
               {stage === 'plan_review' && review.verdict === 'accepted'
-                ? 'Approved'
+                ? t('conversation.plan_status.approved')
                 : verdictLabel[review.verdict]}
             </span>
           ) : null}
@@ -270,15 +292,17 @@ export const CollaborationReview = memo(function CollaborationReview({
               onClick={() => onOpenPlan({ ...view.planSource!, version: planVersion })}
               className="pact-pressable min-h-7 cursor-pointer rounded-lg border border-border bg-surface-raised px-2.5 font-medium text-primary hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus"
             >
-              Open plan
+              {t('conversation.collab.open_plan')}
             </button>
           ) : null}
-          {isEndedFinalRun ? <span className="text-tertiary">· Ended</span> : null}
+          {isEndedFinalRun ? (
+            <span className="text-tertiary">{t('conversation.collab.ended_dot')}</span>
+          ) : null}
         </div>
       ) : null}
       {isEndedFinalRun && !showStageLabel ? (
         <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-secondary">
-          <span>Ended</span>
+          <span>{t('conversation.collab.ended')}</span>
         </div>
       ) : null}
       {showReportSource && reportDocument ? (
@@ -325,12 +349,11 @@ export const CollaborationReview = memo(function CollaborationReview({
         <p className="mt-2 flex items-center gap-1.5 text-caption text-secondary">
           <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-focus" />
           <span>
+            {stagedParts[0]}
             <strong className="font-medium text-primary">
-              {formatReviewRepairScopeLabel(stagedSelection)}
-            </strong>{' '}
-            {feedbackDraft
-              ? 'will send together with your draft in Composer below.'
-              : 'staged in Composer below — add an optional comment/note or press Send.'}
+              {formatReviewRepairScopeLabel(stagedSelection, t)}
+            </strong>
+            {stagedParts[1] ?? ''}
           </span>
         </p>
       ) : null}
@@ -347,7 +370,7 @@ export const CollaborationReview = memo(function CollaborationReview({
             className="min-h-8 rounded-control px-2 text-caption font-medium text-primary underline underline-offset-2 hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
             onClick={() => refreshStatus()}
           >
-            {refreshing ? 'Checking…' : 'Try again'}
+            {refreshing ? t('common.checking') : t('common.retry')}
           </button>
         </div>
       ) : null}

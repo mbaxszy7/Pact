@@ -2,10 +2,12 @@ import type { SupportedUiLocale } from '@pact/contracts'
 
 import type { LocaleCatalog } from './translator.js'
 
+import { enConversationCatalog } from './catalogs/en/conversation.js'
 import { enFoundationCatalog } from './catalogs/en/foundation.js'
 import { enNativeCatalog } from './catalogs/en/native.js'
 import { enSettingsShellCatalog } from './catalogs/en/settings-shell.js'
 import { enWorkspaceCatalog } from './catalogs/en/workspace.js'
+import { zhHansConversationCatalog } from './catalogs/zh-Hans/conversation.js'
 import { zhHansFoundationCatalog } from './catalogs/zh-Hans/foundation.js'
 import { zhHansNativeCatalog } from './catalogs/zh-Hans/native.js'
 import { zhHansSettingsShellCatalog } from './catalogs/zh-Hans/settings-shell.js'
@@ -56,6 +58,7 @@ export const enCatalog = {
   ...enFoundationCatalog,
   ...enSettingsShellCatalog,
   ...enWorkspaceCatalog,
+  ...enConversationCatalog,
   ...enNativeCatalog,
 } as const
 
@@ -66,6 +69,7 @@ export const zhHansCatalog: LocaleCatalog<PactCatalog> = {
   ...zhHansFoundationCatalog,
   ...zhHansSettingsShellCatalog,
   ...zhHansWorkspaceCatalog,
+  ...zhHansConversationCatalog,
   ...zhHansNativeCatalog,
 }
 

@@ -24,14 +24,21 @@ import type {
   WorkspaceChangeSet,
 } from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
+import type { I18nRuntime } from '@pact/i18n'
 
-import { BUILTIN_ADVISOR_SLUG, isConversationBackgroundReport, LEAD_ROLE_ID } from '@pact/contracts'
+import {
+  BUILTIN_ADVISOR_DEFAULT_NAME,
+  BUILTIN_ADVISOR_SLUG,
+  isConversationBackgroundReport,
+  LEAD_ROLE_ID,
+} from '@pact/contracts'
 
 import type { ConversationViewProjection } from './conversation-window'
 import type { MessageTextSelection } from './MessageSelectionSurface'
 import type { ReviewRepairSelection } from './ReviewFindingsCard'
 import type { ConversationHistoryControls } from './useConversation'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import { AgentActivityList } from './AgentActivityList'
 import {
   CollaborationReview,
@@ -40,10 +47,11 @@ import {
 } from './CollaborationReview'
 import {
   agentName,
+  formatMessageDateTime,
+  formatMessageTime,
   hasRecordingWarning,
   hasVisibleChanges,
-  messageDateTimeFormatter,
-  messageTimeFormatter,
+  localizeBuiltinAdvisorName,
   resolveSessionRoleLabel,
   speakerCrestClasses,
   speakerForegroundClass,
@@ -139,46 +147,71 @@ export function SpeakerCrest({
   )
 }
 
-function resolveDirectRoleCrestLabel(input: {
-  roleId?: string | undefined
-  roleDisplayName?: string | undefined
-  roleSlug?: string | undefined
-}): string {
-  if ((input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID) return 'Lead'
-  if (input.roleDisplayName) return input.roleDisplayName
+function resolveDirectRoleCrestLabel(
+  input: {
+    roleId?: string | undefined
+    roleDisplayName?: string | undefined
+    roleSlug?: string | undefined
+  },
+  t: I18nRuntime['t'],
+): string {
+  if ((input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID) return t('conversation.role.lead')
+  const localized = localizeBuiltinAdvisorName(
+    input.roleDisplayName,
+    { roleId: input.roleId, roleSlug: input.roleSlug },
+    t,
+  )
+  if (localized) return localized
   if (input.roleSlug) return `@${input.roleSlug}`
-  return 'Specialist'
+  return t('conversation.role.specialist')
 }
 
-function formatDelegatedRoleCrestLabel(input: {
-  roleSlug?: string | undefined
-  roleDisplayName?: string | undefined
-  agentId?: RuntimeAgentId | undefined
-}): string {
+function formatDelegatedRoleCrestLabel(
+  input: {
+    roleId?: string | undefined
+    roleSlug?: string | undefined
+    roleDisplayName?: string | undefined
+    agentId?: RuntimeAgentId | undefined
+  },
+  t: I18nRuntime['t'],
+): string {
   if (input.roleSlug === BUILTIN_ADVISOR_SLUG) {
-    return input.roleDisplayName || 'Chief Advisor'
+    return (
+      localizeBuiltinAdvisorName(
+        input.roleDisplayName,
+        { roleId: input.roleId, roleSlug: input.roleSlug },
+        t,
+      ) ?? t('session_settings.builtin_advisor_name')
+    )
   }
   if (input.roleSlug) return `@${input.roleSlug}`
   if (input.roleDisplayName) return input.roleDisplayName
-  return 'Specialist'
+  return t('conversation.role.specialist')
 }
 
-function formatElapsedDuration(createdAt: string, updatedAt: string): string | undefined {
+function formatElapsedDuration(
+  createdAt: string,
+  updatedAt: string,
+  t: I18nRuntime['t'],
+): string | undefined {
   const start = Date.parse(createdAt)
   const end = Date.parse(updatedAt)
   if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return undefined
   const seconds = Math.max(1, Math.round((end - start) / 1000))
-  if (seconds < 60) return `${seconds}s`
+  if (seconds < 60) return t('conversation.duration.seconds', { seconds })
   const minutes = Math.floor(seconds / 60)
   const remaining = seconds % 60
-  return remaining > 0 ? `${minutes}m ${remaining}s` : `${minutes}m`
+  return remaining > 0
+    ? t('conversation.duration.minutes_seconds', { minutes, seconds: remaining })
+    : t('conversation.duration.minutes', { minutes })
 }
 
 function extractExpertRowSummary(
   delegationGoal: string | undefined,
   content: string,
   active: boolean,
-  status?: AgentRun['status'],
+  status: AgentRun['status'] | undefined,
+  t: I18nRuntime['t'],
 ): string {
   if (delegationGoal?.trim()) return delegationGoal.trim()
   const firstLine = content
@@ -193,27 +226,30 @@ function extractExpertRowSummary(
     )
     .find((line) => line.length > 0)
   if (firstLine) return firstLine.slice(0, 140)
-  if (active) return 'Working…'
-  if (status === 'failed') return 'Delegation failed'
-  if (status === 'interrupted') return 'Delegation stopped'
-  return 'Completed'
+  if (active) return t('conversation.expert.working')
+  if (status === 'failed') return t('conversation.expert.failed')
+  if (status === 'interrupted') return t('conversation.expert.stopped')
+  return t('conversation.expert.completed')
 }
 
-function formatExpertRowMeta(input: {
-  run?: AgentRun | undefined
-  capability?: 'read_only' | 'write' | undefined
-  active: boolean
-}): string {
-  if (input.active) return 'Working…'
+function formatExpertRowMeta(
+  input: {
+    run?: AgentRun | undefined
+    capability?: 'read_only' | 'write' | undefined
+    active: boolean
+  },
+  t: I18nRuntime['t'],
+): string {
+  if (input.active) return t('conversation.expert.working')
   const parts: string[] = []
   if (hasVisibleChanges(input.run) && input.run?.workspaceChanges) {
     const count = input.run.workspaceChanges.fileCount
-    parts.push(`${count} ${count === 1 ? 'file' : 'files'} edited`)
+    parts.push(t('conversation.expert.files_edited', { count }))
   } else if (input.capability === 'read_only' || input.run?.turnWriteAccess === 'read_only') {
-    parts.push('Read-only')
+    parts.push(t('conversation.expert.read_only'))
   }
   if (input.run) {
-    const elapsed = formatElapsedDuration(input.run.createdAt, input.run.updatedAt)
+    const elapsed = formatElapsedDuration(input.run.createdAt, input.run.updatedAt, t)
     if (elapsed) parts.push(elapsed)
   }
   return parts.join(' · ')
@@ -271,16 +307,20 @@ export function EditorialMessageItem({
   activeDockVisible = false,
   findingsRefreshKey,
 }: EditorialMessageItemProps): React.JSX.Element | null {
+  const { t } = useI18n()
   const { message } = row
   const placeholderRun = row.run ?? activeRun
 
   if (row.context && row.run) {
     const run = row.run
-    const contextCrestLabel = resolveDirectRoleCrestLabel({
-      roleId: run.roleId,
-      roleDisplayName: run.roleDisplayName,
-      roleSlug: run.roleSlug,
-    })
+    const contextCrestLabel = resolveDirectRoleCrestLabel(
+      {
+        roleId: run.roleId,
+        roleDisplayName: run.roleDisplayName,
+        roleSlug: run.roleSlug,
+      },
+      t,
+    )
     return (
       <article className="flex w-full min-w-0 flex-col space-y-2" data-pact-run-context-id={run.id}>
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-caption">
@@ -359,23 +399,31 @@ export function EditorialMessageItem({
         (entry) =>
           entry.id === placeholderRun.delegationId || entry.specialistRunId === placeholderRun.id,
       )
-      const crestLabel = formatDelegatedRoleCrestLabel({
-        roleSlug: placeholderRun.roleSlug ?? matchingDelegation?.targetRoleSlug,
-        roleDisplayName:
-          placeholderRun.roleDisplayName ?? matchingDelegation?.targetRoleDisplayName,
-        agentId: placeholderRun.agentId,
-      })
+      const crestLabel = formatDelegatedRoleCrestLabel(
+        {
+          roleId: placeholderRun.roleId ?? matchingDelegation?.targetRoleId,
+          roleSlug: placeholderRun.roleSlug ?? matchingDelegation?.targetRoleSlug,
+          roleDisplayName:
+            placeholderRun.roleDisplayName ?? matchingDelegation?.targetRoleDisplayName,
+          agentId: placeholderRun.agentId,
+        },
+        t,
+      )
       const summary = extractExpertRowSummary(
         matchingDelegation?.goal,
         '',
         runActive,
         placeholderRun.status,
+        t,
       )
-      const meta = formatExpertRowMeta({
-        run: placeholderRun,
-        capability: placeholderRun.roleCapability ?? matchingDelegation?.capability,
-        active: runActive,
-      })
+      const meta = formatExpertRowMeta(
+        {
+          run: placeholderRun,
+          capability: placeholderRun.roleCapability ?? matchingDelegation?.capability,
+          active: runActive,
+        },
+        t,
+      )
       return (
         <article
           className="flex w-full min-w-0 flex-col"
@@ -403,11 +451,14 @@ export function EditorialMessageItem({
         </article>
       )
     }
-    const placeholderRoleLabel = resolveDirectRoleCrestLabel({
-      roleId: placeholderRun.roleId,
-      roleDisplayName: placeholderRun.roleDisplayName,
-      roleSlug: placeholderRun.roleSlug,
-    })
+    const placeholderRoleLabel = resolveDirectRoleCrestLabel(
+      {
+        roleId: placeholderRun.roleId,
+        roleDisplayName: placeholderRun.roleDisplayName,
+        roleSlug: placeholderRun.roleSlug,
+      },
+      t,
+    )
     return (
       <article className="flex w-full min-w-0 flex-col" data-pact-speaker={placeholderRun.agentId}>
         <div className="min-w-0 w-full">
@@ -478,7 +529,16 @@ export function EditorialMessageItem({
         workspaceRestore.protectiveCheckpointId &&
         onRequestRestoreCheckpoint,
       )
-      const undoLabel = workspaceRestore.forkedSessionId ? 'Undo restore' : 'Undo'
+      const undoLabel = workspaceRestore.forkedSessionId
+        ? t('conversation.system.undo_restore')
+        : t('common.undo')
+      const restoreMessageText = /^Restored \d+ files?(?: & forked)?$/u.test(message.content)
+        ? workspaceRestore.forkedSessionId
+          ? t('conversation.system.restored_files_forked', {
+              count: workspaceRestore.appliedFileCount,
+            })
+          : t('conversation.system.restored_files', { count: workspaceRestore.appliedFileCount })
+        : message.content
       return (
         <div
           data-pact-message-id={message.id}
@@ -487,14 +547,14 @@ export function EditorialMessageItem({
           ref={(element) => onRegisterMessageElement(message.id, element)}
           title={
             workspaceRestore.forkedSessionId
-              ? 'Workspace files were restored and a new session was forked. Agents in this session are notified on your next message.'
-              : 'Workspace files were restored. Agents are notified on your next message.'
+              ? t('conversation.system.restored_forked_title')
+              : t('conversation.system.restored_title')
           }
           className="flex items-center gap-3 py-2 text-caption text-tertiary"
         >
           <span aria-hidden="true" className="h-px min-w-8 flex-1 bg-border-strong" />
           <span className="inline-flex shrink-0 items-center gap-1.5">
-            <span>{message.content}</span>
+            <span>{restoreMessageText}</span>
             {canUndoRestore ? (
               <>
                 <span aria-hidden="true">·</span>
@@ -518,7 +578,16 @@ export function EditorialMessageItem({
       )
     }
 
-    const nativeRebuild = message.content.endsWith('native session rebuilt')
+    const nativeRebuildMatch = /^(.+) native session rebuilt$/u.exec(message.content)
+    const plainRestoreMatch = /^Restored (\d+) files?( & forked)?$/u.exec(message.content)
+    const nativeRebuild = Boolean(nativeRebuildMatch)
+    const systemText = nativeRebuildMatch
+      ? t('conversation.system.native_rebuilt', { agent: nativeRebuildMatch[1]! })
+      : plainRestoreMatch
+        ? plainRestoreMatch[2]
+          ? t('conversation.system.restored_files_forked', { count: Number(plainRestoreMatch[1]!) })
+          : t('conversation.system.restored_files', { count: Number(plainRestoreMatch[1]!) })
+        : message.content
     return (
       <div
         data-pact-message-id={message.id}
@@ -531,7 +600,7 @@ export function EditorialMessageItem({
         }
       >
         {nativeRebuild ? <span aria-hidden="true" className="h-px flex-1 bg-border" /> : null}
-        <span>{message.content}</span>
+        <span>{systemText}</span>
         {nativeRebuild ? <span aria-hidden="true" className="h-px flex-1 bg-border" /> : null}
       </div>
     )
@@ -563,11 +632,19 @@ export function EditorialMessageItem({
             roleDisplayName: messageRun.roleDisplayName ?? message.roleDisplayName,
             agentId: message.route?.type === 'agent' ? message.route.agentId : messageRun.agentId,
           }
-          const label = resolveSessionRoleLabel(session.settings, targetInput, { style: 'badge' })
-          if (label === 'Lead') return undefined
+          const label = resolveSessionRoleLabel(session.settings, targetInput, {
+            style: 'badge',
+            t,
+          })
+          if (label === t('conversation.role.lead')) return undefined
           return {
             label,
-            ariaLabel: `Reply to ${resolveSessionRoleLabel(session.settings, targetInput, { style: 'display' })}`,
+            ariaLabel: t('conversation.message.reply_to_aria', {
+              role: resolveSessionRoleLabel(session.settings, targetInput, {
+                style: 'display',
+                t,
+              }),
+            }),
           }
         })()
       : undefined
@@ -645,26 +722,34 @@ export function EditorialMessageItem({
         entry.id === resolvedDelegationId ||
         (messageRun && entry.specialistRunId === messageRun.id),
     )
-    const crestLabel = formatDelegatedRoleCrestLabel({
-      roleSlug: message.roleSlug ?? messageRun?.roleSlug ?? matchingDelegation?.targetRoleSlug,
-      roleDisplayName:
-        message.roleDisplayName ??
-        messageRun?.roleDisplayName ??
-        matchingDelegation?.targetRoleDisplayName,
-      agentId: resolvedAgentId,
-    })
+    const crestLabel = formatDelegatedRoleCrestLabel(
+      {
+        roleId: resolvedRoleId,
+        roleSlug: message.roleSlug ?? messageRun?.roleSlug ?? matchingDelegation?.targetRoleSlug,
+        roleDisplayName:
+          message.roleDisplayName ??
+          messageRun?.roleDisplayName ??
+          matchingDelegation?.targetRoleDisplayName,
+        agentId: resolvedAgentId,
+      },
+      t,
+    )
     const summary = extractExpertRowSummary(
       matchingDelegation?.goal,
       visibleContent,
       runActive,
       messageRun?.status,
+      t,
     )
-    const meta = formatExpertRowMeta({
-      run: messageRun,
-      capability:
-        message.roleCapability ?? messageRun?.roleCapability ?? matchingDelegation?.capability,
-      active: runActive,
-    })
+    const meta = formatExpertRowMeta(
+      {
+        run: messageRun,
+        capability:
+          message.roleCapability ?? messageRun?.roleCapability ?? matchingDelegation?.capability,
+        active: runActive,
+      },
+      t,
+    )
     const pinnedOpen = history.window?.sourceMessageId === message.id
     return (
       <article
@@ -725,13 +810,18 @@ export function EditorialMessageItem({
   }
 
   const directRoleCrestLabel = !isUser
-    ? resolveDirectRoleCrestLabel({
-        roleId: resolvedRoleId,
-        roleDisplayName: message.roleDisplayName ?? messageRun?.roleDisplayName,
-        roleSlug: message.roleSlug ?? messageRun?.roleSlug,
-      })
+    ? resolveDirectRoleCrestLabel(
+        {
+          roleId: resolvedRoleId,
+          roleDisplayName: message.roleDisplayName ?? messageRun?.roleDisplayName,
+          roleSlug: message.roleSlug ?? messageRun?.roleSlug,
+        },
+        t,
+      )
     : undefined
-  const speaker = isUser ? 'You' : (directRoleCrestLabel ?? 'Lead')
+  const speaker = isUser
+    ? t('conversation.role.you')
+    : (directRoleCrestLabel ?? t('conversation.role.lead'))
 
   return (
     <article
@@ -757,7 +847,7 @@ export function EditorialMessageItem({
           >
             {isUser ? (
               <>
-                <span className="sr-only">You</span>
+                <span className="sr-only">{t('conversation.role.you')}</span>
                 {replyRecipientBadge || showUserSideChatBadge ? (
                   <div className="mb-1.5 flex min-w-0 flex-wrap items-center gap-1.5 text-caption">
                     {replyRecipientBadge ? (
@@ -772,14 +862,14 @@ export function EditorialMessageItem({
                       <button
                         type="button"
                         className="pact-side-chat-from-badge pact-pressable inline-flex cursor-pointer items-center gap-1 rounded-pill border border-border bg-surface-raised/90 px-2 py-0.5 text-caption font-medium leading-none text-secondary transition-colors hover:border-border-strong hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
-                        title={`Open side chat: ${
-                          resolveSideChatTitle
+                        title={t('conversation.message.open_side_chat_title', {
+                          title: resolveSideChatTitle
                             ? resolveSideChatTitle(
                                 message.originSideChat.sideChatId,
                                 message.originSideChat.sideChatTitle,
                               )
-                            : message.originSideChat.sideChatTitle
-                        }`}
+                            : message.originSideChat.sideChatTitle,
+                        })}
                         onClick={() => onOpenSideChat(message.originSideChat!.sideChatId)}
                       >
                         <CornerUpLeft
@@ -787,7 +877,7 @@ export function EditorialMessageItem({
                           className="size-3 shrink-0"
                           strokeWidth={1.75}
                         />
-                        From side chat
+                        {t('conversation.message.from_side_chat')}
                       </button>
                     ) : null}
                   </div>
@@ -798,7 +888,9 @@ export function EditorialMessageItem({
                 <SpeakerCrest agentId={resolvedAgentId} label={directRoleCrestLabel} />
                 {backgroundReport ? (
                   <span className="text-tertiary">
-                    Background update{message.historicalBackgroundReport ? ' · Earlier task' : ''}
+                    {message.historicalBackgroundReport
+                      ? t('conversation.message.background_update_earlier')
+                      : t('conversation.message.background_update')}
                   </span>
                 ) : messageRun ? (
                   <RunConfiguration run={messageRun} />
@@ -832,7 +924,7 @@ export function EditorialMessageItem({
             <div className={isUser ? '' : 'mt-2'}>
               {backgroundReport && message.state === 'incomplete' ? (
                 <p className="text-caption text-secondary">
-                  The background update could not be saved.
+                  {t('conversation.message.background_unsaved')}
                 </p>
               ) : messageMeta?.oversized ? (
                 <LargeMessagePreview preview={messageMeta.oversized.preview} />
@@ -956,33 +1048,38 @@ export function EditorialMessageItem({
   )
 }
 
-function renderChangeMetadata(target: AgentRun): React.JSX.Element {
+function ChangeMetadata({ target }: { target: AgentRun }): React.JSX.Element {
+  const { locale, t } = useI18n()
   const actorLabel =
     (target.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID
-      ? formatDelegatedRoleCrestLabel({
-          roleSlug: target.roleSlug,
-          roleDisplayName: target.roleDisplayName,
-          agentId: target.agentId,
-        })
-      : 'Lead'
+      ? formatDelegatedRoleCrestLabel(
+          {
+            roleId: target.roleId,
+            roleSlug: target.roleSlug,
+            roleDisplayName: target.roleDisplayName,
+            agentId: target.agentId,
+          },
+          t,
+        )
+      : t('conversation.role.lead')
   return (
     <p className="mb-1 flex flex-wrap items-center gap-1.5 px-0.5 text-caption text-tertiary">
       <span className={`font-medium ${speakerForegroundClass(target.agentId)}`}>{actorLabel}</span>
       <span aria-hidden="true">·</span>
       <time dateTime={target.createdAt}>
-        {messageDateTimeFormatter.format(new Date(target.createdAt))}
+        {formatMessageDateTime(new Date(target.createdAt), locale)}
       </time>
       <span aria-hidden="true">·</span>
       <span>
         {target.controlDisposition === 'abandoned'
-          ? 'Cancelled'
+          ? t('conversation.run.status.cancelled')
           : target.status === 'interrupted'
-            ? 'Stopped'
+            ? t('conversation.run.status.stopped')
             : target.status === 'failed'
-              ? 'Failed'
+              ? t('conversation.run.status.failed')
               : target.nativeEffectsState === 'pending' || target.nativeEffectsState === 'unknown'
-                ? 'Reply finished'
-                : 'Completed'}
+                ? t('conversation.run.status.reply_finished')
+                : t('conversation.run.status.completed')}
       </span>
     </p>
   )
@@ -1015,6 +1112,7 @@ function EditorialChangeGroup({
   renderWorkspaceChanges: (changeSet: WorkspaceChangeSet) => React.JSX.Element
   onViewSavedResponse: (messageId: string) => void
 }): React.JSX.Element {
+  const { t } = useI18n()
   const group = history.window?.runArtifacts?.find((item) => item.latestRunId === run.id)
   const runRoleId = run.roleId ?? LEAD_ROLE_ID
   const visibleSiblingChangeRows = rows.filter(
@@ -1056,7 +1154,7 @@ function EditorialChangeGroup({
         onClick={() => onViewSavedResponse(id)}
         className="pact-pressable mt-1 min-h-8 w-fit cursor-pointer rounded-control px-2 text-caption font-medium text-primary hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus"
       >
-        View response
+        {t('conversation.run.view_response')}
       </button>
     )
   }
@@ -1064,7 +1162,7 @@ function EditorialChangeGroup({
   return (
     <div className="flex w-full min-w-0 flex-col gap-2">
       <div className="min-w-0">
-        {renderChangeMetadata(run)}
+        <ChangeMetadata target={run} />
         {hasVisibleChanges(run) && run.workspaceChanges
           ? renderWorkspaceChanges(run.workspaceChanges)
           : null}
@@ -1089,7 +1187,7 @@ function EditorialChangeGroup({
             }
             className="pact-pressable inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-control px-2 text-caption text-secondary hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
           >
-            Previous {previousCount} {previousCount === 1 ? 'attempt' : 'attempts'}
+            {t('conversation.run.previous_attempts', { count: previousCount })}
             <ChevronDown
               className={`size-3.5 transition-transform duration-150 ${expanded ? 'rotate-180' : ''}`}
               aria-hidden="true"
@@ -1099,7 +1197,7 @@ function EditorialChangeGroup({
             <div className="mt-1 flex min-w-0 flex-col gap-group">
               {earlier.toReversed().map((previous) => (
                 <div key={previous.id} className="min-w-0">
-                  {renderChangeMetadata(previous)}
+                  <ChangeMetadata target={previous} />
                   {hasVisibleChanges(previous) && previous.workspaceChanges
                     ? renderWorkspaceChanges(previous.workspaceChanges)
                     : null}
@@ -1109,7 +1207,7 @@ function EditorialChangeGroup({
               ))}
               {loadingGroup ? (
                 <p className="px-2 text-caption text-secondary" aria-busy="true">
-                  Loading earlier attempts…
+                  {t('conversation.run.loading_earlier')}
                 </p>
               ) : null}
               {failure ? (
@@ -1131,7 +1229,7 @@ function EditorialChangeGroup({
                   }
                   className="pact-pressable min-h-8 w-fit cursor-pointer rounded-control px-2 text-caption font-medium text-primary hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
                 >
-                  {failure ? 'Try again' : 'Load earlier attempts'}
+                  {failure ? t('common.retry') : t('conversation.run.load_earlier')}
                 </button>
               ) : null}
             </div>
@@ -1149,11 +1247,15 @@ function ContextReceipt({
   count: number
   accepted: boolean
 }): React.JSX.Element {
-  const unit = count === 1 ? 'message' : 'messages'
+  const { t } = useI18n()
   return (
     <span className="text-caption text-tertiary">
       <span aria-hidden="true">· </span>
-      <span>{`${accepted ? 'Included' : 'Prepared'} ${count} earlier ${unit}`}</span>
+      <span>
+        {accepted
+          ? t('conversation.context_receipt.included', { count })
+          : t('conversation.context_receipt.prepared', { count })}
+      </span>
     </span>
   )
 }
@@ -1165,12 +1267,13 @@ function MessageResponseIndicator({
   agentId: RuntimeAgentId
   label?: string | undefined
 }): React.JSX.Element {
-  const name = label ?? 'Lead'
+  const { t } = useI18n()
+  const name = label ?? t('conversation.role.lead')
   return (
     <div className="mt-2 flex justify-start">
       <output
         className={`inline-flex h-5 items-center gap-1 rounded-pill px-2.5 ${speakerCrestClasses(agentId)}`}
-        aria-label={`${name} is responding`}
+        aria-label={t('conversation.message.responding_aria', { name })}
       >
         {[0, 1, 2].map((index) => (
           <span
@@ -1204,6 +1307,7 @@ function RunWorkLog({
   history: ConversationHistoryControls
   onRead: () => void
 }): React.JSX.Element | null {
+  const { t } = useI18n()
   const detailError =
     history.activityError?.runId === runId ? history.activityError.message : undefined
   const guideClass = agentId ? speakerLineClass(agentId) : 'border-border-strong'
@@ -1214,7 +1318,7 @@ function RunWorkLog({
         className={`mt-2 flex items-center gap-2 border-l-2 pl-3 text-caption text-secondary ${guideClass}`}
       >
         <span className="primary-action-spinner" aria-hidden="true" />
-        Working
+        {t('conversation.work_log.working')}
       </output>
     ) : null
   }
@@ -1241,7 +1345,7 @@ function RunWorkLog({
             history.setActivityReading?.(runId, expanded)
           }}
           partial={!viewing || truncated}
-          truncationNotice={truncated ? 'Showing the latest 50 steps.' : undefined}
+          truncationNotice={truncated ? t('conversation.work_log.latest_50') : undefined}
           oversizedActivities={history.oversizedActivities}
           expandedBody={history.expandedActivityBody}
           onLoadMoreBody={history.loadMoreActivityBody}
@@ -1256,7 +1360,7 @@ function RunWorkLog({
             className={`session-activity-spin size-3.5 shrink-0 ${statusAccentClass}`}
             strokeWidth={1.9}
           />
-          <span>Loading work log…</span>
+          <span>{t('conversation.work_log.loading')}</span>
         </div>
       ) : canLoad ? (
         <div className={activities.length > 0 ? 'mt-1 pl-3.5' : `border-l-2 pl-3 ${guideClass}`}>
@@ -1269,7 +1373,7 @@ function RunWorkLog({
               void history.loadActivities(runId)
             }}
           >
-            {detailError ? 'Retry work log' : 'Show work log'}
+            {detailError ? t('conversation.work_log.retry') : t('conversation.work_log.show')}
           </button>
         </div>
       ) : null}
@@ -1307,19 +1411,20 @@ const MessageHoverActions = memo(function MessageHoverActions({
   onFork?: ((messageId: string) => void) | undefined
   forkDisabled: boolean
 }): React.JSX.Element {
+  const { locale, t } = useI18n()
   const date = new Date(createdAt)
-  const fullDate = messageDateTimeFormatter.format(date)
+  const fullDate = formatMessageDateTime(date, locale)
   const copyLabel = longMessage
-    ? 'Copy unavailable for long messages'
+    ? t('conversation.message.copy_long_unavailable')
     : copyResult === 'copying'
-      ? 'Copying message'
+      ? t('conversation.message.copying')
       : copyResult === 'copied'
-        ? 'Message copied'
+        ? t('conversation.message.copied')
         : copyResult === 'failed'
-          ? 'Couldn’t copy message'
+          ? t('conversation.message.copy_failed')
           : isUser
-            ? 'Copy your message'
-            : `Copy ${speaker} message`
+            ? t('conversation.message.copy_yours')
+            : t('conversation.message.copy_speaker', { speaker })
 
   return (
     <div
@@ -1327,7 +1432,7 @@ const MessageHoverActions = memo(function MessageHoverActions({
       data-pact-message-actions
     >
       <time dateTime={createdAt} title={fullDate} aria-label={fullDate} className="tabular-nums">
-        {messageTimeFormatter.format(date)}
+        {formatMessageTime(date, locale)}
       </time>
       <button
         className="pointer-events-auto grid size-6 shrink-0 cursor-pointer place-items-center rounded-control text-secondary transition-colors duration-150 hover:bg-surface-muted hover:text-primary disabled:cursor-default disabled:opacity-40"
@@ -1351,11 +1456,11 @@ const MessageHoverActions = memo(function MessageHoverActions({
         <button
           type="button"
           className="pointer-events-auto grid size-6 shrink-0 cursor-pointer place-items-center rounded-control text-secondary transition-colors duration-150 hover:bg-surface-muted hover:text-primary disabled:cursor-default disabled:opacity-40"
-          aria-label="Fork conversation from this reply"
+          aria-label={t('conversation.message.fork_aria')}
           title={
             forkDisabled
-              ? 'Wait for this session and native tasks to finish'
-              : 'Fork conversation from this reply'
+              ? t('conversation.message.fork_disabled_title')
+              : t('conversation.message.fork_aria')
           }
           disabled={forkDisabled}
           onClick={() => onFork(messageId)}
@@ -1364,7 +1469,11 @@ const MessageHoverActions = memo(function MessageHoverActions({
         </button>
       ) : null}
       <output className="sr-only">
-        {copyResult === 'copied' ? 'Message copied' : copyResult === 'failed' ? 'Copy failed' : ''}
+        {copyResult === 'copied'
+          ? t('conversation.message.copied')
+          : copyResult === 'failed'
+            ? t('conversation.message.copy_failed_sr')
+            : ''}
       </output>
     </div>
   )
@@ -1389,17 +1498,24 @@ const WorkflowHandoffRow = memo(function WorkflowHandoffRow({
   onCopy: (messageId: string, content: string) => Promise<void>
   onRegisterElement: (messageId: string, element: HTMLElement | null) => void
 }): React.JSX.Element {
+  const { locale, t } = useI18n()
   const date = new Date(createdAt)
-  const fullDate = messageDateTimeFormatter.format(date)
+  const fullDate = formatMessageDateTime(date, locale)
   const displayAction = content.trim().replace(/\.$/u, '')
+  const localizedFromLabel =
+    fromLabel === 'Lead'
+      ? t('conversation.role.lead')
+      : fromLabel === BUILTIN_ADVISOR_DEFAULT_NAME
+        ? t('session_settings.builtin_advisor_name')
+        : fromLabel
   const copyLabel =
     copyResult === 'copying'
-      ? 'Copying handoff'
+      ? t('conversation.handoff.copying')
       : copyResult === 'copied'
-        ? 'Handoff copied'
+        ? t('conversation.handoff.copied')
         : copyResult === 'failed'
-          ? 'Couldn’t copy handoff'
-          : 'Copy handoff message'
+          ? t('conversation.handoff.copy_failed')
+          : t('conversation.handoff.copy')
 
   return (
     <article
@@ -1416,7 +1532,9 @@ const WorkflowHandoffRow = memo(function WorkflowHandoffRow({
           strokeWidth={2}
         />
         <span className="font-medium text-secondary">{displayAction}</span>
-        <span className="text-tertiary">· from {fromLabel}</span>
+        <span className="text-tertiary">
+          {t('conversation.handoff.from', { label: localizedFromLabel })}
+        </span>
       </span>
       <span
         aria-hidden="true"
@@ -1427,7 +1545,7 @@ const WorkflowHandoffRow = memo(function WorkflowHandoffRow({
         data-pact-message-actions
       >
         <time dateTime={createdAt} title={fullDate} aria-label={fullDate} className="tabular-nums">
-          {messageTimeFormatter.format(date)}
+          {formatMessageTime(date, locale)}
         </time>
         <button
           className="pointer-events-auto grid size-6 shrink-0 cursor-pointer place-items-center rounded-control text-secondary transition-colors duration-150 hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-40"
@@ -1449,9 +1567,9 @@ const WorkflowHandoffRow = memo(function WorkflowHandoffRow({
         </button>
         <output className="sr-only">
           {copyResult === 'copied'
-            ? 'Message copied'
+            ? t('conversation.message.copied')
             : copyResult === 'failed'
-              ? 'Copy failed'
+              ? t('conversation.message.copy_failed_sr')
               : ''}
         </output>
       </div>
@@ -1523,17 +1641,18 @@ function DelegatedExpertRow({
 }
 
 function RunConfiguration({ run }: { run: AgentRun }): React.JSX.Element | null {
+  const { t } = useI18n()
   const tooltipId = useId()
   const speed = run.observedSpeed
     ? run.observedSpeed === 'fast'
-      ? 'Fast'
-      : 'Standard speed'
+      ? t('conversation.speed.fast')
+      : t('conversation.speed.standard_speed')
     : run.speedDetail
-      ? 'Native speed'
+      ? t('conversation.speed.native_speed')
       : run.speed === 'fast'
-        ? 'Fast requested'
+        ? t('conversation.speed.fast_requested')
         : run.speed === 'standard'
-          ? 'Standard requested'
+          ? t('conversation.speed.standard_requested')
           : undefined
   const details = [run.model, run.effort, speed].filter((value): value is string => Boolean(value))
   if (!details.length) return null
@@ -1544,7 +1663,7 @@ function RunConfiguration({ run }: { run: AgentRun }): React.JSX.Element | null 
         <>
           <button
             type="button"
-            aria-label="Speed information"
+            aria-label={t('conversation.speed.info_aria')}
             aria-describedby={tooltipId}
             className="peer grid size-6 shrink-0 cursor-pointer place-items-center rounded-control text-secondary hover:bg-surface-raised hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
           >

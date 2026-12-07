@@ -12,10 +12,16 @@ import type {
   SessionRole,
   SessionSettings,
   SkillSelection,
+  SupportedUiLocale,
 } from '@pact/contracts'
+import type { I18nRuntime } from '@pact/i18n'
 
 import {
   agentDisplayName,
+  BUILTIN_ADVISOR_DEFAULT_NAME,
+  BUILTIN_ADVISOR_DEFAULT_SPECIALTY,
+  BUILTIN_ADVISOR_ROLE_ID,
+  BUILTIN_ADVISOR_SLUG,
   collaborationContinuationLimit,
   counterpartAgent,
   DEFAULT_COLLABORATION_LIMITS,
@@ -25,6 +31,7 @@ import {
   resolveActiveRoles,
   resolveAdvisorRole,
 } from '@pact/contracts'
+import { getCachedDateTimeFormat } from '@pact/i18n'
 
 import type { ComposerDocument } from './composer-document'
 import type { DraftImage } from './image-client'
@@ -226,18 +233,45 @@ export function cancelWorkspaceFileLoadWaiters(ownerId: symbol): void {
   }
 }
 
-export const messageTimeFormatter = new Intl.DateTimeFormat(undefined, {
+const MESSAGE_TIME_OPTIONS: Intl.DateTimeFormatOptions = {
   hour: '2-digit',
   minute: '2-digit',
   hourCycle: 'h23',
-})
+}
 
-export const messageDateTimeFormatter = new Intl.DateTimeFormat(undefined, {
+const MESSAGE_DATE_TIME_OPTIONS: Intl.DateTimeFormatOptions = {
   dateStyle: 'medium',
   timeStyle: 'short',
-})
+}
+
+export function formatMessageTime(date: Date, locale: SupportedUiLocale = 'en'): string {
+  return getCachedDateTimeFormat(locale, MESSAGE_TIME_OPTIONS).format(date)
+}
+
+export function formatMessageDateTime(date: Date, locale: SupportedUiLocale = 'en'): string {
+  return getCachedDateTimeFormat(locale, MESSAGE_DATE_TIME_OPTIONS).format(date)
+}
 
 export const agentName = (id: RuntimeAgentId): string => agentDisplayName(id)
+
+export function localizeBuiltinAdvisorName(
+  displayName: string | null | undefined,
+  hint: {
+    roleId?: string | null | undefined
+    roleSlug?: string | null | undefined
+    isBuiltin?: boolean | undefined
+  },
+  t?: I18nRuntime['t'],
+): string | undefined {
+  const isBuiltinAdvisor =
+    Boolean(hint.isBuiltin) ||
+    hint.roleId === BUILTIN_ADVISOR_ROLE_ID ||
+    hint.roleSlug === BUILTIN_ADVISOR_SLUG
+  if (isBuiltinAdvisor && (!displayName || displayName === BUILTIN_ADVISOR_DEFAULT_NAME)) {
+    return t ? t('session_settings.builtin_advisor_name') : BUILTIN_ADVISOR_DEFAULT_NAME
+  }
+  return displayName ?? undefined
+}
 
 export function resolveSessionRoleLabel(
   settings: Pick<SessionSettings, 'lead' | 'roles'> | undefined,
@@ -247,26 +281,42 @@ export function resolveSessionRoleLabel(
     roleDisplayName?: string | null | undefined
     agentId?: RuntimeAgentId | undefined
   },
-  options: { readonly style?: 'display' | 'badge'; readonly preferAdvisor?: boolean } = {},
+  options: {
+    readonly style?: 'display' | 'badge'
+    readonly preferAdvisor?: boolean
+    readonly t?: I18nRuntime['t']
+  } = {},
 ): string {
   const style = options.style ?? 'display'
+  const leadLabel = options.t ? options.t('conversation.role.lead') : 'Lead'
   const formatRole = (role: {
+    id?: string | null | undefined
     slug?: string | null | undefined
     displayName?: string | null | undefined
+    isBuiltin?: boolean | undefined
   }): string | undefined => {
+    const localizedName = localizeBuiltinAdvisorName(
+      role.displayName,
+      { roleId: role.id, roleSlug: role.slug, isBuiltin: role.isBuiltin },
+      options.t,
+    )
     if (style === 'badge') {
       if (role.slug) return `@${role.slug}`
-      if (role.displayName) return role.displayName
+      if (localizedName) return localizedName
       return undefined
     }
-    if (role.displayName) return role.displayName
+    if (localizedName) return localizedName
     if (role.slug) return `@${role.slug}`
     return undefined
   }
 
-  if (input.roleId === LEAD_ROLE_ID) return 'Lead'
+  if (input.roleId === LEAD_ROLE_ID) return leadLabel
   if (input.roleSlug || input.roleDisplayName) {
-    const formatted = formatRole({ slug: input.roleSlug, displayName: input.roleDisplayName })
+    const formatted = formatRole({
+      id: input.roleId,
+      slug: input.roleSlug,
+      displayName: input.roleDisplayName,
+    })
     if (formatted) return formatted
   }
   const roles = settings?.roles ?? []
@@ -284,7 +334,7 @@ export function resolveSessionRoleLabel(
         if (formatted) return formatted
       }
     }
-    if (settings && input.agentId === settings.lead.agentId) return 'Lead'
+    if (settings && input.agentId === settings.lead.agentId) return leadLabel
     const matchingActive = activeRoles.filter((role) => role.agentId === input.agentId)
     const matched =
       resolveAdvisorRole(matchingActive) ??
@@ -295,7 +345,7 @@ export function resolveSessionRoleLabel(
     if (formatted) return formatted
     return agentDisplayName(input.agentId)
   }
-  return 'Lead'
+  return leadLabel
 }
 
 export const speakerCrestClasses = (id: RuntimeAgentId | undefined): string =>
@@ -322,22 +372,35 @@ export const speakerForegroundClass = (id: RuntimeAgentId | undefined): string =
 export function commentSourceLabel(
   anchor: CommentAnchor,
   currentSession?: Pick<CollaborationSession, 'id' | 'parentSessionId'>,
+  t?: I18nRuntime['t'],
 ): string {
   return anchor.type === 'unavailable'
-    ? 'Source unavailable'
+    ? t
+      ? t('conversation.comment_source.unavailable')
+      : 'Source unavailable'
     : anchor.type === 'file'
       ? anchor.path
       : anchor.type === 'cutoff_message'
         ? (currentSession?.parentSessionId &&
             anchor.sourceSessionId === currentSession.parentSessionId) ||
           anchor.sourceSessionId === currentSession?.id
-          ? 'Main chat'
-          : 'Side chat'
+          ? t
+            ? t('conversation.role.main_chat')
+            : 'Main chat'
+          : t
+            ? t('conversation.role.side_chat')
+            : 'Side chat'
         : anchor.plan
-          ? `Plan v${anchor.plan.version}`
+          ? t
+            ? t('conversation.comment_source.plan_version', { version: anchor.plan.version })
+            : `Plan v${anchor.plan.version}`
           : anchor.report
-            ? 'Review'
-            : 'Message'
+            ? t
+              ? t('conversation.comment_source.review')
+              : 'Review'
+            : t
+              ? t('conversation.comment_source.message')
+              : 'Message'
 }
 
 export function hasVisibleChanges(run: AgentRun | undefined): boolean {
@@ -383,11 +446,20 @@ export interface MentionOption {
 export function buildMentionOptions(
   roles: readonly SessionRole[],
   isSideChat: boolean,
+  t?: I18nRuntime['t'],
 ): MentionOption[] {
   const options: MentionOption[] = resolveActiveRoles(roles).map((role) => ({
     token: `@${role.slug}`,
-    label: role.displayName,
-    description: role.specialty,
+    label:
+      localizeBuiltinAdvisorName(
+        role.displayName,
+        { roleId: role.id, roleSlug: role.slug, isBuiltin: role.isBuiltin },
+        t,
+      ) ?? role.displayName,
+    description:
+      role.isBuiltin && role.specialty === BUILTIN_ADVISOR_DEFAULT_SPECIALTY && t
+        ? t('session_settings.builtin_advisor_specialty')
+        : role.specialty,
     capability: role.capability,
     roleId: role.id,
     agentId: role.agentId,
@@ -399,8 +471,8 @@ export function buildMentionOptions(
       ...options,
       {
         token: '@Main',
-        label: 'Main chat',
-        description: 'Send to the main chat',
+        label: t ? t('conversation.role.main_chat') : 'Main chat',
+        description: t ? t('conversation.role.send_to_main_desc') : 'Send to the main chat',
         route: { type: 'main' },
         icon: CornerUpLeft,
       },
@@ -444,19 +516,21 @@ export function upsertWorkspaceFilesLru(
   return next
 }
 
-export function resolvePlanStatusLabel(
+export type PlanStatusTone = 'ready' | 'warning' | 'info' | 'neutral'
+
+export function resolvePlanStatusTone(
   planningTask: CollaborationTask,
   planSync: Extract<ConversationPage, { scope: 'collaboration' }>['view']['planSync'] | undefined,
-): string {
-  if (planSync) return 'Needs restore'
-  if (planningTask.status === 'running' && planningTask.stage === 'plan') return 'Drafting'
-  if (planningTask.status === 'running' && planningTask.stage === 'plan_review') return 'In review'
+): PlanStatusTone {
+  if (planSync) return 'warning'
+  if (planningTask.status === 'running' && planningTask.stage === 'plan') return 'info'
+  if (planningTask.status === 'running' && planningTask.stage === 'plan_review') return 'info'
   const continuationLimit = collaborationContinuationLimit(
     planningTask,
     DEFAULT_COLLABORATION_LIMITS,
   )
   if (continuationLimit?.stage === 'plan_review' && planningTask.automation === 'paused') {
-    return `Paused (${continuationLimit.used} ${continuationLimit.used === 1 ? 'round' : 'rounds'})`
+    return 'warning'
   }
   if (
     planningTask.review?.stage === 'plan_review' &&
@@ -465,13 +539,64 @@ export function resolvePlanStatusLabel(
     planningTask.review.planReference?.document.sha256 ===
       planningTask.planReference.document.sha256
   ) {
-    if (planningTask.review.verdict === 'accepted') return 'Approved'
-    if (planningTask.review.verdict === 'changes_requested') return 'Changes requested'
-    return isCollaborationOpenMode(planningTask) ? 'Unreviewed' : 'In review'
+    if (planningTask.review.verdict === 'accepted') return 'ready'
+    if (planningTask.review.verdict === 'changes_requested') return 'warning'
+    return isCollaborationOpenMode(planningTask) ? 'neutral' : 'info'
   }
-  if (planningTask.unreviewedPlanActor) return 'Unreviewed'
-  if (isCollaborationOpenMode(planningTask)) return 'Approved'
-  return planningTask.stage === 'plan_review' ? 'In review' : 'Drafting'
+  if (planningTask.unreviewedPlanActor) return 'neutral'
+  if (isCollaborationOpenMode(planningTask)) return 'ready'
+  return 'info'
+}
+
+export function resolvePlanStatusLabel(
+  planningTask: CollaborationTask,
+  planSync: Extract<ConversationPage, { scope: 'collaboration' }>['view']['planSync'] | undefined,
+  t?: I18nRuntime['t'],
+): string {
+  if (planSync) return t ? t('conversation.plan_status.needs_restore') : 'Needs restore'
+  if (planningTask.status === 'running' && planningTask.stage === 'plan')
+    return t ? t('conversation.plan_status.drafting') : 'Drafting'
+  if (planningTask.status === 'running' && planningTask.stage === 'plan_review')
+    return t ? t('conversation.plan_status.in_review') : 'In review'
+  const continuationLimit = collaborationContinuationLimit(
+    planningTask,
+    DEFAULT_COLLABORATION_LIMITS,
+  )
+  if (continuationLimit?.stage === 'plan_review' && planningTask.automation === 'paused') {
+    return t
+      ? t('conversation.plan_status.paused_rounds', { count: continuationLimit.used })
+      : `Paused (${continuationLimit.used} ${continuationLimit.used === 1 ? 'round' : 'rounds'})`
+  }
+  if (
+    planningTask.review?.stage === 'plan_review' &&
+    planningTask.planReference &&
+    planningTask.review.planReference?.version === planningTask.planVersion &&
+    planningTask.review.planReference?.document.sha256 ===
+      planningTask.planReference.document.sha256
+  ) {
+    if (planningTask.review.verdict === 'accepted')
+      return t ? t('conversation.plan_status.approved') : 'Approved'
+    if (planningTask.review.verdict === 'changes_requested')
+      return t ? t('conversation.plan_status.changes_requested') : 'Changes requested'
+    return isCollaborationOpenMode(planningTask)
+      ? t
+        ? t('conversation.plan_status.unreviewed')
+        : 'Unreviewed'
+      : t
+        ? t('conversation.plan_status.in_review')
+        : 'In review'
+  }
+  if (planningTask.unreviewedPlanActor)
+    return t ? t('conversation.plan_status.unreviewed') : 'Unreviewed'
+  if (isCollaborationOpenMode(planningTask))
+    return t ? t('conversation.plan_status.approved') : 'Approved'
+  return planningTask.stage === 'plan_review'
+    ? t
+      ? t('conversation.plan_status.in_review')
+      : 'In review'
+    : t
+      ? t('conversation.plan_status.drafting')
+      : 'Drafting'
 }
 
 export function validateReviewFixComposerDraft(input: {
@@ -485,15 +610,21 @@ export function validateReviewFixComposerDraft(input: {
   hasReturnedOrSavedInput: boolean
   hasUnsavedCommentEditor: boolean
   hasDraftComments: boolean
+  t?: I18nRuntime['t']
 }): { ok: true; note: string; attachDraftComments: boolean } | { ok: false; notice: string } {
+  const { t } = input
   const prefix = parseComposerCommandPrefix(input.document.text, input.document.skills)
   if (prefix.error) return { ok: false, notice: prefix.error }
   if (prefix.btw) {
     return {
       ok: false,
       notice: input.staged
-        ? 'Clear the selected review findings before starting a /btw side chat.'
-        : 'Send or clear your /btw side chat draft before starting a Fix.',
+        ? t
+          ? t('conversation.review_fix.validation.clear_before_btw')
+          : 'Clear the selected review findings before starting a /btw side chat.'
+        : t
+          ? t('conversation.review_fix.validation.send_or_clear_btw')
+          : 'Send or clear your /btw side chat draft before starting a Fix.',
     }
   }
   if (
@@ -505,12 +636,21 @@ export function validateReviewFixComposerDraft(input: {
     return {
       ok: false,
       notice: input.staged
-        ? 'Clear the selected review findings before sending images, skills, or a Pact command.'
-        : 'Send or clear images, skills, or Pact commands in Composer before starting a Fix.',
+        ? t
+          ? t('conversation.review_fix.validation.clear_before_rich')
+          : 'Clear the selected review findings before sending images, skills, or a Pact command.'
+        : t
+          ? t('conversation.review_fix.validation.send_or_clear_rich')
+          : 'Send or clear images, skills, or Pact commands in Composer before starting a Fix.',
     }
   }
   if (input.hasUnsavedCommentEditor) {
-    return { ok: false, notice: 'Save or cancel your open comment before sending this fix.' }
+    return {
+      ok: false,
+      notice: t
+        ? t('conversation.review_fix.validation.save_open_comment')
+        : 'Save or cancel your open comment before sending this fix.',
+    }
   }
   const { sendRoute } = resolveComposerRoute(input.document, input.defaultRecipient, {
     allowMainRoute: false,
@@ -520,13 +660,27 @@ export function validateReviewFixComposerDraft(input: {
   if (sendRoute?.type === 'all') {
     return {
       ok: false,
-      notice: `Review fixes target ${targetLabel}. Remove @all${input.staged ? ' or clear the selected review findings' : ''}.`,
+      notice: t
+        ? t(
+            input.staged
+              ? 'conversation.review_fix.validation.target_all_staged'
+              : 'conversation.review_fix.validation.target_all',
+            { target: targetLabel },
+          )
+        : `Review fixes target ${targetLabel}. Remove @all${input.staged ? ' or clear the selected review findings' : ''}.`,
     }
   }
   if (sendRoute?.type === 'agent' && sendRoute.agentId !== input.targetActor) {
     return {
       ok: false,
-      notice: `Review fixes target ${targetLabel}. Remove @${sendRoute.agentId}${input.staged ? ' or clear the selected review findings' : ''}.`,
+      notice: t
+        ? t(
+            input.staged
+              ? 'conversation.review_fix.validation.target_other_staged'
+              : 'conversation.review_fix.validation.target_other',
+            { target: targetLabel, agent: sendRoute.agentId },
+          )
+        : `Review fixes target ${targetLabel}. Remove @${sendRoute.agentId}${input.staged ? ' or clear the selected review findings' : ''}.`,
     }
   }
   const rawNote = composerHasContent(input.document.text) ? input.document.text.trim() : ''
@@ -538,7 +692,12 @@ export function validateReviewFixComposerDraft(input: {
       ? ''
       : rawNote
   if (normalizedNote.length > 32_768) {
-    return { ok: false, notice: 'Fix note is too long (maximum 32,768 characters).' }
+    return {
+      ok: false,
+      notice: t
+        ? t('conversation.review_fix.validation.note_too_long')
+        : 'Fix note is too long (maximum 32,768 characters).',
+    }
   }
   return { ok: true, note: normalizedNote, attachDraftComments: input.hasDraftComments }
 }

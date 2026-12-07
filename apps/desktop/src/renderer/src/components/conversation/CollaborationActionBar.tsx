@@ -12,6 +12,8 @@ import type {
 
 import {
   activeUnresolvedReview,
+  BUILTIN_ADVISOR_ROLE_ID,
+  classifyCollaborationNotice,
   collaborationContinuationLimit,
   collaborationInputGate,
   collaborationInputProcessing,
@@ -21,6 +23,9 @@ import {
   resolveAdvisorRole,
   resolveRoleById,
 } from '@pact/contracts'
+
+import { useI18n } from '../../i18n/LocaleProvider'
+import { localizeBuiltinAdvisorName } from './conversation-view-helpers'
 
 type CollaborationView = Extract<ConversationPage, { scope: 'collaboration' }>['view']
 
@@ -58,6 +63,7 @@ function useCollaborationActionDispatch({
   onPatch?: ((patch: ConversationPatch) => void) | undefined
   onRefresh: () => void
 }) {
+  const { t } = useI18n()
   const [busy, setBusy] = useState(false)
   const [actionError, setActionError] = useState('')
   const failedAction = useRef<
@@ -102,7 +108,7 @@ function useCollaborationActionDispatch({
       if (!response.ok) {
         const message =
           response.error.code === 'INTERNAL'
-            ? 'This action could not start. Refresh and try again.'
+            ? t('conversation.collab.action_internal_error')
             : response.error.message
         setActionError(message)
         onRefresh()
@@ -114,7 +120,7 @@ function useCollaborationActionDispatch({
       onRefresh()
       return true
     } catch {
-      setActionError('Couldn’t complete that action. Refresh and try again.')
+      setActionError(t('conversation.collab.action_failed'))
       onRefresh()
       return false
     } finally {
@@ -152,6 +158,7 @@ export const PlanRecoveryTakeoverCard = memo(function PlanRecoveryTakeoverCard({
   onPatch,
   onRefresh,
 }: PlanRecoveryTakeoverCardProps): React.JSX.Element {
+  const { t } = useI18n()
   const { busy, actionError, act } = useCollaborationActionDispatch({
     sessionId,
     task,
@@ -164,11 +171,14 @@ export const PlanRecoveryTakeoverCard = memo(function PlanRecoveryTakeoverCard({
   })
   const canRecover =
     actionable && Boolean(availableActions?.includes('recover_plan')) && !actionError
-  const restoreLabel = planSync.kind === 'response' ? 'Restore plan response' : 'Restore saved plan'
+  const restoreLabel =
+    planSync.kind === 'response'
+      ? t('conversation.collab.restore_plan_response')
+      : t('conversation.collab.restore_saved_plan')
 
   return (
     <section
-      aria-label="Plan recovery required"
+      aria-label={t('conversation.composer.plan_recovery_required')}
       data-pact-plan-recovery-card
       className="flex flex-col gap-2 rounded-2xl border border-status-warning/35 bg-surface-raised px-group py-panel text-caption shadow-island"
     >
@@ -180,12 +190,12 @@ export const PlanRecoveryTakeoverCard = memo(function PlanRecoveryTakeoverCard({
               className="size-4 shrink-0 text-status-warning-foreground"
               strokeWidth={1.75}
             />
-            <span>Plan recovery required</span>
+            <span>{t('conversation.composer.plan_recovery_required')}</span>
           </p>
           <p className="mt-1 text-secondary">
             {planSync.kind === 'response'
-              ? 'Restore the saved response to continue. Your previous answers and message draft are kept.'
-              : 'Restore the saved plan to continue. Your previous answers and message draft are kept.'}
+              ? t('conversation.collab.recovery_response_desc')
+              : t('conversation.composer.plan_recovery_desc')}
           </p>
         </div>
         {canRecover ? (
@@ -195,7 +205,7 @@ export const PlanRecoveryTakeoverCard = memo(function PlanRecoveryTakeoverCard({
             onClick={() => void act('recover_plan')}
             className={`${barButtonBaseClass} border-transparent bg-surface-inverse px-3 text-inverse hover:opacity-90`}
           >
-            {busy ? 'Restoring…' : restoreLabel}
+            {busy ? t('conversation.composer.restoring') : restoreLabel}
           </button>
         ) : null}
       </div>
@@ -205,14 +215,14 @@ export const PlanRecoveryTakeoverCard = memo(function PlanRecoveryTakeoverCard({
           className="flex flex-wrap items-center gap-x-2 gap-y-1 text-status-danger-foreground"
         >
           <AlertCircle aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.75} />
-          <span>Couldn’t restore that version. Your saved plan is intact.</span>
+          <span>{t('conversation.collab.restore_failed')}</span>
           <button
             type="button"
             disabled={busy || disabled || !actionable}
             onClick={() => void act('recover_plan')}
             className="min-h-7 cursor-pointer rounded-control px-2 text-caption font-medium text-primary underline underline-offset-2 hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
           >
-            {busy ? 'Restoring…' : 'Try again'}
+            {busy ? t('conversation.composer.restoring') : t('common.retry')}
           </button>
         </div>
       ) : null}
@@ -263,6 +273,7 @@ export const CollaborationActionBar = memo(function CollaborationActionBar({
   onPatch,
   onRefresh,
 }: CollaborationActionBarProps): React.JSX.Element | null {
+  const { t, tKey } = useI18n()
   const draftHintId = useId()
   const running = Boolean(
     latestRun && ['starting', 'running', 'recovering'].includes(latestRun.status),
@@ -351,7 +362,7 @@ export const CollaborationActionBar = memo(function CollaborationActionBar({
     !suppressFixAction &&
     actions.some((action) => action !== 'recover_plan' && !(action === 'fix' && onFixWithDraft))
 
-  const extraNotice =
+  const rawExtraNotice =
     actionable &&
     !planSync &&
     !inputGate &&
@@ -365,9 +376,15 @@ export const CollaborationActionBar = memo(function CollaborationActionBar({
     (!continuationLimit || runFailedOrStopped)
       ? task.notice
       : undefined
+  const classifiedExtraNotice = rawExtraNotice
+    ? classifyCollaborationNotice(rawExtraNotice)
+    : undefined
+  const extraNotice = classifiedExtraNotice
+    ? tKey(classifiedExtraNotice.messageKey, classifiedExtraNotice.messageParams)
+    : rawExtraNotice
   const blockedDeliveryNotice =
     actionable && received?.state === 'blocked'
-      ? 'Your message delivery needs attention.'
+      ? t('conversation.collab.delivery_attention')
       : undefined
 
   if (
@@ -385,26 +402,47 @@ export const CollaborationActionBar = memo(function CollaborationActionBar({
     ? resolveRoleById(session.settings.roles, task.reviewerRoleId)
     : resolveAdvisorRole(session.settings.roles)
   const reviewerDisplayLabel =
-    resolvedReviewerRole?.displayName ?? task.reviewerRoleDisplayName ?? 'Chief Advisor'
+    localizeBuiltinAdvisorName(
+      resolvedReviewerRole?.displayName ?? task.reviewerRoleDisplayName,
+      {
+        roleId:
+          resolvedReviewerRole?.id ??
+          task.reviewerRoleId ??
+          (task.reviewerRoleDisplayName === 'Chief Advisor' ? BUILTIN_ADVISOR_ROLE_ID : undefined),
+        roleSlug: resolvedReviewerRole?.slug,
+        isBuiltin: resolvedReviewerRole?.isBuiltin,
+      },
+      t,
+    ) ?? t('session_settings.builtin_advisor_name')
 
   const actionLabel = (action: CollaborationAction): string =>
     ({
-      execute: 'Implement plan',
-      review_plan: `Review plan · ${reviewerDisplayLabel}`,
-      review_code: `Review code · ${reviewerDisplayLabel}`,
+      execute: t('conversation.collab.action.execute'),
+      review_plan: t('conversation.collab.action.review_plan', {
+        reviewer: reviewerDisplayLabel,
+      }),
+      review_code: t('conversation.collab.action.review_code', {
+        reviewer: reviewerDisplayLabel,
+      }),
       fix:
         unresolvedReview?.stage === 'plan_review' || stage === 'plan_review'
-          ? 'Update plan'
-          : 'Fix issues',
-      continue_plan_review: 'Continue review',
-      rebind_plan_reviewer: 'Continue with Chief Advisor',
-      resume: 'Update plan',
-      recover_plan: planSync?.kind === 'response' ? 'Restore plan response' : 'Restore saved plan',
-      retry: 'Retry',
+          ? t('conversation.collab.action.update_plan')
+          : t('conversation.collab.action.fix_issues'),
+      continue_plan_review: t('conversation.collab.action.continue_review'),
+      rebind_plan_reviewer: t('conversation.collab.action.rebind_advisor'),
+      resume: t('conversation.collab.action.update_plan'),
+      recover_plan:
+        planSync?.kind === 'response'
+          ? t('conversation.collab.restore_plan_response')
+          : t('conversation.collab.restore_saved_plan'),
+      retry: t('side_chats.retry'),
     })[action]
 
   const primaryAction = actions[0]
-  const planVersionTag = task.planVersion > 0 ? `Plan v${task.planVersion}` : 'Plan'
+  const planVersionTag =
+    task.planVersion > 0
+      ? t('conversation.comment_source.plan_version', { version: task.planVersion })
+      : t('conversation.plan_button')
 
   let tone: 'warning' | 'ready' | 'neutral' = 'neutral'
   let headline: string
@@ -413,64 +451,79 @@ export const CollaborationActionBar = memo(function CollaborationActionBar({
 
   if (planSync && !actionError) {
     tone = 'warning'
-    headline = 'Plan recovery required'
+    headline = t('conversation.composer.plan_recovery_required')
     detail =
       planSync.kind === 'response'
-        ? ' — restore the saved response to continue.'
-        : ' — restore the saved plan to continue.'
+        ? t('conversation.collab.detail.restore_response')
+        : t('conversation.collab.detail.restore_plan')
   } else if (continuationLimit) {
     tone = 'warning'
     const limitRange =
       continuationLimit.used > continuationLimit.maximum
-        ? `${continuationLimit.used} used; Session limit ${continuationLimit.maximum}`
+        ? t('conversation.collab.limit_over', {
+            used: continuationLimit.used,
+            max: continuationLimit.maximum,
+          })
         : `${continuationLimit.used}/${continuationLimit.maximum}`
-    headline = `Plan review limit reached (${limitRange})`
-    detail = ' — guide Lead in chat or continue review.'
+    headline = t('conversation.collab.limit_headline', { range: limitRange })
+    detail = t('conversation.collab.limit_detail')
   } else if (primaryAction === 'rebind_plan_reviewer') {
     tone = 'warning'
-    headline = 'Plan reviewer changed'
-    detail = ` — continue review with ${reviewerDisplayLabel}.`
+    headline = t('conversation.collab.reviewer_changed')
+    detail = t('conversation.collab.reviewer_changed_detail', {
+      reviewer: reviewerDisplayLabel,
+    })
   } else if (primaryAction === 'retry' || runFailedOrStopped) {
     tone = 'warning'
-    headline = runStopped ? 'Workflow stopped' : 'Previous step failed'
+    headline = runStopped
+      ? t('conversation.collab.workflow_stopped')
+      : t('conversation.collab.step_failed')
     if (extraNotice) {
       detail = ` — ${extraNotice}`
       consumedExtraNotice = true
     } else {
-      detail = ' — retry this step or guide Lead in chat.'
+      detail = t('conversation.collab.retry_or_guide')
     }
   } else if (primaryAction === 'execute') {
     const approved = collaborationPlanAccepted(task)
     tone = zeroWriterBlocksAnyAction ? 'warning' : approved ? 'ready' : 'neutral'
-    headline = approved ? `${planVersionTag} approved` : `${planVersionTag} ready`
+    headline = approved
+      ? t('conversation.collab.plan_approved', { plan: planVersionTag })
+      : t('conversation.collab.plan_ready', { plan: planVersionTag })
     detail = zeroWriterBlocksAnyAction
-      ? ' — implementation requires a writable role or Lead edit access.'
+      ? t('conversation.collab.detail.need_writer')
       : approved
-        ? ' — ready to implement when you are.'
-        : ' — implement when you are ready.'
+        ? t('conversation.collab.detail.ready_to_implement')
+        : t('conversation.collab.detail.implement_when_ready')
   } else if (primaryAction === 'review_plan') {
     tone = 'neutral'
-    headline = `${planVersionTag} ready`
-    detail = ` — ready for review with ${reviewerDisplayLabel}.`
+    headline = t('conversation.collab.plan_ready', { plan: planVersionTag })
+    detail = t('conversation.collab.detail.ready_for_review', {
+      reviewer: reviewerDisplayLabel,
+    })
   } else if (primaryAction === 'review_code') {
     tone = 'neutral'
-    headline = 'Implementation ready for review'
-    detail = ` — inspect changes with ${reviewerDisplayLabel}.`
+    headline = t('conversation.collab.impl_ready_review')
+    detail = t('conversation.collab.detail.inspect_changes', {
+      reviewer: reviewerDisplayLabel,
+    })
   } else if (primaryAction === 'fix') {
     tone = 'warning'
     const isPlanFix = unresolvedReview?.stage === 'plan_review' || stage === 'plan_review'
-    headline = isPlanFix ? 'Plan changes requested' : 'Review findings ready'
+    headline = isPlanFix
+      ? t('conversation.collab.plan_changes_requested')
+      : t('conversation.collab.review_findings_ready')
     detail = isPlanFix
-      ? ' — update the plan or ask a question below.'
-      : ' — fix issues or ask a question below.'
+      ? t('conversation.collab.detail.update_plan_or_ask')
+      : t('conversation.collab.detail.fix_or_ask')
   } else if (primaryAction === 'resume') {
     tone = 'neutral'
-    headline = 'Workflow paused'
+    headline = t('conversation.collab.workflow_paused')
     if (extraNotice) {
       detail = ` — ${extraNotice}`
       consumedExtraNotice = true
     } else {
-      detail = ' — continue when you are ready.'
+      detail = t('conversation.collab.detail.continue_when_ready')
     }
   } else if (blockedDeliveryNotice) {
     tone = 'warning'
@@ -481,7 +534,7 @@ export const CollaborationActionBar = memo(function CollaborationActionBar({
     consumedExtraNotice = true
   } else {
     tone = 'warning'
-    headline = 'Workflow action needs attention'
+    headline = t('conversation.collab.needs_attention')
   }
 
   const surfaceClass =
@@ -500,9 +553,13 @@ export const CollaborationActionBar = memo(function CollaborationActionBar({
 
   const Icon = tone === 'warning' ? AlertCircle : tone === 'ready' ? CheckCircle2 : FileText
 
+  const zeroWriterParts = zeroWriterBlocksAnyAction
+    ? t('conversation.collab.zero_writer_notice', { settings: '\uE000' }).split('\uE000')
+    : []
+
   return (
     <section
-      aria-label="Workflow next step"
+      aria-label={t('conversation.collab.next_step_aria')}
       data-pact-workflow-action-bar={primaryAction ?? 'notice'}
       data-pact-workflow-tone={tone}
       className={`pact-workflow-action-bar flex flex-col gap-1.5 rounded-panel border px-3 py-2 text-caption ${surfaceClass}`}
@@ -517,7 +574,7 @@ export const CollaborationActionBar = memo(function CollaborationActionBar({
         </p>
         {actions.length ? (
           <div
-            aria-label="Pact Proposal"
+            aria-label={t('conversation.collab.proposal_aria')}
             className="pact-review-actions ml-auto flex shrink-0 flex-wrap items-center gap-1.5"
             data-compact-targets={actions.length > 2}
           >
@@ -534,9 +591,9 @@ export const CollaborationActionBar = memo(function CollaborationActionBar({
               const zeroWriterBlocked = isZeroWriterBlocked(action)
               const draftBlocked = feedbackDraft && action !== 'recover_plan' && !canFixWithDraft
               const title = zeroWriterBlocked
-                ? `${actionText}. Lead is Read-only and no writable role is configured.`
+                ? t('conversation.collab.title_zero_writer', { action: actionText })
                 : draftBlocked
-                  ? `${actionText}. Send or clear your draft first.`
+                  ? t('conversation.collab.title_draft_blocked', { action: actionText })
                   : actionText
               const isPrimaryStyle = index === 0 && !canFixWithDraft
               return (
@@ -560,9 +617,9 @@ export const CollaborationActionBar = memo(function CollaborationActionBar({
                 >
                   {busy ? (
                     action === 'recover_plan' ? (
-                      'Restoring…'
+                      t('conversation.composer.restoring')
                     ) : (
-                      'Sending…'
+                      t('conversation.composer.sending')
                     )
                   ) : agentSeparator === -1 ? (
                     actionText
@@ -595,20 +652,19 @@ export const CollaborationActionBar = memo(function CollaborationActionBar({
           className="flex flex-wrap items-center gap-x-1.5 gap-y-1 pl-6.5 text-caption text-status-warning-foreground"
         >
           <span>
-            Lead is set to Read-only and no role can edit files. Switch Lead to Can edit files or
-            add a writable role in{' '}
+            {zeroWriterParts[0]}
             {onOpenSessionSettings ? (
               <button
                 type="button"
                 onClick={onOpenSessionSettings}
                 className="cursor-pointer font-medium underline underline-offset-2 hover:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
               >
-                Session settings
+                {t('conversation.collab.session_settings_link')}
               </button>
             ) : (
-              'Session settings'
+              t('conversation.collab.session_settings_link')
             )}
-            .
+            {zeroWriterParts[1] ?? ''}
           </span>
         </p>
       ) : null}
@@ -617,11 +673,11 @@ export const CollaborationActionBar = memo(function CollaborationActionBar({
         <p id={draftHintId} className="pl-6.5 text-caption text-tertiary">
           {fixWithDraftActive
             ? canSelectFindings
-              ? 'Send below to ask a question, select findings above for a targeted fix, or click Fix to include your draft.'
-              : 'Send below to ask a question, or click Fix to include your draft.'
+              ? t('conversation.collab.hint.fix_draft_select')
+              : t('conversation.collab.hint.fix_draft')
             : canSelectFindings
-              ? 'Send below to ask a question (findings stay docked after reply), or select findings above to bundle a Fix.'
-              : 'Send or clear your draft before continuing this task.'}
+              ? t('conversation.collab.hint.select_findings')
+              : t('conversation.collab.hint.clear_draft')}
         </p>
       ) : null}
 
@@ -631,16 +687,14 @@ export const CollaborationActionBar = memo(function CollaborationActionBar({
           className="flex flex-wrap items-center gap-x-2 gap-y-1 pl-6.5 text-status-danger-foreground"
         >
           <AlertCircle aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.75} />
-          <span>
-            {planSync ? 'Couldn’t restore that version. Your saved plan is intact.' : actionError}
-          </span>
+          <span>{planSync ? t('conversation.collab.restore_failed') : actionError}</span>
           <button
             type="button"
             disabled={busy || (Boolean(planSync) && (disabled || !actionable))}
             className="min-h-7 cursor-pointer rounded-control px-2 text-caption font-medium text-primary underline underline-offset-2 hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
             onClick={() => (planSync ? void act('recover_plan') : onRefresh())}
           >
-            {busy ? 'Restoring…' : 'Try again'}
+            {busy ? t('conversation.composer.restoring') : t('common.retry')}
           </button>
         </div>
       ) : null}

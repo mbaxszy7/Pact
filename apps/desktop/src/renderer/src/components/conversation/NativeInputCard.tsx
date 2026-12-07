@@ -22,6 +22,7 @@ import {
 
 import type { NativeInputDraft } from './useConversation'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import { useNativeInteractionDetails } from './useNativeInteractionDetails'
 
 const PAGE_FIELDS = 4
@@ -50,6 +51,7 @@ export function NativeInputCard({
     initializeOnly?: boolean,
   ) => void
 }): React.JSX.Element {
+  const { t } = useI18n()
   const reader = useNativeInteractionDetails(request.operationId, request.id)
   const details = reader.details?.kind !== 'approval' ? reader.details : undefined
   const values = draft?.values ?? {}
@@ -60,7 +62,12 @@ export function NativeInputCard({
   const identity = { operationId: request.operationId!, requestId: request.id }
   const agentName = agentDisplayName(agentId)
   const speaker = speakerLabel ?? agentName
-  const heading = `${speaker} needs ${request.kind === 'url' ? 'authorization' : 'your input'}`
+  const heading = t(
+    request.kind === 'url'
+      ? 'conversation.native_input.needs_auth'
+      : 'conversation.native_input.needs_input',
+    { speaker },
+  )
   const load = (): void => {
     setError(undefined)
     reader.retry()
@@ -85,10 +92,10 @@ export function NativeInputCard({
     setBusy(true)
     void onRespond({ ...identity, action, ...(action === 'accept' ? { values } : {}) })
       .then((ok) => {
-        if (!ok) setError('Couldn’t submit your response. Check your entries and try again.')
+        if (!ok) setError(t('conversation.native_input.submit_failed'))
         return undefined
       })
-      .catch(() => setError('Couldn’t send your response. Try again.'))
+      .catch(() => setError(t('conversation.native_input.send_failed')))
       .finally(() => setBusy(false))
   }
   const open = (): void => {
@@ -100,7 +107,7 @@ export function NativeInputCard({
         if (!result.ok) setError(result.error.message)
         return undefined
       })
-      .catch(() => setError('Couldn’t open the sign-in page.'))
+      .catch(() => setError(t('conversation.native_input.open_url_failed')))
       .finally(() => setBusy(false))
   }
   const fieldControl = (field: NativeInputField): React.JSX.Element => {
@@ -165,9 +172,9 @@ export function NativeInputCard({
             <input
               type="text"
               disabled={busy}
-              placeholder="Other answer"
+              placeholder={t('conversation.native_input.other_answer')}
               className={control}
-              aria-label={`${field.label}: other answer`}
+              aria-label={t('conversation.native_input.other_answer_aria', { label: field.label })}
               value={
                 (Array.isArray(value) ? value : []).find(
                   (entry) => !field.options?.some((option) => option.value === entry),
@@ -225,7 +232,7 @@ export function NativeInputCard({
               aria-label={field.label}
               onChange={(event) => change(event.currentTarget.value)}
             >
-              <option value="">Choose an answer</option>
+              <option value="">{t('conversation.native_input.choose_answer')}</option>
               {field.options?.map((option) => (
                 <option key={option.value} value={option.value}>
                   {option.label}
@@ -245,9 +252,9 @@ export function NativeInputCard({
                   : ''
               }
               onChange={(event) => change(event.currentTarget.value)}
-              placeholder="Or write your own answer"
+              placeholder={t('conversation.native_input.write_own_answer')}
               className={control}
-              aria-label={`${field.label}: other answer`}
+              aria-label={t('conversation.native_input.other_answer_aria', { label: field.label })}
             />
           ) : null}
         </div>
@@ -293,7 +300,7 @@ export function NativeInputCard({
   return (
     <section
       className="@container w-full min-w-0 overflow-hidden rounded-message border border-border bg-surface-raised text-caption"
-      aria-label={`${agentName} native input`}
+      aria-label={t('conversation.native_input.aria', { agent: agentName })}
       data-pact-native-input={request.id}
       aria-busy={busy || reader.loading}
     >
@@ -327,7 +334,7 @@ export function NativeInputCard({
                 ) : null}
               </>
             ) : (
-              <p className="mt-1 text-secondary">Loading native request…</p>
+              <p className="mt-1 text-secondary">{t('conversation.native_input.loading')}</p>
             )}
           </div>
         </header>
@@ -341,7 +348,7 @@ export function NativeInputCard({
               />
               <p className="min-w-0 break-all font-medium">{authorizationUrl?.origin}</p>
             </div>
-            <p className="mt-1.5 text-secondary">Sign-in happens in your browser.</p>
+            <p className="mt-1.5 text-secondary">{t('conversation.native_input.signin_browser')}</p>
             <details className="group mt-2 text-secondary">
               <summary className="flex w-fit cursor-pointer list-none items-center gap-1 rounded-control py-1 hover:text-primary focus-visible:outline-2 focus-visible:outline-focus [&::-webkit-details-marker]:hidden">
                 <ChevronDown
@@ -349,7 +356,7 @@ export function NativeInputCard({
                   className="size-3.5 transition-transform group-open:rotate-180"
                   strokeWidth={1.75}
                 />
-                View sign-in URL
+                {t('conversation.native_input.view_url')}
               </summary>
               <p className="mt-1 max-h-24 overflow-auto break-all font-mono text-code text-primary">
                 {details.url}
@@ -391,7 +398,7 @@ export function NativeInputCard({
                 onClick={load}
                 className="ml-2 cursor-pointer rounded-control px-2 py-1 text-primary hover:bg-surface-muted"
               >
-                Retry
+                {t('side_chats.retry')}
               </button>
             ) : null}
           </p>
@@ -405,8 +412,8 @@ export function NativeInputCard({
               disabled={page === 0 || busy}
               onClick={() => onDraftChange(request, { values, page: page - 1 })}
               className={secondaryAction}
-              aria-label="Previous"
-              title="Previous"
+              aria-label={t('common.previous')}
+              title={t('common.previous')}
             >
               <ChevronLeft aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
             </button>
@@ -418,8 +425,8 @@ export function NativeInputCard({
               disabled={page + 1 === pages || busy}
               onClick={() => onDraftChange(request, { values, page: page + 1 })}
               className={secondaryAction}
-              aria-label="Next"
-              title="Next"
+              aria-label={t('common.next')}
+              title={t('common.next')}
             >
               <ChevronRight aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
             </button>
@@ -432,7 +439,7 @@ export function NativeInputCard({
             onClick={() => respond('cancel')}
             className={secondaryAction}
           >
-            Cancel
+            {t('common.cancel')}
           </button>
           {request.kind === 'url' ? (
             <button
@@ -446,7 +453,7 @@ export function NativeInputCard({
               ) : (
                 <ExternalLink aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
               )}
-              Open in browser
+              {t('conversation.native_input.open_browser')}
             </button>
           ) : (
             <button
@@ -456,7 +463,9 @@ export function NativeInputCard({
               className="primary-action-button"
             >
               {busy ? <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" /> : null}
-              {request.kind === 'questions' ? 'Submit answers' : 'Submit details'}
+              {request.kind === 'questions'
+                ? t('conversation.native_input.submit_answers')
+                : t('conversation.native_input.submit_details')}
             </button>
           )}
         </div>

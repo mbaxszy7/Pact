@@ -15,6 +15,7 @@ import {
 
 import type { CurrentPlanDocument } from './CurrentPlanPanel'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import { clearProjectionHighlight, focusProjectionRange } from './message-selection'
 
 export interface ConversationMessageNavigation {
@@ -49,6 +50,11 @@ export interface UseConversationPlanPreviewOptions {
  * CurrentPlanPanel reveal/open/close lifecycle.
  */
 export function useConversationPlanPreview(options: UseConversationPlanPreviewOptions) {
+  const { t } = useI18n()
+  const tRef = useRef(t)
+  useLayoutEffect(() => {
+    tRef.current = t
+  }, [t])
   const {
     sessionId,
     visible,
@@ -275,7 +281,9 @@ export function useConversationPlanPreview(options: UseConversationPlanPreviewOp
             ...(current?.sessionId === requested.sessionId ? current : {}),
             sessionId: requested.sessionId,
             readKey: requested.key,
-            error: response.ok ? 'Plan unavailable.' : response.error.message,
+            error: response.ok
+              ? tRef.current('conversation.plan_panel.unavailable')
+              : response.error.message,
           }))
           return
         }
@@ -304,7 +312,7 @@ export function useConversationPlanPreview(options: UseConversationPlanPreviewOp
             ...(current?.sessionId === requested.sessionId ? current : {}),
             sessionId: requested.sessionId,
             readKey: requested.key,
-            error: 'Plan unavailable.',
+            error: tRef.current('conversation.plan_panel.unavailable'),
           }))
       } finally {
         owner.pending = false
@@ -381,7 +389,10 @@ export function useConversationPlanPreview(options: UseConversationPlanPreviewOp
           task.planVersion !== requested.version ||
           source?.runId !== requested.runId
         ) {
-          setPlanSourcePreview({ key: requested.key, error: 'This plan source is unavailable.' })
+          setPlanSourcePreview({
+            key: requested.key,
+            error: tRef.current('conversation.plan_panel.source_unavailable'),
+          })
           return
         }
         setPlanSourcePreview({
@@ -403,14 +414,18 @@ export function useConversationPlanPreview(options: UseConversationPlanPreviewOp
               planSourceNavigationRef.current?.textBasis === 'plain-visible-v1'
                 ? 'plain-visible-v1'
                 : undefined,
-            status: 'Original version',
+            status: tRef.current('conversation.plan_status.original_version'),
+            statusTone: 'neutral',
           },
         })
         planAvailableCallback.current?.(requested.sessionId, task.id)
         openPlanCallback.current?.()
       } catch {
         if (owner.active && owner.desired === requested)
-          setPlanSourcePreview({ key: requested.key, error: 'This plan source is unavailable.' })
+          setPlanSourcePreview({
+            key: requested.key,
+            error: tRef.current('conversation.plan_panel.source_unavailable'),
+          })
       } finally {
         owner.pending = false
         if (owner.active && owner.desired && owner.desired !== requested) void read()
@@ -454,8 +469,18 @@ export function useConversationPlanPreview(options: UseConversationPlanPreviewOp
     setPlanRefresh((value) => value + 1)
   }, [])
 
-  const sourcePreview =
+  const matchedSourcePreview =
     planSourceKey && planSourcePreview?.key === planSourceKey ? planSourcePreview : undefined
+  const sourcePreview = matchedSourcePreview?.plan
+    ? {
+        ...matchedSourcePreview,
+        plan: {
+          ...matchedSourcePreview.plan,
+          status: t('conversation.plan_status.original_version'),
+          statusTone: 'neutral' as const,
+        },
+      }
+    : matchedSourcePreview
   const latestPlanVersion =
     sourcePreview?.plan &&
     planningTask?.planReference &&

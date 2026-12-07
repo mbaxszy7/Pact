@@ -3,13 +3,15 @@ import { Component, lazy, Suspense, type ReactNode } from 'react'
 
 import { agentDisplayName, type SkillDocument, type SkillSelection } from '@pact/contracts'
 
+import { useI18n } from '../../i18n/LocaleProvider'
+
 const CodeViewer = lazy(async () => {
   const module = await import('../project-file/ProjectCodeViewer')
   return { default: module.ProjectCodeViewer }
 })
 
 class SkillViewerBoundary extends Component<
-  { children: ReactNode; content: string },
+  { children: ReactNode; content: string; fallbackMessage: string },
   { failed: boolean }
 > {
   override state = { failed: false }
@@ -20,7 +22,7 @@ class SkillViewerBoundary extends Component<
     return this.state.failed ? (
       <div className="flex h-full min-h-0 flex-col">
         <output className="shrink-0 border-b border-border p-group text-caption text-secondary">
-          Document viewer is unavailable. Showing Markdown source.
+          {this.props.fallbackMessage}
         </output>
         <pre className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-words p-panel font-mono text-caption text-primary">
           {this.props.content}
@@ -56,10 +58,14 @@ export function SkillDocumentPanel({
   onBackToSideChat?: (() => void) | undefined
   onRetry: () => void
 }): React.JSX.Element {
+  const { t } = useI18n()
   const label = agentDisplayName(state.skill.agentId)
   const document = state.document
   return (
-    <section className="flex h-full min-h-0 flex-col" aria-label="Skill document">
+    <section
+      className="flex h-full min-h-0 flex-col"
+      aria-label={t('conversation.skill_panel.aria')}
+    >
       {onBackToSideChat ? (
         <div className="flex h-10 shrink-0 items-center border-b border-border px-3">
           <button
@@ -68,7 +74,7 @@ export function SkillDocumentPanel({
             onClick={onBackToSideChat}
           >
             <ChevronLeft aria-hidden="true" className="size-4" strokeWidth={1.75} />
-            Back to side chat
+            {t('file.back_to_side_chat')}
           </button>
         </div>
       ) : null}
@@ -90,7 +96,11 @@ export function SkillDocumentPanel({
           <button
             type="button"
             className="grid size-8 place-items-center rounded-control text-secondary hover:bg-surface-muted"
-            aria-label={expanded ? 'Restore Skill preview' : 'Expand Skill preview'}
+            aria-label={
+              expanded
+                ? t('conversation.skill_panel.restore_aria')
+                : t('conversation.skill_panel.expand_aria')
+            }
             onClick={() => onExpandedChange(!expanded)}
           >
             {expanded ? (
@@ -102,7 +112,7 @@ export function SkillDocumentPanel({
           <button
             type="button"
             className="grid size-8 place-items-center rounded-control text-secondary hover:bg-surface-muted"
-            aria-label="Close Skill preview"
+            aria-label={t('conversation.skill_panel.close_aria')}
             onClick={onClose}
           >
             <X aria-hidden="true" className="size-4" />
@@ -110,7 +120,9 @@ export function SkillDocumentPanel({
         </div>
       </header>
       {state.loading ? (
-        <output className="p-panel text-caption text-secondary">Loading Skill document…</output>
+        <output className="p-panel text-caption text-secondary">
+          {t('conversation.skill_panel.loading')}
+        </output>
       ) : state.error ? (
         <div role="alert" className="p-panel text-caption text-secondary">
           <p>{state.error}</p>
@@ -120,23 +132,30 @@ export function SkillDocumentPanel({
             className="mt-group inline-flex min-h-8 items-center gap-2 rounded-control border border-border px-3 text-primary"
           >
             <RotateCcw aria-hidden="true" className="size-3.5" />
-            Try again
+            {t('common.retry')}
           </button>
         </div>
       ) : document?.status === 'unavailable' ? (
         <div className="space-y-group p-panel text-caption leading-relaxed text-secondary">
-          <p>The agent didn’t provide Markdown documentation for this skill.</p>
+          <p>{t('conversation.skill_panel.no_markdown')}</p>
           <p>{document.description}</p>
-          {document.argumentHint ? <p>Arguments: {document.argumentHint}</p> : null}
+          {document.argumentHint ? (
+            <p>{t('conversation.skill_panel.arguments', { hint: document.argumentHint })}</p>
+          ) : null}
         </div>
       ) : document?.status === 'available' ? (
         <div className="min-h-0 flex-1">
           <SkillViewerBoundary
             key={`${document.skillId}:${document.contentHash}`}
             content={document.content}
+            fallbackMessage={t('conversation.skill_panel.viewer_unavailable')}
           >
             <Suspense
-              fallback={<p className="p-panel text-caption text-secondary">Opening document…</p>}
+              fallback={
+                <p className="p-panel text-caption text-secondary">
+                  {t('conversation.skill_panel.opening')}
+                </p>
+              }
             >
               <CodeViewer
                 path={`skill-${state.sessionId}-${document.agentId}-${document.skillId}-${document.contentHash}/SKILL.md`}

@@ -1,6 +1,6 @@
 import type { QueryClient } from '@tanstack/react-query'
 
-import { useCallback, useEffect, useRef } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef } from 'react'
 
 import type {
   ConversationPage,
@@ -20,6 +20,7 @@ import { parseComposerCommandPrefix, userInformationDeclarationSchema } from '@p
 import type { ComposerResidencyStore } from './composer-residency-store'
 import type { ConversationProjectionController } from './conversation-projection-controller'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import { RpcError, unwrapRpcResult } from '../../query-client'
 import { assertComposerEditLengths, composerEncodedTextBytes } from './composer-capacity'
 import { composerRouteIntent } from './composer-document'
@@ -64,6 +65,11 @@ export interface ConversationActionsHost {
  * flows, side-chat sync-back, prepared-information cancellation, and native interaction responses.
  */
 export function useConversationActions(host: ConversationActionsHost) {
+  const { t } = useI18n()
+  const tRef = useRef(t)
+  useLayoutEffect(() => {
+    tRef.current = t
+  }, [t])
   const {
     sessionId,
     visible,
@@ -127,9 +133,7 @@ export function useConversationActions(host: ConversationActionsHost) {
       hasDecisionAnswers(draftAnswers) &&
       !sameDecision(draftAnswers?.reference, decision.reference)
     ) {
-      onNotice(
-        'Saved answers belong to an earlier request. Keep them in your message or discard them before answering the current questions.',
-      )
+      onNotice(t('conversation.actions.stale_answers'))
       return false
     }
     const answers =
@@ -159,13 +163,13 @@ export function useConversationActions(host: ConversationActionsHost) {
             composerStore.getDraftsBySession()[sessionId]?.queueReturnOperationId ||
             composerStore.getDraftsBySession()[sessionId]?.images?.length))
       ) {
-        onNotice('This saved input cannot be sent in this context. Your draft was kept.')
+        onNotice(t('conversation.actions.saved_input_blocked'))
         return false
       }
     }
     const images = decision ? [] : (composerStore.getDraftsBySession()[sessionId]?.images ?? [])
     if (images.some((image) => image.status !== 'ready' || !image.image)) {
-      onNotice('Wait for images to finish preparing, or remove an image that could not be added.')
+      onNotice(t('conversation.actions.wait_images'))
       return false
     }
     const imageIds = images.map((entry) => entry.image!.id)
@@ -174,7 +178,7 @@ export function useConversationActions(host: ConversationActionsHost) {
     if (!decision && draftsReadyRevision !== currentRevision) {
       composerStore.updateSessionOperations(sessionId, (current) => ({
         ...current,
-        error: 'Comment drafts are still loading. Try again in a moment.',
+        error: t('conversation.review_fix.drafts_loading'),
       }))
       return false
     }
@@ -190,11 +194,10 @@ export function useConversationActions(host: ConversationActionsHost) {
         pending.askOnly !== undefined ||
         JSON.stringify(pending.replaceTask) !== JSON.stringify(replaceTask))
     ) {
-      pending.acknowledgementError =
-        'Confirm the previous message before sending different content.'
+      pending.acknowledgementError = t('conversation.actions.confirm_previous')
       composerStore.updateSessionOperations(sessionId, (current) => ({
         ...current,
-        error: 'Confirm the previous message before sending different content.',
+        error: t('conversation.actions.confirm_previous'),
       }))
       return false
     }
@@ -303,11 +306,11 @@ export function useConversationActions(host: ConversationActionsHost) {
             clientMessageId,
             content,
             controller,
-            cancelErrorMessage: 'Sending was cancelled or timed out. Your draft was kept.',
-            startErrorMessage: 'Couldn’t start sending this message. Your draft was kept.',
-            appendErrorMessage: 'Couldn’t send all of this message. Your draft was kept.',
-            sealErrorMessage: 'Couldn’t finish sending this message. Your draft was kept.',
-            cancelledCheckErrorMessage: 'Sending was cancelled. Your draft was kept.',
+            cancelErrorMessage: t('conversation.actions.send_cancelled_timeout'),
+            startErrorMessage: t('conversation.actions.send_start_failed'),
+            appendErrorMessage: t('conversation.actions.send_append_failed'),
+            sealErrorMessage: t('conversation.actions.send_seal_failed'),
+            cancelledCheckErrorMessage: t('conversation.actions.send_cancelled'),
             onInputId: (id) => {
               frozen.inputId = id
             },
@@ -337,7 +340,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         }
         if (result.error.code === 'NATIVE_CONTEXT_CHECK_FAILED') {
           composerStore.deletePendingSubmission(sessionId)
-          onErrorNotice("Pact couldn't check the Agent's Native Session. Your draft is still here.")
+          onErrorNotice(t('conversation.actions.native_check_failed'))
           return false
         }
         if (
@@ -347,8 +350,8 @@ export function useConversationActions(host: ConversationActionsHost) {
           composerStore.deletePendingSubmission(sessionId)
           onErrorNotice(
             result.error.code === 'CONTEXT_TOO_LARGE'
-              ? 'The full context is too large to send. Your draft is still here.'
-              : "Pact couldn't load the required context. Your draft is still here.",
+              ? t('conversation.actions.context_too_large')
+              : t('conversation.actions.context_unavailable'),
           )
           return false
         }
@@ -369,7 +372,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         !result.value.sessionIssues?.agents.some((issue) => issue.phase === 'background_working') &&
         !result.value.messages.some((item) => item.message.id === clientMessageId)
       )
-        onInfoNotice("Your message is queued until the current Agent's work finishes.")
+        onInfoNotice(t('conversation.actions.message_queued'))
       if (result.value.sessionId === sessionId) {
         composerStore.settleSubmission(sessionId, clientMessageId)
       }
@@ -380,10 +383,10 @@ export function useConversationActions(host: ConversationActionsHost) {
       if (outstanding?.operationId !== operationId) return true
       if (!didSubmit) composerStore.deletePendingSubmission(sessionId)
       outstanding.acknowledgementError =
-        error instanceof Error ? error.message : 'The message could not be sent.'
+        error instanceof Error ? error.message : t('conversation.actions.send_failed')
       composerStore.updateSessionOperations(sessionId, (current) => ({
         ...current,
-        error: error instanceof Error ? error.message : 'The message could not be sent.',
+        error: error instanceof Error ? error.message : t('conversation.actions.send_failed'),
       }))
       return false
     } finally {
@@ -437,14 +440,14 @@ export function useConversationActions(host: ConversationActionsHost) {
     const expectedRevision = draft?.revision ?? 0
     const images = draft?.images ?? []
     if (images.some((image) => image.status !== 'ready' || !image.image)) {
-      onNotice('Wait for images to finish preparing, or remove an image that could not be added.')
+      onNotice(t('conversation.actions.wait_images'))
       return undefined
     }
     const imageIds = images.map((entry) => entry.image!.id)
     const content = composerSnapshot.trim()
     const hasDraftComments = commentIds.length > 0 || draftHasMore || draftHasEarlier
     if (content.length === 0 && imageIds.length === 0 && !hasDraftComments) {
-      onNotice('Write a message before sending to the main chat.')
+      onNotice(t('conversation.composer.write_before_main'))
       return undefined
     }
     const currentRevision = projection.getWindow()?.view.commentsRevision
@@ -452,7 +455,7 @@ export function useConversationActions(host: ConversationActionsHost) {
     if (draftsReadyRevision !== currentRevision) {
       composerStore.updateSessionOperations(ownerSessionId, (current) => ({
         ...current,
-        error: 'Comment drafts are still loading. Try again in a moment.',
+        error: t('conversation.review_fix.drafts_loading'),
       }))
       return undefined
     }
@@ -516,9 +519,7 @@ export function useConversationActions(host: ConversationActionsHost) {
           ) {
             return verifiedPrevious.value
           }
-          onNotice(
-            'Your previous message was already sent to the main chat. Send again if you also want to send your edits.',
-          )
+          onNotice(t('conversation.actions.sync_already_sent'))
           return undefined
         }
         // Once dispatched, both a transport error and ok(null) leave the prior operation
@@ -526,9 +527,8 @@ export function useConversationActions(host: ConversationActionsHost) {
         // it or mint a second operationId while its outcome is still unknown.
         if (!sameSyncMainPayload(preserved, currentPayload)) {
           const unresolvedMessage = !verifiedPrevious?.ok
-            ? (verifiedPrevious?.error?.message ??
-              'Could not verify whether your previous message finished sending. Try again.')
-            : 'Your previous message to the main chat has not finished confirming yet. Wait a moment or retry sending it before sending a different message.'
+            ? (verifiedPrevious?.error?.message ?? t('conversation.actions.sync_verify_failed'))
+            : t('conversation.actions.sync_unconfirmed')
           onErrorNotice(unresolvedMessage)
           composerStore.updateSessionOperations(ownerSessionId, (current) => ({
             ...current,
@@ -584,8 +584,7 @@ export function useConversationActions(host: ConversationActionsHost) {
           }
         }
         if (pendingSyncMainRef.current.size >= MAX_PENDING_SYNC_MAIN_SESSIONS) {
-          const capacityMessage =
-            'Too many side chats have unconfirmed messages waiting for verification. Retry or wait for one to finish.'
+          const capacityMessage = t('conversation.actions.sync_capacity')
           onErrorNotice(capacityMessage)
           composerStore.updateSessionOperations(ownerSessionId, (current) => ({
             ...current,
@@ -655,11 +654,11 @@ export function useConversationActions(host: ConversationActionsHost) {
             clientMessageId: pendingEntry.operationId,
             content: pendingEntry.content,
             controller,
-            cancelErrorMessage: 'Sending was cancelled or timed out. Your draft was kept.',
-            startErrorMessage: 'Couldn’t start sending this message. Your draft was kept.',
-            appendErrorMessage: 'Couldn’t send all of this message. Your draft was kept.',
-            sealErrorMessage: 'Couldn’t finish sending this message. Your draft was kept.',
-            cancelledCheckErrorMessage: 'Sending was cancelled. Your draft was kept.',
+            cancelErrorMessage: t('conversation.actions.send_cancelled_timeout'),
+            startErrorMessage: t('conversation.actions.send_start_failed'),
+            appendErrorMessage: t('conversation.actions.send_append_failed'),
+            sealErrorMessage: t('conversation.actions.send_seal_failed'),
+            cancelledCheckErrorMessage: t('conversation.actions.send_cancelled'),
             onInputId: (id) => {
               preparedInputId = id
               if (pendingEntry) pendingEntry.inputId = id
@@ -680,7 +679,7 @@ export function useConversationActions(host: ConversationActionsHost) {
           controller.signal.aborted ||
           pendingSyncMainRef.current.get(ownerSessionId) !== pendingEntry
         ) {
-          throw new Error('Sending was cancelled. Your draft was kept.')
+          throw new Error(t('conversation.actions.send_cancelled'))
         }
       }
 
@@ -719,9 +718,7 @@ export function useConversationActions(host: ConversationActionsHost) {
           composerStore.releaseSubmittedDraft(pendingEntry.operationId)
           keepRemoteInput = false
         }
-        const message = result.ok
-          ? 'The message could not be sent to the main chat.'
-          : result.error.message
+        const message = result.ok ? t('conversation.actions.sync_failed') : result.error.message
         onErrorNotice(message)
         composerStore.updateSessionOperations(ownerSessionId, (current) => ({
           ...current,
@@ -756,8 +753,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         }
         keepRemoteInput = false
       }
-      const message =
-        error instanceof Error ? error.message : 'The message could not be sent to the main chat.'
+      const message = error instanceof Error ? error.message : t('conversation.actions.sync_failed')
       onErrorNotice(message)
       composerStore.updateSessionOperations(ownerSessionId, (current) => ({
         ...current,
@@ -793,8 +789,7 @@ export function useConversationActions(host: ConversationActionsHost) {
     if (composerStore.getActiveSessionId() !== ownerSessionId || !projection.isProjectionActive())
       return
     projection.bumpDraftReloadToken()
-    if (result.isError)
-      throw new Error('Comment drafts could not be refreshed. Your input is kept.')
+    if (result.isError) throw new Error(t('conversation.actions.comments_refresh_failed'))
   }
 
   const saveCommentDraft = async (
@@ -815,11 +810,14 @@ export function useConversationActions(host: ConversationActionsHost) {
       return patch.commentDraftReceipt?.commentId ?? false
     } catch (error) {
       if (error instanceof RpcError && error.code === 'CONFLICT') {
-        let message = 'Comment drafts refreshed. Your input is kept; review it and add again.'
+        let message = t('conversation.actions.comments_refreshed_add')
         try {
           await refreshConflictedDrafts(input.sessionId)
         } catch (refreshError) {
-          message = refreshError instanceof Error ? refreshError.message : 'Comment refresh failed.'
+          message =
+            refreshError instanceof Error
+              ? refreshError.message
+              : t('conversation.actions.comment_refresh_failed_short')
         }
         composerStore.updateSessionOperations(input.sessionId, (current) => ({
           ...current,
@@ -829,7 +827,8 @@ export function useConversationActions(host: ConversationActionsHost) {
       }
       composerStore.updateSessionOperations(sessionId, (current) => ({
         ...current,
-        error: error instanceof Error ? error.message : 'The Comment draft could not be saved.',
+        error:
+          error instanceof Error ? error.message : t('conversation.actions.comment_save_failed'),
       }))
       return false
     }
@@ -851,11 +850,14 @@ export function useConversationActions(host: ConversationActionsHost) {
       return true
     } catch (error) {
       if (error instanceof RpcError && error.code === 'CONFLICT') {
-        let message = 'Comment drafts refreshed. Review the updated draft before removing it.'
+        let message = t('conversation.actions.comments_refreshed_remove')
         try {
           await refreshConflictedDrafts(sessionId)
         } catch (refreshError) {
-          message = refreshError instanceof Error ? refreshError.message : 'Comment refresh failed.'
+          message =
+            refreshError instanceof Error
+              ? refreshError.message
+              : t('conversation.actions.comment_refresh_failed_short')
         }
         composerStore.updateSessionOperations(sessionId, (current) => ({
           ...current,
@@ -865,7 +867,8 @@ export function useConversationActions(host: ConversationActionsHost) {
       }
       composerStore.updateSessionOperations(sessionId, (current) => ({
         ...current,
-        error: error instanceof Error ? error.message : 'The Comment draft could not be removed.',
+        error:
+          error instanceof Error ? error.message : t('conversation.actions.comment_remove_failed'),
       }))
       return false
     }
@@ -912,7 +915,7 @@ export function useConversationActions(host: ConversationActionsHost) {
       projection.cachePatch(result.value)
       return true
     } catch (error) {
-      onNotice(error instanceof Error ? error.message : 'Undo could not finish.')
+      onNotice(error instanceof Error ? error.message : t('conversation.actions.undo_failed'))
       return false
     }
   }
@@ -935,7 +938,7 @@ export function useConversationActions(host: ConversationActionsHost) {
       projection.cachePatch(result.value)
       return true
     } catch {
-      onNotice('The permission decision could not be delivered. Nothing was approved.')
+      onNotice(t('conversation.actions.permission_not_delivered'))
       return false
     }
   }
@@ -952,7 +955,7 @@ export function useConversationActions(host: ConversationActionsHost) {
       projection.cachePatch(result.value)
       return true
     } catch {
-      onNotice('The native response could not be delivered.')
+      onNotice(t('conversation.actions.native_response_failed'))
       return false
     }
   }
@@ -977,7 +980,7 @@ export function useConversationActions(host: ConversationActionsHost) {
       projection.cachePatch(result.value)
       return true
     } catch {
-      onErrorNotice('The delegation decision could not be delivered. Try again.')
+      onErrorNotice(t('conversation.actions.delegation_failed'))
       return false
     }
   }
@@ -998,7 +1001,7 @@ export function useConversationActions(host: ConversationActionsHost) {
       projection.cachePatch(result.value)
       return true
     } catch {
-      onErrorNotice('The session policy could not be updated. Try again.')
+      onErrorNotice(t('conversation.actions.policy_update_failed'))
       return false
     }
   }
@@ -1040,13 +1043,13 @@ export function useConversationActions(host: ConversationActionsHost) {
     try {
       const checked = await inspectNativeContext(entry.delivery.runId, entry.recipient)
       if (!checked || projection.getWindow()?.view.queue?.input?.id === entry.id) {
-        onNotice('The original delivery is still unconfirmed. Nothing was resent.')
+        onNotice(t('conversation.actions.delivery_unconfirmed'))
         return false
       }
       return true
     } catch (error) {
       onNotice(
-        error instanceof Error ? error.message : 'The original delivery could not be checked.',
+        error instanceof Error ? error.message : t('conversation.actions.delivery_check_failed'),
       )
       return false
     }
@@ -1066,9 +1069,7 @@ export function useConversationActions(host: ConversationActionsHost) {
     } catch (error) {
       throw error instanceof Error
         ? error
-        : new Error(
-            'The Native Session rebuild request could not be delivered. The binding was kept.',
-          )
+        : new Error(t('conversation.actions.rebuild_not_delivered'))
     }
   }
 
@@ -1115,11 +1116,7 @@ export function useConversationActions(host: ConversationActionsHost) {
                 })
       const result = await new Promise<Awaited<typeof request>>((resolve, reject) => {
         const abort = () =>
-          reject(
-            new Error(
-              'The queue action could not be confirmed. Check its status before trying again.',
-            ),
-          )
+          reject(new Error(t('conversation.actions.queue_action_unconfirmed_check')))
         owner.controller.signal.addEventListener('abort', abort, { once: true })
         if (owner.controller.signal.aborted) abort()
         void request
@@ -1132,7 +1129,9 @@ export function useConversationActions(host: ConversationActionsHost) {
     } catch (error) {
       if (composerStore.getActiveSessionId() === sessionId) {
         onNotice(
-          error instanceof Error ? error.message : 'The queue action could not be confirmed.',
+          error instanceof Error
+            ? error.message
+            : t('conversation.actions.queue_action_unconfirmed'),
         )
         void refetchConversation({ cancelRefetch: false })
       }
@@ -1173,7 +1172,7 @@ export function useConversationActions(host: ConversationActionsHost) {
       returned?.state === 'installed' &&
       returned.installedCommentsRevision === commentsRevision
     if (replay && !returned.claimId) {
-      onNotice('The original restoration receipt is unavailable. Your current draft was kept.')
+      onNotice(t('conversation.actions.restore_receipt_unavailable'))
       return false
     }
     const claimId = replay
@@ -1186,12 +1185,7 @@ export function useConversationActions(host: ConversationActionsHost) {
     const timeout = window.setTimeout(() => owner.controller.abort(), 10_000)
     const bounded = async <T>(task: Promise<T>): Promise<T> =>
       new Promise((resolve, reject) => {
-        const abort = () =>
-          reject(
-            new Error(
-              'Returning the message was cancelled or timed out. The message remains available to restore.',
-            ),
-          )
+        const abort = () => reject(new Error(t('conversation.actions.return_cancelled_timeout')))
         owner.controller.signal.addEventListener('abort', abort, { once: true })
         if (owner.controller.signal.aborted) abort()
         void task
@@ -1213,9 +1207,7 @@ export function useConversationActions(host: ConversationActionsHost) {
           ),
         )
         if (patch.queue?.returnedInput?.operationId !== operationId)
-          throw new Error(
-            'The returned message could not be confirmed. Refresh its status before restoring it.',
-          )
+          throw new Error(t('conversation.actions.return_unconfirmed'))
         projection.cachePatch(patch)
       }
       let chars = 0,
@@ -1228,7 +1220,7 @@ export function useConversationActions(host: ConversationActionsHost) {
       const chunks: string[] = []
       while (true) {
         if (owner.controller.signal.aborted)
-          throw new Error('Message restoration was cancelled or timed out.')
+          throw new Error(t('conversation.actions.restore_cancelled_timeout'))
         const page: ConversationPage = unwrapRpcResult(
           // oxlint-disable-next-line no-await-in-loop -- Body and Comment cursors advance together under one ten-second owner.
           await bounded(
@@ -1253,14 +1245,14 @@ export function useConversationActions(host: ConversationActionsHost) {
           page.nextOffset !== offset + page.text.length ||
           (page.hasMore && (!page.text || page.nextOffset <= offset))
         )
-          throw new Error('The returned message changed or could not load. Try restoring it again.')
+          throw new Error(t('conversation.actions.return_changed'))
         if (first) {
           restoredImages = page.images ?? []
           restoredSkills = page.skills ?? []
           restoredRoute = page.route
           first = false
         } else if (JSON.stringify(restoredRoute) !== JSON.stringify(page.route)) {
-          throw new Error('The returned message routing changed while loading.')
+          throw new Error(t('conversation.actions.return_routing_changed'))
         }
         chars += page.text.length
         assertComposerEditLengths(draft.text.length, chars)
@@ -1268,14 +1260,14 @@ export function useConversationActions(host: ConversationActionsHost) {
         offset = page.nextOffset
         for (const comment of page.comments) {
           if (afterPosition !== undefined && comment.position <= afterPosition)
-            throw new Error('The returned Comments did not advance.')
+            throw new Error(t('conversation.actions.return_comments_stalled'))
           afterPosition = comment.position
         }
         if (
           page.commentsNextPosition !== null &&
           (!page.comments.length || page.commentsNextPosition !== afterPosition)
         )
-          throw new Error('The returned Comment cursor did not advance.')
+          throw new Error(t('conversation.actions.return_cursor_stalled'))
         if (!page.hasMore && page.commentsNextPosition === null) break
       }
       if (
@@ -1304,7 +1296,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         fresh.view.queue?.returnedInput?.operationId !== operationId ||
         fresh.view.commentsRevision !== commentsRevision
       )
-        throw new Error('The returned message or Comment drafts changed while loading.')
+        throw new Error(t('conversation.actions.return_drafts_changed'))
       const patch = unwrapRpcResult(
         await bounded(
           window.pact.returnQueuedConversationMessage({
@@ -1325,7 +1317,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         receipt.state !== 'installed' ||
         receipt.installedCommentsRevision === undefined
       )
-        throw new Error('The original restoration could not be confirmed. Your draft was kept.')
+        throw new Error(t('conversation.actions.return_claim_unconfirmed'))
       projection.cachePatch(patch)
       if (
         owner.controller.signal.aborted ||
@@ -1347,9 +1339,7 @@ export function useConversationActions(host: ConversationActionsHost) {
     } catch (error) {
       if (composerStore.getActiveSessionId() === sessionId) {
         onNotice(
-          error instanceof Error
-            ? error.message
-            : 'The returned message remains available to restore.',
+          error instanceof Error ? error.message : t('conversation.actions.return_still_available'),
         )
         void refetchConversation({ cancelRefetch: false })
       }
@@ -1419,7 +1409,8 @@ export function useConversationActions(host: ConversationActionsHost) {
       const timeout = setTimeout(() => owner.controller.abort(), 10_000)
       const bounded = async <T>(task: Promise<T>): Promise<T> =>
         new Promise((resolve, reject) => {
-          const abort = () => reject(new Error('Input restoration was cancelled or timed out.'))
+          const abort = () =>
+            reject(new Error(tRef.current('conversation.actions.input_restore_timeout')))
           owner.controller.signal.addEventListener('abort', abort, { once: true })
           if (owner.controller.signal.aborted) abort()
           void task
@@ -1437,7 +1428,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         let first = true
         while (true) {
           if (owner.controller.signal.aborted)
-            throw new Error('Input restoration was cancelled or timed out.')
+            throw new Error(tRef.current('conversation.actions.input_restore_timeout'))
           const page = unwrapRpcResult(
             // oxlint-disable-next-line no-await-in-loop -- Original input parts are ordered and share one ten-second owner.
             await bounded(
@@ -1456,7 +1447,7 @@ export function useConversationActions(host: ConversationActionsHost) {
             page.nextOffset < offset ||
             (page.hasMore && (page.nextOffset === offset || !page.text))
           )
-            throw new Error('Invalid returned input page.')
+            throw new Error(tRef.current('conversation.actions.invalid_returned_page'))
           if (first) {
             restoredImages = page.images ?? []
             restoredSkills = page.skills ?? []
@@ -1565,7 +1556,7 @@ export function useConversationActions(host: ConversationActionsHost) {
           onNotice(
             error instanceof Error
               ? error.message
-              : 'The previous input remains available to restore.',
+              : tRef.current('conversation.actions.prev_input_available'),
           )
         return false
       } finally {
@@ -1643,7 +1634,9 @@ export function useConversationActions(host: ConversationActionsHost) {
       )
       return true
     } catch (error) {
-      onNotice(error instanceof Error ? error.message : 'Input recovery is still available.')
+      onNotice(
+        error instanceof Error ? error.message : t('conversation.actions.recovery_still_available'),
+      )
       return false
     }
   }
@@ -1688,7 +1681,7 @@ export function useConversationActions(host: ConversationActionsHost) {
       composerStore.updateSessionOperations(sessionId, (current) => ({
         ...current,
         stoppingOperationId: undefined,
-        error: error instanceof Error ? error.message : 'The Run could not be stopped.',
+        error: error instanceof Error ? error.message : t('conversation.actions.stop_failed'),
       }))
       return false
     }

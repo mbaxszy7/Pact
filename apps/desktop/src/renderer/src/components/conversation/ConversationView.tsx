@@ -26,7 +26,6 @@ import {
   LEAD_ROLE_ID,
   otherAgent,
   parseComposerCommandPrefix,
-  RETIRED_ALL_MENTION_ERROR,
   resolveActiveRoles,
   resolveAdvisorRole,
   resolveLegacyCompatibleTaskStageRoles,
@@ -50,6 +49,7 @@ import type {
 import type { ComposerEdit, ComposerSkillOption } from './useSkillComposer'
 
 import { MESSAGE_ANCHOR_TEXT_BASIS } from '../../../../shared/message-anchor-text'
+import { useI18n } from '../../i18n/LocaleProvider'
 import { CollaborationActionBar, PlanRecoveryTakeoverCard } from './CollaborationActionBar'
 import {
   composerDifference,
@@ -74,8 +74,10 @@ import {
   EMPTY_IMAGES,
   EMPTY_SKILLS,
   ignoreSkillChanges,
+  localizeBuiltinAdvisorName,
   mentionQueryAt,
   resolvePlanStatusLabel,
+  resolvePlanStatusTone,
   resolveSessionRoleLabel,
   sha256Hex,
   type MentionOption,
@@ -391,6 +393,7 @@ export function ConversationView({
   worktreeDelivery,
   messageNavigation,
 }: ConversationViewProps): React.JSX.Element {
+  const { t } = useI18n()
   const [forkPoint, setForkPoint] = useState<{
     sourceSessionId: string
     messageId: string
@@ -623,15 +626,15 @@ export function ConversationView({
   const responseInProgress = Boolean(respondingAgentId) || stopping
   const showStop = stopping || (!recoveryLocked && Boolean(respondingAgentId || backgroundStop))
   const respondingRoleLabel = activeRun
-    ? resolveSessionRoleLabel(session.settings, activeRun)
+    ? resolveSessionRoleLabel(session.settings, activeRun, { t })
     : respondingAgentId
-      ? resolveSessionRoleLabel(session.settings, { agentId: respondingAgentId })
+      ? resolveSessionRoleLabel(session.settings, { agentId: respondingAgentId }, { t })
       : undefined
   const stopLabel = stopping
-    ? 'Stopping…'
+    ? t('conversation.stop.stopping')
     : respondingRoleLabel
-      ? `Stop ${respondingRoleLabel} response`
-      : 'Stop background work'
+      ? t('conversation.stop.role', { role: respondingRoleLabel })
+      : t('conversation.stop.background')
   const requestStop = (): Promise<boolean> => onStop(respondingAgentId ? undefined : backgroundStop)
   const continuationBlocked =
     inputGate !== 'open' || backgroundWorking || backgroundCheckNeeded || stopping
@@ -719,10 +722,10 @@ export function ConversationView({
     !queuedInput.workflowCommand,
   )
   const steerUnavailableReason = queuedInput?.workflowCommand
-    ? 'New workflows wait until the current response finishes.'
+    ? t('conversation.steer.workflow_wait')
     : activeRun && (activeRun.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID
-      ? 'Steer is only available while the Lead Agent is responding.'
-      : 'Steer is available only for the Agent currently responding.'
+      ? t('conversation.steer.lead_only')
+      : t('conversation.steer.current_only')
   const sharedComposerBlocked =
     recoveryLocked ||
     Boolean(history.restoringInput) ||
@@ -804,8 +807,8 @@ export function ConversationView({
       : session.settings.lead.agentId
   const primaryName = agentName(activePair[0])
   const availableMentionOptions = useMemo(
-    () => buildMentionOptions(session.settings.roles, isSideChat),
-    [session.settings.roles, isSideChat],
+    () => buildMentionOptions(session.settings.roles, isSideChat, t),
+    [session.settings.roles, isSideChat, t],
   )
   const filteredMentionOptions = availableMentionOptions.filter((option) => {
     const allowed = option.token === '@Main' ? effectiveMainSyncEnabled : agentActionsEnabled
@@ -939,13 +942,13 @@ export function ConversationView({
 
         const target = latestProtective ?? latestFallback
         if (!target) {
-          onNotice('No recovery snapshot was found for this session.')
+          onNotice(t('conversation.recovery.none_found'))
           return
         }
         onRequestRestoreCheckpoint(target.id)
       } catch {
         if (recoveryMountedRef.current && recoverySessionIdRef.current === requestedSessionId) {
-          onNotice('Couldn’t look up recovery snapshots right now. Try again.')
+          onNotice(t('conversation.recovery.lookup_failed'))
         }
       } finally {
         if (recoveryMountedRef.current) {
@@ -956,7 +959,7 @@ export function ConversationView({
       }
     }
     void lookupRecovery()
-  }, [onNotice, onRequestRestoreCheckpoint, recoveringWorkspace, session.id])
+  }, [onNotice, onRequestRestoreCheckpoint, recoveringWorkspace, session.id, t])
 
   const {
     transcriptRef,
@@ -1077,9 +1080,31 @@ export function ConversationView({
     if (isSideChat || !composerPrefix.pact || composerPrefix.error) return undefined
     const activeRoles = resolveActiveRoles(session.settings.roles)
     const advisorRole = resolveAdvisorRole(activeRoles)
-    const advisorLabel = advisorRole?.displayName ?? 'Chief Advisor'
+    const advisorLabel =
+      (advisorRole
+        ? localizeBuiltinAdvisorName(
+            advisorRole.displayName,
+            {
+              roleId: advisorRole.id,
+              roleSlug: advisorRole.slug,
+              isBuiltin: advisorRole.isBuiltin,
+            },
+            t,
+          )
+        : undefined) ?? t('session_settings.builtin_advisor_name')
     const explicitRole = composerPrefix.roleSlug
       ? resolveRoleBySlug(activeRoles, composerPrefix.roleSlug)
+      : undefined
+    const explicitRoleLabel = explicitRole
+      ? (localizeBuiltinAdvisorName(
+          explicitRole.displayName,
+          {
+            roleId: explicitRole.id,
+            roleSlug: explicitRole.slug,
+            isBuiltin: explicitRole.isBuiltin,
+          },
+          t,
+        ) ?? explicitRole.displayName)
       : undefined
     const inTaskReviewHint =
       composerPrefix.pact === 'review' &&
@@ -1088,8 +1113,11 @@ export function ConversationView({
       isCollaborationOpenMode(unfinishedTask) &&
       (unfinishedTask.kind === 'plan' || unfinishedTask.kind === 'build')
     if (inTaskReviewHint) {
-      if (explicitRole) {
-        return `${explicitRole.displayName} (@${explicitRole.slug}) reviews code (read-only).`
+      if (explicitRole && explicitRoleLabel) {
+        return t('conversation.hint.role_reviews_code_ro', {
+          name: explicitRoleLabel,
+          slug: explicitRole.slug,
+        })
       }
       const taskRoles = resolveLegacyCompatibleTaskStageRoles(unfinishedTask)
       const taskPair: readonly [RuntimeAgentId, RuntimeAgentId] =
@@ -1108,19 +1136,25 @@ export function ConversationView({
           : resolveSessionRoleLabel(
               session.settings,
               { agentId: fallbackReviewer },
-              { preferAdvisor: true },
+              { preferAdvisor: true, t },
             )
-      return `${fallbackLabel} reviews code.`
+      return t('conversation.hint.fallback_reviews_code', { label: fallbackLabel })
     }
     if (!composerPrefix.roleSlug) return undefined
-    if (!explicitRole) return undefined
+    if (!explicitRole || !explicitRoleLabel) return undefined
     if (composerPrefix.pact === 'plan') {
       if (explicitRole.capability !== 'read_only') {
-        return `Plan reviewer @${explicitRole.slug} must be read-only (use @advisor or a read-only role).`
+        return t('conversation.hint.plan_reviewer_ro', { slug: explicitRole.slug })
       }
-      return `Lead drafts plan · ${explicitRole.displayName} (@${explicitRole.slug}) reviews plan.`
+      return t('conversation.hint.plan_draft_review', {
+        name: explicitRoleLabel,
+        slug: explicitRole.slug,
+      })
     }
-    return `${explicitRole.displayName} (@${explicitRole.slug}) reviews code (read-only).`
+    return t('conversation.hint.role_reviews_code_ro', {
+      name: explicitRoleLabel,
+      slug: explicitRole.slug,
+    })
   })()
 
   const dismissMentionMenu = (): void => {
@@ -1189,9 +1223,7 @@ export function ConversationView({
       composerRef.current?.apply(next, { start: cursor, end: cursor }, replacements)
     } catch (editError) {
       composerRef.current?.refuseEdit(
-        editError instanceof Error
-          ? editError.message
-          : 'Couldn’t apply that edit. Your draft was kept.',
+        editError instanceof Error ? editError.message : t('conversation.composer.edit_failed'),
       )
     }
   }
@@ -1216,9 +1248,7 @@ export function ConversationView({
       composerRef.current?.apply(next, { start: cursor, end: cursor }, [skillReplacement])
     } catch (editError) {
       composerRef.current?.refuseEdit(
-        editError instanceof Error
-          ? editError.message
-          : 'Couldn’t apply that skill. Your draft was kept.',
+        editError instanceof Error ? editError.message : t('conversation.composer.skill_failed'),
       )
     }
   }
@@ -1265,9 +1295,7 @@ export function ConversationView({
       composerRef.current?.apply(nextDocument, { start: cursor, end: cursor }, edits)
     } catch (editError) {
       composerRef.current?.refuseEdit(
-        editError instanceof Error
-          ? editError.message
-          : 'Couldn’t insert that mention. Your draft was kept.',
+        editError instanceof Error ? editError.message : t('conversation.composer.mention_failed'),
       )
       return
     }
@@ -1326,7 +1354,7 @@ export function ConversationView({
     const document = composerRef.current?.document() ?? editorValue
     const prefix = parseComposerCommandPrefix(document.text, document.skills)
     if (isSideChat && (prefix.pact || prefix.btw)) {
-      onNotice('Pact commands (/plan, /review, /btw) can only be used in the main chat.')
+      onNotice(t('conversation.composer.commands_main_only'))
       return
     }
     const { route: effectiveRoute, sendRoute } = resolveComposerRoute(document, defaultRecipient, {
@@ -1335,7 +1363,7 @@ export function ConversationView({
       roles: session.settings.roles,
     })
     if (effectiveRoute.type === 'all' || sendRoute?.type === 'all') {
-      onNotice(RETIRED_ALL_MENTION_ERROR)
+      onNotice(t('conversation.skill.retired_all'))
       return
     }
     if (!isSideChat && reviewRepair.activeReviewSelection) {
@@ -1345,7 +1373,7 @@ export function ConversationView({
     if (!isSideChat && prefix.btw && !prefix.error) {
       if (btwSubmitting || commonComposerBlocked || !onOpenBtwSideChat) return
       if (decisionReply) {
-        onNotice('Reply to the active questions before starting a /btw side chat.')
+        onNotice(t('conversation.composer.btw_reply_first'))
         return
       }
       if (
@@ -1354,11 +1382,11 @@ export function ConversationView({
         queue?.returnedInput?.operationId ||
         composerUserInformation
       ) {
-        onNotice('Send or clear the saved message before starting a /btw side chat.')
+        onNotice(t('conversation.composer.btw_clear_saved'))
         return
       }
       if (composerImages.length > 0 || draftComments.length > 0) {
-        onNotice('Remove attached images or draft comments before starting a /btw side chat.')
+        onNotice(t('conversation.composer.btw_remove_attachments'))
         return
       }
       const btwDraft = extractBtwSideChatDraft(document)
@@ -1391,7 +1419,7 @@ export function ConversationView({
         !history.draftPage?.hasMore &&
         !history.draftPage?.hasEarlier
       ) {
-        onNotice('Write a message before sending to the main chat.')
+        onNotice(t('conversation.composer.write_before_main'))
         return
       }
       const shiftedSkills = syncDraft.skills.map((entry) =>
@@ -1419,7 +1447,7 @@ export function ConversationView({
     }
     if (responseInProgress && !queueEnabled && !unfinishedTask) return
     if (responseInProgress && queuedInput) {
-      onNotice('One message is already queued. Edit or remove it before queuing another.')
+      onNotice(t('conversation.composer.queue_full'))
       return
     }
     if (
@@ -1433,7 +1461,7 @@ export function ConversationView({
     resetScrollForSubmit()
     const removed = document.text.length - document.text.trimStart().length
     if (decisionReply && prefix.pact) {
-      onNotice('Send your answers as a reply before starting another Pact command.')
+      onNotice(t('conversation.composer.send_answers_before_command'))
       return
     }
     if (replacement) return
@@ -1770,7 +1798,8 @@ export function ConversationView({
                         content: '',
                         document: planningTask.planReference.document,
                         sessionId: session.id,
-                        status: resolvePlanStatusLabel(planningTask, currentPlan.planSync),
+                        status: resolvePlanStatusLabel(planningTask, currentPlan.planSync, t),
+                        statusTone: resolvePlanStatusTone(planningTask, currentPlan.planSync),
                       }
                     : undefined
               }
@@ -1812,7 +1841,8 @@ export function ConversationView({
             onClick={showCurrentPlan}
             className="pact-pressable inline-flex min-h-8 cursor-pointer items-center gap-2 rounded-lg px-2.5 text-caption font-medium text-secondary hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
           >
-            <BookOpen aria-hidden="true" className="size-4" strokeWidth={1.75} /> Plan
+            <BookOpen aria-hidden="true" className="size-4" strokeWidth={1.75} />{' '}
+            {t('conversation.plan_button')}
           </button>
         </div>
       ) : null}
@@ -1826,7 +1856,7 @@ export function ConversationView({
             className={`mx-auto flex ${CONVERSATION_WIDTH} items-center gap-1.5 text-caption text-tertiary`}
           >
             <Info aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.75} />
-            <span>Context from main chat</span>
+            <span>{t('conversation.side_chat.context_from_main')}</span>
           </div>
         </div>
       ) : null}
@@ -1839,7 +1869,7 @@ export function ConversationView({
         // Keyboard focus lets PageUp/PageDown/Home/End operate the scroll region.
         // oxlint-disable-next-line jsx-a11y/no-noninteractive-tabindex
         tabIndex={0}
-        aria-label="Conversation messages"
+        aria-label={t('conversation.transcript.aria')}
         className="min-h-0 flex-1 overflow-auto px-section pt-5 pb-8 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
         style={{ overflowAnchor: 'none' }}
         onFocusCapture={handleTranscriptFocusCapture}
@@ -1855,10 +1885,10 @@ export function ConversationView({
         >
           <output className="sr-only" aria-live="polite">
             {history.loadingPage
-              ? 'Loading messages…'
+              ? t('conversation.transcript.loading')
               : hasOlderHistory
-                ? 'Scroll up for earlier messages.'
-                : 'Beginning of conversation.'}
+                ? t('conversation.transcript.scroll_earlier')
+                : t('conversation.transcript.beginning')}
           </output>
           {history.pageError && !hasNewerHistory ? (
             <div
@@ -1871,7 +1901,7 @@ export function ConversationView({
                 type="button"
                 onClick={handleRetryHistoryPage}
               >
-                Retry
+                {t('side_chats.retry')}
               </button>
             </div>
           ) : null}
@@ -1997,16 +2027,16 @@ export function ConversationView({
               <h2 className="mt-section text-subtitle font-medium text-primary">
                 {isSideChat
                   ? sideChatSettingsState === 'loading'
-                    ? 'Loading side chat settings…'
+                    ? t('conversation.empty.loading_side_chat')
                     : sideChatSettingsState === 'error'
-                      ? 'Ask in this side chat'
-                      : `Ask ${primaryName}`
-                  : 'Start with Lead'}
+                      ? t('conversation.empty.side_chat_generic')
+                      : t('conversation.empty.ask_agent', { agent: primaryName })
+                  : t('conversation.empty.start_lead')}
               </h2>
               <p className="mx-auto mt-1 max-w-[46ch] text-caption leading-relaxed text-secondary">
                 {isSideChat
-                  ? 'Ask about the main chat, or type @Main to send a takeaway back.'
-                  : 'Ask a question, describe a change, or type @ to mention a role.'}
+                  ? t('conversation.empty.side_chat_hint')
+                  : t('conversation.empty.main_hint')}
               </p>
             </div>
           )}
@@ -2034,7 +2064,9 @@ export function ConversationView({
                 disabled={history.loadingPage}
                 onClick={() => void loadLatest()}
               >
-                {history.loadingPage ? 'Loading latest messages…' : 'Jump to latest'}
+                {history.loadingPage
+                  ? t('conversation.transcript.loading_latest')
+                  : t('conversation.transcript.jump_latest')}
               </button>
             </div>
           ) : null}
@@ -2049,7 +2081,7 @@ export function ConversationView({
                 type="button"
                 onClick={() => void loadLatest()}
               >
-                Retry
+                {t('side_chats.retry')}
               </button>
             </div>
           ) : null}
@@ -2060,11 +2092,11 @@ export function ConversationView({
               <button
                 className="min-h-8 cursor-pointer font-medium hover:underline disabled:opacity-50"
                 type="button"
-                aria-label="Retry loading messages"
+                aria-label={t('conversation.transcript.retry_loading_aria')}
                 disabled={loading}
                 onClick={history.retryRead}
               >
-                Retry
+                {t('side_chats.retry')}
               </button>
             </p>
           ) : null}
@@ -2202,9 +2234,11 @@ export function ConversationView({
               taskRevision={reviewRepair.activeTaskForReview.revision}
               stage={reviewRepair.unresolvedReview.stage}
               repairActor={reviewRepair.unresolvedReviewRepairActor}
-              repairActorLabel={resolveSessionRoleLabel(session.settings, {
-                agentId: reviewRepair.unresolvedReviewRepairActor,
-              })}
+              repairActorLabel={resolveSessionRoleLabel(
+                session.settings,
+                { agentId: reviewRepair.unresolvedReviewRepairActor },
+                { t },
+              )}
               refreshKey={reviewRepair.findingsRefreshKey}
               selection={reviewRepair.activeReviewSelection}
               hasComposerDraft={hasDraft}
@@ -2305,6 +2339,7 @@ export function ConversationView({
                 preferAdvisor:
                   replacementTask.stage === 'plan_review' ||
                   replacementTask.stage === 'code_review',
+                t,
               },
             )
           }
@@ -2314,9 +2349,7 @@ export function ConversationView({
           disabled={disabled || inputTakeover || Boolean(queuedInput) || sending}
           suspended={nativePresentationSuspended || inputTakeover || !visible}
           error={
-            replacementFailed
-              ? error || 'The new task could not be started. Your draft is preserved.'
-              : undefined
+            replacementFailed ? error || t('conversation.replacement.start_failed') : undefined
           }
           onCancel={cancelReplacement}
           onConfirm={() => void confirmReplacement()}

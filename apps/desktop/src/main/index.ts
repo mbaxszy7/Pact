@@ -89,13 +89,18 @@ function createPactWindow(): BrowserWindow {
   if (isPackageSmoke()) {
     if (!pageLoad)
       throw new Error('Package smoke page observer was not installed before navigation.')
-    void completePackagedSmoke(window, pageLoad, utilityClient, appearanceSettings).catch(
-      (error: unknown) => {
-        console.error('PACT_PACKAGE_SMOKE:FAIL', error)
-        utilityClient.dispose()
-        app.exit(1)
-      },
-    )
+    if (!localeSettings) throw new Error('Package smoke locale controller was not initialized.')
+    void completePackagedSmoke(
+      window,
+      pageLoad,
+      utilityClient,
+      appearanceSettings,
+      localeSettings,
+    ).catch((error: unknown) => {
+      console.error('PACT_PACKAGE_SMOKE:FAIL', error)
+      utilityClient.dispose()
+      app.exit(1)
+    })
   }
 
   return window
