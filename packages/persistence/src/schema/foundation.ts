@@ -15,6 +15,24 @@ export const appearanceSettings = sqliteTable('appearance_settings', {
   updatedAt: text('updated_at').notNull(),
 })
 
+export const appLocaleSettings = sqliteTable(
+  'app_locale_settings',
+  {
+    id: integer('id').primaryKey(),
+    preference: text('preference').notNull().default('system'),
+    revision: integer('revision').notNull().default(0),
+    updatedAt: text('updated_at').notNull(),
+  },
+  () => [
+    check('app_locale_settings_singleton_check', sql.raw('id = 1')),
+    check(
+      'app_locale_settings_preference_check',
+      sql.raw("preference = 'system' OR (length(preference) BETWEEN 2 AND 35)"),
+    ),
+    check('app_locale_settings_revision_check', sql.raw('revision >= 0')),
+  ],
+)
+
 export const appUpdateSettings = sqliteTable('app_update_settings', {
   id: integer('id').primaryKey(),
   autoCheck: integer('auto_check', { mode: 'boolean' }).notNull().default(true),

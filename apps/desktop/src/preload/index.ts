@@ -10,6 +10,9 @@ import {
   diagnosticStatusSchema,
   composerEditCommandSchema,
   IPC_CHANNELS,
+  localeGetInputSchema,
+  localeSnapshotSchema,
+  localeUpdateInputSchema,
   projectNameChangeSchema,
   rpcResultSchema,
   runtimeHealthSchema,
@@ -191,6 +194,11 @@ const onUpdateStateChanged = eventSubscription(
 const onAppearanceSettingsChanged = eventSubscription(
   IPC_CHANNELS.appearanceChanged,
   appearanceSnapshotSchema,
+  'business',
+)
+const onLocaleChanged = eventSubscription(
+  IPC_CHANNELS.localeChanged,
+  localeSnapshotSchema,
   'business',
 )
 
@@ -615,6 +623,17 @@ const bridge: DesktopBridge = {
   updateAppearanceSettings: (input) => invoke(IPC_CHANNELS.appearanceUpdate, input),
   resetAppearanceSettings: (input) => invoke(IPC_CHANNELS.appearanceReset, input),
   onAppearanceSettingsChanged,
+  getLocaleSettings: async (input) =>
+    rpcResultSchema(localeSnapshotSchema).parse(
+      input === undefined
+        ? await invoke(IPC_CHANNELS.localeGet)
+        : await invoke(IPC_CHANNELS.localeGet, localeGetInputSchema.parse(input)),
+    ),
+  updateLocaleSettings: async (input) =>
+    rpcResultSchema(localeSnapshotSchema).parse(
+      await invoke(IPC_CHANNELS.localeUpdate, localeUpdateInputSchema.parse(input)),
+    ),
+  onLocaleChanged,
   getProviderUsage: async (input) =>
     rpcResultSchema(providerUsageSnapshotSchema).parse(
       await invoke(IPC_CHANNELS.providerUsageGet, providerUsageReadInputSchema.parse(input)),

@@ -18,6 +18,7 @@ import type { WorktreeDeliveryService } from './session-worktree/worktree-delive
 import type { TerminalManager } from './terminal/terminal-manager'
 
 import { handleAppearanceRequest } from './appearance/handler'
+import { handleLocaleRequest } from './locale/handler'
 import { handleWorktreeRpcRequest } from './session-worktree/worktree-rpc-router'
 
 export type DispatchedUtilityRequest = Exclude<
@@ -239,6 +240,12 @@ export function dispatchUtilityRpcRequest(
           request,
           ctx.shouldFailAppearanceWrites,
         ),
+      )
+      return
+    case 'locale.get.request':
+    case 'locale.update.request':
+      replySync('locale.response', request.requestId, () =>
+        handleLocaleRequest(openedDatabase.localeSettingsRepository, request),
       )
       return
 

@@ -33,6 +33,11 @@ import {
 import { agentSpeedSchema, sessionPermissionModeSchema } from './execution-settings.js'
 import { conversationImageSchema, conversationImagesSchema } from './images.js'
 import { appErrorSchema, CONVERSATION_INTEREST_ITEMS } from './ipc-and-health.js'
+import {
+  errorMessageKeySchema,
+  errorMessageParamsSchema,
+  titlePlaceholderKindSchema,
+} from './locale.js'
 import { nativePermissionRequestSchema, NATIVE_PERMISSION_REQUESTS } from './native-permissions.js'
 import { userInformationDeclarationSchema } from './prepared-input.js'
 import {
@@ -766,7 +771,11 @@ export const sessionIssueSchema = z.strictObject({
   ]),
   backgroundStop: backgroundStopTargetSchema.optional(),
   title: z.string().max(120),
+  titleKey: errorMessageKeySchema.optional(),
+  titleParams: errorMessageParamsSchema.optional(),
   reason: z.string().max(1024),
+  reasonKey: errorMessageKeySchema.optional(),
+  reasonParams: errorMessageParamsSchema.optional(),
   inputDisposition: z.enum(['not_submitted', 'possibly_submitted', 'submitted']),
   resultDisposition: z.enum(['pending', 'complete', 'incomplete', 'unavailable']),
   action: z.enum(['retry_check', 'rebuild', 'inspect_rebuild', 'none']),
@@ -906,6 +915,7 @@ export const conversationSnapshotSchema = z.strictObject({
     id: z.string().uuid(),
     title: z.string().min(1),
     titleSource: sessionTitleSourceSchema,
+    titlePlaceholderKind: titlePlaceholderKindSchema.optional(),
     status: sessionStatusSchema,
     activity: sessionActivitySchema,
     hasUnread: z.boolean(),
@@ -985,6 +995,7 @@ export const sessionNotificationRaiseSchema = z.strictObject({
   id: z.string().min(1).max(160),
   sessionId: z.string().uuid(),
   sessionTitle: z.string().min(1).max(120),
+  sessionTitlePlaceholderKind: titlePlaceholderKindSchema.optional(),
   agentId: runtimeAgentIdSchema.optional(),
   category: sessionNotificationCategorySchema,
   priority: z.number().int().min(1).max(3),

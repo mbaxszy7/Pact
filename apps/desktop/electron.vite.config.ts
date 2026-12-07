@@ -189,6 +189,8 @@ export default defineConfig(({ command }) => ({
           '@pact/contracts',
           '@pact/contracts/diagnostics',
           '@pact/contracts/images',
+          '@pact/i18n',
+          '@pact/i18n/native',
           '@pact/persistence',
         ],
       }),

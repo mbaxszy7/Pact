@@ -473,6 +473,9 @@ export class SessionWorktreeManager {
             status,
             activeSessionId: row.activeSessionId,
             activeSessionTitle: row.activeSessionTitle,
+            ...(row.activeSessionTitlePlaceholderKind
+              ? { activeSessionTitlePlaceholderKind: row.activeSessionTitlePlaceholderKind }
+              : {}),
             ...(dirtyFileCount !== undefined ? { dirtyFileCount } : {}),
             updatedAt: row.updatedAt,
           })

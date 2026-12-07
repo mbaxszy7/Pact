@@ -13,6 +13,7 @@ const harness = vi.hoisted(() => {
   const app = {
     isPackaged: false,
     dock: undefined as { setIcon: (icon: unknown) => void } | undefined,
+    getPreferredSystemLanguages: vi.fn<() => string[]>(() => ['en-US']),
     setName: vi.fn<(name: string) => void>(),
     setAppUserModelId: vi.fn<(id: string) => void>(),
     requestSingleInstanceLock: vi.fn<(launch?: unknown) => boolean>(() => true),
@@ -104,7 +105,30 @@ const harness = vi.hoisted(() => {
     })),
     dispose: vi.fn<() => void>(),
   }
-  return { app, dialog, state, client, presence, diagnostics, updates, menu, appearance }
+  const locale = {
+    getSnapshot: vi.fn<() => object>(() => ({
+      requested: { preference: 'system', revision: 0 },
+      effective: { locale: 'en', systemLocale: 'en', direction: 'ltr', revision: 0 },
+      projectionVersion: 0,
+      reconciliationRequired: false,
+    })),
+    getEffectiveLocale: vi.fn<() => 'en'>(() => 'en'),
+    refresh: vi.fn<
+      () => Promise<
+        { ok: true; value: object } | { ok: false; error: { code: string; message: string } }
+      >
+    >(async () => ({
+      ok: true as const,
+      value: {},
+    })),
+    update: vi.fn<() => Promise<{ ok: true; value: object }>>(async () => ({
+      ok: true as const,
+      value: {},
+    })),
+    subscribe: vi.fn<() => () => void>(() => () => undefined),
+    dispose: vi.fn<() => void>(),
+  }
+  return { app, dialog, state, client, presence, diagnostics, updates, menu, appearance, locale }
 })
 
 vi.mock('electron', () => ({
@@ -142,6 +166,9 @@ vi.mock('./modules/app-updates', () => ({
 }))
 vi.mock('./modules/appearance/controller', () => ({
   createAppearanceController: () => harness.appearance,
+}))
+vi.mock('./modules/locale/controller', () => ({
+  createLocaleController: () => harness.locale,
 }))
 vi.mock('./modules/application-menu', () => ({
   ApplicationMenu: function () {

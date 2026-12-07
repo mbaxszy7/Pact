@@ -3,6 +3,11 @@ import { z } from 'zod'
 import { AGENTS } from './collaboration.js'
 import { agentSpeedSchema } from './execution-settings.js'
 import {
+  errorMessageKeySchema,
+  errorMessageParamsSchema,
+  titlePlaceholderKindSchema,
+} from './locale.js'
+import {
   defaultRoleSchema,
   leadAgentSettingsSchema,
   MAX_ROLES_PER_SCOPE,
@@ -45,6 +50,8 @@ export const runtimeAgentReadinessSchema = z.strictObject({
   agentInfoVersion: z.string().optional(),
   acpVersion: z.string().optional(),
   detail: z.string().optional(),
+  detailCode: errorMessageKeySchema.optional(),
+  detailParams: errorMessageParamsSchema.optional(),
   checkedAt: z.string().datetime(),
 })
 export type RuntimeAgentReadiness = z.infer<typeof runtimeAgentReadinessSchema>
@@ -133,6 +140,8 @@ export const agentModelCatalogSchema = z.strictObject({
   models: z.array(agentModelOptionSchema),
   checkedAt: z.string().datetime(),
   detail: z.string().optional(),
+  detailCode: errorMessageKeySchema.optional(),
+  detailParams: errorMessageParamsSchema.optional(),
 })
 export type AgentModelCatalog = z.infer<typeof agentModelCatalogSchema>
 
@@ -274,6 +283,7 @@ export const collaborationSessionSchema = z.strictObject({
   projectId: z.string().uuid(),
   title: z.string().min(1),
   titleSource: sessionTitleSourceSchema,
+  titlePlaceholderKind: titlePlaceholderKindSchema.optional(),
   status: sessionStatusSchema,
   activity: sessionActivitySchema,
   hasUnread: z.boolean(),

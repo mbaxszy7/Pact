@@ -21,6 +21,7 @@ import {
 } from './modules/appearance/controller'
 import { ApplicationMenu } from './modules/application-menu'
 import { DiagnosticLogs } from './modules/diagnostics'
+import { createLocaleController, type LocaleController } from './modules/locale/controller'
 import {
   createNativeLastExitNoticeStore,
   type NativeLastExitNoticeStore,
@@ -50,6 +51,7 @@ const rendererTrust = createRendererTrust({
 })
 let removeDesktopModules: (() => void) | undefined
 let appearanceSettings: AppearanceController
+let localeSettings: LocaleController | undefined
 let diagnostics: DiagnosticLogs | undefined
 let lastExitNotice: NativeLastExitNoticeStore | undefined
 let applicationMenu: ApplicationMenu | undefined
@@ -128,6 +130,11 @@ async function bootstrap(): Promise<void> {
   )
   await app.whenReady()
   if (quitting) return
+  localeSettings = createLocaleController(utilityClient, {
+    isPackaged: app.isPackaged,
+    getPreferredSystemLanguages: () => app.getPreferredSystemLanguages?.() ?? [],
+    env: process.env,
+  })
   if (process.platform === 'win32') app.setAppUserModelId(nativeIdentity.appId)
   if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(macIcon)
   if (completePackagedProductionPathProbe()) return
@@ -241,6 +248,7 @@ async function bootstrap(): Promise<void> {
     nativePresence,
     (event) => diagnostics?.record(event),
     lastExitNotice,
+    localeSettings,
   )
 
   app.on('browser-window-created', (_, window) => {
@@ -255,7 +263,17 @@ async function bootstrap(): Promise<void> {
     if (quitting) return
     const ready = await utilityClient.waitUntilReady()
     if (startupFailureShown) return
-    const appearance = ready.ok ? await appearanceSettings.refresh() : ready
+    const [appearance, localeResult] = ready.ok
+      ? await Promise.all([appearanceSettings.refresh(), localeSettings.refresh()])
+      : [ready, ready]
+    if (ready.ok && !localeResult.ok) {
+      diagnostics.record({
+        operation: 'app',
+        phase: 'failed',
+        level: 'warn',
+        code: localeResult.error.code,
+      })
+    }
     await quitApproval
     if (quitting) return
     if (appearance.ok) {
@@ -308,6 +326,7 @@ app.once('will-quit', () => {
   applicationUpdates?.dispose()
   applicationMenu?.dispose()
   removeDesktopModules?.()
+  localeSettings?.dispose()
   appearanceSettings?.dispose()
 })
 app.on('before-quit', (event) => {

@@ -1,5 +1,8 @@
 import { z } from 'zod'
 
+import { titlePlaceholderKindSchema } from './locale.js'
+import { SESSION_WORKTREE_BRANCH_LIMIT, sessionWorktreeStatusSchema } from './session-worktrees.js'
+
 /** Total hits returned across SQLite entities and workspace files for one query. */
 export const WORKSPACE_SEARCH_MAX_RESULTS = 25
 /** Maximum workspace file hits merged into a single search response. */
@@ -62,8 +65,16 @@ export const workspaceSearchHitSchema = z
     filePath: z.string().min(1).max(4096).optional(),
     line: z.number().int().min(1).optional(),
     title: z.string().max(WORKSPACE_SEARCH_MAX_TITLE_CHARS),
+    titlePlaceholderKind: titlePlaceholderKindSchema.optional(),
     subtitle: z.string().max(WORKSPACE_SEARCH_MAX_TITLE_CHARS).optional(),
+    subtitlePlaceholderKind: titlePlaceholderKindSchema.optional(),
+    subtitleKind: z.enum(['side_chat']).optional(),
     snippet: z.string().max(WORKSPACE_SEARCH_MAX_SNIPPET_CHARS),
+    snippetIsFallback: z.literal(true).optional(),
+    worktreeBaseRef: z.string().min(1).max(SESSION_WORKTREE_BRANCH_LIMIT).optional(),
+    worktreeOwnerTitle: z.string().min(1).max(WORKSPACE_SEARCH_MAX_TITLE_CHARS).optional(),
+    worktreeOwnerPlaceholderKind: titlePlaceholderKindSchema.optional(),
+    worktreeStatus: sessionWorktreeStatusSchema.optional(),
     /** UTF-16 start offset inside `snippet` for safe text-range highlighting (never HTML). */
     matchStart: z.number().int().min(0).max(WORKSPACE_SEARCH_MAX_SNIPPET_CHARS).optional(),
     /** UTF-16 length inside `snippet` for safe text-range highlighting (never HTML). */

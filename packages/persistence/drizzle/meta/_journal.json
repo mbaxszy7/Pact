@@ -827,6 +827,13 @@
       "when": 1796544908180,
       "tag": "0117_lead_capability",
       "breakpoints": true
+    },
+    {
+      "idx": 118,
+      "version": "6",
+      "when": 1796613297679,
+      "tag": "0118_app_locale_settings",
+      "breakpoints": true
     }
   ]
 }

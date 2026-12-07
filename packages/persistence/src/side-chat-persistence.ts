@@ -319,11 +319,15 @@ export function createSideChatInTransaction(
     )
   }
 
+  const projectedTitle = projectSessionTitle(title, titleSource, 'side_chat')
   const sideChat: SideChatSummary = {
     id: sideChatId,
     parentSessionId: input.parentSessionId,
     projectId: parent.projectId,
-    title: projectSessionTitle(title, titleSource, 'New side chat').title,
+    title: projectedTitle.title,
+    ...(projectedTitle.titlePlaceholderKind
+      ? { titlePlaceholderKind: projectedTitle.titlePlaceholderKind }
+      : {}),
     origin: input.origin,
     anchorQuotePreview,
     previewText: null,
@@ -453,11 +457,12 @@ export function prepareMainSyncBackInTransaction(
       )
       .orderBy(asc(anchoredComments.position))
       .all()
-    const sideChatTitle = projectSessionTitle(
+    const projectedTitle = projectSessionTitle(
       sideChatRow.title,
       sideChatRow.titleSource,
-      'New side chat',
-    ).title
+      'side_chat',
+    )
+    const sideChatTitle = projectedTitle.title
     return {
       operationId: input.operationId,
       sideChatId: input.sideChatId,
@@ -469,6 +474,9 @@ export function prepareMainSyncBackInTransaction(
         sideChatId: input.sideChatId,
         cutoffId: cutoff.id,
         sideChatTitle,
+        ...(projectedTitle.titlePlaceholderKind
+          ? { sideChatTitlePlaceholderKind: projectedTitle.titlePlaceholderKind }
+          : {}),
       }),
       mainMessageId,
       mainImageIds,
@@ -713,11 +721,8 @@ export function prepareMainSyncBackInTransaction(
     })
     .run()
 
-  const sideChatTitle = projectSessionTitle(
-    sideChat.title,
-    sideChat.titleSource,
-    'New side chat',
-  ).title
+  const projectedTitle = projectSessionTitle(sideChat.title, sideChat.titleSource, 'side_chat')
+  const sideChatTitle = projectedTitle.title
   return {
     operationId: input.operationId,
     sideChatId: input.sideChatId,
@@ -729,6 +734,9 @@ export function prepareMainSyncBackInTransaction(
       sideChatId: input.sideChatId,
       cutoffId: cutoff.cutoffId,
       sideChatTitle,
+      ...(projectedTitle.titlePlaceholderKind
+        ? { sideChatTitlePlaceholderKind: projectedTitle.titlePlaceholderKind }
+        : {}),
     }),
     mainMessageId,
     mainImageIds,

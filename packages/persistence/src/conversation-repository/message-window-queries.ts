@@ -101,6 +101,7 @@ import {
   deriveSessionActivity,
   hasUnreadSessionMessage,
   projectSessionTitle,
+  type ProjectedSessionTitle,
 } from '../session-projection.js'
 import { liveWorkflowHandoffs } from './handoff-workflow-queries.js'
 import {
@@ -285,7 +286,7 @@ export function read(repo: ConversationRepositoryHost, sessionId: string): Conve
   const title = projectSessionTitle(
     session.title,
     session.titleSource,
-    session.parentSessionId ? 'New side chat' : 'New session',
+    session.parentSessionId ? 'side_chat' : 'session',
   )
   const liveSideChatTitles = liveOriginSideChatTitles(repo, messages)
   const liveProtectiveIds = liveProtectiveCheckpointIds(repo, messages)
@@ -302,6 +303,7 @@ export function read(repo: ConversationRepositoryHost, sessionId: string): Conve
       id: session.id,
       title: title.title,
       titleSource: title.titleSource,
+      ...(title.titlePlaceholderKind ? { titlePlaceholderKind: title.titlePlaceholderKind } : {}),
       status: session.status,
       activity: deriveSessionActivity(session.status, runs.at(-1)),
       hasUnread: hasUnreadSessionMessage(
@@ -1062,7 +1064,7 @@ export function readPage(
     const title = projectSessionTitle(
       session.title,
       session.titleSource,
-      session.parentSessionId ? 'New side chat' : 'New session',
+      session.parentSessionId ? 'side_chat' : 'session',
     )
     const receivedInput = repo.receivedCollaborationInput(input.sessionId)
     const headerWorktree = resolveProjectedSessionWorktree(
@@ -1077,6 +1079,7 @@ export function readPage(
         id: session.id,
         title: title.title,
         titleSource: title.titleSource,
+        ...(title.titlePlaceholderKind ? { titlePlaceholderKind: title.titlePlaceholderKind } : {}),
         status: session.status,
         activity: deriveSessionActivity(session.status, latestRun),
         hasUnread: hasUnreadSessionMessage(
@@ -1567,7 +1570,7 @@ function sessionProjection(
   const title = projectSessionTitle(
     session.title,
     session.titleSource,
-    session.parentSessionId ? 'New side chat' : 'New session',
+    session.parentSessionId ? 'side_chat' : 'session',
   )
   const projectedWorktree = resolveProjectedSessionWorktree(
     repo.database,
@@ -1578,6 +1581,7 @@ function sessionProjection(
     id: session.id,
     title: title.title,
     titleSource: title.titleSource,
+    ...(title.titlePlaceholderKind ? { titlePlaceholderKind: title.titlePlaceholderKind } : {}),
     status: session.status,
     activity: forkFacts.forkBlocksInput(repo.database, sessionId)
       ? { state: 'error' as const }
@@ -2068,14 +2072,14 @@ export function contextPatch(
 function liveOriginSideChatTitles(
   repo: ConversationRepositoryHost,
   rows: ReadonlyArray<{ originSideChatJson?: string | null }>,
-): Map<string, string> {
+): Map<string, ProjectedSessionTitle> {
   const ids = new Set<string>()
   for (const row of rows) {
     if (!row.originSideChatJson) continue
     const parsed = originSideChatSchema.safeParse(JSON.parse(row.originSideChatJson))
     if (parsed.success) ids.add(parsed.data.sideChatId)
   }
-  const titles = new Map<string, string>()
+  const titles = new Map<string, ProjectedSessionTitle>()
   if (ids.size === 0) return titles
   const uniqueIds = [...ids]
   for (let start = 0; start < uniqueIds.length; start += 200) {
@@ -2090,10 +2094,7 @@ function liveOriginSideChatTitles(
       .where(inArray(sessions.id, chunk))
       .all()
     for (const entry of fetched) {
-      titles.set(
-        entry.id,
-        projectSessionTitle(entry.title, entry.titleSource, 'New side chat').title,
-      )
+      titles.set(entry.id, projectSessionTitle(entry.title, entry.titleSource, 'side_chat'))
     }
   }
   return titles
@@ -2152,7 +2153,7 @@ function toMessage(
     workspaceRestoreJson?: string | null
     skillsJson?: string | null
   },
-  liveSideChatTitles?: ReadonlyMap<string, string>,
+  liveSideChatTitles?: ReadonlyMap<string, ProjectedSessionTitle>,
   liveProtectiveIds?: ReadonlySet<string>,
   liveHandoffs?: ReadonlyMap<string, WorkflowHandoffMessageMeta>,
 ): ConversationMessage {
