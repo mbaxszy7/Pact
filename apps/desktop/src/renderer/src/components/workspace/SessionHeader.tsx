@@ -11,12 +11,19 @@ import {
   SquareTerminal,
   X,
 } from 'lucide-react'
-import { useRef, useState } from 'react'
+import { useId, useRef, useState } from 'react'
 
-import type { CollaborationSession, CollaborationTask, SessionActivity } from '@pact/contracts'
+import type {
+  CollaborationSession,
+  CollaborationTask,
+  ProjectScript,
+  SessionActivity,
+} from '@pact/contracts'
 import type { I18nRuntime } from '@pact/i18n'
 
 import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
+import { hidePopoverSafely } from '../conversation/conversation-view-helpers'
+import { ProjectScriptsMenuPopover } from '../terminal/ProjectScriptsControl'
 
 interface SessionHeaderProps {
   session: CollaborationSession
@@ -49,6 +56,12 @@ interface SessionHeaderProps {
   terminalCount?: number | undefined
   onToggleTerminal?: (() => void) | undefined
   terminalButtonRef?: React.RefObject<HTMLButtonElement | null> | undefined
+  projectScripts?: readonly ProjectScript[] | undefined
+  primaryScript?: ProjectScript | undefined
+  runningScriptId?: string | undefined
+  nativePresentationSuspended?: boolean | undefined
+  onRunProjectScript?: ((script: ProjectScript) => void) | undefined
+  onOpenManageScripts?: (() => void) | undefined
 }
 
 type StatusTone = 'ready' | 'warning' | 'danger' | 'info'
@@ -154,8 +167,20 @@ export function SessionHeader({
   terminalCount = 0,
   onToggleTerminal,
   terminalButtonRef,
+  projectScripts,
+  primaryScript,
+  runningScriptId,
+  nativePresentationSuspended = false,
+  onRunProjectScript,
+  onOpenManageScripts,
 }: SessionHeaderProps): React.JSX.Element {
   const { t } = useI18n()
+  const quickMenuRef = useRef<HTMLDivElement>(null)
+  const rawQuickMenuId = useId()
+  const quickMenuId = `header-terminal-scripts-${rawQuickMenuId.replace(/[^a-zA-Z0-9_-]/gu, '')}`
+  const hasQuickScriptsMenu = Boolean(
+    projectScripts && projectScripts.length > 0 && primaryScript && onRunProjectScript,
+  )
   const showSideChats = !session.parentSessionId && Boolean(onOpenSideChats)
   const statusPill = deriveQuietStatus(session.activity, t, collaborationTask)
   const planTitle = planVersion
@@ -317,20 +342,59 @@ export function SessionHeader({
           </button>
         ) : null}
         {onToggleTerminal ? (
-          <button
-            ref={terminalButtonRef}
-            className={`${headerButtonClass(terminalOpen)} ${terminalCount > 0 ? 'gap-1.5 px-2' : 'w-8'}`}
-            type="button"
-            aria-label={t('workspace.shell.terminal')}
-            aria-expanded={terminalOpen}
-            title={t('workspace.shell.terminal_tooltip')}
-            onClick={onToggleTerminal}
-          >
-            <SquareTerminal aria-hidden="true" className="size-4 shrink-0" strokeWidth={1.75} />
-            {terminalCount > 0 ? (
-              <span className="text-caption font-medium text-secondary">{terminalCount}</span>
+          <>
+            <button
+              ref={terminalButtonRef}
+              className={`${headerButtonClass(terminalOpen)} ${terminalCount > 0 ? 'gap-1.5 px-2' : 'w-8'}`}
+              style={hasQuickScriptsMenu ? { anchorName: `--${quickMenuId}` } : undefined}
+              type="button"
+              aria-label={t('workspace.shell.terminal')}
+              aria-expanded={terminalOpen}
+              title={
+                hasQuickScriptsMenu && primaryScript
+                  ? `${t('workspace.shell.terminal_tooltip')} · ${t('scripts.header_menu_hint', { name: primaryScript.name })}`
+                  : t('workspace.shell.terminal_tooltip')
+              }
+              onClick={onToggleTerminal}
+              onContextMenu={
+                hasQuickScriptsMenu
+                  ? (event) => {
+                      event.preventDefault()
+                      const menu = quickMenuRef.current
+                      if (!menu) return
+                      if (menu.matches(':popover-open')) {
+                        hidePopoverSafely(menu)
+                      } else if (typeof menu.showPopover === 'function') {
+                        try {
+                          menu.showPopover()
+                        } catch {
+                          // Ignore in test environments without Popover API support.
+                        }
+                      }
+                    }
+                  : undefined
+              }
+            >
+              <SquareTerminal aria-hidden="true" className="size-4 shrink-0" strokeWidth={1.75} />
+              {terminalCount > 0 ? (
+                <span className="text-caption font-medium text-secondary">{terminalCount}</span>
+              ) : null}
+            </button>
+            {hasQuickScriptsMenu && projectScripts && onRunProjectScript ? (
+              <ProjectScriptsMenuPopover
+                menuId={quickMenuId}
+                menuRef={quickMenuRef}
+                scripts={projectScripts}
+                primaryScriptId={primaryScript?.id}
+                runningScriptId={runningScriptId}
+                suspended={nativePresentationSuspended}
+                placement="below"
+                onRunScript={onRunProjectScript}
+                onOpenManage={onOpenManageScripts}
+                restoreFocusTarget={() => terminalButtonRef?.current ?? null}
+              />
             ) : null}
-          </button>
+          </>
         ) : null}
         <button
           ref={settingsButtonRef}

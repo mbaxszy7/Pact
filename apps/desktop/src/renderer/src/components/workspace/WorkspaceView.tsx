@@ -12,7 +12,6 @@ import {
   type ReactNode,
 } from 'react'
 
-import type { SkillSelection } from '@pact/contracts'
 import type {
   CollaborationSession,
   CollaborationTask,
@@ -21,6 +20,7 @@ import type {
   DefaultSessionSettings,
   DefaultSessionSettingsEditorState,
   Project,
+  ProjectScript,
   RuntimePreparation,
   SessionSettingsEditorState,
   SessionPermissionSaveInput,
@@ -29,8 +29,11 @@ import type {
   SessionCreateWorktreeInput,
   ProjectNameChange,
   RpcResult,
+  TerminalSummary,
   WorkspaceSearchHit,
 } from '@pact/contracts'
+
+import { MAX_PROJECT_SCRIPT_TAIL_BYTES, type SkillSelection } from '@pact/contracts'
 
 import type {
   CreateFileCommentOptions,
@@ -38,7 +41,6 @@ import type {
   WorkspaceChangesNavigationTarget,
   WorkspaceProjectFilePanelState,
 } from '../../app/useWorkspacePanels'
-import type { ComposerDocument } from '../conversation/composer-document'
 import type { ConversationViewProjection } from '../conversation/conversation-window'
 import type { ProjectFileTarget } from '../conversation/MessageMarkdown'
 import type { MessageTextSelection } from '../conversation/MessageSelectionSurface'
@@ -57,6 +59,7 @@ import {
   CheckpointRestoreModal,
   type CheckpointRestoreRequest,
 } from '../conversation/CheckpointRestoreModal'
+import { replaceComposerDocument, type ComposerDocument } from '../conversation/composer-document'
 import { nativeRecoveryTargets } from '../conversation/conversation-window'
 import { ConversationView, type ConversationViewProps } from '../conversation/ConversationView'
 import {
@@ -75,9 +78,16 @@ import {
 } from '../project-file/WorktreeDeliveryModals'
 import { WorkspaceSearchModal } from '../search/WorkspaceSearchModal'
 import { SessionSettingsPanel } from '../settings/session/SessionSettingsPanel'
+import {
+  formatTerminalFailureDraft,
+  ProjectScriptsModal,
+  useProjectScripts,
+  type ProjectScriptsController,
+} from '../terminal/ProjectScriptsControl'
 import { TerminalPanel } from '../terminal/TerminalPanel'
 import {
   useWorkspaceTerminals,
+  type TerminalScriptRunInfo,
   type WorkspaceTerminalsState,
 } from '../terminal/useWorkspaceTerminals'
 import { ContextInspector, type ContextInspectorTab } from './ContextInspector'
@@ -238,7 +248,7 @@ interface WorkspaceViewProps {
   onOpenComment: (comment: AnchoredComment) => void
   onNotice: (message: string) => void
   onConversationComposerChange: (value: string) => void
-  onConversationComposerDocumentChange: (value: ComposerDocument) => void
+  onConversationComposerDocumentChange: (value: ComposerDocument) => boolean | void
   onOpenSkillDocument: (skill: SkillSelection) => void
   skillDocumentPanel?: SkillDocumentPanelState | undefined
   onRetrySkillDocument: () => void
@@ -343,6 +353,8 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   const [restoreRequest, setRestoreRequest] = useState<CheckpointRestoreRequest | undefined>()
   const [sessionDiffRefreshToken, setSessionDiffRefreshToken] = useState(0)
   const [searchOpen, setSearchOpen] = useState(false)
+  const [manageScriptsProjectId, setManageScriptsProjectId] = useState<string | undefined>()
+  const [fixingErrorTerminalId, setFixingErrorTerminalId] = useState<string | undefined>()
   const searchButtonRef = useRef<HTMLButtonElement>(null)
 
   const runsChangesSignature = useMemo(
@@ -683,6 +695,140 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   const workspaceTerminals = useWorkspaceTerminals(
     activeProject?.id,
     restoreFocusAfterTerminalCollapse,
+  )
+  const projectScripts = useProjectScripts(activeProject?.id)
+  const runningScriptRef = useRef(false)
+  const fixingErrorRef = useRef(false)
+  const selectedSessionIdRef = useRef(selectedSession?.id)
+  const composerDraftRef = useRef<ComposerDocument>({
+    text: props.conversationComposer,
+    skills: props.conversationComposerSkills,
+    mention: props.conversationComposerMention,
+    route: props.conversationComposerRoute,
+    returnedInputOperationId: props.conversationComposerReturnedInputOperationId,
+  })
+  useLayoutEffect(() => {
+    selectedSessionIdRef.current = selectedSession?.id
+    composerDraftRef.current = {
+      text: props.conversationComposer,
+      skills: props.conversationComposerSkills,
+      mention: props.conversationComposerMention,
+      route: props.conversationComposerRoute,
+      returnedInputOperationId: props.conversationComposerReturnedInputOperationId,
+    }
+  }, [
+    selectedSession?.id,
+    props.conversationComposer,
+    props.conversationComposerSkills,
+    props.conversationComposerMention,
+    props.conversationComposerRoute,
+    props.conversationComposerReturnedInputOperationId,
+  ])
+
+  const { onNotice, onConversationComposerDocumentChange } = props
+
+  const handleRunProjectScript = async (script: ProjectScript): Promise<void> => {
+    if (runningScriptRef.current) return
+    runningScriptRef.current = true
+    projectScripts.setRunningScriptId(script.id)
+    try {
+      const result = await workspaceTerminals.runProjectScript(script.projectId, script.id, {
+        sessionId: selectedSession?.projectId === script.projectId ? selectedSession.id : undefined,
+        target: 'session_workspace',
+      })
+      if (!result.ok) {
+        onNotice(result.message || t('scripts.error.run_failed'))
+        return
+      }
+      projectScripts.applyRunSuccess(result.value.script)
+    } finally {
+      runningScriptRef.current = false
+      projectScripts.setRunningScriptId(undefined)
+    }
+  }
+
+  const handleFixTerminalError = useCallback(
+    async (terminal: TerminalSummary, scriptRun?: TerminalScriptRunInfo): Promise<void> => {
+      const targetSessionId = selectedSession?.id
+      if (
+        !targetSessionId ||
+        fixingErrorRef.current ||
+        typeof window.pact?.readTerminalTail !== 'function'
+      ) {
+        return
+      }
+      fixingErrorRef.current = true
+      setFixingErrorTerminalId(terminal.id)
+      try {
+        const result = await window.pact.readTerminalTail({
+          terminalId: terminal.id,
+          maxBytes: MAX_PROJECT_SCRIPT_TAIL_BYTES,
+        })
+        if (!result.ok) {
+          onNotice(result.error.message || t('scripts.error.read_tail_failed'))
+          return
+        }
+        if (selectedSessionIdRef.current !== targetSessionId) return
+        const terminalTitle = terminal.defaultTitleIndex
+          ? t('placeholder.terminal', { index: String(terminal.defaultTitleIndex) })
+          : terminal.title
+        const block = formatTerminalFailureDraft(
+          {
+            command: scriptRun?.command,
+            terminalTitle,
+            exitCode: result.value.exitCode,
+            text: result.value.text,
+            truncated: result.value.truncated,
+          },
+          t,
+        )
+        const current = composerDraftRef.current
+        const separator =
+          current.text.length > 0 ? (current.text.endsWith('\n') ? '\n' : '\n\n') : ''
+        try {
+          const nextDoc = replaceComposerDocument(current, {
+            start: current.text.length,
+            end: current.text.length,
+            text: `${separator}${block}`,
+          })
+          const applied = onConversationComposerDocumentChange(nextDoc)
+          if (applied === false) {
+            onNotice(t('scripts.error.draft_locked'))
+            return
+          }
+        } catch {
+          onNotice(t('scripts.error.draft_too_large'))
+          return
+        }
+        if (workspaceTerminals.uiByProject[terminal.projectId]?.maximized) {
+          workspaceTerminals.setProjectMaximized(terminal.projectId, false)
+        }
+        window.requestAnimationFrame(() => {
+          const composer = document.querySelector<HTMLElement>('.pact-composer-editor')
+          if (
+            composer &&
+            composer.isConnected &&
+            !composer.closest('[hidden]') &&
+            !composer.closest('[inert]')
+          ) {
+            composer.focus({ preventScroll: true })
+          }
+        })
+      } catch {
+        onNotice(t('scripts.error.read_tail_failed'))
+      } finally {
+        fixingErrorRef.current = false
+        setFixingErrorTerminalId((curr) => (curr === terminal.id ? undefined : curr))
+      }
+    },
+    [onConversationComposerDocumentChange, onNotice, selectedSession?.id, t, workspaceTerminals],
+  )
+
+  const manageScriptsOpen = Boolean(
+    activeProject &&
+    manageScriptsProjectId === activeProject.id &&
+    !props.settingsPage &&
+    !creatingProject,
   )
 
   useEffect(() => {
@@ -1311,6 +1457,20 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
                     activeTerminalProjectId ? handleToggleActiveProjectTerminal : undefined
                   }
                   terminalButtonRef={terminalButtonRef}
+                  projectScripts={activeTerminalProjectId ? projectScripts.scripts : undefined}
+                  primaryScript={activeTerminalProjectId ? projectScripts.primaryScript : undefined}
+                  runningScriptId={projectScripts.runningScriptId}
+                  nativePresentationSuspended={props.nativePresentationSuspended}
+                  onRunProjectScript={
+                    activeTerminalProjectId
+                      ? (script) => void handleRunProjectScript(script)
+                      : undefined
+                  }
+                  onOpenManageScripts={
+                    activeTerminalProjectId
+                      ? () => setManageScriptsProjectId(activeTerminalProjectId)
+                      : undefined
+                  }
                 />
               </div>
             </div>
@@ -1416,6 +1576,15 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
             onUndoWorkspaceChanges={handleUndoWorkspaceChangesWithRefresh}
             onUndoWorkspaceFile={handleUndoWorkspaceFileWithRefresh}
             workspaceTerminals={workspaceTerminals}
+            projectScripts={projectScripts}
+            onRunProjectScript={(script) => void handleRunProjectScript(script)}
+            onOpenManageScripts={(projectId) => setManageScriptsProjectId(projectId)}
+            onFixTerminalError={
+              selectedSession
+                ? (terminal, scriptRun) => void handleFixTerminalError(terminal, scriptRun)
+                : undefined
+            }
+            fixingErrorTerminalId={fixingErrorTerminalId}
             terminalHostContainerRef={terminalHostContainerRef}
             restoreFocusAfterTerminalCollapse={restoreFocusAfterTerminalCollapse}
             planPane={planPaneValue}
@@ -1476,6 +1645,15 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
         onClose={() => setSearchOpen(false)}
         onSelectHit={handleSelectSearchHit}
       />
+      {manageScriptsOpen && activeProject ? (
+        <ProjectScriptsModal
+          key={activeProject.id}
+          open
+          suspended={props.nativePresentationSuspended}
+          controller={projectScripts}
+          onClose={() => setManageScriptsProjectId(undefined)}
+        />
+      ) : null}
     </>
   )
 }
@@ -1491,6 +1669,11 @@ function WorkspaceContentWithTerminals({
   onUndoWorkspaceChanges,
   onUndoWorkspaceFile,
   workspaceTerminals,
+  projectScripts,
+  onRunProjectScript,
+  onOpenManageScripts,
+  onFixTerminalError,
+  fixingErrorTerminalId,
   terminalHostContainerRef,
   restoreFocusAfterTerminalCollapse,
   planPane,
@@ -1510,6 +1693,13 @@ function WorkspaceContentWithTerminals({
   onUndoWorkspaceChanges: (changeSetId: string) => Promise<boolean>
   onUndoWorkspaceFile?: ((changeSetId: string, path: string) => Promise<boolean>) | undefined
   workspaceTerminals: WorkspaceTerminalsState
+  projectScripts: ProjectScriptsController
+  onRunProjectScript: (script: ProjectScript) => void
+  onOpenManageScripts: (projectId: string) => void
+  onFixTerminalError?:
+    | ((terminal: TerminalSummary, scriptRun?: TerminalScriptRunInfo) => void)
+    | undefined
+  fixingErrorTerminalId?: string | undefined
   terminalHostContainerRef: React.RefObject<HTMLDivElement | null>
   restoreFocusAfterTerminalCollapse: () => void
   planPane: {
@@ -1646,6 +1836,26 @@ function WorkspaceContentWithTerminals({
             onInputError={(terminalId, message) =>
               workspaceTerminals.setTerminalInputError(terminalId, message)
             }
+            onManualInput={(terminalId) => workspaceTerminals.clearTerminalScriptRun(terminalId)}
+            nativePresentationSuspended={props.nativePresentationSuspended}
+            scripts={isCurrentProject ? projectScripts.scripts : undefined}
+            primaryScript={isCurrentProject ? projectScripts.primaryScript : undefined}
+            runningScriptId={isCurrentProject ? projectScripts.runningScriptId : undefined}
+            onRunScript={isCurrentProject ? onRunProjectScript : undefined}
+            onOpenManageScripts={
+              isCurrentProject ? () => onOpenManageScripts(projectId) : undefined
+            }
+            activeScriptRun={
+              activeTerminalForProject
+                ? workspaceTerminals.scriptRunsByTerminal[activeTerminalForProject.id]
+                : undefined
+            }
+            onFixError={
+              isCurrentProject && onFixTerminalError && selectedSession?.projectId === projectId
+                ? onFixTerminalError
+                : undefined
+            }
+            fixingError={Boolean(fixingErrorTerminalId)}
           />
         )
       })}
