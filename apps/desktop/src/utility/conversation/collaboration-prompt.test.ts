@@ -86,11 +86,49 @@ describe('adversarial review instructions', () => {
       expect(prompt).toContain('an unconfirmed concern is not a defect')
       expect(prompt).toContain('never manufacture a defect to look rigorous')
       expect(prompt).toContain('accepted only after you actively tried to break the work')
-      expect(prompt).toContain('Submit exactly one submit_review verdict')
+      expect(prompt).toContain('Call submit_review once first')
+      expect(prompt).toContain(
+        'do not write the review report before calling submit_review or repeat it',
+      )
+      expect(prompt).not.toContain('after the report')
       expect(prompt).toContain('submit_review.findings')
       expect(prompt).not.toContain('or produce a separate structured report')
     },
   )
+
+  it('adds re-review convergence guidance only on plan_review rounds after an earlier plan review', () => {
+    const firstRound = stagePrompt('plan_review', 'claude')
+    expect(firstRound).not.toContain('Re-review convergence:')
+
+    const input = planRunInput('codex')
+    const reReviewPrompt = collaborationInstructions(
+      {
+        ...input.promptEnvelope.collaboration!,
+        review: {
+          runId: '00000000-0000-4000-8000-000000000099',
+          actor: 'claude',
+          stage: 'plan_review',
+          verdict: 'changes_requested',
+          inputSequence: 1,
+          document: {
+            id: '00000000-0000-4000-8000-000000000098',
+            sha256: 'a'.repeat(64),
+            bytes: 120,
+            chars: 120,
+          },
+        },
+      },
+      {
+        ...input.promptEnvelope.collaborationAuthorization!,
+        stage: 'plan_review',
+        actor: 'claude',
+      },
+    )
+    expect(reReviewPrompt).toContain('Re-review convergence:')
+    expect(reReviewPrompt).toContain(
+      'prioritize verifying whether the previous round’s blockers are resolved',
+    )
+  })
 
   it('makes the plan reviewer attack the plan’s implementability', () => {
     const prompt = stagePrompt('plan_review', 'claude')

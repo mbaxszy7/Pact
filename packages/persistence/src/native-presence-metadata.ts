@@ -69,9 +69,7 @@ export function nativeSessionIssueMetadata(database: PactDrizzleDatabase, sessio
     .all()
   const activeRoleIds = [
     LEAD_ROLE_ID,
-    ...roleRows
-      .filter((row) => row.retiredAt === null && row.capability === 'write')
-      .map((row) => row.id),
+    ...roleRows.filter((row) => row.retiredAt === null).map((row) => row.id),
   ]
   const roleDisplayNames = new Map(roleRows.map((row) => [row.id, row.displayName]))
 

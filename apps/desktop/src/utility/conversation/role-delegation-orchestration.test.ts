@@ -50,6 +50,7 @@ interface TurnDirective {
   readonly planBeforeDelegate?: boolean
   readonly reviewVerdict?: 'accepted' | 'changes_requested' | 'needs_user'
   readonly recordInputNeedsUser?: readonly string[]
+  readonly recordInputProcessed?: boolean
   readonly inputResultBeforeDelegate?: boolean
   readonly answer?: string
   readonly hold?: Promise<void>
@@ -172,6 +173,8 @@ async function* runMockAgent(
           selection: 'single' as const,
         })),
       })
+    } else if (directive?.recordInputProcessed) {
+      input.host?.workflow?.recordInputResult?.({ outcome: 'processed' })
     }
   }
 
@@ -2353,5 +2356,137 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     )
     await f3.waitForIdle()
     expect(harness.runs).toHaveLength(runsBeforeF3 + 1)
+  })
+
+  it('resumes @advisor persistently across plan_review rounds and plan-phase replies, then runs code_review strictly ephemeral_cold', async () => {
+    const f = await createDelegationFixture({
+      leadAgent: 'agy',
+      advisorAgent: 'codex',
+    })
+    const runsBefore = harness.runs.length
+
+    // 1. /plan -> Lead Plan v1 -> Review v1 (changes_requested) -> Lead Plan v2 -> Review v2 (needs_user)
+    harness.queue.push(
+      { submitPlan: '# Plan v1\n\nStep 1: initial draft.', answer: 'Drafted Plan v1.' },
+      { reviewVerdict: 'changes_requested', answer: 'Plan v1 has one blocking gap.' },
+      { submitPlan: '# Plan v2\n\nStep 1: gap resolved.', answer: 'Updated Plan v2.' },
+      { reviewVerdict: 'needs_user', answer: 'Confirm default fallback language.' },
+    )
+    expect((await f.flow.send(f.makeSendInput('/plan Design i18n architecture'))).ok).toBe(true)
+    await vi.waitFor(() => {
+      const task = f.db.conversationRepository.collaboration(f.sessionId)
+      expect(task?.planVersion).toBe(2)
+      expect(task?.stage).toBe('plan_review')
+      expect(task?.status).toBe('questions')
+    })
+    await f.waitForIdle()
+
+    const advisorRunsAfterV2 = harness.runs
+      .slice(runsBefore)
+      .filter((r) => r.roleId === BUILTIN_ADVISOR_ROLE_ID)
+    expect(advisorRunsAfterV2).toHaveLength(2)
+    const reviewV1 = advisorRunsAfterV2[0]!
+    const reviewV2 = advisorRunsAfterV2[1]!
+
+    // Review v1 establishes persistent native context for builtin:advisor (read-only)
+    expect(reviewV1.rolePersistence).toBe('persistent')
+    expect(reviewV1.turnWriteAccess).toBe('read_only')
+    expect(reviewV1.nativeSessionId).toBeUndefined()
+
+    const advisorCtxAfterV2 = f.db.conversationRepository.nativeContext(
+      f.sessionId,
+      'codex',
+      BUILTIN_ADVISOR_ROLE_ID,
+    )
+    expect(advisorCtxAfterV2?.nativeSessionId).toBeTruthy()
+    const advisorPlanSessionId = advisorCtxAfterV2!.nativeSessionId!
+
+    // Review v2 MUST resume the SAME nativeSessionId with bounded incremental handoff
+    expect(reviewV2.rolePersistence).toBe('persistent')
+    expect(reviewV2.turnWriteAccess).toBe('read_only')
+    expect(reviewV2.nativeSessionId).toBe(advisorPlanSessionId)
+    expect(reviewV2.promptEnvelope.handoffContext?.length ?? 0).toBeGreaterThan(0)
+    expect(reviewV2.promptEnvelope.handoffContext?.length ?? 0).toBeLessThanOrEqual(3)
+
+    // 2. User answers Review v2's needs_user decision -> @advisor reply (persistent resume) -> Lead Plan v3 -> Review v3 (persistent resume, accepted)
+    const askedTask = f.db.conversationRepository.collaboration(f.sessionId)!
+    const decision = askedTask.inputProcessing!.decision!
+    harness.queue.push(
+      { recordInputProcessed: true, answer: 'Default to English confirmed.' },
+      { submitPlan: '# Plan v3\n\nStep 1: default to English.', answer: 'Updated Plan v3.' },
+      { reviewVerdict: 'accepted', answer: 'Plan v3 accepted.' },
+    )
+    const replyInput = f.makeSendInput('Default to English unless simplified Chinese is detected.')
+    replyInput.freezeDrafts = false
+    replyInput.replyToDecision = {
+      taskId: askedTask.id,
+      runId: decision.runId,
+      decisionInputSequence: decision.inputSequence,
+      expectedInputSequence: askedTask.inputSequence,
+    }
+    expect((await f.flow.send(replyInput)).ok).toBe(true)
+    await vi.waitFor(() => {
+      const task = f.db.conversationRepository.collaboration(f.sessionId)
+      expect(task?.status).toBe('ready')
+      expect(task?.planVersion).toBe(3)
+      expect(task?.review?.stage).toBe('plan_review')
+      expect(task?.review?.verdict).toBe('accepted')
+    })
+    await f.waitForIdle()
+
+    const advisorRunsAfterAccept = harness.runs
+      .slice(runsBefore)
+      .filter((r) => r.roleId === BUILTIN_ADVISOR_ROLE_ID)
+    expect(advisorRunsAfterAccept).toHaveLength(4)
+    for (const resumed of advisorRunsAfterAccept.slice(1)) {
+      expect(resumed.rolePersistence).toBe('persistent')
+      expect(resumed.turnWriteAccess).toBe('read_only')
+      expect(resumed.nativeSessionId).toBe(advisorPlanSessionId)
+    }
+
+    // 3. Implement plan -> Review code -> MUST run strictly ephemeral_cold with nativeSessionId=undefined
+    const taskBeforeExec = f.db.conversationRepository.collaboration(f.sessionId)!
+    harness.queue.push({ answer: 'Implemented i18n cleanly.' })
+    expect(
+      (
+        await f.flow.actOnCollaboration({
+          sessionId: f.sessionId,
+          taskId: taskBeforeExec.id,
+          revision: taskBeforeExec.revision,
+          clientMessageId: randomUUID(),
+          action: 'execute',
+        })
+      ).ok,
+    ).toBe(true)
+    await vi.waitFor(() => {
+      const task = f.db.conversationRepository.collaboration(f.sessionId)
+      expect(task?.openMode).toBe(true)
+      expect(task?.status).toBe('waiting')
+    })
+    await f.waitForIdle()
+
+    harness.queue.push({ reviewVerdict: 'accepted', answer: 'Code review accepted.' })
+    const codeReviewRes = await f.flow.send(f.makeSendInput('/review Check i18n implementation'))
+    expect(codeReviewRes).toMatchObject({ ok: true })
+    await vi.waitFor(() => {
+      const task = f.db.conversationRepository.collaboration(f.sessionId)
+      expect(task?.review?.stage).toBe('code_review')
+      expect(task?.review?.verdict).toBe('accepted')
+    })
+    await f.waitForIdle()
+
+    const codeReviewRun = harness.runs.at(-1)!
+    expect(codeReviewRun.roleId).toBe(BUILTIN_ADVISOR_ROLE_ID)
+    expect(codeReviewRun.rolePersistence).toBe('ephemeral_cold')
+    expect(codeReviewRun.turnWriteAccess).toBe('read_only')
+    expect(codeReviewRun.nativeSessionId).toBeUndefined()
+
+    // Persistent plan-review native context for @advisor MUST remain untouched after cold code_review
+    const advisorCtxAfterCodeReview = f.db.conversationRepository.nativeContext(
+      f.sessionId,
+      'codex',
+      BUILTIN_ADVISOR_ROLE_ID,
+    )
+    expect(advisorCtxAfterCodeReview?.nativeSessionId).toBe(advisorPlanSessionId)
   })
 })

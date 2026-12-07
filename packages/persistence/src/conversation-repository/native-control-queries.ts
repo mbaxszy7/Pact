@@ -89,7 +89,7 @@ export function resolvePersistentRoleId(
         eq(nativeAgentContexts.sessionId, sessionId),
         eq(nativeAgentContexts.agentId, agentId),
         sql`${nativeAgentContexts.roleId} NOT LIKE 'legacy:%'`,
-        sql`(${nativeAgentContexts.roleId} = ${LEAD_ROLE_ID} OR EXISTS (SELECT 1 FROM session_roles sr WHERE sr.session_id = ${nativeAgentContexts.sessionId} AND sr.id = ${nativeAgentContexts.roleId} AND sr.retired_at IS NULL AND sr.capability = 'write'))`,
+        sql`(${nativeAgentContexts.roleId} = ${LEAD_ROLE_ID} OR EXISTS (SELECT 1 FROM session_roles sr WHERE sr.session_id = ${nativeAgentContexts.sessionId} AND sr.id = ${nativeAgentContexts.roleId} AND sr.retired_at IS NULL))`,
       ),
     )
     .orderBy(sql`CASE WHEN ${nativeAgentContexts.roleId} = ${LEAD_ROLE_ID} THEN 0 ELSE 1 END`)
