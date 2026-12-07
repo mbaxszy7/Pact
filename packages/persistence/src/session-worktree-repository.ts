@@ -4,6 +4,7 @@ import {
   PROJECT_WORKTREE_LIST_LIMIT,
   type SessionWorktreeStatus,
   type SessionWorktreeSummary,
+  type TitlePlaceholderKind,
 } from '@pact/contracts'
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
@@ -21,6 +22,7 @@ import {
   sessionWorktrees,
 } from './schema/index.js'
 import { deleteWorktreeSearchDocTx, syncWorktreeSearchDocTx } from './search-index-mutations.js'
+import { projectSessionTitle } from './session-projection.js'
 import { assertProjectAvailable, assertSessionAvailable } from './workspace-archive-repository.js'
 
 export class SessionWorktreeConflictError extends Error {
@@ -74,6 +76,7 @@ export interface SessionWorktreeRecord {
 export interface ProjectWorktreeOwnershipRecord extends SessionWorktreeRecord {
   activeSessionId: string | null
   activeSessionTitle: string | null
+  activeSessionTitlePlaceholderKind?: TitlePlaceholderKind | undefined
 }
 
 export interface CreateSessionWorktreeRecordInput {
@@ -381,6 +384,7 @@ export class SessionWorktreeRepository {
         worktree: sessionWorktrees,
         activeSessionId: sessions.id,
         activeSessionTitle: sessions.title,
+        activeSessionTitleSource: sessions.titleSource,
       })
       .from(sessionWorktrees)
       .leftJoin(
@@ -412,12 +416,19 @@ export class SessionWorktreeRepository {
       .limit(PROJECT_WORKTREE_LIST_LIMIT)
       .all()
 
-    return rows.map((row) =>
-      Object.assign(toRecord(row.worktree), {
+    return rows.map((row) => {
+      const projected =
+        row.activeSessionTitle && row.activeSessionTitleSource
+          ? projectSessionTitle(row.activeSessionTitle, row.activeSessionTitleSource, 'session')
+          : undefined
+      return Object.assign(toRecord(row.worktree), {
         activeSessionId: row.activeSessionId ?? null,
-        activeSessionTitle: row.activeSessionTitle ?? null,
-      }),
-    )
+        activeSessionTitle: projected?.title ?? row.activeSessionTitle ?? null,
+        ...(projected?.titlePlaceholderKind
+          ? { activeSessionTitlePlaceholderKind: projected.titlePlaceholderKind }
+          : {}),
+      })
+    })
   }
 
   listReconcileCandidates(): SessionWorktreeRecord[] {

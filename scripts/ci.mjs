@@ -324,7 +324,15 @@ export async function main(args = process.argv.slice(2), source = process.env) {
   const [lane, ...forwarded] = args
   if (lane === 'quality') {
     if (forwarded.length) throw new Error('Quality lane has no extra arguments')
-    for (const command of ['docs:check', 'format:check', 'lint', 'db:check', 'typecheck']) {
+    for (const command of [
+      'docs:check',
+      'arch:check',
+      'i18n:check',
+      'format:check',
+      'lint',
+      'db:check',
+      'typecheck',
+    ]) {
       // oxlint-disable-next-line eslint/no-await-in-loop -- Required commands run in order and stop at the first failure.
       await pnpm([command], env, undefined, undefined, workspace)
     }

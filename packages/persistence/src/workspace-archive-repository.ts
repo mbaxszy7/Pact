@@ -3,6 +3,7 @@ import { and, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm'
 import {
   workspaceArchivePreviewSchema,
   workspaceArchiveReceiptSchema,
+  type TitlePlaceholderKind,
   type WorkspaceArchivePreview,
   type WorkspaceArchiveReceipt,
   type WorkspaceArchiveScope,
@@ -18,6 +19,7 @@ import {
   collaborationInputs,
   workspaceArchiveOperations as operations,
 } from './schema/index.js'
+import { projectSessionTitle } from './session-projection.js'
 
 export class WorkspaceArchiveConflictError extends Error {}
 
@@ -225,12 +227,36 @@ export class WorkspaceArchiveRepository {
     return rows.map((row) => row.id)
   }
 
-  sessionMetadata(sessionId: string) {
-    return this.database
-      .select({ title: sessions.title, projectId: sessions.projectId })
+  sessionMetadata(sessionId: string):
+    | {
+        title: string
+        titlePlaceholderKind?: TitlePlaceholderKind
+        projectId: string
+      }
+    | undefined {
+    const row = this.database
+      .select({
+        title: sessions.title,
+        titleSource: sessions.titleSource,
+        parentSessionId: sessions.parentSessionId,
+        projectId: sessions.projectId,
+      })
       .from(sessions)
       .where(eq(sessions.id, sessionId))
       .get()
+    if (!row) return undefined
+    const projected = projectSessionTitle(
+      row.title,
+      row.titleSource,
+      row.parentSessionId ? 'side_chat' : 'session',
+    )
+    return {
+      title: projected.title,
+      ...(projected.titlePlaceholderKind
+        ? { titlePlaceholderKind: projected.titlePlaceholderKind }
+        : {}),
+      projectId: row.projectId,
+    }
   }
 
   pendingInputs(scope: WorkspaceArchiveScope) {
@@ -264,7 +290,11 @@ export class WorkspaceArchiveRepository {
     return archiveScopeHasNativeWork(this.database, scope, ignoredRunIds)
   }
 
-  context(scope: WorkspaceArchiveScope): { title: string; projectId: string } {
+  context(scope: WorkspaceArchiveScope): {
+    title: string
+    titlePlaceholderKind?: TitlePlaceholderKind
+    projectId: string
+  } {
     if (scope.kind === 'project') {
       const project = this.database
         .select()
@@ -278,6 +308,8 @@ export class WorkspaceArchiveRepository {
     const session = this.database
       .select({
         title: sessions.title,
+        titleSource: sessions.titleSource,
+        parentSessionId: sessions.parentSessionId,
         projectId: sessions.projectId,
         archivedAt: sessions.archivedAt,
       })
@@ -293,7 +325,18 @@ export class WorkspaceArchiveRepository {
       .get()
     if (!project || project.archivedAt)
       throw new WorkspaceArchiveConflictError('This Project is no longer available.')
-    return { title: session.title, projectId: session.projectId }
+    const projected = projectSessionTitle(
+      session.title,
+      session.titleSource,
+      session.parentSessionId ? 'side_chat' : 'session',
+    )
+    return {
+      title: projected.title,
+      ...(projected.titlePlaceholderKind
+        ? { titlePlaceholderKind: projected.titlePlaceholderKind }
+        : {}),
+      projectId: session.projectId,
+    }
   }
 
   prepare(preview: WorkspaceArchivePreview, ownerId: string): WorkspaceArchivePreview {

@@ -50,6 +50,7 @@ export default defineConfig({
       files: ['apps/desktop/src/renderer/**/*.{ts,tsx}'],
       env: { browser: true },
       rules: {
+        'pact/no-ambient-intl-locale': 'error',
         'no-restricted-imports': [
           'error',
           {
@@ -78,6 +79,7 @@ export default defineConfig({
     {
       files: ['apps/desktop/src/renderer/**/*.{test,spec}.{ts,tsx}'],
       rules: {
+        'pact/no-ambient-intl-locale': 'off',
         'no-restricted-imports': [
           'error',
           {
@@ -174,6 +176,147 @@ export default defineConfig({
                 ],
                 message:
                   'Process boundary: only Utility owns @pact/persistence and SQLite access; Main, Preload, Diagnostics, Shared, Contracts, and Agent Runtime must never import @pact/persistence or SQLite drivers.',
+              },
+              {
+                regex: '(^|/|\\\\)(packages[/\\\\])?persistence([/\\\\]|$)',
+                message: 'Process boundary: only Utility owns @pact/persistence and SQLite access.',
+              },
+              {
+                regex: '\\.test-support(\\.(js|ts|mjs|cjs))?$',
+                message: 'Production source files must not import *.test-support helper modules.',
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      // Pre-existing Renderer Intl call sites tracked for i18n-2 / i18n-3 migration;
+      // all other and newly added Renderer source files are strictly enforced.
+      files: [
+        'apps/desktop/src/renderer/src/components/conversation/CheckpointRestoreModal.tsx',
+        'apps/desktop/src/renderer/src/components/conversation/LargeBodyPreview.tsx',
+        'apps/desktop/src/renderer/src/components/conversation/conversation-view-helpers.ts',
+        'apps/desktop/src/renderer/src/components/project-file/ProjectCodeViewer.tsx',
+        'apps/desktop/src/renderer/src/components/search/WorkspaceSearchModal.tsx',
+        'apps/desktop/src/renderer/src/components/settings/updates/AboutUpdatesView.tsx',
+        'apps/desktop/src/renderer/src/components/workspace/ProviderUsagePanel.tsx',
+        'apps/desktop/src/renderer/src/components/workspace/SideChatsPanel.tsx',
+      ],
+      rules: {
+        'pact/no-ambient-intl-locale': 'off',
+      },
+    },
+    {
+      files: ['packages/i18n/src/**/*.{ts,tsx}'],
+      rules: {
+        'no-restricted-imports': [
+          'error',
+          {
+            patterns: [
+              {
+                group: [
+                  'electron',
+                  'node:*',
+                  'react',
+                  'react-dom',
+                  'better-sqlite3',
+                  'drizzle-orm',
+                  'drizzle-orm/**',
+                  '@pact/persistence',
+                  '@pact/persistence/**',
+                  '@pact/agent-runtime',
+                  '@pact/agent-adapters',
+                  'i18next',
+                  'react-i18next',
+                ],
+                message:
+                  '@pact/i18n must stay pure zero-dependency TypeScript (only @pact/contracts types allowed).',
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      files: ['packages/persistence/src/**/*.{ts,tsx}'],
+      rules: {
+        'no-restricted-imports': [
+          'error',
+          {
+            patterns: [
+              {
+                group: ['@pact/i18n', '@pact/i18n/**'],
+                message: '@pact/persistence must remain strictly zero-translation.',
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      files: ['apps/desktop/src/utility/**/*.{ts,tsx,mts,cts}'],
+      env: { node: true },
+      rules: {
+        'no-restricted-imports': [
+          'error',
+          {
+            patterns: [
+              {
+                group: [
+                  '@pact/persistence/schema',
+                  '@pact/persistence/schema/**',
+                  'drizzle-orm',
+                  'drizzle-orm/**',
+                ],
+                message:
+                  'Single-writer boundary: production code outside @pact/persistence must access SQLite tables through Repository owners, never raw Drizzle table handles, drizzle-orm, or schema modules.',
+              },
+              {
+                regex:
+                  '(^|/|\\\\)(packages[/\\\\])?persistence[/\\\\](src|dist)[/\\\\]schema([/\\\\.]|$)',
+                message:
+                  'Single-writer boundary: production code outside @pact/persistence must access SQLite tables through Repository owners, never raw Drizzle table handles or schema modules.',
+              },
+              {
+                group: ['@pact/i18n', '@pact/i18n/**'],
+                message: 'Utility process must remain strictly zero-translation.',
+              },
+              {
+                regex: '\\.test-support(\\.(js|ts|mjs|cjs))?$',
+                message: 'Production source files must not import *.test-support helper modules.',
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      files: ['apps/desktop/src/main/**/*.{ts,tsx,mts,cts}'],
+      env: { node: true },
+      rules: {
+        'no-restricted-imports': [
+          'error',
+          {
+            paths: [
+              {
+                name: '@pact/i18n',
+                message: 'Main process must import only the lightweight @pact/i18n/native subpath.',
+              },
+            ],
+            patterns: [
+              {
+                group: [
+                  '@pact/persistence',
+                  '@pact/persistence/**',
+                  'better-sqlite3',
+                  'node:sqlite',
+                  'sqlite',
+                  'drizzle-orm',
+                  'drizzle-orm/**',
+                ],
+                message:
+                  'Process boundary: only Utility owns @pact/persistence and SQLite access; Main must never import @pact/persistence or SQLite drivers.',
               },
               {
                 regex: '(^|/|\\\\)(packages[/\\\\])?persistence([/\\\\]|$)',

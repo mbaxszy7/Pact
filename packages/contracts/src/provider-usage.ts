@@ -1,5 +1,7 @@
 import { z } from 'zod'
 
+import { errorMessageKeySchema, errorMessageParamsSchema } from './locale.js'
+
 export const PROVIDER_USAGE_SNAPSHOT_BYTES = 8 * 1024
 export const MAX_PROVIDER_USAGE_POOLS = 4
 
@@ -28,9 +30,19 @@ export const providerUsageWindowSchema = z.strictObject({
 })
 export type ProviderUsageWindow = z.infer<typeof providerUsageWindowSchema>
 
+export const providerUsagePoolCategorySchema = z.enum([
+  'primary',
+  'secondary',
+  'additional',
+  'model',
+])
+export type ProviderUsagePoolCategory = z.infer<typeof providerUsagePoolCategorySchema>
+
 export const providerUsagePoolSchema = z.strictObject({
   id: z.string().min(1).max(64),
   label: z.string().min(1).max(64),
+  category: providerUsagePoolCategorySchema.optional(),
+  ordinal: z.number().int().min(1).max(MAX_PROVIDER_USAGE_POOLS).optional(),
   fiveHour: providerUsageWindowSchema.nullable(),
   sevenDay: providerUsageWindowSchema.nullable(),
 })
@@ -48,6 +60,8 @@ export const providerUsageSnapshotSchema = z
     cooldownUntil: z.iso.datetime().nullable(),
     identityConfirmed: z.boolean(),
     message: z.string().min(1).max(240).optional(),
+    messageCode: errorMessageKeySchema.optional(),
+    messageParams: errorMessageParamsSchema.optional(),
   })
   .refine(
     (value) =>

@@ -22,6 +22,7 @@ import {
 } from '@pact/contracts'
 
 import type { PactDrizzleDatabase } from '../drizzle-database.js'
+import type { ProjectedSessionTitle } from '../session-projection.js'
 
 import {
   agentRuns,
@@ -332,14 +333,23 @@ export function toOriginSideChat(
   row: {
     originSideChatJson?: string | null
   },
-  liveSideChatTitles?: ReadonlyMap<string, string>,
+  liveSideChatTitles?: ReadonlyMap<string, ProjectedSessionTitle>,
 ): Pick<ConversationMessage, 'originSideChat'> {
   if (!row.originSideChatJson) return {}
   const parsed = originSideChatSchema.parse(JSON.parse(row.originSideChatJson))
   const liveTitle = liveSideChatTitles?.get(parsed.sideChatId)
-  return {
-    originSideChat: liveTitle ? { ...parsed, sideChatTitle: liveTitle } : parsed,
+  if (!liveTitle) {
+    return { originSideChat: parsed }
   }
+  const next = {
+    sideChatId: parsed.sideChatId,
+    cutoffId: parsed.cutoffId,
+    sideChatTitle: liveTitle.title,
+    ...(liveTitle.titlePlaceholderKind
+      ? { sideChatTitlePlaceholderKind: liveTitle.titlePlaceholderKind }
+      : {}),
+  }
+  return { originSideChat: next }
 }
 
 export function toWorkspaceRestore(

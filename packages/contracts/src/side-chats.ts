@@ -1,6 +1,7 @@
 import { z } from 'zod'
 
 import { MAX_COMMENT_QUOTE_LENGTH } from './anchored-comments.js'
+import { titlePlaceholderKindSchema } from './locale.js'
 import { userInformationDeclarationSchema } from './prepared-input.js'
 import { skillSelectionsSchema } from './skills.js'
 
@@ -39,6 +40,7 @@ export const originSideChatSchema = z.strictObject({
   sideChatId: z.string().uuid(),
   cutoffId: z.string().uuid(),
   sideChatTitle: z.string().min(1).max(240),
+  sideChatTitlePlaceholderKind: titlePlaceholderKindSchema.optional(),
 })
 export type OriginSideChat = z.infer<typeof originSideChatSchema>
 
@@ -61,6 +63,7 @@ export const sideChatSummarySchema = z.strictObject({
   parentSessionId: z.string().uuid(),
   projectId: z.string().uuid(),
   title: z.string().min(1).max(240),
+  titlePlaceholderKind: titlePlaceholderKindSchema.optional(),
   origin: sideChatOriginSchema,
   anchorQuotePreview: z.string().max(SIDE_CHAT_QUOTE_PREVIEW_MAX_CHARS).nullable(),
   previewText: z.string().max(512).nullable(),

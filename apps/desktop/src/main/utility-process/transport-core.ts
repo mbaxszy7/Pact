@@ -139,6 +139,7 @@ export class UtilityTransportCore {
   private latestSettlement: Promise<void> = Promise.resolve()
   private child: UtilityProcess | undefined
   private readyChild: UtilityProcess | undefined
+  private awaitingRecoveryChild: UtilityProcess | undefined
   private startupDeadline: number | undefined
   private startupWait:
     | {
@@ -173,6 +174,7 @@ export class UtilityTransportCore {
     (event: TerminalPortRevokedEvent) => void
   >()
   private readonly utilityExitListeners = new Set<() => void>()
+  private readonly utilityRecoveredListeners = new Set<() => void>()
   private readonly pendingTerminalPortAttaches = new Map<
     string,
     {
@@ -253,7 +255,10 @@ export class UtilityTransportCore {
       return false
     }
     this.start(this.restartOptions)
-    return true
+    if (this.child) {
+      this.awaitingRecoveryChild = this.child
+    }
+    return Boolean(this.child)
   }
 
   start(options: UtilityProcessStartOptions): void {
@@ -274,6 +279,7 @@ export class UtilityTransportCore {
     this.terminalMirror.clear()
     this.terminatingChild = undefined
     this.readyChild = undefined
+    this.awaitingRecoveryChild = undefined
     this.startupDeadline = performance.now() + STARTUP_TIMEOUT_MS
     this.startupFailure = undefined
     this.startupFailureCallback = options.onStartupFailed
@@ -351,6 +357,9 @@ export class UtilityTransportCore {
         this.child = undefined
         this.readyChild = undefined
         this.startupDeadline = undefined
+      }
+      if (this.awaitingRecoveryChild === startedChild) {
+        this.awaitingRecoveryChild = undefined
       }
       this.navigationBarrier.clearForChild(startedChild)
       this.reverseChannels.cancelSource(startedChild)
@@ -683,6 +692,11 @@ export class UtilityTransportCore {
     return () => this.utilityExitListeners.delete(listener)
   }
 
+  subscribeUtilityRecovered(listener: () => void): () => void {
+    this.utilityRecoveredListeners.add(listener)
+    return () => this.utilityRecoveredListeners.delete(listener)
+  }
+
   attachTerminalSubscriptionPort(
     input: { subscriptionId: string; terminalId: string },
     port: MessagePortMain,
@@ -854,7 +868,9 @@ export class UtilityTransportCore {
     this.terminalStateListeners.clear()
     this.terminalPortRevokedListeners.clear()
     this.utilityExitListeners.clear()
+    this.utilityRecoveredListeners.clear()
     this.readyChild = undefined
+    this.awaitingRecoveryChild = undefined
     this.startupDeadline = undefined
     if (target)
       this.settleStartup(target, {
@@ -1052,10 +1068,21 @@ export class UtilityTransportCore {
         return
       }
       if (event.data.type === 'runtime.ready.event') {
-        if (this.shutdownTask || this.terminatingChild) return
+        if (this.shutdownTask || this.terminatingChild || this.startupFailure) return
+        const isFirstReadyForSource = this.readyChild !== source
         this.readyChild = source
         this.startupDeadline = undefined
         this.settleStartup(source, { ok: true, value: { ready: true } })
+        if (isFirstReadyForSource && this.awaitingRecoveryChild === source) {
+          this.awaitingRecoveryChild = undefined
+          for (const listener of Array.from(this.utilityRecoveredListeners)) {
+            try {
+              listener()
+            } catch {
+              // Listener failure must not block runtime ready handling.
+            }
+          }
+        }
       }
       if (event.data.type === 'native-presence.quit-recent.event') {
         for (const listener of this.nativeQuitRecentListeners)

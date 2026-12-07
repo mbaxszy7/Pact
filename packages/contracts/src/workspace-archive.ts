@@ -1,5 +1,11 @@
 import { z } from 'zod'
 
+import {
+  errorMessageKeySchema,
+  errorMessageParamsSchema,
+  titlePlaceholderKindSchema,
+  type ErrorMessageParams,
+} from './locale.js'
 import { workspaceArchiveWorktreeInfoSchema } from './session-worktrees.js'
 import { MAX_TOTAL_TERMINALS, terminalQuitSummaryRowSchema } from './terminal.js'
 
@@ -26,6 +32,7 @@ export type WorkspaceArchiveOperationInput = z.infer<typeof workspaceArchiveOper
 export const workspaceArchiveTaskSchema = z.strictObject({
   sessionId: z.string().uuid(),
   title: z.string().min(1).max(120),
+  titlePlaceholderKind: titlePlaceholderKindSchema.optional(),
   state: z.enum(['running', 'preparing', 'continuing']),
   identity: z.string().min(1).max(512),
 })
@@ -34,11 +41,14 @@ export const workspaceArchivePreviewSchema = z.strictObject({
   operationId: z.string().uuid(),
   scope: workspaceArchiveScopeSchema,
   title: z.string().min(1).max(4096),
+  titlePlaceholderKind: titlePlaceholderKindSchema.optional(),
   projectId: z.string().uuid(),
   tasks: z.array(workspaceArchiveTaskSchema).max(WORKSPACE_ARCHIVE_TASK_LIMIT),
   terminals: z.array(terminalQuitSummaryRowSchema).max(MAX_TOTAL_TERMINALS).optional(),
   worktree: workspaceArchiveWorktreeInfoSchema.optional(),
   blockedReason: z.string().max(1024).optional(),
+  blockedReasonKey: errorMessageKeySchema.optional(),
+  blockedReasonParams: errorMessageParamsSchema.optional(),
   expiresAt: z.string().datetime(),
 })
 export type WorkspaceArchivePreview = z.infer<typeof workspaceArchivePreviewSchema>
@@ -55,6 +65,39 @@ export const workspaceArchiveReceiptSchema = z.strictObject({
     )
     .max(WORKSPACE_ARCHIVE_TASK_LIMIT),
   message: z.string().max(2048).optional(),
+  messageKey: errorMessageKeySchema.optional(),
+  messageParams: errorMessageParamsSchema.optional(),
   worktreeRemoved: z.boolean().optional(),
 })
 export type WorkspaceArchiveReceipt = z.infer<typeof workspaceArchiveReceiptSchema>
+
+export interface ClassifiedWorkspaceArchiveMessage {
+  readonly messageKey: string
+  readonly messageParams?: ErrorMessageParams
+}
+
+const EXACT_WORKSPACE_ARCHIVE_MESSAGES: Readonly<Record<string, string>> = {
+  'More than 5 tasks are active across this Session and its side chats. Wait for tasks to finish before archiving. Nothing was stopped.':
+    'archive.blocked.too_many_active_tasks',
+  'Wait for active agent work (recovery, fork, rebuild, background tasks, or unconfirmed endings) to finish before archiving. Nothing was stopped.':
+    'archive.blocked.unsupported_active_work',
+  'Wait for active worktree Git operations to finish before archiving. Nothing was stopped.':
+    'archive.blocked.worktree_busy',
+  'Close running project terminals before archiving this project. Nothing was stopped.':
+    'archive.blocked.terminals_running',
+  'Pact closed before this archive finished. It has not been resumed. Check the remaining native work.':
+    'archive.receipt.interrupted_on_close',
+  'The remaining work has ended. Nothing was archived; review the item again to archive it.':
+    'archive.receipt.remaining_work_ended',
+  'Nothing was archived.': 'archive.receipt.nothing_archived',
+  'The archive result could not be saved. Check this operation after restarting Pact; it will not automatically repeat.':
+    'archive.error.receipt_save_failed',
+}
+
+export function classifyWorkspaceArchiveMessage(
+  message: string | undefined,
+): ClassifiedWorkspaceArchiveMessage | undefined {
+  if (!message) return undefined
+  const messageKey = EXACT_WORKSPACE_ARCHIVE_MESSAGES[message]
+  return messageKey ? { messageKey } : undefined
+}

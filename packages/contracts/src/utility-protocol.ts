@@ -117,6 +117,13 @@ import {
   type RuntimeHealth,
 } from './ipc-and-health.js'
 import {
+  localeSettingsSchema,
+  localeUpdateInputSchema,
+  type LocaleGetInput,
+  type LocaleSnapshot,
+  type LocaleUpdateInput,
+} from './locale.js'
+import {
   nativePermissionRespondInputSchema,
   type NativePermissionRespondInput,
 } from './native-permissions.js'
@@ -490,6 +497,15 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     type: z.literal('appearance.reset.request'),
     requestId: z.string().uuid(),
     input: appearanceSettingsResetSchema,
+  }),
+  z.strictObject({
+    type: z.literal('locale.get.request'),
+    requestId: z.string().uuid(),
+  }),
+  z.strictObject({
+    type: z.literal('locale.update.request'),
+    requestId: z.string().uuid(),
+    input: localeUpdateInputSchema,
   }),
   z.object({
     type: z.literal('runtime-preparation.get.request'),
@@ -1066,6 +1082,11 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
     type: z.literal('appearance.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(appearanceSettingsSchema),
+  }),
+  z.strictObject({
+    type: z.literal('locale.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(localeSettingsSchema),
   }),
   z.object({
     type: z.literal('runtime-preparation.response'),
@@ -1647,6 +1668,9 @@ export interface DesktopBridge {
   updateAppearanceSettings(input: AppearanceSettingsUpdate): Promise<RpcResult<AppearanceSnapshot>>
   resetAppearanceSettings(input: AppearanceSettingsReset): Promise<RpcResult<AppearanceSnapshot>>
   onAppearanceSettingsChanged(listener: (snapshot: AppearanceSnapshot) => void): () => void
+  getLocaleSettings(input?: LocaleGetInput): Promise<RpcResult<LocaleSnapshot>>
+  updateLocaleSettings(input: LocaleUpdateInput): Promise<RpcResult<LocaleSnapshot>>
+  onLocaleChanged(listener: (snapshot: LocaleSnapshot) => void): () => void
   listTerminals(input: TerminalListInput): Promise<RpcResult<TerminalListResult>>
   createTerminal(input: TerminalCreateInput): Promise<RpcResult<TerminalSummary>>
   subscribeTerminal(input: TerminalSubscribeInput): Promise<RpcResult<TerminalSubscribeResult>>

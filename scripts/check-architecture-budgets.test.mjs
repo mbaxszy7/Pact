@@ -76,4 +76,51 @@ void test('oxlint pact plugin reports async transaction callbacks and determinis
   timerRule.CallExpression({ callee: { type: 'Identifier', name: 'setTimeout' } })
   timerRule.CallExpression({ callee: { type: 'Identifier', name: 'queueMicrotask' } })
   assert.equal(timerReports.length, 1)
+
+  const intlReports = []
+  const intlRule = pactPlugin.rules['no-ambient-intl-locale'].create({
+    report: (item) => intlReports.push(item),
+  })
+  const intlCallee = {
+    type: 'MemberExpression',
+    computed: false,
+    object: { type: 'Identifier', name: 'Intl' },
+    property: { type: 'Identifier', name: 'DateTimeFormat' },
+  }
+  // Ambient / hardcoded Intl constructors are rejected.
+  intlRule.NewExpression({ callee: intlCallee, arguments: [] })
+  intlRule.NewExpression({
+    callee: intlCallee,
+    arguments: [{ type: 'Identifier', name: 'undefined' }],
+  })
+  intlRule.NewExpression({
+    callee: intlCallee,
+    arguments: [{ type: 'Literal', value: 'en-US' }],
+  })
+  intlRule.NewExpression({
+    callee: intlCallee,
+    arguments: [{ type: 'ArrayExpression', elements: [] }],
+  })
+  // Dynamic locale variable is allowed.
+  intlRule.NewExpression({
+    callee: intlCallee,
+    arguments: [{ type: 'Identifier', name: 'locale' }],
+  })
+  // Ambient / hardcoded toLocale*String calls are rejected; dynamic locale variable is allowed.
+  const toLocaleCallee = {
+    type: 'MemberExpression',
+    computed: false,
+    object: { type: 'Identifier', name: 'count' },
+    property: { type: 'Identifier', name: 'toLocaleString' },
+  }
+  intlRule.CallExpression({ callee: toLocaleCallee, arguments: [] })
+  intlRule.CallExpression({
+    callee: toLocaleCallee,
+    arguments: [{ type: 'Literal', value: 'en-US' }],
+  })
+  intlRule.CallExpression({
+    callee: toLocaleCallee,
+    arguments: [{ type: 'Identifier', name: 'locale' }],
+  })
+  assert.equal(intlReports.length, 6)
 })

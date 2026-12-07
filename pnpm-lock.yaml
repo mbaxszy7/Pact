@@ -232,6 +232,9 @@ importers:
       '@pact/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@pact/i18n':
+        specifier: workspace:*
+        version: link:../../packages/i18n
       '@pact/persistence':
         specifier: workspace:*
         version: link:../../packages/persistence
@@ -354,6 +357,12 @@ importers:
       zod:
         specifier: 4.6.1
         version: 4.6.1
+
+  packages/i18n:
+    dependencies:
+      '@pact/contracts':
+        specifier: workspace:*
+        version: link:../contracts
 
   packages/persistence:
     dependencies:

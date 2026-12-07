@@ -402,15 +402,18 @@ export class SessionRepository {
       .where(and(eq(sessions.id, sessionId), liveSessions(), liveProjects()))
       .get()
     if (!row) return undefined
-    const title = projectSessionTitle(
+    const projectedTitle = projectSessionTitle(
       row.session.title,
       row.session.titleSource,
-      row.session.parentSessionId ? 'New side chat' : 'New session',
-    ).title
+      row.session.parentSessionId ? 'side_chat' : 'session',
+    )
     return {
       sessionId: row.session.id,
       projectId: row.session.projectId,
-      title: nativeMenuText(title),
+      title: nativeMenuText(projectedTitle.title),
+      ...(projectedTitle.titlePlaceholderKind
+        ? { titlePlaceholderKind: projectedTitle.titlePlaceholderKind }
+        : {}),
       projectName: nativeMenuText(row.projectName),
       state: row.session.attention ? 'attention' : 'idle',
       unread: hasUnreadSessionMessage(row.session.lastSeen, row.completedSequence ?? undefined),
@@ -723,11 +726,11 @@ export class SessionRepository {
       const sliced = rows.slice(0, limit)
       const ordered = direction === 'newer' ? sliced.toReversed() : sliced
       const items: SideChatSummary[] = ordered.map((row) => {
-        const title = projectSessionTitle(row.title, row.titleSource, 'New side chat')
+        const title = projectSessionTitle(row.title, row.titleSource, 'side_chat')
         const normalizedPreview = row.previewRaw
           ? trimToSurrogateSafePrefix(row.previewRaw.replace(/\s+/gu, ' ').trim(), 240)
           : ''
-        return {
+        const summary: SideChatSummary = {
           id: row.id,
           parentSessionId: row.parentSessionId ?? input.parentSessionId,
           projectId: row.projectId,
@@ -745,6 +748,10 @@ export class SessionRepository {
           createdAt: row.createdAt,
           updatedAt: row.updatedAt,
         }
+        if (title.titlePlaceholderKind) {
+          summary.titlePlaceholderKind = title.titlePlaceholderKind
+        }
+        return summary
       })
 
       const pagePayload = (
@@ -2278,7 +2285,7 @@ export class SessionRepository {
     const title = projectSessionTitle(
       session.title,
       session.titleSource,
-      session.parentSessionId ? 'New side chat' : 'New session',
+      session.parentSessionId ? 'side_chat' : 'session',
     )
     const writeGrants = parseWriteApprovalGrants(session.autoApproveWriteGrantsJson)
     const result: CollaborationSession = {
@@ -2286,6 +2293,7 @@ export class SessionRepository {
       projectId: session.projectId,
       title: title.title,
       titleSource: title.titleSource,
+      ...(title.titlePlaceholderKind ? { titlePlaceholderKind: title.titlePlaceholderKind } : {}),
       status: session.archivedAt ? 'archived' : session.status,
       activity: deriveSessionActivity(session.archivedAt ? 'archived' : session.status, latestRun),
       hasUnread: hasUnreadSessionMessage(

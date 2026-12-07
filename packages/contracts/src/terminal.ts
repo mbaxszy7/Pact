@@ -1,5 +1,7 @@
 import { z } from 'zod'
 
+import { errorMessageKeySchema, errorMessageParamsSchema } from './locale.js'
+
 export const MAX_TERMINALS_PER_PROJECT = 8
 export const MAX_TOTAL_TERMINALS = 8
 export const MAX_TERMINAL_SUBSCRIPTIONS_PER_TERMINAL = 8
@@ -43,6 +45,7 @@ export const terminalSummarySchema = z.strictObject({
   projectId: z.string().uuid(),
   index: z.number().int().min(1).max(MAX_TOTAL_TERMINALS),
   title: z.string().min(1).max(MAX_TERMINAL_TITLE_LENGTH),
+  defaultTitleIndex: z.number().int().min(1).max(MAX_TOTAL_TERMINALS).optional(),
   shell: z.string().min(1).max(256),
   cwd: z.string().min(1).max(4096),
   worktreeId: z.string().uuid().nullable().optional(),
@@ -54,6 +57,8 @@ export const terminalSummarySchema = z.strictObject({
   exitCode: z.number().int().min(-0x7fffffff).max(0x7fffffff).nullable().optional(),
   exitSignal: z.string().min(1).max(32).nullable().optional(),
   errorMessage: z.string().min(1).max(512).optional(),
+  errorMessageKey: errorMessageKeySchema.optional(),
+  errorMessageParams: errorMessageParamsSchema.optional(),
   cols: z.number().int().min(MIN_TERMINAL_COLS).max(MAX_TERMINAL_COLS),
   rows: z.number().int().min(MIN_TERMINAL_ROWS).max(MAX_TERMINAL_ROWS),
   seq: z.number().int().nonnegative(),
@@ -289,6 +294,7 @@ export const terminalQuitSummaryRowSchema = z.strictObject({
   terminalId: z.string().uuid(),
   projectId: z.string().uuid(),
   title: z.string().min(1).max(MAX_TERMINAL_TITLE_LENGTH),
+  defaultTitleIndex: z.number().int().min(1).max(MAX_TOTAL_TERMINALS).optional(),
   state: terminalStateSchema,
   hasActiveChild: z.boolean(),
   foregroundCommand: z.string().min(1).max(128).nullable().optional(),

@@ -3,11 +3,13 @@ import type { DiagnosticEvent } from '@pact/contracts/diagnostics'
 import type { RendererTrust } from '../renderer-trust'
 import type { UtilityProcessClient } from '../utility-process/client'
 import type { AppearanceController } from './appearance/controller'
+import type { LocaleController } from './locale/controller'
 import type { NativePresence } from './native-presence'
 
 import { registerAppearanceIpcHandlers } from './appearance/ipc'
 import { registerConversationIpcHandlers } from './conversation/ipc'
 import { registerFoundationIpcHandlers } from './foundation/ipc'
+import { registerLocaleIpcHandlers } from './locale/ipc'
 import {
   createNativeLastExitNoticeStore,
   type NativeLastExitNoticeStore,
@@ -30,6 +32,7 @@ export function registerDesktopModules(
   nativePresence?: NativePresence,
   recordDiagnostic?: (event: DiagnosticEvent) => void,
   lastExitNotice: NativeLastExitNoticeStore = createNativeLastExitNoticeStore(':memory:'),
+  locale?: LocaleController,
 ): () => void {
   const runtimePreparation = createRuntimePreparationController(utilityClient)
   const projectCatalog = createProjectCatalogController(utilityClient)
@@ -49,6 +52,7 @@ export function registerDesktopModules(
   const disposers = [
     registerFoundationIpcHandlers(trust, utilityClient),
     registerAppearanceIpcHandlers(trust, appearance),
+    ...(locale ? [registerLocaleIpcHandlers(trust, locale)] : []),
     conversation,
     ...(sessionNotifications
       ? [registerSessionNotificationIpcHandlers(trust, sessionNotifications)]

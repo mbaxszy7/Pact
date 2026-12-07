@@ -1,5 +1,7 @@
 import { z } from 'zod'
 
+import { errorMessageKeySchema, errorMessageParamsSchema } from './locale.js'
+
 export const PACT_RELEASES_URL = 'https://github.com/mbaxszy7/Pact/releases/latest'
 export const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60_000
 export const UPDATE_CHECK_TIMEOUT_MS = 30_000
@@ -72,6 +74,8 @@ export const updateStateSchema = updateStoredStateSchema.extend({
   currentVersion: z.string().max(128),
   checking: z.boolean(),
   error: z.string().max(256).nullable(),
+  errorKey: errorMessageKeySchema.optional(),
+  errorParams: errorMessageParamsSchema.optional(),
   updateAvailable: z.boolean(),
   stateVersion: z.number().int().nonnegative(),
   settingsRequest: z.number().int().nonnegative(),

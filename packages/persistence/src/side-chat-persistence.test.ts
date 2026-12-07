@@ -1455,6 +1455,7 @@ describe('side-chat persistence', () => {
         sideChatId,
         cutoffId: prepared.cutoffId,
         sideChatTitle: 'New side chat',
+        sideChatTitlePlaceholderKind: 'side_chat',
       })
 
       // Idempotent replay before finalization returns same preparation; mismatched hash rejects

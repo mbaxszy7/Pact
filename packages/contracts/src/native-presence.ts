@@ -1,4 +1,6 @@
 import { z } from 'zod'
+
+import { titlePlaceholderKindSchema } from './locale.js'
 export type NativeResultSchema<Value> = z.ZodType<Value>
 
 export const NATIVE_MENU_ITEMS = 5
@@ -16,6 +18,7 @@ export const nativeSessionRowSchema = z.strictObject({
   sessionId: z.string().uuid(),
   projectId: z.string().uuid(),
   title: z.string().min(1).max(120),
+  titlePlaceholderKind: titlePlaceholderKindSchema.optional(),
   projectName: z.string().min(1).max(120),
   state: z.enum(['idle', 'preparing', 'running', 'recovering', 'approval', 'input', 'attention']),
   unread: z.boolean(),

@@ -1,6 +1,7 @@
 import { z } from 'zod'
 
 import { conversationStreamTraceSchema } from './conversation-stream-diagnostics.js'
+import { errorMessageKeySchema, errorMessageParamsSchema } from './locale.js'
 
 export const CONVERSATION_INTEREST_ITEMS = 8
 export const IPC_CHANNELS = {
@@ -34,6 +35,9 @@ export const IPC_CHANNELS = {
   appearanceUpdate: 'pact:appearance:update',
   appearanceReset: 'pact:appearance:reset',
   appearanceChanged: 'pact:appearance:changed',
+  localeGet: 'pact:locale:get',
+  localeUpdate: 'pact:locale:update',
+  localeChanged: 'pact:locale:changed',
   runtimePreparationGet: 'pact:runtime-preparation:get',
   runtimeExecutableChoose: 'pact:runtime-preparation:choose-executable',
   defaultSessionSettingsGet: 'pact:default-session-settings:get',
@@ -173,6 +177,8 @@ export const appErrorSchema = z.object({
     'INTERNAL',
   ]),
   message: z.string(),
+  messageKey: errorMessageKeySchema.optional(),
+  messageParams: errorMessageParamsSchema.optional(),
 })
 
 export type AppError = z.infer<typeof appErrorSchema>

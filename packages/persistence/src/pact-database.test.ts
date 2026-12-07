@@ -310,6 +310,7 @@ describe('Pact database migrations', () => {
       projectId: project.id,
       title: 'New session',
       titleSource: 'placeholder',
+      titlePlaceholderKind: 'session',
       status: 'draft',
       activity: { state: 'idle' },
       hasUnread: false,

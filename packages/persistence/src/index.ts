@@ -11,6 +11,14 @@ export {
   type AppearanceSettingsRepository,
 } from './appearance-settings-repository.js'
 
+export {
+  DEFAULT_LOCALE_SETTINGS,
+  type LocaleSettingsMutation,
+  type LocaleSettingsRepository,
+} from './locale-settings-repository.js'
+
+export { projectSessionTitle, type ProjectedSessionTitle } from './session-projection.js'
+
 export { DefaultSessionSettingsRepository } from './default-session-settings-repository.js'
 export {
   ConversationRepository,

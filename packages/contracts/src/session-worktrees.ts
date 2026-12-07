@@ -1,5 +1,11 @@
 import { z } from 'zod'
 
+import {
+  errorMessageKeySchema,
+  errorMessageParamsSchema,
+  titlePlaceholderKindSchema,
+} from './locale.js'
+
 export const SESSION_WORKTREE_BRANCH_LIMIT = 255
 export const SESSION_WORKTREE_PATH_LIMIT = 4096
 export const PROJECT_WORKTREE_LIST_LIMIT = 64
@@ -91,6 +97,7 @@ export const projectWorktreeListItemSchema = z.strictObject({
   status: sessionWorktreeStatusSchema,
   activeSessionId: z.string().uuid().nullable(),
   activeSessionTitle: z.string().min(1).max(256).nullable(),
+  activeSessionTitlePlaceholderKind: titlePlaceholderKindSchema.optional(),
   dirtyFileCount: z.number().int().nonnegative().nullable().optional(),
   aheadCommitCount: z.number().int().nonnegative().nullable().optional(),
   updatedAt: z.string().datetime(),
@@ -133,6 +140,8 @@ export const workspaceArchiveWorktreeInfoSchema = z.strictObject({
   aheadCommitCount: z.number().int().nonnegative().nullable(),
   mergedCommitOid: gitHexOidSchema.nullable().optional(),
   statusUnavailableReason: z.string().max(512).optional(),
+  statusUnavailableReasonKey: errorMessageKeySchema.optional(),
+  statusUnavailableReasonParams: errorMessageParamsSchema.optional(),
 })
 export type WorkspaceArchiveWorktreeInfo = z.infer<typeof workspaceArchiveWorktreeInfoSchema>
 

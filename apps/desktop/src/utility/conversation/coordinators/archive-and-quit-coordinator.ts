@@ -559,12 +559,19 @@ export class ArchiveAndQuitCoordinator {
       add(entry.sessionId, `pending:${entry.userMessageId}:${entry.agentId}`, 'continuing')
     for (const entry of this.core.conversations.archives.pendingInputs(scope))
       add(entry.sessionId, `input:${entry.id}`, 'continuing')
-    const allTasks = [...identities].map(([sessionId, entry]) => ({
-      sessionId,
-      title: this.core.conversations.archives.sessionMetadata(sessionId)!.title,
-      state: entry.state,
-      identity: entry.ids.toSorted().join('|'),
-    }))
+    const allTasks = [...identities].map(([sessionId, entry]) => {
+      const meta = this.core.conversations.archives.sessionMetadata(sessionId)!
+      const task: WorkspaceArchiveTask = {
+        sessionId,
+        title: meta.title,
+        state: entry.state,
+        identity: entry.ids.toSorted().join('|'),
+      }
+      if (meta.titlePlaceholderKind) {
+        task.titlePlaceholderKind = meta.titlePlaceholderKind
+      }
+      return task
+    })
     const exceedsTaskLimit = allTasks.length > WORKSPACE_ARCHIVE_TASK_LIMIT
     if (exceedsTaskLimit && scope.kind !== 'session')
       throw new WorkspaceArchiveConflictError(
