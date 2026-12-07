@@ -330,4 +330,19 @@ describe('workspace file mentions', () => {
       end: 32,
     })
   })
+
+  it('preserves numbered lines inside nested triple-backtick fences wrapped by a four-backtick fence', () => {
+    const wrapped = [
+      'Terminal `Test` (exit 1):',
+      '````text',
+      '```',
+      '1. expected',
+      '9. actual',
+      '```',
+      '````',
+    ].join('\n')
+    const edited = editComposerDocument(document(''), { start: 0, end: 0, text: wrapped })
+    expect(edited.document.text).toBe(wrapped)
+    expect(indexComposerLists(wrapped).groups).toEqual([])
+  })
 })

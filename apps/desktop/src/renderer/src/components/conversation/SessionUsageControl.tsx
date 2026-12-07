@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
 import {
   LEAD_ROLE_ID,
@@ -9,7 +9,7 @@ import {
   type SessionUsageSnapshot,
 } from '@pact/contracts'
 
-import type { ConversationComposerMention } from './useConversation'
+import type { ComposerRoute } from './composer-document'
 
 import { useI18n } from '../../i18n/LocaleProvider'
 import { hidePopoverSafely, speakerDotClass } from './conversation-view-helpers'
@@ -53,10 +53,151 @@ function effectiveWorkTokens(row: RoleSessionUsageTotals): number {
 }
 
 function cacheHitPercent(row: RoleSessionUsageTotals): number | undefined {
-  if (row.cacheReadTokens <= 0) return undefined
   const denom = row.inputTokens + row.cacheReadTokens + row.cacheWriteTokens
   if (denom <= 0) return undefined
-  return Math.min(99, Math.max(1, Math.round((row.cacheReadTokens / denom) * 100)))
+  return Math.min(100, Math.max(0, Math.round((row.cacheReadTokens / denom) * 100)))
+}
+
+function compareUsageTimestamps(left: string, right: string): number {
+  const leftMs = Date.parse(left)
+  const rightMs = Date.parse(right)
+  if (Number.isFinite(leftMs) && Number.isFinite(rightMs)) {
+    return leftMs - rightMs
+  }
+  return left.localeCompare(right)
+}
+
+function overlayLiveRunUsage(
+  base: SessionUsageSnapshot | undefined,
+  session: CollaborationSession,
+  activeRun: AgentRun | undefined,
+): SessionUsageSnapshot | undefined {
+  const liveUsage = activeRun?.usage
+  if (!activeRun || !liveUsage || liveUsage.contextUsedTokens === undefined) return base
+  const roleId = activeRun.roleId ?? LEAD_ROLE_ID
+  const isLead = roleId === LEAD_ROLE_ID
+  const matchedRole = isLead ? undefined : session.settings.roles.find((r) => r.id === roleId)
+  // Mirror persistence (`usage-queries.ts`): ephemeral read-only specialists never enter persistent roleContexts.
+  const isPersistent = isLead || activeRun.rolePersistence === 'persistent'
+  if (!isPersistent) return base
+  const existing = base?.roleContexts.find((item) => item.roleId === roleId)
+  const liveEntry: RoleContextUsage = {
+    roleId,
+    roleSlug: activeRun.roleSlug ?? matchedRole?.slug ?? existing?.roleSlug ?? LEAD_ROLE_ID,
+    roleDisplayName: matchedRole?.displayName ?? existing?.roleDisplayName ?? 'Lead',
+    agentId: activeRun.agentId,
+    contextUsedTokens: liveUsage.contextUsedTokens,
+    ...(liveUsage.contextWindowTokens !== undefined && liveUsage.contextWindowTokens > 0
+      ? { contextWindowTokens: liveUsage.contextWindowTokens }
+      : {}),
+    ...(existing?.compactedRecently ? { compactedRecently: true } : {}),
+    updatedAt: activeRun.updatedAt,
+  }
+  if (!base) {
+    return {
+      sessionId: session.id,
+      roleContexts: [liveEntry],
+      roleTotals: [],
+    }
+  }
+  if (existing) {
+    const recency = compareUsageTimestamps(existing.updatedAt, liveEntry.updatedAt)
+    if (recency > 0) return base
+    if (
+      recency === 0 &&
+      existing.contextUsedTokens === liveEntry.contextUsedTokens &&
+      existing.contextWindowTokens === liveEntry.contextWindowTokens
+    ) {
+      return base
+    }
+  }
+  const roleContexts = existing
+    ? base.roleContexts.map((item) => (item.roleId === roleId ? liveEntry : item))
+    : [...base.roleContexts, liveEntry]
+  return { ...base, roleContexts }
+}
+
+interface SessionUsageSharedEntry {
+  inFlightToken: symbol | undefined
+  pendingRefresh: boolean
+  subscribers: Set<(snapshot: SessionUsageSnapshot) => void>
+}
+
+const sessionUsageEntries = new Map<string, SessionUsageSharedEntry>()
+
+function getOrCreateUsageEntry(sessionId: string): SessionUsageSharedEntry {
+  let entry = sessionUsageEntries.get(sessionId)
+  if (!entry) {
+    entry = {
+      inFlightToken: undefined,
+      pendingRefresh: false,
+      subscribers: new Set(),
+    }
+    sessionUsageEntries.set(sessionId, entry)
+  }
+  return entry
+}
+
+function cleanupUsageEntryIfIdle(sessionId: string, entry: SessionUsageSharedEntry): void {
+  if (entry.subscribers.size === 0 && entry.inFlightToken === undefined) {
+    if (sessionUsageEntries.get(sessionId) === entry) {
+      sessionUsageEntries.delete(sessionId)
+    }
+  }
+}
+
+function subscribeSessionUsage(
+  sessionId: string,
+  listener: (snapshot: SessionUsageSnapshot) => void,
+): () => void {
+  const entry = getOrCreateUsageEntry(sessionId)
+  entry.subscribers.add(listener)
+  return () => {
+    entry.subscribers.delete(listener)
+    if (entry.subscribers.size === 0) {
+      entry.pendingRefresh = false
+      cleanupUsageEntryIfIdle(sessionId, entry)
+    }
+  }
+}
+
+function requestSessionUsage(sessionId: string): void {
+  if (typeof window === 'undefined' || !window.pact?.getSessionUsage) return
+  const entry = sessionUsageEntries.get(sessionId)
+  if (!entry || entry.subscribers.size === 0) return
+  if (entry.inFlightToken !== undefined) {
+    entry.pendingRefresh = true
+    return
+  }
+  const token = Symbol('session-usage-read')
+  entry.inFlightToken = token
+  entry.pendingRefresh = false
+  void (async () => {
+    try {
+      const result = await window.pact.getSessionUsage?.({ sessionId })
+      if (!result || !result.ok || result.value.sessionId !== sessionId) return
+      if (sessionUsageEntries.get(sessionId) !== entry) return
+      for (const listener of Array.from(entry.subscribers)) {
+        listener(result.value)
+      }
+    } catch {
+      // Best-effort observability read; never interrupt the conversation view.
+    } finally {
+      if (entry.inFlightToken === token) {
+        entry.inFlightToken = undefined
+        if (entry.pendingRefresh && entry.subscribers.size > 0) {
+          entry.pendingRefresh = false
+          queueMicrotask(() => {
+            if (sessionUsageEntries.get(sessionId) === entry && entry.subscribers.size > 0) {
+              requestSessionUsage(sessionId)
+            }
+          })
+        } else {
+          cleanupUsageEntryIfIdle(sessionId, entry)
+        }
+      }
+    }
+  })()
 }
 
 function usageTierTone(percent: number | undefined): {
@@ -97,13 +238,13 @@ export function useSessionUsage({
   isSideChat,
   latestRun,
   activeRun,
-  composerMention,
+  resolvedComposerRoute,
 }: {
   session: CollaborationSession
   isSideChat: boolean
   latestRun?: AgentRun | undefined
   activeRun?: AgentRun | undefined
-  composerMention?: ConversationComposerMention | undefined
+  resolvedComposerRoute?: ComposerRoute | undefined
 }): {
   readonly usage: SessionUsageSnapshot | undefined
   readonly targetRoleId: string
@@ -112,44 +253,45 @@ export function useSessionUsage({
   const [usageState, setUsageState] = useState<
     { sessionId: string; snapshot: SessionUsageSnapshot } | undefined
   >()
-  const requestSeqRef = useRef(0)
 
-  const refresh = useCallback(() => {
-    if (typeof window === 'undefined' || !window.pact?.getSessionUsage) return
-    const requestedSessionId = session.id
-    const seq = ++requestSeqRef.current
-    void (async () => {
-      try {
-        const result = await window.pact.getSessionUsage?.({ sessionId: requestedSessionId })
-        if (!result || requestSeqRef.current !== seq) return
-        if (result.ok && result.value.sessionId === requestedSessionId) {
-          setUsageState({ sessionId: requestedSessionId, snapshot: result.value })
-        }
-      } catch {
-        // Best-effort observability read; never interrupt the conversation view.
+  useEffect(() => {
+    const targetSessionId = session.id
+    return subscribeSessionUsage(targetSessionId, (snapshot) => {
+      if (snapshot.sessionId === targetSessionId) {
+        setUsageState({ sessionId: targetSessionId, snapshot })
       }
-    })()
+    })
   }, [session.id])
 
-  const refreshKey = `${session.id}:${latestRun?.id ?? ''}:${latestRun?.status ?? ''}:${latestRun?.updatedAt ?? ''}:${activeRun?.usage?.contextUsedTokens ?? ''}:${activeRun?.usage?.inputTokens ?? ''}`
+  const refresh = useCallback(() => {
+    requestSessionUsage(session.id)
+  }, [session.id])
+
+  // Fetch full snapshot on session change and run lifecycle transitions only (never per streaming usage tick).
+  const refreshKey = `${session.id}:${latestRun?.id ?? ''}:${latestRun?.status ?? ''}:${activeRun?.id ?? ''}:${activeRun?.status ?? ''}`
   useEffect(() => {
     if (refreshKey.length > 0) refresh()
   }, [refresh, refreshKey])
 
   const targetRoleId = (() => {
     if (isSideChat) return LEAD_ROLE_ID
-    if (composerMention?.route.type === 'role') {
-      const mentionSlug = composerMention.route.roleSlug
+    if (resolvedComposerRoute?.type === 'role') {
       const target = session.settings.roles.find(
-        (role) => !role.retiredAt && role.slug === mentionSlug,
+        (role) => !role.retiredAt && role.slug === resolvedComposerRoute.roleSlug,
       )
       if (target && target.capability === 'write') return target.id
     }
     return LEAD_ROLE_ID
   })()
 
+  const baseSnapshot = usageState?.sessionId === session.id ? usageState.snapshot : undefined
+  const usage = useMemo(
+    () => overlayLiveRunUsage(baseSnapshot, session, activeRun),
+    [baseSnapshot, session, activeRun],
+  )
+
   return {
-    usage: usageState?.sessionId === session.id ? usageState.snapshot : undefined,
+    usage,
     targetRoleId,
     refresh,
   }
@@ -319,138 +461,140 @@ function SessionUsageControlContent({
           width: 'min(304px, calc(100vw - 32px))',
           maxHeight: 'calc(100dvh - 96px)',
         }}
-        className="pact-composer-popover flex flex-col gap-2.5 overflow-y-auto p-3 text-caption"
+        className="pact-composer-popover overflow-y-auto p-3 text-caption"
       >
-        {targetContext ? (
-          <div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="truncate font-medium text-primary">
-                {t('conversation.usage.context_title', { role: contextRoleLabel })}
-              </span>
-              <span className={`shrink-0 font-mono font-medium tabular-nums ${tone.text}`}>
-                {targetContext.contextWindowTokens && percent !== undefined
-                  ? `${formatCompactTokens(targetContext.contextUsedTokens)} / ${formatCompactTokens(targetContext.contextWindowTokens)} · ${percent}%`
-                  : t('conversation.usage.used_only', {
-                      used: formatCompactTokens(targetContext.contextUsedTokens),
-                    })}
-              </span>
-            </div>
+        <div className="flex flex-col gap-2.5">
+          {targetContext ? (
+            <div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="truncate font-medium text-primary">
+                  {t('conversation.usage.context_title', { role: contextRoleLabel })}
+                </span>
+                <span className={`shrink-0 font-mono font-medium tabular-nums ${tone.text}`}>
+                  {targetContext.contextWindowTokens && percent !== undefined
+                    ? `${formatCompactTokens(targetContext.contextUsedTokens)} / ${formatCompactTokens(targetContext.contextWindowTokens)} · ${percent}%`
+                    : t('conversation.usage.used_only', {
+                        used: formatCompactTokens(targetContext.contextUsedTokens),
+                      })}
+                </span>
+              </div>
 
-            {targetContext.contextWindowTokens && percent !== undefined ? (
-              <div className="relative mt-2 h-[3px] w-full rounded-full bg-border-strong">
+              {targetContext.contextWindowTokens && percent !== undefined ? (
+                <div className="relative mt-2 h-[3px] w-full rounded-full bg-border-strong">
+                  <div
+                    className={`h-full rounded-full transition-[width] duration-150 ${tone.bar}`}
+                    style={{ width: `${percent}%` }}
+                  />
+                  <span
+                    title={t('conversation.usage.compaction_tick_title')}
+                    className="pointer-events-none absolute -top-[3px] left-[80%] h-[9px] w-[1.5px] bg-primary/55"
+                  />
+                </div>
+              ) : null}
+
+              {targetContext.compactedRecently ? (
+                <p className="mt-1.5 text-[11px] text-status-ready-foreground">
+                  {t('conversation.usage.compacted')}
+                </p>
+              ) : null}
+
+              {showNearLimit ? (
+                <div className="mt-2 flex items-center justify-between gap-2 text-status-warning-foreground">
+                  <span className="font-medium">{t('conversation.usage.near_limit')}</span>
+                  {!isSideChat && onForkLatest ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        hidePopoverSafely(popoverRef.current)
+                        onForkLatest()
+                      }}
+                      className="cursor-pointer font-medium underline hover:opacity-85 focus-visible:outline-2 focus-visible:outline-focus"
+                    >
+                      {t('conversation.usage.fork_session')}
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {sortedTotals.length > 0 ? (
+            <div
+              className={
+                targetContext
+                  ? 'flex flex-col gap-2 border-t border-border pt-2.5'
+                  : 'flex flex-col gap-2'
+              }
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-primary">
+                  {t('conversation.usage.roles_heading')}
+                </span>
+                <span className="font-mono text-tertiary tabular-nums">
+                  {formatCompactTokens(totalEffectiveTokens)}
+                </span>
+              </div>
+
+              {totalEffectiveTokens > 0 ? (
                 <div
-                  className={`h-full rounded-full transition-[width] duration-150 ${tone.bar}`}
-                  style={{ width: `${percent}%` }}
-                />
-                <span
-                  title={t('conversation.usage.compaction_tick_title')}
-                  className="pointer-events-none absolute -top-[3px] left-[80%] h-[9px] w-[1.5px] bg-primary/55"
-                />
-              </div>
-            ) : null}
+                  aria-hidden="true"
+                  className="flex h-[5px] w-full gap-[2px] overflow-hidden rounded-full bg-surface-muted"
+                >
+                  {sortedTotals.map((row) => {
+                    const rowWork = effectiveWorkTokens(row)
+                    if (rowWork <= 0) return null
+                    const share = Math.max(2, (rowWork / totalEffectiveTokens) * 100)
+                    return (
+                      <div
+                        key={row.roleId}
+                        className={speakerDotClass(row.agentId)}
+                        style={{ width: `${share}%` }}
+                      />
+                    )
+                  })}
+                </div>
+              ) : null}
 
-            {targetContext.compactedRecently ? (
-              <p className="mt-1.5 text-[11px] text-status-ready-foreground">
-                {t('conversation.usage.compacted')}
-              </p>
-            ) : null}
-
-            {showNearLimit ? (
-              <div className="mt-2 flex items-center justify-between gap-2 text-status-warning-foreground">
-                <span className="font-medium">{t('conversation.usage.near_limit')}</span>
-                {!isSideChat && onForkLatest ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      hidePopoverSafely(popoverRef.current)
-                      onForkLatest()
-                    }}
-                    className="cursor-pointer font-medium underline hover:opacity-85 focus-visible:outline-2 focus-visible:outline-focus"
-                  >
-                    {t('conversation.usage.fork_session')}
-                  </button>
-                ) : null}
-              </div>
-            ) : null}
-          </div>
-        ) : null}
-
-        {sortedTotals.length > 0 ? (
-          <div
-            className={
-              targetContext
-                ? 'flex flex-col gap-2 border-t border-border pt-2.5'
-                : 'flex flex-col gap-2'
-            }
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-medium text-primary">
-                {t('conversation.usage.roles_heading')}
-              </span>
-              <span className="font-mono text-tertiary tabular-nums">
-                {formatCompactTokens(totalEffectiveTokens)}
-              </span>
-            </div>
-
-            {totalEffectiveTokens > 0 ? (
-              <div
-                aria-hidden="true"
-                className="flex h-[5px] w-full gap-[2px] overflow-hidden rounded-full bg-surface-muted"
-              >
+              <div className="flex max-h-52 flex-col gap-1.5 overflow-y-auto pr-0.5">
                 {sortedTotals.map((row) => {
                   const rowWork = effectiveWorkTokens(row)
-                  if (rowWork <= 0) return null
-                  const share = Math.max(2, (rowWork / totalEffectiveTokens) * 100)
+                  const cachedPct = cacheHitPercent(row)
+                  const label =
+                    row.roleId === LEAD_ROLE_ID ? t('conversation.role.lead') : `@${row.roleSlug}`
                   return (
                     <div
                       key={row.roleId}
-                      className={speakerDotClass(row.agentId)}
-                      style={{ width: `${share}%` }}
-                    />
+                      data-pact-usage-role-row={row.roleId}
+                      className="flex items-center justify-between gap-2"
+                    >
+                      <span className="flex min-w-0 items-center gap-1.5 text-primary">
+                        <span
+                          aria-hidden="true"
+                          className={`size-1.5 shrink-0 rounded-full ${speakerDotClass(row.agentId)}`}
+                        />
+                        <span className="truncate">{label}</span>
+                        <span className="shrink-0 text-[11px] text-tertiary tabular-nums">
+                          {t('conversation.usage.runs_count', { count: row.runCount })}
+                        </span>
+                      </span>
+                      <span className="shrink-0 font-mono text-secondary tabular-nums">
+                        {formatCompactTokens(rowWork)}
+                        {cachedPct !== undefined ? (
+                          <>
+                            {' · '}
+                            <span className="text-status-ready-foreground">
+                              {t('conversation.usage.cache_hit', { percent: cachedPct })}
+                            </span>
+                          </>
+                        ) : null}
+                      </span>
+                    </div>
                   )
                 })}
               </div>
-            ) : null}
-
-            <div className="flex max-h-52 flex-col gap-1.5 overflow-y-auto pr-0.5">
-              {sortedTotals.map((row) => {
-                const rowWork = effectiveWorkTokens(row)
-                const cachedPct = cacheHitPercent(row)
-                const label =
-                  row.roleId === LEAD_ROLE_ID ? t('conversation.role.lead') : `@${row.roleSlug}`
-                return (
-                  <div
-                    key={row.roleId}
-                    data-pact-usage-role-row={row.roleId}
-                    className="flex items-center justify-between gap-2"
-                  >
-                    <span className="flex min-w-0 items-center gap-1.5 text-primary">
-                      <span
-                        aria-hidden="true"
-                        className={`size-1.5 shrink-0 rounded-full ${speakerDotClass(row.agentId)}`}
-                      />
-                      <span className="truncate">{label}</span>
-                      <span className="shrink-0 text-[11px] text-tertiary tabular-nums">
-                        {t('conversation.usage.runs_count', { count: row.runCount })}
-                      </span>
-                    </span>
-                    <span className="shrink-0 font-mono text-secondary tabular-nums">
-                      {formatCompactTokens(rowWork)}
-                      {cachedPct !== undefined ? (
-                        <>
-                          {' · '}
-                          <span className="text-status-ready-foreground">
-                            {t('conversation.usage.cache_hit', { percent: cachedPct })}
-                          </span>
-                        </>
-                      ) : null}
-                    </span>
-                  </div>
-                )
-              })}
             </div>
-          </div>
-        ) : null}
+          ) : null}
+        </div>
       </div>
     </>
   )

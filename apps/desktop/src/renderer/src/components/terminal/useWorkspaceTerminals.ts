@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
-import type { ProjectScriptRunResult, TerminalStateEvent, TerminalSummary } from '@pact/contracts'
+import type {
+  ProjectScriptRunResult,
+  TerminalOutputEvent,
+  TerminalStateEvent,
+  TerminalSummary,
+} from '@pact/contracts'
 
 import {
   disposeProjectTerminalViews,
@@ -13,6 +18,7 @@ export const DEFAULT_TERMINAL_HEIGHT = 248
 export const MIN_TERMINAL_HEIGHT = 140
 export const TERMINAL_SEPARATOR_GAP = 8
 const MIN_CHAT_WORKSPACE_HEIGHT = 180
+const SCRIPT_OUTPUT_SETTLE_MS = 450
 
 export interface ProjectTerminalUiState {
   open: boolean
@@ -29,10 +35,13 @@ export interface PendingCloseConfirmation {
 }
 
 export interface TerminalScriptRunInfo {
+  runId: string
   scriptId: string
   scriptName: string
   command: string
   startedAtMs: number
+  dispatchedSeq: number
+  phase: 'dispatched' | 'observed_running' | 'output_observed' | 'settled'
 }
 
 export interface WorkspaceTerminalsState {
@@ -75,6 +84,8 @@ export interface WorkspaceTerminalsState {
   cancelPendingClose(): void
   setTerminalInputError(terminalId: string, message: string | undefined): void
   clearTerminalScriptRun(terminalId: string): void
+  getProjectNavEpoch(projectId: string): number
+  unmaximizeIfCurrent(projectId: string, expectedNavEpoch: number): boolean
   disposeProject(projectId: string): void
 }
 
@@ -113,13 +124,64 @@ export function useWorkspaceTerminals(
 
   const terminalsRef = useRef(terminalsByProject)
   const uiRef = useRef(uiByProject)
+  const scriptRunsRef = useRef(scriptRunsByTerminal)
   useLayoutEffect(() => {
     terminalsRef.current = terminalsByProject
     uiRef.current = uiByProject
-  }, [terminalsByProject, uiByProject])
+    scriptRunsRef.current = scriptRunsByTerminal
+  }, [terminalsByProject, uiByProject, scriptRunsByTerminal])
   const creatingProjectsRef = useRef(new Set<string>())
   const loadedProjectsRef = useRef(new Set<string>())
   const prevProjectIdRef = useRef<string | undefined>(undefined)
+  const navEpochByProjectRef = useRef<Record<string, number>>({})
+  const latestOutputSeqByTerminalRef = useRef(new Map<string, number>())
+  const outputSettleTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>())
+
+  const clearOutputSettleTimer = useCallback((terminalId: string): void => {
+    const timer = outputSettleTimersRef.current.get(terminalId)
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      outputSettleTimersRef.current.delete(terminalId)
+    }
+  }, [])
+
+  const scheduleOutputSettle = useCallback((terminalId: string, runId: string): void => {
+    if (outputSettleTimersRef.current.has(terminalId)) return
+    const timer = setTimeout(() => {
+      outputSettleTimersRef.current.delete(terminalId)
+      const currentSummary = Object.values(terminalsRef.current)
+        .flat()
+        .find((item) => item.id === terminalId)
+      if (!currentSummary || currentSummary.state !== 'running' || currentSummary.hasActiveChild) {
+        return
+      }
+      setScriptRunsByTerminal((prev) => {
+        const run = prev[terminalId]
+        if (!run || run.runId !== runId || run.phase !== 'dispatched') return prev
+        return { ...prev, [terminalId]: { ...run, phase: 'output_observed' } }
+      })
+    }, SCRIPT_OUTPUT_SETTLE_MS)
+    outputSettleTimersRef.current.set(terminalId, timer)
+  }, [])
+
+  useEffect(
+    () => () => {
+      for (const timer of outputSettleTimersRef.current.values()) {
+        clearTimeout(timer)
+      }
+      outputSettleTimersRef.current.clear()
+    },
+    [],
+  )
+  const bumpProjectNavEpoch = useCallback((projectId: string): number => {
+    const next = (navEpochByProjectRef.current[projectId] ?? 0) + 1
+    navEpochByProjectRef.current[projectId] = next
+    return next
+  }, [])
+  const getProjectNavEpoch = useCallback(
+    (projectId: string): number => navEpochByProjectRef.current[projectId] ?? 0,
+    [],
+  )
 
   const refreshProjectList = useCallback(async (projectId: string): Promise<TerminalSummary[]> => {
     if (typeof window.pact?.listTerminals !== 'function') {
@@ -183,9 +245,26 @@ export function useWorkspaceTerminals(
               : [...list, summary].toSorted((a, b) => a.index - b.index)
           return { ...prev, [summary.projectId]: next }
         })
+        setScriptRunsByTerminal((prev) => {
+          const run = prev[summary.id]
+          if (!run) return prev
+          const nextPhase = summary.hasActiveChild
+            ? 'observed_running'
+            : summary.state === 'exited' || run.phase === 'observed_running'
+              ? 'settled'
+              : run.phase
+          if (nextPhase !== 'dispatched') {
+            clearOutputSettleTimer(summary.id)
+          }
+          return nextPhase === run.phase
+            ? prev
+            : { ...prev, [summary.id]: { ...run, phase: nextPhase } }
+        })
         return
       }
 
+      clearOutputSettleTimer(event.terminalId)
+      latestOutputSeqByTerminalRef.current.delete(event.terminalId)
       disposeTerminalView(event.terminalId)
       setInputErrorByTerminal((prev) => {
         if (!(event.terminalId in prev)) return prev
@@ -222,15 +301,35 @@ export function useWorkspaceTerminals(
       })
     })
     return () => unsub()
-  }, [])
+  }, [clearOutputSettleTimer])
 
-  const createTab = useCallback(
+  useEffect(() => {
+    if (typeof window.pact?.onTerminalOutput !== 'function') return undefined
+    const unsub = window.pact.onTerminalOutput((event: TerminalOutputEvent) => {
+      const prevSeq = latestOutputSeqByTerminalRef.current.get(event.terminalId) ?? 0
+      if (event.seq > prevSeq) {
+        latestOutputSeqByTerminalRef.current.set(event.terminalId, event.seq)
+      }
+      const run = scriptRunsRef.current[event.terminalId]
+      if (run && run.phase === 'dispatched' && event.seq > run.dispatchedSeq) {
+        scheduleOutputSettle(event.terminalId, run.runId)
+      }
+    })
+    return () => unsub()
+  }, [scheduleOutputSettle])
+
+  const createTabInternal = useCallback(
     async (
       projectId: string,
-      options?: { sessionId?: string | undefined; target?: 'session_workspace' | 'main_directory' },
+      options?: {
+        sessionId?: string | undefined
+        target?: 'session_workspace' | 'main_directory'
+        navEpoch?: number | undefined
+      },
     ): Promise<void> => {
       if (typeof window.pact?.createTerminal !== 'function') return
       if (creatingProjectsRef.current.has(projectId)) return
+      const opNavEpoch = options?.navEpoch ?? bumpProjectNavEpoch(projectId)
       creatingProjectsRef.current.add(projectId)
       setBusyByProject((prev) => ({ ...prev, [projectId]: true }))
       setErrorByProject((prev) => ({ ...prev, [projectId]: undefined }))
@@ -255,19 +354,29 @@ export function useWorkspaceTerminals(
             : [...list, created].toSorted((a, b) => a.index - b.index)
           return { ...prev, [projectId]: next }
         })
-        setUiByProject((prev) => {
-          const cur = prev[projectId] ?? DEFAULT_UI_STATE
-          return {
-            ...prev,
-            [projectId]: { ...cur, open: true, activeTerminalId: created.id },
-          }
-        })
+        if ((navEpochByProjectRef.current[projectId] ?? 0) === opNavEpoch) {
+          setUiByProject((prev) => {
+            const cur = prev[projectId] ?? DEFAULT_UI_STATE
+            return {
+              ...prev,
+              [projectId]: { ...cur, open: true, activeTerminalId: created.id },
+            }
+          })
+        }
       } finally {
         creatingProjectsRef.current.delete(projectId)
         setBusyByProject((prev) => ({ ...prev, [projectId]: false }))
       }
     },
-    [],
+    [bumpProjectNavEpoch],
+  )
+
+  const createTab = useCallback(
+    (
+      projectId: string,
+      options?: { sessionId?: string | undefined; target?: 'session_workspace' | 'main_directory' },
+    ): Promise<void> => createTabInternal(projectId, options),
+    [createTabInternal],
   )
 
   const runProjectScript = useCallback(
@@ -282,6 +391,7 @@ export function useWorkspaceTerminals(
       if (typeof window.pact?.runProjectScript !== 'function') {
         return { ok: false, message: '' }
       }
+      const opNavEpoch = bumpProjectNavEpoch(projectId)
       setBusyByProject((prev) => ({ ...prev, [projectId]: true }))
       setErrorByProject((prev) => ({ ...prev, [projectId]: undefined }))
       try {
@@ -305,22 +415,40 @@ export function useWorkspaceTerminals(
             : [...list, terminal].toSorted((a, b) => a.index - b.index)
           return { ...prev, [projectId]: next }
         })
+        clearOutputSettleTimer(terminal.id)
+        const runId = crypto.randomUUID()
+        const initialPhase: TerminalScriptRunInfo['phase'] = terminal.hasActiveChild
+          ? 'observed_running'
+          : terminal.state === 'exited'
+            ? 'settled'
+            : 'dispatched'
         setScriptRunsByTerminal((prev) => ({
           ...prev,
           [terminal.id]: {
+            runId,
             scriptId: script.id,
             scriptName: script.name,
             command: script.command,
             startedAtMs: Date.now(),
+            dispatchedSeq: terminal.seq,
+            phase: initialPhase,
           },
         }))
-        setUiByProject((prev) => {
-          const cur = prev[projectId] ?? DEFAULT_UI_STATE
-          return {
-            ...prev,
-            [projectId]: { ...cur, open: true, activeTerminalId: terminal.id },
-          }
-        })
+        if (
+          initialPhase === 'dispatched' &&
+          (latestOutputSeqByTerminalRef.current.get(terminal.id) ?? 0) > terminal.seq
+        ) {
+          scheduleOutputSettle(terminal.id, runId)
+        }
+        if ((navEpochByProjectRef.current[projectId] ?? 0) === opNavEpoch) {
+          setUiByProject((prev) => {
+            const cur = prev[projectId] ?? DEFAULT_UI_STATE
+            return {
+              ...prev,
+              [projectId]: { ...cur, open: true, activeTerminalId: terminal.id },
+            }
+          })
+        }
         return { ok: true, value: result.value }
       } catch (error) {
         const message = error instanceof Error ? error.message : ''
@@ -330,14 +458,16 @@ export function useWorkspaceTerminals(
         setBusyByProject((prev) => ({ ...prev, [projectId]: false }))
       }
     },
-    [],
+    [bumpProjectNavEpoch, clearOutputSettleTimer, scheduleOutputSettle],
   )
 
   const openProjectTerminal = useCallback(
     async (projectId: string, options?: { sessionId?: string | undefined }): Promise<void> => {
+      const opNavEpoch = bumpProjectNavEpoch(projectId)
       const currentList = loadedProjectsRef.current.has(projectId)
         ? (terminalsRef.current[projectId] ?? [])
         : await refreshProjectList(projectId)
+      if ((navEpochByProjectRef.current[projectId] ?? 0) !== opNavEpoch) return
 
       setUiByProject((prev) => {
         const cur = prev[projectId] ?? DEFAULT_UI_STATE
@@ -355,23 +485,29 @@ export function useWorkspaceTerminals(
       })
 
       if (currentList.length === 0) {
-        await createTab(projectId, options)
+        await createTabInternal(projectId, { ...options, navEpoch: opNavEpoch })
       }
     },
-    [createTab, refreshProjectList],
+    [bumpProjectNavEpoch, createTabInternal, refreshProjectList],
   )
 
-  const collapseProjectTerminal = useCallback((projectId: string): void => {
-    setPendingClose((curr) => {
-      if (!curr) return curr
-      const belongs = (terminalsRef.current[projectId] ?? []).some((t) => t.id === curr.terminalId)
-      return belongs ? undefined : curr
-    })
-    setUiByProject((prev) => {
-      const cur = prev[projectId] ?? DEFAULT_UI_STATE
-      return { ...prev, [projectId]: { ...cur, open: false, maximized: false } }
-    })
-  }, [])
+  const collapseProjectTerminal = useCallback(
+    (projectId: string): void => {
+      bumpProjectNavEpoch(projectId)
+      setPendingClose((curr) => {
+        if (!curr) return curr
+        const belongs = (terminalsRef.current[projectId] ?? []).some(
+          (t) => t.id === curr.terminalId,
+        )
+        return belongs ? undefined : curr
+      })
+      setUiByProject((prev) => {
+        const cur = prev[projectId] ?? DEFAULT_UI_STATE
+        return { ...prev, [projectId]: { ...cur, open: false, maximized: false } }
+      })
+    },
+    [bumpProjectNavEpoch],
+  )
 
   const toggleProjectTerminal = useCallback(
     async (projectId: string, options?: { sessionId?: string | undefined }): Promise<void> => {
@@ -386,12 +522,31 @@ export function useWorkspaceTerminals(
     [collapseProjectTerminal, onRestoreFocusAfterClose, openProjectTerminal],
   )
 
-  const setProjectMaximized = useCallback((projectId: string, maximized: boolean): void => {
-    setUiByProject((prev) => {
-      const cur = prev[projectId] ?? DEFAULT_UI_STATE
-      return { ...prev, [projectId]: { ...cur, open: true, maximized } }
-    })
-  }, [])
+  const setProjectMaximized = useCallback(
+    (projectId: string, maximized: boolean): void => {
+      bumpProjectNavEpoch(projectId)
+      setUiByProject((prev) => {
+        const cur = prev[projectId] ?? DEFAULT_UI_STATE
+        return { ...prev, [projectId]: { ...cur, open: true, maximized } }
+      })
+    },
+    [bumpProjectNavEpoch],
+  )
+
+  const unmaximizeIfCurrent = useCallback(
+    (projectId: string, expectedNavEpoch: number): boolean => {
+      if ((navEpochByProjectRef.current[projectId] ?? 0) !== expectedNavEpoch) return false
+      const cur = uiRef.current[projectId]
+      if (!cur?.open || !cur.maximized) return false
+      setUiByProject((prev) => {
+        const live = prev[projectId]
+        if (!live?.open || !live.maximized) return prev
+        return { ...prev, [projectId]: { ...live, maximized: false } }
+      })
+      return true
+    },
+    [],
+  )
 
   const setProjectHeight = useCallback((projectId: string, height: number): void => {
     setUiByProject((prev) => {
@@ -400,13 +555,17 @@ export function useWorkspaceTerminals(
     })
   }, [])
 
-  const selectTerminalTab = useCallback((projectId: string, terminalId: string): void => {
-    setPendingClose(undefined)
-    setUiByProject((prev) => {
-      const cur = prev[projectId] ?? DEFAULT_UI_STATE
-      return { ...prev, [projectId]: { ...cur, activeTerminalId: terminalId } }
-    })
-  }, [])
+  const selectTerminalTab = useCallback(
+    (projectId: string, terminalId: string): void => {
+      bumpProjectNavEpoch(projectId)
+      setPendingClose(undefined)
+      setUiByProject((prev) => {
+        const cur = prev[projectId] ?? DEFAULT_UI_STATE
+        return { ...prev, [projectId]: { ...cur, activeTerminalId: terminalId } }
+      })
+    },
+    [bumpProjectNavEpoch],
+  )
 
   const setTerminalInputError = useCallback(
     (terminalId: string, message: string | undefined): void => {
@@ -423,18 +582,23 @@ export function useWorkspaceTerminals(
     [],
   )
 
-  const clearTerminalScriptRun = useCallback((terminalId: string): void => {
-    setScriptRunsByTerminal((prev) => {
-      if (!(terminalId in prev)) return prev
-      const copy = { ...prev }
-      delete copy[terminalId]
-      return copy
-    })
-  }, [])
+  const clearTerminalScriptRun = useCallback(
+    (terminalId: string): void => {
+      clearOutputSettleTimer(terminalId)
+      setScriptRunsByTerminal((prev) => {
+        if (!(terminalId in prev)) return prev
+        const copy = { ...prev }
+        delete copy[terminalId]
+        return copy
+      })
+    },
+    [clearOutputSettleTimer],
+  )
 
   const performClose = useCallback(
     async (projectId: string, terminalId: string, force: boolean): Promise<void> => {
       if (typeof window.pact?.closeTerminal !== 'function') return
+      bumpProjectNavEpoch(projectId)
       const summary = (terminalsRef.current[projectId] ?? []).find((t) => t.id === terminalId)
       const result = await window.pact.closeTerminal({ terminalId, force })
       if (!result.ok) {
@@ -451,6 +615,8 @@ export function useWorkspaceTerminals(
         return
       }
       setPendingClose((curr) => (curr?.terminalId === terminalId ? undefined : curr))
+      clearOutputSettleTimer(terminalId)
+      latestOutputSeqByTerminalRef.current.delete(terminalId)
       disposeTerminalView(terminalId)
       setInputErrorByTerminal((prev) => {
         if (!(terminalId in prev)) return prev
@@ -487,7 +653,7 @@ export function useWorkspaceTerminals(
         onRestoreFocusAfterClose?.(projectId)
       }
     },
-    [onRestoreFocusAfterClose],
+    [bumpProjectNavEpoch, clearOutputSettleTimer, onRestoreFocusAfterClose],
   )
 
   const requestCloseTab = useCallback(
@@ -514,39 +680,46 @@ export function useWorkspaceTerminals(
     setPendingClose(undefined)
   }, [])
 
-  const disposeProject = useCallback((projectId: string): void => {
-    disposeProjectTerminalViews(projectId)
-    if (typeof window.pact?.releaseProjectTerminalViews === 'function') {
-      void window.pact.releaseProjectTerminalViews({ projectId }).catch(() => undefined)
-    }
-    loadedProjectsRef.current.delete(projectId)
-    const disposedIds = new Set((terminalsRef.current[projectId] ?? []).map((t) => t.id))
-    if (disposedIds.size > 0) {
-      setScriptRunsByTerminal((prev) => {
-        let changed = false
-        const copy = { ...prev }
+  const disposeProject = useCallback(
+    (projectId: string): void => {
+      disposeProjectTerminalViews(projectId)
+      if (typeof window.pact?.releaseProjectTerminalViews === 'function') {
+        void window.pact.releaseProjectTerminalViews({ projectId }).catch(() => undefined)
+      }
+      loadedProjectsRef.current.delete(projectId)
+      const disposedIds = new Set((terminalsRef.current[projectId] ?? []).map((t) => t.id))
+      if (disposedIds.size > 0) {
         for (const id of disposedIds) {
-          if (id in copy) {
-            delete copy[id]
-            changed = true
-          }
+          clearOutputSettleTimer(id)
+          latestOutputSeqByTerminalRef.current.delete(id)
         }
-        return changed ? copy : prev
+        setScriptRunsByTerminal((prev) => {
+          let changed = false
+          const copy = { ...prev }
+          for (const id of disposedIds) {
+            if (id in copy) {
+              delete copy[id]
+              changed = true
+            }
+          }
+          return changed ? copy : prev
+        })
+      }
+      setTerminalsByProject((prev) => {
+        if (!(projectId in prev)) return prev
+        const copy = { ...prev }
+        delete copy[projectId]
+        return copy
       })
-    }
-    setTerminalsByProject((prev) => {
-      if (!(projectId in prev)) return prev
-      const copy = { ...prev }
-      delete copy[projectId]
-      return copy
-    })
-    setUiByProject((prev) => {
-      if (!(projectId in prev)) return prev
-      const copy = { ...prev }
-      delete copy[projectId]
-      return copy
-    })
-  }, [])
+      setUiByProject((prev) => {
+        if (!(projectId in prev)) return prev
+        const copy = { ...prev }
+        delete copy[projectId]
+        return copy
+      })
+    },
+    [clearOutputSettleTimer],
+  )
 
   return {
     terminalsByProject,
@@ -569,6 +742,8 @@ export function useWorkspaceTerminals(
     cancelPendingClose,
     setTerminalInputError,
     clearTerminalScriptRun,
+    getProjectNavEpoch,
+    unmaximizeIfCurrent,
     disposeProject,
   }
 }

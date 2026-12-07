@@ -829,9 +829,7 @@ export function mergeMessagePage(
           ? current.view.sessionIssues
           : (page.header.sessionIssues ?? current.view.sessionIssues),
         queue: keepCurrentValues ? current.view.queue : page.header.queue,
-        loopBreaker: keepCurrentValues
-          ? current.view.loopBreaker
-          : (page.header.loopBreaker ?? current.view.loopBreaker),
+        loopBreaker: keepCurrentValues ? current.view.loopBreaker : page.header.loopBreaker,
         collaborationRevision: sameIncarnation ? current.view.collaborationRevision : undefined,
         commentsRevision,
       },

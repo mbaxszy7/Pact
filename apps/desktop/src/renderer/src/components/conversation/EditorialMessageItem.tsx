@@ -51,6 +51,8 @@ import {
   formatMessageTime,
   hasRecordingWarning,
   hasVisibleChanges,
+  isDelegatedSpecialistMessage as checkDelegatedSpecialistMessage,
+  isMessageForkEligible,
   localizeBuiltinAdvisorName,
   resolveSessionRoleLabel,
   speakerCrestClasses,
@@ -723,8 +725,7 @@ export function EditorialMessageItem({
   const resolvedAgentId: RuntimeAgentId | undefined = message.agentId ?? messageRun?.agentId
   const resolvedRoleId = message.roleId ?? messageRun?.roleId ?? LEAD_ROLE_ID
   const resolvedDelegationId = message.delegationId ?? messageRun?.delegationId
-  const isDelegatedSpecialistMessage =
-    !isUser && !backgroundReport && Boolean(resolvedDelegationId) && resolvedRoleId !== LEAD_ROLE_ID
+  const isDelegatedSpecialistMessage = checkDelegatedSpecialistMessage(message, messageRun)
 
   if (isDelegatedSpecialistMessage) {
     const matchingDelegation = snapshot?.delegations?.find(
@@ -1001,12 +1002,12 @@ export function EditorialMessageItem({
             copyResult={copyFeedback?.messageId === message.id ? copyFeedback.result : undefined}
             onCopy={onCopyMessage}
             onFork={
-              !isSideChat &&
-              !isUser &&
-              !backgroundReport &&
-              message.outputSnapshot?.canonical !== false &&
-              message.state === 'complete' &&
-              canFork
+              isMessageForkEligible({
+                message,
+                messageRun,
+                isSideChat,
+                canFork,
+              })
                 ? onRequestFork
                 : undefined
             }

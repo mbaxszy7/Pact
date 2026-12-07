@@ -435,7 +435,6 @@ function installKeyHandler(view: CachedTerminalView, platform?: string): void {
 
 function sendTerminalInput(view: CachedTerminalView, data: string): void {
   if (!data || !view.inputReady || view.summary.state !== 'running') return
-  if (/[\r\n]/u.test(data)) view.callbacks.onManualInput?.()
   const chunks = splitUtf16ByUtf8Limit(data, MAX_TERMINAL_INPUT_BYTES)
   if (chunks.length === 0) return
 
@@ -475,6 +474,9 @@ function sendTerminalInput(view: CachedTerminalView, data: string): void {
       view.inputHaltedError = res.error.message
       view.callbacks.onInputError?.(res.error.message)
       return
+    }
+    if (!view.summary.hasActiveChild && /[\r\n]/u.test(chunks[chunkSeq]!)) {
+      view.callbacks.onManualInput?.()
     }
     await sendChunkAt(chunkSeq + 1)
   }

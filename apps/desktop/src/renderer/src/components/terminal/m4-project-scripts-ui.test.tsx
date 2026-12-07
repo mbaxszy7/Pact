@@ -1,12 +1,23 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react'
+import { useLayoutEffect } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import type { DesktopBridge, ProjectScript, TerminalSummary } from '@pact/contracts'
+import type {
+  DesktopBridge,
+  ProjectScript,
+  TerminalOutputEvent,
+  TerminalStateEvent,
+  TerminalSummary,
+} from '@pact/contracts'
 
 import { createI18n } from '@pact/i18n'
 
+import type { ComposerEditorHandle } from '../conversation/ComposerEditor'
+
 import { LocaleProvider } from '../../i18n/LocaleProvider'
+import { replaceComposerDocument, type ComposerDocument } from '../conversation/composer-document'
+import { appendTextToComposerEditor } from '../conversation/conversation-view-helpers'
 import {
   formatTerminalFailureDraft,
   ProjectScriptsModal,
@@ -16,12 +27,17 @@ import {
   type ProjectScriptsController,
 } from './ProjectScriptsControl'
 import { TerminalPanel } from './TerminalPanel'
+import { useWorkspaceTerminals, type TerminalScriptRunInfo } from './useWorkspaceTerminals'
 
 vi.mock('./terminal-view-cache', () => ({
   attachTerminalViewToSlot: vi.fn<() => void>(),
   detachTerminalView: vi.fn<() => void>(),
+  disposeProjectTerminalViews: vi.fn<() => void>(),
+  disposeTerminalView: vi.fn<() => void>(),
   fitAndResizeTerminalView: vi.fn<() => void>(),
   focusTerminalView: vi.fn<() => void>(),
+  resyncCachedTerminalView: vi.fn<() => void>(),
+  updateCachedTerminalSummary: vi.fn<() => void>(),
 }))
 
 if (typeof globalThis.ResizeObserver === 'undefined') {
@@ -87,7 +103,19 @@ function withLocale(node: React.ReactElement): React.ReactElement {
 
 function ProjectScriptsProbe({ projectId }: { projectId: string }): React.JSX.Element {
   const ctrl = useProjectScripts(projectId)
-  return <div data-names={ctrl.scripts.map((s) => s.name).join(',')} />
+  return (
+    <div data-names={ctrl.scripts.map((s) => s.name).join(',')}>
+      <button
+        type="button"
+        data-probe-save
+        onClick={() =>
+          void ctrl.saveScript({ name: 'NewCmd', command: 'pnpm build', icon: 'build' })
+        }
+      >
+        Save
+      </button>
+    </div>
+  )
 }
 
 afterEach(() => {
@@ -147,6 +175,23 @@ describe('M4-3 Project Quick Scripts UI', () => {
       t,
     )
     expect(noExitDraft.startsWith('`$ pnpm check`\n```text\nTS2345 failure\n```')).toBe(true)
+
+    const rolePrefixTitleDraft = formatTerminalFailureDraft(
+      {
+        terminalTitle: '@frontend tests',
+        exitCode: 1,
+        text: 'boom',
+        truncated: false,
+      },
+      t,
+    )
+    expect(rolePrefixTitleDraft.startsWith('Terminal `@frontend tests` (exit 1)')).toBe(true)
+
+    const appended = replaceComposerDocument(
+      { text: '', skills: [], route: { type: 'agent', agentId: 'codex' } },
+      { start: 0, end: 0, text: rolePrefixTitleDraft },
+    )
+    expect(appended.route).toEqual({ type: 'agent', agentId: 'codex' })
   })
 
   it('renders empty-state button and populated Split Button actions', () => {
@@ -281,15 +326,7 @@ describe('M4-3 Project Quick Scripts UI', () => {
       exitCode: 0,
     })
 
-    const renderPanel = (
-      terminal: TerminalSummary,
-      activeScriptRun?: {
-        scriptId: string
-        scriptName: string
-        command: string
-        startedAtMs: number
-      },
-    ) =>
+    const renderPanel = (terminal: TerminalSummary, activeScriptRun?: TerminalScriptRunInfo) =>
       render(
         withLocale(
           <TerminalPanel
@@ -333,16 +370,42 @@ describe('M4-3 Project Quick Scripts UI', () => {
 
     const runningScriptView = renderPanel(
       makeTerminal({ state: 'running', hasActiveChild: true }),
-      { scriptId: 's1', scriptName: 'Test', command: 'pnpm test', startedAtMs: 1 },
+      {
+        runId: 'run-1',
+        scriptId: 's1',
+        scriptName: 'Test',
+        command: 'pnpm test',
+        startedAtMs: 1,
+        dispatchedSeq: 1,
+        phase: 'observed_running',
+      },
     )
     expect(runningScriptView.container.querySelector('[data-terminal-fix-error]')).toBeNull()
     runningScriptView.unmount()
 
+    const dispatchedOnlyView = renderPanel(
+      makeTerminal({ state: 'running', hasActiveChild: false }),
+      {
+        runId: 'run-2',
+        scriptId: 's1',
+        scriptName: 'Test',
+        command: 'pnpm test',
+        startedAtMs: 1,
+        dispatchedSeq: 1,
+        phase: 'dispatched',
+      },
+    )
+    expect(dispatchedOnlyView.container.querySelector('[data-terminal-fix-error]')).toBeNull()
+    dispatchedOnlyView.unmount()
+
     const idleScriptView = renderPanel(makeTerminal({ state: 'running', hasActiveChild: false }), {
+      runId: 'run-3',
       scriptId: 's1',
       scriptName: 'Test',
       command: 'pnpm test',
       startedAtMs: 1,
+      dispatchedSeq: 1,
+      phase: 'settled',
     })
     expect(idleScriptView.container.querySelector('[data-terminal-fix-error]')).toBeTruthy()
     idleScriptView.unmount()
@@ -522,5 +585,300 @@ describe('M4-3 Project Quick Scripts UI', () => {
       ),
     )
     expect(hidePopover).toHaveBeenCalledTimes(2)
+  })
+
+  it('reloads full script list after save when initial list load failed', async () => {
+    const existing = makeScript({
+      id: '11111111-1111-4111-8111-111111111111',
+      projectId: 'proj-recover',
+      name: 'Existing',
+      sortOrder: 0,
+    })
+    const created = makeScript({
+      id: '11111111-1111-4111-8111-111111111112',
+      projectId: 'proj-recover',
+      name: 'NewCmd',
+      command: 'pnpm build',
+      icon: 'build',
+      sortOrder: 1,
+    })
+    let listCall = 0
+    const listProjectScripts = vi.fn<NonNullable<DesktopBridge['listProjectScripts']>>(async () => {
+      listCall += 1
+      if (listCall === 1) {
+        return { ok: false as const, error: { code: 'INTERNAL' as const, message: 'db busy' } }
+      }
+      return {
+        ok: true as const,
+        value: { projectId: 'proj-recover', scripts: [existing, created] },
+      }
+    })
+    const saveProjectScript = vi.fn<NonNullable<DesktopBridge['saveProjectScript']>>(async () => ({
+      ok: true as const,
+      value: created,
+    }))
+    const previousPact = Reflect.get(window, 'pact')
+    Reflect.set(window, 'pact', { listProjectScripts, saveProjectScript })
+    try {
+      const view = render(withLocale(<ProjectScriptsProbe projectId="proj-recover" />))
+      await waitFor(() => expect(listProjectScripts).toHaveBeenCalledTimes(1))
+      const saveBtn = view.container.querySelector('[data-probe-save]')
+      if (saveBtn instanceof HTMLButtonElement) fireEvent.click(saveBtn)
+      await waitFor(() => {
+        expect(view.container.querySelector('[data-names]')?.getAttribute('data-names')).toBe(
+          'Existing,NewCmd',
+        )
+      })
+      expect(listProjectScripts).toHaveBeenCalledTimes(2)
+    } finally {
+      Reflect.set(window, 'pact', previousPact)
+    }
+  })
+
+  it('recovers full script list when applyRunSuccess lands after A -> B -> A before A list completes', async () => {
+    type ListRes = Awaited<ReturnType<NonNullable<DesktopBridge['listProjectScripts']>>>
+    const scriptA1 = makeScript({
+      id: '11111111-1111-4111-8111-111111111111',
+      projectId: 'proj-a',
+      name: 'BuildA',
+      sortOrder: 0,
+    })
+    const scriptA2 = makeScript({
+      id: '11111111-1111-4111-8111-111111111112',
+      projectId: 'proj-a',
+      name: 'TestA',
+      sortOrder: 1,
+    })
+    const scriptB = makeScript({
+      id: '22222222-2222-4222-8222-222222222222',
+      projectId: 'proj-b',
+      name: 'LintB',
+      sortOrder: 0,
+    })
+    let aCalls = 0
+    let resolveSecondA: ((value: ListRes) => void) | undefined
+    const listProjectScripts = vi.fn<NonNullable<DesktopBridge['listProjectScripts']>>(
+      ({ projectId }) => {
+        if (projectId === 'proj-b') {
+          return Promise.resolve({
+            ok: true as const,
+            value: { projectId: 'proj-b', scripts: [scriptB] },
+          })
+        }
+        aCalls += 1
+        if (aCalls === 2) {
+          return new Promise<ListRes>((resolve) => {
+            resolveSecondA = resolve
+          })
+        }
+        return Promise.resolve({
+          ok: true as const,
+          value: { projectId: 'proj-a', scripts: [scriptA1, scriptA2] },
+        })
+      },
+    )
+    const previousPact = Reflect.get(window, 'pact')
+    Reflect.set(window, 'pact', { listProjectScripts })
+    const ctrlRef: { current: ProjectScriptsController | undefined } = { current: undefined }
+    function CaptureProbe({ projectId }: { projectId: string }) {
+      const ctrl = useProjectScripts(projectId)
+      useLayoutEffect(() => {
+        ctrlRef.current = ctrl
+      })
+      return (
+        <div
+          data-loading={ctrl.loading ? 'yes' : 'no'}
+          data-names={ctrl.scripts.map((s) => s.name).join(',')}
+        />
+      )
+    }
+    try {
+      const view = render(withLocale(<CaptureProbe projectId="proj-a" />))
+      await waitFor(() =>
+        expect(view.container.querySelector('[data-names]')?.getAttribute('data-names')).toBe(
+          'BuildA,TestA',
+        ),
+      )
+      view.rerender(withLocale(<CaptureProbe projectId="proj-b" />))
+      await waitFor(() =>
+        expect(view.container.querySelector('[data-names]')?.getAttribute('data-names')).toBe(
+          'LintB',
+        ),
+      )
+      // Return to A while A's 2nd list read is still pending, then deliver late run success for A.
+      view.rerender(withLocale(<CaptureProbe projectId="proj-a" />))
+      await waitFor(() => expect(aCalls).toBe(2))
+      act(() => {
+        ctrlRef.current?.applyRunSuccess({ ...scriptA1, lastUsedAt: '2026-12-08T01:00:00.000Z' })
+      })
+      // Release stale 2nd read; recovery 3rd read must populate full list and exit loading state.
+      resolveSecondA?.({ ok: true, value: { projectId: 'proj-a', scripts: [scriptA1] } })
+      await waitFor(() => {
+        expect(view.container.querySelector('[data-loading]')?.getAttribute('data-loading')).toBe(
+          'no',
+        )
+        expect(view.container.querySelector('[data-names]')?.getAttribute('data-names')).toBe(
+          'BuildA,TestA',
+        )
+      })
+    } finally {
+      Reflect.set(window, 'pact', previousPact)
+    }
+  })
+
+  it('settles builtin commands via onTerminalOutput without script attribution, keeps long child runs hidden, and bumps navEpoch on run/close', async () => {
+    vi.useFakeTimers()
+    let emitState: ((event: TerminalStateEvent) => void) | undefined
+    let emitOutput: ((event: TerminalOutputEvent) => void) | undefined
+    const termA = makeTerminal({
+      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1',
+      projectId: 'proj-term',
+      seq: 2,
+      state: 'running',
+      hasActiveChild: false,
+    })
+    const scriptFalse = makeScript({
+      id: '11111111-1111-4111-8111-111111111111',
+      projectId: 'proj-term',
+      name: 'FalseCmd',
+      command: 'false',
+    })
+    const runProjectScript = vi.fn<NonNullable<DesktopBridge['runProjectScript']>>(async () => ({
+      ok: true as const,
+      value: { script: scriptFalse, terminal: termA, reusedTerminal: true },
+    }))
+    const closeTerminal = vi.fn<NonNullable<DesktopBridge['closeTerminal']>>(async () => ({
+      ok: true as const,
+      value: { terminalId: termA.id, closed: true, confirmationRequired: false },
+    }))
+    const listTerminals = vi.fn<NonNullable<DesktopBridge['listTerminals']>>(async () => ({
+      ok: true as const,
+      value: { projectId: 'proj-term', terminals: [termA], activeTerminalId: termA.id },
+    }))
+    const previousPact = Reflect.get(window, 'pact')
+    Reflect.set(window, 'pact', {
+      listTerminals,
+      runProjectScript,
+      closeTerminal,
+      onTerminalState: (listener: (event: TerminalStateEvent) => void) => {
+        emitState = listener
+        return () => {
+          emitState = undefined
+        }
+      },
+      onTerminalOutput: (listener: (event: TerminalOutputEvent) => void) => {
+        emitOutput = listener
+        return () => {
+          emitOutput = undefined
+        }
+      },
+    })
+    const terminalsRef: { current: ReturnType<typeof useWorkspaceTerminals> | undefined } = {
+      current: undefined,
+    }
+    function TerminalsProbe() {
+      const api = useWorkspaceTerminals('proj-term')
+      useLayoutEffect(() => {
+        terminalsRef.current = api
+      })
+      return (
+        <div
+          data-phase={api.scriptRunsByTerminal[termA.id]?.phase ?? ''}
+          data-active={api.uiByProject['proj-term']?.activeTerminalId ?? ''}
+        />
+      )
+    }
+    try {
+      const view = render(withLocale(<TerminalsProbe />))
+      const epochBefore = terminalsRef.current!.getProjectNavEpoch('proj-term')
+      await act(async () => {
+        await terminalsRef.current!.runProjectScript('proj-term', scriptFalse.id)
+      })
+      const epochAfterRun = terminalsRef.current!.getProjectNavEpoch('proj-term')
+      expect(epochAfterRun).toBeGreaterThan(epochBefore)
+      expect(view.container.querySelector('[data-phase]')?.getAttribute('data-phase')).toBe(
+        'dispatched',
+      )
+
+      // Builtin `false` emits PTY output without spawning a child -> settles to `output_observed`.
+      act(() => {
+        emitOutput?.({
+          terminalId: termA.id,
+          projectId: 'proj-term',
+          seq: 3,
+          previousSeq: 2,
+          utf8Bytes: 7,
+          data: 'false\r\n',
+        })
+      })
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500)
+      })
+      expect(view.container.querySelector('[data-phase]')?.getAttribute('data-phase')).toBe(
+        'output_observed',
+      )
+
+      // Verify TerminalPanel shows Fix error for `output_observed`, passing undefined scriptRun (no false attribution).
+      const onFixError = vi.fn<(t: TerminalSummary, r?: TerminalScriptRunInfo) => void>()
+      const panelView = render(
+        withLocale(
+          <TerminalPanel
+            projectId="proj-term"
+            active
+            terminals={[termA]}
+            uiState={{ open: true, maximized: false, height: 240, activeTerminalId: termA.id }}
+            busy={false}
+            activeScriptRun={terminalsRef.current!.scriptRunsByTerminal[termA.id]}
+            workspaceContainerRef={{ current: null }}
+            onSelectTab={vi.fn<(id: string) => void>()}
+            onCreateTab={vi.fn<() => void>()}
+            onRequestCloseTab={vi.fn<(id: string) => void>()}
+            onConfirmCloseTab={vi.fn<() => void>()}
+            onCancelCloseTab={vi.fn<() => void>()}
+            onToggleMaximize={vi.fn<() => void>()}
+            onCollapse={vi.fn<() => void>()}
+            onHeightChange={vi.fn<(h: number) => void>()}
+            onInputError={vi.fn<(id: string, m: string | undefined) => void>()}
+            onFixError={onFixError}
+          />,
+        ),
+      )
+      const fixBtn = panelView.container.querySelector('[data-terminal-fix-error]')
+      expect(fixBtn).toBeTruthy()
+      if (fixBtn instanceof HTMLButtonElement) fireEvent.click(fixBtn)
+      expect(onFixError).toHaveBeenCalledWith(termA, undefined)
+      panelView.unmount()
+
+      // Closing a tab also advances navEpoch so stale Fix error completions cannot unmaximize or steal focus.
+      await act(async () => {
+        await terminalsRef.current!.requestCloseTab('proj-term', termA.id)
+      })
+      expect(terminalsRef.current!.getProjectNavEpoch('proj-term')).toBeGreaterThan(epochAfterRun)
+      // Emit state sanity check for unused var guard
+      expect(typeof emitState).toBe('function')
+    } finally {
+      vi.useRealTimers()
+      Reflect.set(window, 'pact', previousPact)
+    }
+  })
+
+  it('distinguishes too_large capacity rejections from locked/IME rejections in appendTextToComposerEditor', () => {
+    let composing = true
+    const currentDoc: ComposerDocument = { text: 'existing', skills: [] }
+    const editor: ComposerEditorHandle = {
+      focus: vi.fn<() => void>(),
+      selection: () => ({ start: currentDoc.text.length, end: currentDoc.text.length }),
+      select: vi.fn<(s: number, e?: number) => void>(),
+      document: () => currentDoc,
+      isComposing: () => composing,
+      refuseEdit: vi.fn<(msg: string) => void>(),
+      apply: vi.fn<ComposerEditorHandle['apply']>(() => {
+        throw new Error('Draft too large')
+      }),
+    }
+    expect(appendTextToComposerEditor(editor, 'tail', true)).toBe('locked')
+    composing = false
+    expect(appendTextToComposerEditor(editor, 'tail', false)).toBe('locked')
+    expect(appendTextToComposerEditor(editor, 'tail', true)).toBe('too_large')
   })
 })

@@ -1091,4 +1091,29 @@ describe('Conversation resident window', () => {
     }).window
     expect(patched.view.activities[0]?.status).toBe('interrupted')
   })
+
+  it('clears loopBreaker when an authoritative new-incarnation page omits it, while keeping it for older same-incarnation pages', () => {
+    const user = message(0)
+    const initialPage = page([user], { observationSequence: 4 })
+    initialPage.header.loopBreaker = {
+      status: 'warning',
+      autoPauseEnabled: true,
+      reason: 'repeat_tool',
+      repeatCount: 3,
+      updatedAt: timestamp,
+    }
+    const current = windowFromPage(initialPage)
+    expect(current.view.loopBreaker?.status).toBe('warning')
+
+    const olderSameIncarnation = page([user], { observationSequence: 2 })
+    expect(mergeMessagePage(current, olderSameIncarnation, 'around').view.loopBreaker).toEqual(
+      initialPage.header.loopBreaker,
+    )
+
+    const restartedPage = page([user], {
+      pageIncarnation: crypto.randomUUID(),
+      observationSequence: 1,
+    })
+    expect(mergeMessagePage(current, restartedPage, 'around').view.loopBreaker).toBeUndefined()
+  })
 })
