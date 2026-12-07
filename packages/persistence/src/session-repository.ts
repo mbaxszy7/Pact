@@ -66,6 +66,7 @@ import {
   LEAD_ROLE_ID,
   SESSION_CATALOG_PAGE_BYTES,
   SESSION_CATALOG_PAGE_ITEMS,
+  sessionPermissionModeSchema,
   sessionSettingsSavePayloadSchema,
   SIDE_CHAT_LIST_PAGE_BYTES,
   SIDE_CHAT_LIST_PAGE_ITEMS,
@@ -92,6 +93,7 @@ import {
   collaborationTasks,
   conversationInputBatches,
   conversationMessages,
+  defaultSessionSettings,
   nativeForkIntents,
   nativeRebuildOperations,
   roleDelegations,
@@ -203,6 +205,13 @@ export class OversizedCatalogSessionError extends Error {
       ? `Session “${session.title.slice(0, 60)}” (${session.id.slice(0, 8)})`
       : 'A Session'
     super(`${identity} exceeds the 1 MiB Catalog limit. Its saved data was not truncated.`)
+  }
+}
+
+export class SessionPermissionConfirmationError extends Error {
+  constructor(message = 'Full access requires explicit confirmation.') {
+    super(message)
+    this.name = 'SessionPermissionConfirmationError'
   }
 }
 
@@ -1312,6 +1321,9 @@ export class SessionRepository {
       branchName?: string
       baseCommitOid?: string | null
     },
+    options?: {
+      readonly confirmedFullAccess?: boolean | undefined
+    },
   ): SessionCatalogChange {
     const groupRevision = this.database.transaction((transaction) => {
       assertProjectAvailable(transaction, record.projectId)
@@ -1384,7 +1396,30 @@ export class SessionRepository {
             .run()
         }
       }
-      const parsedSettings = sessionSettingsSavePayloadSchema.parse(settings)
+      const rawTopPermission =
+        'permissionMode' in settings
+          ? sessionPermissionModeSchema.optional().parse(settings.permissionMode)
+          : undefined
+      const { permissionMode: _ignoredTopPermission, ...sessionPayload } = settings
+      const parsedSettings = sessionSettingsSavePayloadSchema.parse(sessionPayload)
+      const savedDefaultPermission =
+        transaction
+          .select({ permissionMode: defaultSessionSettings.permissionMode })
+          .from(defaultSessionSettings)
+          .where(eq(defaultSessionSettings.id, 1))
+          .get()?.permissionMode ?? undefined
+      const inheritedPermissionMode =
+        rawTopPermission ??
+        parsedSettings.lead.permissionMode ??
+        savedDefaultPermission ??
+        defaultLeadPermissionMode(parsedSettings.lead.agentId)
+      if (
+        inheritedPermissionMode === 'full' &&
+        options?.confirmedFullAccess !== true &&
+        savedDefaultPermission !== 'full'
+      ) {
+        throw new SessionPermissionConfirmationError()
+      }
       transaction
         .insert(sessions)
         .values({
@@ -1413,9 +1448,7 @@ export class SessionRepository {
                 ...parsedSettings.lead,
                 speed: parsedSettings.lead.speed ?? 'native',
                 capability: parsedSettings.lead.capability ?? 'write',
-                permissionMode:
-                  parsedSettings.lead.permissionMode ??
-                  defaultLeadPermissionMode(parsedSettings.lead.agentId),
+                permissionMode: inheritedPermissionMode,
               },
             },
             record.createdAt,

@@ -99,6 +99,10 @@ async function openMemoryDb(options?: {
         ...(options?.extraRoles ?? []),
       ],
     },
+    null,
+    undefined,
+    undefined,
+    options?.leadPermissionMode === 'full' ? { confirmedFullAccess: true } : undefined,
   )
   return { db, projectId, sessionId }
 }

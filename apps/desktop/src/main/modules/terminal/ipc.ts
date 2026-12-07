@@ -4,6 +4,17 @@ import {
   IPC_CHANNELS,
   MAX_TERMINAL_SUBSCRIPTIONS_PER_TERMINAL,
   MAX_TOTAL_TERMINAL_SUBSCRIPTIONS,
+  projectScriptDeleteInputSchema,
+  projectScriptDeleteResultSchema,
+  projectScriptPackageJsonPreviewInputSchema,
+  projectScriptPackageJsonPreviewResultSchema,
+  projectScriptReorderInputSchema,
+  projectScriptRunInputSchema,
+  projectScriptRunResultSchema,
+  projectScriptSaveInputSchema,
+  projectScriptSchema,
+  projectScriptsListInputSchema,
+  projectScriptsListResultSchema,
   rpcResultSchema,
   TERMINAL_FLOW_HIGH_WATERMARK_BYTES,
   TERMINAL_FLOW_LOW_WATERMARK_BYTES,
@@ -27,6 +38,8 @@ import {
   terminalSubscribeInputSchema,
   terminalSubscribeResultSchema,
   terminalSummarySchema,
+  terminalTailReadInputSchema,
+  terminalTailReadResultSchema,
   terminalUnsubscribeInputSchema,
   terminalUnsubscribeResultSchema,
   terminalWriteInputSchema,
@@ -731,6 +744,149 @@ export function registerTerminalIpcHandlers(
     })
   })
 
+  ipcMain.handle(IPC_CHANNELS.terminalReadTail, async (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const parsed = terminalTailReadInputSchema.safeParse(raw)
+    if (!parsed.success) {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Choose a valid terminal tail request.' },
+      }
+    }
+    if (!utilityClient.readTerminalTail) {
+      return {
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Terminal tail reading is unavailable.' },
+      }
+    }
+    return rpcResultSchema(terminalTailReadResultSchema).parse(
+      await utilityClient.readTerminalTail(parsed.data),
+    )
+  })
+
+  ipcMain.handle(IPC_CHANNELS.projectScriptsList, async (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const parsed = projectScriptsListInputSchema.safeParse(raw)
+    if (!parsed.success) {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Choose a valid Project to list scripts.' },
+      }
+    }
+    if (!utilityClient.listProjectScripts) {
+      return {
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Project scripts are unavailable.' },
+      }
+    }
+    return rpcResultSchema(projectScriptsListResultSchema).parse(
+      await utilityClient.listProjectScripts(parsed.data),
+    )
+  })
+
+  ipcMain.handle(IPC_CHANNELS.projectScriptSave, async (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const parsed = projectScriptSaveInputSchema.safeParse(raw)
+    if (!parsed.success) {
+      return {
+        ok: false,
+        error: {
+          code: 'VALIDATION',
+          message: parsed.error.issues[0]?.message ?? 'Enter a valid script name and command.',
+        },
+      }
+    }
+    if (!utilityClient.saveProjectScript) {
+      return {
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Project scripts are unavailable.' },
+      }
+    }
+    return rpcResultSchema(projectScriptSchema).parse(
+      await utilityClient.saveProjectScript(parsed.data),
+    )
+  })
+
+  ipcMain.handle(IPC_CHANNELS.projectScriptDelete, async (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const parsed = projectScriptDeleteInputSchema.safeParse(raw)
+    if (!parsed.success) {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Choose a valid script to delete.' },
+      }
+    }
+    if (!utilityClient.deleteProjectScript) {
+      return {
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Project scripts are unavailable.' },
+      }
+    }
+    return rpcResultSchema(projectScriptDeleteResultSchema).parse(
+      await utilityClient.deleteProjectScript(parsed.data),
+    )
+  })
+
+  ipcMain.handle(IPC_CHANNELS.projectScriptReorder, async (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const parsed = projectScriptReorderInputSchema.safeParse(raw)
+    if (!parsed.success) {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Choose a valid script ordering.' },
+      }
+    }
+    if (!utilityClient.reorderProjectScripts) {
+      return {
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Project scripts are unavailable.' },
+      }
+    }
+    return rpcResultSchema(projectScriptsListResultSchema).parse(
+      await utilityClient.reorderProjectScripts(parsed.data),
+    )
+  })
+
+  ipcMain.handle(IPC_CHANNELS.projectScriptsPreviewPackageJson, async (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const parsed = projectScriptPackageJsonPreviewInputSchema.safeParse(raw)
+    if (!parsed.success) {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Choose a valid Project to inspect package.json.' },
+      }
+    }
+    if (!utilityClient.previewPackageJsonScripts) {
+      return {
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Project scripts are unavailable.' },
+      }
+    }
+    return rpcResultSchema(projectScriptPackageJsonPreviewResultSchema).parse(
+      await utilityClient.previewPackageJsonScripts(parsed.data),
+    )
+  })
+
+  ipcMain.handle(IPC_CHANNELS.projectScriptRun, async (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const parsed = projectScriptRunInputSchema.safeParse(raw)
+    if (!parsed.success) {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Choose a valid saved script to run.' },
+      }
+    }
+    if (!utilityClient.runProjectScript) {
+      return {
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Project scripts are unavailable.' },
+      }
+    }
+    return rpcResultSchema(projectScriptRunResultSchema).parse(
+      await utilityClient.runProjectScript(parsed.data),
+    )
+  })
+
   const unsubscribeOutput = utilityClient.subscribeTerminalOutput((payload) => {
     const subIds = subscriptionIdsByTerminal.get(payload.terminalId)
     if (!subIds || subIds.size === 0) return
@@ -838,5 +994,12 @@ export function registerTerminalIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.terminalClose)
     ipcMain.removeHandler(IPC_CHANNELS.terminalReadSnapshot)
     ipcMain.removeHandler(IPC_CHANNELS.terminalLastExitNotice)
+    ipcMain.removeHandler(IPC_CHANNELS.terminalReadTail)
+    ipcMain.removeHandler(IPC_CHANNELS.projectScriptsList)
+    ipcMain.removeHandler(IPC_CHANNELS.projectScriptSave)
+    ipcMain.removeHandler(IPC_CHANNELS.projectScriptDelete)
+    ipcMain.removeHandler(IPC_CHANNELS.projectScriptReorder)
+    ipcMain.removeHandler(IPC_CHANNELS.projectScriptsPreviewPackageJson)
+    ipcMain.removeHandler(IPC_CHANNELS.projectScriptRun)
   }
 }

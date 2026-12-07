@@ -3,7 +3,6 @@ import { realpath } from 'node:fs/promises'
 import { join, resolve as resolvePath } from 'node:path'
 import { Worker } from 'node:worker_threads'
 
-import type { AgentAdapter, AgentPromptImage } from '@pact/agent-runtime'
 import type {
   AgentRun,
   CollaborationDocument,
@@ -13,6 +12,9 @@ import type {
   ConversationPage,
   ConversationPatch,
   ConversationStreamTrace,
+  LoopBreakerActionInput,
+  LoopBreakerActionResult,
+  LoopBreakerState,
   NativeLoopDeltaObservation,
   NativePresenceVersion,
   NormalizedAgentEvent,
@@ -30,6 +32,8 @@ import type {
   SessionDiffPage,
   SessionDiffReadInput,
   SessionNotificationEvent,
+  SessionUsageGetInput,
+  SessionUsageSnapshot,
   WorkingTreeDiffFileReadInput,
   WorkingTreeDiffPage,
   WorkingTreeDiffReadInput,
@@ -52,6 +56,7 @@ import type {
   SessionRepository,
 } from '@pact/persistence'
 
+import { LoopCircuitBreaker, type AgentAdapter, type AgentPromptImage } from '@pact/agent-runtime'
 import {
   agentDisplayName,
   buildBoundedNativePlanId,
@@ -239,6 +244,11 @@ export class ConversationRuntimeCore {
   readonly retiringAgyPools = new Set<AgyAcpConnectionPool>()
   agyForkFiles: NativeForkFiles | undefined
   readonly contextBroker: CrossAgentContextBroker
+  readonly loopBreakers = new Map<string, LoopCircuitBreaker>()
+  readonly recentCompactions = new Map<string, number>()
+  readonly settledDelegationBreakerIds = new Set<string>()
+  readonly seenBreakerToolStarts = new Set<string>()
+  readonly seenBreakerToolEnds = new Set<string>()
 
   gate!: ConversationAdmissionGate
   archiveAndQuit!: ArchiveAndQuitCoordinator
@@ -448,11 +458,15 @@ export class ConversationRuntimeCore {
         (role) => role.agentId === 'agy' && role.capability === 'write',
       ),
     )
+    const hasAgyWritableLead = Boolean(
+      session &&
+      session.settings.lead.agentId === 'agy' &&
+      (session.settings.lead.capability ?? 'write') !== 'read_only',
+    )
     const agyFullAccess =
       !isArchived &&
-      session?.settings.lead.agentId === 'agy' &&
-      (session.settings.lead.permissionMode ?? 'ask') === 'full' &&
-      ((session.settings.lead.capability ?? 'write') !== 'read_only' || hasAgyWritableRole)
+      (session?.settings.lead.permissionMode ?? 'ask') === 'full' &&
+      (hasAgyWritableLead || hasAgyWritableRole)
     if (!agyFullAccess) {
       const retireTasks: Promise<void>[] = []
       const cached = this.adapters.get(`${sessionId}:agy`)
@@ -1400,6 +1414,8 @@ export class ConversationRuntimeCore {
           input.sessionId,
           page.header.nativeContexts ?? [],
         )
+        const breakerState = this.loopBreakerState(input.sessionId)
+        if (breakerState) page.header.loopBreaker = breakerState
         if (input.scope === 'messages') {
           this.recovery.scheduleSteerReceiptCheck(page, input)
         }
@@ -2010,6 +2026,10 @@ export class ConversationRuntimeCore {
       patch.pendingRoutedContinuation = this.conversations.hasPendingRoutedContinuation(
         patch.sessionId,
       )
+      if (patch.loopBreaker === undefined) {
+        const breakerState = this.loopBreakerState(patch.sessionId)
+        if (breakerState) patch.loopBreaker = breakerState
+      }
     }
     const notificationEvents =
       !progress &&
@@ -2047,6 +2067,249 @@ export class ConversationRuntimeCore {
     const patch = this.conversations.contextPatch(sessionId)
     this.publish(patch)
     return { ok: true, value: patch }
+  }
+
+  private static readonly MAX_LOOP_BREAKERS = 64
+  private static readonly MAX_RECENT_COMPACTIONS = 128
+  private static readonly MAX_SETTLED_DELEGATION_BREAKER_IDS = 256
+  private static readonly MAX_SEEN_BREAKER_TOOL_IDS = 512
+  private static readonly RECENT_COMPACTION_TTL_MS = 5 * 60_000
+
+  loopBreakerFor(sessionId: string): LoopCircuitBreaker {
+    const existing = this.loopBreakers.get(sessionId)
+    if (existing) {
+      // Refresh LRU position.
+      this.loopBreakers.delete(sessionId)
+      this.loopBreakers.set(sessionId, existing)
+      return existing
+    }
+    if (this.loopBreakers.size >= ConversationRuntimeCore.MAX_LOOP_BREAKERS) {
+      let evictKey: string | undefined
+      for (const candidate of this.loopBreakers.keys()) {
+        if (!this.activeExecutions.has(candidate)) {
+          evictKey = candidate
+          break
+        }
+      }
+      evictKey ??= this.loopBreakers.keys().next().value
+      if (evictKey !== undefined) this.loopBreakers.delete(evictKey)
+    }
+    const created = new LoopCircuitBreaker()
+    this.loopBreakers.set(sessionId, created)
+    return created
+  }
+
+  loopBreakerState(sessionId: string): LoopBreakerState | undefined {
+    const breaker = this.loopBreakers.get(sessionId)
+    if (!breaker) return undefined
+    return breaker.getState(Date.now())
+  }
+
+  private recordRecentCompaction(sessionId: string, roleId: string, nowMs: number): void {
+    const key = `${sessionId}:${roleId}`
+    this.recentCompactions.delete(key)
+    if (this.recentCompactions.size >= ConversationRuntimeCore.MAX_RECENT_COMPACTIONS) {
+      const oldest = this.recentCompactions.keys().next().value
+      if (oldest !== undefined) this.recentCompactions.delete(oldest)
+    }
+    this.recentCompactions.set(key, nowMs)
+  }
+
+  private claimBoundedBreakerKey(set: Set<string>, key: string, maxItems: number): boolean {
+    if (set.has(key)) return false
+    if (set.size >= maxItems) {
+      const oldest = set.values().next().value
+      if (oldest !== undefined) set.delete(oldest)
+    }
+    set.add(key)
+    return true
+  }
+
+  observeBreakerEvent(
+    sessionId: string,
+    runId: string,
+    roleId: string,
+    roleSlug: string,
+    event: NormalizedAgentEvent,
+  ): void {
+    if (this.disposed) return
+    const nowMs = Date.now()
+    if (event.type === 'run.usage.updated') {
+      if (event.compacted) this.recordRecentCompaction(sessionId, roleId, nowMs)
+      return
+    }
+    if (
+      event.type !== 'tool.started' &&
+      event.type !== 'tool.completed' &&
+      event.type !== 'run.compaction'
+    ) {
+      return
+    }
+    const breaker = this.loopBreakerFor(sessionId)
+    let decision: ReturnType<LoopCircuitBreaker['onToolCall']> | undefined
+    if (event.type === 'tool.started') {
+      if (
+        !this.claimBoundedBreakerKey(
+          this.seenBreakerToolStarts,
+          `${runId}:${event.toolCallId}`,
+          ConversationRuntimeCore.MAX_SEEN_BREAKER_TOOL_IDS,
+        )
+      ) {
+        return
+      }
+      decision = event.argSignature
+        ? breaker.onToolCall({
+            roleSlug,
+            toolName: event.toolName,
+            argSignature: event.argSignature,
+            nowMs,
+          })
+        : breaker.onUnsignedToolCall(nowMs)
+    } else if (event.type === 'tool.completed') {
+      if (
+        !this.claimBoundedBreakerKey(
+          this.seenBreakerToolEnds,
+          `${runId}:${event.toolCallId}`,
+          ConversationRuntimeCore.MAX_SEEN_BREAKER_TOOL_IDS,
+        )
+      ) {
+        return
+      }
+      if (event.outcome === 'failed') {
+        decision = breaker.onToolError({ roleSlug, toolName: event.toolName, nowMs })
+      } else if (event.outcome === 'completed') {
+        decision = breaker.onToolSuccess(nowMs)
+      }
+    } else if (event.type === 'run.compaction') {
+      if (event.phase === 'started') {
+        decision = breaker.onCompactionStart(nowMs)
+      } else {
+        this.recordRecentCompaction(sessionId, roleId, nowMs)
+        decision = breaker.onCompactionEnd(nowMs)
+      }
+    }
+    if (!decision) return
+    if (decision.changed) {
+      const patch = this.conversations.metadataPatch(sessionId)
+      patch.loopBreaker = decision.state
+      this.publish(patch)
+    }
+    if (decision.shouldAutoPause) {
+      this.stopSession(sessionId)
+    }
+  }
+
+  /**
+   * Reports each terminal delegation settlement (`completed` | `failed`) at most once per
+   * `delegationId`. Returns true only when `autoPauseEnabled` triggered a session stop.
+   */
+  observeBreakerDelegationSettlement(
+    sessionId: string,
+    delegationId: string,
+    roleSlug: string,
+    outcome: 'completed' | 'failed',
+  ): boolean {
+    if (this.disposed) return false
+    if (this.settledDelegationBreakerIds.has(delegationId)) return false
+    if (
+      this.settledDelegationBreakerIds.size >=
+      ConversationRuntimeCore.MAX_SETTLED_DELEGATION_BREAKER_IDS
+    ) {
+      const oldest = this.settledDelegationBreakerIds.values().next().value
+      if (oldest !== undefined) this.settledDelegationBreakerIds.delete(oldest)
+    }
+    this.settledDelegationBreakerIds.add(delegationId)
+    const nowMs = Date.now()
+    if (outcome === 'completed') {
+      const existing = this.loopBreakers.get(sessionId)
+      if (!existing) return false
+      const decision = existing.onDelegationSuccess({ nowMs })
+      if (decision.changed) {
+        const patch = this.conversations.metadataPatch(sessionId)
+        patch.loopBreaker = decision.state
+        this.publish(patch)
+      }
+      return false
+    }
+    const breaker = this.loopBreakerFor(sessionId)
+    const decision = breaker.onDelegationFailure({ roleSlug, nowMs })
+    if (decision.changed) {
+      const patch = this.conversations.metadataPatch(sessionId)
+      patch.loopBreaker = decision.state
+      this.publish(patch)
+    }
+    if (decision.shouldAutoPause) {
+      this.stopSession(sessionId)
+      return true
+    }
+    return false
+  }
+
+  resetBreakerOnUserInput(sessionId: string): void {
+    const breaker = this.loopBreakers.get(sessionId)
+    if (!breaker) return
+    breaker.onUserPromptOrSteer(Date.now())
+  }
+
+  clearSessionBreaker(sessionId: string): void {
+    this.loopBreakers.delete(sessionId)
+    const prefix = `${sessionId}:`
+    for (const key of this.recentCompactions.keys()) {
+      if (key.startsWith(prefix)) this.recentCompactions.delete(key)
+    }
+  }
+
+  getSessionUsage(input: SessionUsageGetInput): RpcResult<SessionUsageSnapshot> {
+    if (this.disposed) return this.shuttingDown()
+    const session = this.sessions.find(input.sessionId)
+    if (!session || session.status === 'archived') {
+      return { ok: false, error: { code: 'VALIDATION', message: 'Session is unavailable.' } }
+    }
+    const snapshot = this.conversations.readSessionUsageSnapshot(input.sessionId)
+    const nowMs = Date.now()
+    const roleContexts = snapshot.roleContexts.map((ctx) => {
+      const key = `${input.sessionId}:${ctx.roleId}`
+      const compactedAt = this.recentCompactions.get(key)
+      if (compactedAt === undefined) return ctx
+      if (nowMs - compactedAt >= ConversationRuntimeCore.RECENT_COMPACTION_TTL_MS) {
+        this.recentCompactions.delete(key)
+        return ctx
+      }
+      return { ...ctx, compactedRecently: true }
+    })
+    return {
+      ok: true,
+      value: {
+        ...snapshot,
+        roleContexts,
+      },
+    }
+  }
+
+  respondLoopBreaker(input: LoopBreakerActionInput): RpcResult<LoopBreakerActionResult> {
+    if (this.disposed) return this.shuttingDown()
+    const session = this.sessions.find(input.sessionId)
+    if (!session || session.status === 'archived') {
+      return { ok: false, error: { code: 'VALIDATION', message: 'Session is unavailable.' } }
+    }
+    const breaker = this.loopBreakerFor(input.sessionId)
+    const nowMs = Date.now()
+    const decision =
+      input.action === 'set_auto_pause'
+        ? breaker.setAutoPauseEnabled(Boolean(input.autoPauseEnabled), nowMs)
+        : breaker.onUserAction(input.action, nowMs)
+    if (decision.changed) {
+      const patch = this.conversations.metadataPatch(input.sessionId)
+      patch.loopBreaker = decision.state
+      this.publish(patch)
+    }
+    return {
+      ok: true,
+      value: {
+        sessionId: input.sessionId,
+        state: decision.state,
+      },
+    }
   }
 }
 
@@ -2130,6 +2393,7 @@ export function boundConversationPatchToBudget(patch: ConversationPatch): Conver
     'rebuildOperations',
     'nativeContexts',
     'sessionIssues',
+    'loopBreaker',
   ] as const
   for (const key of sheddableKeys) {
     if (fits()) break

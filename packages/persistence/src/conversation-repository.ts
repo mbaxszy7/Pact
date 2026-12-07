@@ -45,6 +45,7 @@ import type {
   RolePersistence,
   RunFailureKind,
   RuntimeAgentId,
+  SessionUsageSnapshot,
   SideChatSyncMainInput,
   SideChatSyncMainReceipt,
   WorkspaceArchiveScope,
@@ -95,6 +96,7 @@ import * as queueAndSteerQueries from './conversation-repository/queue-and-steer
 import * as roleDelegationQueries from './conversation-repository/role-delegation-queries.js'
 import * as roleDelegationResumeQueries from './conversation-repository/role-delegation-resume-queries.js'
 import * as runLifecycleQueries from './conversation-repository/run-lifecycle-queries.js'
+import * as usageQueries from './conversation-repository/usage-queries.js'
 import * as workflowPlanQueries from './conversation-repository/workflow-plan-queries.js'
 import { WorkspaceArchiveRepository } from './workspace-archive-repository.js'
 
@@ -1986,5 +1988,9 @@ export class ConversationRepository {
 
   hasCommittedUserStop(runId: string): boolean {
     return this.host.hasCommittedUserStop(runId)
+  }
+
+  readSessionUsageSnapshot(sessionId: string): SessionUsageSnapshot {
+    return usageQueries.readSessionUsageSnapshot(this.host, sessionId)
   }
 }

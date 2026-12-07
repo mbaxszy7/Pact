@@ -15,6 +15,7 @@ import type { WorkspaceSearchService } from './search/workspace-search-service'
 import type { SessionWorkspace } from './session-workspace/session-workspace'
 import type { SessionWorktreeManager } from './session-worktree/session-worktree-manager'
 import type { WorktreeDeliveryService } from './session-worktree/worktree-delivery-service'
+import type { ProjectScriptsService } from './terminal/project-scripts-service'
 import type { TerminalManager } from './terminal/terminal-manager'
 
 import { handleAppearanceRequest } from './appearance/handler'
@@ -39,6 +40,7 @@ export interface UtilityRpcDispatcherContext {
   readonly sessionWorktrees: SessionWorktreeManager
   readonly worktreeDelivery: WorktreeDeliveryService
   readonly terminalManager: TerminalManager
+  readonly projectScripts?: ProjectScriptsService | undefined
   readonly workspaceSearch: WorkspaceSearchService
   readonly workspaceFileSearch?: WorkspaceFileSearch | undefined
   readonly searchBackfill?: SearchBackfillCoordinator | undefined
@@ -208,6 +210,7 @@ export function dispatchUtilityRpcRequest(
     projectFileReader,
     sessionWorkspace,
     terminalManager,
+    projectScripts,
     workspaceSearch,
     workspaceFileSearch,
     searchBackfill,
@@ -856,6 +859,103 @@ export function dispatchUtilityRpcRequest(
     case 'terminal.snapshot.request':
       replyAsync('terminal.snapshot.response', request.requestId, () =>
         terminalManager.readSnapshot(request.input),
+      )
+      return
+    case 'terminal.tail.request':
+      replyAsync('terminal.tail.response', request.requestId, () =>
+        terminalManager.readPlainTail(request.input),
+      )
+      return
+
+    // ── Observability & Loop Circuit Breaker ──────────────────────────────
+    case 'conversation.usage.get.request':
+      replySync('conversation.usage.get.response', request.requestId, () =>
+        conversation.getSessionUsage(request.input),
+      )
+      return
+    case 'conversation.breaker.respond.request':
+      replySync('conversation.breaker.respond.response', request.requestId, () =>
+        conversation.respondLoopBreaker(request.input),
+      )
+      return
+
+    // ── Project Quick Scripts ─────────────────────────────────────────────
+    case 'project-scripts.list.request':
+      replySync('project-scripts.list.response', request.requestId, () =>
+        projectScripts
+          ? projectScripts.list(request.input)
+          : {
+              ok: false as const,
+              error: {
+                code: 'RUNTIME_UNAVAILABLE' as const,
+                message: 'Project scripts service unavailable.',
+              },
+            },
+      )
+      return
+    case 'project-scripts.save.request':
+      replySync('project-scripts.save.response', request.requestId, () =>
+        projectScripts
+          ? projectScripts.save(request.input)
+          : {
+              ok: false as const,
+              error: {
+                code: 'RUNTIME_UNAVAILABLE' as const,
+                message: 'Project scripts service unavailable.',
+              },
+            },
+      )
+      return
+    case 'project-scripts.delete.request':
+      replySync('project-scripts.delete.response', request.requestId, () =>
+        projectScripts
+          ? projectScripts.delete(request.input)
+          : {
+              ok: false as const,
+              error: {
+                code: 'RUNTIME_UNAVAILABLE' as const,
+                message: 'Project scripts service unavailable.',
+              },
+            },
+      )
+      return
+    case 'project-scripts.reorder.request':
+      replySync('project-scripts.reorder.response', request.requestId, () =>
+        projectScripts
+          ? projectScripts.reorder(request.input)
+          : {
+              ok: false as const,
+              error: {
+                code: 'RUNTIME_UNAVAILABLE' as const,
+                message: 'Project scripts service unavailable.',
+              },
+            },
+      )
+      return
+    case 'project-scripts.preview-package-json.request':
+      replyAsync('project-scripts.preview-package-json.response', request.requestId, () =>
+        projectScripts
+          ? projectScripts.previewPackageJson(request.input)
+          : Promise.resolve({
+              ok: false as const,
+              error: {
+                code: 'RUNTIME_UNAVAILABLE' as const,
+                message: 'Project scripts service unavailable.',
+              },
+            }),
+      )
+      return
+    case 'project-scripts.run.request':
+      replyAsync('project-scripts.run.response', request.requestId, () =>
+        projectScripts
+          ? projectScripts.runScript(request.input)
+          : Promise.resolve({
+              ok: false as const,
+              error: {
+                code: 'RUNTIME_UNAVAILABLE' as const,
+                message: 'Project scripts service unavailable.',
+              },
+            }),
       )
       return
 

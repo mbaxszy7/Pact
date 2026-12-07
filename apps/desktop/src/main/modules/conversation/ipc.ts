@@ -34,9 +34,11 @@ import {
   createSideChatInputSchema,
   discardEmptySideChatInputSchema,
   listSideChatsInputSchema,
+  loopBreakerActionInputSchema,
   nativeContextRebuildInputSchema,
   readSideChatReceiptInputSchema,
   sessionForkInputSchema,
+  sessionUsageGetInputSchema,
   sideChatSyncMainInputSchema,
   utf8ByteLength,
   IPC_CHANNELS,
@@ -184,6 +186,38 @@ export function registerConversationIpcHandlers(
           ok: false,
           error: { code: 'VALIDATION', message: 'Choose a valid delegation policy to revoke.' },
         }
+  })
+  ipcMain.handle(IPC_CHANNELS.conversationUsageGet, (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const parsed = sessionUsageGetInputSchema.safeParse(raw)
+    if (!parsed.success) {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Choose a valid Session to inspect usage.' },
+      }
+    }
+    return (
+      utilityClient.getSessionUsage?.(parsed.data) ?? {
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Session usage is unavailable.' },
+      }
+    )
+  })
+  ipcMain.handle(IPC_CHANNELS.conversationBreakerRespond, (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const parsed = loopBreakerActionInputSchema.safeParse(raw)
+    if (!parsed.success) {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Choose a valid loop breaker action.' },
+      }
+    }
+    return (
+      utilityClient.respondLoopBreaker?.(parsed.data) ?? {
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Loop breaker is unavailable.' },
+      }
+    )
   })
   ipcMain.handle(IPC_CHANNELS.skillCatalogRead, (event, input: unknown) => {
     trust.assertTrustedMainFrame(event)
@@ -602,6 +636,7 @@ export function registerConversationIpcHandlers(
               ? { pendingNativeInteractions: payload.pendingNativeInteractions }
               : {}),
             ...(payload.latestRunId ? { latestRunId: payload.latestRunId } : {}),
+            ...(payload.loopBreaker ? { loopBreaker: payload.loopBreaker } : {}),
           }
       window.webContents.send(IPC_CHANNELS.conversationChanged, routed)
     }
@@ -628,6 +663,8 @@ export function registerConversationIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.collaborationAction)
     ipcMain.removeHandler(IPC_CHANNELS.delegationRespond)
     ipcMain.removeHandler(IPC_CHANNELS.delegationPolicyRevoke)
+    ipcMain.removeHandler(IPC_CHANNELS.conversationUsageGet)
+    ipcMain.removeHandler(IPC_CHANNELS.conversationBreakerRespond)
     ipcMain.removeHandler(IPC_CHANNELS.conversationGet)
     ipcMain.removeHandler(IPC_CHANNELS.conversationSend)
     ipcMain.removeHandler(IPC_CHANNELS.steerQueuedConversationMessage)

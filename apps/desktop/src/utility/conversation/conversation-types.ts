@@ -373,7 +373,10 @@ export function resolveSessionRoleConfig(
       model: matchedRole.model,
       effort: matchedRole.effort,
       speed: matchedRole.speed ?? 'native',
-      permissionMode: 'ask',
+      permissionMode:
+        matchedRole.capability === 'write'
+          ? (settings.lead.permissionMode ?? defaultLeadPermissionMode(matchedRole.agentId))
+          : 'ask',
       instructions: matchedRole.instructions,
     }
   }
@@ -387,7 +390,7 @@ export function resolveSessionRoleConfig(
       model: null,
       effort: null,
       speed: 'native',
-      permissionMode: defaultLeadPermissionMode(agentId),
+      permissionMode: 'ask',
       instructions: '',
     }
   }

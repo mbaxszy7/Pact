@@ -344,18 +344,53 @@ export class RoleDelegationCoordinator {
     }
   }
 
+  private settleDelegationAndObserveBreaker(
+    input: Parameters<ConversationRuntimeCore['conversations']['settleDelegatedSpecialistRun']>[0],
+    options?: { readonly swallowPublishError?: boolean | undefined },
+  ): {
+    readonly updated: boolean
+    readonly autoPaused: boolean
+    readonly patch: ConversationPatch | undefined
+  } {
+    const settled = this.core.conversations.settleDelegatedSpecialistRun(input)
+    if (settled.patch) {
+      if (options?.swallowPublishError) {
+        try {
+          this.core.publish(settled.patch)
+        } catch {
+          // Best-effort live projection publish after durable delegation settlement.
+        }
+      } else {
+        this.core.publish(settled.patch)
+      }
+    }
+    let autoPaused = false
+    if (
+      settled.updated &&
+      settled.delegation &&
+      (settled.delegation.status === 'completed' || settled.delegation.status === 'failed')
+    ) {
+      autoPaused = this.core.observeBreakerDelegationSettlement(
+        settled.delegation.sessionId,
+        settled.delegation.id,
+        settled.delegation.targetRoleSlug,
+        settled.delegation.status,
+      )
+    }
+    return { updated: settled.updated, autoPaused, patch: settled.patch }
+  }
+
   settleAfterWorkspaceRecordFailure(run: AgentRun, reason: string): void {
     if (this.core.disposed) return
     const boundedReason = reason.trim().slice(0, 160) || 'workspace_changes_record_failed'
     if (run.delegationId) {
-      const settled = this.core.conversations.settleDelegatedSpecialistRun({
+      this.settleDelegationAndObserveBreaker({
         delegationId: run.delegationId,
         status: 'failed',
         declineReason: boundedReason,
         suppressLeadResume: true,
         pauseNotice: `Delegated changes could not be recorded safely: ${boundedReason}`,
       })
-      if (settled.patch) this.core.publish(settled.patch)
       return
     }
     if ((run.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID) {
@@ -655,23 +690,22 @@ export class RoleDelegationCoordinator {
         if (ownRunBackgroundPending) return
         if (freshRun.status === 'completed') {
           const resultSummary = this.summarizeSpecialistRun(freshRun)
-          const settled = this.core.conversations.settleDelegatedSpecialistRun({
+          this.settleDelegationAndObserveBreaker({
             delegationId: delegation.id,
             status: 'completed',
             resultSummary,
           })
-          if (settled.patch) this.core.publish(settled.patch)
         } else {
           const failureReason =
             freshRun.failureMessage?.trim().slice(0, 140) ||
             freshRun.failureKind ||
             'specialist_execution_failed'
-          const settled = this.core.conversations.settleDelegatedSpecialistRun({
+          const settled = this.settleDelegationAndObserveBreaker({
             delegationId: delegation.id,
             status: 'failed',
             declineReason: failureReason,
           })
-          if (settled.patch) this.core.publish(settled.patch)
+          if (settled.autoPaused) return
         }
       }
 
@@ -840,24 +874,24 @@ export class RoleDelegationCoordinator {
     if (!fresh || fresh.status !== 'queued_on_turn') return
 
     if (evalOutcome.kind === 'prep_error') {
-      const failed = this.core.conversations.settleDelegatedSpecialistRun({
+      const failed = this.settleDelegationAndObserveBreaker({
         delegationId: delegation.id,
         status: 'failed',
         declineReason: evalOutcome.reason.slice(0, 160),
       })
-      if (failed.patch) this.core.publish(failed.patch)
+      if (failed.autoPaused) return
       await this.resumeLeadAfterDelegation(delegation.id)
       return
     }
 
     const { prepared, isGitRepo } = evalOutcome
     if (!prepared.ok) {
-      const failed = this.core.conversations.settleDelegatedSpecialistRun({
+      const failed = this.settleDelegationAndObserveBreaker({
         delegationId: delegation.id,
         status: 'failed',
         declineReason: `role_cli_unavailable: ${prepared.error.message}`.slice(0, 160),
       })
-      if (failed.patch) this.core.publish(failed.patch)
+      if (failed.autoPaused) return
       await this.resumeLeadAfterDelegation(delegation.id)
       return
     }
@@ -1092,14 +1126,18 @@ export class RoleDelegationCoordinator {
     }
 
     if (prepResult.kind === 'prep_error') {
-      const failed = this.core.conversations.settleDelegatedSpecialistRun({
+      const failed = this.settleDelegationAndObserveBreaker({
         delegationId: latest.id,
         status: 'failed',
         declineReason: prepResult.reason.slice(0, 160),
       })
       const patch = failed.patch ?? this.core.conversations.metadataPatch(latest.sessionId)
-      this.core.publish(patch)
-      this.enqueueSessionAdvance(latest.sessionId, () => this.resumeLeadAfterDelegation(latest.id))
+      if (!failed.patch) this.core.publish(patch)
+      if (!failed.autoPaused) {
+        this.enqueueSessionAdvance(latest.sessionId, () =>
+          this.resumeLeadAfterDelegation(latest.id),
+        )
+      }
       return patch
     }
 
@@ -1163,7 +1201,7 @@ export class RoleDelegationCoordinator {
       this.hasBackgroundWorkBlockingDelegation(latest.sessionId) ||
       this.core.conversations.nativeRecoveryBlocksInput(latest.sessionId)
     ) {
-      const failed = this.core.conversations.settleDelegatedSpecialistRun({
+      const failed = this.settleDelegationAndObserveBreaker({
         delegationId: latest.id,
         status: 'failed',
         declineReason: this.core.conversations.nativeRecoveryBlocksInput(latest.sessionId)
@@ -1171,8 +1209,12 @@ export class RoleDelegationCoordinator {
           : 'background_work_active',
       })
       const patch = failed.patch ?? this.core.conversations.metadataPatch(latest.sessionId)
-      this.core.publish(patch)
-      this.enqueueSessionAdvance(latest.sessionId, () => this.resumeLeadAfterDelegation(latest.id))
+      if (!failed.patch) this.core.publish(patch)
+      if (!failed.autoPaused) {
+        this.enqueueSessionAdvance(latest.sessionId, () =>
+          this.resumeLeadAfterDelegation(latest.id),
+        )
+      }
       return patch
     }
 
@@ -1196,14 +1238,18 @@ export class RoleDelegationCoordinator {
       }
       const reason =
         error instanceof Error ? error.message.slice(0, 160) : 'specialist_dispatch_failed'
-      const failed = this.core.conversations.settleDelegatedSpecialistRun({
+      const failed = this.settleDelegationAndObserveBreaker({
         delegationId: latest.id,
         status: 'failed',
         declineReason: reason,
       })
       const patch = failed.patch ?? this.core.conversations.metadataPatch(latest.sessionId)
-      this.core.publish(patch)
-      this.enqueueSessionAdvance(latest.sessionId, () => this.resumeLeadAfterDelegation(latest.id))
+      if (!failed.patch) this.core.publish(patch)
+      if (!failed.autoPaused) {
+        this.enqueueSessionAdvance(latest.sessionId, () =>
+          this.resumeLeadAfterDelegation(latest.id),
+        )
+      }
       return patch
     }
 
@@ -1252,21 +1298,19 @@ export class RoleDelegationCoordinator {
         } catch {
           // Best-effort live projection publish after durable failure settlement.
         }
-        const settled = this.core.conversations.settleDelegatedSpecialistRun({
-          delegationId: latest.id,
-          status: 'failed',
-          declineReason: message.slice(0, 160),
-        })
-        if (settled.patch) {
-          try {
-            this.core.publish(settled.patch)
-          } catch {
-            // Best-effort live projection publish after durable delegation settlement.
-          }
-        }
-        this.enqueueSessionAdvance(latest.sessionId, () =>
-          this.resumeLeadAfterDelegation(latest.id),
+        const settled = this.settleDelegationAndObserveBreaker(
+          {
+            delegationId: latest.id,
+            status: 'failed',
+            declineReason: message.slice(0, 160),
+          },
+          { swallowPublishError: true },
         )
+        if (!settled.autoPaused) {
+          this.enqueueSessionAdvance(latest.sessionId, () =>
+            this.resumeLeadAfterDelegation(latest.id),
+          )
+        }
       }
       throw error
     }

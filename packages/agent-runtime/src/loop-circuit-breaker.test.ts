@@ -1,0 +1,360 @@
+import { describe, expect, it } from 'vitest'
+
+import {
+  canonicalToolKey,
+  DEFAULT_LOOP_CIRCUIT_BREAKER_POLICY,
+  LOOP_BREAKER_ARG_FIELD_MAX_CHARS,
+  LOOP_BREAKER_MAX_REPEAT_COUNT,
+  LoopCircuitBreaker,
+} from './loop-circuit-breaker.js'
+
+describe('canonicalToolKey', () => {
+  it('produces deterministic 64-char SHA-256 hex independent of object key order', () => {
+    const a = canonicalToolKey('read_file', { b: 2, a: 'hello', nested: { y: true, x: 1 } })
+    const b = canonicalToolKey('read_file', { nested: { x: 1, y: true }, a: 'hello', b: 2 })
+    expect(a).toMatch(/^[a-f0-9]{64}$/u)
+    expect(a).toBe(b)
+  })
+
+  it('distinguishes commands that share a long prefix within 4,096 chars while bounding >100 KiB payloads', () => {
+    const prefix = 'x'.repeat(2_000)
+    const cmdA = canonicalToolKey('bash', { command: `${prefix} --flag-a` })
+    const cmdB = canonicalToolKey('bash', { command: `${prefix} --flag-b` })
+    expect(cmdA).not.toBe(cmdB)
+
+    const hugePrefix = 'a'.repeat(LOOP_BREAKER_ARG_FIELD_MAX_CHARS)
+    const hugeA = canonicalToolKey('write_file', { content: `${hugePrefix}${'1'.repeat(120_000)}` })
+    const hugeB = canonicalToolKey('write_file', { content: `${hugePrefix}${'2'.repeat(120_000)}` })
+    expect(hugeA).toMatch(/^[a-f0-9]{64}$/u)
+    // Beyond 4,096 chars per string field, payloads are bounded deterministically.
+    expect(hugeA).toBe(hugeB)
+  })
+})
+
+describe('LoopCircuitBreaker', () => {
+  it('warns at 4 identical calls and escalates to paused_for_user at 6 without auto-pausing by default', () => {
+    const breaker = new LoopCircuitBreaker()
+    const baseMs = 1_700_000_000_000
+    expect(breaker.getState(baseMs)).toEqual({
+      status: 'healthy',
+      autoPauseEnabled: false,
+    })
+
+    for (let i = 1; i <= 3; i += 1) {
+      const d = breaker.onToolCall({
+        roleSlug: 'lead',
+        toolName: 'bash',
+        args: { cmd: 'pnpm test' },
+        nowMs: baseMs + i * 1_000,
+      })
+      expect(d.state.status).toBe('healthy')
+      expect(d.changed).toBe(false)
+      expect(d.shouldAutoPause).toBe(false)
+    }
+
+    const warn = breaker.onToolCall({
+      roleSlug: 'lead',
+      toolName: 'bash',
+      args: { cmd: 'pnpm test' },
+      nowMs: baseMs + 4_000,
+    })
+    expect(warn.changed).toBe(true)
+    expect(warn.shouldAutoPause).toBe(false)
+    expect(warn.state.status).toBe('warning')
+    expect(warn.state.reason).toBe('repeat_tool')
+    expect(warn.state.repeatCount).toBe(4)
+
+    const fifth = breaker.onToolCall({
+      roleSlug: 'lead',
+      toolName: 'bash',
+      args: { cmd: 'pnpm test' },
+      nowMs: baseMs + 5_000,
+    })
+    expect(fifth.state.status).toBe('warning')
+    expect(fifth.state.repeatCount).toBe(5)
+
+    const escalated = breaker.onToolCall({
+      roleSlug: 'lead',
+      toolName: 'bash',
+      args: { cmd: 'pnpm test' },
+      nowMs: baseMs + 6_000,
+    })
+    expect(escalated.changed).toBe(true)
+    expect(escalated.state.status).toBe('paused_for_user')
+    expect(escalated.state.reason).toBe('repeat_tool')
+    expect(escalated.state.repeatCount).toBe(6)
+    expect(escalated.shouldAutoPause).toBe(false)
+    expect(escalated.state.autoPauseTriggered).toBeUndefined()
+  })
+
+  it('requests graceful auto-pause once when autoPauseEnabled is explicitly turned on', () => {
+    const breaker = new LoopCircuitBreaker({ autoPauseEnabled: true })
+    const baseMs = 1_700_000_000_000
+
+    for (let i = 1; i <= 5; i += 1) {
+      const d = breaker.onToolCall({
+        roleSlug: 'lead',
+        toolName: 'read_file',
+        args: { path: 'src/a.ts' },
+        nowMs: baseMs + i * 1_000,
+      })
+      expect(d.shouldAutoPause).toBe(false)
+    }
+
+    const sixth = breaker.onToolCall({
+      roleSlug: 'lead',
+      toolName: 'read_file',
+      args: { path: 'src/a.ts' },
+      nowMs: baseMs + 6_000,
+    })
+    expect(sixth.state.status).toBe('paused_for_user')
+    expect(sixth.shouldAutoPause).toBe(true)
+    expect(sixth.state.autoPauseTriggered).toBe(true)
+
+    // Subsequent call within quiet hold must NOT spam repeated auto-pause triggers.
+    const seventh = breaker.onToolCall({
+      roleSlug: 'lead',
+      toolName: 'read_file',
+      args: { path: 'src/a.ts' },
+      nowMs: baseMs + 7_000,
+    })
+    expect(seventh.shouldAutoPause).toBe(false)
+  })
+
+  it('warns on 3 consecutive tool errors, escalates at 5, and clears warning on tool success', () => {
+    const breaker = new LoopCircuitBreaker()
+    const baseMs = 1_700_000_000_000
+
+    breaker.onToolError({ roleSlug: 'lead', toolName: 'bash', nowMs: baseMs + 1_000 })
+    breaker.onToolError({ roleSlug: 'lead', toolName: 'bash', nowMs: baseMs + 2_000 })
+    const warn = breaker.onToolError({ roleSlug: 'lead', toolName: 'bash', nowMs: baseMs + 3_000 })
+    expect(warn.state.status).toBe('warning')
+    expect(warn.state.reason).toBe('repeat_error')
+    expect(warn.state.repeatCount).toBe(3)
+
+    // Tool success resets consecutive error streak and clears warning.
+    const recovered = breaker.onToolSuccess(baseMs + 4_000)
+    expect(recovered.changed).toBe(true)
+    expect(recovered.state.status).toBe('healthy')
+
+    for (let i = 1; i <= 5; i += 1) {
+      breaker.onToolError({ roleSlug: 'lead', toolName: 'bash', nowMs: baseMs + 10_000 + i * 100 })
+    }
+    expect(breaker.getState(baseMs + 11_000).status).toBe('paused_for_user')
+    expect(breaker.getState(baseMs + 11_000).reason).toBe('repeat_error')
+  })
+
+  it('escalates after 2 consecutive failures delegating to the same specialist role', () => {
+    const breaker = new LoopCircuitBreaker()
+    const baseMs = 1_700_000_000_000
+
+    const first = breaker.onDelegationFailure({ roleSlug: 'frontend', nowMs: baseMs + 1_000 })
+    expect(first.state.status).toBe('healthy')
+
+    const second = breaker.onDelegationFailure({ roleSlug: 'frontend', nowMs: baseMs + 2_000 })
+    expect(second.changed).toBe(true)
+    expect(second.state.status).toBe('paused_for_user')
+    expect(second.state.reason).toBe('repeat_delegation_failure')
+    expect(second.state.roleSlug).toBe('frontend')
+    expect(second.state.repeatCount).toBe(2)
+  })
+
+  it('resets delegation failure streak on delegation success or compaction end (fail -> success -> fail stays healthy)', () => {
+    const breaker = new LoopCircuitBreaker({ autoPauseEnabled: true })
+    const t0 = 1_700_000_000_000
+
+    expect(
+      breaker.onDelegationFailure({ roleSlug: 'frontend', nowMs: t0 + 1_000 }).state.status,
+    ).toBe('healthy')
+    expect(breaker.onDelegationSuccess({ nowMs: t0 + 2_000 }).state.status).toBe('healthy')
+    const afterRecovery = breaker.onDelegationFailure({ roleSlug: 'frontend', nowMs: t0 + 3_000 })
+    expect(afterRecovery.state.status).toBe('healthy')
+    expect(afterRecovery.shouldAutoPause).toBe(false)
+
+    // Compaction end also resets delegation failure streak.
+    breaker.onCompactionEnd(t0 + 4_000)
+    const postCompactMs =
+      t0 + 4_000 + DEFAULT_LOOP_CIRCUIT_BREAKER_POLICY.postCompactGraceMs + 1_000
+    const afterCompact = breaker.onDelegationFailure({ roleSlug: 'frontend', nowMs: postCompactMs })
+    expect(afterCompact.state.status).toBe('healthy')
+    expect(afterCompact.shouldAutoPause).toBe(false)
+  })
+
+  it('distinguishes paginated reads via real argSignature, skips events without args/argSignature, and saturates repeatCount at 10,000', () => {
+    const breaker = new LoopCircuitBreaker({ autoPauseEnabled: true })
+    const t0 = 1_700_000_000_000
+
+    // Six paginated reads of the same file with distinct offsets must stay healthy.
+    for (let page = 0; page < 6; page += 1) {
+      const sig = canonicalToolKey('Read', {
+        file_path: 'src/big.ts',
+        offset: page * 200,
+        limit: 200,
+      })
+      const d = breaker.onToolCall({
+        roleSlug: 'lead',
+        toolName: 'Read',
+        argSignature: sig,
+        nowMs: t0 + page * 1_000,
+      })
+      expect(d.state.status).toBe('healthy')
+      expect(d.shouldAutoPause).toBe(false)
+    }
+
+    // Events lacking both argSignature and args interrupt any ongoing repeat_tool streak.
+    const interleaveBreaker = new LoopCircuitBreaker({ autoPauseEnabled: true })
+    const sameSig = canonicalToolKey('Read', { file_path: 'src/a.ts', offset: 0 })
+    for (let i = 0; i < 5; i += 1) {
+      interleaveBreaker.onToolCall({
+        roleSlug: 'lead',
+        toolName: 'Read',
+        argSignature: sameSig,
+        nowMs: t0 + i * 1_000,
+      })
+    }
+    expect(interleaveBreaker.getState(t0 + 5_000).status).toBe('warning')
+    // An intervening unsigned call breaks the consecutive repeat_tool streak cleanly.
+    const unsignedDecision = interleaveBreaker.onToolCall({
+      roleSlug: 'lead',
+      toolName: 'unknown_tool',
+      nowMs: t0 + 6_000,
+    })
+    expect(unsignedDecision.state.status).toBe('healthy')
+    const afterInterleave = interleaveBreaker.onToolCall({
+      roleSlug: 'lead',
+      toolName: 'Read',
+      argSignature: sameSig,
+      nowMs: t0 + 7_000,
+    })
+    expect(afterInterleave.state.status).toBe('healthy')
+    expect(afterInterleave.shouldAutoPause).toBe(false)
+
+    // Wide objects with > 200 keys stay strictly bounded without allocating/sorting all keys.
+    const wideArgs: Record<string, string> = {}
+    for (let i = 0; i < 250; i += 1) {
+      wideArgs[`k${String(i).padStart(3, '0')}`] = `v${i}`
+    }
+    expect(canonicalToolKey('wide', wideArgs)).toMatch(/^[a-f0-9]{64}$/u)
+
+    // Repeat count saturates at LOOP_BREAKER_MAX_REPEAT_COUNT (10,000).
+    const capBreaker = new LoopCircuitBreaker()
+    const fixedSig = canonicalToolKey('bash', { command: 'echo hi' })
+    for (let i = 0; i < LOOP_BREAKER_MAX_REPEAT_COUNT + 5; i += 1) {
+      capBreaker.onToolCall({
+        roleSlug: 'lead',
+        toolName: 'bash',
+        argSignature: fixedSig,
+        nowMs: t0 + i,
+      })
+    }
+    expect(capBreaker.getState(t0 + 20_000).repeatCount).toBe(LOOP_BREAKER_MAX_REPEAT_COUNT)
+  })
+
+  it('exempts PreCompact (5 min) and PostCompact (90 s) windows from false positives', () => {
+    const breaker = new LoopCircuitBreaker()
+    const t0 = 1_700_000_000_000
+
+    breaker.onCompactionStart(t0)
+    expect(breaker.isCompactionExempt(t0 + 60_000)).toBe(true)
+    for (let i = 0; i < 8; i += 1) {
+      const d = breaker.onToolCall({
+        roleSlug: 'lead',
+        toolName: 'read_file',
+        args: { path: 'a.ts' },
+        nowMs: t0 + 60_000 + i * 1_000,
+      })
+      expect(d.state.status).toBe('healthy')
+    }
+
+    const tEnd = t0 + 120_000
+    breaker.onCompactionEnd(tEnd)
+    expect(breaker.isCompactionExempt(tEnd + 45_000)).toBe(true)
+    for (let i = 0; i < 8; i += 1) {
+      const d = breaker.onToolCall({
+        roleSlug: 'lead',
+        toolName: 'read_file',
+        args: { path: 'a.ts' },
+        nowMs: tEnd + 45_000 + i * 1_000,
+      })
+      expect(d.state.status).toBe('healthy')
+    }
+
+    // After 90s post-compact grace expires, normal detection resumes cleanly.
+    const tAfter = tEnd + DEFAULT_LOOP_CIRCUIT_BREAKER_POLICY.postCompactGraceMs + 1_000
+    expect(breaker.isCompactionExempt(tAfter)).toBe(false)
+    for (let i = 0; i < 4; i += 1) {
+      breaker.onToolCall({
+        roleSlug: 'lead',
+        toolName: 'read_file',
+        args: { path: 'a.ts' },
+        nowMs: tAfter + i * 1_000,
+      })
+    }
+    expect(breaker.getState(tAfter + 5_000).status).toBe('warning')
+  })
+
+  it('honors 300s quiet hold on continue, 10min cooldown on ignore, and full reset on user input', () => {
+    const breaker = new LoopCircuitBreaker()
+    const t0 = 1_700_000_000_000
+
+    for (let i = 0; i < 4; i += 1) {
+      breaker.onToolCall({
+        roleSlug: 'lead',
+        toolName: 'bash',
+        args: { c: 1 },
+        nowMs: t0 + i * 100,
+      })
+    }
+    expect(breaker.getState(t0 + 500).status).toBe('warning')
+
+    // Ignore applies 10-minute cooldown.
+    const ignored = breaker.onUserAction('ignore', t0 + 1_000)
+    expect(ignored.state.status).toBe('healthy')
+
+    for (let i = 0; i < 8; i += 1) {
+      const d = breaker.onToolCall({
+        roleSlug: 'lead',
+        toolName: 'bash',
+        args: { c: 1 },
+        nowMs: t0 + 60_000 + i * 100,
+      })
+      expect(d.state.status).toBe('healthy')
+    }
+
+    // New user prompt/steer immediately clears cooldowns & streaks.
+    breaker.onUserPromptOrSteer(t0 + 70_000)
+    for (let i = 0; i < 4; i += 1) {
+      breaker.onToolCall({
+        roleSlug: 'lead',
+        toolName: 'bash',
+        args: { c: 1 },
+        nowMs: t0 + 71_000 + i * 100,
+      })
+    }
+    expect(breaker.getState(t0 + 72_000).status).toBe('warning')
+
+    // Continue applies 300s quiet hold on repeat_tool.
+    breaker.onUserAction('continue', t0 + 73_000)
+    for (let i = 0; i < 6; i += 1) {
+      const d = breaker.onToolCall({
+        roleSlug: 'lead',
+        toolName: 'bash',
+        args: { c: 1 },
+        nowMs: t0 + 200_000 + i * 100,
+      })
+      expect(d.state.status).toBe('healthy')
+    }
+
+    // After 300s quiet hold expires, alerts fire again.
+    const tAfterHold = t0 + 73_000 + DEFAULT_LOOP_CIRCUIT_BREAKER_POLICY.quietHoldMs + 1_000
+    for (let i = 0; i < 4; i += 1) {
+      breaker.onToolCall({
+        roleSlug: 'lead',
+        toolName: 'bash',
+        args: { c: 2 },
+        nowMs: tAfterHold + i * 100,
+      })
+    }
+    expect(breaker.getState(tAfterHold + 500).status).toBe('warning')
+  })
+})

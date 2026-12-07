@@ -59,7 +59,22 @@ import {
   readSideChatReceiptInputSchema,
   listSideChatsInputSchema,
   listSideChatsPageSchema,
+  loopBreakerActionInputSchema,
+  loopBreakerActionResultSchema,
+  projectScriptDeleteInputSchema,
+  projectScriptDeleteResultSchema,
+  projectScriptPackageJsonPreviewInputSchema,
+  projectScriptPackageJsonPreviewResultSchema,
+  projectScriptReorderInputSchema,
+  projectScriptRunInputSchema,
+  projectScriptRunResultSchema,
+  projectScriptSaveInputSchema,
+  projectScriptSchema,
+  projectScriptsListInputSchema,
+  projectScriptsListResultSchema,
   runtimePreparationGetInputSchema,
+  sessionUsageGetInputSchema,
+  sessionUsageSnapshotSchema,
   sideChatSyncMainInputSchema,
   sideChatSyncMainReceiptSchema,
   terminalCloseInputSchema,
@@ -75,6 +90,8 @@ import {
   terminalSnapshotResultSchema,
   terminalStateEventSchema,
   terminalSummarySchema,
+  terminalTailReadInputSchema,
+  terminalTailReadResultSchema,
   terminalWriteInputSchema,
   terminalWriteResultSchema,
   workspaceFileSearchInputSchema,
@@ -687,6 +704,48 @@ const bridge: DesktopBridge = {
   readTerminalSnapshot: async (input) =>
     rpcResultSchema(terminalSnapshotResultSchema).parse(
       await invoke(IPC_CHANNELS.terminalReadSnapshot, terminalSnapshotInputSchema.parse(input)),
+    ),
+  readTerminalTail: async (input) =>
+    rpcResultSchema(terminalTailReadResultSchema).parse(
+      await invoke(IPC_CHANNELS.terminalReadTail, terminalTailReadInputSchema.parse(input)),
+    ),
+  getSessionUsage: async (input) =>
+    rpcResultSchema(sessionUsageSnapshotSchema).parse(
+      await invoke(IPC_CHANNELS.conversationUsageGet, sessionUsageGetInputSchema.parse(input)),
+    ),
+  respondLoopBreaker: async (input) =>
+    rpcResultSchema(loopBreakerActionResultSchema).parse(
+      await invoke(
+        IPC_CHANNELS.conversationBreakerRespond,
+        loopBreakerActionInputSchema.parse(input),
+      ),
+    ),
+  listProjectScripts: async (input) =>
+    rpcResultSchema(projectScriptsListResultSchema).parse(
+      await invoke(IPC_CHANNELS.projectScriptsList, projectScriptsListInputSchema.parse(input)),
+    ),
+  saveProjectScript: async (input) =>
+    rpcResultSchema(projectScriptSchema).parse(
+      await invoke(IPC_CHANNELS.projectScriptSave, projectScriptSaveInputSchema.parse(input)),
+    ),
+  deleteProjectScript: async (input) =>
+    rpcResultSchema(projectScriptDeleteResultSchema).parse(
+      await invoke(IPC_CHANNELS.projectScriptDelete, projectScriptDeleteInputSchema.parse(input)),
+    ),
+  reorderProjectScripts: async (input) =>
+    rpcResultSchema(projectScriptsListResultSchema).parse(
+      await invoke(IPC_CHANNELS.projectScriptReorder, projectScriptReorderInputSchema.parse(input)),
+    ),
+  previewPackageJsonScripts: async (input) =>
+    rpcResultSchema(projectScriptPackageJsonPreviewResultSchema).parse(
+      await invoke(
+        IPC_CHANNELS.projectScriptsPreviewPackageJson,
+        projectScriptPackageJsonPreviewInputSchema.parse(input),
+      ),
+    ),
+  runProjectScript: async (input) =>
+    rpcResultSchema(projectScriptRunResultSchema).parse(
+      await invoke(IPC_CHANNELS.projectScriptRun, projectScriptRunInputSchema.parse(input)),
     ),
   consumeTerminalLastExitNotice: async () =>
     rpcResultSchema(terminalLastExitNoticeResultSchema).parse(

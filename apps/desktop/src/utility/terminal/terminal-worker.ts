@@ -66,6 +66,12 @@ export type TerminalWorkerRequest =
     }
   | {
       id: number
+      type: 'tail'
+      terminalId: string
+      maxBytes: number
+    }
+  | {
+      id: number
       type: 'destroy'
       terminalId: string
     }
@@ -594,6 +600,171 @@ function handleSnapshot(
   return task
 }
 
+const MAX_TAIL_BYTES_HARD_CAP = 8 * 1024
+const MIN_TAIL_BYTES = 256
+
+function stripAnsiAndControl(line: string): string {
+  // Defense-in-depth stripping for any residual escape sequences or C0 controls (preserve \t).
+  let cleaned = ''
+  let i = 0
+  while (i < line.length) {
+    const code = line.charCodeAt(i)
+    if (code === 0x1b) {
+      const next = line.charCodeAt(i + 1)
+      if (next === 0x5b) {
+        // CSI: ESC [ ... [@-~]
+        i += 2
+        while (i < line.length) {
+          const c = line.charCodeAt(i)
+          i += 1
+          if (c >= 0x40 && c <= 0x7e) break
+        }
+        continue
+      }
+      if (next === 0x5d || next === 0x50 || next === 0x5e || next === 0x5f) {
+        // OSC / DCS / PM / APC: terminated by BEL or ST (ESC \)
+        i += 2
+        while (i < line.length) {
+          const c = line.charCodeAt(i)
+          if (c === 0x07) {
+            i += 1
+            break
+          }
+          if (c === 0x1b && line.charCodeAt(i + 1) === 0x5c) {
+            i += 2
+            break
+          }
+          i += 1
+        }
+        continue
+      }
+      i += Math.min(2, line.length - i)
+      continue
+    }
+    if ((code < 0x20 && code !== 0x09) || code === 0x7f) {
+      i += 1
+      continue
+    }
+    cleaned += line[i]
+    i += 1
+  }
+  return cleaned
+}
+
+function sliceTailUtf8(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
+  // Binary search shortest start index whose UTF-8 tail fits within maxBytes.
+  let lo = 0
+  let hi = text.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (Buffer.byteLength(text.slice(mid), 'utf8') <= maxBytes) {
+      hi = mid
+    } else {
+      lo = mid + 1
+    }
+  }
+  let start = lo
+  // Avoid starting on a low surrogate half.
+  if (
+    start > 0 &&
+    start < text.length &&
+    text.charCodeAt(start) >= 0xdc00 &&
+    text.charCodeAt(start) <= 0xdfff
+  ) {
+    start += 1
+  }
+  return text.slice(start)
+}
+
+function handleTail(req: Extract<TerminalWorkerRequest, { type: 'tail' }>): Promise<unknown> {
+  const instance = instances.get(req.terminalId)
+  if (!instance) return Promise.reject(new Error('Terminal instance not found.'))
+  const task = instance.pending.then(() => {
+    const budget = Math.min(
+      MAX_TAIL_BYTES_HARD_CAP,
+      Math.max(MIN_TAIL_BYTES, Math.trunc(req.maxBytes)),
+    )
+    const buffer = instance.terminal.buffer.active
+    let bottom = buffer.length - 1
+    // Skip trailing blank screen rows below the active cursor/prompt.
+    while (bottom >= 0) {
+      const line = buffer.getLine(bottom)
+      const text = line ? stripAnsiAndControl(line.translateToString(true)) : ''
+      if (text.length > 0) break
+      bottom -= 1
+    }
+    if (bottom < 0) {
+      return { text: '', truncated: false }
+    }
+
+    const collected: string[] = []
+    let usedBytes = 0
+    let truncated = false
+    let row = bottom
+    while (row >= 0) {
+      // Reconstruct logical line across xterm soft-wrapped rows so long paths/lines stay intact.
+      let startRow = row
+      while (startRow > 0 && buffer.getLine(startRow)?.isWrapped) {
+        startRow -= 1
+      }
+      let logicalText = ''
+      for (let r = startRow; r <= row; r += 1) {
+        const segmentLine = buffer.getLine(r)
+        if (!segmentLine) continue
+        if (r === row) {
+          logicalText += segmentLine.translateToString(true)
+        } else {
+          // Match xterm's getWrappedLineTrimmedLength: exclude the trailing layout padding cell
+          // left when a double-width (CJK/emoji) character wraps onto the next physical row.
+          let endCol = segmentLine.length
+          const nextLine = buffer.getLine(r + 1)
+          if (endCol > 0 && nextLine?.getCell(0)?.getWidth() === 2) {
+            const lastCell = segmentLine.getCell(endCol - 1)
+            if (lastCell && lastCell.getWidth() === 1 && lastCell.getChars() === '') {
+              endCol -= 1
+            }
+          }
+          logicalText += segmentLine.translateToString(false, 0, endCol)
+        }
+      }
+      const text = stripAnsiAndControl(logicalText)
+      const lineBytes = Buffer.byteLength(text, 'utf8')
+      const separatorBytes = collected.length > 0 ? 1 : 0
+      if (usedBytes + separatorBytes + lineBytes > budget) {
+        const remainingBudget = budget - usedBytes - separatorBytes
+        if (collected.length === 0) {
+          collected.push(sliceTailUtf8(text, budget))
+        } else if (remainingBudget >= 64) {
+          collected.push(sliceTailUtf8(text, remainingBudget))
+        }
+        truncated = true
+        row = startRow - 1
+        break
+      }
+      collected.push(text)
+      usedBytes += separatorBytes + lineBytes
+      row = startRow - 1
+    }
+    if (!truncated && row >= 0) {
+      for (let check = row; check >= 0; check -= 1) {
+        const line = buffer.getLine(check)
+        if (line && stripAnsiAndControl(line.translateToString(true)).length > 0) {
+          truncated = true
+          break
+        }
+      }
+    }
+    collected.reverse()
+    return { text: collected.join('\n'), truncated }
+  })
+  instance.pending = task.then(
+    () => undefined,
+    () => undefined,
+  )
+  return task
+}
+
 function handleDestroy(req: Extract<TerminalWorkerRequest, { type: 'destroy' }>): unknown {
   const instance = instances.get(req.terminalId)
   if (instance) {
@@ -625,6 +796,9 @@ parentPort?.on('message', (message: TerminalWorkerRequest) => {
           break
         case 'snapshot':
           value = await handleSnapshot(message)
+          break
+        case 'tail':
+          value = await handleTail(message)
           break
         case 'destroy':
           value = handleDestroy(message)

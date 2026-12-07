@@ -35,6 +35,7 @@ import {
   type PreferredEditorRepository,
 } from './preferred-editor-repository.js'
 import { ProjectCatalogRepository } from './project-catalog-repository.js'
+import { ProjectScriptsRepository } from './project-scripts-repository.js'
 import {
   DrizzleRuntimePreparationRepository,
   type RuntimePreparationRepository,
@@ -151,6 +152,7 @@ export class PactDatabase {
   readonly conversationRepository: ConversationRepository
   readonly defaultSessionSettingsRepository: DefaultSessionSettingsRepository
   readonly projectCatalogRepository: ProjectCatalogRepository
+  readonly projectScriptsRepository: ProjectScriptsRepository
   readonly searchRepository: SearchRepository
   readonly sessionRepository: SessionRepository
   readonly sessionWorktreeRepository: SessionWorktreeRepository
@@ -175,6 +177,7 @@ export class PactDatabase {
     this.conversationRepository.recoverAbandonedBodyInputs()
     this.defaultSessionSettingsRepository = new DefaultSessionSettingsRepository(drizzle)
     this.projectCatalogRepository = new ProjectCatalogRepository(drizzle)
+    this.projectScriptsRepository = new ProjectScriptsRepository(drizzle)
     this.searchRepository = new SearchRepository(drizzle)
     this.sessionRepository = new SessionRepository(drizzle)
     this.sessionWorktreeRepository = new SessionWorktreeRepository(drizzle)

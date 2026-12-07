@@ -691,7 +691,9 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           ...(legacyPendingOrigRun
             ? {
                 permissionMode:
-                  runRoleCapability === 'read_only' ? 'ask' : legacyPendingOrigRun.permissionMode,
+                  runRoleCapability === 'read_only' || runTurnWriteAccess === 'read_only'
+                    ? 'ask'
+                    : legacyPendingOrigRun.permissionMode,
                 speed: legacyPendingOrigRun.speed ?? 'native',
               }
             : (() => {
@@ -703,7 +705,9 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
                 )
                 return {
                   permissionMode:
-                    runRoleCapability === 'read_only' ? 'ask' : resolved.permissionMode,
+                    runRoleCapability === 'read_only' || runTurnWriteAccess === 'read_only'
+                      ? 'ask'
+                      : resolved.permissionMode,
                   speed: resolved.speed,
                 }
               })()),
@@ -1058,7 +1062,9 @@ export function beginRoutedContinuation(
         attemptCount: 1,
         settingsRevision: input.settingsRevision,
         permissionMode:
-          continuationCapability === 'read_only' ? 'ask' : continuationSettings.permissionMode,
+          continuationCapability === 'read_only' || continuationWriteAccess === 'read_only'
+            ? 'ask'
+            : continuationSettings.permissionMode,
         speed: continuationSettings.speed,
         model: input.model,
         effort: input.effort,

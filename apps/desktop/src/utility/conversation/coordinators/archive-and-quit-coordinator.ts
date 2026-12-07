@@ -888,6 +888,16 @@ export class ArchiveAndQuitCoordinator {
       if (scope.kind === 'session') {
         archivedSessionIds.add(scope.sessionId)
       }
+      for (const archivedId of archivedSessionIds) {
+        this.core.clearSessionBreaker(archivedId)
+      }
+      if (scope.kind === 'project') {
+        for (const candidateSessionId of this.core.loopBreakers.keys()) {
+          if (this.core.sessions.find(candidateSessionId)?.projectId === scope.projectId) {
+            this.core.clearSessionBreaker(candidateSessionId)
+          }
+        }
+      }
       const retireTasks: Promise<unknown>[] = [...archivedSessionIds].map((archivedId) =>
         this.core.reconcileSessionSettingsChanged(archivedId),
       )
@@ -1383,6 +1393,11 @@ export class ArchiveAndQuitCoordinator {
     this.core.nativeForks.clear()
     this.core.forkPreparations.clear()
     this.core.listeners.clear()
+    this.core.loopBreakers.clear()
+    this.core.recentCompactions.clear()
+    this.core.settledDelegationBreakerIds.clear()
+    this.core.seenBreakerToolStarts.clear()
+    this.core.seenBreakerToolEnds.clear()
     this.core.notificationProjector.dispose()
     this.core.notificationListeners.clear()
     await this.core.images?.dispose()

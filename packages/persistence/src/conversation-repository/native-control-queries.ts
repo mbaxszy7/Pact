@@ -344,17 +344,6 @@ export function runSettingsAt(
   permissionMode: SessionPermissionMode
   speed: AgentSpeed
 } {
-  if (roleId && roleId !== LEAD_ROLE_ID) {
-    const role = repo.database
-      .select({ speed: sessionRoles.speed })
-      .from(sessionRoles)
-      .where(and(eq(sessionRoles.sessionId, sessionId), eq(sessionRoles.id, roleId)))
-      .get()
-    return {
-      permissionMode: 'ask',
-      speed: role?.speed ?? 'native',
-    }
-  }
   const settings = repo.database
     .select({
       leadAgentId: sessionSettingsRevisions.leadAgentId,
@@ -372,6 +361,17 @@ export function runSettingsAt(
     .get()
   if (!settings)
     throw new RunOperationConflictError('The task permission settings are unavailable.')
+  if (roleId && roleId !== LEAD_ROLE_ID) {
+    const role = repo.database
+      .select({ capability: sessionRoles.capability, speed: sessionRoles.speed })
+      .from(sessionRoles)
+      .where(and(eq(sessionRoles.sessionId, sessionId), eq(sessionRoles.id, roleId)))
+      .get()
+    return {
+      permissionMode: role?.capability === 'write' ? settings.leadPermissionMode : 'ask',
+      speed: role?.speed ?? 'native',
+    }
+  }
   if (settings.leadAgentId !== _agentId)
     throw new RunOperationConflictError(
       'The Lead role does not match the target Agent in this settings revision.',

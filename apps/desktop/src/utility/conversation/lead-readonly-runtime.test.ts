@@ -324,6 +324,10 @@ async function createFixture(
       },
       roles: [defaultBuiltInAdvisorRole(advisorAgent), ...(options.extraRoles ?? [])],
     },
+    null,
+    undefined,
+    undefined,
+    options.leadPermissionMode === 'full' ? { confirmedFullAccess: true } : undefined,
   )
 
   const preparation = new RuntimePreparation(db.runtimePreparationRepository)

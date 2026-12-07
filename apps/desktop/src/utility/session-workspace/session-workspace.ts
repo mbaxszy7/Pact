@@ -42,6 +42,7 @@ import {
 import {
   OversizedCatalogSessionError,
   ProjectCatalogRepository,
+  SessionPermissionConfirmationError,
   SessionRepository,
   SessionSettingsConflictError,
   SessionWorktreeConflictError,
@@ -315,6 +316,16 @@ export class SessionWorkspace {
           },
         }
       }
+      if (
+        input.settings.permissionMode === 'full' &&
+        input.confirmedFullAccess !== true &&
+        this.defaultSettings.currentDefaultPermissionMode() !== 'full'
+      ) {
+        return {
+          ok: false,
+          error: { code: 'VALIDATION', message: 'Full access requires explicit confirmation.' },
+        }
+      }
       const validation = await this.defaultSettings.validateSettings(
         input.settings,
         project.directoryPath,
@@ -351,6 +362,7 @@ export class SessionWorkspace {
               input.groupId ?? null,
               input.expectedGroupRevision,
               { mode: 'reuse', worktreeId: worktreeRequest.worktreeId },
+              { confirmedFullAccess: input.confirmedFullAccess },
             ),
           }
         }
@@ -377,6 +389,7 @@ export class SessionWorkspace {
               branchName: prepared.branchName,
               baseCommitOid: prepared.baseCommitOid,
             },
+            { confirmedFullAccess: input.confirmedFullAccess },
           )
           return {
             ok: true,
@@ -408,6 +421,8 @@ export class SessionWorkspace {
           input.settings,
           input.groupId ?? null,
           input.expectedGroupRevision,
+          undefined,
+          { confirmedFullAccess: input.confirmedFullAccess },
         ),
       }
     } catch (error) {
@@ -696,6 +711,9 @@ export class SessionWorkspace {
   private static catalogMutationFailure(error: unknown, fallback: string): RpcResult<never> {
     if (error instanceof SessionWorktreeError) {
       return { ok: false, error: { code: error.code, message: error.message } }
+    }
+    if (error instanceof SessionPermissionConfirmationError) {
+      return { ok: false, error: { code: 'VALIDATION', message: error.message } }
     }
     if (
       error instanceof SessionSettingsConflictError ||

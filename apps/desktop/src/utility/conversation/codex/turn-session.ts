@@ -1,6 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
 
-import type { AgentRunInput } from '@pact/agent-runtime'
 import type {
   CollaborationInputObservation,
   CollaborationRetainedPlan,
@@ -8,6 +7,7 @@ import type {
   NormalizedAgentEvent,
 } from '@pact/contracts'
 
+import { canonicalToolKey, type AgentRunInput } from '@pact/agent-runtime'
 import {
   awaitWithinStopBudget,
   readRunStopAbortReason,
@@ -38,6 +38,39 @@ import {
   NativeInputWithheldError,
 } from '../agent-execution-error'
 import { mergeWorkflowInput, mergeWorkflowReview } from '../collaboration-answer'
+
+function extractCodexToolInvocationArgs(item: object): unknown {
+  const type = Reflect.get(item, 'type')
+  switch (type) {
+    case 'commandExecution': {
+      const command = Reflect.get(item, 'command')
+      if (typeof command !== 'string' || !command) return undefined
+      const cwd = Reflect.get(item, 'cwd')
+      return typeof cwd === 'string' && cwd ? { command, cwd } : { command }
+    }
+    case 'fileChange': {
+      const changes = Reflect.get(item, 'changes')
+      return Array.isArray(changes) && changes.length > 0 ? { changes } : undefined
+    }
+    case 'mcpToolCall':
+    case 'dynamicToolCall': {
+      const args = Reflect.get(item, 'arguments') ?? Reflect.get(item, 'input')
+      if (args === undefined) return undefined
+      const server = Reflect.get(item, 'server')
+      return typeof server === 'string' && server ? { server, args } : { args }
+    }
+    case 'webSearch': {
+      const query = Reflect.get(item, 'query')
+      return typeof query === 'string' && query ? { query } : undefined
+    }
+    case 'imageView': {
+      const path = Reflect.get(item, 'path')
+      return typeof path === 'string' && path ? { path } : undefined
+    }
+    default:
+      return undefined
+  }
+}
 import {
   collaborationInputResultAllowed,
   collaborationPlanMode,
@@ -46,6 +79,7 @@ import {
 } from '../collaboration-prompt'
 import { NativeWorkingMemory } from '../native-working-memory'
 import { TurnResourceScope } from '../turn-resource-scope'
+import { extractCodexTokenUsage } from '../usage-metrics-normalizer'
 import { CodexTurnNativeObserver } from './native-event-observer'
 import {
   CODEX_THREAD_RPC_TIMEOUT_MS,
@@ -1232,6 +1266,18 @@ export class CodexTurnSession {
             lastSuggestedTitle = title
             yield { agentId: 'codex', type: 'session.title.updated', title }
           }
+        } else if (method === 'thread/tokenUsage/updated') {
+          if (notificationThreadId === threadId && turnId) {
+            const usage = extractCodexTokenUsage(params)
+            if (usage) {
+              yield {
+                agentId: 'codex',
+                type: 'run.usage.updated',
+                turnId,
+                usage,
+              }
+            }
+          }
         } else if (method === 'model/rerouted') {
           const eventThreadId = Reflect.get(params, 'threadId')
           const eventTurnId = Reflect.get(params, 'turnId')
@@ -1257,6 +1303,10 @@ export class CodexTurnSession {
           if (!turnId || !item || typeof item !== 'object') continue
           const itemId = Reflect.get(item, 'id')
           observer.cacheApprovalItem(item, threadId, turnId)
+          if (Reflect.get(item, 'type') === 'contextCompaction') {
+            yield { agentId: 'codex', type: 'run.compaction', turnId, phase: 'started' }
+            continue
+          }
           if (Reflect.get(item, 'type') === 'reasoning' && typeof itemId === 'string') continue
           if (
             Reflect.get(item, 'type') === 'mcpToolCall' &&
@@ -1273,6 +1323,7 @@ export class CodexTurnSession {
             continue
           const activity = describeTool(item, input.cwd, false)
           if (activity) {
+            const rawToolArgs = extractCodexToolInvocationArgs(item)
             yield {
               agentId: 'codex',
               type: 'tool.started',
@@ -1281,6 +1332,9 @@ export class CodexTurnSession {
               toolName: activity.toolName,
               title: activity.title,
               ...(activity.detail ? { detail: activity.detail } : {}),
+              ...(rawToolArgs !== undefined
+                ? { argSignature: canonicalToolKey(activity.toolName, rawToolArgs) }
+                : {}),
             }
           }
         } else if (method === 'item/reasoning/summaryTextDelta') {
@@ -1318,7 +1372,9 @@ export class CodexTurnSession {
         } else if (method === 'item/completed') {
           const item = Reflect.get(params, 'item')
           if (!item || typeof item !== 'object' || !turnId) continue
-          if (Reflect.get(item, 'type') === 'agentMessage') {
+          if (Reflect.get(item, 'type') === 'contextCompaction') {
+            yield { agentId: 'codex', type: 'run.compaction', turnId, phase: 'completed' }
+          } else if (Reflect.get(item, 'type') === 'agentMessage') {
             const text = Reflect.get(item, 'text')
             const itemId = Reflect.get(item, 'id')
             if (typeof text === 'string' && typeof itemId === 'string') {

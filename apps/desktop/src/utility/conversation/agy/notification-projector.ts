@@ -1,7 +1,6 @@
 import { lstatSync } from 'node:fs'
 import { resolve as resolvePath } from 'node:path'
 
-import type { AgentRunInput } from '@pact/agent-runtime'
 import type {
   CollaborationInputObservation,
   CollaborationReviewObservation,
@@ -11,6 +10,7 @@ import type {
   SessionPermissionMode,
 } from '@pact/contracts'
 
+import { canonicalToolKey, type AgentRunInput } from '@pact/agent-runtime'
 import {
   COLLABORATION_PUBLISHED_PLAN_MAX_BYTES,
   LEAD_ROLE_ID,
@@ -33,6 +33,7 @@ import { AGY_PROMPT_ACCEPT_TIMEOUT_MS } from '../agy-acp-connection'
 import { collectAgyTargetPaths } from '../native-file-changes'
 import { NativeFrameWriteError } from '../native-frame-writer'
 import { NativePermissionWait } from '../native-permission-wait'
+import { extractAgyUsageUpdate } from '../usage-metrics-normalizer'
 import {
   hasValidArtifactMetadata,
   isMarkdownBrainPlanArtifact,
@@ -876,7 +877,19 @@ export class AgyNotificationProjector {
         return
       }
 
-      if (sessionUpdate === 'usage_update' || sessionUpdate === 'config_option_update') {
+      if (sessionUpdate === 'config_option_update') {
+        return
+      }
+      if (sessionUpdate === 'usage_update') {
+        const usage = extractAgyUsageUpdate(update)
+        if (usage) {
+          emitted.push({
+            agentId: 'agy',
+            type: 'run.usage.updated',
+            turnId: input.runId,
+            usage,
+          })
+        }
         return
       }
 
@@ -1394,6 +1407,12 @@ export class AgyNotificationProjector {
 
         if (!state.startedEmitted) {
           state.startedEmitted = true
+          const invocationArgs = state.mergedArgs ?? state.rawInput ?? frameRawInput
+          const canSignInvocation =
+            !state.argsConflicted &&
+            typeof state.explicitToolName === 'string' &&
+            state.explicitToolName.length > 0 &&
+            invocationArgs !== undefined
           emitted.push({
             agentId: 'agy',
             type: 'tool.started',
@@ -1402,6 +1421,9 @@ export class AgyNotificationProjector {
             toolName: state.name,
             title: state.title,
             ...(state.detail ? { detail: state.detail } : {}),
+            ...(canSignInvocation
+              ? { argSignature: canonicalToolKey(state.explicitToolName!, invocationArgs) }
+              : {}),
           })
         }
 

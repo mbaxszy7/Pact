@@ -68,16 +68,26 @@ export class DefaultSessionSettingsRepository {
     return DefaultSessionSettingsRepository.toState(row, roles)
   }
 
-  save(rawSettings: DefaultSessionSettings): DefaultSessionSettingsState {
+  save(
+    rawSettings: DefaultSessionSettings,
+    options?: { readonly confirmedFullAccess?: boolean | undefined },
+  ): DefaultSessionSettingsState {
     const settings = defaultSessionSettingsSchema.parse(rawSettings)
+    if (settings.permissionMode === 'full' && options?.confirmedFullAccess !== true) {
+      throw new Error('Full access requires explicit confirmation.')
+    }
     return this.database.transaction((transaction) => {
       const updatedAt = new Date().toISOString()
       const existing = transaction
-        .select({ leadCapability: defaultSessionSettings.leadCapability })
+        .select({
+          leadCapability: defaultSessionSettings.leadCapability,
+          permissionMode: defaultSessionSettings.permissionMode,
+        })
         .from(defaultSessionSettings)
         .where(eq(defaultSessionSettings.id, DEFAULT_SESSION_SETTINGS_ID))
         .get()
       const leadCapability = settings.lead.capability ?? existing?.leadCapability ?? 'write'
+      const permissionMode = settings.permissionMode ?? existing?.permissionMode ?? null
       const values: DefaultSessionSettingsValues = {
         id: DEFAULT_SESSION_SETTINGS_ID,
         leadAgentId: settings.lead.agentId,
@@ -85,6 +95,7 @@ export class DefaultSessionSettingsRepository {
         leadEffort: settings.lead.effort,
         leadSpeed: settings.lead.speed ?? 'native',
         leadCapability,
+        permissionMode,
         runningMessagePolicy: 'next_round',
         updatedAt,
       }
@@ -100,6 +111,7 @@ export class DefaultSessionSettingsRepository {
             leadEffort: values.leadEffort,
             leadSpeed: values.leadSpeed,
             leadCapability: values.leadCapability,
+            permissionMode: values.permissionMode,
             runningMessagePolicy: values.runningMessagePolicy,
             updatedAt: values.updatedAt,
           },
@@ -202,6 +214,7 @@ export class DefaultSessionSettingsRepository {
           capability: row.leadCapability,
         },
         roles,
+        ...(row.permissionMode ? { permissionMode: row.permissionMode } : {}),
       },
       updatedAt: row.updatedAt,
     }

@@ -706,6 +706,7 @@ export class SendAndSteerCoordinator {
         const accepted = (): void => {
           if (current()) this.core.executor.flushRunOutput(run)
           markSteerCutoffs()
+          this.core.resetBreakerOnUserInput(sessionId)
           this.core.publish(
             this.core.conversations.markQueuedSteerAccepted(input.operationId, invocation),
           )
@@ -1750,6 +1751,9 @@ export class SendAndSteerCoordinator {
           this.core.conversations.collaboration(input.sessionId, started.run.id, false)!,
         )
         prompt.requiredInputScopeRef = prompt.collaborationAuthorization?.sourceManifestRef
+      }
+      if (started.created) {
+        this.core.resetBreakerOnUserInput(input.sessionId)
       }
       this.core.publish(started.patch)
       if (started.created) {

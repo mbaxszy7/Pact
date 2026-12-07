@@ -47,6 +47,8 @@ import {
   type ImageWriteState,
   type ListSideChatsInput,
   type ListSideChatsPage,
+  type LoopBreakerActionInput,
+  type LoopBreakerActionResult,
   type LocatedSessionNavigation,
   type LocateSessionNavigationInput,
   type MoveSessionGroupInput,
@@ -76,6 +78,17 @@ import {
   type ProjectFile,
   type ProjectFileReadInput,
   type ProjectNameChange,
+  type ProjectScript,
+  type ProjectScriptDeleteInput,
+  type ProjectScriptDeleteResult,
+  type ProjectScriptPackageJsonPreviewInput,
+  type ProjectScriptPackageJsonPreviewResult,
+  type ProjectScriptReorderInput,
+  type ProjectScriptRunInput,
+  type ProjectScriptRunResult,
+  type ProjectScriptSaveInput,
+  type ProjectScriptsListInput,
+  type ProjectScriptsListResult,
   type ProjectWorktreeListInput,
   type ProjectWorktreeOverview,
   type ProviderUsageCancelResult,
@@ -119,6 +132,8 @@ import {
   type SessionMembership,
   type SessionMembershipInput,
   type SessionNotificationEvent,
+  type SessionUsageGetInput,
+  type SessionUsageSnapshot,
   type SessionPage,
   type SessionPageInput,
   type SessionPermissionSaveInput,
@@ -152,6 +167,8 @@ import {
   type TerminalSnapshotResult,
   type TerminalStateEvent,
   type TerminalSummary,
+  type TerminalTailReadInput,
+  type TerminalTailReadResult,
   type TerminalVisibilityInput,
   type TerminalVisibilityResult,
   type TerminalWriteInput,
@@ -384,6 +401,8 @@ export interface UtilityProcessClient {
   respondRoleDelegation(input: RoleDelegationRespondInput): Promise<RpcResult<ConversationPatch>>
   revokeDelegationPolicy(input: RevokeDelegationPolicyInput): Promise<RpcResult<ConversationPatch>>
   getConversation(input: ConversationGetInput): Promise<RpcResult<ConversationPage>>
+  getSessionUsage?(input: SessionUsageGetInput): Promise<RpcResult<SessionUsageSnapshot>>
+  respondLoopBreaker?(input: LoopBreakerActionInput): Promise<RpcResult<LoopBreakerActionResult>>
   writeConversationImage(
     input: ImageWriteInput,
     ownerKey: string,
@@ -459,6 +478,19 @@ export interface UtilityProcessClient {
   resizeTerminal(input: TerminalResizeInput): Promise<RpcResult<TerminalResizeResult>>
   closeTerminal(input: TerminalCloseInput): Promise<RpcResult<TerminalCloseResult>>
   readTerminalSnapshot(input: TerminalSnapshotInput): Promise<RpcResult<TerminalSnapshotResult>>
+  readTerminalTail?(input: TerminalTailReadInput): Promise<RpcResult<TerminalTailReadResult>>
+  listProjectScripts?(input: ProjectScriptsListInput): Promise<RpcResult<ProjectScriptsListResult>>
+  saveProjectScript?(input: ProjectScriptSaveInput): Promise<RpcResult<ProjectScript>>
+  deleteProjectScript?(
+    input: ProjectScriptDeleteInput,
+  ): Promise<RpcResult<ProjectScriptDeleteResult>>
+  reorderProjectScripts?(
+    input: ProjectScriptReorderInput,
+  ): Promise<RpcResult<ProjectScriptsListResult>>
+  previewPackageJsonScripts?(
+    input: ProjectScriptPackageJsonPreviewInput,
+  ): Promise<RpcResult<ProjectScriptPackageJsonPreviewResult>>
+  runProjectScript?(input: ProjectScriptRunInput): Promise<RpcResult<ProjectScriptRunResult>>
   subscribeTerminalOutput(listener: (event: TerminalOutputEvent) => void): () => void
   subscribeTerminalState(listener: (event: TerminalStateEvent) => void): () => void
   subscribeTerminalPortRevoked?(listener: (event: TerminalPortRevokedEvent) => void): () => void
@@ -1261,6 +1293,22 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
       CONVERSATION_PREPARATION_IPC_TIMEOUT_MS,
     )
   }
+  getSessionUsage(input: SessionUsageGetInput): Promise<RpcResult<SessionUsageSnapshot>> {
+    return this.transport.callResult(
+      { type: 'conversation.usage.get.request', input },
+      'conversation.usage.get.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected session usage response.',
+    )
+  }
+  respondLoopBreaker(input: LoopBreakerActionInput): Promise<RpcResult<LoopBreakerActionResult>> {
+    return this.transport.callResult(
+      { type: 'conversation.breaker.respond.request', input },
+      'conversation.breaker.respond.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected loop breaker response.',
+    )
+  }
   saveCommentDraft(input: CommentDraftSaveInput): Promise<RpcResult<ConversationPatch>> {
     return this.transport.callPatch(
       { type: 'comment-draft.save.request', input },
@@ -1628,6 +1676,68 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
       'terminal.snapshot.response',
       15_000,
       'Unexpected terminal snapshot response.',
+    )
+  }
+  readTerminalTail(input: TerminalTailReadInput): Promise<RpcResult<TerminalTailReadResult>> {
+    return this.transport.callResult(
+      { type: 'terminal.tail.request', input },
+      'terminal.tail.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected terminal tail response.',
+    )
+  }
+  listProjectScripts(input: ProjectScriptsListInput): Promise<RpcResult<ProjectScriptsListResult>> {
+    return this.transport.callResult(
+      { type: 'project-scripts.list.request', input },
+      'project-scripts.list.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected project scripts response.',
+    )
+  }
+  saveProjectScript(input: ProjectScriptSaveInput): Promise<RpcResult<ProjectScript>> {
+    return this.transport.callResult(
+      { type: 'project-scripts.save.request', input },
+      'project-scripts.save.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected save project script response.',
+    )
+  }
+  deleteProjectScript(
+    input: ProjectScriptDeleteInput,
+  ): Promise<RpcResult<ProjectScriptDeleteResult>> {
+    return this.transport.callResult(
+      { type: 'project-scripts.delete.request', input },
+      'project-scripts.delete.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected delete project script response.',
+    )
+  }
+  reorderProjectScripts(
+    input: ProjectScriptReorderInput,
+  ): Promise<RpcResult<ProjectScriptsListResult>> {
+    return this.transport.callResult(
+      { type: 'project-scripts.reorder.request', input },
+      'project-scripts.reorder.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected reorder project scripts response.',
+    )
+  }
+  previewPackageJsonScripts(
+    input: ProjectScriptPackageJsonPreviewInput,
+  ): Promise<RpcResult<ProjectScriptPackageJsonPreviewResult>> {
+    return this.transport.callResult(
+      { type: 'project-scripts.preview-package-json.request', input },
+      'project-scripts.preview-package-json.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected package.json preview response.',
+    )
+  }
+  runProjectScript(input: ProjectScriptRunInput): Promise<RpcResult<ProjectScriptRunResult>> {
+    return this.transport.callResult(
+      { type: 'project-scripts.run.request', input },
+      'project-scripts.run.response',
+      10_000,
+      'Unexpected run project script response.',
     )
   }
   getTrackedTerminal(terminalId: string): TerminalSummary | undefined {

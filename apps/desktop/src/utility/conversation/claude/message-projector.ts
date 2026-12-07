@@ -1,8 +1,8 @@
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk'
 
-import type { AgentRunInput } from '@pact/agent-runtime'
 import type { NormalizedAgentEvent } from '@pact/contracts'
 
+import { canonicalToolKey, type AgentRunInput } from '@pact/agent-runtime'
 import {
   collaborationInputResultSchema,
   collaborationPlanRetentionInputSchema,
@@ -23,6 +23,7 @@ import { AgentExecutionError, classifyAgentError } from '../agent-execution-erro
 import { mergeWorkflowInput, readWorkflowReview } from '../collaboration-answer'
 import { nativeEffectsUncertain } from '../native-file-changes'
 import { freezeNativeJsonFrame } from '../native-json-encoder'
+import { extractClaudeAssistantUsage, extractClaudeResultUsage } from '../usage-metrics-normalizer'
 import {
   completedText,
   describeTool,
@@ -100,6 +101,8 @@ export class ClaudeMessageProjector {
   private nativeResultNumber = 0
   private resolvedModel: string | null
   private lastSpeedState: string | undefined
+  private lastAssistantContextUsed: number | undefined
+  private knownContextWindow: number | undefined
 
   private observedReportableTask = false
   private foreignBackgroundInput = false
@@ -320,6 +323,28 @@ export class ClaudeMessageProjector {
       this.host.onSkillCatalogChanged()
     }
     if (
+      message.type === 'system' &&
+      !this.host.isTerminalKnown() &&
+      this.host.isCurrentRequestMatched()
+    ) {
+      const subtype = Reflect.get(message, 'subtype')
+      if (subtype === 'status' && Reflect.get(message, 'status') === 'compacting') {
+        yield {
+          agentId: 'claude',
+          type: 'run.compaction',
+          turnId: this.host.input.runId,
+          phase: 'started',
+        }
+      } else if (subtype === 'compact_boundary') {
+        yield {
+          agentId: 'claude',
+          type: 'run.compaction',
+          turnId: this.host.input.runId,
+          phase: 'completed',
+        }
+      }
+    }
+    if (
       this.host.isTerminalKnown() &&
       ['assistant', 'stream_event', 'result'].includes(message.type)
     )
@@ -433,6 +458,21 @@ export class ClaudeMessageProjector {
           if (model && model !== this.resolvedModel) {
             this.resolvedModel = model
             yield { agentId: 'claude', type: 'run.model.resolved', model }
+          }
+          const assistantUsage = extractClaudeAssistantUsage(
+            message.message.usage,
+            this.knownContextWindow,
+          )
+          if (assistantUsage) {
+            if (assistantUsage.contextUsedTokens !== undefined) {
+              this.lastAssistantContextUsed = assistantUsage.contextUsedTokens
+            }
+            yield {
+              agentId: 'claude',
+              type: 'run.usage.updated',
+              turnId: this.host.input.runId,
+              usage: assistantUsage,
+            }
           }
         }
 
@@ -810,6 +850,9 @@ export class ClaudeMessageProjector {
         toolName: block.name,
         title: activity.title,
         ...(activity.detail ? { detail: activity.detail } : {}),
+        ...(block.input !== undefined
+          ? { argSignature: canonicalToolKey(block.name, block.input) }
+          : {}),
       }
     }
   }
@@ -1044,6 +1087,22 @@ export class ClaudeMessageProjector {
       if (!this.host.isForegroundReleased())
         throw terminalProjectionFailure ? terminalProjectionFailure.error : projectionFailure
       return
+    }
+    const resultUsage = extractClaudeResultUsage(
+      message,
+      this.resolvedModel,
+      this.lastAssistantContextUsed,
+    )
+    if (resultUsage) {
+      if (resultUsage.contextWindowTokens !== undefined) {
+        this.knownContextWindow = resultUsage.contextWindowTokens
+      }
+      yield {
+        agentId: 'claude',
+        type: 'run.usage.updated',
+        turnId: this.host.input.runId,
+        usage: resultUsage,
+      }
     }
     if (message.subtype !== 'success' || message.is_error) {
       this.host.runtime.recordEvidence(this.host.input, this.host.resolvedSessionId, {

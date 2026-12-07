@@ -2429,6 +2429,27 @@ export function toRun(
     ...(row.workspaceChangesJson
       ? { workspaceChanges: workspaceChangeSetSchema.parse(JSON.parse(row.workspaceChangesJson)) }
       : {}),
+    ...(row.inputTokens !== null ||
+    row.outputTokens !== null ||
+    row.cacheReadTokens !== null ||
+    row.cacheWriteTokens !== null ||
+    row.contextUsedTokens !== null ||
+    row.contextWindowTokens !== null ||
+    row.durationMs !== null
+      ? {
+          usage: {
+            ...(row.inputTokens !== null ? { inputTokens: row.inputTokens } : {}),
+            ...(row.outputTokens !== null ? { outputTokens: row.outputTokens } : {}),
+            ...(row.cacheReadTokens !== null ? { cacheReadTokens: row.cacheReadTokens } : {}),
+            ...(row.cacheWriteTokens !== null ? { cacheWriteTokens: row.cacheWriteTokens } : {}),
+            ...(row.contextUsedTokens !== null ? { contextUsedTokens: row.contextUsedTokens } : {}),
+            ...(row.contextWindowTokens !== null && row.contextWindowTokens > 0
+              ? { contextWindowTokens: row.contextWindowTokens }
+              : {}),
+            ...(row.durationMs !== null ? { durationMs: row.durationMs } : {}),
+          },
+        }
+      : {}),
   }
 }
 

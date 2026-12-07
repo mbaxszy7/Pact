@@ -39,6 +39,7 @@ import {
   titlePlaceholderKindSchema,
 } from './locale.js'
 import { nativePermissionRequestSchema, NATIVE_PERMISSION_REQUESTS } from './native-permissions.js'
+import { loopBreakerStateSchema, runUsageMetricsSchema } from './observability.js'
 import { userInformationDeclarationSchema } from './prepared-input.js'
 import {
   MAX_DELEGATION_PATCH_ITEMS,
@@ -154,6 +155,7 @@ export const sessionCreateInputSchema = z
     groupId: z.string().uuid().optional(),
     expectedGroupRevision: z.number().int().nonnegative().optional(),
     settings: defaultSessionSettingsSchema,
+    confirmedFullAccess: z.boolean().optional(),
     worktree: sessionCreateWorktreeInputSchema.optional(),
   })
   .refine(
@@ -703,6 +705,7 @@ export const agentRunSchema = z.strictObject({
   handoffMessageCount: z.number().int().positive().optional(),
   handoffSourceAgents: z.array(runtimeAgentIdSchema).min(1).max(3).optional(),
   workspaceChanges: workspaceChangeSetSchema.optional(),
+  usage: runUsageMetricsSchema.optional(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
 })
@@ -939,6 +942,7 @@ export const conversationSnapshotSchema = z.strictObject({
     .array(pendingNativeInteractionSchema)
     .max(NATIVE_PERMISSION_REQUESTS)
     .optional(),
+  loopBreaker: loopBreakerStateSchema.optional(),
 })
 export type ConversationSnapshot = z.infer<typeof conversationSnapshotSchema>
 
@@ -1195,6 +1199,7 @@ const conversationPageHeaderSchema = z.strictObject({
     .array(pendingNativeInteractionSchema)
     .max(NATIVE_PERMISSION_REQUESTS)
     .optional(),
+  loopBreaker: loopBreakerStateSchema.optional(),
 })
 
 export const conversationPageSchema = z
@@ -1530,6 +1535,7 @@ export const conversationPatchSchema = z
       .max(NATIVE_PERMISSION_REQUESTS)
       .optional(),
     pendingRoutedContinuation: z.boolean().optional(),
+    loopBreaker: loopBreakerStateSchema.optional(),
     comments: z
       .strictObject({
         revision: z.number().int().nonnegative(),
