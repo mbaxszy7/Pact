@@ -181,11 +181,11 @@ The palette uses porcelain and obsidian as environmental canvases, inset work sh
 
 ## Typography
 
-- **Display Font:** Inter Variable with platform sans fallbacks
-- **Body Font:** Inter Variable with platform sans fallbacks
+- **Display Font:** Inter Variable with CJK (`PingFang SC`, `Hiragino Sans GB`, `Microsoft YaHei UI`, `Microsoft YaHei`, `Noto Sans CJK SC`) and platform sans fallbacks
+- **Body Font:** Inter Variable with CJK and platform sans fallbacks
 - **Label/Mono Font:** JetBrains Mono Variable for code, paths, hashes, commands, and measurement only
 
-**Character:** Geometric and conversational. Weight 500 provides compact confidence; size, alignment, and spacing do most hierarchy work.
+**Character:** Geometric and conversational. Weight 500 provides compact confidence; size, alignment, and spacing do most hierarchy work. Under `zh-Hans`, `<html lang="zh-Hans">` drives native CJK glyph selection and tabular numerals keep numbers aligned across both locales.
 
 ### Hierarchy
 
@@ -344,7 +344,7 @@ Image preview is a native modal with previous/next, directional keys, bounded fi
 
 ### Role Delegation and Plan Review
 
-Settings navigation contains three clean entries (**Default session**, **Appearance**, **About & updates**). When Lead requests a specialist role via `delegate_role`, Pact uses one unified compact 1-line Proposal Bar above the Composer across all approval and limit states (read-only 4–10 ask, Git write ask, non-Git allow-once without Undo, 6-edit limit, and 10-consultation limit). Session-wide grants (**Read-only auto-approved**, **@role edits allowed**, **No limit in session**) appear as compact revocable pills in the Session header and are never inherited by Fork or Side Chat. Specialist outputs render as collapsible Expert Rows reusing the borderless `WorkspaceChangesCard` (`Undo` only); message hover actions expose `Copy` and `Fork` only. The Plan Inspector enforces a 3-state review gate (Changes requested, 3-round pause with **Continue review**, or Approved unlocking **Implement plan**) plus one-click **Switch reviewer to @advisor** if a custom read-only plan reviewer is retired or upgraded to write.
+Settings navigation contains three clean entries (**Default session**, **Appearance**, **About & updates**). Inside **Appearance**, a single **Language** dropdown (`Follow system`, `English`, and native Simplified Chinese label) controls the App-global display language without adding a separate settings tab or extra Onboarding titlebar chrome. All future UI controls, labels, dialogs, and native menus must ship localized across every bundled locale (`en`, `zh-Hans`), avoid fixed-width button clipping across English and CJK copy lengths, format dates/times/numbers/lists through `useI18n().formatters`, and drive semantic status styling from structured state rather than parsing translated label text. When Lead requests a specialist role via `delegate_role`, Pact uses one unified compact 1-line Proposal Bar above the Composer across all approval and limit states (read-only 4–10 ask, Git write ask, non-Git allow-once without Undo, 6-edit limit, and 10-consultation limit). Session-wide grants (**Read-only auto-approved**, **@role edits allowed**, **No limit in session**) appear as compact revocable pills in the Session header and are never inherited by Fork or Side Chat. Specialist outputs render as collapsible Expert Rows reusing the borderless `WorkspaceChangesCard` (`Undo` only); message hover actions expose `Copy` and `Fork` only. The Plan Inspector enforces a 3-state review gate (Changes requested, 3-round pause with **Continue review**, or Approved unlocking **Implement plan**) plus one-click **Switch reviewer to @advisor** if a custom read-only plan reviewer is retired or upgraded to write.
 
 ### Session reminders
 
@@ -504,10 +504,12 @@ exit.
 - **Do** keep keyboard focus, forced-colors states, placeholders and status/Diff foregrounds readable in both themes; speaker alignment and labels supplement color.
 - **Do** expose Project actions on Hover and keyboard focus together.
 - **Do** fall back to the complete Solid theme when native material is unavailable or inappropriate.
+- **Do** localize all new UI copy, accessible names, tooltips, and native menus for every bundled locale (`en`, `zh-Hans`) and inspect layouts in both languages.
 
 ### Don't:
 
 - **Don't** use whole-window opacity to implement translucency.
+- **Don't** hardcode user-visible English strings in Renderer/Main UI, call ambient `Intl` / `toLocale*` formatters in Renderer, or parse translated strings to derive badge colors or workflow state.
 - **Don't** draw Project-to-Session connector lines or show branch/Changes/path/count metadata by default.
 - **Don't** add a persistent `Sessions` label under an already expanded Project.
 - **Don't** use decorative gradients, 3D illustration, giant typography, or 32px marketing-card radii in product UI.
