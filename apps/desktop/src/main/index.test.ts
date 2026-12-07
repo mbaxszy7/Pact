@@ -77,6 +77,7 @@ const harness = vi.hoisted(() => {
     requestQuit: vi.fn<() => Promise<boolean>>(() => state.requestQuit.promise),
     shutdownUnconfirmed: vi.fn<() => void>(),
     dispose: vi.fn<() => void>(),
+    setLocale: vi.fn<(...args: unknown[]) => void>(),
     recoverStartup: vi.fn<() => Promise<boolean>>(async () => true),
   }
   const diagnostics = {
@@ -94,6 +95,7 @@ const harness = vi.hoisted(() => {
   }
   const menu = {
     attachWindow: vi.fn<(...args: unknown[]) => void>(),
+    setLocale: vi.fn<(...args: unknown[]) => void>(),
     dispose: vi.fn<() => void>(),
   }
   const appearance = {
@@ -109,8 +111,6 @@ const harness = vi.hoisted(() => {
     getSnapshot: vi.fn<() => object>(() => ({
       requested: { preference: 'system', revision: 0 },
       effective: { locale: 'en', systemLocale: 'en', direction: 'ltr', revision: 0 },
-      projectionVersion: 0,
-      reconciliationRequired: false,
     })),
     getEffectiveLocale: vi.fn<() => 'en'>(() => 'en'),
     refresh: vi.fn<

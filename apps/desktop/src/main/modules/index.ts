@@ -34,9 +34,15 @@ export function registerDesktopModules(
   lastExitNotice: NativeLastExitNoticeStore = createNativeLastExitNoticeStore(':memory:'),
   locale?: LocaleController,
 ): () => void {
-  const runtimePreparation = createRuntimePreparationController(utilityClient)
-  const projectCatalog = createProjectCatalogController(utilityClient)
-  const conversation = registerConversationIpcHandlers(trust, utilityClient)
+  const getLocale = (): 'en' | 'zh-Hans' => locale?.getEffectiveLocale() ?? 'en'
+  const runtimePreparation = createRuntimePreparationController(
+    utilityClient,
+    undefined,
+    undefined,
+    getLocale,
+  )
+  const projectCatalog = createProjectCatalogController(utilityClient, undefined, getLocale)
+  const conversation = registerConversationIpcHandlers(trust, utilityClient, getLocale)
   const sessionNotifications = nativePresence
     ? new SessionNotificationController(
         trust,
@@ -46,6 +52,7 @@ export function registerDesktopModules(
         {
           subscribeVisibilityChanges: conversation.subscribeVisibilityChanges,
           ...(recordDiagnostic ? { recordDiagnostic } : {}),
+          getLocale,
         },
       )
     : undefined

@@ -3,17 +3,20 @@ import { CircleAlert, CircleCheck, Reply, X } from 'lucide-react'
 import { useEffect, useEffectEvent, useRef } from 'react'
 
 import type { SessionReminder as SessionReminderModel } from '@pact/contracts'
+import type { I18nRuntime } from '@pact/i18n'
+
+import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
 
 const SESSION_REMINDER_DISPLAY_MS = 8_000
 const DEFAULT_COMPOSER_CLEARANCE_PX = 188
 const COMPOSER_GAP_PX = 12
 
-function statusLabel(category: SessionReminderModel['category']): string {
+function statusLabel(category: SessionReminderModel['category'], t: I18nRuntime['t']): string {
   return category === 'needs_input'
-    ? 'Needs your input'
+    ? t('reminder.status.needs_input')
     : category === 'failure'
-      ? 'Failed'
-      : 'Finished'
+      ? t('reminder.status.failure')
+      : t('reminder.status.completed')
 }
 
 function agentLabel(agentId: SessionReminderModel['agentId']): string {
@@ -39,6 +42,7 @@ export function SessionReminder({
   onView: () => void
   onDismiss: () => void
 }): React.JSX.Element {
+  const { t } = useI18n()
   const cardRef = useRef<HTMLDivElement>(null)
   const timerRef = useRef<number | undefined>(undefined)
   const remainingRef = useRef(SESSION_REMINDER_DISPLAY_MS)
@@ -145,17 +149,27 @@ export function SessionReminder({
   const summaryParts = reminder.summary
     ? [
         reminder.summaryAttention
-          ? `${reminder.summaryAttention} ${reminder.summaryAttention === 1 ? 'needs' : 'need'} attention`
+          ? t('reminder.summary_attention', { count: reminder.summaryAttention })
           : undefined,
-        reminder.summaryCompleted ? `${reminder.summaryCompleted} completed` : undefined,
+        reminder.summaryCompleted
+          ? t('reminder.summary_completed', { count: reminder.summaryCompleted })
+          : undefined,
       ].filter((part): part is string => Boolean(part))
     : []
   const metadata =
     summaryParts.length > 0
       ? summaryParts.join(' · ')
-      : `${agentLabel(reminder.agentId)} · ${statusLabel(reminder.category)}${
-          secondaryCategory ? ` · ${statusLabel(secondaryCategory)}` : ''
+      : `${agentLabel(reminder.agentId)} · ${statusLabel(reminder.category, t)}${
+          secondaryCategory ? ` · ${statusLabel(secondaryCategory, t)}` : ''
         }`
+
+  const displayTitle = reminder.summary
+    ? (reminder.summaryCompleted ?? 0) > 0
+      ? (reminder.summaryAttention ?? 0) > 0
+        ? t('reminder.summary_title.updates')
+        : t('reminder.summary_title.replies')
+      : t('reminder.summary_title.attention')
+    : resolveDisplayTitle(reminder.sessionTitle, reminder.sessionTitlePlaceholderKind, t)
 
   const Icon =
     reminder.category === 'failure'
@@ -171,10 +185,10 @@ export function SessionReminder({
         : 'text-status-info-foreground'
   const viewLabel =
     reminder.summaryTarget === 'workspace'
-      ? 'View workspace'
+      ? t('reminder.cta.workspace')
       : reminder.summary
-        ? 'Review'
-        : 'View Session'
+        ? t('reminder.cta.review')
+        : t('reminder.cta.session')
 
   return (
     // oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- Pointer and focus capture pause the status timer; the nested buttons remain the controls.
@@ -200,13 +214,13 @@ export function SessionReminder({
       <div className="min-w-0 flex-1">
         <div className="flex min-w-0 items-center gap-1.5">
           <p className="min-w-0 flex-1 truncate font-medium leading-snug text-primary">
-            {reminder.sessionTitle}
+            {displayTitle}
           </p>
           {!reminder.summary && pendingCount > 1 ? (
             <span
               key={pendingCount}
               className="pact-reminder-badge shrink-0 rounded-pill border border-border bg-surface-muted px-1.5 py-0.5 text-caption font-medium leading-none text-secondary tabular-nums"
-              aria-label={`${pendingCount - 1} more pending`}
+              aria-label={t('reminder.more_pending_aria', { count: pendingCount - 1 })}
             >
               +{pendingCount - 1 > 98 ? '99+' : pendingCount - 1}
             </span>
@@ -224,7 +238,7 @@ export function SessionReminder({
       <button
         className="pact-pressable grid size-7 shrink-0 place-items-center rounded-lg text-tertiary hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
         type="button"
-        aria-label="Dismiss Session reminder"
+        aria-label={t('reminder.dismiss_aria')}
         onClick={onDismiss}
       >
         <X aria-hidden="true" className="size-3.5" strokeWidth={1.75} />

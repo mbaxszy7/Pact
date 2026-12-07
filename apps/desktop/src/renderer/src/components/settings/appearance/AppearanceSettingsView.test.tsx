@@ -1,13 +1,23 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import type { AppearanceEffectiveSettings, AppearanceSettings } from '@pact/contracts'
+import type {
+  AppearanceEffectiveSettings,
+  AppearanceSettings,
+  DesktopBridge,
+} from '@pact/contracts'
 
+import { LocaleProvider } from '../../../i18n/LocaleProvider'
 import { AppearanceSettingsView } from './AppearanceSettingsView'
 
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  vi.unstubAllGlobals()
+  document.documentElement.lang = ''
+  document.documentElement.dir = ''
+})
 
 const settings: AppearanceSettings = {
   theme: 'dark',
@@ -108,5 +118,66 @@ describe('Appearance transparency control', () => {
     expect(screen.getByText(/Using Solid/)).toBeTruthy()
     expect(screen.getByText(/Your system is reducing transparency/)).toBeTruthy()
     expect(screen.queryByText(/native material API/i)).toBeNull()
+  })
+
+  it('switches interface language live from the single-row dropdown and keeps Restore defaults independent', async () => {
+    const updateLocaleSettings = vi.fn<DesktopBridge['updateLocaleSettings']>(
+      async ({ preference }) => ({
+        ok: true,
+        value: {
+          requested: { preference, revision: 1 },
+          effective: {
+            locale: preference === 'system' ? 'en' : preference,
+            systemLocale: 'en',
+            direction: 'ltr',
+            revision: 1,
+          },
+        },
+      }),
+    )
+    vi.stubGlobal('pact', {
+      onLocaleChanged: vi.fn<DesktopBridge['onLocaleChanged']>(() => () => undefined),
+      getLocaleSettings: vi.fn<DesktopBridge['getLocaleSettings']>(async () => ({
+        ok: true,
+        value: {
+          requested: { preference: 'system', revision: 0 },
+          effective: { locale: 'en', systemLocale: 'en', direction: 'ltr', revision: 0 },
+        },
+      })),
+      updateLocaleSettings,
+    })
+
+    const onReset = vi.fn<() => void>()
+    render(
+      <LocaleProvider>
+        <AppearanceSettingsView
+          settings={settings}
+          effective={effective}
+          loading={false}
+          saving={false}
+          onThemeChange={() => undefined}
+          onMaterialChange={() => undefined}
+          onMaterialOpacityPreview={() => undefined}
+          onMaterialOpacityCommit={() => undefined}
+          onReset={onReset}
+          onRetry={() => undefined}
+          platform="darwin"
+        />
+      </LocaleProvider>,
+    )
+
+    expect(screen.getByText('Following system: English')).toBeTruthy()
+    const select = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Language' })
+    expect(select.value).toBe('system')
+
+    fireEvent.change(select, { target: { value: 'zh-Hans' } })
+
+    await waitFor(() => expect(screen.getByRole('heading', { name: '外观' })).toBeTruthy())
+    expect(document.documentElement.lang).toBe('zh-Hans')
+    expect(updateLocaleSettings).toHaveBeenCalledExactlyOnceWith({ preference: 'zh-Hans' })
+
+    fireEvent.click(screen.getByRole('button', { name: '恢复默认' }))
+    expect(onReset).toHaveBeenCalledOnce()
+    expect(updateLocaleSettings).toHaveBeenCalledOnce()
   })
 })

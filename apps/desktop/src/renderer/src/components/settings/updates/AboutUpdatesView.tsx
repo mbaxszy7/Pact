@@ -2,6 +2,8 @@ import { ExternalLink, RefreshCw } from 'lucide-react'
 
 import { PACT_RELEASES_URL, isNewerRelease, type AppInfo, type UpdateState } from '@pact/contracts'
 
+import { useI18n } from '../../../i18n/LocaleProvider'
+
 interface Props {
   appInfo: AppInfo | undefined
   state: UpdateState | undefined
@@ -10,10 +12,6 @@ interface Props {
   onCheck: () => void
   onRetry: () => void
   onAutoCheckChange: (value: boolean) => void
-}
-
-function date(value: string): string {
-  return new Intl.DateTimeFormat('en-US', { dateStyle: 'medium' }).format(new Date(value))
 }
 
 export function AboutUpdatesView({
@@ -25,6 +23,10 @@ export function AboutUpdatesView({
   onRetry,
   onAutoCheckChange,
 }: Props): React.JSX.Element {
+  const { t, formatters } = useI18n()
+  const formatDate = (value: string): string =>
+    formatters.formatDate(new Date(value), { dateStyle: 'medium' })
+
   const latest = state?.enabled ? state.latest : null
   const message = error ?? state?.error
   const currentVersion = appInfo?.version ?? state?.currentVersion
@@ -32,19 +34,19 @@ export function AboutUpdatesView({
     message || !latest
       ? null
       : state?.updateAvailable
-        ? 'Update available'
+        ? t('updates.status.available')
         : currentVersion && isNewerRelease(currentVersion, latest.version)
-          ? 'Newer than latest release'
-          : 'Up to date'
+          ? t('updates.status.newer')
+          : t('updates.status.up_to_date')
 
   return (
     <main className="mx-auto flex min-h-full w-full max-w-[52rem] flex-col p-section sm:p-spacious">
       <header className="border-b border-border pb-section">
         <h2 className="text-title font-medium tracking-[-0.025em] text-primary">
-          About &amp; updates
+          {t('updates.title')}
         </h2>
       </header>
-      <section className="mt-section" aria-label="App version">
+      <section className="mt-section" aria-label={t('updates.version_aria')}>
         <div className="flex flex-wrap items-baseline justify-between gap-group">
           <h3 className="text-subtitle font-medium text-primary">Pact</h3>
           {status ? (
@@ -57,17 +59,19 @@ export function AboutUpdatesView({
         </div>
         <dl className="mt-group divide-y divide-border border-y border-border text-body">
           <div className="flex min-h-12 items-center justify-between gap-group py-group">
-            <dt className="text-secondary">Current version</dt>
+            <dt className="text-secondary">{t('updates.current_version')}</dt>
             <dd className="font-medium tabular-nums text-primary">{currentVersion ?? '…'}</dd>
           </div>
           {state?.enabled ? (
             <div className="flex min-h-12 items-baseline justify-between gap-group py-group">
-              <dt className="text-secondary">Latest release</dt>
+              <dt className="text-secondary">{t('updates.latest_release')}</dt>
               <dd className="text-right text-primary">
-                <span className="font-medium tabular-nums">{latest?.version ?? 'Not checked'}</span>
+                <span className="font-medium tabular-nums">
+                  {latest?.version ?? t('updates.not_checked')}
+                </span>
                 {latest ? (
                   <span className="ml-group text-caption text-secondary">
-                    <time dateTime={latest.publishedAt}>{date(latest.publishedAt)}</time>
+                    <time dateTime={latest.publishedAt}>{formatDate(latest.publishedAt)}</time>
                   </span>
                 ) : null}
               </dd>
@@ -75,9 +79,7 @@ export function AboutUpdatesView({
           ) : null}
         </dl>
         {state && !state.enabled ? (
-          <p className="mt-group text-caption text-secondary">
-            Automatic update checks are only available in official releases.
-          </p>
+          <p className="mt-group text-caption text-secondary">{t('updates.official_only')}</p>
         ) : null}
         <div className="mt-section flex flex-wrap items-center gap-group">
           {state?.enabled ? (
@@ -92,7 +94,7 @@ export function AboutUpdatesView({
                 className={`size-4 ${state.checking ? 'motion-safe:animate-spin' : ''}`}
                 strokeWidth={1.75}
               />
-              {state.checking ? 'Checking…' : 'Check for updates'}
+              {state.checking ? t('common.checking') : t('updates.check_button')}
             </button>
           ) : null}
           <a
@@ -101,7 +103,7 @@ export function AboutUpdatesView({
             rel="noreferrer"
             className="inline-flex min-h-9 items-center gap-1.5 text-body font-medium text-focus underline decoration-current/40 underline-offset-4 hover:decoration-current"
           >
-            View releases on GitHub{' '}
+            {t('updates.view_github')}{' '}
             <ExternalLink aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
           </a>
         </div>
@@ -115,25 +117,25 @@ export function AboutUpdatesView({
                 disabled={busy}
                 className="font-medium text-focus underline underline-offset-4"
               >
-                Retry
+                {t('updates.retry')}
               </button>
             ) : null}
           </div>
         ) : null}
         {state?.enabled && state.checkedAt ? (
           <p className="mt-group text-caption text-tertiary">
-            {message ? 'Last successful check' : 'Last checked'}{' '}
-            <time dateTime={state.checkedAt}>{date(state.checkedAt)}</time>
+            {message ? t('updates.last_successful_check') : t('updates.last_checked')}{' '}
+            <time dateTime={state.checkedAt}>{formatDate(state.checkedAt)}</time>
           </p>
         ) : null}
       </section>
       {state?.enabled ? (
         <section
           className="mt-spacious border-t border-border pt-section"
-          aria-label="Update preferences"
+          aria-label={t('updates.preferences_aria')}
         >
           <label className="flex min-h-9 cursor-pointer items-center justify-between gap-group text-body text-primary has-[:disabled]:cursor-not-allowed">
-            Check automatically
+            {t('updates.check_automatically')}
             <input
               type="checkbox"
               checked={state.autoCheck}

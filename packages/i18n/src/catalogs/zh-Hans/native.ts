@@ -4,15 +4,8 @@ import type { NativeCatalog } from '../en/native.js'
 export const zhHansNativeCatalog: LocaleCatalog<NativeCatalog> = {
   // Application Menu
   'native.menu.check_for_updates': '检查更新…',
-  'native.menu.edit': '编辑',
   'native.menu.undo': '撤销',
   'native.menu.redo': '重做',
-  'native.menu.cut': '剪切',
-  'native.menu.copy': '拷贝',
-  'native.menu.paste': '粘贴',
-  'native.menu.select_all': '全选',
-  'native.menu.view': '视图',
-  'native.menu.window': '窗口',
   'native.menu.diagnostics': '诊断',
   'native.menu.debug_logging_30m': '调试日志（30 分钟）',
   'native.menu.open_logs_folder': '打开日志文件夹',
@@ -20,32 +13,32 @@ export const zhHansNativeCatalog: LocaleCatalog<NativeCatalog> = {
   // Tray / Dock / JumpList / Overlay
   'native.presence.group.attention': '需要关注',
   'native.presence.group.running': '运行中',
-  'native.presence.group.recent': '最近使用',
-  'native.presence.open_app': '打开 {appName}',
-  'native.presence.quit_app': '退出 {appName}',
-  'native.presence.more_attention': {
-    other: '还有 {count} 个会话需要关注…',
+  'native.presence.group.recent': '最近会话',
+  'native.presence.exiting': 'Pact 正在退出…',
+  'native.presence.unavailable': '会话状态暂不可用',
+  'native.presence.loading': '正在加载会话…',
+  'native.presence.empty': '暂无最近打开的会话',
+  'native.presence.view_all': '在 Pact 中查看全部…',
+  'native.presence.show_app': '显示 {appName}',
+  'native.presence.exit': '退出',
+  'native.presence.state.starting': '启动中 · ',
+  'native.presence.state.approval': '需要批准 · ',
+  'native.presence.state.input': '需要输入 · ',
+  'native.presence.state.recovery': '恢复中 · ',
+  'native.presence.tooltip.exiting': '{appName}\n正在退出…',
+  'native.presence.tooltip.summary': {
+    other: '{appName}\n{running} 个运行中 · {attention} 个需要关注',
   },
-  'native.presence.tooltip.attention': {
-    other: '{appName} — {count} 个会话需要关注',
+  'native.presence.overlay.unread': {
+    other: '{count} 条未读会话通知',
   },
-  'native.presence.tooltip.running': {
-    other: '{appName} — {count} 个会话正在运行',
-  },
-  'native.presence.overlay.attention': {
-    other: '{count} 个会话需要关注',
-  },
+  'native.presence.overlay.unread_overflow': '99+ 条未读会话通知',
+  'native.presence.jumplist.open': '打开 {title}',
 
   // Privacy-strict background OS notifications (never include session/project titles)
-  'native.notification.needs_input.title': '{appName}',
-  'native.notification.needs_input.body': '有 Agent 正在等待你的输入。',
-  'native.notification.needs_input.body_agent': '{agent} 正在等待你的输入。',
-  'native.notification.failure.title': '{appName}',
-  'native.notification.failure.body': '有 Agent 任务需要关注。',
-  'native.notification.failure.body_agent': '{agent} 需要你的关注。',
-  'native.notification.completed.title': '{appName}',
-  'native.notification.completed.body': '有 Agent 已完成回复。',
-  'native.notification.completed.body_agent': '{agent} 已完成回复。',
+  'native.notification.needs_input.body': '{agent} 需要你的输入',
+  'native.notification.failure.body': '{agent} 未能完成任务',
+  'native.notification.completed.body': '{agent} 已完成回复',
 
   // Native dialogs & file pickers
   'native.dialog.startup_failed.title': '{productName} 无法启动',
@@ -69,12 +62,32 @@ export const zhHansNativeCatalog: LocaleCatalog<NativeCatalog> = {
     '你的数据是安全的。Pact 将退出，不会修改或清除现有数据。',
   'native.dialog.startup_failed.open_data_folder': '打开数据文件夹',
   'native.dialog.startup_failed.quit': '退出',
+  'native.dialog.startup_retry.message': 'Pact 无法加载窗口设置。',
+  'native.dialog.startup_retry.detail_running':
+    '已保存的设置完好无损。点击「重试」等待后台服务就绪后再试。',
+  'native.dialog.startup_retry.detail_stopped':
+    '后台服务已停止，已保存的设置完好无损。请退出 Pact 后重新打开。',
+  'native.dialog.retry': '重试',
+  'native.dialog.exit_pact': '退出 Pact',
+  'native.dialog.cancel': '取消',
+  'native.dialog.ok': '好',
+  'native.dialog.close': '关闭',
+  'native.dialog.closing.title': 'Pact 正在关闭',
+  'native.dialog.closing.message': 'Pact 正在等待后台任务退出。',
+  'native.dialog.closing.detail': '清理仍在进行中，完成后将自动关闭。',
+  'native.dialog.fallback_quit.title': '退出 Pact？',
+  'native.dialog.fallback_quit.message': '退出 Pact 可能会中断正在进行的任务。',
+  'native.dialog.fallback_quit.active_items': '进行中的任务：{count}',
+  'native.dialog.fallback_quit.default_detail':
+    'Pact 界面暂不可用。已保存的对话与文件仍保留在本机。',
   'native.dialog.terminal_cleanup.message': '无法完整记录后台终端的清理状态。',
   'native.dialog.terminal_cleanup.detail': 'Pact 退出后，部分终端进程可能仍需手动检查。',
-  'native.dialog.close': '关闭',
-  'native.dialog.choose_project_folder': '选择项目文件夹',
-  'native.dialog.choose_cli_executable': '选择 {agent} CLI 可执行文件',
-  'native.dialog.choose_images': '附加图片',
+  'native.dialog.add_project.title': '添加项目',
+  'native.dialog.add_project.button': '添加项目',
+  'native.dialog.choose_cli_executable': '选择 {agent} 可执行文件',
+  'native.dialog.choose_cli.filter': '可执行文件',
+  'native.dialog.choose_images': '添加图片',
+  'native.dialog.choose_images.filter': '图片',
 
   // Placeholder defaults used in native menus when paired placeholder marker is set
   'native.placeholder.session': '新会话',

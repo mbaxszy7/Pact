@@ -122,23 +122,15 @@ describe('Migration 0118_app_locale_settings, LocaleSettingsRepository & placeho
     }
   })
 
-  it('enforces CAS revisions, SQLite CHECK constraints, legacy zh-CN normalization, and forward-compatible tags', async () => {
+  it('persists last-write-wins updates, enforces SQLite CHECK constraints, legacy zh-CN normalization, and forward-compatible tags', async () => {
     const db = await PactDatabase.open({ filePath: ':memory:', migrationsFolder })
     databases.push(db)
 
     expect(db.localeSettingsRepository.get()).toEqual({ preference: 'system', revision: 0 })
 
-    expect(
-      db.localeSettingsRepository.update({ expectedRevision: 0, preference: 'zh-Hans' }),
-    ).toEqual({
-      status: 'updated',
-      settings: { preference: 'zh-Hans', revision: 1 },
-    })
-
-    // Stale CAS revision returns conflict without mutating stored preference.
-    expect(db.localeSettingsRepository.update({ expectedRevision: 0, preference: 'en' })).toEqual({
-      status: 'conflict',
-      currentRevision: 1,
+    expect(db.localeSettingsRepository.update({ preference: 'zh-Hans' })).toEqual({
+      preference: 'zh-Hans',
+      revision: 1,
     })
     expect(db.localeSettingsRepository.get()).toEqual({ preference: 'zh-Hans', revision: 1 })
 

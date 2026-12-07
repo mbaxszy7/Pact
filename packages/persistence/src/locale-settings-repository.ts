@@ -1,4 +1,4 @@
-import { and, eq, sql } from 'drizzle-orm'
+import { eq, sql } from 'drizzle-orm'
 
 import {
   localePreferenceSchema,
@@ -23,14 +23,11 @@ const localeSettingsColumns = {
   revision: appLocaleSettings.revision,
 }
 
-export type LocaleSettingsMutation =
-  | { status: 'updated'; settings: LocaleSettings }
-  | { status: 'conflict'; currentRevision: number }
-
 export interface LocaleSettingsRepository {
-  /** Strictly read-only SELECT; never triggers writes on initial load or reconciliation retries. */
+  /** Read-only SELECT; returns persisted preference without writing. */
   get(): LocaleSettings
-  update(input: LocaleUpdateInput): LocaleSettingsMutation
+  /** Last-write-wins preference update. */
+  update(input: LocaleUpdateInput): LocaleSettings
 }
 
 function normalizePersistedPreference(raw: string): LocalePreference {
@@ -64,7 +61,7 @@ export class DrizzleLocaleSettingsRepository implements LocaleSettingsRepository
     }
   }
 
-  update(input: LocaleUpdateInput): LocaleSettingsMutation {
+  update(input: LocaleUpdateInput): LocaleSettings {
     const parsed = localeUpdateInputSchema.parse(input)
     const updated = this.database
       .update(appLocaleSettings)
@@ -73,25 +70,17 @@ export class DrizzleLocaleSettingsRepository implements LocaleSettingsRepository
         revision: sql`${appLocaleSettings.revision} + 1`,
         updatedAt: new Date().toISOString(),
       })
-      .where(
-        and(
-          eq(appLocaleSettings.id, LOCALE_SETTINGS_ID),
-          eq(appLocaleSettings.revision, parsed.expectedRevision),
-        ),
-      )
+      .where(eq(appLocaleSettings.id, LOCALE_SETTINGS_ID))
       .returning(localeSettingsColumns)
       .get()
 
     if (!updated) {
-      return { status: 'conflict', currentRevision: this.get().revision }
+      throw new Error('Locale settings singleton is missing after migration.')
     }
 
     return {
-      status: 'updated',
-      settings: {
-        preference: normalizePersistedPreference(updated.preference),
-        revision: updated.revision,
-      },
+      preference: normalizePersistedPreference(updated.preference),
+      revision: updated.revision,
     }
   }
 }

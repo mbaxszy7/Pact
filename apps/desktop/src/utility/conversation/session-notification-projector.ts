@@ -114,11 +114,13 @@ function raise(
   category: SessionNotificationCategory,
   agentId: ConversationPatch['session']['activity']['agentId'],
 ): SessionNotificationEvent {
+  const placeholder = patch.session.titlePlaceholderKind
   return {
     kind: 'raise',
     id,
     sessionId: patch.sessionId,
     sessionTitle: notificationTitle(patch),
+    ...(placeholder ? { sessionTitlePlaceholderKind: placeholder } : {}),
     ...(agentId ? { agentId } : {}),
     category,
     priority: priority(category),
@@ -165,16 +167,14 @@ export class SessionNotificationProjector {
       // On first observation of a Session, only live native prompts raise immediately;
       // historical settled failure, completion and plan-ready states are recorded as baseline.
       for (const interaction of patch.pendingNativeInteractions ?? []) {
-        events.push({
-          kind: 'raise',
-          id: `native:${patch.sessionId}:${interaction.request.id}`,
-          sessionId: patch.sessionId,
-          sessionTitle: notificationTitle(patch),
-          ...(interaction.agentId ? { agentId: interaction.agentId } : {}),
-          category: 'needs_input',
-          priority: 3,
-          createdAt: new Date().toISOString(),
-        })
+        events.push(
+          raise(
+            patch,
+            `native:${patch.sessionId}:${interaction.request.id}`,
+            'needs_input',
+            interaction.agentId,
+          ),
+        )
       }
       const collaborationNeedsEventId =
         collaboration?.state === 'needs_user' ? collaborationNeedsId(collaboration) : undefined
@@ -226,16 +226,9 @@ export class SessionNotificationProjector {
       for (const interaction of patch.pendingNativeInteractions) {
         const id = interaction.request.id
         if (previous.pendingInteractionIds.has(id)) continue
-        events.push({
-          kind: 'raise',
-          id: `native:${patch.sessionId}:${id}`,
-          sessionId: patch.sessionId,
-          sessionTitle: notificationTitle(patch),
-          ...(interaction.agentId ? { agentId: interaction.agentId } : {}),
-          category: 'needs_input',
-          priority: 3,
-          createdAt: new Date().toISOString(),
-        })
+        events.push(
+          raise(patch, `native:${patch.sessionId}:${id}`, 'needs_input', interaction.agentId),
+        )
       }
     }
 

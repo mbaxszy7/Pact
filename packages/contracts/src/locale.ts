@@ -49,18 +49,10 @@ export type LocaleEffectiveSettings = z.infer<typeof localeEffectiveSettingsSche
 export const localeSnapshotSchema = z.strictObject({
   requested: localeSettingsSchema,
   effective: localeEffectiveSettingsSchema,
-  projectionVersion: z.number().int().nonnegative(),
-  reconciliationRequired: z.boolean(),
 })
 export type LocaleSnapshot = z.infer<typeof localeSnapshotSchema>
 
-export const localeGetInputSchema = z.strictObject({
-  refresh: z.boolean().optional(),
-})
-export type LocaleGetInput = z.infer<typeof localeGetInputSchema>
-
 export const localeUpdateInputSchema = z.strictObject({
-  expectedRevision: z.number().int().nonnegative(),
   preference: supportedLocalePreferenceSchema,
 })
 export type LocaleUpdateInput = z.infer<typeof localeUpdateInputSchema>

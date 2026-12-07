@@ -6,6 +6,8 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 
 import type { RuntimeStartupFailure } from '@pact/contracts'
 
+import { createNativeTranslator } from '@pact/i18n/native'
+
 import macIcon from '../../build/icon-mac.png?asset'
 import { hasLogicalIpcFixtureNonce, LogicalIpcWorkerTraffic } from '../shared/logical-ipc-traffic'
 import { registerAppProtocol } from './app-protocol'
@@ -52,6 +54,7 @@ const rendererTrust = createRendererTrust({
 let removeDesktopModules: (() => void) | undefined
 let appearanceSettings: AppearanceController
 let localeSettings: LocaleController | undefined
+let unsubscribeLocaleShell: (() => void) | undefined
 let diagnostics: DiagnosticLogs | undefined
 let lastExitNotice: NativeLastExitNoticeStore | undefined
 let applicationMenu: ApplicationMenu | undefined
@@ -135,6 +138,7 @@ async function bootstrap(): Promise<void> {
     getPreferredSystemLanguages: () => app.getPreferredSystemLanguages?.() ?? [],
     env: process.env,
   })
+  nativePresence.setLocale(localeSettings.getEffectiveLocale())
   if (process.platform === 'win32') app.setAppUserModelId(nativeIdentity.appId)
   if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(macIcon)
   if (completePackagedProductionPathProbe()) return
@@ -186,19 +190,16 @@ async function bootstrap(): Promise<void> {
     onStartupFailed: (failure: RuntimeStartupFailure) => {
       if (startupFailureShown) return
       startupFailureShown = true
+      const { t } = createNativeTranslator(localeSettings?.getEffectiveLocale() ?? 'en')
       const messages = {
-        DATABASE_IN_USE:
-          'Another Pact process is using this data. Close that process before opening this copy.',
+        DATABASE_IN_USE: t('native.dialog.startup_failed.database_in_use'),
         DATABASE_INCOMPATIBLE:
           failure.reason === 'newer-migration-history'
-            ? 'This version of Pact can’t open your existing data. Try opening it with a newer version of Pact.'
-            : 'This version of Pact can’t open your existing data.',
-        DATABASE_BACKUP_FAILED:
-          'Pact couldn’t create a backup before upgrading your data. Check free disk space and folder permissions.',
-        DATABASE_MIGRATION_FAILED:
-          'Pact couldn’t upgrade your data. Your existing data and backup are safe.',
-        DATABASE_STORAGE_FAILED:
-          'Pact couldn’t open its data folder. Check that the folder exists and is accessible.',
+            ? t('native.dialog.startup_failed.database_incompatible_newer')
+            : t('native.dialog.startup_failed.database_incompatible'),
+        DATABASE_BACKUP_FAILED: t('native.dialog.startup_failed.database_backup_failed'),
+        DATABASE_MIGRATION_FAILED: t('native.dialog.startup_failed.database_migration_failed'),
+        DATABASE_STORAGE_FAILED: t('native.dialog.startup_failed.database_storage_failed'),
       }
       const canReveal =
         isAbsolute(failure.dataFilePath) &&
@@ -207,17 +208,24 @@ async function bootstrap(): Promise<void> {
       void dialog
         .showMessageBox({
           type: 'error',
-          title: `${productIdentity.productName} couldn’t start`,
+          title: t('native.dialog.startup_failed.title', {
+            productName: productIdentity.productName,
+          }),
           message:
             failure.stage === 'runtime'
-              ? 'Pact couldn’t start its background service. Quit and check your data folder before trying again.'
+              ? t('native.dialog.startup_failed.runtime')
               : messages[failure.code],
           detail: failure.partialBackupFilePath
-            ? 'Your original data is safe. An incomplete backup file was kept separately and should not replace it.'
+            ? t('native.dialog.startup_failed.detail_partial_backup')
             : failure.backupFilePath
-              ? 'Your data and a recovery backup were kept safe. Open the data folder to find them.'
-              : 'Your data is safe. Pact will quit without changing or clearing it.',
-          buttons: canReveal ? ['Open data folder', 'Quit'] : ['Quit'],
+              ? t('native.dialog.startup_failed.detail_backup')
+              : t('native.dialog.startup_failed.detail_safe'),
+          buttons: canReveal
+            ? [
+                t('native.dialog.startup_failed.open_data_folder'),
+                t('native.dialog.startup_failed.quit'),
+              ]
+            : [t('native.dialog.startup_failed.quit')],
           defaultId: canReveal ? 1 : 0,
           cancelId: canReveal ? 1 : 0,
           noLink: true,
@@ -236,9 +244,14 @@ async function bootstrap(): Promise<void> {
   )
   applicationMenu = new ApplicationMenu(
     rendererTrust,
-    () => diagnostics!.createMenuItem(),
+    (locale) => diagnostics!.createMenuItem(locale),
     () => applicationUpdates?.openFromMenu(),
+    localeSettings.getEffectiveLocale(),
   )
+  unsubscribeLocaleShell = localeSettings.subscribe((snapshot) => {
+    applicationMenu?.setLocale(snapshot.effective.locale)
+    nativePresence?.setLocale(snapshot.effective.locale)
+  })
   appearanceSettings = createAppearanceController(utilityClient, nativeTheme)
   if (!nativePresence) throw new Error('Pact native presence was not initialized.')
   removeDesktopModules = registerDesktopModules(
@@ -323,6 +336,7 @@ function finishQuit(): Promise<void> {
 // will-quit follows Electron's document shutdown. Keep named handlers available
 // for late Renderer cleanup instead of treating native window closure as an IPC drain.
 app.once('will-quit', () => {
+  unsubscribeLocaleShell?.()
   applicationUpdates?.dispose()
   applicationMenu?.dispose()
   removeDesktopModules?.()
@@ -368,13 +382,14 @@ app.on('before-quit', (event) => {
         noticeWriteFailed = !recorded
       }
       if (noticeWriteFailed && !(nativePresence?.isSystemEnding?.() ?? false)) {
+        const { t } = createNativeTranslator(localeSettings?.getEffectiveLocale() ?? 'en')
         await dialog
           .showMessageBox({
             type: 'warning',
             title: 'Pact',
-            message: 'Background terminal cleanup could not be recorded cleanly.',
-            detail: 'Some terminal processes may still need manual inspection after Pact exits.',
-            buttons: ['Close'],
+            message: t('native.dialog.terminal_cleanup.message'),
+            detail: t('native.dialog.terminal_cleanup.detail'),
+            buttons: [t('native.dialog.close')],
           })
           .catch(() => undefined)
       }

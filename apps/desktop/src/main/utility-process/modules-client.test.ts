@@ -77,7 +77,6 @@ vi.mock('electron', () => ({
 
 import { AppUpdates } from '../../utility/app-updates/app-updates.js'
 import { dispatchUtilityRpcRequest } from '../../utility/rpc-dispatcher.js'
-import { createLocaleController } from '../modules/locale/controller.js'
 import { createUtilityProcessClient } from './client.js'
 import { TrackedTerminalMirror } from './tracked-terminal-mirror.js'
 
@@ -577,90 +576,5 @@ describe('ElectronUtilityProcessClient Module 1 & 2 transport', () => {
         },
       },
     ])
-  })
-
-  it('fires subscribeUtilityRecovered once after slow replacement recovery past 10s timeout and ignores duplicate ready frames', async () => {
-    vi.useFakeTimers()
-    const client = createUtilityProcessClient()
-    const recoveredSpy = vi.fn<() => void>()
-    client.subscribeUtilityRecovered?.(recoveredSpy)
-
-    const locale = createLocaleController(client, {
-      isPackaged: false,
-      getPreferredSystemLanguages: () => ['en-US'],
-    })
-
-    client.start({ databaseFile: ':memory:', migrationsFolder: '/tmp/migrations' })
-    const firstChild = harness.children.at(-1)!
-    firstChild.emit('message', { type: 'runtime.ready.event' })
-    // Initial start must NOT fire subscribeUtilityRecovered.
-    expect(recoveredSpy).not.toHaveBeenCalled()
-
-    // Confirm initial zh-Hans locale via read-only refresh.
-    const initialRefresh = locale.refresh()
-    const initialReq = utilityRequestSchema.parse(firstChild.posted.at(-1))
-    expect(initialReq.type).toBe('locale.get.request')
-    firstChild.emit('message', {
-      type: 'locale.response',
-      requestId: initialReq.requestId,
-      result: { ok: true, value: { preference: 'zh-Hans', revision: 1 } },
-    })
-    await expect(initialRefresh).resolves.toMatchObject({
-      ok: true,
-      value: { effective: { locale: 'zh-Hans' }, reconciliationRequired: false },
-    })
-
-    // Trigger an uncertain session mutation so recoverSessionOrganization() is authorized, then crash Utility.
-    const createPromise = client.createSession({
-      projectId: randomUUID(),
-      sessionId: randomUUID(),
-      settings: {
-        lead: { agentId: 'codex', model: null, effort: null },
-        roles: [defaultBuiltInSessionAdvisorRole('claude')],
-      },
-    })
-    firstChild.emit('exit', 1)
-    await expect(createPromise).resolves.toMatchObject({ ok: false, error: { code: 'UNCERTAIN' } })
-    expect(locale.getSnapshot().reconciliationRequired).toBe(true)
-    expect(locale.getEffectiveLocale()).toBe('zh-Hans')
-
-    // Start recovery via restartWithSavedOptions(); let waitUntilReady() hit its 10s startup timeout.
-    const recoveryPromise = client.recoverSessionOrganization()
-    const replacement = harness.children.at(-1)!
-    expect(replacement).not.toBe(firstChild)
-    await vi.advanceTimersByTimeAsync(10_000)
-    await expect(recoveryPromise).resolves.toMatchObject({
-      ok: false,
-      error: { code: 'TIMEOUT' },
-    })
-    expect(recoveredSpy).not.toHaveBeenCalled()
-    expect(locale.getSnapshot().reconciliationRequired).toBe(true)
-
-    // Late runtime.ready.event arrives after timeout -> fires subscribeUtilityRecovered ONCE and triggers ONE locale.get.request.
-    replacement.emit('message', { type: 'runtime.ready.event' })
-    expect(recoveredSpy).toHaveBeenCalledTimes(1)
-    const localeGetRequests = () =>
-      replacement.posted
-        .map((packet) => utilityRequestSchema.safeParse(packet))
-        .filter((parsed) => parsed.success && parsed.data.type === 'locale.get.request')
-    expect(localeGetRequests()).toHaveLength(1)
-
-    const recoveryReadReq = utilityRequestSchema.parse(replacement.posted.at(-1))
-    replacement.emit('message', {
-      type: 'locale.response',
-      requestId: recoveryReadReq.requestId,
-      result: { ok: true, value: { preference: 'zh-Hans', revision: 1 } },
-    })
-    await Promise.resolve()
-    await Promise.resolve()
-    expect(locale.getSnapshot().reconciliationRequired).toBe(false)
-
-    // Duplicate runtime.ready.event on the same child must trigger ZERO extra callbacks and ZERO extra DB queries.
-    replacement.emit('message', { type: 'runtime.ready.event' })
-    expect(recoveredSpy).toHaveBeenCalledTimes(1)
-    expect(localeGetRequests()).toHaveLength(1)
-
-    locale.dispose()
-    client.dispose()
   })
 })

@@ -18,6 +18,7 @@ import {
 
 import type { ConversationViewProjection } from '../../conversation/conversation-window'
 
+import { useI18n } from '../../../i18n/LocaleProvider'
 import {
   deriveAgentAvailability,
   resolveMergedSessionModelCatalogs,
@@ -146,6 +147,7 @@ export function SessionSettingsPanel({
   onSave,
   onRevokeDelegationPolicy,
 }: SessionSettingsPanelProps): React.JSX.Element {
+  const { t } = useI18n()
   const [settings, setSettings] = useState<SessionSettings | undefined>(
     editorState?.session.settings,
   )
@@ -190,7 +192,7 @@ export function SessionSettingsPanel({
   const hasChanges = Boolean(
     editorState && settings && !sessionSettingsEqual(settings, editorState.session.settings),
   )
-  const agentAvailability = deriveAgentAvailability(runtimePreparation)
+  const agentAvailability = deriveAgentAvailability(runtimePreparation, t)
   const currentLead = editorState?.session.settings.lead.agentId
   const currentAgents = editorState ? resolveConfiguredAgents(editorState.session.settings) : []
   const configuredNextAgents = settings ? resolveConfiguredAgents(settings) : undefined
@@ -236,17 +238,21 @@ export function SessionSettingsPanel({
   const pairNotice: SessionPairNotice | undefined = isSideChat
     ? {
         tone: 'info',
-        text: 'Side chat settings are inherited from the main session and cannot be edited.',
+        text: t('session_settings.notice_side_chat'),
       }
     : leadSwitchBlocked
       ? {
           tone: 'info',
-          text: `Resolve ${agentDisplayName(currentLead!)}’s active work or recovery before switching the Lead agent.`,
+          text: t('session_settings.notice_lead_blocked', {
+            agent: agentDisplayName(currentLead!),
+          }),
         }
       : switchingLeadFromFullAccess
         ? {
             tone: 'warning',
-            text: `${agentDisplayName(currentLead!)} Full access resets when switching the Lead agent.`,
+            text: t('session_settings.notice_full_access_reset', {
+              agent: agentDisplayName(currentLead!),
+            }),
           }
         : currentAgents.length > 0 &&
             UNAMBIGUOUS_COLLABORATION_STATUSES.has(
@@ -254,7 +260,7 @@ export function SessionSettingsPanel({
             )
           ? {
               tone: 'info',
-              text: 'Active workflow turns keep their current settings until they finish.',
+              text: t('session_settings.notice_workflow_turns'),
             }
           : undefined
 
@@ -265,14 +271,14 @@ export function SessionSettingsPanel({
   const roleEditorFormId = editorState ? `session-role-editor-${editorState.session.id}` : undefined
   const headerTitle =
     editingRole === null
-      ? 'Session settings'
+      ? t('session_settings.panel_title')
       : editingRole.kind === 'edit' && editingRoleRecord
-        ? `Edit @${editingRoleRecord.slug}`
-        : 'Add session role'
+        ? t('session_settings.panel_edit_role', { slug: editingRoleRecord.slug })
+        : t('session_settings.panel_add_role')
   const headerSubtitle =
     editingRole === null
-      ? 'Inherited from App Settings. Changes affect this session only.'
-      : 'Applies to this session only.'
+      ? t('session_settings.panel_subtitle')
+      : t('session_settings.panel_role_subtitle')
 
   return (
     <section
@@ -289,7 +295,7 @@ export function SessionSettingsPanel({
         <button
           className="grid size-8 shrink-0 place-items-center rounded-control border border-border bg-surface-raised text-primary hover:bg-surface-muted"
           type="button"
-          aria-label="Close Session settings"
+          aria-label={t('session_settings.panel_close_aria')}
           onClick={onClose}
         >
           <X aria-hidden="true" className="size-4" strokeWidth={1.75} />
@@ -315,7 +321,7 @@ export function SessionSettingsPanel({
               type="button"
               onClick={onRetry}
             >
-              Try again
+              {t('common.retry')}
             </button>
           </div>
         ) : null}
@@ -342,16 +348,16 @@ export function SessionSettingsPanel({
             />
             {editingRole === null && hasActiveSessionApprovals ? (
               <section
-                aria-label="Active session approvals"
+                aria-label={t('session_settings.approvals_heading')}
                 data-session-approvals-section
                 className="border-t border-border py-4"
               >
                 <div className="mb-2.5">
                   <h3 className="text-caption font-medium text-primary">
-                    Active session approvals
+                    {t('session_settings.approvals_heading')}
                   </h3>
                   <p className="mt-0.5 text-caption text-tertiary">
-                    Temporary overrides granted during this session.
+                    {t('session_settings.approvals_subtitle')}
                   </p>
                 </div>
                 <ul className="divide-y divide-border overflow-hidden rounded-card border border-border bg-surface">
@@ -362,21 +368,23 @@ export function SessionSettingsPanel({
                     >
                       <div className="min-w-0">
                         <p className="truncate text-caption font-medium text-primary">
-                          Read-only consultations
+                          {t('session_settings.approvals_ro_title')}
                         </p>
                         <p className="truncate text-caption text-secondary">
-                          Auto-approved in this session
+                          {t('session_settings.approvals_ro_desc')}
                         </p>
                       </div>
                       {onRevokeDelegationPolicy ? (
                         <button
                           type="button"
                           disabled={sessionRevoking}
-                          aria-label="Reset read-only consultation auto-approval"
+                          aria-label={t('session_settings.approvals_ro_reset_aria')}
                           onClick={() => revokePolicy('ro', { kind: 'read_only_auto_approve' })}
                           className="pact-pressable h-7 shrink-0 cursor-pointer rounded-control border border-border bg-surface-raised px-2.5 text-caption font-medium text-secondary transition-colors hover:border-border-strong hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
                         >
-                          {revokingPolicyKey === `${liveSession?.id}:ro` ? 'Resetting…' : 'Reset'}
+                          {revokingPolicyKey === `${liveSession?.id}:ro`
+                            ? t('common.resetting')
+                            : t('common.reset')}
                         </button>
                       ) : null}
                     </li>
@@ -388,25 +396,25 @@ export function SessionSettingsPanel({
                     >
                       <div className="min-w-0">
                         <p className="truncate text-caption font-medium text-primary">
-                          Per-message delegation limit
+                          {t('session_settings.approvals_limit_title')}
                         </p>
                         <p className="truncate text-caption text-secondary">
-                          Disabled in this session
+                          {t('session_settings.approvals_limit_desc')}
                         </p>
                       </div>
                       {onRevokeDelegationPolicy ? (
                         <button
                           type="button"
                           disabled={sessionRevoking}
-                          aria-label="Reset per-message delegation limits"
+                          aria-label={t('session_settings.approvals_limit_reset_aria')}
                           onClick={() =>
                             revokePolicy('limit', { kind: 'delegation_limit_disabled' })
                           }
                           className="pact-pressable h-7 shrink-0 cursor-pointer rounded-control border border-border bg-surface-raised px-2.5 text-caption font-medium text-secondary transition-colors hover:border-border-strong hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
                         >
                           {revokingPolicyKey === `${liveSession?.id}:limit`
-                            ? 'Resetting…'
-                            : 'Reset'}
+                            ? t('common.resetting')
+                            : t('common.reset')}
                         </button>
                       ) : null}
                     </li>
@@ -419,17 +427,19 @@ export function SessionSettingsPanel({
                     >
                       <div className="min-w-0">
                         <p className="truncate text-caption font-medium text-primary">
-                          @{grant.slug} file edits
+                          {t('session_settings.approvals_write_title', { slug: grant.slug })}
                         </p>
                         <p className="truncate text-caption text-secondary">
-                          Allowed without asking in this session
+                          {t('session_settings.approvals_write_desc')}
                         </p>
                       </div>
                       {onRevokeDelegationPolicy ? (
                         <button
                           type="button"
                           disabled={sessionRevoking}
-                          aria-label={`Reset edit auto-approval for @${grant.slug}`}
+                          aria-label={t('session_settings.approvals_write_reset_aria', {
+                            slug: grant.slug,
+                          })}
                           onClick={() =>
                             revokePolicy(`write:${grant.roleId}`, {
                               kind: 'write_role_grant',
@@ -439,8 +449,8 @@ export function SessionSettingsPanel({
                           className="pact-pressable h-7 shrink-0 cursor-pointer rounded-control border border-border bg-surface-raised px-2.5 text-caption font-medium text-secondary transition-colors hover:border-border-strong hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
                         >
                           {revokingPolicyKey === `${liveSession?.id}:write:${grant.roleId}`
-                            ? 'Resetting…'
-                            : 'Reset'}
+                            ? t('common.resetting')
+                            : t('common.reset')}
                         </button>
                       ) : null}
                     </li>
@@ -464,7 +474,7 @@ export function SessionSettingsPanel({
                 setProbeAgent(undefined)
               }}
             >
-              Cancel
+              {t('common.cancel')}
             </button>
             <button
               className="primary-action-button"
@@ -472,13 +482,15 @@ export function SessionSettingsPanel({
               form={roleEditorFormId}
               disabled={saving}
             >
-              Save role
+              {t('session_settings.save_role')}
             </button>
           </footer>
         ) : (
           <footer className="flex shrink-0 items-center justify-between gap-group border-t border-border bg-surface-raised px-panel py-3">
             <span className="text-caption text-tertiary">
-              {hasChanges ? 'Unsaved changes' : 'Up to date'}
+              {hasChanges
+                ? t('session_settings.unsaved_changes')
+                : t('session_settings.up_to_date')}
             </span>
             <button
               className="primary-action-button"
@@ -489,7 +501,7 @@ export function SessionSettingsPanel({
               onClick={() => onSave(settings)}
             >
               {saving ? <span className="primary-action-spinner" aria-hidden="true" /> : null}
-              {saving ? 'Saving' : 'Save changes'}
+              {saving ? t('session_settings.saving_short') : t('session_settings.save_changes')}
             </button>
           </footer>
         )

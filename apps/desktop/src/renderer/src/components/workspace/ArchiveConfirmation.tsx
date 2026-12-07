@@ -16,6 +16,8 @@ import type {
   WorkspaceArchiveReceipt,
 } from '@pact/contracts'
 
+import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
+
 interface ArchiveConfirmationProps {
   preview: WorkspaceArchivePreview
   busy: boolean
@@ -45,6 +47,7 @@ export function ArchiveConfirmation({
   onReview,
   onRemove,
 }: ArchiveConfirmationProps): React.JSX.Element {
+  const { t, tKey } = useI18n()
   const dialogRef = useRef<HTMLDialogElement>(null)
   const cancelRef = useRef<HTMLButtonElement>(null)
   const headingId = useId()
@@ -53,7 +56,7 @@ export function ArchiveConfirmation({
   const result = Boolean(receipt || error || uncertain)
   const blocked = Boolean(preview.blockedReason)
   const canRemove = onRemove && (blocked || result)
-  const subject = preview.scope.kind === 'session' ? 'Session' : 'Project'
+  const isProject = preview.scope.kind === 'project'
   const worktree = preview.worktree
   const hasTasks = preview.tasks.length > 0
   const dirtyCount = worktree?.dirtyFileCount ?? 0
@@ -85,6 +88,15 @@ export function ArchiveConfirmation({
       if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus()
     }
   }, [])
+
+  const previewDisplayTitle = resolveDisplayTitle(preview.title, preview.titlePlaceholderKind, t)
+  const blockedText = preview.blockedReasonKey
+    ? (tKey(preview.blockedReasonKey, preview.blockedReasonParams) ?? preview.blockedReason)
+    : preview.blockedReason
+  const receiptMessage = receipt?.messageKey
+    ? (tKey(receipt.messageKey, receipt.messageParams) ?? receipt.message)
+    : receipt?.message
+
   return (
     <dialog
       ref={dialogRef}
@@ -101,20 +113,20 @@ export function ArchiveConfirmation({
         <Archive aria-hidden="true" className="size-5 text-secondary" strokeWidth={1.75} />
         <h2 id={headingId} className="text-subtitle font-medium">
           {blocked
-            ? 'Cannot archive yet'
+            ? t('archive.confirm.title_blocked')
             : result
-              ? 'Archive not completed'
+              ? t('archive.confirm.title_incomplete')
               : busy
                 ? worktree && worktreeDisposition === 'remove'
-                  ? 'Removing worktree and archiving'
-                  : 'Stopping before archiving'
+                  ? t('archive.confirm.title_removing_wt')
+                  : t('archive.confirm.title_stopping')
                 : worktree && !hasTasks
-                  ? 'Archive worktree session?'
-                  : 'Stop and archive?'}
+                  ? t('archive.confirm.title_wt')
+                  : t('archive.confirm.title_stop')}
         </h2>
         <button
           type="button"
-          aria-label="Close archive confirmation"
+          aria-label={t('archive.confirm.close_aria')}
           disabled={busy}
           onClick={onCancel}
           className="pact-archive-close text-secondary hover:bg-surface-muted hover:text-primary disabled:opacity-45"
@@ -123,7 +135,7 @@ export function ArchiveConfirmation({
         </button>
       </div>
       <div className="pact-archive-content">
-        <p className="pact-archive-target text-body font-medium">{preview.title}</p>
+        <p className="pact-archive-target text-body font-medium">{previewDisplayTitle}</p>
         {worktree ? (
           <p className="flex items-center gap-1.5 font-mono text-caption text-tertiary">
             <GitBranch
@@ -138,18 +150,18 @@ export function ArchiveConfirmation({
         ) : null}
         <p id={descriptionId} className="text-body text-secondary">
           {blocked
-            ? preview.blockedReason
+            ? blockedText
             : result
-              ? 'Not archived yet. Already stopped tasks stay stopped.'
+              ? t('archive.confirm.desc_incomplete')
               : busy
                 ? worktree && worktreeDisposition === 'remove'
-                  ? 'Closing worktree processes and removing the checkout directory.'
-                  : 'Stopping active tasks and saving work.'
-                : subject === 'Project'
-                  ? `Archiving this project will stop its ${preview.tasks.length === 1 ? 'active session' : `${preview.tasks.length} active sessions`} first.`
+                  ? t('archive.confirm.desc_removing_wt')
+                  : t('archive.confirm.desc_stopping')
+                : isProject
+                  ? t('archive.confirm.desc_project', { count: preview.tasks.length })
                   : worktree && !hasTasks
-                    ? 'Choose whether to keep or remove this Session’s isolated worktree on disk.'
-                    : 'This session is still active. Pact will stop its task before archiving it.'}
+                    ? t('archive.confirm.desc_wt')
+                    : t('archive.confirm.desc_session')}
         </p>
         {worktree && !blocked && !result ? (
           worktree.status === 'missing' ? (
@@ -159,7 +171,7 @@ export function ArchiveConfirmation({
                 className="mt-0.5 size-3.5 shrink-0"
                 strokeWidth={1.9}
               />
-              <span>Worktree directory is already missing on disk.</span>
+              <span>{t('archive.confirm.wt_missing')}</span>
             </div>
           ) : worktree.statusUnavailableReason ? (
             <div className="flex items-start gap-2 rounded-control bg-status-warning-muted px-3 py-2 text-caption text-status-warning-foreground">
@@ -181,19 +193,19 @@ export function ArchiveConfirmation({
                 <p className="font-medium">
                   {[
                     dirtyCount > 0
-                      ? `${dirtyCount} uncommitted ${dirtyCount === 1 ? 'file' : 'files'}`
+                      ? t('archive.confirm.wt_dirty', { count: dirtyCount })
                       : undefined,
                     aheadCount > 0 && !worktree.mergedCommitOid
-                      ? `${aheadCount} unmerged ${aheadCount === 1 ? 'commit' : 'commits'} ahead of ${worktree.baseRef}`
+                      ? t('archive.confirm.wt_ahead', {
+                          count: aheadCount,
+                          baseRef: worktree.baseRef,
+                        })
                       : undefined,
                   ]
                     .filter(Boolean)
                     .join(' · ')}
                 </p>
-                <p className="mt-0.5 opacity-90">
-                  Removing the worktree deletes its working directory and uncommitted changes on
-                  disk.
-                </p>
+                <p className="mt-0.5 opacity-90">{t('archive.confirm.wt_delete_warning')}</p>
               </div>
             </div>
           ) : (
@@ -206,17 +218,18 @@ export function ArchiveConfirmation({
               <span>
                 {mergedCleanly && worktree.mergedCommitOid ? (
                   <>
-                    Squash-merged into{' '}
+                    {t('archive.confirm.wt_merged_clean_prefix')}
                     <span className="font-mono text-primary">{worktree.baseRef}</span> (
                     <span className="font-mono text-primary">
                       {worktree.mergedCommitOid.slice(0, 7)}
                     </span>
-                    ) with no uncommitted changes.
+                    ){t('archive.confirm.wt_merged_clean_suffix')}
                   </>
                 ) : (
                   <>
-                    Worktree is clean and has no unmerged commits ahead of{' '}
-                    <span className="font-mono text-primary">{worktree.baseRef}</span>.
+                    {t('archive.confirm.wt_clean_prefix')}
+                    <span className="font-mono text-primary">{worktree.baseRef}</span>
+                    {t('archive.confirm.wt_clean_suffix')}
                   </>
                 )}
               </span>
@@ -224,27 +237,30 @@ export function ArchiveConfirmation({
           )
         ) : null}
         {preview.tasks.length > 0 ? (
-          <ul className="pact-archive-tasks" aria-label="Affected Sessions">
+          <ul
+            className="pact-archive-tasks"
+            aria-label={t('archive.confirm.affected_sessions_aria')}
+          >
             {preview.tasks.map((task) => {
               const outcome = receipt?.tasks.find(
                 (item) => item.sessionId === task.sessionId,
               )?.outcome
               const label =
                 outcome === 'stopped'
-                  ? 'Stopped'
+                  ? t('archive.confirm.task_stopped')
                   : outcome === 'finished'
-                    ? 'Finished'
+                    ? t('archive.confirm.task_finished')
                     : outcome === 'failed'
-                      ? 'Needs checking'
+                      ? t('archive.confirm.task_failed')
                       : outcome === 'unresolved'
-                        ? 'Not confirmed'
+                        ? t('archive.confirm.task_unresolved')
                         : busy
-                          ? 'Stopping…'
+                          ? t('archive.confirm.task_stopping')
                           : task.state === 'preparing'
-                            ? 'Preparing'
+                            ? t('archive.confirm.task_preparing')
                             : task.state === 'continuing'
-                              ? 'Continuing'
-                              : 'Running'
+                              ? t('archive.confirm.task_continuing')
+                              : t('archive.confirm.task_running')
               return (
                 <li key={task.sessionId}>
                   {outcome === 'stopped' || outcome === 'finished' ? (
@@ -266,7 +282,9 @@ export function ArchiveConfirmation({
                       strokeWidth={1.75}
                     />
                   )}
-                  <span className="pact-archive-task-title text-body">{task.title}</span>
+                  <span className="pact-archive-task-title text-body">
+                    {resolveDisplayTitle(task.title, task.titlePlaceholderKind, t)}
+                  </span>
                   <span className="pact-archive-task-state text-caption text-secondary">
                     {label}
                   </span>
@@ -276,7 +294,10 @@ export function ArchiveConfirmation({
           </ul>
         ) : null}
         {preview.terminals && preview.terminals.length > 0 ? (
-          <ul className="pact-archive-tasks" aria-label="Affected Terminals">
+          <ul
+            className="pact-archive-tasks"
+            aria-label={t('archive.confirm.affected_terminals_aria')}
+          >
             {preview.terminals.map((terminal) => (
               <li key={terminal.terminalId}>
                 <SquareTerminal
@@ -284,23 +305,29 @@ export function ArchiveConfirmation({
                   className="size-4 shrink-0 text-secondary"
                   strokeWidth={1.75}
                 />
-                <span className="pact-archive-task-title text-body">{terminal.title}</span>
+                <span className="pact-archive-task-title text-body">
+                  {terminal.defaultTitleIndex
+                    ? t('placeholder.terminal', { index: String(terminal.defaultTitleIndex) })
+                    : terminal.title}
+                </span>
                 <span className="pact-archive-task-state text-caption text-secondary">
                   {terminal.foregroundCommand ??
-                    (terminal.hasActiveChild ? 'Active command' : 'Open shell')}
+                    (terminal.hasActiveChild
+                      ? t('archive.confirm.terminal_active')
+                      : t('archive.confirm.terminal_open'))}
                 </span>
               </li>
             ))}
           </ul>
         ) : null}
-        {error || receipt?.message ? (
+        {error || receiptMessage ? (
           <p className="pact-archive-error text-body text-danger" role="alert">
-            {error ?? receipt?.message}
+            {error ?? receiptMessage}
           </p>
         ) : null}
         {worktree && !blocked && !result ? (
           <fieldset className="m-0 space-y-2 border-0 p-0">
-            <legend className="sr-only">Worktree cleanup option</legend>
+            <legend className="sr-only">{t('archive.confirm.wt_option_legend')}</legend>
             <label
               className={`block w-full cursor-pointer rounded-card border p-3 text-left transition-colors has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-focus ${
                 worktreeDisposition === 'keep'
@@ -318,16 +345,17 @@ export function ArchiveConfirmation({
                 className="sr-only"
               />
               <div className="flex items-center justify-between gap-2">
-                <span className="text-body font-medium text-primary">Keep worktree on disk</span>
+                <span className="text-body font-medium text-primary">
+                  {t('archive.confirm.wt_keep_title')}
+                </span>
                 {!mergedCleanly ? (
                   <span className="rounded-pill bg-surface-muted px-2 py-0.5 text-[11px] font-medium text-secondary">
-                    Recommended
+                    {t('common.recommended')}
                   </span>
                 ) : null}
               </div>
               <p className="mt-1 text-caption leading-relaxed text-secondary">
-                Preserves the directory and branch so you can inspect it later or reuse it in a new
-                session. Undo stays available.
+                {t('archive.confirm.wt_keep_desc')}
               </p>
             </label>
 
@@ -349,27 +377,26 @@ export function ArchiveConfirmation({
               />
               <div className="flex items-center justify-between gap-2">
                 <span className="text-body font-medium text-primary">
-                  Archive and remove worktree
+                  {t('archive.confirm.wt_remove_title')}
                 </span>
-                <span className="text-[11px] font-medium text-danger">Permanent</span>
+                <span className="text-[11px] font-medium text-danger">
+                  {t('archive.confirm.permanent')}
+                </span>
               </div>
               <p className="mt-1 text-caption leading-relaxed text-secondary">
-                Closes terminals rooted in this worktree and removes the directory from disk. Chat
-                history stays saved, but{' '}
-                <strong className="font-medium text-primary">Undo is disabled</strong>.
+                {t('archive.confirm.wt_remove_desc_before')}
+                <strong className="font-medium text-primary">
+                  {t('archive.confirm.wt_remove_desc_strong')}
+                </strong>
+                {t('archive.confirm.wt_remove_desc_after')}
               </p>
             </label>
           </fieldset>
         ) : !blocked && !result ? (
-          <p className="text-caption text-secondary">
-            Conversation history and saved files are kept. You can undo archiving without restarting
-            tasks.
-          </p>
+          <p className="text-caption text-secondary">{t('archive.confirm.history_kept')}</p>
         ) : null}
         {canRemove ? (
-          <p className="text-caption text-secondary">
-            Removing from the sidebar only hides this item while history stays saved.
-          </p>
+          <p className="text-caption text-secondary">{t('archive.confirm.sidebar_remove_hint')}</p>
         ) : null}
       </div>
       <div className="pact-archive-actions">
@@ -380,7 +407,7 @@ export function ArchiveConfirmation({
           onClick={onCancel}
           className="h-9 rounded-control px-panel text-body font-medium text-secondary hover:bg-surface-muted hover:text-primary disabled:opacity-45"
         >
-          {result || blocked ? 'Close' : 'Cancel'}
+          {result || blocked ? t('common.close') : t('common.cancel')}
         </button>
         {!blocked ? (
           <button
@@ -405,23 +432,23 @@ export function ArchiveConfirmation({
           >
             {busy && !removing
               ? result
-                ? 'Checking…'
+                ? t('common.checking')
                 : worktree && worktreeDisposition === 'remove'
-                  ? 'Deleting…'
-                  : 'Stopping…'
+                  ? t('archive.confirm.cta_deleting')
+                  : t('archive.confirm.cta_stopping')
               : result
                 ? uncertain || receipt?.state === 'unresolved' || receipt?.state === 'stopping'
-                  ? 'Check status'
-                  : 'Review again'
+                  ? t('archive.confirm.cta_check_status')
+                  : t('archive.confirm.cta_review_again')
                 : worktree
                   ? worktreeDisposition === 'remove'
                     ? hasTasks
-                      ? 'Stop & delete worktree'
-                      : 'Archive & delete worktree'
+                      ? t('archive.confirm.cta_stop_delete_wt')
+                      : t('archive.confirm.cta_archive_delete_wt')
                     : hasTasks
-                      ? 'Stop and archive'
-                      : 'Archive Session'
-                  : 'Stop and archive'}
+                      ? t('archive.confirm.cta_stop_archive')
+                      : t('archive.confirm.cta_archive_session')
+                  : t('archive.confirm.cta_stop_archive')}
           </button>
         ) : null}
         {canRemove ? (
@@ -435,7 +462,7 @@ export function ArchiveConfirmation({
                 : 'h-9 rounded-control px-panel text-body font-medium text-secondary hover:bg-surface-muted hover:text-primary disabled:opacity-45'
             }
           >
-            {removing ? 'Removing…' : 'Remove from sidebar'}
+            {removing ? t('archive.confirm.cta_removing') : t('archive.confirm.cta_remove_sidebar')}
           </button>
         ) : null}
       </div>

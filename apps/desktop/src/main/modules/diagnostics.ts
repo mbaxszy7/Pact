@@ -16,7 +16,9 @@ import {
   type DiagnosticIdentity,
   type DiagnosticPacket,
   type DiagnosticStatus,
+  type SupportedUiLocale,
 } from '@pact/contracts'
+import { createNativeTranslator } from '@pact/i18n/native'
 
 import type { RendererTrust } from '../renderer-trust'
 
@@ -110,17 +112,19 @@ export class DiagnosticLogs {
     this.record({ operation: 'app', phase: 'started' })
   }
 
-  createMenuItem(): MenuItem {
+  createMenuItem(locale: SupportedUiLocale = 'en'): { item: MenuItem; release: () => void } {
     if (this.debugItems.size >= 2) throw new Error('Diagnostics menu capacity exceeded.')
+    const { t } = createNativeTranslator(locale)
     const debugItem = new MenuItem({
-      label: 'Debug logging (30 minutes)',
+      label: t('native.menu.debug_logging_30m'),
       type: 'checkbox',
+      checked: Boolean(this.debugUntil),
       click: (item) => this.setDebug(item.checked),
     })
     const submenu = new Menu()
     submenu.append(
       new MenuItem({
-        label: 'Open log folder',
+        label: t('native.menu.open_logs_folder'),
         click: () => {
           void shell
             .openPath(this.directory)
@@ -134,7 +138,12 @@ export class DiagnosticLogs {
     )
     submenu.append(debugItem)
     this.debugItems.add(debugItem)
-    return new MenuItem({ label: 'Diagnostics', submenu })
+    return {
+      item: new MenuItem({ label: t('native.menu.diagnostics'), submenu }),
+      release: () => {
+        this.debugItems.delete(debugItem)
+      },
+    }
   }
 
   record(event: DiagnosticEvent): void {

@@ -7,10 +7,12 @@ import type {
   SessionReminder,
   SessionReminderActionResult,
   SessionReminderState,
+  SupportedUiLocale,
 } from '@pact/contracts'
 import type { DiagnosticEvent } from '@pact/contracts/diagnostics'
 
 import { IPC_CHANNELS, sessionReminderStateSchema } from '@pact/contracts'
+import { createNativeTranslator } from '@pact/i18n/native'
 
 import type { RendererTrust } from '../../renderer-trust'
 import type { UtilityProcessClient } from '../../utility-process/client'
@@ -54,13 +56,14 @@ function agentLabel(agentId: SessionReminder['agentId']): string {
         : 'Pact'
 }
 
-function systemBody(reminder: SessionReminder): string {
+function systemBody(reminder: SessionReminder, locale: SupportedUiLocale): string {
+  const { t } = createNativeTranslator(locale)
   const agent = agentLabel(reminder.agentId)
   return reminder.category === 'needs_input'
-    ? `${agent} needs your input`
+    ? t('native.notification.needs_input.body', { agent })
     : reminder.category === 'failure'
-      ? `${agent} could not finish`
-      : `${agent} finished a reply`
+      ? t('native.notification.failure.body', { agent })
+      : t('native.notification.completed.body', { agent })
 }
 
 function compareReminders(left: SessionReminder, right: SessionReminder): number {
@@ -124,6 +127,7 @@ export class SessionNotificationController {
   private readonly unsubscribe: () => void
   private readonly unsubscribeVisibility: () => void
   private readonly recordDiagnostic: ((event: DiagnosticEvent) => void) | undefined
+  private readonly getLocale: () => SupportedUiLocale
   private readonly pruneTimer: ReturnType<typeof setInterval>
   private foregroundHandoffTimer: ReturnType<typeof setTimeout> | undefined
   private revision = 0
@@ -137,6 +141,7 @@ export class SessionNotificationController {
     options?: {
       subscribeVisibilityChanges?: (listener: () => void) => () => void
       recordDiagnostic?: (event: DiagnosticEvent) => void
+      getLocale?: () => SupportedUiLocale
     },
   ) {
     this.unsubscribe =
@@ -145,6 +150,7 @@ export class SessionNotificationController {
       options?.subscribeVisibilityChanges?.(() => this.acknowledgeVisibleSessions()) ??
       (() => undefined)
     this.recordDiagnostic = options?.recordDiagnostic
+    this.getLocale = options?.getLocale ?? (() => 'en')
     this.pruneTimer = setInterval(() => this.prune(), 60_000)
   }
 
@@ -395,7 +401,7 @@ export class SessionNotificationController {
     try {
       const notification = new Notification({
         title: app.getName(),
-        body: systemBody(reminder),
+        body: systemBody(reminder, this.getLocale()),
         silent: false,
       })
       const expiresAt = Date.now() + NATIVE_TTL_MS

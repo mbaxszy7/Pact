@@ -443,7 +443,6 @@ export interface UtilityProcessClient {
   subscribeTerminalState(listener: (event: TerminalStateEvent) => void): () => void
   subscribeTerminalPortRevoked?(listener: (event: TerminalPortRevokedEvent) => void): () => void
   subscribeUtilityExit?(listener: () => void): () => void
-  subscribeUtilityRecovered?(listener: () => void): () => void
   attachTerminalSubscriptionPort?(
     input: { subscriptionId: string; terminalId: string },
     port: MessagePortMain,
@@ -610,9 +609,6 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
   }
   subscribeUtilityExit(listener: () => void): () => void {
     return this.transport.subscribeUtilityExit(listener)
-  }
-  subscribeUtilityRecovered(listener: () => void): () => void {
-    return this.transport.subscribeUtilityRecovered(listener)
   }
   attachTerminalSubscriptionPort(
     input: { subscriptionId: string; terminalId: string },

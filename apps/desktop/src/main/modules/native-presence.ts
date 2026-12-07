@@ -31,7 +31,9 @@ import {
   type NativeQuitState,
   type NativeSessionRow,
   type RpcResult,
+  type SupportedUiLocale,
 } from '@pact/contracts'
+import { createNativeTranslator } from '@pact/i18n/native'
 
 import type { ApplicationIdentity } from '../application-identity'
 import type { RendererTrust } from '../renderer-trust'
@@ -306,6 +308,7 @@ export class NativePresence {
   private windowFlashing = false
   private readonly windowsBadgeCache = new Map<string, Electron.NativeImage>()
   private readError = false
+  private locale: SupportedUiLocale = 'en'
   private readonly removePresenceSubscription: () => void
 
   constructor(
@@ -351,6 +354,29 @@ export class NativePresence {
     app.on('activate', this.activate)
     app.on('second-instance', this.secondInstance)
     this.registerIpc()
+  }
+
+  setLocale(locale: SupportedUiLocale): void {
+    if (this.locale === locale) return
+    this.locale = locale
+    if (this.disposed) return
+    if (this.started) {
+      this.updateMenu()
+      if (this.notificationBadgeLabel) this.applyWindowsOverlayBadge()
+      if (process.platform === 'win32' && this.snapshot && !this.readError) {
+        void this.refresh()
+      }
+    }
+  }
+
+  private displayRowTitle(row: Pick<NativeSessionRow, 'title' | 'titlePlaceholderKind'>): string {
+    if (row.titlePlaceholderKind === 'session') {
+      return createNativeTranslator(this.locale).t('native.placeholder.session')
+    }
+    if (row.titlePlaceholderKind === 'side_chat') {
+      return createNativeTranslator(this.locale).t('native.placeholder.side_chat')
+    }
+    return row.title
   }
 
   start(): void {
@@ -601,9 +627,12 @@ export class NativePresence {
         icon = renderWindowsBadgeBitmap(this.notificationBadgeLabel)
         this.windowsBadgeCache.set(this.notificationBadgeLabel, icon)
       }
+      const { t } = createNativeTranslator(this.locale)
       this.window.setOverlayIcon(
         icon,
-        `${this.notificationBadgeLabel} unread Session notifications`,
+        this.notificationBadgeCount > 99
+          ? t('native.presence.overlay.unread_overflow')
+          : t('native.presence.overlay.unread', { count: this.notificationBadgeCount }),
       )
     } catch {
       /* Taskbar overlay is best-effort until the Windows shell handle is ready. */
@@ -666,14 +695,17 @@ export class NativePresence {
   async recoverStartup(): Promise<boolean> {
     while (!this.disposed && !this.systemEnding) {
       const running = this.utility.isRunning()
+      const { t } = createNativeTranslator(this.locale)
       const choice = await dialog.showMessageBox({
         type: 'error',
-        title: 'Pact couldn’t start',
-        message: 'Pact couldn’t load your window settings.',
+        title: t('native.dialog.startup_failed.title', { productName: this.identity.name }),
+        message: t('native.dialog.startup_retry.message'),
         detail: running
-          ? 'Your saved settings are intact. Click Retry to wait for the background service and try again.'
-          : 'The background service has stopped. Your saved settings are intact—exit Pact and open it again.',
-        buttons: running ? ['Retry', 'Exit Pact'] : ['Exit Pact'],
+          ? t('native.dialog.startup_retry.detail_running')
+          : t('native.dialog.startup_retry.detail_stopped'),
+        buttons: running
+          ? [t('native.dialog.retry'), t('native.dialog.exit_pact')]
+          : [t('native.dialog.exit_pact')],
         defaultId: 0,
         cancelId: running ? 1 : 0,
         noLink: true,
@@ -782,16 +814,17 @@ export class NativePresence {
     ) {
       this.shutdownNoticeShown = true
       this.fallbackTask ??= Promise.resolve()
-        .then(() =>
-          dialog.showMessageBox({
+        .then(() => {
+          const { t } = createNativeTranslator(this.locale)
+          return dialog.showMessageBox({
             type: 'warning',
-            title: 'Pact is still closing',
-            message: 'Pact is waiting for background tasks to exit.',
-            detail: 'Cleanup is still finishing. Pact will close automatically when done.',
-            buttons: ['OK'],
+            title: t('native.dialog.closing.title'),
+            message: t('native.dialog.closing.message'),
+            detail: t('native.dialog.closing.detail'),
+            buttons: [t('native.dialog.ok')],
             noLink: true,
-          }),
-        )
+          })
+        })
         .then(
           () => undefined,
           () => undefined,
@@ -865,23 +898,26 @@ export class NativePresence {
       !this.quitUiAvailable()
     ) {
       const state = this.quitState
+      const { t } = createNativeTranslator(this.locale)
       const detailLines: string[] = []
       if (state.message) detailLines.push(state.message)
-      if (state.activeCount > 0) detailLines.push(`Active items: ${state.activeCount}`)
+      if (state.activeCount > 0) {
+        detailLines.push(
+          t('native.dialog.fallback_quit.active_items', { count: state.activeCount }),
+        )
+      }
       for (const session of state.sessions.slice(0, 5)) {
-        detailLines.push(`• ${session.title} (${session.state})`)
+        detailLines.push(`• ${this.displayRowTitle(session)} (${session.state})`)
       }
       if (detailLines.length === 0) {
-        detailLines.push(
-          'The Pact interface is unavailable. Saved conversations and files remain on your device.',
-        )
+        detailLines.push(t('native.dialog.fallback_quit.default_detail'))
       }
       const result = await dialog.showMessageBox({
         type: 'warning',
-        title: 'Exit Pact?',
-        message: 'Exiting Pact may interrupt active tasks.',
+        title: t('native.dialog.fallback_quit.title'),
+        message: t('native.dialog.fallback_quit.message'),
         detail: detailLines.join('\n'),
-        buttons: ['Cancel', 'Exit Pact'],
+        buttons: [t('native.dialog.cancel'), t('native.dialog.exit_pact')],
         defaultId: 0,
         cancelId: 0,
         noLink: true,
@@ -952,17 +988,35 @@ export class NativePresence {
   }
 
   private label(row: NativeSessionRow): string {
-    const text = `${row.title} — ${row.projectName}`
+    const text = `${this.displayRowTitle(row)} — ${row.projectName}`
     return process.platform === 'win32' ? text.replaceAll('&', '&&') : text
   }
 
-  private groups(snapshot: NativePresenceSnapshot): { name: string; rows: NativeSessionRow[] }[] {
+  private groups(
+    snapshot: NativePresenceSnapshot,
+  ): { id: 'attention' | 'running' | 'recent'; name: string; rows: NativeSessionRow[] }[] {
+    const { t } = createNativeTranslator(this.locale)
     const seen = new Set<string>()
-    return [
-      { name: 'Needs attention', rows: snapshot.attention },
-      { name: 'Running', rows: snapshot.running },
-      { name: 'Recent sessions', rows: snapshot.recent },
-    ].map((group) => ({
+    return (
+      [
+        {
+          id: 'attention' as const,
+          name: t('native.presence.group.attention'),
+          rows: snapshot.attention,
+        },
+        {
+          id: 'running' as const,
+          name: t('native.presence.group.running'),
+          rows: snapshot.running,
+        },
+        {
+          id: 'recent' as const,
+          name: t('native.presence.group.recent'),
+          rows: snapshot.recent,
+        },
+      ] as const
+    ).map((group) => ({
+      id: group.id,
       name: group.name,
       rows: group.rows.filter((row) => {
         if (seen.has(row.sessionId)) return false
@@ -973,56 +1027,65 @@ export class NativePresence {
   }
 
   private updateMenu(): void {
+    const { t } = createNativeTranslator(this.locale)
     const items: Electron.MenuItemConstructorOptions[] = []
     const snapshot = this.snapshot
-    if (this.isClosing()) items.push({ label: 'Pact is exiting…', enabled: false })
-    else if (this.readError) items.push({ label: 'Session status is unavailable', enabled: false })
-    else if (!snapshot) items.push({ label: 'Loading sessions…', enabled: false })
+    if (this.isClosing()) items.push({ label: t('native.presence.exiting'), enabled: false })
+    else if (this.readError) items.push({ label: t('native.presence.unavailable'), enabled: false })
+    else if (!snapshot) items.push({ label: t('native.presence.loading'), enabled: false })
     else {
       for (const group of this.groups(snapshot)) {
         if (!group.rows.length) continue
         if (items.length) items.push({ type: 'separator' })
         items.push({
           label:
-            group.name === 'Needs attention'
-              ? `${group.name} (${snapshot.attentionTotal})`
-              : group.name,
+            group.id === 'attention' ? `${group.name} (${snapshot.attentionTotal})` : group.name,
           enabled: false,
         })
         for (const row of group.rows) {
           const sessionId = row.sessionId
           const prefix =
             row.state === 'preparing'
-              ? 'Starting · '
+              ? t('native.presence.state.starting')
               : row.state === 'approval'
-                ? 'Approval needed · '
+                ? t('native.presence.state.approval')
                 : row.state === 'input'
-                  ? 'Input needed · '
+                  ? t('native.presence.state.input')
                   : row.state === 'recovering'
-                    ? 'Recovery · '
+                    ? t('native.presence.state.recovery')
                     : ''
           items.push({
             label: `${prefix}${this.label(row)}`,
             click: () => this.navigate(sessionId),
           })
         }
-        if (group.name === 'Needs attention' && snapshot.attentionTotal > group.rows.length)
-          items.push({ label: 'View all in Pact…', click: () => this.showAttention() })
+        if (group.id === 'attention' && snapshot.attentionTotal > group.rows.length)
+          items.push({ label: t('native.presence.view_all'), click: () => this.showAttention() })
       }
-      if (!items.length) items.push({ label: 'No recently opened sessions', enabled: false })
+      if (!items.length) items.push({ label: t('native.presence.empty'), enabled: false })
     }
     items.push(
       { type: 'separator' },
-      { label: `Show ${this.identity.name}`, click: () => this.show() },
-      { label: 'Exit', enabled: !this.isClosing(), click: () => app.quit() },
+      {
+        label: t('native.presence.show_app', { appName: this.identity.name }),
+        click: () => this.show(),
+      },
+      { label: t('native.presence.exit'), enabled: !this.isClosing(), click: () => app.quit() },
     )
     this.menu = Menu.buildFromTemplate(items)
     if (this.publishShell && process.platform === 'darwin') app.dock?.setMenu(this.menu)
-    if (this.tray && this.isClosing()) this.tray.setToolTip(`${this.identity.name}\nExiting…`)
-    else if (this.tray && snapshot)
+    if (this.tray && this.isClosing()) {
+      this.tray.setToolTip(t('native.presence.tooltip.exiting', { appName: this.identity.name }))
+    } else if (this.tray && snapshot) {
       this.tray.setToolTip(
-        `${this.identity.name}\n${snapshot.running.length} running · ${snapshot.attentionTotal} ${snapshot.attentionTotal === 1 ? 'needs' : 'need'} attention`,
+        t('native.presence.tooltip.summary', {
+          count: snapshot.attentionTotal,
+          appName: this.identity.name,
+          running: snapshot.running.length,
+          attention: snapshot.attentionTotal,
+        }),
       )
+    }
   }
 
   private async updateJumpList(snapshot: NativePresenceSnapshot): Promise<void> {
@@ -1092,10 +1155,12 @@ export class NativePresence {
 
   private jumpListTask(row: NativeSessionRow): NonNullable<JumpListCategory['items']>[number] {
     const target = this.taskbarTarget!
+    const { t } = createNativeTranslator(this.locale)
+    const displayTitle = this.displayRowTitle(row)
     return {
       type: 'task',
-      title: `${row.title} — ${row.projectName}`,
-      description: `Open ${row.title}`.slice(0, 260),
+      title: `${displayTitle} — ${row.projectName}`,
+      description: t('native.presence.jumplist.open', { title: displayTitle }).slice(0, 260),
       program: target.program,
       args: this.taskArguments(row.sessionId),
       iconPath: target.iconPath,

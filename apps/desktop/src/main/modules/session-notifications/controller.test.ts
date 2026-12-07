@@ -93,7 +93,7 @@ function createEvent(overrides: {
   }
 }
 
-function createFixture() {
+function createFixture(options?: { getLocale?: () => 'en' | 'zh-Hans' }) {
   const visibleSessions = new Set<string>()
   let windowUsable = true
   let windowFocused = true
@@ -191,6 +191,7 @@ function createFixture() {
       recordDiagnostic: (event) => {
         diagnostics.push(event)
       },
+      ...(options?.getLocale ? { getLocale: options.getLocale } : {}),
     },
   )
   const disposeIpc = registerSessionNotificationIpcHandlers(trust, controller)
@@ -574,6 +575,52 @@ describe('SessionNotificationController & IPC', () => {
         body: 'Antigravity finished a reply',
         silent: false,
       })
+    } finally {
+      f.dispose()
+    }
+  })
+
+  it('localizes privacy-strict background OS notifications when active locale is zh-Hans', () => {
+    let activeLocale: 'en' | 'zh-Hans' = 'zh-Hans'
+    const f = createFixture({ getLocale: () => activeLocale })
+    try {
+      f.setWindowState({ focused: false })
+      f.emit(
+        createEvent({
+          id: 'zh-1',
+          sessionTitle: 'Top Secret Customer Repo',
+          agentId: 'codex',
+          category: 'needs_input',
+        }),
+      )
+      f.emit(
+        createEvent({
+          id: 'zh-2',
+          sessionTitle: 'Top Secret Customer Repo',
+          agentId: 'claude',
+          category: 'failure',
+        }),
+      )
+      f.emit(
+        createEvent({
+          id: 'zh-3',
+          sessionTitle: 'Top Secret Customer Repo',
+          agentId: 'agy',
+          category: 'completed',
+        }),
+      )
+      expect(harness.instances.map((instance) => instance.options)).toEqual([
+        { title: 'Pact', body: 'Codex 需要你的输入', silent: false },
+        { title: 'Pact', body: 'Claude Code 未能完成任务', silent: false },
+        { title: 'Pact', body: 'Antigravity 已完成回复', silent: false },
+      ])
+      for (const instance of harness.instances) {
+        expect(instance.options.body).not.toContain('Top Secret Customer Repo')
+      }
+
+      activeLocale = 'en'
+      f.emit(createEvent({ id: 'en-1', agentId: 'codex', category: 'completed' }))
+      expect(harness.instances.at(-1)?.options.body).toBe('Codex finished a reply')
     } finally {
       f.dispose()
     }

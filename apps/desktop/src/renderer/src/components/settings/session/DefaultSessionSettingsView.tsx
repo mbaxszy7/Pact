@@ -10,6 +10,7 @@ import {
   type RuntimePreparation,
 } from '@pact/contracts'
 
+import { useI18n } from '../../../i18n/LocaleProvider'
 import {
   deriveAgentAvailability,
   initialSessionSettings,
@@ -66,9 +67,9 @@ function resolveInitialDefaults(
   }
 }
 
-function SettingsSkeleton(): React.JSX.Element {
+function SettingsSkeleton({ label }: { label: string }): React.JSX.Element {
   return (
-    <div className="space-y-section" aria-busy="true" aria-label="Loading default settings">
+    <div className="space-y-section" aria-busy="true" aria-label={label}>
       {[0, 1, 2].map((item) => (
         <div key={item} className="h-28 animate-pulse rounded-card bg-surface-muted" />
       ))}
@@ -87,13 +88,14 @@ export function DefaultSessionSettingsView({
   onRetry,
   onSave,
 }: DefaultSessionSettingsViewProps): React.JSX.Element {
+  const { t } = useI18n()
   const [draft, setDraft] = useState<DefaultSessionSettings | undefined>(() =>
     editorState ? resolveInitialDefaults(editorState, runtimePreparation) : undefined,
   )
   const [editingRole, setEditingRole] = useState<EditingRoleTarget>(null)
   const [probeAgent, setProbeAgent] = useState<RuntimeAgentId | undefined>()
   const settings = draft ?? resolveInitialDefaults(editorState, runtimePreparation)
-  const agentAvailability = deriveAgentAvailability(runtimePreparation)
+  const agentAvailability = deriveAgentAvailability(runtimePreparation, t)
   const configuredAgents = resolveConfiguredAgents(settings)
   const requestedAgents =
     probeAgent && !configuredAgents.includes(probeAgent)
@@ -126,16 +128,16 @@ export function DefaultSessionSettingsView({
     <div className="mx-auto min-h-full w-full max-w-[48rem] px-section py-spacious sm:px-spacious">
       <header className="border-b border-border pb-section">
         <h1 className="text-title font-medium tracking-[-0.025em]">
-          {firstUse ? 'Set your default session' : 'Default session settings'}
+          {firstUse ? t('session_settings.first_use_title') : t('session_settings.title')}
         </h1>
         <p className="mt-group max-w-[68ch] text-body leading-relaxed text-secondary">
-          Inherited by new sessions. Existing sessions keep their own Lead Agent and custom roles.
+          {t('session_settings.subtitle')}
         </p>
       </header>
 
       {loading && !editorState ? (
         <div className="mt-section">
-          <SettingsSkeleton />
+          <SettingsSkeleton label={t('session_settings.loading_aria')} />
         </div>
       ) : null}
 
@@ -150,7 +152,7 @@ export function DefaultSessionSettingsView({
             type="button"
             onClick={onRetry}
           >
-            Try again
+            {t('common.retry')}
           </button>
         </div>
       ) : null}
@@ -160,13 +162,13 @@ export function DefaultSessionSettingsView({
           className="mt-section flex flex-wrap items-center justify-between gap-group rounded-control bg-status-warning-muted px-group py-2 text-caption text-status-warning-foreground"
           role="alert"
         >
-          <span>{loadError} Existing selections are still shown.</span>
+          <span>{t('session_settings.existing_shown', { error: loadError })}</span>
           <button
             className="h-7 rounded-control px-2 font-medium hover:bg-surface-raised/40"
             type="button"
             onClick={onRetry}
           >
-            Try again
+            {t('common.retry')}
           </button>
         </div>
       ) : null}
@@ -196,9 +198,7 @@ export function DefaultSessionSettingsView({
                   {saveError}
                 </p>
               ) : (
-                <p>
-                  Only 1 ready CLI is required — roles can share the same CLI with different models.
-                </p>
+                <p>{t('session_settings.footer_hint')}</p>
               )}
             </div>
             <button
@@ -217,7 +217,11 @@ export function DefaultSessionSettingsView({
               onClick={() => onSave(settings)}
             >
               {saving ? <span className="primary-action-spinner" aria-hidden="true" /> : null}
-              {saving ? 'Saving defaults' : firstUse ? 'Save and enter Pact' : 'Save defaults'}
+              {saving
+                ? t('session_settings.saving_defaults')
+                : firstUse
+                  ? t('session_settings.save_enter')
+                  : t('session_settings.save_defaults')}
             </button>
           </footer>
         </div>
@@ -229,12 +233,13 @@ export function DefaultSessionSettingsView({
 export function DefaultSessionOnboardingView(
   props: Omit<DefaultSessionSettingsViewProps, 'firstUse'>,
 ): React.JSX.Element {
+  const { t } = useI18n()
   return (
     <section className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-canvas text-primary">
       <header className="pact-titlebar h-12 shrink-0 border-b border-border bg-canvas">
         <div className="pact-titlebar-content flex h-full items-center justify-between px-section">
           <span className="text-body font-medium tracking-[-0.015em]">Pact</span>
-          <span className="text-caption text-tertiary">Final setup</span>
+          <span className="text-caption text-tertiary">{t('session_settings.final_setup')}</span>
         </div>
       </header>
       <div className="min-h-0 flex-1 overflow-auto bg-surface">

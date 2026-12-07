@@ -1,8 +1,12 @@
 import { ArrowLeft, FolderOpen, Plus } from 'lucide-react'
 
 import type { RuntimeAgentId, RuntimeAgentReadiness, RuntimePreparation } from '@pact/contracts'
+import type { I18nRuntime } from '@pact/i18n'
 
 import { RUNTIME_MINIMUM_VERSIONS } from '@pact/contracts'
+import { createI18n } from '@pact/i18n'
+
+import { useI18n } from '../../i18n/LocaleProvider'
 
 interface RuntimePreparationViewProps {
   preparation?: RuntimePreparation | undefined
@@ -16,90 +20,95 @@ interface RuntimePreparationViewProps {
   onChooseExecutable: (agentId: RuntimeAgentId) => void
 }
 
-const agentCopy = {
-  claude: {
-    name: 'Claude Code',
-    mark: 'C',
-    install: 'Install Claude Code, then run claude auth login in your terminal.',
-  },
-  codex: {
-    name: 'Codex',
-    mark: 'X',
-    install: 'Install Codex, then run codex login in your terminal.',
-  },
-  agy: {
-    name: 'Antigravity',
-    mark: 'A',
-    install: 'Install Antigravity CLI, then run agy in your terminal to sign in.',
-  },
+const agentMeta = {
+  claude: { name: 'Claude Code', mark: 'C', installKey: 'onboarding.install.claude' as const },
+  codex: { name: 'Codex', mark: 'X', installKey: 'onboarding.install.codex' as const },
+  agy: { name: 'Antigravity', mark: 'A', installKey: 'onboarding.install.agy' as const },
 } as const
-
-function formatAgentNames(names: readonly string[]): string {
-  if (names.length === 0) return ''
-  if (names.length === 1) return names[0] ?? ''
-  if (names.length === 2) return `${names[0]} and ${names[1]}`
-  return `${names.slice(0, -1).join(', ')}, and ${names[names.length - 1]}`
-}
 
 function statusCopy(
   agent: RuntimeAgentReadiness | undefined,
   loading: boolean,
+  t: I18nRuntime['t'],
 ): {
   label: string
   detail: string
   tone: 'checking' | 'ready' | 'warning' | 'danger'
 } {
-  if (!agent)
+  if (!agent) {
     return loading
-      ? { label: 'Checking', detail: 'Finding the local CLI…', tone: 'checking' }
-      : { label: 'Not checked', detail: 'Pact could not check this agent.', tone: 'warning' }
+      ? {
+          label: t('onboarding.status.checking'),
+          detail: t('onboarding.status.checking_detail'),
+          tone: 'checking',
+        }
+      : {
+          label: t('onboarding.status.not_checked'),
+          detail: t('onboarding.status.not_checked_detail'),
+          tone: 'warning',
+        }
+  }
   switch (agent.state) {
     case 'ready':
-      return { label: 'Ready', detail: 'Signed in and ready to use.', tone: 'ready' }
+      return {
+        label: t('onboarding.status.ready'),
+        detail: t('onboarding.status.ready_detail'),
+        tone: 'ready',
+      }
     case 'missing':
       return {
-        label: 'Not installed',
+        label: t('onboarding.status.missing'),
         detail: agent.executablePath
-          ? (agent.detail ?? agentCopy[agent.agentId].install)
+          ? (agent.detail ?? t(agentMeta[agent.agentId].installKey))
           : agent.detail && agent.detail !== 'No executable was found.'
             ? agent.detail
-            : agentCopy[agent.agentId].install,
+            : t(agentMeta[agent.agentId].installKey),
         tone: 'danger',
       }
     case 'unsupported_version':
       return {
-        label: 'Upgrade required',
+        label: t('onboarding.status.upgrade'),
         detail:
           agent.detail ??
-          `Requires version ${RUNTIME_MINIMUM_VERSIONS[agent.agentId]} or later. Upgrade ${agentCopy[agent.agentId].name}, then check again.`,
+          t('onboarding.status.upgrade_detail', {
+            minVersion: RUNTIME_MINIMUM_VERSIONS[agent.agentId],
+            agent: agentMeta[agent.agentId].name,
+          }),
         tone: 'warning',
       }
     case 'authentication_required':
       return {
-        label: agent.agentId === 'claude' ? 'Setup required' : 'Sign-in required',
+        label:
+          agent.agentId === 'claude'
+            ? t('onboarding.status.setup_required')
+            : t('onboarding.status.signin_required'),
         detail:
           agent.detail ??
           (agent.agentId === 'claude'
-            ? 'Sign in or configure a compatible API backend, then check again.'
+            ? t('onboarding.status.claude_auth')
             : agent.agentId === 'agy'
-              ? 'Run agy in your terminal to sign in, then check again.'
-              : 'Run codex login, then check again.'),
+              ? t('onboarding.status.agy_auth')
+              : t('onboarding.status.codex_auth')),
         tone: 'warning',
       }
     case 'startup_failed':
       return {
-        label: 'Could not start',
-        detail: agent.detail ?? 'Check this installation, then try again.',
+        label: t('onboarding.status.startup_failed'),
+        detail: agent.detail ?? t('onboarding.status.startup_failed_detail'),
         tone: 'danger',
       }
     case 'cannot_verify':
       return {
-        label: 'Could not verify',
-        detail: agent.detail ?? 'Pact could not confirm this CLI is ready.',
+        label: t('onboarding.status.cannot_verify'),
+        detail: agent.detail ?? t('onboarding.status.cannot_verify_detail'),
         tone: 'warning',
       }
   }
-  return { label: 'Could not verify', detail: 'Pact could not read this status.', tone: 'warning' }
+  return {
+    label: t('onboarding.status.cannot_verify'),
+    detail: t('onboarding.status.unreadable_detail'),
+    tone: 'warning',
+  }
 }
 
 const statusClasses = {
@@ -116,12 +125,13 @@ function AgentBridge({
   preparation?: RuntimePreparation | undefined
   loading: boolean
 }): React.JSX.Element {
+  const { t } = useI18n()
   const readyCount = preparation?.agents.filter((agent) => agent.state === 'ready').length ?? 0
   return (
     <div
       className="runtime-bridge"
       data-loading={loading}
-      aria-label={`${readyCount} of 3 agents ready`}
+      aria-label={t('onboarding.bridge_aria', { readyCount })}
     >
       <span className="runtime-bridge-node bg-speaker-claude text-speaker-claude-foreground">
         C
@@ -157,8 +167,9 @@ function RuntimeRow({
   choosing: boolean
   onChooseExecutable: (agentId: RuntimeAgentId) => void
 }): React.JSX.Element {
-  const status = statusCopy(loading ? undefined : readiness, loading)
-  const copy = agentCopy[agentId]
+  const { t } = useI18n()
+  const status = statusCopy(loading ? undefined : readiness, loading, t)
+  const copy = agentMeta[agentId]
   const hasExecutable = !loading && Boolean(readiness?.executablePath)
   return (
     <article
@@ -197,12 +208,14 @@ function RuntimeRow({
               disabled={choosing}
               onClick={() => onChooseExecutable(agentId)}
             >
-              {choosing ? 'Opening…' : 'Change path…'}
+              {choosing ? t('onboarding.opening') : t('onboarding.change_path')}
             </button>
           </div>
         ) : null}
         {!loading && readiness?.version ? (
-          <p className="mt-1 text-caption text-tertiary">Detected: {readiness.version}</p>
+          <p className="mt-1 text-caption text-tertiary">
+            {t('onboarding.detected_version', { version: readiness.version })}
+          </p>
         ) : null}
 
         {!hasExecutable && !loading && readiness ? (
@@ -213,7 +226,7 @@ function RuntimeRow({
             onClick={() => onChooseExecutable(agentId)}
           >
             <FolderOpen aria-hidden="true" className="size-4" strokeWidth={1.75} />
-            {choosing ? 'Opening…' : 'Locate manually…'}
+            {choosing ? t('onboarding.opening') : t('onboarding.locate_manually')}
           </button>
         ) : null}
 
@@ -223,12 +236,15 @@ function RuntimeRow({
   )
 }
 
+const defaultI18n = createI18n('en')
+
 export function runtimeReadinessUnavailableReason(
   agent: RuntimeAgentReadiness | undefined,
+  t: I18nRuntime['t'] = defaultI18n.t,
 ): string | undefined {
-  if (!agent) return 'Not checked'
+  if (!agent) return t('onboarding.status.not_checked')
   if (agent.state === 'ready') return undefined
-  return statusCopy(agent, false).label
+  return statusCopy(agent, false, t).label
 }
 
 export function RuntimePreparationView({
@@ -242,6 +258,7 @@ export function RuntimePreparationView({
   onContinue,
   onChooseExecutable,
 }: RuntimePreparationViewProps): React.JSX.Element {
+  const { t } = useI18n()
   const readiness = new Map(preparation?.agents.map((agent) => [agent.agentId, agent]))
   const readyCount = preparation?.agents.filter((agent) => agent.state === 'ready').length ?? 0
   const ready = readyCount >= 1
@@ -265,7 +282,7 @@ export function RuntimePreparationView({
                 onClick={onBack}
               >
                 <ArrowLeft aria-hidden="true" className="size-4" strokeWidth={1.75} />
-                Back to workspace
+                {t('onboarding.back_to_workspace')}
               </button>
             ) : null}
 
@@ -275,17 +292,18 @@ export function RuntimePreparationView({
                   id="runtime-preparation-title"
                   className="max-w-[14ch] text-title font-medium tracking-[-0.025em]"
                 >
-                  Connect your coding agents
+                  {t('onboarding.title')}
                 </h1>
                 <p className="mt-group max-w-[60ch] text-body leading-relaxed text-secondary">
-                  Uses Claude Code, Codex, and Antigravity installed on this device. Connect at
-                  least 1 to get started.
+                  {t('onboarding.subtitle')}
                 </p>
               </div>
               <div className="justify-self-start sm:justify-self-end">
                 <AgentBridge preparation={preparation} loading={loading} />
                 <p className="mt-2 text-center text-caption text-tertiary tabular-nums">
-                  {loading ? 'Checking locally…' : `${readyCount} of 3 ready · Minimum 1 required`}
+                  {loading
+                    ? t('onboarding.checking_locally')
+                    : t('onboarding.ready_summary', { readyCount })}
                 </p>
               </div>
             </div>
@@ -301,7 +319,7 @@ export function RuntimePreparationView({
                   type="button"
                   onClick={onRetry}
                 >
-                  Try again
+                  {t('common.retry')}
                 </button>
               </div>
             ) : null}
@@ -339,9 +357,9 @@ export function RuntimePreparationView({
                 <span className={ready ? 'text-status-ready-foreground' : 'text-secondary'}>
                   {ready
                     ? canReturnToWorkspace
-                      ? 'Ready to use in your sessions.'
-                      : 'Next: choose your default session settings.'
-                    : 'Connect at least one coding agent, then click Check again.'}
+                      ? t('onboarding.footer.ready_workspace')
+                      : t('onboarding.footer.ready_next')
+                    : t('onboarding.footer.connect_one')}
                 </span>
               </output>
               <button
@@ -354,12 +372,12 @@ export function RuntimePreparationView({
               >
                 {loading ? <span className="primary-action-spinner" aria-hidden="true" /> : null}
                 {loading
-                  ? 'Checking agents'
+                  ? t('onboarding.cta.checking')
                   : ready
                     ? canReturnToWorkspace
-                      ? 'Back to workspace'
-                      : 'Continue'
-                    : 'Check again'}
+                      ? t('onboarding.back_to_workspace')
+                      : t('onboarding.cta.continue')
+                    : t('onboarding.cta.check_again')}
               </button>
             </footer>
           </main>
@@ -380,24 +398,24 @@ export function RuntimeDegradedNotice({
   onReview: () => void
   onRetry: () => void
 }): React.JSX.Element | null {
+  const { t, formatters } = useI18n()
   const relevantSet = relevantAgentIds ? new Set(relevantAgentIds) : undefined
   const unavailable = preparation.agents.filter(
     (agent) => agent.state !== 'ready' && (!relevantSet || relevantSet.has(agent.agentId)),
   )
   if (unavailable.length === 0) return null
-  const unavailableNames = formatAgentNames(
-    unavailable.map((agent) => agentCopy[agent.agentId].name),
+  const unavailableNames = formatters.formatList(
+    unavailable.map((agent) => agentMeta[agent.agentId].name),
   )
-  const attentionVerb = unavailable.length === 1 ? 'needs' : 'need'
   const outdated = unavailable.filter((agent) => agent.state === 'unsupported_version')
-  const upgradeDetails = formatAgentNames(
+  const upgradeDetails = formatters.formatList(
     outdated.map(
-      (agent) => `${agentCopy[agent.agentId].name} ${RUNTIME_MINIMUM_VERSIONS[agent.agentId]}+`,
+      (agent) => `${agentMeta[agent.agentId].name} ${RUNTIME_MINIMUM_VERSIONS[agent.agentId]}+`,
     ),
   )
   const otherUnavailable = unavailable.filter((agent) => agent.state !== 'unsupported_version')
-  const otherUnavailableNames = formatAgentNames(
-    otherUnavailable.map((agent) => agentCopy[agent.agentId].name),
+  const otherUnavailableNames = formatters.formatList(
+    otherUnavailable.map((agent) => agentMeta[agent.agentId].name),
   )
   return (
     <div
@@ -412,18 +430,22 @@ export function RuntimeDegradedNotice({
           !
         </span>
         <p className="min-w-0 text-caption">
-          <strong className="font-medium">Agent actions paused.</strong>{' '}
+          <strong className="font-medium">{t('onboarding.degraded.paused')}</strong>{' '}
           {outdated.length > 0 ? (
             <>
-              Upgrade required: {upgradeDetails}.
+              {t('onboarding.degraded.upgrade_prefix', { details: upgradeDetails })}
               {otherUnavailable.length > 0
-                ? ` ${otherUnavailableNames} ${otherUnavailable.length === 1 ? 'needs' : 'need'} attention.`
+                ? ` ${t('onboarding.degraded.needs_attention', {
+                    count: otherUnavailable.length,
+                    names: otherUnavailableNames,
+                  })}`
                 : ''}
             </>
           ) : (
-            <>
-              {unavailableNames} {attentionVerb} attention.
-            </>
+            t('onboarding.degraded.needs_attention', {
+              count: unavailable.length,
+              names: unavailableNames,
+            })
           )}
         </p>
       </div>
@@ -433,14 +455,14 @@ export function RuntimeDegradedNotice({
           type="button"
           onClick={onRetry}
         >
-          Retry
+          {t('onboarding.degraded.retry')}
         </button>
         <button
           className="h-7 rounded-control border border-current px-2.5 text-caption font-medium hover:bg-surface-raised/50"
           type="button"
           onClick={onReview}
         >
-          Review setup
+          {t('onboarding.degraded.review_setup')}
         </button>
       </div>
     </div>

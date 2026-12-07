@@ -100,29 +100,27 @@ describe('@pact/i18n translator, plurals, interpolation & LRU Intl cache', () =>
     const en = createI18n('en')
     const zh = createI18n('zh-Hans')
 
-    expect(en.t('native.presence.overlay.attention', { count: 1 })).toBe(
-      '1 session needs attention',
+    expect(en.t('native.presence.overlay.unread', { count: 1 })).toBe(
+      '1 unread Session notification',
     )
-    expect(en.t('native.presence.overlay.attention', { count: 3 })).toBe(
-      '3 sessions need attention',
+    expect(en.t('native.presence.overlay.unread', { count: 3 })).toBe(
+      '3 unread Session notifications',
     )
-    expect(en.t('native.presence.overlay.attention', { count: 1240 })).toBe(
-      '1,240 sessions need attention',
+    expect(en.t('native.presence.overlay.unread', { count: 1240 })).toBe(
+      '1,240 unread Session notifications',
     )
-    expect(zh.t('native.presence.overlay.attention', { count: 1 })).toBe('1 个会话需要关注')
-    expect(zh.t('native.presence.overlay.attention', { count: 3 })).toBe('3 个会话需要关注')
+    expect(zh.t('native.presence.overlay.unread', { count: 1 })).toBe('1 条未读会话通知')
+    expect(zh.t('native.presence.overlay.unread', { count: 3 })).toBe('3 条未读会话通知')
 
     // Technical revision/ID numbers passed as strings must never gain thousands separators.
-    expect(en.t('locale.error.conflict', { revision: '12345' })).toBe(
-      'Language settings changed elsewhere (revision 12345). Try again.',
+    expect(en.t('native.dialog.fallback_quit.active_items', { count: '12345' })).toBe(
+      'Active items: 12345',
     )
-    expect(zh.t('locale.error.conflict', { revision: '12345' })).toBe(
-      '语言设置已在别处更改（版本 12345），请重试。',
+    expect(zh.t('native.dialog.fallback_quit.active_items', { count: '12345' })).toBe(
+      '进行中的任务：12345',
     )
 
-    expect(en.tKey('locale.error.unavailable')).toBe(
-      'Language settings are temporarily unavailable.',
-    )
+    expect(en.tKey('common.retry')).toBe('Try again')
     expect(en.tKey('unknown.missing.key')).toBeUndefined()
   })
 

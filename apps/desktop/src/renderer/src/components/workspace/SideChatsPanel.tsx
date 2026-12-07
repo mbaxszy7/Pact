@@ -519,7 +519,11 @@ export function SideChatsPanel({
   const depth = activeSideChatId ? 1 : 0
 
   return (
-    <section className="flex h-full min-h-0 flex-col bg-surface" aria-label="Side chats">
+    <section
+      className="flex h-full min-h-0 flex-col bg-surface"
+      data-side-chats-panel
+      aria-label="Side chats"
+    >
       <SideChatStage stageKey={stageKey} depth={depth}>
         {activeSideChatId ? (
           <div className="flex h-full min-h-0 flex-col">

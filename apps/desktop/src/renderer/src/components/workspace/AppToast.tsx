@@ -1,5 +1,7 @@
 import { CircleX, Info, TriangleAlert, X } from 'lucide-react'
 
+import { useI18n } from '../../i18n/LocaleProvider'
+
 export type AppToastTone = 'error' | 'warning' | 'info'
 
 export const APP_TOAST_DURATION_MS: Record<AppToastTone, number> = {
@@ -38,6 +40,7 @@ export function AppToast({
   tone: AppToastTone
   onDismiss: () => void
 }): React.JSX.Element {
+  const { t } = useI18n()
   const appearance = toastAppearance[tone]
   const Icon = appearance.icon
 
@@ -54,7 +57,7 @@ export function AppToast({
       <button
         className="grid size-7 shrink-0 place-items-center rounded-control text-current opacity-75 hover:bg-surface/40 hover:opacity-100 focus-visible:outline-2 focus-visible:outline-focus"
         type="button"
-        aria-label={`Dismiss ${tone} notification`}
+        aria-label={t('native_ui.toast.dismiss_aria')}
         onClick={onDismiss}
       >
         <X aria-hidden="true" className="size-3.5" strokeWidth={1.75} />

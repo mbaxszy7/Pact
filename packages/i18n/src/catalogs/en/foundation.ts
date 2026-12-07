@@ -1,29 +1,27 @@
 export const enFoundationCatalog = {
-  // Language settings & switchers
-  'settings.nav.default_session': 'Default session',
-  'settings.nav.general': 'General',
-  'settings.nav.appearance': 'Appearance',
-  'settings.nav.about_updates': 'About & updates',
-  'settings.general.title': 'General',
-  'settings.general.language.title': 'Language',
-  'settings.general.language.description': 'Choose the display language for Pact.',
-  'settings.general.language.follow_system': 'Follow system',
-  'settings.general.language.follow_system_resolved': 'Currently {language}',
-  'settings.general.language.reconcile_prompt':
-    'Couldn’t confirm the saved language. Check saved settings before changing it.',
-  'settings.general.language.reconcile_action': 'Check saved language',
-  'settings.general.language.retry_action': 'Retry',
-
   // Canonical placeholder defaults
   'placeholder.session': 'New session',
   'placeholder.side_chat': 'New side chat',
   'placeholder.terminal': 'Terminal {index}',
 
-  // Locale controller / repository structured errors
-  'locale.error.unavailable': 'Language settings are temporarily unavailable.',
-  'locale.error.conflict': 'Language settings changed elsewhere (revision {revision}). Try again.',
-  'locale.error.uncertain': 'Couldn’t confirm the language change. Reading saved settings.',
-  'locale.error.invalid': 'Language update is invalid.',
+  // Common actions
+  'common.cancel': 'Cancel',
+  'common.close': 'Close',
+  'common.retry': 'Try again',
+  'common.save': 'Save',
+  'common.saving': 'Saving…',
+  'common.saved': 'Saved',
+  'common.not_saved': 'Not saved',
+  'common.delete': 'Delete',
+  'common.edit': 'Edit',
+  'common.undo': 'Undo',
+  'common.previous': 'Previous',
+  'common.next': 'Next',
+  'common.reset': 'Reset',
+  'common.resetting': 'Resetting…',
+  'common.checking': 'Checking…',
+  'common.default': 'Default',
+  'common.recommended': 'Recommended',
 
   // Canonical collaboration notices (classified via @pact/contracts/collaboration-notices)
   'collaboration.notice.plan_sync_failed':
