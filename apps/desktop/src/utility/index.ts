@@ -280,6 +280,7 @@ async function bootstrap(
     openedDatabase.projectCatalogRepository,
     openedDatabase.sessionRepository,
     resolveSessionWorkspaceRoot,
+    openedDatabase.sessionWorktreeRepository,
   )
   const projectFileReader = new ProjectFileReader(
     openedDatabase.sessionRepository,

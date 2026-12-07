@@ -13,6 +13,8 @@ import { createNativeTranslator } from '@pact/i18n/native'
 
 import type { UtilityProcessClient } from '../../utility-process/client'
 
+import { NATIVE_DIRECTORY_LAUNCH_TIMEOUT_MS, NativeLaunchSlot } from './external-editor-launcher'
+
 export interface ProjectCatalogController {
   load(): Promise<RpcResult<ProjectCatalogState>>
   chooseAndAdd(owner?: BrowserWindow): Promise<RpcResult<ProjectCatalogState>>
@@ -26,15 +28,33 @@ export interface ProjectCatalogController {
   dispose(): void
 }
 
+const OPEN_DIRECTORY_FAIL_RESULT: RpcResult<{ opened: true }> = {
+  ok: false,
+  error: {
+    code: 'INTERNAL',
+    message: 'Couldn’t open the project folder. Try copying its path instead.',
+  },
+}
+
+function failOpenDirectoryResult(): RpcResult<{ opened: true }> {
+  return OPEN_DIRECTORY_FAIL_RESULT
+}
+
 class ElectronProjectCatalogController implements ProjectCatalogController {
-  private opening = false
   private disposed = false
-  private openDeadline: ReturnType<typeof setTimeout> | undefined
-  private cancelOpen: (() => void) | undefined
   constructor(
-    private readonly utilityClient: UtilityProcessClient,
+    private readonly utilityClient: Pick<
+      UtilityProcessClient,
+      | 'getProjectCatalog'
+      | 'addProjectDirectory'
+      | 'archiveProject'
+      | 'restoreProject'
+      | 'renameProject'
+      | 'readProjectContext'
+    >,
     private readonly nativeDialog: Dialog,
     private readonly getLocale: () => SupportedUiLocale = () => 'en',
+    private readonly launchSlot: NativeLaunchSlot = new NativeLaunchSlot(),
   ) {}
 
   load(): Promise<RpcResult<ProjectCatalogState>> {
@@ -73,7 +93,7 @@ class ElectronProjectCatalogController implements ProjectCatalogController {
     input: ProjectContextInput,
     confirmTrust: () => void,
   ): Promise<RpcResult<{ opened: true }>> {
-    if (this.opening || this.disposed)
+    if (this.disposed || !this.launchSlot.tryAcquire())
       return {
         ok: false,
         error: {
@@ -81,56 +101,54 @@ class ElectronProjectCatalogController implements ProjectCatalogController {
           message: 'A folder is already opening. Try again shortly.',
         },
       }
-    this.opening = true
+    let handedOffToNative = false
     try {
       const context = await this.utilityClient.readProjectContext(input)
       if (!context.ok) return context
-      if (this.disposed) throw new Error('Project catalog closed.')
+      if (this.disposed || this.launchSlot.isDisposed) throw new Error('Project catalog closed.')
       confirmTrust()
-      return await new Promise<RpcResult<{ opened: true }>>((resolve) => {
-        const fail = (): void =>
-          resolve({
-            ok: false,
-            error: {
-              code: 'INTERNAL',
-              message: 'Couldn’t open the project folder. Try copying its path instead.',
-            },
-          })
-        this.cancelOpen = fail
-        this.openDeadline = setTimeout(fail, 5_000)
-        void shell
-          .openPath(`${context.value.directoryPath}${sep}`)
-          .then((error) => (error ? fail() : resolve({ ok: true, value: { opened: true } })), fail)
-          .finally(() => {
-            clearTimeout(this.openDeadline)
-            this.openDeadline = undefined
-            this.cancelOpen = undefined
-            this.opening = false
-          })
-      })
+      handedOffToNative = true
+      return await this.launchSlot.runBounded(
+        NATIVE_DIRECTORY_LAUNCH_TIMEOUT_MS,
+        () =>
+          shell
+            .openPath(`${context.value.directoryPath}${sep}`)
+            .then(
+              (error): RpcResult<{ opened: true }> =>
+                error ? failOpenDirectoryResult() : { ok: true, value: { opened: true } },
+              failOpenDirectoryResult,
+            ),
+        failOpenDirectoryResult,
+      )
     } catch {
       return {
         ok: false,
         error: { code: 'INTERNAL', message: 'Couldn’t open the project folder.' },
       }
     } finally {
-      // A timed-out native launch retains its physical slot until shell.openPath settles.
-      if (!this.cancelOpen) this.opening = false
+      if (!handedOffToNative) this.launchSlot.releaseBeforeLaunch()
     }
   }
 
   dispose(): void {
     this.disposed = true
-    clearTimeout(this.openDeadline)
-    this.openDeadline = undefined
-    this.cancelOpen?.()
+    this.launchSlot.dispose()
   }
 }
 
 export function createProjectCatalogController(
-  utilityClient: UtilityProcessClient,
+  utilityClient: Pick<
+    UtilityProcessClient,
+    | 'getProjectCatalog'
+    | 'addProjectDirectory'
+    | 'archiveProject'
+    | 'restoreProject'
+    | 'renameProject'
+    | 'readProjectContext'
+  >,
   nativeDialog: Dialog = dialog,
   getLocale: () => SupportedUiLocale = () => 'en',
+  launchSlot: NativeLaunchSlot = new NativeLaunchSlot(),
 ): ProjectCatalogController {
-  return new ElectronProjectCatalogController(utilityClient, nativeDialog, getLocale)
+  return new ElectronProjectCatalogController(utilityClient, nativeDialog, getLocale, launchSlot)
 }

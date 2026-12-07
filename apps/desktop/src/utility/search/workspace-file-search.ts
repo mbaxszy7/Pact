@@ -2,9 +2,13 @@ import { readdir } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 
 import {
+  WORKSPACE_FILE_MENTION_MAX_RESULTS,
   WORKSPACE_SEARCH_MAX_FILE_RESULTS,
   WORKSPACE_SEARCH_MAX_SNIPPET_CHARS,
   WORKSPACE_SEARCH_MAX_TITLE_CHARS,
+  type WorkspaceFileMentionStatus,
+  type WorkspaceFileSearchHit,
+  type WorkspaceFileSearchResult as WorkspaceFileMentionSearchResult,
   type WorkspaceSearchHit,
 } from '@pact/contracts'
 import { tokenizeSearchQuery } from '@pact/persistence'
@@ -31,8 +35,11 @@ const NON_GIT_SKIP_DIRS = new Set([
   '.cache',
 ])
 
+const WORKSPACE_GIT_STATUS_MAX_BYTES = 256 * 1024
+
 interface CachedRootListing {
   readonly paths: readonly string[]
+  readonly changedStatus: ReadonlyMap<string, WorkspaceFileMentionStatus>
   readonly bytes: number
   readonly truncated: boolean
   readonly expiresAt: number
@@ -41,6 +48,7 @@ interface CachedRootListing {
 
 export interface WorkspaceFileListingResult {
   readonly paths: readonly string[]
+  readonly changedStatus?: ReadonlyMap<string, WorkspaceFileMentionStatus> | undefined
   readonly bytes: number
   readonly truncated: boolean
 }
@@ -144,6 +152,44 @@ export async function enumerateNonGitFiles(
   return { paths, bytes, truncated }
 }
 
+function mapPorcelainStatus(xy: string): WorkspaceFileMentionStatus {
+  const x = xy[0] ?? ' '
+  const y = xy[1] ?? ' '
+  if (xy === '??' || x === 'A' || y === 'A') return 'A'
+  if (x === 'R' || y === 'R') return 'R'
+  if (x === 'D' || y === 'D') return 'D'
+  return 'M'
+}
+
+export function parseGitPorcelainStatusZ(stdout: Buffer): {
+  statusByPath: Map<string, WorkspaceFileMentionStatus>
+  bytes: number
+} {
+  const text = stdout.toString('utf8')
+  const rawEntries = text.split('\0')
+  const statusByPath = new Map<string, WorkspaceFileMentionStatus>()
+  let bytes = 0
+  for (let index = 0; index < rawEntries.length; index += 1) {
+    const entry = rawEntries[index]
+    if (!entry || entry.length < 4 || entry[2] !== ' ') continue
+    const xy = entry.slice(0, 2)
+    const rawPath = entry.slice(3)
+    // In `git status --porcelain=v1 -z`, rename/copy entries emit a second NUL-delimited old path.
+    if (xy[0] === 'R' || xy[0] === 'C' || xy[1] === 'R' || xy[1] === 'C') {
+      index += 1
+    }
+    const normalized = normalizeRelativePath(rawPath)
+    if (!normalized || normalized.startsWith('../') || normalized.includes('\0')) continue
+    if (statusByPath.size >= WORKSPACE_FILE_LIST_MAX_PATHS) break
+    const status = mapPorcelainStatus(xy)
+    if (!statusByPath.has(normalized)) {
+      bytes += Buffer.byteLength(normalized, 'utf8') + 2
+    }
+    statusByPath.set(normalized, status)
+  }
+  return { statusByPath, bytes }
+}
+
 /**
  * Enumerates workspace files using the hardened `workspaceGitBuffer` runner (`shell: false`) for
  * Git repositories, falling back cleanly to bounded non-symlink BFS for plain directories.
@@ -153,19 +199,41 @@ async function defaultEnumerateWorkspaceRoot(
   signal: AbortSignal,
 ): Promise<WorkspaceFileListingResult> {
   try {
-    const result = await workspaceGitBuffer(
-      ['ls-files', '-z', '--cached', '--others', '--exclude-standard'],
-      root,
-      signal,
-      {
-        maxOutputBytes: WORKSPACE_FILE_LIST_MAX_BYTES,
-        timeoutMs: WORKSPACE_FILE_LIST_TIMEOUT_MS,
-        allowNonZero: true,
-        priority: 'interactive',
-      },
-    )
-    if (result.code === 0) {
-      return parseNullDelimitedGitPaths(result.stdout)
+    const [filesResult, statusResult] = await Promise.all([
+      workspaceGitBuffer(
+        ['ls-files', '-z', '--cached', '--others', '--exclude-standard'],
+        root,
+        signal,
+        {
+          maxOutputBytes: WORKSPACE_FILE_LIST_MAX_BYTES,
+          timeoutMs: WORKSPACE_FILE_LIST_TIMEOUT_MS,
+          allowNonZero: true,
+          priority: 'interactive',
+        },
+      ),
+      workspaceGitBuffer(
+        ['status', '--porcelain=v1', '-z', '--untracked-files=all'],
+        root,
+        signal,
+        {
+          maxOutputBytes: WORKSPACE_GIT_STATUS_MAX_BYTES,
+          timeoutMs: WORKSPACE_FILE_LIST_TIMEOUT_MS,
+          allowNonZero: true,
+          priority: 'interactive',
+        },
+      ).catch(() => undefined),
+    ])
+    if (filesResult.code === 0) {
+      const listing = parseNullDelimitedGitPaths(filesResult.stdout)
+      if (statusResult && statusResult.code === 0) {
+        const parsedStatus = parseGitPorcelainStatusZ(statusResult.stdout)
+        return {
+          ...listing,
+          changedStatus: parsedStatus.statusByPath,
+          bytes: listing.bytes + parsedStatus.bytes,
+        }
+      }
+      return listing
     }
   } catch (error) {
     if (signal.aborted) throw error
@@ -253,6 +321,36 @@ function buildFileHit(
     title: sliceBoundedText(base, WORKSPACE_SEARCH_MAX_TITLE_CHARS),
     ...(subtitle ? { subtitle } : {}),
     snippet,
+    ...(matchStart !== undefined && matchLength !== undefined && matchLength > 0
+      ? { matchStart, matchLength }
+      : {}),
+  }
+}
+
+function buildMentionFileHit(
+  filePath: string,
+  lowerTokens: readonly string[],
+  gitStatus?: WorkspaceFileMentionStatus,
+): WorkspaceFileSearchHit {
+  const name = sliceBoundedText(basename(filePath), WORKSPACE_SEARCH_MAX_TITLE_CHARS)
+  const dir = dirname(filePath)
+  const parentDir =
+    dir && dir !== '.' ? sliceBoundedText(dir, WORKSPACE_SEARCH_MAX_TITLE_CHARS) : ''
+  const lowerName = name.toLowerCase()
+  let matchStart: number | undefined
+  let matchLength: number | undefined
+  for (const token of lowerTokens) {
+    const idx = lowerName.indexOf(token)
+    if (idx !== -1 && (matchStart === undefined || idx < matchStart)) {
+      matchStart = idx
+      matchLength = Math.min(token.length, name.length - idx)
+    }
+  }
+  return {
+    path: filePath,
+    name,
+    parentDir,
+    ...(gitStatus ? { gitStatus } : {}),
     ...(matchStart !== undefined && matchLength !== undefined && matchLength > 0
       ? { matchStart, matchLength }
       : {}),
@@ -364,6 +462,92 @@ export class WorkspaceFileSearch {
     }
   }
 
+  /**
+   * Files-only Filename-First search for Composer `@` mentions, sharing the same bounded
+   * per-root listing cache (`effectiveCwd`, 15s TTL, 4 roots / 8 MiB).
+   * Empty query prioritizes uncommitted changed files (`M`/`A`/`R`), then workspace paths.
+   */
+  async searchFilesForMention(input: {
+    effectiveCwd: string
+    query: string
+    limit?: number | undefined
+    signal: AbortSignal
+  }): Promise<WorkspaceFileMentionSearchResult> {
+    const trimmedQuery = input.query.trim()
+    if (this.disposed || input.signal.aborted) {
+      return { query: trimmedQuery, hits: [], truncated: true }
+    }
+    const limit = Math.max(1, Math.min(WORKSPACE_FILE_MENTION_MAX_RESULTS, input.limit ?? 12))
+    const canonicalRoot = canonicalizePathSync(input.effectiveCwd)
+    const listing = await this.getOrLoadListing(canonicalRoot, input.signal)
+    if (input.signal.aborted) {
+      return { query: trimmedQuery, hits: [], truncated: true }
+    }
+
+    const tokens = tokenizeSearchQuery(trimmedQuery)
+    if (tokens.length === 0) {
+      const selected: string[] = []
+      const seen = new Set<string>()
+      const changedPaths = [...listing.changedStatus.entries()]
+        .filter(([, status]) => status !== 'D')
+        .map(([path]) => path)
+        .toSorted((left, right) => left.localeCompare(right))
+      for (const path of changedPaths) {
+        if (selected.length >= limit) break
+        seen.add(path)
+        selected.push(path)
+      }
+      for (const path of listing.paths) {
+        if (selected.length >= limit) break
+        if (seen.has(path)) continue
+        if (listing.changedStatus.get(path) === 'D') continue
+        seen.add(path)
+        selected.push(path)
+      }
+      const totalEligible = listing.paths.length
+      return {
+        query: '',
+        hits: selected.map((path) =>
+          buildMentionFileHit(path, [], listing.changedStatus.get(path)),
+        ),
+        truncated: listing.truncated || totalEligible > selected.length,
+      }
+    }
+
+    const lowerTokens = tokens.map((token) => token.toLowerCase())
+    const lowerQuery = lowerTokens.join(' ')
+    const matched: Array<{ path: string; rank: number; changed: boolean }> = []
+
+    for (const filePath of listing.paths) {
+      if (listing.changedStatus.get(filePath) === 'D') continue
+      const rank = rankFilePath(filePath, lowerQuery, lowerTokens)
+      if (rank !== null) {
+        matched.push({
+          path: filePath,
+          rank,
+          changed: listing.changedStatus.has(filePath),
+        })
+      }
+    }
+
+    matched.sort((a, b) => {
+      if (a.rank !== b.rank) return a.rank - b.rank
+      if (a.changed !== b.changed) return a.changed ? -1 : 1
+      if (a.path.length !== b.path.length) return a.path.length - b.path.length
+      return a.path.localeCompare(b.path)
+    })
+
+    const truncatedByLimit = matched.length > limit
+    const top = truncatedByLimit ? matched.slice(0, limit) : matched
+    return {
+      query: trimmedQuery,
+      hits: top.map((item) =>
+        buildMentionFileHit(item.path, lowerTokens, listing.changedStatus.get(item.path)),
+      ),
+      truncated: listing.truncated || truncatedByLimit,
+    }
+  }
+
   private async getOrLoadListing(
     canonicalRoot: string,
     callerSignal: AbortSignal,
@@ -411,6 +595,7 @@ export class WorkspaceFileSearch {
       const now = this.now()
       const entry: CachedRootListing = {
         paths: result.paths,
+        changedStatus: result.changedStatus ?? new Map(),
         bytes: result.bytes,
         truncated: result.truncated,
         expiresAt: now + this.ttlMs,

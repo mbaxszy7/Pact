@@ -127,6 +127,10 @@ export const IPC_CHANNELS = {
   sessionCheckpointRestoreAndFork: 'pact:session-checkpoints:restore-and-fork',
   sessionDiffRead: 'pact:session-diff:read',
   sessionDiffFileRead: 'pact:session-diff:file-read',
+  workingTreeDiffRead: 'pact:working-tree-diff:read',
+  workingTreeDiffFileRead: 'pact:working-tree-diff:file-read',
+  externalEditorsList: 'pact:external-editors:list',
+  externalEditorOpen: 'pact:external-editors:open',
   sideChatCreate: 'pact:side-chat:create',
   sideChatCreateReceipt: 'pact:side-chat:create-receipt',
   sideChatDiscardEmpty: 'pact:side-chat:discard-empty',
@@ -149,6 +153,7 @@ export const IPC_CHANNELS = {
   terminalOutput: 'pact:terminal:output',
   terminalState: 'pact:terminal:state',
   workspaceSearch: 'pact:workspace-search:query',
+  workspaceSearchFiles: 'pact:workspace-search:files',
 } as const
 
 export const appErrorSchema = z.object({

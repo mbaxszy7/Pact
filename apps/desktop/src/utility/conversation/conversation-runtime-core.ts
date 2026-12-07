@@ -30,6 +30,9 @@ import type {
   SessionDiffPage,
   SessionDiffReadInput,
   SessionNotificationEvent,
+  WorkingTreeDiffFileReadInput,
+  WorkingTreeDiffPage,
+  WorkingTreeDiffReadInput,
   WorkspaceChangeFilePreview,
   WorkspaceChangeFileReadInput,
   WorkspaceChangesPage,
@@ -1650,6 +1653,28 @@ export class ConversationRuntimeCore {
     try {
       if (!this.workspaceChanges) throw new Error('Session Diff is unavailable.')
       return { ok: true, value: await this.workspaceChanges.readSessionDiffFile(input) }
+    } catch (error) {
+      return this.sendFailure(error)
+    }
+  }
+
+  async readWorkingTreeDiff(
+    input: WorkingTreeDiffReadInput,
+  ): Promise<RpcResult<WorkingTreeDiffPage>> {
+    try {
+      if (!this.workspaceChanges) throw new Error('Working tree diff is unavailable.')
+      return { ok: true, value: await this.workspaceChanges.readWorkingTreeDiff(input) }
+    } catch (error) {
+      return this.sendFailure(error)
+    }
+  }
+
+  async readWorkingTreeDiffFile(
+    input: WorkingTreeDiffFileReadInput,
+  ): Promise<RpcResult<WorkspaceChangeFilePreview>> {
+    try {
+      if (!this.workspaceChanges) throw new Error('Working tree diff is unavailable.')
+      return { ok: true, value: await this.workspaceChanges.readWorkingTreeDiffFile(input) }
     } catch (error) {
       return this.sendFailure(error)
     }

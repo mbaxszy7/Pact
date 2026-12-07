@@ -22,6 +22,10 @@ import { SessionNotificationController } from './session-notifications/controlle
 import { registerSessionNotificationIpcHandlers } from './session-notifications/ipc'
 import { registerSettingsIpcHandlers } from './settings/ipc'
 import { registerTerminalIpcHandlers } from './terminal/ipc'
+import {
+  createExternalEditorLauncher,
+  NativeLaunchSlot,
+} from './workspace/external-editor-launcher'
 import { registerWorkspaceIpcHandlers } from './workspace/ipc'
 import { createProjectCatalogController } from './workspace/project-catalog-controller'
 
@@ -41,7 +45,16 @@ export function registerDesktopModules(
     undefined,
     getLocale,
   )
-  const projectCatalog = createProjectCatalogController(utilityClient, undefined, getLocale)
+  const nativeLaunchSlot = new NativeLaunchSlot()
+  const projectCatalog = createProjectCatalogController(
+    utilityClient,
+    undefined,
+    getLocale,
+    nativeLaunchSlot,
+  )
+  const externalEditors = createExternalEditorLauncher(utilityClient, {
+    launchSlot: nativeLaunchSlot,
+  })
   const conversation = registerConversationIpcHandlers(trust, utilityClient, getLocale)
   const sessionNotifications = nativePresence
     ? new SessionNotificationController(
@@ -69,7 +82,7 @@ export function registerDesktopModules(
     registerSettingsIpcHandlers(trust, utilityClient),
     registerSearchIpcHandlers(trust, utilityClient),
     registerTerminalIpcHandlers(trust, utilityClient, lastExitNotice),
-    registerWorkspaceIpcHandlers(trust, utilityClient, projectCatalog),
+    registerWorkspaceIpcHandlers(trust, utilityClient, projectCatalog, externalEditors),
   ]
 
   return () => {

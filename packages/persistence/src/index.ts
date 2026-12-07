@@ -16,6 +16,8 @@ export {
   type LocaleSettingsRepository,
 } from './locale-settings-repository.js'
 
+export { type PreferredEditorRepository } from './preferred-editor-repository.js'
+
 export { projectSessionTitle, type ProjectedSessionTitle } from './session-projection.js'
 
 export { DefaultSessionSettingsRepository } from './default-session-settings-repository.js'

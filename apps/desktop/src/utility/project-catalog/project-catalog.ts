@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto'
-import { realpath, stat } from 'node:fs/promises'
+import { lstat, realpath, stat } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 
 import type {
+  ExternalEditorTargetRootInput,
+  ExternalEditorTargetRootResult,
   Project,
   ProjectArchiveInput,
   ProjectCatalogState,
@@ -14,8 +16,17 @@ import type {
   RpcResult,
 } from '@pact/contracts'
 
-import { projectContextSchema, projectNameChangeSchema } from '@pact/contracts'
-import { ProjectCatalogRepository, type SessionRepository } from '@pact/persistence'
+import {
+  externalEditorTargetRootInputSchema,
+  externalEditorTargetRootResultSchema,
+  projectContextSchema,
+  projectNameChangeSchema,
+} from '@pact/contracts'
+import {
+  ProjectCatalogRepository,
+  type SessionRepository,
+  type SessionWorktreeRepository,
+} from '@pact/persistence'
 
 import {
   defaultResolveSessionWorkspaceRoot,
@@ -39,7 +50,167 @@ export class ProjectCatalog {
     private readonly repository: ProjectCatalogRepository,
     private readonly sessions?: SessionRepository,
     private readonly resolveSessionWorkspaceRoot: SessionWorkspaceRootResolver = defaultResolveSessionWorkspaceRoot,
+    private readonly worktrees?: SessionWorktreeRepository,
   ) {}
+
+  async resolveExternalEditorRoot(
+    rawInput: ExternalEditorTargetRootInput,
+  ): Promise<RpcResult<ExternalEditorTargetRootResult>> {
+    if (this.disposed) {
+      return {
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Project catalog is shutting down.' },
+      }
+    }
+    const parsed = externalEditorTargetRootInputSchema.safeParse(rawInput)
+    if (!parsed.success) {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Choose a valid workspace target.' },
+      }
+    }
+    const { projectId, sessionId, worktreeId } = parsed.data
+    const project = this.repository.find(projectId)
+    if (!project || project.archivedAt) {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION', message: 'This project is no longer available.' },
+      }
+    }
+
+    let sessionDirectory: string | undefined
+    let sessionWorktreeId: string | null = null
+    if (sessionId) {
+      if (!this.sessions) {
+        return {
+          ok: false,
+          error: { code: 'RUNTIME_UNAVAILABLE', message: 'Session catalog is unavailable.' },
+        }
+      }
+      const session = this.sessions.find(sessionId)
+      if (
+        !session ||
+        session.projectId !== project.id ||
+        session.archivedAt ||
+        session.status === 'archived'
+      ) {
+        return {
+          ok: false,
+          error: {
+            code: 'VALIDATION',
+            message: 'This session is unavailable or does not belong to the requested project.',
+          },
+        }
+      }
+      if (session.parentSessionId) {
+        const parent = this.sessions.find(session.parentSessionId)
+        if (
+          !parent ||
+          parent.projectId !== project.id ||
+          parent.archivedAt ||
+          parent.status === 'archived'
+        ) {
+          return {
+            ok: false,
+            error: {
+              code: 'VALIDATION',
+              message: 'The parent session is unavailable for this project.',
+            },
+          }
+        }
+      }
+      if (this.worktrees) {
+        const boundWorktree = this.worktrees.findForSession(session.id, { includeRemoved: true })
+        if (boundWorktree) {
+          if (
+            boundWorktree.projectId !== project.id ||
+            boundWorktree.removedAt !== null ||
+            (boundWorktree.status !== 'active' && boundWorktree.status !== 'preserved')
+          ) {
+            return {
+              ok: false,
+              error: {
+                code: 'VALIDATION',
+                message: 'The worktree for this session is no longer available.',
+              },
+            }
+          }
+          sessionWorktreeId = boundWorktree.id
+          sessionDirectory = boundWorktree.canonicalPath
+        } else {
+          sessionWorktreeId = null
+          sessionDirectory = project.directoryPath
+        }
+      } else {
+        const resolved = this.resolveSessionWorkspaceRoot(session, project)
+        sessionWorktreeId = resolved.worktreeId
+        sessionDirectory = resolved.effectiveCwd
+      }
+    }
+
+    let targetDirectory = sessionDirectory ?? project.directoryPath
+    let resolvedWorktreeId: string | null = sessionId ? sessionWorktreeId : null
+
+    if (worktreeId) {
+      if (!this.worktrees) {
+        return {
+          ok: false,
+          error: { code: 'RUNTIME_UNAVAILABLE', message: 'Worktree catalog is unavailable.' },
+        }
+      }
+      const worktree = this.worktrees.findById(worktreeId)
+      if (
+        !worktree ||
+        worktree.projectId !== project.id ||
+        worktree.removedAt !== null ||
+        (worktree.status !== 'active' && worktree.status !== 'preserved')
+      ) {
+        return {
+          ok: false,
+          error: {
+            code: 'VALIDATION',
+            message: 'This worktree is unavailable or does not belong to the requested project.',
+          },
+        }
+      }
+      if (sessionId && sessionWorktreeId !== worktree.id) {
+        return {
+          ok: false,
+          error: {
+            code: 'VALIDATION',
+            message: 'The requested session is not bound to the specified worktree.',
+          },
+        }
+      }
+      targetDirectory = worktree.canonicalPath
+      resolvedWorktreeId = worktree.id
+    }
+
+    try {
+      const canonical = await realpath(targetDirectory)
+      const info = await lstat(canonical)
+      if (canonical !== targetDirectory || !info.isDirectory() || info.isSymbolicLink()) {
+        return {
+          ok: false,
+          error: { code: 'VALIDATION', message: 'The workspace directory is unavailable.' },
+        }
+      }
+      return {
+        ok: true,
+        value: externalEditorTargetRootResultSchema.parse({
+          projectId: project.id,
+          projectDirectoryPath: project.directoryPath,
+          directoryPath: canonical,
+          worktreeId: resolvedWorktreeId,
+        }),
+      }
+    } catch {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION', message: 'The workspace directory is unavailable.' },
+      }
+    }
+  }
 
   readContext(input: ProjectContextInput): Promise<RpcResult<ProjectContext>> {
     const key = `${input.projectId}:${input.sessionId ?? ''}`

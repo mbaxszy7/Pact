@@ -102,6 +102,16 @@ import {
   type AppearanceSnapshot,
 } from './conversation-contracts.js'
 import {
+  externalEditorTargetRootInputSchema,
+  externalEditorTargetRootResultSchema,
+  persistableExternalEditorIdSchema,
+  preferredEditorUpdateInputSchema,
+  type ExternalEditorListInput,
+  type ExternalEditorListResult,
+  type ExternalEditorOpenInput,
+  type ExternalEditorOpenResult,
+} from './external-editors.js'
+import {
   conversationImagesSchema,
   imageWriteInputSchema,
   imageWriteStateSchema,
@@ -240,8 +250,12 @@ import {
   type UpdateSessionGroupInput,
 } from './runtime-and-sessions.js'
 import {
+  workspaceFileSearchInputSchema,
+  workspaceFileSearchResultSchema,
   workspaceSearchInputSchema,
   workspaceSearchResultSchema,
+  type WorkspaceFileSearchInput,
+  type WorkspaceFileSearchResult,
   type WorkspaceSearchInput,
   type WorkspaceSearchResult,
 } from './search.js'
@@ -360,6 +374,9 @@ import {
   sessionDiffFileReadInputSchema,
   sessionDiffPageSchema,
   sessionDiffReadInputSchema,
+  workingTreeDiffFileReadInputSchema,
+  workingTreeDiffPageSchema,
+  workingTreeDiffReadInputSchema,
   workspaceChangeFileReadInputSchema,
   workspaceChangesReadInputSchema,
   workspaceChangesPageSchema,
@@ -373,6 +390,9 @@ import {
   type SessionDiffFileReadInput,
   type SessionDiffPage,
   type SessionDiffReadInput,
+  type WorkingTreeDiffFileReadInput,
+  type WorkingTreeDiffPage,
+  type WorkingTreeDiffReadInput,
   type WorkspaceChangeFileReadInput,
   type WorkspaceChangesReadInput,
   type WorkspaceChangesPage,
@@ -867,6 +887,30 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     input: sessionDiffFileReadInputSchema,
   }),
   z.strictObject({
+    type: z.literal('working-tree-diff.read.request'),
+    requestId: z.string().uuid(),
+    input: workingTreeDiffReadInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('working-tree-diff.file-read.request'),
+    requestId: z.string().uuid(),
+    input: workingTreeDiffFileReadInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('preferred-editor.get.request'),
+    requestId: z.string().uuid(),
+  }),
+  z.strictObject({
+    type: z.literal('preferred-editor.set.request'),
+    requestId: z.string().uuid(),
+    input: preferredEditorUpdateInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('external-editor.resolve-root.request'),
+    requestId: z.string().uuid(),
+    input: externalEditorTargetRootInputSchema,
+  }),
+  z.strictObject({
     type: z.literal('project-worktrees.list.request'),
     requestId: z.string().uuid(),
     input: projectWorktreeListInputSchema,
@@ -971,6 +1015,11 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     type: z.literal('workspace-search.query.request'),
     requestId: z.string().uuid(),
     input: workspaceSearchInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('workspace-search.files.request'),
+    requestId: z.string().uuid(),
+    input: workspaceFileSearchInputSchema,
   }),
 ])
 
@@ -1268,6 +1317,21 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
     result: rpcResultSchema(sessionDiffPageSchema),
   }),
   z.strictObject({
+    type: z.literal('working-tree-diff.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(workingTreeDiffPageSchema),
+  }),
+  z.strictObject({
+    type: z.literal('preferred-editor.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(persistableExternalEditorIdSchema.nullable()),
+  }),
+  z.strictObject({
+    type: z.literal('external-editor.resolve-root.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(externalEditorTargetRootResultSchema),
+  }),
+  z.strictObject({
     type: z.literal('project-worktrees.list.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(projectWorktreeOverviewSchema),
@@ -1371,6 +1435,11 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
     type: z.literal('workspace-search.query.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(workspaceSearchResultSchema),
+  }),
+  z.strictObject({
+    type: z.literal('workspace-search.files.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(workspaceFileSearchResultSchema),
   }),
 ])
 
@@ -1663,6 +1732,14 @@ export interface DesktopBridge {
   readSessionDiffFile?(
     input: SessionDiffFileReadInput,
   ): Promise<RpcResult<WorkspaceChangeFilePreview>>
+  readWorkingTreeDiff?(input: WorkingTreeDiffReadInput): Promise<RpcResult<WorkingTreeDiffPage>>
+  readWorkingTreeDiffFile?(
+    input: WorkingTreeDiffFileReadInput,
+  ): Promise<RpcResult<WorkspaceChangeFilePreview>>
+  listInstalledEditors?(
+    input?: ExternalEditorListInput,
+  ): Promise<RpcResult<ExternalEditorListResult>>
+  openInEditor?(input: ExternalEditorOpenInput): Promise<RpcResult<ExternalEditorOpenResult>>
   getAppearanceSettings(): Promise<RpcResult<AppearanceSnapshot>>
   updateAppearanceSettings(input: AppearanceSettingsUpdate): Promise<RpcResult<AppearanceSnapshot>>
   resetAppearanceSettings(input: AppearanceSettingsReset): Promise<RpcResult<AppearanceSnapshot>>
@@ -1688,4 +1765,7 @@ export interface DesktopBridge {
   onTerminalOutput(listener: (event: TerminalOutputEvent) => void): () => void
   onTerminalState(listener: (event: TerminalStateEvent) => void): () => void
   searchWorkspace(input: WorkspaceSearchInput): Promise<RpcResult<WorkspaceSearchResult>>
+  searchWorkspaceFiles?(
+    input: WorkspaceFileSearchInput,
+  ): Promise<RpcResult<WorkspaceFileSearchResult>>
 }

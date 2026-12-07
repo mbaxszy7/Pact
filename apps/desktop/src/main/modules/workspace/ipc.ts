@@ -2,6 +2,8 @@ import { BrowserWindow, ipcMain, shell } from 'electron'
 
 import {
   IPC_CHANNELS,
+  externalEditorListInputSchema,
+  externalEditorOpenInputSchema,
   workspaceArchivePrepareInputSchema,
   workspaceArchiveOperationInputSchema,
   nativePermissionRespondInputSchema,
@@ -46,6 +48,8 @@ import {
   sessionCheckpointsListInputSchema,
   sessionDiffFileReadInputSchema,
   sessionDiffReadInputSchema,
+  workingTreeDiffFileReadInputSchema,
+  workingTreeDiffReadInputSchema,
   workspaceChangeFileReadInputSchema,
   workspaceChangesReadInputSchema,
   workspaceChangesUndoInputSchema,
@@ -53,12 +57,14 @@ import {
 
 import type { RendererTrust } from '../../renderer-trust'
 import type { UtilityProcessClient } from '../../utility-process/client'
+import type { ExternalEditorLauncher } from './external-editor-launcher'
 import type { ProjectCatalogController } from './project-catalog-controller'
 
 export function registerWorkspaceIpcHandlers(
   trust: RendererTrust,
   utilityClient: UtilityProcessClient,
   projectCatalog: ProjectCatalogController,
+  externalEditors?: ExternalEditorLauncher,
 ): () => void {
   ipcMain.handle(IPC_CHANNELS.workspaceArchivePrepare, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
@@ -602,6 +608,96 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
+  ipcMain.handle(IPC_CHANNELS.workingTreeDiffRead, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = workingTreeDiffReadInputSchema.safeParse(rawInput)
+    if (!input.success) {
+      return Promise.resolve({
+        ok: false as const,
+        error: {
+          code: 'VALIDATION' as const,
+          message: 'Choose a valid working tree diff request.',
+        },
+      })
+    }
+    if (!utilityClient.readWorkingTreeDiff) {
+      return Promise.resolve({
+        ok: false as const,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE' as const,
+          message: 'Working tree diff is unavailable.',
+        },
+      })
+    }
+    return utilityClient.readWorkingTreeDiff(input.data)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.workingTreeDiffFileRead, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = workingTreeDiffFileReadInputSchema.safeParse(rawInput)
+    if (!input.success) {
+      return Promise.resolve({
+        ok: false as const,
+        error: { code: 'VALIDATION' as const, message: 'Choose a valid working tree diff file.' },
+      })
+    }
+    if (!utilityClient.readWorkingTreeDiffFile) {
+      return Promise.resolve({
+        ok: false as const,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE' as const,
+          message: 'Working tree diff file preview is unavailable.',
+        },
+      })
+    }
+    return utilityClient.readWorkingTreeDiffFile(input.data)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.externalEditorsList, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = externalEditorListInputSchema.safeParse(rawInput === undefined ? {} : rawInput)
+    if (!input.success) {
+      return Promise.resolve({
+        ok: false as const,
+        error: { code: 'VALIDATION' as const, message: 'Invalid external editor list request.' },
+      })
+    }
+    if (!externalEditors) {
+      return Promise.resolve({
+        ok: false as const,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE' as const,
+          message: 'External editor inspection is unavailable.',
+        },
+      })
+    }
+    return externalEditors.list(input.data)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.externalEditorOpen, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = externalEditorOpenInputSchema.safeParse(rawInput)
+    if (!input.success) {
+      return Promise.resolve({
+        ok: false as const,
+        error: {
+          code: 'VALIDATION' as const,
+          message: 'Choose a valid external editor target.',
+        },
+      })
+    }
+    if (!externalEditors) {
+      return Promise.resolve({
+        ok: false as const,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE' as const,
+          message: 'External editor launch is unavailable.',
+        },
+      })
+    }
+    return externalEditors.open(input.data, () => trust.assertTrustedMainFrame(event))
+  })
+
   ipcMain.handle(IPC_CHANNELS.projectWorktreesList, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = projectWorktreeListInputSchema.safeParse(rawInput)
@@ -737,5 +833,10 @@ export function registerWorkspaceIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.sessionCheckpointRestoreAndFork)
     ipcMain.removeHandler(IPC_CHANNELS.sessionDiffRead)
     ipcMain.removeHandler(IPC_CHANNELS.sessionDiffFileRead)
+    ipcMain.removeHandler(IPC_CHANNELS.workingTreeDiffRead)
+    ipcMain.removeHandler(IPC_CHANNELS.workingTreeDiffFileRead)
+    ipcMain.removeHandler(IPC_CHANNELS.externalEditorsList)
+    ipcMain.removeHandler(IPC_CHANNELS.externalEditorOpen)
+    externalEditors?.dispose()
   }
 }

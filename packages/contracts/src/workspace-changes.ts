@@ -307,3 +307,41 @@ export const sessionDiffFileReadInputSchema = z.strictObject({
   target: sessionDiffTargetSchema.optional(),
 })
 export type SessionDiffFileReadInput = z.infer<typeof sessionDiffFileReadInputSchema>
+
+// ---------------------------------------------------------------------------
+// Live Uncommitted Working Tree Diff (HEAD -> Working tree)
+// ---------------------------------------------------------------------------
+
+export const workingTreeDiffReadInputSchema = z.strictObject({
+  sessionId: z.string().uuid(),
+  afterPath: z.string().min(1).max(4096).optional(),
+  ignoreWhitespace: z.boolean().optional(),
+})
+export type WorkingTreeDiffReadInput = z.infer<typeof workingTreeDiffReadInputSchema>
+
+export const workingTreeDiffPageSchema = z
+  .strictObject({
+    sessionId: z.string().uuid(),
+    gitSupported: z.boolean(),
+    branchName: z.string().min(1).max(256).nullable(),
+    headCommitOid: gitOidSchema.nullable(),
+    fileCount: z.number().int().nonnegative().max(WORKSPACE_CHANGE_FILES),
+    additions: z.number().int().nonnegative(),
+    deletions: z.number().int().nonnegative(),
+    files: z.array(workspaceFileChangeSchema).max(WORKSPACE_CHANGE_PAGE_FILES),
+    nextPath: z.string().nullable(),
+    unavailableReason: z.string().max(1024).nullable(),
+  })
+  .refine(
+    (page) =>
+      new TextEncoder().encode(JSON.stringify(page)).byteLength <= WORKSPACE_CHANGES_PAGE_BYTES,
+    'Working tree diff metadata exceeds the page byte limit.',
+  )
+export type WorkingTreeDiffPage = z.infer<typeof workingTreeDiffPageSchema>
+
+export const workingTreeDiffFileReadInputSchema = z.strictObject({
+  sessionId: z.string().uuid(),
+  path: z.string().min(1).max(4096),
+  side: z.enum(['before', 'after']),
+})
+export type WorkingTreeDiffFileReadInput = z.infer<typeof workingTreeDiffFileReadInputSchema>

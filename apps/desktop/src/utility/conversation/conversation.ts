@@ -55,6 +55,9 @@ import type {
   SkillCatalogRead,
   SkillDocument,
   SkillDocumentRead,
+  WorkingTreeDiffFileReadInput,
+  WorkingTreeDiffPage,
+  WorkingTreeDiffReadInput,
   WorkspaceArchivePrepareInput,
   WorkspaceArchivePreview,
   WorkspaceArchiveReceipt,
@@ -422,6 +425,16 @@ export class Conversation {
     input: SessionDiffFileReadInput,
   ): Promise<RpcResult<WorkspaceChangeFilePreview>> {
     return this.core.readSessionDiffFile(input)
+  }
+
+  readWorkingTreeDiff(input: WorkingTreeDiffReadInput): Promise<RpcResult<WorkingTreeDiffPage>> {
+    return this.core.readWorkingTreeDiff(input)
+  }
+
+  readWorkingTreeDiffFile(
+    input: WorkingTreeDiffFileReadInput,
+  ): Promise<RpcResult<WorkspaceChangeFilePreview>> {
+    return this.core.readWorkingTreeDiffFile(input)
   }
 
   actOnCollaboration(input: CollaborationActionInput): Promise<RpcResult<ConversationPatch>> {

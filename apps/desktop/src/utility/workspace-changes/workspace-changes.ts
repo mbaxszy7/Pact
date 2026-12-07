@@ -14,6 +14,8 @@ import {
   sessionDiffFileReadInputSchema,
   sessionDiffPageSchema,
   sessionDiffReadInputSchema,
+  workingTreeDiffFileReadInputSchema,
+  workingTreeDiffReadInputSchema,
   workspaceChangeFileReadInputSchema,
   workspaceChangesPageSchema,
   workspaceChangesReadInputSchema,
@@ -31,6 +33,9 @@ import {
   type SessionDiffFileReadInput,
   type SessionDiffPage,
   type SessionDiffReadInput,
+  type WorkingTreeDiffFileReadInput,
+  type WorkingTreeDiffPage,
+  type WorkingTreeDiffReadInput,
   type WorkspaceArchiveScope,
   type WorkspaceChangeFilePreview,
   type WorkspaceChangeFileReadInput,
@@ -79,6 +84,11 @@ import {
   type VerifiedGitRoot,
 } from './git-checkpoint-store'
 import { GitLockPool } from './git-lock-pool'
+import {
+  emptyWorkingTreeDiffPage,
+  readWorkingTreeDiffFilePreview,
+  readWorkingTreeDiffPage,
+} from './working-tree-diff'
 import {
   CHECKPOINT_RESTORE_NOTICE,
   WorkspaceChangeError,
@@ -1231,6 +1241,56 @@ export class WorkspaceChanges {
           updatedAt: ctx.baseline.createdAt,
           signal: ctx.signal,
           ...(ctx.objectEnv ? { objectEnv: ctx.objectEnv } : {}),
+        })
+      },
+    )
+  }
+
+  async readWorkingTreeDiff(input: WorkingTreeDiffReadInput): Promise<WorkingTreeDiffPage> {
+    const parsed = workingTreeDiffReadInputSchema.parse(input)
+    const { project, effectiveCwd } = this.requireAccessibleSession(parsed.sessionId)
+    if (project.kind !== 'git') {
+      return emptyWorkingTreeDiffPage(parsed.sessionId, {
+        gitSupported: false,
+        unavailableReason: NON_GIT_UNAVAILABLE_REASON,
+      })
+    }
+    return await this.withLockedGitRoot(
+      effectiveCwd,
+      async ({ verifiedRoot, protectedDb, signal }) => {
+        this.requireAccessibleSession(parsed.sessionId)
+        return await readWorkingTreeDiffPage({
+          sessionId: parsed.sessionId,
+          verifiedRoot,
+          storageRoot: this.storageRoot,
+          protectedDb,
+          afterPath: parsed.afterPath,
+          ignoreWhitespace: parsed.ignoreWhitespace,
+          signal,
+        })
+      },
+    )
+  }
+
+  async readWorkingTreeDiffFile(
+    input: WorkingTreeDiffFileReadInput,
+  ): Promise<WorkspaceChangeFilePreview> {
+    const parsed = workingTreeDiffFileReadInputSchema.parse(input)
+    const safePath = validateSafeRelativePath(parsed.path)
+    const { project, effectiveCwd } = this.requireAccessibleSession(parsed.sessionId)
+    if (project.kind !== 'git') fail('VALIDATION', NON_GIT_UNAVAILABLE_REASON)
+    return await this.withLockedGitRoot(
+      effectiveCwd,
+      async ({ verifiedRoot, protectedDb, signal }) => {
+        this.requireAccessibleSession(parsed.sessionId)
+        return await readWorkingTreeDiffFilePreview({
+          sessionId: parsed.sessionId,
+          safePath,
+          side: parsed.side,
+          verifiedRoot,
+          storageRoot: this.storageRoot,
+          protectedDb,
+          signal,
         })
       },
     )
