@@ -9,6 +9,10 @@ import {
 } from 'electron'
 import { join } from 'node:path'
 
+import type { SupportedUiLocale } from '@pact/contracts'
+
+import { createNativeTranslator } from '@pact/i18n/native'
+
 import type { WindowAppearance } from './modules/appearance/material'
 import type { RendererTrust } from './renderer-trust'
 
@@ -33,6 +37,7 @@ export interface CreateMainWindowOptions {
   show?: boolean
   appearance?: WindowAppearance
   trust: RendererTrust
+  getLocale?(): SupportedUiLocale
   onBeforeLoad?(window: BrowserWindow, presentation: WindowPresentation): void
 }
 
@@ -318,7 +323,11 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
   let externalLinkDeadline: ReturnType<typeof setTimeout> | undefined
   const reportExternalLinkFailure = (): void => {
     if (!window.isDestroyed()) {
-      dialog.showErrorBox('Could not open link', 'Try opening the link in your browser.')
+      const { t } = createNativeTranslator(options.getLocale?.() ?? 'en')
+      dialog.showErrorBox(
+        t('native.dialog.open_link_failed.title'),
+        t('native.dialog.open_link_failed.body'),
+      )
     }
   }
   window.once('closed', () => {

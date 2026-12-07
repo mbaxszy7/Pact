@@ -1,6 +1,8 @@
 import { CircleAlert, RotateCcw } from 'lucide-react'
 import { Component, Fragment, type ReactNode } from 'react'
 
+import { useI18n } from '../../i18n/LocaleProvider'
+
 interface Props {
   children: ReactNode
 }
@@ -50,45 +52,58 @@ export class ConversationErrorBoundary extends Component<Props, State> {
       return <Fragment key={this.state.remount}>{this.props.children}</Fragment>
     }
 
-    return (
-      <div
-        className="flex h-full min-h-0 items-center justify-center px-section py-spacious"
-        data-pact-conversation-recovery
-        role="alert"
-      >
-        <div className="w-full max-w-[30rem] text-center">
-          <CircleAlert
-            aria-hidden="true"
-            className="mx-auto size-7 text-status-warning-foreground"
-            strokeWidth={1.6}
-          />
-          <h2 className="mt-section text-subtitle font-medium text-primary">
-            Couldn’t display this conversation
-          </h2>
-          <p className="mx-auto mt-group max-w-[48ch] text-body leading-relaxed text-secondary">
-            {this.state.locked
-              ? 'This view keeps failing. You can switch Sessions or reload the app.'
-              : 'Your draft is still here.'}
-          </p>
-          {this.state.locked ? (
-            <>
-              <button
-                className="primary-action-button mt-section"
-                type="button"
-                onClick={() => window.location.reload()}
-              >
-                Reload app
-              </button>
-              <p className="mt-2 text-caption text-tertiary">Reloading may discard unsent text.</p>
-            </>
-          ) : (
-            <button className="primary-action-button mt-section" type="button" onClick={this.retry}>
-              <RotateCcw aria-hidden="true" className="size-4" strokeWidth={1.75} />
-              Try again
-            </button>
-          )}
-        </div>
-      </div>
-    )
+    return <ConversationErrorFallback locked={this.state.locked} onRetry={this.retry} />
   }
+}
+
+function ConversationErrorFallback({
+  locked,
+  onRetry,
+}: {
+  locked: boolean
+  onRetry: () => void
+}): React.JSX.Element {
+  const { t } = useI18n()
+  return (
+    <div
+      className="flex h-full min-h-0 items-center justify-center px-section py-spacious"
+      data-pact-conversation-recovery
+      role="alert"
+    >
+      <div className="w-full max-w-[30rem] text-center">
+        <CircleAlert
+          aria-hidden="true"
+          className="mx-auto size-7 text-status-warning-foreground"
+          strokeWidth={1.6}
+        />
+        <h2 className="mt-section text-subtitle font-medium text-primary">
+          {t('workspace.error_boundary.title')}
+        </h2>
+        <p className="mx-auto mt-group max-w-[48ch] text-body leading-relaxed text-secondary">
+          {locked
+            ? t('workspace.error_boundary.desc_locked')
+            : t('workspace.error_boundary.desc_retryable')}
+        </p>
+        {locked ? (
+          <>
+            <button
+              className="primary-action-button mt-section"
+              type="button"
+              onClick={() => window.location.reload()}
+            >
+              {t('workspace.error_boundary.reload_app')}
+            </button>
+            <p className="mt-2 text-caption text-tertiary">
+              {t('workspace.error_boundary.reload_hint')}
+            </p>
+          </>
+        ) : (
+          <button className="primary-action-button mt-section" type="button" onClick={onRetry}>
+            <RotateCcw aria-hidden="true" className="size-4" strokeWidth={1.75} />
+            {t('common.retry')}
+          </button>
+        )}
+      </div>
+    </div>
+  )
 }

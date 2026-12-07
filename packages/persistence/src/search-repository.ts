@@ -1,10 +1,12 @@
 import { and, asc, gt, isNotNull, sql } from 'drizzle-orm'
 
 import {
+  SESSION_WORKTREE_BRANCH_LIMIT,
   WORKSPACE_SEARCH_MAX_RESULTS,
   WORKSPACE_SEARCH_MAX_SNIPPET_CHARS,
   WORKSPACE_SEARCH_MAX_TITLE_CHARS,
   WORKSPACE_SEARCH_WIRE_BUDGET_BYTES,
+  type SessionTitleSource,
   type WorkspaceSearchDbEntityKind,
   type WorkspaceSearchHit,
 } from '@pact/contracts'
@@ -30,6 +32,7 @@ import {
   syncSessionSearchDocTx,
   syncWorktreeSearchDocTx,
 } from './search-index-mutations.js'
+import { projectSessionTitle } from './session-projection.js'
 
 export const SEARCH_BACKFILL_SOURCES = [
   'session',
@@ -66,6 +69,8 @@ interface RawSearchRow {
   bodyText: string
   updatedAt: string
   liveSessionTitle: string | null
+  liveSessionTitleSource: SessionTitleSource | null
+  liveSessionParentId: string | null
 }
 
 export interface SearchDbQueryInput {
@@ -211,6 +216,16 @@ export function trimHitsToWireBudget(
 
 function projectRawRowToHit(row: RawSearchRow, lowerTokens: readonly string[]): WorkspaceSearchHit {
   const liveTitle = row.liveSessionTitle ? normalizeSingleLine(row.liveSessionTitle) : ''
+  const liveTitleProjection =
+    liveTitle && row.liveSessionTitleSource
+      ? projectSessionTitle(
+          liveTitle,
+          row.liveSessionTitleSource,
+          row.liveSessionParentId ? 'side_chat' : 'session',
+        )
+      : undefined
+  const usesLiveSessionTitle =
+    Boolean(liveTitle) && (row.entityKind === 'session' || row.entityKind === 'message')
   const title =
     row.entityKind === 'session' || row.entityKind === 'message'
       ? liveTitle || normalizeSingleLine(row.title) || 'Untitled session'
@@ -227,6 +242,24 @@ function projectRawRowToHit(row: RawSearchRow, lowerTokens: readonly string[]): 
     subtitle = liveTitle || normalizeSingleLine(row.subtitle) || undefined
   } else {
     subtitle = normalizeSingleLine(row.subtitle) || undefined
+  }
+
+  let worktreeBaseRef: string | undefined
+  let worktreeOwnerTitle: string | undefined
+  let worktreeOwnerPlaceholderKind =
+    row.entityKind === 'worktree' ? liveTitleProjection?.titlePlaceholderKind : undefined
+  if (row.entityKind === 'worktree' && subtitle && liveTitle) {
+    const sepIndex = subtitle.indexOf(' · ')
+    if (sepIndex > 0) {
+      const candidateBaseRef = subtitle.slice(0, sepIndex).trim()
+      if (candidateBaseRef && candidateBaseRef.length <= SESSION_WORKTREE_BRANCH_LIMIT) {
+        worktreeBaseRef = candidateBaseRef
+        worktreeOwnerTitle = sliceCharsSafe(liveTitle, WORKSPACE_SEARCH_MAX_TITLE_CHARS)
+      }
+    }
+  }
+  if (!worktreeOwnerTitle) {
+    worktreeOwnerPlaceholderKind = undefined
   }
 
   const fallbackSnippetText = subtitle ? `${title} · ${subtitle}` : title
@@ -247,7 +280,13 @@ function projectRawRowToHit(row: RawSearchRow, lowerTokens: readonly string[]): 
     ...(row.filePath ? { filePath: row.filePath } : {}),
     ...(row.lineNumber !== null && row.lineNumber >= 1 ? { line: row.lineNumber } : {}),
     title: sliceCharsSafe(title, WORKSPACE_SEARCH_MAX_TITLE_CHARS),
+    ...(usesLiveSessionTitle && liveTitleProjection?.titlePlaceholderKind
+      ? { titlePlaceholderKind: liveTitleProjection.titlePlaceholderKind }
+      : {}),
     ...(subtitle ? { subtitle: sliceCharsSafe(subtitle, WORKSPACE_SEARCH_MAX_TITLE_CHARS) } : {}),
+    ...(worktreeBaseRef ? { worktreeBaseRef } : {}),
+    ...(worktreeOwnerTitle ? { worktreeOwnerTitle } : {}),
+    ...(worktreeOwnerPlaceholderKind ? { worktreeOwnerPlaceholderKind } : {}),
     snippet: snippetData.snippet,
     ...(snippetData.matchStart !== undefined && snippetData.matchLength !== undefined
       ? { matchStart: snippetData.matchStart, matchLength: snippetData.matchLength }
@@ -337,7 +376,9 @@ export class SearchRepository {
         d.subtitle AS subtitle,
         d.body_text AS bodyText,
         d.updated_at AS updatedAt,
-        s.title AS liveSessionTitle
+        s.title AS liveSessionTitle,
+        s.title_source AS liveSessionTitleSource,
+        s.parent_session_id AS liveSessionParentId
       FROM search_fts
       INNER JOIN search_documents d ON d.doc_id = search_fts.rowid
       LEFT JOIN sessions s ON s.id = d.session_id
@@ -371,7 +412,9 @@ export class SearchRepository {
         recent.subtitle AS subtitle,
         recent.body_text AS bodyText,
         recent.updated_at AS updatedAt,
-        s.title AS liveSessionTitle
+        s.title AS liveSessionTitle,
+        s.title_source AS liveSessionTitleSource,
+        s.parent_session_id AS liveSessionParentId
       FROM (
         SELECT *
         FROM search_documents INDEXED BY search_documents_project_kind_archived_updated_idx
@@ -407,7 +450,9 @@ export class SearchRepository {
         recent.subtitle AS subtitle,
         recent.body_text AS bodyText,
         recent.updated_at AS updatedAt,
-        s.title AS liveSessionTitle
+        s.title AS liveSessionTitle,
+        s.title_source AS liveSessionTitleSource,
+        s.parent_session_id AS liveSessionParentId
       FROM (
         SELECT *
         FROM search_documents INDEXED BY search_documents_project_archived_updated_idx

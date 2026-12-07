@@ -197,10 +197,6 @@ export default defineConfig({
         'apps/desktop/src/renderer/src/components/conversation/CheckpointRestoreModal.tsx',
         'apps/desktop/src/renderer/src/components/conversation/LargeBodyPreview.tsx',
         'apps/desktop/src/renderer/src/components/conversation/conversation-view-helpers.ts',
-        'apps/desktop/src/renderer/src/components/project-file/ProjectCodeViewer.tsx',
-        'apps/desktop/src/renderer/src/components/search/WorkspaceSearchModal.tsx',
-        'apps/desktop/src/renderer/src/components/workspace/ProviderUsagePanel.tsx',
-        'apps/desktop/src/renderer/src/components/workspace/SideChatsPanel.tsx',
       ],
       rules: {
         'pact/no-ambient-intl-locale': 'off',

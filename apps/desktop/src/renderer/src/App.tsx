@@ -51,6 +51,7 @@ import { useSessionWorkspace } from './components/workspace/useSessionWorkspace'
 import { useActiveSessionInterest } from './components/workspace/useSideChats'
 import { WorkspaceView } from './components/workspace/WorkspaceView'
 import { formatWorktreeEnvSkipNotice } from './components/workspace/worktree-ui-helpers'
+import { useI18n } from './i18n/LocaleProvider'
 import { projectCatalogQueryKeys, sessionWorkspaceQueryKeys } from './query-client'
 
 export {
@@ -60,6 +61,7 @@ export {
 } from './app/session-issues'
 
 function App(): React.JSX.Element {
+  const { t } = useI18n()
   const queryClient = useQueryClient()
   const [settingsPage, setSettingsPage] = useState<SettingsPage>(null)
   const [selectedSessionId, setSelectedSessionId] = useState<string | undefined>()
@@ -291,13 +293,11 @@ function App(): React.JSX.Element {
       .then((result) => {
         if (!result?.ok || !result.value) return undefined
         const { unconfirmedCount } = result.value
-        notifications.showWarning(
-          `${unconfirmedCount} background ${unconfirmedCount === 1 ? 'terminal session' : 'terminal sessions'} may not have finished closing before the previous exit.`,
-        )
+        notifications.showWarning(t('app.notice.terminal_last_exit', { count: unconfirmedCount }))
         return undefined
       })
       .catch(() => undefined)
-  }, [runtime.preparation, notifications])
+  }, [runtime.preparation, notifications, t])
 
   const updates = useAppUpdates(
     () => {
@@ -382,9 +382,7 @@ function App(): React.JSX.Element {
       accepted.status === 'archived' ||
       (projects && !projects.projects.some((project) => project.id === accepted.projectId))
     ) {
-      notifications.showWarning(
-        'This Session is no longer available. Open its Project to review its status.',
-      )
+      notifications.showWarning(t('app.notice.session_unavailable'))
       return
     }
     if (runtime.preparation && !runtime.preparation.firstUse)
@@ -498,7 +496,7 @@ function App(): React.JSX.Element {
     try {
       return await conversation.undoWorkspaceChanges(changeSetId, path)
     } catch {
-      notifications.showError('Pact could not undo these changes.')
+      notifications.showError(t('app.notice.undo_changes_failed'))
       return false
     }
   }
@@ -510,7 +508,7 @@ function App(): React.JSX.Element {
     try {
       return await sideChatFlow.conversation.undoWorkspaceChanges(changeSetId, path)
     } catch {
-      notifications.showError('Pact could not undo these changes.')
+      notifications.showError(t('app.notice.undo_changes_failed'))
       return false
     }
   }
@@ -745,7 +743,7 @@ function App(): React.JSX.Element {
       recreated.change.session.id,
       recreated.change.session.worktree,
     )
-    const notice = formatWorktreeEnvSkipNotice(recreated.skippedEnvSymlinks)
+    const notice = formatWorktreeEnvSkipNotice(recreated.skippedEnvSymlinks, t)
     if (notice) notifications.showToast(notice)
   }
 
@@ -864,6 +862,7 @@ function App(): React.JSX.Element {
                 parentSessionId={mainParentSessionId}
                 activeSideChatId={activeSideChatId}
                 activeSideChatTitle={activeSideChatSession?.title}
+                activeSideChatTitlePlaceholderKind={activeSideChatSession?.titlePlaceholderKind}
                 sideChats={sideChatFlow.sideChats}
                 panelOpen={sideChatsOpen && sideChatsTabVisible}
                 creatingSideChat={sideChatFlow.creatingSideChat}
@@ -986,7 +985,7 @@ function App(): React.JSX.Element {
               notifications.showWarning,
             )
             if (!bound) return
-            const notice = formatWorktreeEnvSkipNotice(bound.skippedEnvSymlinks)
+            const notice = formatWorktreeEnvSkipNotice(bound.skippedEnvSymlinks, t)
             if (notice) notifications.showToast(notice)
           }}
           onRecreateSessionWorktree={handleRecreateSessionWorktree}

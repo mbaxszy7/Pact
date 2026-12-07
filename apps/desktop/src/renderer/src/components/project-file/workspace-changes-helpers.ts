@@ -4,6 +4,7 @@ import type {
   WorkspaceChangeSet,
   WorkspaceFileChange,
 } from '@pact/contracts'
+import type { I18nRuntime } from '@pact/i18n'
 
 export const PREVIEW_CACHE_MAX_ENTRIES = 48
 export const MAX_COMMENT_DRAFTS = 8
@@ -83,6 +84,20 @@ export const FILE_KIND_BADGE = {
   { code: string; label: string; className: string }
 >
 
+export function getFileKindBadgeLabel(
+  kind: WorkspaceFileChange['kind'],
+  t?: I18nRuntime['t'],
+): string {
+  if (!t) return FILE_KIND_BADGE[kind].label
+  const keys = {
+    added: 'changes.kind.added',
+    modified: 'changes.kind.modified',
+    deleted: 'changes.kind.deleted',
+    renamed: 'changes.kind.renamed',
+  } as const
+  return t(keys[kind])
+}
+
 export function splitFilePath(path: string): { name: string; directory: string } {
   const normalized = path.replace(/\\/gu, '/')
   const lastSlash = normalized.lastIndexOf('/')
@@ -95,7 +110,26 @@ export function splitFilePath(path: string): { name: string; directory: string }
 
 export function unavailableMessage(
   reason: Extract<WorkspaceChangeFilePreview, { status: 'unavailable' }>['reason'],
+  t?: I18nRuntime['t'],
 ): string {
+  if (t) {
+    switch (reason) {
+      case 'not_recorded':
+        return t('changes.unavailable.not_recorded')
+      case 'not_final':
+        return t('changes.unavailable.not_final')
+      case 'blob_missing':
+        return t('changes.unavailable.blob_missing')
+      case 'blob_corrupt':
+        return t('changes.unavailable.blob_corrupt')
+      case 'too_large':
+        return t('changes.unavailable.too_large')
+      case 'unsupported_encoding':
+        return t('changes.unavailable.unsupported_encoding')
+      case 'temporary_io':
+        return t('changes.unavailable.temporary_io')
+    }
+  }
   const messages = {
     not_recorded: 'Full file versions weren’t recorded by the agent.',
     not_final: 'This change isn’t finalized yet.',

@@ -68,6 +68,7 @@ function createPactWindow(): BrowserWindow {
     show: !isPackageSmoke(),
     appearance: appearanceSettings.getWindowAppearance(),
     trust: rendererTrust,
+    getLocale: () => localeSettings?.getEffectiveLocale() ?? 'en',
     onBeforeLoad: (createdWindow, presentation) => {
       nativePresence?.attachWindow(createdWindow, presentation)
       applicationMenu?.attachWindow(createdWindow)

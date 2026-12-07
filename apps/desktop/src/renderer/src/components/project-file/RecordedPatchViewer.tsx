@@ -5,6 +5,8 @@ import { useCallback, useLayoutEffect, useMemo, useRef } from 'react'
 
 import { WORKSPACE_PREVIEW_BYTES } from '@pact/contracts'
 
+import { useI18n } from '../../i18n/LocaleProvider'
+
 type PatchRow = { kind: 'hunk'; content: string } | { kind: 'change'; change: Change }
 
 const CODE_ROW_HEIGHT = 22
@@ -18,6 +20,7 @@ export function RecordedPatchViewer({
   contents: string[]
   path: string
 }): React.JSX.Element {
+  const { t } = useI18n()
   const host = useRef<HTMLDivElement>(null)
   const { rows, longestLine } = useMemo(() => {
     if (
@@ -92,7 +95,7 @@ export function RecordedPatchViewer({
       ref={host}
       className="h-full min-h-0 overflow-auto bg-surface font-mono text-code leading-[22px] text-primary select-text"
       tabIndex={0}
-      aria-label={`${path} recorded diff`}
+      aria-label={t('diff.recorded.aria', { path })}
       data-pact-recorded-diff
     >
       <div
@@ -181,10 +184,10 @@ export function RecordedPatchViewer({
                   className={`inline-block w-5 text-center ${signClass}`}
                   aria-label={
                     change.type === 'insert'
-                      ? 'Added'
+                      ? t('diff.recorded.added')
                       : change.type === 'delete'
-                        ? 'Removed'
-                        : 'Unchanged'
+                        ? t('diff.recorded.removed')
+                        : t('diff.recorded.unchanged')
                   }
                 >
                   {change.type === 'insert' ? '+' : change.type === 'delete' ? '−' : ' '}

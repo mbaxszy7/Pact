@@ -29,6 +29,7 @@ import type {
 } from './ProjectCodeViewer'
 import type { FileCommentSaveOutcome } from './ProjectFilePanel'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import { PlainFileViewer } from './PlainFileViewer'
 import { projectFileLanguage } from './project-file-language'
 import {
@@ -50,6 +51,7 @@ import {
 } from './WholeSessionDiffView'
 import {
   FILE_KIND_BADGE,
+  getFileKindBadgeLabel,
   isWorkspaceFileUndone,
   MAX_COMMENT_DRAFTS,
   putBoundedCommentDraft,
@@ -154,6 +156,7 @@ function SavedChangesPanel({
   onRequestRevertAll,
   worktreeDelivery,
 }: WorkspaceChangesPanelProps): React.JSX.Element {
+  const { t } = useI18n()
   const effectivePath = filePath ?? state.path
   const effectiveState: WorkspaceChangesPanelState =
     effectivePath === state.path ? state : { ...state, path: effectivePath }
@@ -398,14 +401,12 @@ function SavedChangesPanel({
         : before
           ? afterRead
           : beforeRead
-  const error = readError(selectedRead)
+  const error = readError(selectedRead, t)
   const previewLoading =
     !previewFile &&
     (mode === 'after' ? afterRead.loading : !versionsSettled || selectedRead.loading)
   const unavailable =
-    !previewFile && !error && !previewLoading
-      ? 'Before/after versions and patch details aren’t available for this file.'
-      : undefined
+    !previewFile && !error && !previewLoading ? t('changes.saved_unavailable_fallback') : undefined
 
   const language = projectFileLanguage(effectiveState.path) ?? 'plaintext'
   const { name: label } = splitFilePath(effectiveState.path)
@@ -843,9 +844,7 @@ function SavedChangesPanel({
       }
       const result = putBoundedCommentDraft(commentDraftsRef.current, activeDraftKey, newDraft)
       if (result.evictedBlocked) {
-        setCommentDraftLimitNotice(
-          `You have ${MAX_COMMENT_DRAFTS} unsaved comment drafts. Save or discard one before starting another.`,
-        )
+        setCommentDraftLimitNotice(t('file.comment.draft_limit', { max: MAX_COMMENT_DRAFTS }))
         return
       }
       setPendingCommentReplacement(undefined)
@@ -853,7 +852,7 @@ function SavedChangesPanel({
       commentDraftsRef.current = result.next
       setCommentDrafts(result.next)
     },
-    [activeDraftKey, after, canCommentOnAfter],
+    [activeDraftKey, after, canCommentOnAfter, t],
   )
 
   const saveCommentDraft = async (
@@ -1123,7 +1122,7 @@ function SavedChangesPanel({
             onClick={onBackToSideChat}
           >
             <ChevronLeft aria-hidden="true" className="size-4" strokeWidth={1.75} />
-            Back to side chat
+            {t('file.back_to_side_chat')}
           </button>
         </div>
       ) : null}
@@ -1179,10 +1178,10 @@ function SavedChangesPanel({
                 onClick={() => setDrawerOpen((open) => !open)}
                 className="pact-pressable flex h-8 min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-lg border border-border bg-surface-raised px-2.5 text-left text-caption transition-colors hover:bg-row-hover focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:hover:bg-surface-raised"
               >
-                {currentBadge ? (
+                {currentBadge && currentFile ? (
                   <span
                     className={`inline-grid size-5 shrink-0 place-items-center rounded-md font-mono text-[10px] font-semibold ${currentBadge.className}`}
-                    aria-label={currentBadge.label}
+                    aria-label={getFileKindBadgeLabel(currentFile.kind, t)}
                   >
                     {currentBadge.code}
                   </span>
@@ -1200,7 +1199,7 @@ function SavedChangesPanel({
                 </span>
                 {isCurrentFileUndone ? (
                   <span className="shrink-0 rounded-pill bg-surface-muted px-1.5 py-0.5 text-[10px] font-medium text-tertiary">
-                    Undone
+                    {t('changes.undone_badge')}
                   </span>
                 ) : null}
                 <span className="ml-auto flex shrink-0 items-center gap-1 font-mono text-[11px] tabular-nums text-tertiary">
@@ -1218,8 +1217,12 @@ function SavedChangesPanel({
               <div className="flex shrink-0 items-center gap-1">
                 <button
                   type="button"
-                  aria-label="Previous changed file"
-                  title={prevPath ? `Previous: ${prevPath} (Alt+[)` : 'First changed file (Alt+[)'}
+                  aria-label={t('changes.prev_file_aria')}
+                  title={
+                    prevPath
+                      ? t('changes.prev_file_title', { path: prevPath })
+                      : t('changes.first_file_title')
+                  }
                   disabled={!onSelectFile || !prevPath}
                   onClick={handleStepPrev}
                   className="pact-pressable grid size-8 cursor-pointer place-items-center rounded-lg border border-border bg-surface-raised text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
@@ -1228,15 +1231,15 @@ function SavedChangesPanel({
                 </button>
                 <button
                   type="button"
-                  aria-label="Next changed file"
+                  aria-label={t('changes.next_file_aria')}
                   aria-busy={nextFile.loading}
                   title={
                     nextFile.error ??
                     (nextFile.loading
-                      ? 'Loading the next file…'
+                      ? t('changes.next_file_loading')
                       : resolvedNextPath
-                        ? `Next: ${resolvedNextPath} (Alt+])`
-                        : 'Last changed file (Alt+])')
+                        ? t('changes.next_file_title', { path: resolvedNextPath })
+                        : t('changes.last_file_title'))
                   }
                   disabled={
                     !onSelectFile ||
@@ -1257,8 +1260,14 @@ function SavedChangesPanel({
                     <button
                       className="pact-pressable grid size-8 cursor-pointer place-items-center rounded-lg text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
                       type="button"
-                      aria-label={expanded ? 'Restore changes preview' : 'Expand changes preview'}
-                      title={expanded ? 'Restore preview' : 'Expand preview'}
+                      aria-label={
+                        expanded
+                          ? t('changes.preview.restore_aria')
+                          : t('changes.preview.expand_aria')
+                      }
+                      title={
+                        expanded ? t('file.preview.restore_title') : t('file.preview.expand_title')
+                      }
                       onClick={() => onExpandedChange(!expanded)}
                     >
                       {expanded ? (
@@ -1270,8 +1279,8 @@ function SavedChangesPanel({
                     <button
                       className="pact-pressable grid size-8 cursor-pointer place-items-center rounded-lg text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
                       type="button"
-                      aria-label="Close changes preview"
-                      title="Close preview"
+                      aria-label={t('changes.preview.close_aria')}
+                      title={t('file.preview.close_title')}
                       onClick={onClose}
                     >
                       <X aria-hidden="true" className="size-4" strokeWidth={1.75} />
@@ -1335,7 +1344,7 @@ function SavedChangesPanel({
                         ) : null}
                         <span
                           className={`inline-grid size-4 shrink-0 place-items-center rounded font-mono text-[10px] font-semibold ${badge.className}`}
-                          aria-label={badge.label}
+                          aria-label={getFileKindBadgeLabel(file.kind, t)}
                         >
                           {badge.code}
                         </span>
@@ -1353,7 +1362,7 @@ function SavedChangesPanel({
                         </span>
                         {fileUndone ? (
                           <span className="shrink-0 rounded-pill bg-surface-muted px-1.5 py-0.5 text-[10px] text-tertiary">
-                            Undone
+                            {t('changes.undone_badge')}
                           </span>
                         ) : null}
                         {file.additions !== null && file.deletions !== null ? (
@@ -1378,7 +1387,7 @@ function SavedChangesPanel({
                         onClick={changedFiles.loadMore}
                         className="pact-pressable shrink-0 cursor-pointer rounded-md px-2 py-0.5 font-medium text-primary hover:bg-row-hover focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-50"
                       >
-                        Retry
+                        {t('side_chats.retry')}
                       </button>
                     </div>
                   ) : changedFiles.nextPath ? (
@@ -1391,11 +1400,11 @@ function SavedChangesPanel({
                     >
                       {changedFiles.loadingMore ? (
                         <>
-                          <span className="primary-action-spinner" aria-hidden="true" /> Loading
-                          more…
+                          <span className="primary-action-spinner" aria-hidden="true" />{' '}
+                          {t('changes.loading_more')}
                         </>
                       ) : (
-                        'Load more files'
+                        t('changes.load_more_files')
                       )}
                     </button>
                   ) : null}
@@ -1433,12 +1442,12 @@ function SavedChangesPanel({
                     }
                     title={
                       option === 'after' && afterRead.preview?.status === 'unavailable'
-                        ? unavailableMessage(afterRead.preview.reason)
+                        ? unavailableMessage(afterRead.preview.reason, t)
                         : undefined
                     }
                     onClick={() => setMode(option)}
                   >
-                    {option === 'diff' ? 'Diff' : 'After'}
+                    {option === 'diff' ? t('changes.mode.diff') : t('changes.mode.after')}
                   </button>
                 ))}
               </div>
@@ -1446,15 +1455,15 @@ function SavedChangesPanel({
               <div className="flex items-center gap-1.5">
                 {mode === 'diff' &&
                 previewFile &&
-                (readError(beforeRead)?.retryable || readError(afterRead)?.retryable) ? (
+                (readError(beforeRead, t)?.retryable || readError(afterRead, t)?.retryable) ? (
                   <button
                     type="button"
-                    aria-label="Retry reading saved versions"
-                    title="Retry reading saved versions"
+                    aria-label={t('changes.retry_versions')}
+                    title={t('changes.retry_versions')}
                     className="pact-pressable grid size-7 cursor-pointer place-items-center rounded-lg text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
                     onClick={() => {
-                      if (readError(beforeRead)?.retryable) beforeRead.retry()
-                      if (readError(afterRead)?.retryable) afterRead.retry()
+                      if (readError(beforeRead, t)?.retryable) beforeRead.retry()
+                      if (readError(afterRead, t)?.retryable) afterRead.retry()
                     }}
                   >
                     <RotateCcw aria-hidden="true" className="size-3.5" />
@@ -1473,7 +1482,7 @@ function SavedChangesPanel({
                     ) : (
                       <RotateCcw aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
                     )}
-                    <span>{undoingFile ? 'Undoing…' : 'Undo this file'}</span>
+                    <span>{undoingFile ? t('changes.undoing') : t('changes.undo_file')}</span>
                   </button>
                 ) : null}
               </div>
@@ -1492,7 +1501,7 @@ function SavedChangesPanel({
                 onGoToHunk={(direction) => replyDiffViewerRef.current?.goToHunk(direction)}
               />
             ) : canCommentOnAfter ? (
-              <span className="shrink-0">Select code to comment</span>
+              <span className="shrink-0">{t('changes.select_code_to_comment')}</span>
             ) : null}
           </div>
 
@@ -1507,7 +1516,7 @@ function SavedChangesPanel({
                 onClick={changedFiles.refresh}
                 className="pact-pressable shrink-0 cursor-pointer rounded-md border border-border bg-surface-raised px-2 py-0.5 font-medium text-primary hover:bg-row-hover focus-visible:outline-2 focus-visible:outline-focus"
               >
-                Retry
+                {t('side_chats.retry')}
               </button>
             </div>
           ) : null}
@@ -1527,7 +1536,7 @@ function SavedChangesPanel({
                 className="grid min-h-0 flex-1 place-items-center text-caption text-secondary"
                 aria-busy="true"
               >
-                Loading saved changes…
+                {t('changes.loading_saved')}
               </div>
             ) : (error || unavailable) && !showRetainedWhileLoading ? (
               <div
@@ -1541,7 +1550,7 @@ function SavedChangesPanel({
                     strokeWidth={1.75}
                   />
                   <h3 className="mt-group text-body font-medium text-primary">
-                    Saved preview unavailable
+                    {t('changes.saved_unavailable_title')}
                   </h3>
                   <p className="mt-1 text-caption leading-relaxed text-secondary">
                     {error?.message ?? unavailable}
@@ -1553,7 +1562,7 @@ function SavedChangesPanel({
                       onClick={selectedRead.retry}
                     >
                       <RotateCcw aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-                      Try again
+                      {t('common.retry')}
                     </button>
                   ) : null}
                 </div>
@@ -1577,7 +1586,7 @@ function SavedChangesPanel({
                         <PlainFileViewer file={displayPreviewFile} wrapLines />
                       ) : (
                         <div className="p-panel text-caption text-secondary" role="alert">
-                          Couldn’t display diff. Choose After to read the saved code.
+                          {t('changes.diff_fallback')}
                         </div>
                       )
                     }
@@ -1588,7 +1597,7 @@ function SavedChangesPanel({
                           className="grid h-full place-items-center text-caption text-secondary"
                           aria-busy="true"
                         >
-                          Loading code view…
+                          {t('file.code_viewer.loading')}
                         </div>
                       }
                     >
@@ -1644,7 +1653,7 @@ function SavedChangesPanel({
                     className="absolute inset-0 z-10 grid place-items-center bg-surface text-caption text-secondary"
                     aria-busy="true"
                   >
-                    Loading saved changes…
+                    {t('changes.loading_saved')}
                   </div>
                 ) : null}
               </div>
@@ -1658,7 +1667,7 @@ function SavedChangesPanel({
                 <span>{commentDraftLimitNotice}</span>
                 <button
                   type="button"
-                  aria-label="Dismiss notice"
+                  aria-label={t('file.comment.dismiss_notice_aria')}
                   className="pact-pressable grid size-6 shrink-0 cursor-pointer place-items-center rounded-control text-secondary hover:bg-surface-muted hover:text-primary"
                   onClick={() => setCommentDraftLimitNotice(undefined)}
                 >
@@ -1677,7 +1686,7 @@ function SavedChangesPanel({
                     <span>{commentDraftLimitNotice}</span>
                     <button
                       type="button"
-                      aria-label="Dismiss notice"
+                      aria-label={t('file.comment.dismiss_notice_aria')}
                       className="pact-pressable grid size-6 shrink-0 cursor-pointer place-items-center rounded-control text-secondary hover:bg-surface-raised hover:text-primary"
                       onClick={() => setCommentDraftLimitNotice(undefined)}
                     >
@@ -1687,9 +1696,7 @@ function SavedChangesPanel({
                 ) : null}
                 {activePendingNavigation ? (
                   <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface-muted px-2.5 py-2 text-caption">
-                    <span className="text-primary">
-                      Save or discard your comment before switching files?
-                    </span>
+                    <span className="text-primary">{t('changes.nav_guard.prompt')}</span>
                     <div className="flex flex-wrap gap-1.5">
                       <button
                         type="button"
@@ -1700,7 +1707,7 @@ function SavedChangesPanel({
                           setPendingNavigation(undefined)
                         }}
                       >
-                        Stay
+                        {t('changes.nav_guard.stay')}
                       </button>
                       <button
                         type="button"
@@ -1739,7 +1746,7 @@ function SavedChangesPanel({
                           }
                         }}
                       >
-                        Discard & switch
+                        {t('changes.nav_guard.discard_switch')}
                       </button>
                       <button
                         type="button"
@@ -1795,15 +1802,15 @@ function SavedChangesPanel({
                           })()
                         }}
                       >
-                        {savingCurrentComment ? 'Saving…' : 'Save & switch'}
+                        {savingCurrentComment
+                          ? t('common.saving')
+                          : t('changes.nav_guard.save_switch')}
                       </button>
                     </div>
                   </div>
                 ) : activePendingReplacement ? (
                   <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface-muted px-2.5 py-2 text-caption">
-                    <span className="text-primary">
-                      Replace your unsaved comment with the new selection?
-                    </span>
+                    <span className="text-primary">{t('file.comment.replace_prompt')}</span>
                     <div className="flex gap-1.5">
                       <button
                         type="button"
@@ -1811,7 +1818,7 @@ function SavedChangesPanel({
                         className="pact-pressable h-7 cursor-pointer rounded-control px-2 text-secondary hover:bg-surface-raised hover:text-primary disabled:opacity-40"
                         onClick={() => setPendingCommentReplacement(undefined)}
                       >
-                        Keep editing
+                        {t('file.comment.keep_editing')}
                       </button>
                       <button
                         type="button"
@@ -1837,7 +1844,7 @@ function SavedChangesPanel({
                           })
                         }}
                       >
-                        Discard & replace
+                        {t('file.comment.discard_replace')}
                       </button>
                     </div>
                   </div>
@@ -1849,13 +1856,13 @@ function SavedChangesPanel({
                   {displayedCommentDraft.path !== normalizedEffectivePath
                     ? `${displayedCommentDraft.path} · `
                     : ''}
-                  Comment on “{displayedCommentDraft.quote}”
+                  {t('file.comment.on_quote', { quote: displayedCommentDraft.quote })}
                 </p>
                 <textarea
                   className="mt-2 min-h-16 w-full resize-y rounded-control bg-surface-muted p-2 text-caption text-primary outline-none focus:outline-2 focus:outline-focus"
                   value={displayedCommentDraft.body}
                   disabled={commentingDisabled}
-                  placeholder="What should the Agent notice?"
+                  placeholder={t('file.comment.placeholder')}
                   onChange={(event) => {
                     const body = event.target.value
                     const key = displayedCommentDraft.draftKey
@@ -1893,9 +1900,7 @@ function SavedChangesPanel({
                   }}
                 />
                 <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-caption text-tertiary">
-                    Enter to save · Shift+Enter for a new line
-                  </p>
+                  <p className="text-caption text-tertiary">{t('file.comment.shortcut_hint')}</p>
                   <div className="flex gap-2">
                     <button
                       className="pact-pressable h-8 cursor-pointer rounded-control px-3 text-caption text-secondary hover:bg-surface-muted"
@@ -1903,7 +1908,7 @@ function SavedChangesPanel({
                       disabled={commentingDisabled || savingCurrentComment}
                       onClick={() => clearDraftByKey(displayedCommentDraft.draftKey)}
                     >
-                      Cancel
+                      {t('common.cancel')}
                     </button>
                     <button
                       className="pact-pressable h-8 cursor-pointer rounded-control bg-surface-inverse px-3 text-caption font-medium text-inverse disabled:opacity-40"
@@ -1915,7 +1920,7 @@ function SavedChangesPanel({
                       }
                       onClick={() => void saveCommentDraft(displayedCommentDraft)}
                     >
-                      {savingCurrentComment ? 'Saving…' : 'Save comment'}
+                      {savingCurrentComment ? t('common.saving') : t('file.comment.save')}
                     </button>
                   </div>
                 </div>

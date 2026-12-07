@@ -10,6 +10,7 @@ import { useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useStat
 import { IPC_TRAFFIC_UNIT, MAX_COMMENT_QUOTE_LENGTH } from '@pact/contracts'
 
 import { measureMonacoWorkerMessage } from '../../../../shared/logical-ipc-traffic'
+import { useI18n } from '../../i18n/LocaleProvider'
 import { resolveFileLocation, type FileLocation } from './file-location'
 import {
   loadProjectFileLanguage,
@@ -304,6 +305,8 @@ export function ProjectCodeViewer({
   onCreateComment,
   onRenderedTargetChange,
 }: ProjectCodeViewerProps): React.JSX.Element {
+  const { t } = useI18n()
+  const tRef = useRef(t)
   const authority = sanitizeAuthority(useId())
   const normalizedPath = normalizeModelPath(path)
   const normalizedHash = contentHash ?? ''
@@ -336,6 +339,7 @@ export function ProjectCodeViewer({
   const [loadError, setLoadError] = useState<Error | undefined>()
 
   useLayoutEffect(() => {
+    tRef.current = t
     targetPropsRef.current = {
       path: normalizedPath,
       content,
@@ -352,6 +356,7 @@ export function ProjectCodeViewer({
     normalizedPath,
     onCreateComment,
     onRenderedTargetChange,
+    t,
     targetKey,
   ])
 
@@ -442,7 +447,7 @@ export function ProjectCodeViewer({
         readOnly: true,
         domReadOnly: true,
         automaticLayout: true,
-        ariaLabel: 'Source code',
+        ariaLabel: tRef.current('file.code_viewer.aria_default'),
         accessibilitySupport: 'auto',
         contextmenu: true,
         folding: true,
@@ -509,7 +514,7 @@ export function ProjectCodeViewer({
       layoutListener = currentEditor.onDidLayoutChange(() => syncSelectionAction(false))
       commentAction = currentEditor.addAction({
         id: 'pact.create-file-comment',
-        label: 'Comment on selection',
+        label: tRef.current('file.comment.action_label'),
         contextMenuGroupId: 'navigation',
         keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyMod.Alt | monaco.KeyCode.KeyC],
         run: () => {
@@ -622,7 +627,7 @@ export function ProjectCodeViewer({
         targetKey,
       }
       activeKeyRef.current = key
-      editor.updateOptions({ ariaLabel: `${path} source code` })
+      editor.updateOptions({ ariaLabel: tRef.current('file.code_viewer.aria_file', { path }) })
 
       // Evict after attaching the active model so the evicted model is never attached to the editor.
       while (pool.size > MAX_POOLED_MODELS) {
@@ -754,6 +759,10 @@ export function ProjectCodeViewer({
     editorRef.current?.updateOptions({ wordWrap: wordWrap ? 'on' : 'off' })
   }, [wordWrap])
 
+  useEffect(() => {
+    editorRef.current?.updateOptions({ ariaLabel: t('file.code_viewer.aria_file', { path }) })
+  }, [path, t])
+
   if (loadError) throw loadError
 
   return (
@@ -764,7 +773,7 @@ export function ProjectCodeViewer({
           className="absolute inset-0 grid place-items-center text-caption text-secondary"
           aria-busy="true"
         >
-          Loading code view…
+          {t('file.code_viewer.loading')}
         </span>
       ) : null}
       <SelectionCommentPill
@@ -829,6 +838,8 @@ export function ProjectDiffViewer({
   onCreateComment,
   onRenderedTargetChange,
 }: ProjectDiffViewerProps): React.JSX.Element {
+  const { t } = useI18n()
+  const tRef = useRef(t)
   const authority = sanitizeAuthority(useId())
   const normalizedPath = normalizeModelPath(path)
   const normalizedBeforeHash = beforeContentHash ?? ''
@@ -885,6 +896,7 @@ export function ProjectDiffViewer({
   )
 
   useLayoutEffect(() => {
+    tRef.current = t
     targetPropsRef.current = {
       path: normalizedPath,
       before,
@@ -910,6 +922,7 @@ export function ProjectDiffViewer({
     onHunkStateChange,
     onRenderedTargetChange,
     renderSideBySide,
+    t,
     targetKey,
     wordWrap,
   ])
@@ -988,7 +1001,7 @@ export function ProjectDiffViewer({
         domReadOnly: true,
         originalEditable: false,
         automaticLayout: true,
-        ariaLabel: 'Saved file changes',
+        ariaLabel: tRef.current('diff.viewer.aria_default'),
         accessibilitySupport: 'auto',
         renderSideBySide: initialOptions.renderSideBySide,
         useInlineViewWhenSpaceIsLimited: initialOptions.renderSideBySide,
@@ -1076,13 +1089,13 @@ export function ProjectDiffViewer({
       })
       const nextHunkDescriptor: monaco.editor.IActionDescriptor = {
         id: 'pact.diff-next-change',
-        label: 'Go to next change',
+        label: tRef.current('diff.viewer.next_change'),
         keybindings: [monaco.KeyCode.F7, monaco.KeyMod.Alt | monaco.KeyCode.DownArrow],
         run: () => goToHunk(1),
       }
       const prevHunkDescriptor: monaco.editor.IActionDescriptor = {
         id: 'pact.diff-previous-change',
-        label: 'Go to previous change',
+        label: tRef.current('diff.viewer.prev_change'),
         keybindings: [
           monaco.KeyMod.Shift | monaco.KeyCode.F7,
           monaco.KeyMod.Alt | monaco.KeyCode.UpArrow,
@@ -1113,7 +1126,7 @@ export function ProjectDiffViewer({
       layoutListener = modifiedEditor.onDidLayoutChange(updateSelectionAction)
       commentAction = modifiedEditor.addAction({
         id: 'pact.create-diff-comment',
-        label: 'Comment on selection',
+        label: tRef.current('file.comment.action_label'),
         contextMenuGroupId: 'navigation',
         keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyMod.Alt | monaco.KeyCode.KeyC],
         run: () => {
@@ -1385,13 +1398,14 @@ export function ProjectDiffViewer({
 
   useEffect(() => {
     diffEditorRef.current?.updateOptions({
+      ariaLabel: t('diff.viewer.aria_default'),
       renderSideBySide,
       useInlineViewWhenSpaceIsLimited: renderSideBySide,
       wordWrap: wordWrap ? 'on' : 'off',
       diffWordWrap: wordWrap ? 'on' : 'off',
       ignoreTrimWhitespace: ignoreWhitespace,
     })
-  }, [ignoreWhitespace, renderSideBySide, wordWrap])
+  }, [ignoreWhitespace, renderSideBySide, t, wordWrap])
 
   if (loadError) throw loadError
 
@@ -1399,7 +1413,7 @@ export function ProjectDiffViewer({
     <div className="relative flex h-full min-h-0 w-full flex-col">
       {timedOut ? (
         <output className="shrink-0 border-b border-border px-3 py-2 text-caption text-secondary">
-          Couldn’t compute diff. Choose After to read the saved code.
+          {t('diff.viewer.timeout')}
         </output>
       ) : null}
       <div ref={hostRef} className="min-h-0 w-full flex-1" />
@@ -1408,7 +1422,7 @@ export function ProjectDiffViewer({
           className="absolute inset-0 grid place-items-center text-caption text-secondary"
           aria-busy="true"
         >
-          Loading diff…
+          {t('diff.viewer.loading')}
         </span>
       ) : null}
       <SelectionCommentPill
@@ -1440,6 +1454,7 @@ function SelectionCommentPill({
   selectionAction: CodeSelectionAction | undefined
   onCommit: (range: monaco.IRange) => void
 }): React.JSX.Element | null {
+  const { formatters, t } = useI18n()
   if (!selectionAction) return null
   if (selectionAction.tooLarge) {
     return (
@@ -1447,7 +1462,9 @@ function SelectionCommentPill({
         className="absolute z-20 rounded-xl border border-border bg-surface-raised px-2.5 py-1.5 text-caption text-secondary shadow-popover"
         style={{ left: selectionAction.left, top: selectionAction.top }}
       >
-        Select at most {MAX_COMMENT_QUOTE_LENGTH.toLocaleString()} characters
+        {t('file.comment.selection_too_large', {
+          max: formatters.formatNumber(MAX_COMMENT_QUOTE_LENGTH),
+        })}
       </output>
     )
   }
@@ -1456,13 +1473,13 @@ function SelectionCommentPill({
       className="pact-pressable absolute z-20 inline-flex h-8 w-32 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-surface-inverse px-2.5 text-caption font-medium text-inverse shadow-popover transition-[filter] duration-150 ease-out-pact hover:brightness-95 active:brightness-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
       type="button"
       style={{ left: selectionAction.left, top: selectionAction.top }}
-      aria-label="Comment on selected code"
-      title="Comment on selected code"
+      aria-label={t('file.comment.add_aria')}
+      title={t('file.comment.add_aria')}
       onMouseDown={(event) => event.preventDefault()}
       onClick={() => onCommit(selectionAction.range)}
     >
       <MessageCirclePlus aria-hidden="true" className="size-4 shrink-0" strokeWidth={1.75} />
-      Add comment
+      {t('file.comment.add')}
     </button>
   )
 }

@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import { SideChatStage } from './SideChatStage'
 
 export type ContextInspectorTab = 'plan' | 'sidechats' | 'changes' | 'file' | 'settings'
@@ -35,12 +36,13 @@ export function ContextInspector({
   changesStageKey,
   fileStageKey,
 }: ContextInspectorProps): React.JSX.Element {
+  const { t } = useI18n()
   return (
     <section
       className="flex h-full min-h-0 flex-col bg-surface text-primary"
       data-context-inspector
       data-active-tab={activeTab}
-      aria-label="Context inspector"
+      aria-label={t('workspace.inspector.aria')}
     >
       <div className="relative min-h-0 flex-1 overflow-hidden">
         {planAvailable ? (

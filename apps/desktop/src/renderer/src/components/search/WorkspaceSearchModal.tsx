@@ -25,11 +25,14 @@ import { createPortal } from 'react-dom'
 import type {
   CollaborationSession,
   SessionCatalogCursor,
+  SupportedUiLocale,
   WorkspaceSearchHit,
 } from '@pact/contracts'
 
 import { WORKSPACE_SEARCH_QUERY_MAX_CHARS } from '@pact/contracts'
+import { getCachedDateTimeFormat, type I18nRuntime } from '@pact/i18n'
 
+import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
 // oxlint-disable-next-line import/no-unassigned-import -- Scoped modal and highlight styling.
 import './workspace-search.css'
 
@@ -75,39 +78,43 @@ export interface WorkspaceSearchModalProps {
   onSelectHit: (hit: WorkspaceSearchHit) => void
 }
 
-function groupLabelForHit(hit: WorkspaceSearchHit): string {
+function groupLabelForHit(hit: WorkspaceSearchHit, t: I18nRuntime['t']): string {
   switch (hit.kind) {
     case 'session':
-      return 'Sessions'
+      return t('search.group.sessions')
     case 'message':
     case 'comment':
-      return 'Messages'
+      return t('search.group.messages')
     case 'plan':
     case 'review_finding':
-      return 'Plans & Reviews'
+      return t('search.group.plans_reviews')
     case 'worktree':
-      return 'Branches'
+      return t('search.group.branches')
     case 'file':
-      return 'Files'
+      return t('search.group.files')
     default:
-      return 'Results'
+      return t('search.group.results')
   }
 }
 
-function formatRelativeTime(iso: string | undefined): string {
+function formatRelativeTime(
+  iso: string | undefined,
+  locale: SupportedUiLocale,
+  t: I18nRuntime['t'],
+): string {
   if (!iso) return ''
   const timestamp = Date.parse(iso)
   if (!Number.isFinite(timestamp)) return ''
   const diffSec = Math.max(0, Math.floor((Date.now() - timestamp) / 1000))
-  if (diffSec < 60) return 'Just now'
+  if (diffSec < 60) return t('search.time.just_now')
   const diffMin = Math.floor(diffSec / 60)
-  if (diffMin < 60) return `${diffMin}m ago`
+  if (diffMin < 60) return t('search.time.minutes_ago', { count: diffMin })
   const diffHours = Math.floor(diffMin / 60)
-  if (diffHours < 24) return `${diffHours}h ago`
+  if (diffHours < 24) return t('search.time.hours_ago', { count: diffHours })
   const diffDays = Math.floor(diffHours / 24)
-  if (diffDays === 1) return 'Yesterday'
-  if (diffDays < 7) return `${diffDays}d ago`
-  return new Date(timestamp).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+  if (diffDays === 1) return t('search.time.yesterday')
+  if (diffDays < 7) return t('search.time.days_ago', { count: diffDays })
+  return getCachedDateTimeFormat(locale, { month: 'short', day: 'numeric' }).format(timestamp)
 }
 
 function isLowSurrogate(code: number): boolean {
@@ -274,6 +281,7 @@ function WorkspaceSearchDialog({
   onClose,
   onSelectHit,
 }: WorkspaceSearchDialogProps): React.JSX.Element {
+  const { locale, t } = useI18n()
   const [draftValue, setDraftValue] = useState('')
   const [committedQuery, setCommittedQuery] = useState('')
   const [searchResult, setSearchResult] = useState<SearchQueryResult | undefined>()
@@ -412,7 +420,7 @@ function WorkspaceSearchDialog({
             setSearchResult({
               query: trimmedQuery,
               hits: [],
-              error: 'Search is temporarily unavailable.',
+              error: t('search.error.unavailable'),
             })
             return undefined
           },
@@ -422,7 +430,7 @@ function WorkspaceSearchDialog({
     return () => {
       window.clearTimeout(timer)
     }
-  }, [projectId, activeSessionId, trimmedQuery])
+  }, [projectId, activeSessionId, trimmedQuery, t])
 
   const searching = Boolean(trimmedQuery && searchResult?.query !== trimmedQuery)
   const error =
@@ -464,10 +472,10 @@ function WorkspaceSearchDialog({
       .slice(0, MAX_RECENT_SESSIONS)
       .map((session) => ({
         id: `recent:${session.id}`,
-        group: 'Recent',
+        group: t('search.group.recent'),
         isSideChat: false,
         monoTitle: false,
-        meta: formatRelativeTime(session.updatedAt),
+        meta: formatRelativeTime(session.updatedAt, locale, t),
         snippet: '',
         hit: {
           id: `session:${session.id}`,
@@ -475,11 +483,14 @@ function WorkspaceSearchDialog({
           projectId: session.projectId,
           sessionId: session.id,
           title: session.title,
+          ...(session.titlePlaceholderKind
+            ? { titlePlaceholderKind: session.titlePlaceholderKind }
+            : {}),
           snippet: '',
           updatedAt: session.updatedAt,
         },
       }))
-  }, [projectId, sessions, catalogSessions])
+  }, [projectId, sessions, catalogSessions, locale, t])
 
   const resultEntries = useMemo<SearchPaletteEntry[]>(() => {
     if (!trimmedQuery) return recentEntries
@@ -487,7 +498,16 @@ function WorkspaceSearchDialog({
       let snippet = ''
       let snippetMatchStart: number | undefined
       if (hit.kind === 'worktree') {
-        snippet = hit.subtitle ?? ''
+        if (hit.worktreeBaseRef && hit.worktreeOwnerTitle) {
+          const ownerTitle = resolveDisplayTitle(
+            hit.worktreeOwnerTitle,
+            hit.worktreeOwnerPlaceholderKind,
+            t,
+          )
+          snippet = `${hit.worktreeBaseRef} · ${ownerTitle}`
+        } else {
+          snippet = hit.subtitle ?? ''
+        }
       } else if (hit.kind !== 'file') {
         const leadingTrim = hit.snippet.length - hit.snippet.trimStart().length
         const candidate = hit.snippet.trim()
@@ -499,16 +519,17 @@ function WorkspaceSearchDialog({
       }
       return {
         id: hit.id,
-        group: groupLabelForHit(hit),
+        group: groupLabelForHit(hit, t),
         hit,
         isSideChat: Boolean(hit.parentSessionId),
         monoTitle: hit.kind === 'file' || hit.kind === 'worktree',
-        meta: hit.kind === 'file' ? (hit.subtitle ?? '') : formatRelativeTime(hit.updatedAt),
+        meta:
+          hit.kind === 'file' ? (hit.subtitle ?? '') : formatRelativeTime(hit.updatedAt, locale, t),
         snippet,
         ...(snippetMatchStart !== undefined ? { snippetMatchStart } : {}),
       }
     })
-  }, [trimmedQuery, recentEntries, remoteHits])
+  }, [trimmedQuery, recentEntries, remoteHits, locale, t])
 
   const groupedEntries = useMemo(() => {
     const groups: Array<{
@@ -589,7 +610,7 @@ function WorkspaceSearchDialog({
         open
         className="pact-search-dialog"
         aria-modal="true"
-        aria-label="Search workspace"
+        aria-label={t('nav.search_aria')}
         data-testid="workspace-search-dialog"
       >
         <div className="flex items-center gap-2.5 border-b border-border px-4 py-3">
@@ -606,11 +627,11 @@ function WorkspaceSearchDialog({
             aria-controls={listboxId}
             aria-activedescendant={activeDescendantId}
             aria-autocomplete="list"
-            aria-label="Search sessions, messages, or files"
+            aria-label={t('search.input_aria')}
             autoComplete="off"
             spellCheck={false}
             maxLength={WORKSPACE_SEARCH_QUERY_MAX_CHARS}
-            placeholder="Search sessions, messages, or files…"
+            placeholder={t('search.input_placeholder')}
             value={draftValue}
             className="min-w-0 flex-1 border-0 bg-transparent text-[15px] leading-snug text-primary caret-focus outline-none placeholder:text-tertiary"
             onKeyDown={handleInputKeyDown}
@@ -641,7 +662,7 @@ function WorkspaceSearchDialog({
             <button
               ref={clearButtonRef}
               type="button"
-              aria-label="Clear search"
+              aria-label={t('search.clear_aria')}
               className="grid size-6 shrink-0 place-items-center rounded-md text-secondary transition-colors duration-100 hover:bg-row-hover hover:text-primary"
               onClick={() => {
                 composingRef.current = false
@@ -661,7 +682,7 @@ function WorkspaceSearchDialog({
           ref={listRef}
           id={listboxId}
           role="listbox"
-          aria-label="Search results"
+          aria-label={t('search.results_aria')}
           className="min-h-[120px] flex-1 overflow-y-auto py-1.5"
         >
           {error ? (
@@ -673,9 +694,9 @@ function WorkspaceSearchDialog({
               <output className="block px-5 py-10 text-center text-body text-secondary">
                 {trimmedQuery
                   ? searching
-                    ? 'Searching…'
-                    : `No results for “${trimmedQuery}”`
-                  : 'No recent sessions in this project'}
+                    ? t('search.searching')
+                    : t('search.no_results', { query: trimmedQuery })
+                  : t('search.no_recent')}
               </output>
             )
           ) : (
@@ -716,11 +737,14 @@ function WorkspaceSearchDialog({
                                 entry.monoTitle ? 'font-mono text-[12.5px]' : 'text-[13.5px]'
                               }`}
                             >
-                              {renderHighlightedTokens(hit.title, queryTokens)}
+                              {renderHighlightedTokens(
+                                resolveDisplayTitle(hit.title, hit.titlePlaceholderKind, t),
+                                queryTokens,
+                              )}
                             </span>
                             {entry.isSideChat && (
                               <span className="shrink-0 rounded-pill bg-speaker-agy px-1.5 py-0.5 text-[11px] leading-none font-medium text-speaker-agy-foreground">
-                                Side chat
+                                {t('search.badge.side_chat')}
                               </span>
                             )}
                           </span>
@@ -762,15 +786,15 @@ function WorkspaceSearchDialog({
         <div className="flex items-center gap-3.5 border-t border-border bg-surface px-4 py-2 text-[11.5px] text-tertiary">
           <span className="inline-flex items-center gap-1.5">
             <span className="pact-search-kbd">↑↓</span>
-            <span>Navigate</span>
+            <span>{t('search.hint.navigate')}</span>
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="pact-search-kbd">↵</span>
-            <span>Open</span>
+            <span>{t('search.hint.open')}</span>
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="pact-search-kbd">Esc</span>
-            <span>Close</span>
+            <span>{t('common.close')}</span>
           </span>
         </div>
       </dialog>

@@ -14,6 +14,9 @@ import {
 import { useRef, useState } from 'react'
 
 import type { CollaborationSession, CollaborationTask, SessionActivity } from '@pact/contracts'
+import type { I18nRuntime } from '@pact/i18n'
+
+import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
 
 interface SessionHeaderProps {
   session: CollaborationSession
@@ -64,21 +67,22 @@ const STATUS_DOT_CLASS: Record<StatusTone, string> = {
 
 function deriveQuietStatus(
   activity: SessionActivity,
+  t: I18nRuntime['t'],
   collaborationTask?: CollaborationTask | null,
 ): QuietStatusPill | null {
   switch (activity.state) {
     case 'agent_working':
-      return { label: 'Working', tone: 'ready' }
+      return { label: t('session_header.status.working'), tone: 'ready' }
     case 'recovering':
-      return { label: 'Recovering', tone: 'warning' }
+      return { label: t('session_header.status.recovering'), tone: 'warning' }
     case 'waiting_for_user':
-      return { label: 'Waiting for reply', tone: 'info' }
+      return { label: t('session_header.status.waiting'), tone: 'info' }
     case 'error':
-      return { label: 'Needs attention', tone: 'danger' }
+      return { label: t('session_header.status.needs_attention'), tone: 'danger' }
     case 'interrupted':
-      return { label: 'Interrupted', tone: 'warning' }
+      return { label: t('session_header.status.interrupted'), tone: 'warning' }
     case 'paused':
-      return { label: 'Paused', tone: 'warning' }
+      return { label: t('session_header.status.paused'), tone: 'warning' }
     case 'idle':
     case 'completed':
       break
@@ -86,17 +90,27 @@ function deriveQuietStatus(
 
   if (!collaborationTask || collaborationTask.ending) return null
   if (collaborationTask.unreviewedCodeActor) {
-    return { label: 'Changes unreviewed', tone: 'warning' }
+    return { label: t('session_header.status.changes_unreviewed'), tone: 'warning' }
   }
   if (collaborationTask.unreviewedPlanActor && collaborationTask.planVersion > 0) {
-    return { label: `Plan v${collaborationTask.planVersion} unreviewed`, tone: 'warning' }
+    return {
+      label: t('session_header.status.plan_unreviewed', {
+        version: collaborationTask.planVersion,
+      }),
+      tone: 'warning',
+    }
   }
   if (
     collaborationTask.planReference &&
     collaborationTask.planVersion > 0 &&
     collaborationTask.status === 'ready'
   ) {
-    return { label: `Plan v${collaborationTask.planVersion} ready`, tone: 'ready' }
+    return {
+      label: t('session_header.status.plan_ready', {
+        version: collaborationTask.planVersion,
+      }),
+      tone: 'ready',
+    }
   }
   return null
 }
@@ -141,10 +155,13 @@ export function SessionHeader({
   onToggleTerminal,
   terminalButtonRef,
 }: SessionHeaderProps): React.JSX.Element {
+  const { t } = useI18n()
   const showSideChats = !session.parentSessionId && Boolean(onOpenSideChats)
-  const statusPill = deriveQuietStatus(session.activity, collaborationTask)
-  const planTitle = planVersion ? `Plan v${planVersion}` : 'Plan'
-  const resolvedFileLabel = fileLabel ?? 'File'
+  const statusPill = deriveQuietStatus(session.activity, t, collaborationTask)
+  const planTitle = planVersion
+    ? t('session_header.plan_version', { version: planVersion })
+    : t('session_header.plan')
+  const resolvedFileLabel = fileLabel ?? t('workspace.shell.tab_file')
   const hasSideChatCount = sideChatAttentionCount > 0 || sideChatActiveCount > 0
 
   return (
@@ -152,7 +169,9 @@ export function SessionHeader({
       <div className="flex min-w-0 flex-1 items-center gap-2">
         <span
           className="grid size-7 shrink-0 place-items-center text-secondary"
-          title={projectName ? `Project: ${projectName}` : undefined}
+          title={
+            projectName ? t('session_header.project_tooltip', { name: projectName }) : undefined
+          }
         >
           <FolderClosed aria-hidden="true" className="size-4" strokeWidth={1.75} />
         </span>
@@ -174,7 +193,11 @@ export function SessionHeader({
           <button
             type="button"
             data-session-worktree-pill={session.worktree.status}
-            title={`Isolated worktree: ${session.worktree.branchName} (base: ${session.worktree.baseRef})\n${session.worktree.canonicalPath}`}
+            title={t('session_header.worktree_tooltip', {
+              branch: session.worktree.branchName,
+              baseRef: session.worktree.baseRef,
+              path: session.worktree.canonicalPath,
+            })}
             onClick={() => {
               void window.pact.openProjectDirectory({
                 projectId: session.projectId,
@@ -214,7 +237,7 @@ export function SessionHeader({
             ref={planButtonRef}
             className={`${headerButtonClass(planOpen)} w-8`}
             type="button"
-            aria-label="Plan"
+            aria-label={t('session_header.plan')}
             aria-expanded={planOpen}
             title={planTitle}
             onClick={onTogglePlan}
@@ -226,9 +249,9 @@ export function SessionHeader({
           <button
             className={`${headerButtonClass(changesOpen)} w-8`}
             type="button"
-            aria-label="Changes"
+            aria-label={t('session_header.changes')}
             aria-expanded={changesOpen}
-            title="Changes"
+            title={t('session_header.changes')}
             onClick={onToggleChanges}
           >
             <FileDiff aria-hidden="true" className="size-4" strokeWidth={1.75} />
@@ -251,9 +274,9 @@ export function SessionHeader({
             ref={sideChatsButtonRef}
             className={`${headerButtonClass(sideChatsOpen)} ${hasSideChatCount ? 'gap-1.5 px-2' : 'w-8'}`}
             type="button"
-            aria-label="Side chats"
+            aria-label={t('session_header.side_chats')}
             aria-expanded={sideChatsOpen}
-            title="Side chats"
+            title={t('session_header.side_chats')}
             onClick={onOpenSideChats}
           >
             <MessagesSquare aria-hidden="true" className="size-4 shrink-0" strokeWidth={1.75} />
@@ -261,7 +284,9 @@ export function SessionHeader({
               <span
                 key="attention"
                 className="pact-reminder-icon-pop inline-flex items-center gap-1 rounded-pill bg-status-warning-muted px-1.5 py-0.5 text-caption font-medium leading-none text-status-warning-foreground"
-                aria-label={`${sideChatAttentionCount} side chat${sideChatAttentionCount === 1 ? '' : 's'} needing attention`}
+                aria-label={t('session_header.side_chats_attention', {
+                  count: sideChatAttentionCount,
+                })}
               >
                 <span aria-hidden="true" className="size-1.5 rounded-pill bg-status-warning" />
                 {sideChatAttentionCount}
@@ -270,7 +295,9 @@ export function SessionHeader({
               <span
                 key="active"
                 className="pact-reminder-icon-pop inline-flex items-center gap-1 rounded-pill bg-status-info-muted px-1.5 py-0.5 text-caption font-medium leading-none text-status-info-foreground"
-                aria-label={`${sideChatActiveCount} active side chat${sideChatActiveCount === 1 ? '' : 's'}`}
+                aria-label={t('session_header.side_chats_active', {
+                  count: sideChatActiveCount,
+                })}
               >
                 <span aria-hidden="true" className="size-1.5 rounded-pill bg-status-info" />
                 {sideChatActiveCount}
@@ -279,8 +306,12 @@ export function SessionHeader({
               <span
                 key="unread"
                 className="pact-reminder-icon-pop absolute top-1.5 right-1.5 size-1.5 shrink-0 rounded-pill bg-focus"
-                aria-label={`${sideChatUnreadCount} unread side chat${sideChatUnreadCount === 1 ? '' : 's'}`}
-                title={`${sideChatUnreadCount} unread side chat${sideChatUnreadCount === 1 ? '' : 's'}`}
+                aria-label={t('session_header.side_chats_unread', {
+                  count: sideChatUnreadCount,
+                })}
+                title={t('session_header.side_chats_unread', {
+                  count: sideChatUnreadCount,
+                })}
               />
             ) : null}
           </button>
@@ -290,9 +321,9 @@ export function SessionHeader({
             ref={terminalButtonRef}
             className={`${headerButtonClass(terminalOpen)} ${terminalCount > 0 ? 'gap-1.5 px-2' : 'w-8'}`}
             type="button"
-            aria-label="Terminal"
+            aria-label={t('workspace.shell.terminal')}
             aria-expanded={terminalOpen}
-            title="Terminal (Ctrl+`)"
+            title={t('workspace.shell.terminal_tooltip')}
             onClick={onToggleTerminal}
           >
             <SquareTerminal aria-hidden="true" className="size-4 shrink-0" strokeWidth={1.75} />
@@ -305,9 +336,9 @@ export function SessionHeader({
           ref={settingsButtonRef}
           className={`${headerButtonClass(settingsOpen)} w-8`}
           type="button"
-          aria-label="Session settings"
+          aria-label={t('session_settings.panel_title')}
           aria-expanded={settingsOpen}
-          title="Session settings"
+          title={t('session_settings.panel_title')}
           onClick={onOpenSettings}
         >
           <SlidersHorizontal aria-hidden="true" className="size-4" strokeWidth={1.75} />
@@ -322,21 +353,23 @@ function EditableSessionTitle({
   saving,
   onSave,
 }: Pick<SessionHeaderProps, 'session' | 'saving' | 'onSave'>): React.JSX.Element {
+  const { t } = useI18n()
+  const displayTitle = resolveDisplayTitle(session.title, session.titlePlaceholderKind, t)
   const [editing, setEditing] = useState(false)
-  const [draft, setDraft] = useState(session.title)
+  const [draft, setDraft] = useState(displayTitle)
   const [error, setError] = useState<string | undefined>()
   const editorRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
 
   const beginEditing = (): void => {
-    setDraft(session.title)
+    setDraft(displayTitle)
     setError(undefined)
     setEditing(true)
     window.requestAnimationFrame(() => inputRef.current?.select())
   }
   const cancel = (): void => {
     if (saving) return
-    setDraft(session.title)
+    setDraft(displayTitle)
     setError(undefined)
     setEditing(false)
   }
@@ -344,16 +377,16 @@ function EditableSessionTitle({
     if (saving) return
     const title = draft.trim()
     if (!title) {
-      setError('Enter a title.')
+      setError(t('session_header.title_empty'))
       inputRef.current?.focus()
       return
     }
-    if (title === session.title) {
+    if (title === displayTitle || title === session.title) {
       setEditing(false)
       return
     }
     if (await onSave(title)) setEditing(false)
-    else setError('Couldn’t save the title. Try again.')
+    else setError(t('session_header.title_save_failed'))
   }
 
   if (!editing) {
@@ -362,14 +395,14 @@ function EditableSessionTitle({
         data-titlebar-interactive
         className="group/title flex min-w-0 max-w-full items-center gap-1.5"
       >
-        <h1 className="truncate text-body font-medium text-primary" title={session.title}>
-          {session.title}
+        <h1 className="truncate text-body font-medium text-primary" title={displayTitle}>
+          {displayTitle}
         </h1>
         <button
           className="grid size-7 shrink-0 place-items-center rounded-lg text-tertiary opacity-0 transition-opacity duration-150 hover:bg-row-hover hover:text-primary focus-visible:opacity-100 group-hover/title:opacity-100 group-focus-within/title:opacity-100"
           type="button"
-          aria-label="Rename Session"
-          title="Rename Session"
+          aria-label={t('session_header.rename')}
+          title={t('session_header.rename')}
           onClick={beginEditing}
         >
           <Pencil aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
@@ -392,7 +425,7 @@ function EditableSessionTitle({
         <input
           ref={inputRef}
           className="h-8 min-w-0 flex-1 rounded-control border border-focus bg-surface-raised px-2.5 text-body font-medium text-primary outline-none ring-2 ring-focus/20"
-          aria-label="Session title"
+          aria-label={t('session_header.title_aria')}
           maxLength={120}
           value={draft}
           disabled={saving}
@@ -413,7 +446,7 @@ function EditableSessionTitle({
         <button
           className="grid size-8 shrink-0 place-items-center rounded-control text-secondary hover:bg-surface-muted hover:text-primary disabled:cursor-wait disabled:opacity-50"
           type="button"
-          aria-label="Save Session title"
+          aria-label={t('session_header.save_title_aria')}
           disabled={saving}
           onClick={() => void save()}
         >
@@ -426,7 +459,7 @@ function EditableSessionTitle({
         <button
           className="grid size-8 shrink-0 place-items-center rounded-control text-secondary hover:bg-surface-muted hover:text-primary disabled:opacity-50"
           type="button"
-          aria-label="Cancel renaming"
+          aria-label={t('session_header.cancel_rename_aria')}
           disabled={saving}
           onClick={cancel}
         >

@@ -24,6 +24,7 @@ export interface ProjectTerminalUiState {
 export interface PendingCloseConfirmation {
   terminalId: string
   title: string
+  defaultTitleIndex?: number | undefined
   foregroundCommand?: string | null | undefined
 }
 
@@ -346,6 +347,7 @@ export function useWorkspaceTerminals(
         setPendingClose({
           terminalId,
           title: summary?.title ?? 'Terminal',
+          ...(summary?.defaultTitleIndex ? { defaultTitleIndex: summary.defaultTitleIndex } : {}),
           foregroundCommand: result.value.foregroundCommand ?? summary?.foregroundCommand,
         })
         return

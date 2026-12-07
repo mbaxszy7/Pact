@@ -2,6 +2,8 @@ import { ArrowRight, Folder, GitBranch, GitCommitHorizontal, Info } from 'lucide
 
 import type { Project, ProjectWorktreeOverview, SessionCreateWorktreeInput } from '@pact/contracts'
 
+import { useI18n } from '../../i18n/LocaleProvider'
+
 export interface SessionWorktreeDraft {
   mode: 'main' | 'worktree'
   subMode: 'new' | 'reuse'
@@ -42,6 +44,7 @@ export function SessionWorktreeSection({
   onChange: (next: SessionWorktreeDraft) => void
   onJumpToSession?: ((sessionId: string) => void) | undefined
 }): React.JSX.Element | null {
+  const { t } = useI18n()
   if (!overview?.isGitRepo) return null
 
   const preservedWorktrees = overview.worktrees.filter(
@@ -63,11 +66,9 @@ export function SessionWorktreeSection({
     >
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h2 id="session-workspace-title" className="text-subtitle font-medium tracking-[-0.015em]">
-          Workspace
+          {t('worktree_section.heading')}
         </h2>
-        <span className="text-caption text-tertiary">
-          You can also change this before sending your first message
-        </span>
+        <span className="text-caption text-tertiary">{t('worktree_section.hint')}</span>
       </div>
 
       <div className="mt-group grid overflow-hidden rounded-card border border-border sm:grid-cols-2">
@@ -84,17 +85,19 @@ export function SessionWorktreeSection({
           </span>
           <span className="min-w-0 flex-1">
             <span className="flex items-center justify-between gap-2">
-              <strong className="text-body font-medium text-primary">Main directory</strong>
+              <strong className="text-body font-medium text-primary">
+                {t('worktree_section.main_title')}
+              </strong>
               <span className="rounded-pill border border-border bg-surface-raised px-2 py-0.5 text-[11px] font-medium text-secondary">
-                Default
+                {t('common.default')}
               </span>
             </span>
             <span className="mt-1 flex flex-wrap items-center gap-1 text-caption text-secondary">
-              <span>Work directly in</span>
+              <span>{t('worktree_section.main_work_in')}</span>
               <span className="font-mono text-primary">{project.name}</span>
               {overview.currentBranch ? (
                 <>
-                  <span>on</span>
+                  <span>{t('worktree_section.main_on')}</span>
                   <span className="inline-flex items-center gap-1 font-mono text-primary">
                     <GitBranch
                       aria-hidden="true"
@@ -106,7 +109,7 @@ export function SessionWorktreeSection({
                 </>
               ) : overview.detachedCommit ? (
                 <>
-                  <span>at</span>
+                  <span>{t('worktree_section.main_at')}</span>
                   <span className="inline-flex items-center gap-1 font-mono text-primary">
                     <GitCommitHorizontal
                       aria-hidden="true"
@@ -142,13 +145,17 @@ export function SessionWorktreeSection({
           </span>
           <span className="min-w-0 flex-1">
             <span className="flex items-center justify-between gap-2">
-              <strong className="text-body font-medium text-primary">Isolated worktree</strong>
+              <strong className="text-body font-medium text-primary">
+                {t('worktree_section.isolated_title')}
+              </strong>
               {existingCount > 0 ? (
-                <span className="text-[11px] text-tertiary">New or preserved</span>
+                <span className="text-[11px] text-tertiary">
+                  {t('worktree_section.new_or_preserved')}
+                </span>
               ) : null}
             </span>
             <span className="mt-1 block text-caption text-secondary">
-              Run in a separate Git checkout so parallel sessions never collide on files.
+              {t('worktree_section.isolated_desc')}
             </span>
           </span>
         </button>
@@ -168,7 +175,7 @@ export function SessionWorktreeSection({
                     : 'text-secondary hover:text-primary'
                 }`}
               >
-                Create new worktree
+                {t('worktree_section.tab_new')}
               </button>
               <button
                 type="button"
@@ -186,7 +193,7 @@ export function SessionWorktreeSection({
                     : 'text-secondary hover:text-primary'
                 }`}
               >
-                Existing worktrees ({existingCount})
+                {t('worktree_section.tab_existing', { count: existingCount })}
               </button>
             </div>
           ) : null}
@@ -199,7 +206,7 @@ export function SessionWorktreeSection({
                     htmlFor="worktree-base-branch"
                     className="mb-1 block text-caption font-medium text-secondary"
                   >
-                    Base branch
+                    {t('worktree_section.base_branch')}
                   </label>
                   <select
                     id="worktree-base-branch"
@@ -215,7 +222,9 @@ export function SessionWorktreeSection({
                     ) : (
                       branchOptions.map((branch) => (
                         <option key={branch} value={branch}>
-                          {branch === overview.currentBranch ? `${branch} (current HEAD)` : branch}
+                          {branch === overview.currentBranch
+                            ? t('worktree_section.branch_current_head', { branch })
+                            : branch}
                         </option>
                       ))
                     )}
@@ -226,7 +235,10 @@ export function SessionWorktreeSection({
                     htmlFor="worktree-branch-name"
                     className="mb-1 block text-caption font-medium text-secondary"
                   >
-                    New branch name <span className="font-normal text-tertiary">(optional)</span>
+                    {t('worktree_section.new_branch_name')}{' '}
+                    <span className="font-normal text-tertiary">
+                      {t('worktree_section.optional')}
+                    </span>
                   </label>
                   <input
                     id="worktree-branch-name"
@@ -234,7 +246,7 @@ export function SessionWorktreeSection({
                     disabled={disabled}
                     value={draft.branchName}
                     onChange={(event) => onChange({ ...draft, branchName: event.target.value })}
-                    placeholder="Auto: pact/wt-…"
+                    placeholder={t('worktree_section.branch_placeholder')}
                     className="h-9 w-full rounded-control border border-border bg-surface-raised px-2.5 font-mono text-caption text-primary placeholder:text-tertiary focus-visible:outline-2 focus-visible:outline-focus"
                   />
                 </div>
@@ -246,10 +258,14 @@ export function SessionWorktreeSection({
                   strokeWidth={1.75}
                 />
                 <span>
-                  Copies local gitignored <span className="font-mono">.env</span>,{' '}
-                  <span className="font-mono">.env.local</span>, and{' '}
-                  <span className="font-mono">.env.*.local</span> files automatically. Dependencies
-                  (<span className="font-mono">node_modules</span>) are not copied.
+                  {t('worktree_section.env_copy_prefix')}
+                  <span className="font-mono">.env</span>,{' '}
+                  <span className="font-mono">.env.local</span>
+                  {t('worktree_section.env_copy_and')}
+                  <span className="font-mono">.env.*.local</span>
+                  {t('worktree_section.env_copy_mid')}
+                  <span className="font-mono">node_modules</span>
+                  {t('worktree_section.env_copy_suffix')}
                 </span>
               </p>
             </div>
@@ -258,7 +274,7 @@ export function SessionWorktreeSection({
               {preservedWorktrees.length > 0 ? (
                 <>
                   <p className="text-[11px] font-medium uppercase tracking-wider text-tertiary">
-                    Available (Archived · Preserved)
+                    {t('worktree_section.available_heading')}
                   </p>
                   <div className="space-y-1.5">
                     {preservedWorktrees.map((item) => {
@@ -277,8 +293,9 @@ export function SessionWorktreeSection({
                               <span className="font-mono">{item.branchName}</span>
                               {item.dirtyFileCount && item.dirtyFileCount > 0 ? (
                                 <span className="rounded-pill bg-status-warning-muted px-2 py-0.5 text-[11px] font-normal text-status-warning-foreground">
-                                  {item.dirtyFileCount} uncommitted{' '}
-                                  {item.dirtyFileCount === 1 ? 'file' : 'files'}
+                                  {t('worktree_section.uncommitted_files', {
+                                    count: item.dirtyFileCount,
+                                  })}
                                 </span>
                               ) : null}
                             </span>
@@ -288,7 +305,7 @@ export function SessionWorktreeSection({
                           </span>
                           {selected ? (
                             <span className="shrink-0 text-caption font-medium text-focus">
-                              Selected
+                              {t('worktree_section.selected')}
                             </span>
                           ) : null}
                         </button>
@@ -298,14 +315,14 @@ export function SessionWorktreeSection({
                 </>
               ) : (
                 <p className="rounded-control border border-border bg-surface-raised px-3 py-2 text-caption text-secondary">
-                  No archived preserved worktrees are available. Create a new worktree instead.
+                  {t('worktree_section.no_preserved')}
                 </p>
               )}
 
               {activeWorktrees.length > 0 ? (
                 <>
                   <p className="pt-1 text-[11px] font-medium uppercase tracking-wider text-tertiary">
-                    In use by active sessions
+                    {t('worktree_section.in_use_heading')}
                   </p>
                   <div className="space-y-1.5">
                     {activeWorktrees.map((item) => (
@@ -317,7 +334,11 @@ export function SessionWorktreeSection({
                           <div className="flex flex-wrap items-center gap-2 text-caption text-secondary">
                             <span className="font-mono font-medium">{item.branchName}</span>
                             <span className="text-[11px] text-tertiary">
-                              In use by “{item.activeSessionTitle ?? 'Active session'}”
+                              {t('worktree_section.in_use_by', {
+                                title:
+                                  item.activeSessionTitle ??
+                                  t('worktree_section.active_session_fallback'),
+                              })}
                             </span>
                           </div>
                           <p className="mt-0.5 truncate font-mono text-[11px] text-tertiary">
@@ -330,7 +351,7 @@ export function SessionWorktreeSection({
                             onClick={() => onJumpToSession(item.activeSessionId!)}
                             className="inline-flex h-7 shrink-0 items-center gap-1 rounded-control border border-border px-2.5 text-caption font-medium text-primary hover:bg-surface-muted"
                           >
-                            <span>Jump to session</span>
+                            <span>{t('worktree_section.jump_to_session')}</span>
                             <ArrowRight aria-hidden="true" className="size-3" strokeWidth={1.75} />
                           </button>
                         ) : null}

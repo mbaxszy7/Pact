@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
+import type { I18nRuntime } from '@pact/i18n'
+
 import {
   WORKSPACE_CHANGE_FILES,
   WORKSPACE_CHANGE_PAGE_FILES,
@@ -716,14 +718,17 @@ export function useChangedFilesList({
   }
 }
 
-export function readError(read: {
-  preview?: WorkspaceChangeFilePreview | undefined
-  error?: { message: string; retryable: boolean } | undefined
-}): { message: string; retryable: boolean } | undefined {
+export function readError(
+  read: {
+    preview?: WorkspaceChangeFilePreview | undefined
+    error?: { message: string; retryable: boolean } | undefined
+  },
+  t?: I18nRuntime['t'],
+): { message: string; retryable: boolean } | undefined {
   if (read.error) return read.error
   return read.preview?.status === 'unavailable'
     ? {
-        message: unavailableMessage(read.preview.reason),
+        message: unavailableMessage(read.preview.reason, t),
         retryable: read.preview.reason === 'temporary_io',
       }
     : undefined

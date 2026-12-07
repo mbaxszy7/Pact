@@ -17,6 +17,7 @@ import {
   type SessionCreateWorktreeInput,
 } from '@pact/contracts'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import {
   deriveAgentAvailability,
   preferredReadyLeadAndAdvisor,
@@ -65,6 +66,7 @@ export function SessionCreationView({
   onJumpToSession,
   onOpenAppDefaults,
 }: SessionCreationViewProps): React.JSX.Element {
+  const { t } = useI18n()
   const [scope, setScope] = useState<'defaults' | 'custom'>('defaults')
   const [settings, setSettings] = useState<DefaultSessionSettings | undefined>(
     editorState?.current?.settings,
@@ -172,13 +174,15 @@ export function SessionCreationView({
             onClick={onCancel}
           >
             <ArrowLeft aria-hidden="true" className="size-4" strokeWidth={1.75} />
-            Back to project
+            {t('session_create.back_to_project')}
           </button>
 
           <header className="mt-section border-b border-border pb-section">
-            <h1 className="text-title font-medium tracking-[-0.025em]">Create a Session</h1>
+            <h1 className="text-title font-medium tracking-[-0.025em]">
+              {t('session_create.title')}
+            </h1>
             <p className="mt-group max-w-[66ch] text-body leading-relaxed text-secondary">
-              Start with your defaults or customize settings for this Session in {project.name}.
+              {t('session_create.subtitle', { project: project.name })}
             </p>
           </header>
 
@@ -200,7 +204,7 @@ export function SessionCreationView({
                 type="button"
                 onClick={onRetry}
               >
-                Try again
+                {t('common.retry')}
               </button>
             </div>
           ) : null}
@@ -221,13 +225,13 @@ export function SessionCreationView({
                   id="session-scope-title"
                   className="text-subtitle font-medium tracking-[-0.015em]"
                 >
-                  Starting settings
+                  {t('session_create.starting_settings')}
                 </h2>
                 <div className="mt-group grid overflow-hidden rounded-card border border-border sm:grid-cols-2">
                   <ScopeChoice
                     icon={<Sparkles aria-hidden="true" className="size-4" strokeWidth={1.75} />}
-                    title="Use App defaults"
-                    description="Start with your saved defaults"
+                    title={t('session_create.use_defaults_title')}
+                    description={t('session_create.use_defaults_desc')}
                     selected={scope === 'defaults'}
                     onSelect={() => {
                       setScope('defaults')
@@ -240,8 +244,8 @@ export function SessionCreationView({
                     icon={
                       <SlidersHorizontal aria-hidden="true" className="size-4" strokeWidth={1.75} />
                     }
-                    title="Customize this Session"
-                    description="Adjust Lead Agent, models, or custom roles for this session"
+                    title={t('session_create.customize_title')}
+                    description={t('session_create.customize_desc')}
                     selected={scope === 'custom'}
                     onSelect={() => {
                       setScope('custom')
@@ -297,8 +301,8 @@ export function SessionCreationView({
               {!settingsAvailable && (!pairCatalogLoading || !leadCliReady) ? (
                 <output className="mb-section rounded-control bg-status-warning-muted px-group py-2 text-caption text-status-warning-foreground">
                   {!leadCliReady
-                    ? 'The selected Lead agent isn’t ready on this device. Customize this session or review agent setup before creating it.'
-                    : 'The saved Lead model or effort isn’t available in this project. Customize this session before creating it.'}
+                    ? t('session_create.lead_not_ready')
+                    : t('session_create.lead_model_unavailable')}
                 </output>
               ) : null}
             </>
@@ -309,12 +313,26 @@ export function SessionCreationView({
           <span className="text-caption text-tertiary">
             {activeWorktreeOverview?.isGitRepo
               ? !worktreeSelectionValid
-                ? 'Select an available preserved worktree or switch to Create new worktree'
+                ? t('session_create.footer.select_preserved')
                 : resolvedWorktreeInput?.mode === 'new'
-                  ? `Will create isolated worktree from ${resolvedWorktreeInput.baseRef ?? activeWorktreeOverview.currentBranch ?? 'HEAD'} + copy .env*`
+                  ? t('session_create.footer.new_worktree', {
+                      baseRef:
+                        resolvedWorktreeInput.baseRef ??
+                        activeWorktreeOverview.currentBranch ??
+                        'HEAD',
+                    })
                   : resolvedWorktreeInput?.mode === 'reuse'
-                    ? `Will attach preserved worktree ${activeWorktreeOverview.worktrees.find((item) => item.id === resolvedWorktreeInput.worktreeId)?.branchName ?? ''}`
-                    : `Runs in Main directory${activeWorktreeOverview.currentBranch ? ` (${activeWorktreeOverview.currentBranch})` : ''}`
+                    ? t('session_create.footer.reuse_worktree', {
+                        branch:
+                          activeWorktreeOverview.worktrees.find(
+                            (item) => item.id === resolvedWorktreeInput.worktreeId,
+                          )?.branchName ?? '',
+                      })
+                    : activeWorktreeOverview.currentBranch
+                      ? t('session_create.footer.main_directory_branch', {
+                          branch: activeWorktreeOverview.currentBranch,
+                        })
+                      : t('session_create.footer.main_directory')
               : null}
           </span>
           <div className="flex items-center gap-group">
@@ -324,7 +342,7 @@ export function SessionCreationView({
               disabled={creating}
               onClick={onCancel}
             >
-              Cancel
+              {t('common.cancel')}
             </button>
             <button
               className="primary-action-button"
@@ -353,12 +371,12 @@ export function SessionCreationView({
               {creating ? <span className="primary-action-spinner" aria-hidden="true" /> : null}
               {creating
                 ? resolvedWorktreeInput || worktreeDraft.mode === 'worktree'
-                  ? 'Creating Worktree'
-                  : 'Creating Session'
+                  ? t('session_create.cta.creating_worktree')
+                  : t('session_create.cta.creating_session')
                 : resolvedWorktreeInput ||
                     (activeWorktreeOverview?.isGitRepo && worktreeDraft.mode === 'worktree')
-                  ? 'Create Session in Worktree'
-                  : 'Create Session'}
+                  ? t('session_create.cta.create_in_worktree')
+                  : t('session_create.cta.create_session')}
             </button>
           </div>
         </footer>
@@ -406,39 +424,42 @@ function DefaultSettingsSummary({
   modelCatalogs: DefaultSessionSettingsEditorState['modelCatalogs']
   onOpenAppDefaults: () => void
 }): React.JSX.Element {
+  const { t } = useI18n()
+  const cliDefaultLabel = t('session_settings.cli_default')
   const activeRoles = settings.roles.filter((role) => !('retiredAt' in role && role.retiredAt))
   const roleSlugsSummary = activeRoles.map((role) => `@${role.slug}`).join(', ')
   return (
     <section className="border-t border-border py-section" aria-labelledby="defaults-summary-title">
       <div className="flex flex-wrap items-start justify-between gap-group">
         <h2 id="defaults-summary-title" className="text-subtitle font-medium tracking-[-0.015em]">
-          Current App defaults
+          {t('session_create.defaults.title')}
         </h2>
         <button
           className="h-8 rounded-control px-3 text-caption font-medium text-secondary hover:bg-surface-muted hover:text-primary"
           type="button"
           onClick={onOpenAppDefaults}
         >
-          Edit App defaults
+          {t('session_create.defaults.edit')}
         </button>
       </div>
       <div
         className="mt-group overflow-hidden rounded-card bg-surface-muted text-caption"
-        aria-label="Current App default summary"
+        aria-label={t('session_create.defaults.summary_aria')}
       >
         <div className="border-b border-border px-panel py-group">
-          <p className="text-tertiary">Lead Agent</p>
+          <p className="text-tertiary">{t('session_settings.lead_title')}</p>
           <div className="mt-2">
             <AgentSummaryItem
               label={agentDisplayName(settings.lead.agentId)}
-              roleLabel="Primary"
-              value={`${modelDisplayName(settings.lead.model, modelCatalogs[settings.lead.agentId] ?? unavailableCatalog(settings.lead.agentId))} · ${settingValue(settings.lead.effort)}`}
+              roleLabel={t('session_settings.primary_badge')}
+              isPrimary
+              value={`${modelDisplayName(settings.lead.model, modelCatalogs[settings.lead.agentId] ?? unavailableCatalog(settings.lead.agentId), cliDefaultLabel)} · ${settingValue(settings.lead.effort, cliDefaultLabel)}`}
             />
           </div>
         </div>
         <SummaryItem
           className="px-panel py-group"
-          label={`Custom roles (${activeRoles.length})`}
+          label={t('session_create.defaults.custom_roles', { count: activeRoles.length })}
           value={roleSlugsSummary}
         />
       </div>
@@ -446,15 +467,16 @@ function DefaultSettingsSummary({
   )
 }
 
-function settingValue(value: string | null): string {
-  return value ?? 'CLI default'
+function settingValue(value: string | null, cliDefaultLabel: string): string {
+  return value ?? cliDefaultLabel
 }
 
 function modelDisplayName(
   modelId: string | null,
   catalog: DefaultSessionSettingsEditorState['modelCatalogs']['claude'],
+  cliDefaultLabel: string,
 ): string {
-  if (modelId === null) return 'CLI default'
+  if (modelId === null) return cliDefaultLabel
   return catalog.models.find((model) => model.id === modelId)?.displayName ?? modelId
 }
 
@@ -491,10 +513,12 @@ function SummaryItem({
 function AgentSummaryItem({
   label,
   roleLabel,
+  isPrimary = false,
   value,
 }: {
   label: string
   roleLabel: string
+  isPrimary?: boolean
   value: string
 }): React.JSX.Element {
   return (
@@ -503,7 +527,7 @@ function AgentSummaryItem({
         <p className="text-secondary">{label}</p>
         <span
           className={
-            roleLabel === 'Primary' || roleLabel === 'Lead'
+            isPrimary
               ? 'rounded-full bg-status-ready-muted px-2 py-0.5 text-caption font-medium text-status-ready-foreground'
               : 'rounded-full border border-border px-2 py-0.5 text-caption font-medium text-tertiary'
           }

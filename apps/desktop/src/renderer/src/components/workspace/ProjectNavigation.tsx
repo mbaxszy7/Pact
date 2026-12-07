@@ -60,6 +60,7 @@ import {
 import type { SettingsPage } from './SettingsNavigation'
 import type { SessionWorkspaceFlow } from './useSessionWorkspace'
 
+import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
 import { ProviderUsagePanel } from './ProviderUsagePanel'
 import { scopeKey, UNGROUPED } from './session-catalog-cache'
 import {
@@ -111,11 +112,12 @@ type ReadRow =
       kind: 'session-page'
       input: SessionPageInput
       label: string
+      shortLabel?: string
       group?: SessionGroup | undefined
       bodyHead?: boolean
       bodyTail?: boolean
     }
-  | { kind: 'group-page'; input: SessionGroupPageInput; label: string }
+  | { kind: 'group-page'; input: SessionGroupPageInput; label: string; shortLabel?: string }
 
 type NavigationRow =
   | ({ key: string } & ReadRow)
@@ -188,8 +190,8 @@ function anchoredOverlayStyle(
   }
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : 'The navigation could not be loaded.'
+function errorMessage(error: unknown, fallback: string): string {
+  return error instanceof Error ? error.message : fallback
 }
 
 export function ProjectNavigation({
@@ -219,6 +221,7 @@ export function ProjectNavigation({
   onSelectSession,
   onArchiveSession,
 }: ProjectNavigationProps): React.JSX.Element {
+  const { t } = useI18n()
   const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(() => new Set())
   const [revealedGroupId, setRevealedGroupId] = useState<string>()
   const [editor, setEditor] = useState<GroupEditorState>()
@@ -310,7 +313,9 @@ export function ProjectNavigation({
       if (current())
         setLocationError({
           intent,
-          message: saved ? 'Saved · Couldn’t locate the Session' : errorMessage(failure),
+          message: saved
+            ? t('nav.saved_locate_failed')
+            : errorMessage(failure, t('nav.load_error_default')),
         })
     }
   }
@@ -351,14 +356,24 @@ export function ProjectNavigation({
       (group) => group.id === groupId,
     )
     setMoving({ session, groupId, placement })
-    setNotice({ message: target ? `Moving to ${target.name}…` : 'Moving Session…' })
+    setNotice({
+      message: target ? t('nav.moving_to_group', { name: target.name }) : t('nav.moving_session'),
+    })
     const saved = await workspace.setGroup({
       projectId: session.projectId,
       sessionId: session.id,
       groupId,
       placement,
     })
-    setNotice(saved ? { message: target ? `Moved to ${target.name}` : 'Session moved' } : undefined)
+    setNotice(
+      saved
+        ? {
+            message: target
+              ? t('nav.moved_to_group', { name: target.name })
+              : t('nav.session_moved'),
+          }
+        : undefined,
+    )
     try {
       if (saved)
         await locate(
@@ -385,7 +400,7 @@ export function ProjectNavigation({
       ...movement,
     })
     if (!saved) return
-    setNotice({ message: `Moved ${group.name}` })
+    setNotice({ message: t('nav.moved_group', { name: group.name }) })
     await loadGroupWindow(group.projectId, group.id, focus, generation)
   }
 
@@ -457,18 +472,20 @@ export function ProjectNavigation({
               ? window?.nextCursor
               : window?.previousCursor
           if (window && !window.refresh && !cursor) return
+          const loadMoreIn = window && !window.refresh && direction === 'older'
           result.push({
             kind: 'session-page',
             key: `sessions:${id}:${scopeKey(scope)}:${direction}`,
             input: { ...base, cursor },
             group,
             label: window?.refresh
-              ? 'Refresh Sessions'
+              ? t('nav.refresh_sessions')
               : window
                 ? direction === 'older'
-                  ? `Load more Sessions in ${group?.name ?? project.name}`
-                  : 'Load newer Sessions'
-                : 'Load Sessions',
+                  ? t('nav.load_more_sessions_in', { name: group?.name ?? project.name })
+                  : t('nav.load_newer_sessions')
+                : t('nav.load_sessions'),
+            ...(loadMoreIn ? { shortLabel: t('nav.load_more_sessions') } : {}),
           })
         }
         if (window?.previousCursor && !window.refresh) addPage('newer')
@@ -546,7 +563,7 @@ export function ProjectNavigation({
         result.push({
           kind: 'group-page',
           key: `groups:${id}:newer`,
-          label: 'Load earlier groups',
+          label: t('nav.load_earlier_groups'),
           input: { projectId: id, cursor: groupPage.previousCursor },
         })
       for (const group of groupPage?.groups ?? []) {
@@ -574,7 +591,11 @@ export function ProjectNavigation({
         result.push({
           kind: 'group-page',
           key: `groups:${id}:older`,
-          label: refreshGroups ? 'Refresh groups' : groupPage ? 'Load more groups' : 'Load groups',
+          label: refreshGroups
+            ? t('nav.refresh_groups')
+            : groupPage
+              ? t('nav.load_more_groups')
+              : t('nav.load_groups'),
           input: { projectId: id, cursor: refreshGroups ? undefined : groupPage?.nextCursor },
         })
     }
@@ -591,6 +612,7 @@ export function ProjectNavigation({
     revealedGroupId,
     highlight,
     moving,
+    t,
   ])
 
   // oxlint-disable-next-line react/incompatible-library
@@ -674,7 +696,7 @@ export function ProjectNavigation({
         row.kind === 'session-page'
           ? await workspace.loadPage(row.input, automatic)
           : await workspace.loadGroups(row.input, automatic)
-      setReadState(loaded ? undefined : { key: row.key, error: 'Reading is busy. Try again.' })
+      setReadState(loaded ? undefined : { key: row.key, error: t('nav.reading_busy') })
       if (!automatic && loaded) {
         const index = rows.findIndex((item) => item.key === row.key)
         const next = rows[row.input.cursor?.direction === 'newer' ? index + 1 : index - 1]
@@ -682,7 +704,7 @@ export function ProjectNavigation({
           setJump({ key: next.key, focus: true })
       }
     } catch (failure) {
-      setReadState({ key: row.key, error: errorMessage(failure) })
+      setReadState({ key: row.key, error: errorMessage(failure, t('nav.load_error_default')) })
     } finally {
       if (readInFlight.current === row.key) readInFlight.current = null
     }
@@ -799,7 +821,12 @@ export function ProjectNavigation({
         if (groupId) setJump({ key: `group:${groupId}`, focus })
       }
     } catch (failure) {
-      setNotice({ message: `Saved · ${errorMessage(failure)}`, visible: true })
+      setNotice({
+        message: t('nav.saved_prefix', {
+          message: errorMessage(failure, t('nav.load_error_default')),
+        }),
+        visible: true,
+      })
     }
   }
 
@@ -807,7 +834,7 @@ export function ProjectNavigation({
     if (!editor || busy) return
     const name = sessionGroupNameSchema.safeParse(editor.name)
     if (!name.success) {
-      setEditor({ ...editor, error: 'Enter a group name on one line.' })
+      setEditor({ ...editor, error: t('nav.group_editor.name_error') })
       editorInput.current?.focus()
       return
     }
@@ -822,7 +849,7 @@ export function ProjectNavigation({
         : await workspace.createGroup({ projectId, groupId, name: name.data, color, sessionId })
       if (!group) return
       setEditor(undefined)
-      setNotice({ message: editor.id ? 'Session group updated' : 'Session group created' })
+      setNotice({ message: editor.id ? t('nav.group_updated') : t('nav.group_created') })
       if (sessionId) await locate({ projectId, sessionId, focus: true }, generation, true)
       else if (editor.id) setJump({ key: `group:${groupId}`, focus: true })
       else await loadGroupWindow(projectId, groupId, true, generation)
@@ -846,7 +873,7 @@ export function ProjectNavigation({
     try {
       const saved = await workspace.dissolveGroup({ projectId: group.projectId, groupId: group.id })
       if (!saved) return
-      setNotice({ message: `Dissolved ${group.name}` })
+      setNotice({ message: t('nav.dissolved_group', { name: group.name }) })
       if (selected)
         await locate(
           { projectId: group.projectId, sessionId: selected.id, focus: true },
@@ -875,7 +902,11 @@ export function ProjectNavigation({
     } catch (failure) {
       setMenu((current) =>
         current?.anchor === state.anchor && current.picker
-          ? { ...current, error: errorMessage(failure), pending: false }
+          ? {
+              ...current,
+              error: errorMessage(failure, t('nav.load_error_default')),
+              pending: false,
+            }
           : current,
       )
     }
@@ -896,7 +927,7 @@ export function ProjectNavigation({
     )
     let content: React.ReactNode
     if (target.kind === 'project') {
-      content = item('New Session group', () => {
+      content = item(t('nav.menu.new_session_group'), () => {
         closeMenu(false)
         setEditor({ anchor, projectId: target.project.id, name: '', color: 'gray' })
       })
@@ -915,13 +946,13 @@ export function ProjectNavigation({
       const page = navigation?.projects[group.projectId]?.groups
       content = (
         <>
-          {item('Rename or change color', edit)}
-          {item('New Session in group', () => {
+          {item(t('nav.menu.rename_or_color'), edit)}
+          {item(t('nav.menu.new_session_in_group'), () => {
             closeMenu(false)
             onStartSession(group.projectId, group.id)
           })}
           {item(
-            'Move up',
+            t('nav.menu.move_up'),
             () => {
               closeMenu(false)
               void moveGroup(group, { direction: 'up' }, true)
@@ -929,14 +960,14 @@ export function ProjectNavigation({
             busy || group.position === 0,
           )}
           {item(
-            'Move down',
+            t('nav.menu.move_down'),
             () => {
               closeMenu(false)
               void moveGroup(group, { direction: 'down' }, true)
             },
             busy || (!page?.nextCursor && page?.groups.at(-1)?.id === group.id),
           )}
-          {item('Dissolve group…', () => {
+          {item(t('nav.menu.dissolve_group'), () => {
             closeMenu(false)
             setDissolve({ phase: 'confirming', group })
           })}
@@ -952,11 +983,11 @@ export function ProjectNavigation({
       content = state.picker ? (
         <>
           {session.groupId
-            ? item('Move out of group', () => {
+            ? item(t('nav.menu.move_out_of_group'), () => {
                 closeMenu(false)
                 void moveSession(session, null, true)
               })
-            : item('New group with this Session', () => {
+            : item(t('nav.menu.new_group_with_session'), () => {
                 closeMenu(false)
                 setEditor({
                   anchor,
@@ -967,12 +998,12 @@ export function ProjectNavigation({
                 })
               })}
           {state.pending && (
-            <p className="px-2 py-1 text-caption text-secondary">Loading groups…</p>
+            <p className="px-2 py-1 text-caption text-secondary">{t('nav.loading_groups')}</p>
           )}
-          {state.error && item('Couldn’t load groups · Retry', openPicker, false)}
+          {state.error && item(t('nav.could_not_load_groups_retry'), openPicker, false)}
           {state.page?.previousCursor &&
             item(
-              'Load earlier groups',
+              t('nav.load_earlier_groups'),
               () => void pickGroups(state, { ...input, cursor: state.page?.previousCursor }),
               state.pending,
             )}
@@ -998,13 +1029,13 @@ export function ProjectNavigation({
           ))}
           {state.page?.nextCursor &&
             item(
-              'Load more groups',
+              t('nav.load_more_groups'),
               () => void pickGroups(state, { ...input, cursor: state.page?.nextCursor }),
               state.pending,
             )}
         </>
       ) : (
-        item('Move to group', openPicker)
+        item(t('nav.menu.move_to_group'), openPicker)
       )
     }
     return createPortal(
@@ -1013,7 +1044,7 @@ export function ProjectNavigation({
         ref={menuRef}
         role="menu"
         tabIndex={-1}
-        aria-label="Navigation actions"
+        aria-label={t('nav.actions_aria')}
         className={`fixed z-50 max-h-60 overflow-auto rounded-panel border border-border bg-menu-surface p-1 shadow-popover ${state.picker ? 'space-y-1' : ''}`}
         style={anchoredOverlayStyle(anchor, 242, 240)}
         onKeyDown={(event) => {
@@ -1060,7 +1091,7 @@ export function ProjectNavigation({
         ref={editorRef}
         className="fixed z-50 overflow-auto rounded-panel border border-border bg-menu-surface px-3 pt-3 shadow-popover"
         style={anchoredOverlayStyle(state.anchor, 262, 168)}
-        aria-label={state.id ? 'Edit Session group' : 'New Session group'}
+        aria-label={state.id ? t('nav.group_editor.edit_aria') : t('nav.group_editor.new_aria')}
         aria-busy={busy}
         onSubmit={(event) => {
           event.preventDefault()
@@ -1077,10 +1108,10 @@ export function ProjectNavigation({
         <input
           className="h-9 w-full min-w-0 rounded-control border border-border bg-surface px-2.5 text-body text-primary caret-focus placeholder:text-secondary focus-visible:border-focus focus-visible:outline-offset-0"
           ref={editorInput}
-          aria-label="Session group name"
+          aria-label={t('nav.group_editor.name_aria')}
           aria-invalid={Boolean(state.error)}
           maxLength={SESSION_GROUP_NAME_LIMIT}
-          placeholder="Group name"
+          placeholder={t('nav.group_editor.name_placeholder')}
           value={state.name}
           disabled={busy}
           onChange={(event) => setEditor({ ...state, name: event.target.value, error: undefined })}
@@ -1090,9 +1121,12 @@ export function ProjectNavigation({
             {state.error}
           </p>
         )}
-        <fieldset className="my-2 grid min-w-0 grid-cols-9" aria-label="Group color">
+        <fieldset
+          className="my-2 grid min-w-0 grid-cols-9"
+          aria-label={t('nav.group_editor.color_aria')}
+        >
           {SESSION_GROUP_COLORS.map((color) => {
-            const label = color === 'rose' ? 'Pink' : color.charAt(0).toUpperCase() + color.slice(1)
+            const label = t(`nav.color.${color}`)
             return (
               <button
                 className="pact-group-color-choice hover:bg-surface-muted disabled:opacity-55"
@@ -1117,7 +1151,7 @@ export function ProjectNavigation({
             disabled={busy}
             onClick={() => closeEditor(true)}
           >
-            Cancel
+            {t('common.cancel')}
           </button>
           <button
             type="submit"
@@ -1125,7 +1159,7 @@ export function ProjectNavigation({
             disabled={busy}
           >
             {busy && <LoaderCircle className="size-3.5 animate-spin" aria-hidden="true" />}
-            {state.id ? 'Save changes' : 'Create group'}
+            {state.id ? t('nav.group_editor.save_changes') : t('nav.group_editor.create_group')}
           </button>
         </div>
       </form>,
@@ -1139,7 +1173,7 @@ export function ProjectNavigation({
           ref={searchButtonRef}
           type="button"
           className="mb-1.5 flex h-8 w-full items-center gap-2 rounded-control border border-border bg-row-hover px-2.5 text-caption text-secondary transition-colors duration-100 hover:border-border-strong hover:bg-navigation-selected hover:text-primary"
-          aria-label="Search workspace"
+          aria-label={t('nav.search_aria')}
           aria-keyshortcuts={
             platform === 'darwin' ? 'Meta+K Meta+Shift+K' : 'Control+K Control+Shift+K'
           }
@@ -1147,7 +1181,7 @@ export function ProjectNavigation({
           onClick={onOpenSearch}
         >
           <Search className="size-3.5 shrink-0 opacity-75" strokeWidth={1.75} aria-hidden="true" />
-          <span className="min-w-0 flex-1 truncate text-left">Search…</span>
+          <span className="min-w-0 flex-1 truncate text-left">{t('nav.search_placeholder')}</span>
           <span
             className="shrink-0 rounded-[5px] border border-border px-1.5 py-0.5 font-sans text-[11px] leading-none font-medium text-tertiary"
             aria-hidden="true"
@@ -1157,12 +1191,12 @@ export function ProjectNavigation({
         </button>
       )}
       <div className="flex h-8 items-center justify-between gap-group px-1">
-        <h2 className="text-caption font-medium text-secondary">Projects</h2>
+        <h2 className="text-caption font-medium text-secondary">{t('nav.projects_heading')}</h2>
         <button
           className={ACTION}
           type="button"
-          aria-label="Add project"
-          title="Add project"
+          aria-label={t('nav.add_project')}
+          title={t('nav.add_project')}
           disabled={adding}
           onClick={onAddProject}
         >
@@ -1189,10 +1223,10 @@ export function ProjectNavigation({
               id={dissolveHeadingId}
               className="text-subtitle font-medium [overflow-wrap:anywhere]"
             >
-              Dissolve {dissolving.name}?
+              {t('nav.dissolve.title', { name: dissolving.name })}
             </h2>
             <p id={dissolveDescriptionId} className="mt-2 text-body text-secondary">
-              Sessions will move out of the group. Their history and running work are preserved.
+              {t('nav.dissolve.desc')}
             </p>
           </div>
           <div className="flex shrink-0 justify-end gap-group border-t border-border px-section py-group">
@@ -1202,14 +1236,14 @@ export function ProjectNavigation({
               className="h-9 rounded-control px-panel text-body font-medium text-secondary hover:bg-surface-muted hover:text-primary"
               onClick={closeDissolve}
             >
-              Cancel
+              {t('common.cancel')}
             </button>
             <button
               type="button"
               className="h-9 rounded-control bg-danger-muted px-panel text-body font-medium text-danger hover:brightness-95"
               onClick={() => void confirmDissolve(dissolving)}
             >
-              Dissolve
+              {t('nav.dissolve.confirm')}
             </button>
           </div>
         </dialog>
@@ -1219,7 +1253,7 @@ export function ProjectNavigation({
       <nav
         ref={scrollRef}
         className="relative mt-group min-h-0 flex-1 overflow-y-auto overflow-x-hidden"
-        aria-label="Projects and Sessions"
+        aria-label={t('nav.tree_aria')}
         onScroll={() => {
           const focused = document.activeElement
           if (focused instanceof HTMLElement && scrollRef.current?.contains(focused)) {
@@ -1293,7 +1327,7 @@ export function ProjectNavigation({
                     menuButton={menuButton(
                       row.key,
                       { kind: 'project', project },
-                      `Project ${project.name} actions`,
+                      t('nav.project_actions_aria', { name: project.name }),
                     )}
                     onArchive={() => onArchiveProject(project.id)}
                   />
@@ -1329,7 +1363,15 @@ export function ProjectNavigation({
                     type="button"
                     data-nav-primary
                     aria-expanded={!collapsed}
-                    aria-label={`${collapsed ? 'Expand' : 'Collapse'} ${group.name}${current ? ', current Session' : ''}`}
+                    aria-label={
+                      collapsed
+                        ? current
+                          ? t('nav.group.expand_current_aria', { name: group.name })
+                          : t('nav.group.expand_aria', { name: group.name })
+                        : current
+                          ? t('nav.group.collapse_current_aria', { name: group.name })
+                          : t('nav.group.collapse_aria', { name: group.name })
+                    }
                     className="flex h-8 w-full min-w-0 touch-pan-y select-none items-center gap-1.5 rounded-xl px-2 text-left text-caption font-medium transition-colors duration-150 pr-8"
                     onClick={() => {
                       setHighlight(undefined)
@@ -1350,17 +1392,28 @@ export function ProjectNavigation({
                       {group.name}
                     </span>
                     {current && (
-                      <span className="ml-auto shrink-0 text-[10px] opacity-80">Current</span>
+                      <span className="ml-auto shrink-0 text-[10px] opacity-80">
+                        {t('nav.group.current_badge')}
+                      </span>
                     )}
                   </button>
                   <div className="pointer-events-none absolute right-0.5 top-2.5 opacity-0 transition-opacity duration-150 ease-out group-hover/group:pointer-events-auto group-hover/group:opacity-100 group-focus-within/group:pointer-events-auto group-focus-within/group:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
-                    {menuButton(row.key, { kind: 'group', group }, `Group ${group.name} actions`)}
+                    {menuButton(
+                      row.key,
+                      { kind: 'group', group },
+                      t('nav.group_actions_aria', { name: group.name }),
+                    )}
                   </div>
                 </li>
               )
             }
             if (row.kind === 'session') {
               const { session, group } = row
+              const sessionTitle = resolveDisplayTitle(
+                session.title,
+                session.titlePlaceholderKind,
+                t,
+              )
               const selected = selectedSessionId === session.id
               const hasIndicator =
                 session.activity.state !== 'idle' || (!selected && session.hasUnread)
@@ -1394,8 +1447,11 @@ export function ProjectNavigation({
                     aria-current={selected ? 'page' : undefined}
                     aria-label={
                       session.worktree
-                        ? `${session.title} · Worktree ${session.worktree.branchName}`
-                        : session.title
+                        ? t('nav.session.worktree_aria', {
+                            title: sessionTitle,
+                            branch: session.worktree.branchName,
+                          })
+                        : sessionTitle
                     }
                     data-nav-primary
                     type="button"
@@ -1423,11 +1479,14 @@ export function ProjectNavigation({
                       className="min-w-0 flex-1 truncate"
                       title={
                         session.worktree
-                          ? `${session.title} · Worktree: ${session.worktree.branchName}`
-                          : session.title
+                          ? t('nav.session.worktree_title', {
+                              title: sessionTitle,
+                              branch: session.worktree.branchName,
+                            })
+                          : sessionTitle
                       }
                     >
-                      {session.title}
+                      {sessionTitle}
                     </span>
                     <SessionActivityIndicator
                       activity={session.activity}
@@ -1439,14 +1498,14 @@ export function ProjectNavigation({
                     {menuButton(
                       row.key,
                       { kind: 'session', session },
-                      `Session ${session.title} actions`,
+                      t('nav.session_actions_aria', { title: sessionTitle }),
                     )}
                   </div>
                   <button
                     className={`${ACTION} pointer-events-none absolute right-7 top-0.5 opacity-0 transition-opacity duration-150 ease-out group-hover/session:pointer-events-auto group-hover/session:opacity-100 group-focus-within/session:pointer-events-auto group-focus-within/session:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100`}
                     type="button"
-                    aria-label={`Archive Session ${session.title}`}
-                    title="Archive Session"
+                    aria-label={t('nav.session.archive_aria', { title: sessionTitle })}
+                    title={t('nav.session.archive_title')}
                     disabled={archivingSessionId === session.id}
                     onClick={() => onArchiveSession(session.id)}
                   >
@@ -1497,7 +1556,9 @@ export function ProjectNavigation({
                   className="flex h-8 w-full items-center gap-2 rounded-control px-2 text-left text-caption text-secondary hover:bg-surface-muted"
                   data-nav-primary
                   type="button"
-                  aria-label={failure ? `Retry ${row.label}` : row.label}
+                  aria-label={
+                    failure ? t('nav.retry_action_aria', { label: row.label }) : row.label
+                  }
                   title={failure}
                   aria-busy={reading}
                   onClick={() => void read(row, false)}
@@ -1511,12 +1572,10 @@ export function ProjectNavigation({
                   )}
                   <span className="min-w-0 truncate">
                     {reading
-                      ? 'Loading…'
+                      ? t('nav.loading')
                       : failure
-                        ? 'Couldn’t load · Retry'
-                        : row.label.startsWith('Load more Sessions in ')
-                          ? 'Load more Sessions'
-                          : row.label}
+                        ? t('nav.could_not_load_retry')
+                        : (row.shortLabel ?? row.label)}
                   </span>
                 </button>
               </li>
@@ -1530,20 +1589,22 @@ export function ProjectNavigation({
       {editor && renderEditor(editor)}
       <div className="min-w-0 text-caption">
         {loading && projects.length > 0 && (
-          <output className="block px-2 text-tertiary">Loading Sessions…</output>
+          <output className="block px-2 text-tertiary">{t('nav.loading_sessions')}</output>
         )}
         <output className={notice?.visible ? 'block px-2 text-secondary' : 'sr-only'}>
           {notice?.message}
         </output>
         {(error || workspace.checkingWrite) && (
           <div className="px-2 text-danger" role="alert">
-            <p>{error ?? 'A save result is pending.'}</p>
+            <p>{error ?? t('nav.save_pending')}</p>
             <button
               className="underline underline-offset-2"
               type="button"
               onClick={onRetrySessions}
             >
-              {workspace.checkingWrite ? 'Check saved state' : 'Retry loading Sessions'}
+              {workspace.checkingWrite
+                ? t('nav.check_saved_state')
+                : t('nav.retry_loading_sessions')}
             </button>
           </div>
         )}
@@ -1555,7 +1616,7 @@ export function ProjectNavigation({
               type="button"
               onClick={() => void locate(locationError.intent)}
             >
-              Retry locating Session
+              {t('nav.retry_locating_session')}
             </button>
           </div>
         )}
@@ -1572,9 +1633,11 @@ export function ProjectNavigation({
           }}
         >
           <Settings aria-hidden="true" className="size-4 shrink-0" strokeWidth={1.75} />
-          <span className="truncate">Settings</span>
+          <span className="truncate">{t('nav.settings')}</span>
           {updateAvailable && (
-            <span className="ml-auto shrink-0 text-caption font-medium text-focus">Update</span>
+            <span className="ml-auto shrink-0 text-caption font-medium text-focus">
+              {t('settings.nav.update_badge')}
+            </span>
           )}
         </button>
       </div>
@@ -1607,6 +1670,7 @@ function ProjectNavigationHeader({
   menuButton,
   onArchive,
 }: ProjectNavigationHeaderProps): React.JSX.Element {
+  const { t } = useI18n()
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState(project.name)
   const [error, setError] = useState<string>()
@@ -1651,8 +1715,8 @@ function ProjectNavigationHeader({
     if (!parsed.success) {
       setError(
         draft.trim()
-          ? `Use a single-line name of up to ${PROJECT_NAME_LIMIT} characters.`
-          : 'Enter a Project name.',
+          ? t('nav.project.name_too_long', { limit: PROJECT_NAME_LIMIT })
+          : t('nav.project.name_empty'),
       )
       inputRef.current?.focus()
       return
@@ -1671,7 +1735,7 @@ function ProjectNavigationHeader({
         inputRef.current?.focus()
       }
     } catch {
-      setError('Couldn’t save the name. Try again.')
+      setError(t('nav.project.name_save_failed'))
       inputRef.current?.focus()
     } finally {
       savePending.current = false
@@ -1682,9 +1746,13 @@ function ProjectNavigationHeader({
     <div className="group/project-header relative flex h-9 items-center gap-1 rounded-xl pl-0.5 pr-1 transition-colors duration-150 hover:bg-row-hover">
       <button
         className="grid size-7 shrink-0 place-items-center rounded-lg text-secondary transition-colors duration-150 hover:bg-row-hover hover:text-primary"
-        aria-label={`${collapsed ? 'Expand' : 'Collapse'} Project ${project.name}`}
+        aria-label={
+          collapsed
+            ? t('nav.project.expand_aria', { name: project.name })
+            : t('nav.project.collapse_aria', { name: project.name })
+        }
         aria-expanded={!collapsed}
-        title={`${collapsed ? 'Expand' : 'Collapse'} Project`}
+        title={collapsed ? t('nav.project.expand_title') : t('nav.project.collapse_title')}
         data-nav-primary
         type="button"
         onClick={onToggle}
@@ -1703,7 +1771,7 @@ function ProjectNavigationHeader({
       {editing ? (
         <form
           className="relative flex h-8 min-w-0 flex-1 items-center gap-0.5 rounded-control border border-focus bg-surface-raised p-px focus-within:outline-2 focus-within:outline-focus focus-within:outline-offset-1"
-          aria-label={`Rename Project ${project.name}`}
+          aria-label={t('nav.project.rename_aria', { name: project.name })}
           aria-busy={saving}
           onSubmit={(event) => {
             event.preventDefault()
@@ -1713,7 +1781,7 @@ function ProjectNavigationHeader({
           <input
             ref={inputRef}
             className="h-full min-w-0 flex-1 rounded-control bg-transparent px-1.5 text-body text-primary caret-focus focus-visible:outline-none"
-            aria-label="Project name"
+            aria-label={t('nav.project.name_aria')}
             aria-invalid={Boolean(error)}
             aria-describedby={error ? errorId : undefined}
             autoComplete="off"
@@ -1730,8 +1798,8 @@ function ProjectNavigationHeader({
           <button
             className="grid size-7 shrink-0 place-items-center rounded-control bg-focus/10 text-focus transition-colors duration-150 hover:bg-focus/20 disabled:cursor-wait disabled:opacity-55"
             type="submit"
-            aria-label="Save Project name"
-            title="Save name (Enter)"
+            aria-label={t('nav.project.save_name_aria')}
+            title={t('nav.project.save_name_title')}
             disabled={actionsPending}
             onKeyDown={handleEditorKeyDown}
           >
@@ -1748,8 +1816,8 @@ function ProjectNavigationHeader({
           <button
             className="grid size-7 shrink-0 place-items-center rounded-control text-secondary transition-colors duration-150 hover:bg-surface-muted hover:text-primary disabled:cursor-wait disabled:opacity-55"
             type="button"
-            aria-label="Cancel Project rename"
-            title="Cancel (Esc)"
+            aria-label={t('nav.project.cancel_rename_aria')}
+            title={t('nav.project.cancel_rename_title')}
             disabled={saving}
             onKeyDown={handleEditorKeyDown}
             onClick={finishEditing}
@@ -1777,8 +1845,8 @@ function ProjectNavigationHeader({
             ref={nameRef}
             className="h-8 min-w-0 flex-1 truncate rounded-control text-left text-body text-primary group-hover/project-header:mr-28 group-focus-within/project-header:mr-28 disabled:cursor-wait [@media(hover:none)]:mr-28"
             type="button"
-            aria-label={`Rename Project ${project.name}`}
-            title={`${project.directoryPath}\nClick to rename`}
+            aria-label={t('nav.project.rename_aria', { name: project.name })}
+            title={t('nav.project.click_to_rename', { path: project.directoryPath })}
             disabled={actionsPending}
             onClick={beginEditing}
           >
@@ -1788,8 +1856,8 @@ function ProjectNavigationHeader({
             <button
               className="grid size-7 place-items-center rounded-lg text-tertiary transition-colors duration-150 hover:bg-row-hover hover:text-primary"
               type="button"
-              aria-label={`New Session in ${project.name}`}
-              title="New Session"
+              aria-label={t('nav.project.new_session_aria', { name: project.name })}
+              title={t('nav.project.new_session_title')}
               onClick={onStartSession}
             >
               <Plus aria-hidden="true" className="size-4" strokeWidth={1.75} />
@@ -1797,8 +1865,8 @@ function ProjectNavigationHeader({
             <button
               className="grid size-7 place-items-center rounded-lg text-tertiary transition-colors duration-150 hover:bg-row-hover hover:text-primary disabled:cursor-wait disabled:opacity-55"
               type="button"
-              aria-label={`Edit Project ${project.name}`}
-              title="Rename Project"
+              aria-label={t('nav.project.edit_aria', { name: project.name })}
+              title={t('nav.project.edit_title')}
               disabled={actionsPending}
               onClick={beginEditing}
             >
@@ -1807,8 +1875,8 @@ function ProjectNavigationHeader({
             <button
               className="grid size-7 place-items-center rounded-lg text-tertiary transition-colors duration-150 hover:bg-row-hover hover:text-danger disabled:cursor-wait disabled:opacity-55"
               type="button"
-              aria-label={`Archive Project ${project.name}`}
-              title={archiving ? 'Archiving…' : 'Archive Project'}
+              aria-label={t('nav.project.archive_aria', { name: project.name })}
+              title={archiving ? t('nav.project.archiving_title') : t('nav.project.archive_title')}
               disabled={actionsPending}
               onClick={onArchive}
             >
@@ -1839,12 +1907,14 @@ function SessionActivityIndicator({
   hasUnread: boolean
   selected: boolean
 }): React.JSX.Element | null {
+  const { t } = useI18n()
   const layoutClass =
     'pointer-events-none absolute right-2 top-1/2 grid size-6 shrink-0 -translate-y-1/2 place-items-center transition-opacity duration-150 group-hover/session:opacity-0 group-focus-within/session:opacity-0 [@media(hover:none)]:right-[3.75rem] [@media(hover:none)]:opacity-100 [@media(hover:none)]:group-hover/session:opacity-100 [@media(hover:none)]:group-focus-within/session:opacity-100'
   if (activity.state === 'idle') {
     if (selected || !hasUnread) return null
+    const newReply = t('nav.activity.new_reply')
     return (
-      <output className={layoutClass} aria-label="New reply" title="New reply">
+      <output className={layoutClass} aria-label={newReply} title={newReply}>
         <span aria-hidden="true" className="size-1.5 rounded-pill bg-focus" />
       </output>
     )
@@ -1856,15 +1926,21 @@ function SessionActivityIndicator({
         ? 'Codex'
         : activity.agentId === 'agy'
           ? 'Antigravity'
-          : 'Agent'
+          : t('nav.activity.agent_generic')
   const details = {
     agent_working: {
-      label: `${agentName} is working`,
+      label: t('nav.activity.working', { agent: agentName }),
       className: 'text-status-ready-foreground',
       icon: <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" strokeWidth={1.8} />,
     },
     recovering: {
-      label: `Recovering ${agentName}${activity.attemptCount ? ` · attempt ${activity.attemptCount} of ${MAX_AGENT_RUN_ATTEMPTS}` : ''}`,
+      label: activity.attemptCount
+        ? t('nav.activity.recovering_attempt', {
+            agent: agentName,
+            attempt: activity.attemptCount,
+            max: MAX_AGENT_RUN_ATTEMPTS,
+          })
+        : t('nav.activity.recovering', { agent: agentName }),
       className: 'text-status-warning-foreground',
       icon: (
         <RefreshCw
@@ -1875,27 +1951,27 @@ function SessionActivityIndicator({
       ),
     },
     waiting_for_user: {
-      label: 'Waiting for your reply',
+      label: t('nav.activity.waiting_for_user'),
       className: 'text-status-info-foreground',
       icon: <Reply aria-hidden="true" className="size-3.5" strokeWidth={1.8} />,
     },
     error: {
-      label: `${agentName} encountered an error`,
+      label: t('nav.activity.error', { agent: agentName }),
       className: 'text-status-danger-foreground',
       icon: <CircleAlert aria-hidden="true" className="size-3.5" strokeWidth={1.8} />,
     },
     interrupted: {
-      label: `${agentName} was interrupted`,
+      label: t('nav.activity.interrupted', { agent: agentName }),
       className: 'text-status-warning-foreground',
       icon: <CirclePause aria-hidden="true" className="size-3.5" strokeWidth={1.8} />,
     },
     paused: {
-      label: 'Session paused',
+      label: t('nav.activity.paused'),
       className: 'text-status-warning-foreground',
       icon: <CirclePause aria-hidden="true" className="size-3.5" strokeWidth={1.8} />,
     },
     completed: {
-      label: 'Session completed',
+      label: t('nav.activity.completed'),
       className: 'text-status-ready-foreground',
       icon: <CircleCheck aria-hidden="true" className="size-3.5" strokeWidth={1.8} />,
     },
