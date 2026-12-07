@@ -32,7 +32,8 @@ function mount(value: ComposerDocument = { text: 'kept', skills: [] }) {
   const onNotice = vi.fn<(message: string) => void>(),
     onChange = vi.fn<(document: ComposerDocument, cursor: number, composing: boolean) => void>(),
     onCursor = vi.fn<(cursor: number) => void>(),
-    onSkillOpen = vi.fn<(skill: ComposerDocument['skills'][number]) => void>()
+    onSkillOpen = vi.fn<(skill: ComposerDocument['skills'][number]) => void>(),
+    onFileMentionOpen = vi.fn<(path: string) => void>()
   const onKeyDown = vi.fn<(event: KeyboardEvent) => void>((event) => {
     if (event.key.startsWith('Arrow')) event.preventDefault()
   })
@@ -46,6 +47,7 @@ function mount(value: ComposerDocument = { text: 'kept', skills: [] }) {
       onCursor={onCursor}
       onKeyDown={onKeyDown}
       onSkillOpen={onSkillOpen}
+      onFileMentionOpen={onFileMentionOpen}
       expanded={false}
       editorRef={ref}
     />,
@@ -68,6 +70,7 @@ function mount(value: ComposerDocument = { text: 'kept', skills: [] }) {
     onChange,
     onCursor,
     onSkillOpen,
+    onFileMentionOpen,
   }
 }
 
@@ -341,5 +344,48 @@ describe('native Composer editing boundary', () => {
     fireEvent.compositionEnd(value.editor)
     expect(value.ref.current!.document().text).toBe('kept')
     expect(value.onNotice).not.toHaveBeenCalled()
+  })
+
+  it('preserves file mention pills through CJK IME composition and opens on click', () => {
+    const value = mount({ text: '@apps/desktop/src/index.ts ', skills: [] })
+    const pill = value.editor.querySelector<HTMLButtonElement>(
+      '[data-pact-file-mention="apps/desktop/src/index.ts"]',
+    )
+    expect(pill).not.toBeNull()
+    fireEvent.click(pill!)
+    expect(value.onFileMentionOpen).toHaveBeenCalledExactlyOnceWith('apps/desktop/src/index.ts')
+
+    value.select('@apps/desktop/src/index.ts '.length)
+    fireEvent.compositionStart(value.editor)
+    value.editor.appendChild(window.document.createTextNode('检查这里'))
+    fireEvent.input(value.editor)
+    fireEvent.compositionEnd(value.editor)
+
+    expect(value.ref.current!.document().text).toBe('@apps/desktop/src/index.ts 检查这里')
+    expect(value.ref.current!.document().skills).toEqual([])
+    expect(
+      value.editor.querySelector('[data-pact-file-mention="apps/desktop/src/index.ts"]'),
+    ).not.toBeNull()
+    expect(value.onNotice).not.toHaveBeenCalled()
+  })
+
+  it('deletes a focused file mention pill with its trailing space on Backspace and restores it on Undo', () => {
+    const value = mount({ text: '@apps/desktop/src/index.ts check', skills: [] })
+    const pill = value.editor.querySelector<HTMLButtonElement>(
+      '[data-pact-file-mention="apps/desktop/src/index.ts"]',
+    )
+    expect(pill).not.toBeNull()
+
+    fireEvent.keyDown(pill!, { key: 'Backspace' })
+    expect(value.ref.current!.document().text).toBe('check')
+    expect(
+      value.editor.querySelector('[data-pact-file-mention="apps/desktop/src/index.ts"]'),
+    ).toBeNull()
+
+    fireEvent.keyDown(value.editor, { key: 'z', ctrlKey: true })
+    expect(value.ref.current!.document().text).toBe('@apps/desktop/src/index.ts check')
+    expect(
+      value.editor.querySelector('[data-pact-file-mention="apps/desktop/src/index.ts"]'),
+    ).not.toBeNull()
   })
 })

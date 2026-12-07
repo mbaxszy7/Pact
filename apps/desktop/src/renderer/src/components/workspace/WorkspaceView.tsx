@@ -427,13 +427,28 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   const registerShowCurrentPlan = useCallback((fn: (() => void) | undefined): void => {
     showCurrentPlanHandlerRef.current = fn
   }, [])
+  const [uncommittedChangesSessionId, setUncommittedChangesSessionId] = useState<
+    string | undefined
+  >()
   const sideChatsHostRef = useRef<HTMLDivElement>(null)
   const prePreviewFocusRef = useRef<HTMLElement | null>(null)
   const wasPreviewOpenRef = useRef(false)
 
   const sessionId = selectedSession?.id ?? ''
+  const isSideChatPreview = Boolean(props.sideChatsOpen && props.onBackToSideChat)
+  const canShowUncommittedChanges = Boolean(
+    selectedSession &&
+    selectedProject?.kind === 'git' &&
+    !isSideChatPreview &&
+    typeof window.pact?.readWorkingTreeDiff === 'function',
+  )
+  const uncommittedChangesOpen =
+    canShowUncommittedChanges && uncommittedChangesSessionId === selectedSession?.id
   const previewOpen = Boolean(
-    props.skillDocumentPanel || props.workspaceChangesPanel || props.projectFilePanel,
+    props.skillDocumentPanel ||
+    props.workspaceChangesPanel ||
+    uncommittedChangesOpen ||
+    props.projectFilePanel,
   )
   const hasSideChatsTab = Boolean(
     selectedSession && !selectedSession.parentSessionId && props.sideChatsPanel,
@@ -442,7 +457,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   const rightContextOpen = props.sessionSettingsOpen || Boolean(props.sideChatsOpen) || previewOpen
 
   // Track external panel arrivals synchronously during render so the sliding-pill tab follows immediately.
-  const hasChangesPanel = Boolean(props.workspaceChangesPanel)
+  const hasChangesPanel = Boolean(props.workspaceChangesPanel || uncommittedChangesOpen)
   const hasFilePanel = Boolean(props.skillDocumentPanel || props.projectFilePanel)
   const changesNavigationToken = props.changesNavigationToken
   const fileNavigationToken = props.fileNavigationToken
@@ -591,7 +606,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     const ids: ContextInspectorTab[] = []
     if (planAvailable) ids.push('plan')
     if (hasSideChatsTab) ids.push('sidechats')
-    if (props.workspaceChangesPanel) ids.push('changes')
+    if (props.workspaceChangesPanel || uncommittedChangesOpen) ids.push('changes')
     if (props.projectFilePanel || props.skillDocumentPanel) ids.push('file')
     if (props.sessionSettingsOpen) ids.push('settings')
     return ids
@@ -601,6 +616,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     planAvailable,
     hasSideChatsTab,
     props.workspaceChangesPanel,
+    uncommittedChangesOpen,
     props.projectFilePanel,
     props.skillDocumentPanel,
     props.sessionSettingsOpen,
@@ -609,7 +625,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   const effectiveActiveTab: ContextInspectorTab = useMemo(() => {
     if (availableTabIds.includes(requestedTab)) return requestedTab
     if (props.skillDocumentPanel || props.projectFilePanel) return 'file'
-    if (props.workspaceChangesPanel) return 'changes'
+    if (props.workspaceChangesPanel || uncommittedChangesOpen) return 'changes'
     if (props.sessionSettingsOpen) return 'settings'
     if (props.sideChatsOpen && hasSideChatsTab) return 'sidechats'
     if (planAvailable) return 'plan'
@@ -620,6 +636,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     props.skillDocumentPanel,
     props.projectFilePanel,
     props.workspaceChangesPanel,
+    uncommittedChangesOpen,
     props.sessionSettingsOpen,
     props.sideChatsOpen,
     hasSideChatsTab,
@@ -910,6 +927,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   } = props
 
   const closeInspector = useCallback((): void => {
+    setUncommittedChangesSessionId(undefined)
     setPlanPane((current) => (current ? { ...current, open: false, expanded: false } : current))
     onInspectorNavigate?.()
     onInspectorStateChange?.({ open: false, activeTab: effectiveActiveTab })
@@ -996,31 +1014,42 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     }
     return false
   }
-  const isSideChatPreview = Boolean(props.sideChatsOpen && props.onBackToSideChat)
-
   let changesPanelNode: ReactNode
   let changesStageKey: string | undefined
-  if (selectedSession && !props.settingsPage && props.workspaceChangesPanel) {
+  if (
+    selectedSession &&
+    !props.settingsPage &&
+    (props.workspaceChangesPanel || uncommittedChangesOpen)
+  ) {
     const state = props.workspaceChangesPanel
-    if (isSideChatPreview) {
+    if (state && isSideChatPreview) {
       changesStageKey = `changes:${state.sessionId}:${state.changeSetId}`
     }
     changesPanelNode = (
       <WorkspaceChangesPanel
-        key={`${state.sessionId}:${state.changeSetId}`}
+        key={
+          state ? `${state.sessionId}:${state.changeSetId}` : `uncommitted:${selectedSession.id}`
+        }
         state={state}
+        sessionId={state?.sessionId ?? selectedSession.id}
+        projectId={selectedSession.projectId}
+        worktreeId={selectedSession.worktree?.id}
+        platform={props.platform}
         expanded={props.projectFilePanelExpanded}
         onClose={closeInspector}
         onBackToSideChat={props.onBackToSideChat}
         onExpandedChange={props.onProjectFilePanelExpandedChange}
-        onSelectFile={(path) =>
-          props.onOpenWorkspaceChanges(
-            state.changeSetId,
-            path,
-            undefined,
-            state.revision,
-            state.sessionId,
-          )
+        onSelectFile={
+          state
+            ? (path) =>
+                props.onOpenWorkspaceChanges(
+                  state.changeSetId,
+                  path,
+                  undefined,
+                  state.revision,
+                  state.sessionId,
+                )
+            : undefined
         }
         onUndoFile={handleUndoWorkspaceFileWithRefresh}
         navigationEpoch={props.inspectorNavigationEpoch}
@@ -1029,10 +1058,12 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
         onConfirmExternalNavigation={props.onConfirmExternalWorkspaceChanges}
         onFocusChanges={props.onFocusChangesTab}
         onCreateComment={props.onCreateFileComment}
-        commentingDisabled={isSessionNativeRecoveryLocked(state.sessionId)}
-        canShowWholeSession={!isSideChatPreview}
+        commentingDisabled={isSessionNativeRecoveryLocked(state?.sessionId ?? selectedSession.id)}
+        canShowWholeSession={!isSideChatPreview && Boolean(state)}
+        canShowUncommitted={canShowUncommittedChanges}
         sessionDiffRefreshToken={wholeSessionRefreshKey}
         onRequestRevertAll={!isSideChatPreview ? handleRequestRevertAll : undefined}
+        onNotice={props.onNotice}
         worktreeDelivery={
           !isSideChatPreview && activeWorktreeSession
             ? {
@@ -1072,11 +1103,16 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
         <ProjectFilePanel
           state={props.projectFilePanel}
           expanded={props.projectFilePanelExpanded}
+          projectId={selectedSession.projectId}
+          sessionId={props.projectFileSessionId ?? selectedSession.id}
+          worktreeId={selectedSession.worktree?.id}
+          platform={props.platform}
           onClose={closeInspector}
           onBackToSideChat={props.onBackToSideChat}
           onExpandedChange={props.onProjectFilePanelExpandedChange}
           onRetry={props.onRetryProjectFile}
           onCreateComment={props.onCreateFileComment}
+          onNotice={props.onNotice}
           commentingDisabled={isSessionNativeRecoveryLocked(
             props.projectFileSessionId ?? selectedSession.id,
           )}
@@ -1226,11 +1262,23 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
                     else handleSelectInspectorTab('plan')
                   }}
                   planButtonRef={planRestoreFocusRef}
-                  changesAvailable={Boolean(props.workspaceChangesPanel)}
+                  changesAvailable={Boolean(
+                    props.workspaceChangesPanel || canShowUncommittedChanges,
+                  )}
                   changesOpen={isInspectorOpen && effectiveActiveTab === 'changes'}
                   onToggleChanges={() => {
-                    if (isInspectorOpen && effectiveActiveTab === 'changes') closeInspector()
-                    else handleSelectInspectorTab('changes')
+                    if (isInspectorOpen && effectiveActiveTab === 'changes') {
+                      closeInspector()
+                    } else {
+                      if (
+                        !props.workspaceChangesPanel &&
+                        canShowUncommittedChanges &&
+                        selectedSession
+                      ) {
+                        setUncommittedChangesSessionId(selectedSession.id)
+                      }
+                      handleSelectInspectorTab('changes')
+                    }
                   }}
                   fileAvailable={Boolean(props.projectFilePanel || props.skillDocumentPanel)}
                   fileOpen={isInspectorOpen && effectiveActiveTab === 'file'}

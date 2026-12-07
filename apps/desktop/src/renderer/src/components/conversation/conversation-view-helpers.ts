@@ -430,6 +430,7 @@ export interface MentionQuery {
   start: number
   end: number
   query: string
+  atLineStart?: boolean | undefined
 }
 
 export interface MentionOption {
@@ -483,10 +484,11 @@ export function buildMentionOptions(
 
 export function mentionQueryAt(value: string, cursor: number): MentionQuery | undefined {
   const prefix = value.slice(0, cursor)
-  const match = /(?:^|\s)@([a-z0-9-]*)$/iu.exec(prefix)
+  const match = /(?:^|\s)@([^\s@]*)$/u.exec(prefix)
   if (!match) return undefined
   const start = cursor - match[1]!.length - 1
-  return { start, end: cursor, query: match[1]!.toLowerCase() }
+  const atLineStart = !/\S/u.test(value.slice(0, start))
+  return { start, end: cursor, query: match[1]!, atLineStart }
 }
 
 export async function sha256Hex(value: string): Promise<string> {

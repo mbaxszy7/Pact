@@ -10,6 +10,7 @@ import {
 } from '@pact/contracts'
 
 import { markdownProjectionRehypePlugin } from '../../../../shared/message-anchor-text'
+import { extractComposerFileMentions, normalizeWorkspaceFilePath } from './composer-document'
 import {
   MessageSelectionSurface,
   type MessageTextSelection,
@@ -60,14 +61,13 @@ export const MessageMarkdown = memo(function MessageMarkdown({
   useLayoutEffect(() => {
     openProjectFileRef.current = onOpenProjectFile
   }, [onOpenProjectFile])
-  const decorationContent = skills === undefined ? undefined : content
+  const decorationContent = content
   const selectionKey =
     skills === undefined
-      ? undefined
+      ? ''
       : JSON.stringify(skills.map(({ name, start, end }) => [name, start, end]))
   const decoration = useMemo(() => {
-    if (decorationContent === undefined || selectionKey === undefined) return undefined
-    const parsed: unknown = JSON.parse(selectionKey)
+    const parsed: unknown = selectionKey ? JSON.parse(selectionKey) : []
     const selected = Array.isArray(parsed)
       ? parsed
           .filter(
@@ -80,35 +80,53 @@ export const MessageMarkdown = memo(function MessageMarkdown({
           )
           .map(([name, start, end]) => ({ name, start, end }))
       : []
-    const prefix = parseComposerCommandPrefix(decorationContent, selected)
     const ranges: SkillRange[] = []
-    if (prefix.pact && !prefix.error) {
-      const leading = decorationContent.slice(0, prefix.argumentsStart)
-      const command = /(?:^|\s)\/(plan|review)(?=\s|$)/u.exec(leading)
-      if (command?.[1] === prefix.pact) {
-        const start = command.index + command[0].lastIndexOf('/')
-        ranges.push({ name: prefix.pact, start, end: start + prefix.pact.length + 1, pact: true })
+    if (selectionKey) {
+      const prefix = parseComposerCommandPrefix(decorationContent, selected)
+      if (prefix.pact && !prefix.error) {
+        const leading = decorationContent.slice(0, prefix.argumentsStart)
+        const command = /(?:^|\s)\/(plan|review)(?=\s|$)/u.exec(leading)
+        if (command?.[1] === prefix.pact) {
+          const start = command.index + command[0].lastIndexOf('/')
+          ranges.push({ name: prefix.pact, start, end: start + prefix.pact.length + 1, pact: true })
+        }
+      } else if (prefix.error?.startsWith('/build has been retired.')) {
+        // Preserve read-only historical /build badge decoration while the Composer rejects new /build sends.
+        const command = /(?:^|\s)\/build(?=\s|$)/iu.exec(
+          decorationContent.slice(prefix.argumentsStart),
+        )
+        if (command) {
+          const start = prefix.argumentsStart + command.index + command[0].lastIndexOf('/')
+          ranges.push({ name: 'build', start, end: start + 6, pact: true })
+        }
       }
-    } else if (prefix.error?.startsWith('/build has been retired.')) {
-      // Preserve read-only historical /build badge decoration while the Composer rejects new /build sends.
-      const command = /(?:^|\s)\/build(?=\s|$)/iu.exec(
-        decorationContent.slice(prefix.argumentsStart),
-      )
-      if (command) {
-        const start = prefix.argumentsStart + command.index + command[0].lastIndexOf('/')
-        ranges.push({ name: 'build', start, end: start + 6, pact: true })
+      for (const entry of [...prefix.skills, ...selected]) {
+        if (
+          decorationContent.slice(entry.start, entry.end) !== `/${entry.name}` ||
+          ranges.some((range) => range.start === entry.start && range.end === entry.end)
+        )
+          continue
+        ranges.push(entry)
+        // The ordinary message surface owns at most forty badges; large/complex tokens stay Markdown.
+        if (ranges.length === 40) break
       }
     }
-    for (const entry of [...prefix.skills, ...selected]) {
-      if (
-        decorationContent.slice(entry.start, entry.end) !== `/${entry.name}` ||
-        ranges.some((range) => range.start === entry.start && range.end === entry.end)
-      )
-        continue
-      ranges.push(entry)
-      // The ordinary message surface owns at most forty badges; large/complex tokens stay Markdown.
-      if (ranges.length === 40) break
+    if (ranges.length < 40) {
+      for (const file of extractComposerFileMentions(decorationContent, {
+        requireTrailingSpace: false,
+        maxItems: 40 - ranges.length,
+      })) {
+        if (ranges.some((range) => file.start < range.end && file.end > range.start)) continue
+        ranges.push({
+          name: file.name,
+          filePath: file.path,
+          start: file.start,
+          end: file.end,
+        })
+        if (ranges.length === 40) break
+      }
     }
+    if (ranges.length === 0) return undefined
     return { content: decorationContent, ranges: ranges.toSorted((a, b) => a.start - b.start) }
   }, [decorationContent, selectionKey])
   // Semantic decoration identity keeps completed text stable across callback/metadata updates.
@@ -230,6 +248,37 @@ function createMarkdownComponents(
         if (start < cursor) continue
         plain(start)
         const end = entry.end - rawStart
+        if (entry.filePath) {
+          const targetPath = normalizeWorkspaceFilePath(entry.filePath)
+          const nameOffset = end - entry.name.length
+          parts.push(
+            <button
+              key={`file-${start}`}
+              type="button"
+              title={targetPath}
+              onClick={() => onOpenProjectFile.current({ path: targetPath })}
+              className="mx-0.5 inline-flex max-w-full cursor-pointer items-baseline gap-0.5 rounded-md border border-border bg-surface-raised px-1.5 py-0.5 align-baseline font-mono text-caption font-medium leading-normal text-status-info-foreground transition-colors hover:border-focus focus-visible:outline-2 focus-visible:outline-focus"
+            >
+              <span
+                aria-hidden="true"
+                className="text-[0px]"
+                data-pact-projection-start={projectionStart + start}
+                data-pact-projection-end={projectionStart + nameOffset}
+              >
+                {text.slice(start, nameOffset)}
+              </span>
+              <span
+                data-pact-projection-start={projectionStart + nameOffset}
+                data-pact-projection-end={projectionStart + end}
+                className="truncate"
+              >
+                {entry.name}
+              </span>
+            </button>,
+          )
+          cursor = end
+          continue
+        }
         parts.push(
           <span
             key={`skill-${start}`}
@@ -356,6 +405,7 @@ interface SkillRange {
   start: number
   end: number
   pact?: boolean
+  filePath?: string
 }
 
 function safeMarkdownUrl(url: string): string {

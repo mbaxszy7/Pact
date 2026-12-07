@@ -51,7 +51,104 @@ export interface ComposerPactCommand extends ComposerRange {
   kind: 'pact'
   name: PactComposerSkill
 }
-export type ComposerAtom = SkillSelection | ComposerPactCommand
+export interface ComposerFileMention extends ComposerRange {
+  kind: 'file'
+  path: string
+  name: string
+}
+export type ComposerAtom = SkillSelection | ComposerPactCommand | ComposerFileMention
+
+export const MAX_COMPOSER_FILE_MENTIONS = 12
+
+const EXTENSIONLESS_FILE_NAMES = new Set([
+  'Makefile',
+  'Dockerfile',
+  'Jenkinsfile',
+  'Procfile',
+  'Vagrantfile',
+  'Gemfile',
+  'Rakefile',
+  'Brewfile',
+  'Podfile',
+  'Justfile',
+  'Taskfile',
+  'Caddyfile',
+  'BUILD',
+  'WORKSPACE',
+  'LICENSE',
+  'README',
+  'CHANGELOG',
+  'CODEOWNERS',
+  'OWNERS',
+  'AUTHORS',
+  'NOTICE',
+])
+
+function isPlausibleFileBasename(base: string): boolean {
+  if (!base) return false
+  if (EXTENSIONLESS_FILE_NAMES.has(base)) return true
+  const dot = base.lastIndexOf('.')
+  if (dot < 0 || dot === base.length - 1) return false
+  if (dot === 0) return base.length >= 2
+  const ext = base.slice(dot + 1)
+  return /^[a-z0-9_-]{1,12}$/iu.test(ext)
+}
+
+export function normalizeWorkspaceFilePath(raw: string): string {
+  return raw.replaceAll('\\', '/').replace(/^\.\//u, '').trim()
+}
+
+/**
+ * Formats a workspace file path as a canonical `@<path>` token.
+ * Root extensionless files (e.g. `Makefile`, `Dockerfile`) use `@./Makefile` so they never
+ * collide with Pact's leading `@<roleSlug>` routing prefix parser.
+ */
+export function formatWorkspaceFileMentionToken(raw: string): string {
+  const normalized = normalizeWorkspaceFilePath(raw)
+  const needsDotSlash = !normalized.includes('/') && !normalized.includes('.')
+  return needsDotSlash ? `@./${normalized}` : `@${normalized}`
+}
+
+function isPlausibleWorkspaceFilePath(raw: string): boolean {
+  if (!raw || raw.length > 512) return false
+  const cleaned = raw.startsWith('./') ? raw.slice(2) : raw
+  if (!cleaned) return false
+  if (cleaned.startsWith('/') || cleaned.startsWith('\\') || cleaned.startsWith('-')) return false
+  if (/^[A-Za-z]:/u.test(cleaned) || cleaned.includes('..') || cleaned.includes('\\')) return false
+  if (cleaned.endsWith('/') || cleaned.endsWith('.')) return false
+  const base = cleaned.includes('/') ? cleaned.slice(cleaned.lastIndexOf('/') + 1) : cleaned
+  return isPlausibleFileBasename(base)
+}
+
+/**
+ * Pure projection extracting `@<relativePath>` workspace file references from canonical text.
+ * Requiring trailing whitespace in live editing prevents freezing tokens still being typed.
+ */
+export function extractComposerFileMentions(
+  text: string,
+  options: { readonly requireTrailingSpace?: boolean; readonly maxItems?: number } = {},
+): ComposerFileMention[] {
+  const { requireTrailingSpace = true, maxItems = MAX_COMPOSER_FILE_MENTIONS } = options
+  const pattern = requireTrailingSpace
+    ? /(?:^|\s)@([^\s@]+)(?=\s)/gu
+    : /(?:^|\s)@(\.?[^\s@.,;:!?)\]}]+(?:\.[^\s@.,;:!?)\]}]+)*)(?=$|[\s.,;:!?)\]}])/gu
+  const mentions: ComposerFileMention[] = []
+  for (const match of text.matchAll(pattern)) {
+    const rawPath = match[1]
+    if (!rawPath || !isPlausibleWorkspaceFilePath(rawPath)) continue
+    const atOffset = match.index + match[0].indexOf('@')
+    const name = rawPath.includes('/') ? rawPath.slice(rawPath.lastIndexOf('/') + 1) : rawPath
+    mentions.push({
+      kind: 'file',
+      path: rawPath,
+      name,
+      start: atOffset,
+      end: atOffset + 1 + rawPath.length,
+    })
+    if (mentions.length >= maxItems) break
+  }
+  return mentions
+}
 
 /** A completed Pact prefix is a local text projection, never a native Skill selection. */
 export function composerPactCommand(value: ComposerDocument): ComposerPactCommand | undefined {
@@ -340,10 +437,12 @@ export function wholeComposerAtoms(
 ): ComposerRange {
   const next = { ...range }
   const pact = includePact ? composerPactCommand(value) : undefined
-  for (const skill of pact ? [...value.skills, pact] : value.skills) {
-    if (next.start < skill.end && next.end > skill.start) {
-      next.start = Math.min(next.start, skill.start)
-      next.end = Math.max(next.end, skill.end)
+  const files = extractComposerFileMentions(value.text, { requireTrailingSpace: true })
+  const atoms: ComposerRange[] = [...value.skills, ...(pact ? [pact] : []), ...files]
+  for (const atom of atoms) {
+    if (next.start < atom.end && next.end > atom.start) {
+      next.start = Math.min(next.start, atom.start)
+      next.end = Math.max(next.end, atom.end)
     }
   }
   return next

@@ -44,6 +44,7 @@ export interface RenderedViewerTarget {
 export interface DiffHunkState {
   readonly currentIndex: number
   readonly total: number
+  readonly currentLine?: number | undefined
 }
 
 export interface ProjectDiffViewerHandle {
@@ -950,9 +951,25 @@ export function ProjectDiffViewer({
     const pool = poolRef.current
     const publishHunkState = (currentIndex: number, total: number): void => {
       activeHunkIndexRef.current = currentIndex
+      const activeChange =
+        currentIndex >= 0 ? lineChangesRef.current[currentIndex] : lineChangesRef.current[0]
+      const currentLine =
+        activeChange && activeChange.modifiedStartLineNumber > 0
+          ? activeChange.modifiedStartLineNumber
+          : undefined
       const prev = lastPublishedHunkRef.current
-      if (prev.currentIndex === currentIndex && prev.total === total) return
-      const next: DiffHunkState = { currentIndex, total }
+      if (
+        prev.currentIndex === currentIndex &&
+        prev.total === total &&
+        prev.currentLine === currentLine
+      ) {
+        return
+      }
+      const next: DiffHunkState = {
+        currentIndex,
+        total,
+        ...(currentLine !== undefined ? { currentLine } : {}),
+      }
       lastPublishedHunkRef.current = next
       onHunkStateChangeRef.current?.(next)
     }

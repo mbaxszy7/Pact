@@ -8,6 +8,7 @@ import {
   FileDiff,
   Maximize2,
   Minimize2,
+  RefreshCw,
   RotateCcw,
   Rows2,
   Space,
@@ -30,15 +31,23 @@ import {
 import {
   WORKSPACE_CHANGE_FILES,
   WORKSPACE_OPERATION_TIMEOUT_MS,
+  type FileCommentAnchor,
   type ProjectFile,
   type SessionDiffPage,
+  type WorkingTreeDiffPage,
   type WorkspaceChangeFilePreview,
   type WorkspaceFileChange,
 } from '@pact/contracts'
 
-import type { DiffHunkState, ProjectDiffViewerHandle } from './ProjectCodeViewer'
+import type {
+  CodeCommentSelection,
+  DiffHunkState,
+  ProjectDiffViewerHandle,
+} from './ProjectCodeViewer'
+import type { FileCommentSaveOutcome } from './ProjectFilePanel'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { OpenInSplitButton } from './OpenInSplitButton'
 import { projectFileLanguage } from './project-file-language'
 import { readError } from './useWorkspaceChangesData'
 import {
@@ -46,6 +55,7 @@ import {
   getFileKindBadgeLabel,
   putBoundedPreviewCache,
   splitFilePath,
+  type WorkspaceChangesCommentOptions,
 } from './workspace-changes-helpers'
 
 const ProjectCodeViewer = lazy(async () => {
@@ -126,7 +136,12 @@ interface SessionPreviewEntry {
   error?: { message: string; retryable: boolean } | undefined
 }
 
-function useSessionDiffSidePreview(
+export type WorkspaceChangesScope = 'reply' | 'session' | 'uncommitted'
+
+const UNCOMMITTED_FOCUS_REFRESH_THROTTLE_MS = 1_500
+
+function useDiffSidePreview(
+  source: 'session' | 'uncommitted',
   sessionId: string,
   path: string | undefined,
   side: 'before' | 'after',
@@ -138,12 +153,16 @@ function useSessionDiffSidePreview(
 ): SessionPreviewEntry & { loading: boolean; retry: () => void } {
   const { t } = useI18n()
   const [attempt, setAttempt] = useState(0)
-  const key = JSON.stringify([sessionId, path ?? '', side, refreshToken, attempt])
+  const key = JSON.stringify([source, sessionId, path ?? '', side, refreshToken, attempt])
   const cached = enabled && path ? cache.get(key) : undefined
   const [read, setRead] = useState<SessionPreviewEntry>({ key })
 
   useEffect(() => {
-    if (!enabled || !path || cached || typeof window.pact?.readSessionDiffFile !== 'function') {
+    const bridgeReady =
+      source === 'uncommitted'
+        ? 'readWorkingTreeDiffFile' in (window.pact ?? {})
+        : 'readSessionDiffFile' in (window.pact ?? {})
+    if (!enabled || !path || cached || !bridgeReady) {
       return undefined
     }
     let cancelled = false
@@ -157,14 +176,16 @@ function useSessionDiffSidePreview(
 
     const loadPreview = async (): Promise<void> => {
       try {
-        const result = await window.pact.readSessionDiffFile?.({
-          sessionId,
-          path,
-          side,
-          target: 'working_tree',
-        })
-        if (!result) return
-        if (cancelled) return
+        const result =
+          source === 'uncommitted'
+            ? await window.pact.readWorkingTreeDiffFile?.({ sessionId, path, side })
+            : await window.pact.readSessionDiffFile?.({
+                sessionId,
+                path,
+                side,
+                target: 'working_tree',
+              })
+        if (!result || cancelled) return
         if (!result.ok) {
           fail(
             result.error.message,
@@ -192,7 +213,7 @@ function useSessionDiffSidePreview(
       cancelled = true
       window.clearTimeout(timeout)
     }
-  }, [sessionId, path, side, key, enabled, cached, onCache, t])
+  }, [source, sessionId, path, side, key, enabled, cached, onCache, t])
 
   const active = cached ?? (read.key === key ? read : { key })
   return {
@@ -205,97 +226,146 @@ function useSessionDiffSidePreview(
   }
 }
 
+function scopeTabClass(active: boolean): string {
+  return `h-6 shrink-0 cursor-pointer whitespace-nowrap rounded-[10px] px-2 font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus ${
+    active ? 'bg-surface-raised text-primary shadow-sheet' : 'text-secondary hover:text-primary'
+  }`
+}
+
 export function WorkspaceChangesScopeBar({
   scope,
+  showReplyTab = true,
+  showSessionTab = true,
+  showUncommittedTab = false,
   wholeSessionCount,
+  uncommittedCount = null,
   expanded,
   replyTabId,
   sessionTabId,
+  uncommittedTabId,
   replyPanelId,
   sessionPanelId,
+  uncommittedPanelId,
   onScopeChange,
   onExpandedChange,
   onClose,
 }: {
-  scope: 'reply' | 'session'
+  scope: WorkspaceChangesScope
+  showReplyTab?: boolean | undefined
+  showSessionTab?: boolean | undefined
+  showUncommittedTab?: boolean | undefined
   wholeSessionCount: number | null
+  uncommittedCount?: number | null | undefined
   expanded: boolean
   replyTabId?: string | undefined
   sessionTabId?: string | undefined
+  uncommittedTabId?: string | undefined
   replyPanelId?: string | undefined
   sessionPanelId?: string | undefined
-  onScopeChange: (scope: 'reply' | 'session') => void
+  uncommittedPanelId?: string | undefined
+  onScopeChange: (scope: WorkspaceChangesScope) => void
   onExpandedChange: (expanded: boolean) => void
   onClose: () => void
 }): React.JSX.Element {
   const { t } = useI18n()
   const replyTabRef = useRef<HTMLButtonElement>(null)
   const sessionTabRef = useRef<HTMLButtonElement>(null)
+  const uncommittedTabRef = useRef<HTMLButtonElement>(null)
+
+  const visibleScopes: WorkspaceChangesScope[] = [
+    ...(showReplyTab ? (['reply'] as const) : []),
+    ...(showSessionTab ? (['session'] as const) : []),
+    ...(showUncommittedTab ? (['uncommitted'] as const) : []),
+  ]
+
+  const focusScopeTab = (target: WorkspaceChangesScope): void => {
+    const ref =
+      target === 'reply' ? replyTabRef : target === 'session' ? sessionTabRef : uncommittedTabRef
+    ref.current?.focus()
+  }
 
   const handleTabKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>): void => {
-    let nextScope: 'reply' | 'session' | undefined
-    if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
-      nextScope = scope === 'reply' ? 'session' : 'reply'
+    if (visibleScopes.length <= 1) return
+    const currentIndex = visibleScopes.indexOf(scope)
+    let nextScope: WorkspaceChangesScope | undefined
+    if (event.key === 'ArrowRight') {
+      nextScope = visibleScopes[(currentIndex + 1 + visibleScopes.length) % visibleScopes.length]
+    } else if (event.key === 'ArrowLeft') {
+      nextScope = visibleScopes[(currentIndex - 1 + visibleScopes.length) % visibleScopes.length]
     } else if (event.key === 'Home') {
-      nextScope = 'reply'
+      nextScope = visibleScopes[0]
     } else if (event.key === 'End') {
-      nextScope = 'session'
+      nextScope = visibleScopes.at(-1)
     }
     if (!nextScope) return
     event.preventDefault()
     if (nextScope !== scope) onScopeChange(nextScope)
-    const targetRef = nextScope === 'reply' ? replyTabRef : sessionTabRef
-    targetRef.current?.focus()
+    focusScopeTab(nextScope)
   }
 
   return (
-    <div className="flex shrink-0 items-center justify-between gap-2 bg-surface-muted/70 px-3 pt-2 pb-2">
+    <div className="flex shrink-0 items-center justify-between gap-1.5 bg-surface-muted/70 px-2.5 pt-2 pb-2">
       <div
-        className="inline-flex items-center gap-0.5 rounded-xl border border-border bg-surface p-0.5 text-caption"
+        className="inline-flex min-w-0 items-center gap-0.5 overflow-x-auto rounded-xl border border-border bg-surface p-0.5 text-[11.5px]"
         role="tablist"
         aria-label={t('changes.scope_aria')}
       >
-        <button
-          ref={replyTabRef}
-          id={replyTabId}
-          type="button"
-          role="tab"
-          aria-selected={scope === 'reply'}
-          aria-controls={replyPanelId}
-          tabIndex={scope === 'reply' ? 0 : -1}
-          onClick={() => onScopeChange('reply')}
-          onKeyDown={handleTabKeyDown}
-          className={`h-6 cursor-pointer rounded-[10px] px-2.5 font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus ${
-            scope === 'reply'
-              ? 'bg-surface-raised text-primary shadow-sheet'
-              : 'text-secondary hover:text-primary'
-          }`}
-        >
-          {t('changes.scope.reply')}
-        </button>
-        <button
-          ref={sessionTabRef}
-          id={sessionTabId}
-          type="button"
-          role="tab"
-          aria-selected={scope === 'session'}
-          aria-controls={sessionPanelId}
-          tabIndex={scope === 'session' ? 0 : -1}
-          onClick={() => onScopeChange('session')}
-          onKeyDown={handleTabKeyDown}
-          className={`h-6 cursor-pointer rounded-[10px] px-2.5 font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus ${
-            scope === 'session'
-              ? 'bg-surface-raised text-primary shadow-sheet'
-              : 'text-secondary hover:text-primary'
-          }`}
-        >
-          {t('changes.scope.session')}
-          {wholeSessionCount !== null && wholeSessionCount > 0 ? (
-            <span className="ml-1 font-mono tabular-nums opacity-70">{wholeSessionCount}</span>
-          ) : null}
-        </button>
+        {showReplyTab ? (
+          <button
+            ref={replyTabRef}
+            id={replyTabId}
+            type="button"
+            role="tab"
+            aria-selected={scope === 'reply'}
+            aria-controls={replyPanelId}
+            tabIndex={scope === 'reply' ? 0 : -1}
+            onClick={() => onScopeChange('reply')}
+            onKeyDown={handleTabKeyDown}
+            className={scopeTabClass(scope === 'reply')}
+          >
+            {t('changes.scope.reply')}
+          </button>
+        ) : null}
+        {showSessionTab ? (
+          <button
+            ref={sessionTabRef}
+            id={sessionTabId}
+            type="button"
+            role="tab"
+            aria-selected={scope === 'session'}
+            aria-controls={sessionPanelId}
+            tabIndex={scope === 'session' ? 0 : -1}
+            onClick={() => onScopeChange('session')}
+            onKeyDown={handleTabKeyDown}
+            className={scopeTabClass(scope === 'session')}
+          >
+            {t('changes.scope.session')}
+            {wholeSessionCount !== null && wholeSessionCount > 0 ? (
+              <span className="ml-1 font-mono tabular-nums opacity-70">{wholeSessionCount}</span>
+            ) : null}
+          </button>
+        ) : null}
+        {showUncommittedTab ? (
+          <button
+            ref={uncommittedTabRef}
+            id={uncommittedTabId}
+            type="button"
+            role="tab"
+            aria-selected={scope === 'uncommitted'}
+            aria-controls={uncommittedPanelId}
+            tabIndex={scope === 'uncommitted' ? 0 : -1}
+            onClick={() => onScopeChange('uncommitted')}
+            onKeyDown={handleTabKeyDown}
+            className={scopeTabClass(scope === 'uncommitted')}
+          >
+            {t('changes.scope.uncommitted')}
+            {uncommittedCount !== null && uncommittedCount > 0 ? (
+              <span className="ml-1 font-mono tabular-nums opacity-70">{uncommittedCount}</span>
+            ) : null}
+          </button>
+        ) : null}
       </div>
-      <div className="flex shrink-0 items-center gap-0.5">
+      <div className="flex shrink-0 items-center gap-1">
         <button
           className="pact-pressable grid size-7 cursor-pointer place-items-center rounded-lg text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
           type="button"
@@ -443,8 +513,16 @@ export function DiffControlsStrip({
   )
 }
 
+type UnifiedDiffPage =
+  | (SessionDiffPage & { readonly branchName?: null; readonly headCommitOid?: null })
+  | (WorkingTreeDiffPage & { readonly baselineCheckpointId?: null })
+
 export function WholeSessionDiffView({
+  source = 'session',
   sessionId,
+  projectId,
+  worktreeId,
+  platform,
   preferredPath,
   refreshToken = 0,
   titleId,
@@ -454,8 +532,15 @@ export function WholeSessionDiffView({
   onChangeDiffPrefs,
   onFileCountChange,
   onRequestRevertAll,
+  onCreateComment,
+  commentingDisabled = false,
+  onNotice,
 }: {
+  source?: 'session' | 'uncommitted' | undefined
   sessionId: string
+  projectId?: string | undefined
+  worktreeId?: string | undefined
+  platform?: string | undefined
   preferredPath?: string | undefined
   refreshToken?: string | number | undefined
   titleId?: string | undefined
@@ -465,18 +550,31 @@ export function WholeSessionDiffView({
   onChangeDiffPrefs: (updater: (current: DiffViewerPreferences) => DiffViewerPreferences) => void
   onFileCountChange?: ((count: number | null) => void) | undefined
   onRequestRevertAll?: ((baselineCheckpointId: string) => void) | undefined
+  onCreateComment?:
+    | ((
+        anchor: FileCommentAnchor,
+        body: string,
+        options?: WorkspaceChangesCommentOptions,
+      ) => Promise<FileCommentSaveOutcome>)
+    | undefined
+  commentingDisabled?: boolean | undefined
+  onNotice?: ((message: string) => void) | undefined
 }): React.JSX.Element {
   const { t } = useI18n()
-  const bridgeAvailable = typeof window.pact?.readSessionDiff === 'function'
+  const isUncommitted = source === 'uncommitted'
+  const bridgeAvailable = isUncommitted
+    ? typeof window.pact?.readWorkingTreeDiff === 'function'
+    : typeof window.pact?.readSessionDiff === 'function'
   const [reloadNonce, setReloadNonce] = useState(0)
-  const loadKey = `${sessionId}:${refreshToken}:${reloadNonce}:${diffPrefs.ignoreWhitespace ? 'ws1' : 'ws0'}`
+  const loadKey = `${source}:${sessionId}:${refreshToken}:${reloadNonce}:${diffPrefs.ignoreWhitespace ? 'ws1' : 'ws0'}`
   const [diffState, setDiffState] = useState<{
     key: string
-    page?: SessionDiffPage | undefined
+    settledRevision: number
+    page?: UnifiedDiffPage | undefined
     files: WorkspaceFileChange[]
     nextPath: string | null
     error?: string | undefined
-  }>({ key: '', files: [], nextPath: null })
+  }>({ key: '', settledRevision: 0, files: [], nextPath: null })
   const [loadMoreState, setLoadMoreState] = useState<{
     key: string
     loading: boolean
@@ -488,9 +586,14 @@ export function WholeSessionDiffView({
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [mode, setMode] = useState<'diff' | 'after'>('diff')
   const [hunkState, setHunkState] = useState<DiffHunkState>({ currentIndex: -1, total: 0 })
+  const [commentDraft, setCommentDraft] = useState<
+    | { path: string; anchor: FileCommentAnchor; quote: string; body: string; saving: boolean }
+    | undefined
+  >()
   const rootRef = useRef<HTMLDivElement>(null)
   const diffViewerRef = useRef<ProjectDiffViewerHandle | null>(null)
   const loadKeyRef = useRef(loadKey)
+  const lastFocusRefreshAtRef = useRef(0)
   const mountedRef = useRef(true)
   useLayoutEffect(() => {
     loadKeyRef.current = loadKey
@@ -501,7 +604,25 @@ export function WholeSessionDiffView({
       mountedRef.current = false
     }
   }, [])
-  const cacheScopeKey = `${sessionId}:${refreshToken}`
+  // Quiet focus/visibility refresh for live Uncommitted diff (1.5s throttle, zero polling).
+  useEffect(() => {
+    if (!isUncommitted || !bridgeAvailable) return undefined
+    const triggerRefresh = (): void => {
+      if (document.visibilityState === 'hidden') return
+      const now = Date.now()
+      if (now - lastFocusRefreshAtRef.current < UNCOMMITTED_FOCUS_REFRESH_THROTTLE_MS) return
+      lastFocusRefreshAtRef.current = now
+      setReloadNonce((n) => n + 1)
+    }
+    window.addEventListener('focus', triggerRefresh)
+    document.addEventListener('visibilitychange', triggerRefresh)
+    return () => {
+      window.removeEventListener('focus', triggerRefresh)
+      document.removeEventListener('visibilitychange', triggerRefresh)
+    }
+  }, [isUncommitted, bridgeAvailable])
+
+  const cacheScopeKey = `${source}:${sessionId}:${refreshToken}`
   const [previewCacheState, setPreviewCacheState] = useState<{
     scopeKey: string
     entries: ReadonlyMap<string, SessionPreviewEntry>
@@ -520,30 +641,41 @@ export function WholeSessionDiffView({
   const modeButtonRefs = useRef(new Map<'diff' | 'after', HTMLButtonElement | null>())
 
   useEffect(() => {
-    if (!bridgeAvailable || typeof window.pact?.readSessionDiff !== 'function') return undefined
+    if (!bridgeAvailable) return undefined
     let cancelled = false
     const key = loadKey
     const loadDiff = async (): Promise<void> => {
       try {
-        const result = await window.pact.readSessionDiff?.({
-          sessionId,
-          target: 'working_tree',
-          ignoreWhitespace: diffPrefs.ignoreWhitespace,
-        })
-        if (!result) return
-        if (cancelled) return
+        const result = isUncommitted
+          ? await window.pact.readWorkingTreeDiff?.({
+              sessionId,
+              ignoreWhitespace: diffPrefs.ignoreWhitespace,
+            })
+          : await window.pact.readSessionDiff?.({
+              sessionId,
+              target: 'working_tree',
+              ignoreWhitespace: diffPrefs.ignoreWhitespace,
+            })
+        if (!result || cancelled) return
         if (!result.ok) {
-          setDiffState({ key, files: [], nextPath: null, error: result.error.message })
+          setDiffState((current) => ({
+            key,
+            settledRevision: current.settledRevision,
+            files: [],
+            nextPath: null,
+            error: result.error.message,
+          }))
           onFileCountChange?.(null)
           return
         }
-        const nextPage = result.value
-        setDiffState({
+        const nextPage = result.value as UnifiedDiffPage
+        setDiffState((current) => ({
           key,
+          settledRevision: current.settledRevision + 1,
           page: nextPage,
           files: nextPage.files,
           nextPath: nextPage.nextPath,
-        })
+        }))
         onFileCountChange?.(nextPage.unavailableReason ? null : nextPage.fileCount)
         setSelectedPath((current) => {
           if (current && nextPage.files.some((item) => item.path === current)) return current
@@ -554,12 +686,15 @@ export function WholeSessionDiffView({
         })
       } catch {
         if (!cancelled) {
-          setDiffState({
+          setDiffState((current) => ({
             key,
+            settledRevision: current.settledRevision,
             files: [],
             nextPath: null,
-            error: t('changes.session.load_error'),
-          })
+            error: isUncommitted
+              ? t('changes.uncommitted.load_error')
+              : t('changes.session.load_error'),
+          }))
           onFileCountChange?.(null)
         }
       }
@@ -570,6 +705,7 @@ export function WholeSessionDiffView({
     }
   }, [
     bridgeAvailable,
+    isUncommitted,
     sessionId,
     loadKey,
     preferredPath,
@@ -579,34 +715,40 @@ export function WholeSessionDiffView({
   ])
 
   const settled = diffState.key === loadKey
-  const loading = bridgeAvailable && !settled
-  const page = settled ? diffState.page : undefined
-  const files = settled ? diffState.files : []
+  const refreshing = bridgeAvailable && !settled
+  const hasPreviousData =
+    diffState.key.startsWith(`${source}:${sessionId}:`) && diffState.page !== undefined
+  const initialLoading = bridgeAvailable && !settled && !hasPreviousData
+  const page = settled || hasPreviousData ? diffState.page : undefined
+  const files = settled || hasPreviousData ? diffState.files : []
   const nextPath = settled ? diffState.nextPath : null
   const error = !bridgeAvailable
-    ? t('changes.session.unavailable_bridge')
+    ? isUncommitted
+      ? t('changes.uncommitted.unavailable_bridge')
+      : t('changes.session.unavailable_bridge')
     : settled
       ? diffState.error
       : undefined
 
   const loadMore = async (): Promise<void> => {
-    if (
-      !nextPath ||
-      loadingMore ||
-      files.length >= WORKSPACE_CHANGE_FILES ||
-      typeof window.pact?.readSessionDiff !== 'function'
-    ) {
+    if (!nextPath || loadingMore || files.length >= WORKSPACE_CHANGE_FILES || !bridgeAvailable) {
       return
     }
     const key = loadKey
     setLoadMoreState({ key, loading: true })
     try {
-      const result = await window.pact.readSessionDiff?.({
-        sessionId,
-        afterPath: nextPath,
-        target: 'working_tree',
-        ignoreWhitespace: diffPrefs.ignoreWhitespace,
-      })
+      const result = isUncommitted
+        ? await window.pact.readWorkingTreeDiff?.({
+            sessionId,
+            afterPath: nextPath,
+            ignoreWhitespace: diffPrefs.ignoreWhitespace,
+          })
+        : await window.pact.readSessionDiff?.({
+            sessionId,
+            afterPath: nextPath,
+            target: 'working_tree',
+            ignoreWhitespace: diffPrefs.ignoreWhitespace,
+          })
       if (!mountedRef.current || loadKeyRef.current !== key) return
       if (!result) {
         setLoadMoreState({ key, loading: false })
@@ -632,7 +774,9 @@ export function WholeSessionDiffView({
       setLoadMoreState({
         key,
         loading: false,
-        error: t('changes.session.load_more_error'),
+        error: isUncommitted
+          ? t('changes.uncommitted.load_more_error')
+          : t('changes.session.load_more_error'),
       })
     }
   }
@@ -659,21 +803,36 @@ export function WholeSessionDiffView({
   const nextFilePath =
     activeIndex >= 0 && activeIndex + 1 < files.length ? files[activeIndex + 1]?.path : undefined
 
-  const beforeRead = useSessionDiffSidePreview(
+  const beforeSideDigest = activeFile
+    ? activeFile.kind === 'added'
+      ? 'absent'
+      : (activeFile.before.hash ?? `b-${diffState.settledRevision}`)
+    : `b-${diffState.settledRevision}`
+  const afterSideDigest = activeFile
+    ? activeFile.kind === 'deleted'
+      ? 'absent'
+      : (activeFile.after.hash ?? `a-${diffState.settledRevision}`)
+    : `a-${diffState.settledRevision}`
+  const sideRefreshKey = activeFile
+    ? `${refreshToken}:${activeFile.kind}:${beforeSideDigest}:${afterSideDigest}`
+    : `${refreshToken}:${diffState.settledRevision}`
+  const beforeRead = useDiffSidePreview(
+    source,
     sessionId,
     activePath,
     'before',
-    refreshToken,
+    sideRefreshKey,
     previewCache,
     cachePreview,
     evictPreview,
     Boolean(activePath) && mode === 'diff',
   )
-  const afterRead = useSessionDiffSidePreview(
+  const afterRead = useDiffSidePreview(
+    source,
     sessionId,
     activePath,
     'after',
-    refreshToken,
+    sideRefreshKey,
     previewCache,
     cachePreview,
     evictPreview,
@@ -749,23 +908,116 @@ export function WholeSessionDiffView({
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [drawerOpen, mode, prevPath, nextFilePath])
 
-  const beforeFile: ProjectFile | undefined =
+  const rawBeforeFile: ProjectFile | undefined =
     beforeRead.preview?.status === 'available' ? beforeRead.preview.file : undefined
-  const afterFile: ProjectFile | undefined =
+  const rawAfterFile: ProjectFile | undefined =
     afterRead.preview?.status === 'available' ? afterRead.preview.file : undefined
-  const displayFile = mode === 'after' ? afterFile : (afterFile ?? beforeFile)
-  const previewLoading =
+  const rawPreviewLoading =
     mode === 'diff' ? beforeRead.loading || afterRead.loading : afterRead.loading
   const beforeError = mode === 'diff' ? readError(beforeRead, t) : undefined
   const afterError = readError(afterRead, t)
   const previewError = mode === 'diff' ? (afterError ?? beforeError) : afterError
+  const previewFileKey = activePath ? `${source}:${sessionId}:${activePath}` : ''
+  // Stale-while-revalidate: keep the last settled preview for the same file mounted while
+  // re-reading updated content so Monaco never unmounts or loses scroll/hunk state on refresh.
+  const [retainedPreview, setRetainedPreview] = useState<
+    | { key: string; beforeFile?: ProjectFile | undefined; afterFile?: ProjectFile | undefined }
+    | undefined
+  >()
+  if (
+    previewFileKey &&
+    !rawPreviewLoading &&
+    !previewError &&
+    (rawBeforeFile || rawAfterFile) &&
+    (retainedPreview?.key !== previewFileKey ||
+      retainedPreview.beforeFile !== rawBeforeFile ||
+      retainedPreview.afterFile !== rawAfterFile)
+  ) {
+    setRetainedPreview({ key: previewFileKey, beforeFile: rawBeforeFile, afterFile: rawAfterFile })
+  }
+  const hasRetained = Boolean(
+    rawPreviewLoading &&
+    previewFileKey &&
+    retainedPreview &&
+    retainedPreview.key === previewFileKey &&
+    !previewError,
+  )
+  const beforeFile = rawBeforeFile ?? (hasRetained ? retainedPreview?.beforeFile : undefined)
+  const afterFile = rawAfterFile ?? (hasRetained ? retainedPreview?.afterFile : undefined)
+  const displayFile = mode === 'after' ? afterFile : (afterFile ?? beforeFile)
+  const previewLoading = rawPreviewLoading && !hasRetained
 
   const totalCount = page?.fileCount ?? files.length
   const badge = activeFile ? FILE_KIND_BADGE[activeFile.kind] : undefined
   const activeSplit = activePath ? splitFilePath(activePath) : undefined
   const canRevertAll = Boolean(
-    onRequestRevertAll && page?.baselineCheckpointId && totalCount > 0 && !page.unavailableReason,
+    !isUncommitted &&
+    onRequestRevertAll &&
+    page?.baselineCheckpointId &&
+    totalCount > 0 &&
+    !page.unavailableReason,
   )
+  const canCommentOnActive = Boolean(
+    onCreateComment &&
+    !commentingDisabled &&
+    activePath &&
+    afterFile &&
+    activeFile?.kind !== 'deleted',
+  )
+  const handleSelectCommentLines = useCallback(
+    (selection: CodeCommentSelection): void => {
+      if (!activePath || !afterFile || commentingDisabled || !onCreateComment) return
+      const anchor: FileCommentAnchor = {
+        type: 'file',
+        path: activePath.replace(/\\/gu, '/'),
+        contentHash: afterFile.contentHash,
+        startLine: selection.startLine,
+        startColumn: selection.startColumn,
+        endLine: selection.endLine,
+        endColumn: selection.endColumn,
+        quote: selection.quote,
+      }
+      setCommentDraft({ path: activePath, anchor, quote: selection.quote, body: '', saving: false })
+    },
+    [activePath, afterFile, commentingDisabled, onCreateComment],
+  )
+  const handleSaveCommentDraft = async (): Promise<void> => {
+    if (!commentDraft || !commentDraft.body.trim() || commentDraft.saving || !onCreateComment)
+      return
+    const current = commentDraft
+    setCommentDraft({ ...current, saving: true })
+    try {
+      const outcome = await onCreateComment(current.anchor, current.body.trim(), {
+        sessionId,
+        mode: 'create',
+      })
+      if (!mountedRef.current) return
+      if (outcome && outcome !== true && typeof outcome === 'object' && 'conflict' in outcome) {
+        setCommentDraft({ ...current, saving: false })
+        return
+      }
+      if (outcome) {
+        setCommentDraft(undefined)
+        return
+      }
+      setCommentDraft({ ...current, saving: false })
+    } catch {
+      if (mountedRef.current) setCommentDraft({ ...current, saving: false })
+    }
+  }
+  const activeCommentDraft =
+    commentDraft &&
+    commentDraft.path === activePath &&
+    afterFile &&
+    commentDraft.anchor.contentHash === afterFile.contentHash
+      ? commentDraft
+      : undefined
+  const headLabel =
+    isUncommitted && page
+      ? page.branchName
+        ? t('changes.uncommitted.head_branch', { branch: page.branchName })
+        : t('changes.uncommitted.head_detached')
+      : undefined
 
   return (
     <div
@@ -805,7 +1057,7 @@ export function WholeSessionDiffView({
             <span className="min-w-0 truncate font-mono font-medium text-primary">
               {activeSplit
                 ? activeSplit.name
-                : loading
+                : initialLoading
                   ? t('changes.loading')
                   : t('changes.no_changed_files')}
             </span>
@@ -981,13 +1233,41 @@ export function WholeSessionDiffView({
               <RotateCcw aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
               <span>{t('changes.revert_all')}</span>
             </button>
+          ) : isUncommitted ? (
+            <div className="flex min-w-0 items-center gap-1.5">
+              {headLabel && page ? (
+                <span className="flex min-w-0 items-center gap-1.5 truncate font-mono text-[11px] tabular-nums text-tertiary">
+                  <span className="truncate">{headLabel}</span>
+                  {totalCount > 0 ? (
+                    <span className="shrink-0">
+                      <span className="text-diff-added-foreground">+{page.additions}</span>{' '}
+                      <span className="text-diff-removed-foreground">−{page.deletions}</span>
+                    </span>
+                  ) : null}
+                </span>
+              ) : null}
+              <button
+                type="button"
+                aria-label={t('changes.uncommitted.refresh_aria')}
+                title={t('changes.uncommitted.refresh_title')}
+                disabled={refreshing}
+                onClick={() => setReloadNonce((n) => n + 1)}
+                className="pact-pressable grid size-7 shrink-0 cursor-pointer place-items-center rounded-lg text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50"
+              >
+                <RefreshCw
+                  aria-hidden="true"
+                  className={`size-3.5 ${refreshing ? 'animate-spin' : ''}`}
+                  strokeWidth={1.75}
+                />
+              </button>
+            </div>
           ) : null}
         </div>
       </div>
 
       {/* File Path & Compact Diff Controls Subheader */}
       {activePath ? (
-        <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-border px-3 text-[11px] text-tertiary">
+        <div className="flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-1 text-[11px] text-tertiary">
           <div className="flex min-w-0 flex-1 items-center gap-2">
             <span className="min-w-0 truncate font-mono" title={activePath}>
               {activePath}
@@ -999,26 +1279,59 @@ export function WholeSessionDiffView({
               </span>
             ) : null}
           </div>
-          {mode === 'diff' && beforeFile && afterFile ? (
-            <DiffControlsStrip
-              prefs={diffPrefs}
-              hunkState={hunkState}
-              onChangePrefs={onChangeDiffPrefs}
-              onGoToHunk={(direction) => diffViewerRef.current?.goToHunk(direction)}
-            />
-          ) : null}
+          <div className="flex shrink-0 items-center gap-1.5">
+            {mode === 'diff' && beforeFile && afterFile ? (
+              <DiffControlsStrip
+                prefs={diffPrefs}
+                hunkState={hunkState}
+                onChangePrefs={onChangeDiffPrefs}
+                onGoToHunk={(direction) => diffViewerRef.current?.goToHunk(direction)}
+              />
+            ) : null}
+            {projectId && activeFile?.kind !== 'deleted' ? (
+              <OpenInSplitButton
+                projectId={projectId}
+                sessionId={sessionId}
+                worktreeId={worktreeId}
+                targetKind="file"
+                relativePath={activePath}
+                line={hunkState.currentLine}
+                copyText={activePath}
+                platform={platform}
+                onNotice={onNotice}
+              />
+            ) : null}
+          </div>
         </div>
       ) : null}
 
       {/* Viewport */}
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-surface">
-        {loading ? (
-          <div
-            className="grid min-h-0 flex-1 place-items-center text-caption text-secondary"
-            aria-busy="true"
-          >
-            {t('changes.session.loading')}
-          </div>
+        {initialLoading ? (
+          isUncommitted ? (
+            <div
+              className="space-y-2.5 p-4"
+              aria-busy="true"
+              aria-label={t('changes.uncommitted.loading')}
+            >
+              {[0, 1, 2].map((row) => (
+                <div
+                  key={row}
+                  className="flex animate-pulse items-center justify-between gap-3 rounded-lg bg-surface-muted/70 px-3 py-2.5"
+                >
+                  <div className="h-3 w-44 rounded-full bg-row-hover" />
+                  <div className="h-3 w-14 rounded-full bg-row-hover" />
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div
+              className="grid min-h-0 flex-1 place-items-center text-caption text-secondary"
+              aria-busy="true"
+            >
+              {t('changes.session.loading')}
+            </div>
+          )
         ) : error || page?.unavailableReason ? (
           <div className="flex min-h-0 flex-1 items-center justify-center p-section" role="alert">
             <div className="w-full max-w-72 text-center">
@@ -1028,7 +1341,9 @@ export function WholeSessionDiffView({
                 strokeWidth={1.75}
               />
               <h3 className="mt-group text-body font-medium text-primary">
-                {t('changes.session.unavailable_title')}
+                {isUncommitted
+                  ? t('changes.uncommitted.unavailable_title')
+                  : t('changes.session.unavailable_title')}
               </h3>
               <p className="mt-1 text-caption leading-relaxed text-secondary">
                 {error ?? page?.unavailableReason}
@@ -1048,8 +1363,18 @@ export function WholeSessionDiffView({
         ) : files.length === 0 ? (
           <div className="grid min-h-0 flex-1 place-items-center p-section text-center text-caption text-secondary">
             <div>
-              <p className="font-medium text-primary">{t('changes.session.empty_title')}</p>
-              <p className="mt-1 text-tertiary">{t('changes.session.empty_desc')}</p>
+              <p className="font-medium text-primary">
+                {isUncommitted
+                  ? t('changes.uncommitted.clean_title')
+                  : t('changes.session.empty_title')}
+              </p>
+              <p className="mt-1 text-tertiary">
+                {isUncommitted
+                  ? page?.branchName
+                    ? t('changes.uncommitted.clean_branch', { branch: page.branchName })
+                    : t('changes.uncommitted.clean_detached')
+                  : t('changes.session.empty_desc')}
+              </p>
             </div>
           </div>
         ) : previewLoading ? (
@@ -1124,7 +1449,7 @@ export function WholeSessionDiffView({
             >
               {mode === 'diff' && beforeFile && afterFile ? (
                 <ProjectDiffViewer
-                  path={`session-diff/${sessionId}/${activePath}`}
+                  path={`${source}-diff/${sessionId}/${activePath}`}
                   before={beforeFile.content}
                   after={afterFile.content}
                   beforeContentHash={beforeFile.contentHash}
@@ -1135,18 +1460,71 @@ export function WholeSessionDiffView({
                   ignoreWhitespace={diffPrefs.ignoreWhitespace}
                   viewerRef={diffViewerRef}
                   onHunkStateChange={setHunkState}
+                  onCreateComment={canCommentOnActive ? handleSelectCommentLines : undefined}
                 />
               ) : (
                 <ProjectCodeViewer
-                  path={`session-diff/${sessionId}/${activePath}`}
+                  path={`${source}-diff/${sessionId}/${activePath}`}
                   content={displayFile.content}
                   contentHash={displayFile.contentHash}
                   language={projectFileLanguage(activePath) ?? 'plaintext'}
                   wordWrap={diffPrefs.wordWrap}
+                  onCreateComment={canCommentOnActive ? handleSelectCommentLines : undefined}
                 />
               )}
             </Suspense>
           </SavedCodeBoundary>
+        ) : null}
+
+        {activeCommentDraft ? (
+          <section
+            className="absolute inset-x-3 bottom-3 z-20 rounded-xl border border-border bg-surface-raised p-3 shadow-popover"
+            data-pact-uncommitted-comment-editor
+          >
+            <div className="mb-1.5 flex items-center justify-between gap-2 text-caption">
+              <span className="truncate font-mono text-secondary" title={activeCommentDraft.quote}>
+                {activeCommentDraft.path} · L{activeCommentDraft.anchor.startLine}
+                {activeCommentDraft.anchor.endLine !== activeCommentDraft.anchor.startLine
+                  ? `–${activeCommentDraft.anchor.endLine}`
+                  : ''}
+              </span>
+              <button
+                type="button"
+                aria-label={t('common.close')}
+                onClick={() => setCommentDraft(undefined)}
+                className="pact-pressable grid size-6 cursor-pointer place-items-center rounded-control text-secondary hover:bg-surface-muted hover:text-primary"
+              >
+                <X aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+              </button>
+            </div>
+            <div className="flex items-end gap-2 rounded-lg bg-surface-muted p-2">
+              <textarea
+                rows={2}
+                value={activeCommentDraft.body}
+                placeholder={t('file.comment.placeholder')}
+                aria-label={t('conversation.comment_editor.comment_aria')}
+                onChange={(event) =>
+                  setCommentDraft({ ...activeCommentDraft, body: event.target.value })
+                }
+                onKeyDown={(event) => {
+                  if (event.key === 'Escape') setCommentDraft(undefined)
+                  if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                    event.preventDefault()
+                    void handleSaveCommentDraft()
+                  }
+                }}
+                className="min-w-0 flex-1 resize-none bg-transparent text-caption text-primary outline-none placeholder:text-tertiary"
+              />
+              <button
+                type="button"
+                disabled={!activeCommentDraft.body.trim() || activeCommentDraft.saving}
+                onClick={() => void handleSaveCommentDraft()}
+                className="pact-pressable h-7 shrink-0 cursor-pointer rounded-lg bg-surface-inverse px-2.5 text-caption font-medium text-inverse hover:opacity-90 disabled:opacity-40"
+              >
+                {activeCommentDraft.saving ? t('common.saving') : t('file.comment.add')}
+              </button>
+            </div>
+          </section>
         ) : null}
       </div>
     </div>

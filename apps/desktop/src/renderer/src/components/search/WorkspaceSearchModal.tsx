@@ -298,8 +298,17 @@ function WorkspaceSearchDialog({
   const requestSeqRef = useRef(0)
   const listboxId = useId()
 
-  // Save/restore focus around modal mount/unmount without cascading state updates.
+  // Save/restore focus around modal mount/unmount and dismiss top-layer popovers (e.g. `@`/`/` menus).
   useLayoutEffect(() => {
+    try {
+      for (const node of document.querySelectorAll('[popover]:popover-open')) {
+        if (node instanceof HTMLElement && typeof node.hidePopover === 'function') {
+          node.hidePopover()
+        }
+      }
+    } catch {
+      // Browsers without :popover-open selector support ignore top-layer dismissal.
+    }
     previousFocusRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null
     skipFocusRestoreRef.current = false

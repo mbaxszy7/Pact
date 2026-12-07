@@ -608,6 +608,36 @@ export const enWorkspaceCatalog = {
   'app.notice.open_session_failed': 'Couldn’t open this session. Open it from the sidebar.',
   'app.notice.diagnostics_unavailable':
     'Diagnostic logs couldn’t be saved. Pact will keep running normally.',
+
+  // Uncommitted working-tree diff (Module 3B)
+  'changes.scope.uncommitted': 'Uncommitted',
+  'changes.uncommitted.loading': 'Loading uncommitted changes…',
+  'changes.uncommitted.load_error': 'Couldn’t load uncommitted changes.',
+  'changes.uncommitted.load_more_error': 'Couldn’t load more uncommitted files.',
+  'changes.uncommitted.unavailable_bridge': 'Live uncommitted diff isn’t available right now.',
+  'changes.uncommitted.unavailable_title': 'Uncommitted diff unavailable',
+  'changes.uncommitted.clean_title': 'Clean working tree',
+  'changes.uncommitted.clean_branch': 'No uncommitted changes on {branch}.',
+  'changes.uncommitted.clean_detached': 'No uncommitted changes against HEAD.',
+  'changes.uncommitted.refresh_aria': 'Refresh uncommitted changes',
+  'changes.uncommitted.refresh_title': 'Refresh',
+  'changes.uncommitted.head_branch': 'HEAD ({branch})',
+  'changes.uncommitted.head_detached': 'HEAD',
+
+  // External editor launcher (Module 3C)
+  'editor.open_in': 'Open in {editor}',
+  'editor.open_in_aria': 'Open in {editor}',
+  'editor.choose_editor_aria': 'Choose editor',
+  'editor.menu_aria': 'External editors',
+  'editor.open_dir_mac': 'Open in Finder',
+  'editor.open_dir_win': 'Open in File Explorer',
+  'editor.open_dir_other': 'Open folder',
+  'editor.reveal_file_mac': 'Reveal in Finder',
+  'editor.reveal_file_win': 'Show in File Explorer',
+  'editor.reveal_file_other': 'Show in folder',
+  'editor.copy_path': 'Copy path',
+  'editor.open_failed': 'Couldn’t open in {editor}.',
+  'editor.location_degraded': 'Opened in {editor} (line jump unavailable).',
 } as const
 
 export type WorkspaceCatalog = typeof enWorkspaceCatalog

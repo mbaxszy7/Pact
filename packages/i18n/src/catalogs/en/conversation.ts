@@ -1065,6 +1065,20 @@ export const enConversationCatalog = {
   'conversation.actions.invalid_returned_page': 'Invalid returned input page.',
   'conversation.actions.prev_input_available': 'The previous input remains available to restore.',
   'conversation.actions.stop_failed': 'The Run could not be stopped.',
+
+  // Unified @ mention (roles + workspace files)
+  'conversation.mention.roles_group': 'Roles',
+  'conversation.mention.files_group': 'Files',
+  'conversation.mention.searching': 'Searching…',
+  'conversation.mention.empty': 'No matching roles or files',
+  'conversation.mention.limit_reached': 'Up to {max} file references per message.',
+  'conversation.mention.open_file_aria': 'Open {path}',
+  'conversation.mention.status_modified': 'Modified',
+  'conversation.mention.status_added': 'Added',
+  'conversation.mention.status_renamed': 'Renamed',
+  'conversation.mention.status_deleted': 'Deleted',
+  'conversation.composer.mention_menu_aria': 'Roles and files',
+  'conversation.composer.mention_button_aria': 'Mention role or file (@)',
 } as const
 
 export type ConversationCatalog = typeof enConversationCatalog

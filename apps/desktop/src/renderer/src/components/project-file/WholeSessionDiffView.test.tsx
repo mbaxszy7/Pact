@@ -3,19 +3,26 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { useEffect, useImperativeHandle } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type {
-  DesktopBridge,
-  SessionDiffPage,
-  WorkspaceChangeFilePreview,
-  WorkspaceFileChange,
+import {
+  workingTreeDiffReadInputSchema,
+  type DesktopBridge,
+  type SessionDiffPage,
+  type WorkingTreeDiffPage,
+  type WorkspaceChangeFilePreview,
+  type WorkspaceFileChange,
 } from '@pact/contracts'
 
-import type { DiffHunkState, ProjectDiffViewerHandle } from './ProjectCodeViewer'
+import type {
+  CodeCommentSelection,
+  DiffHunkState,
+  ProjectDiffViewerHandle,
+} from './ProjectCodeViewer'
 
 import { WorkspaceChangesPanel, type WorkspaceChangesPanelState } from './WorkspaceChangesPanel'
 
 const viewerMockState = vi.hoisted(() => ({
   throwInDiff: false,
+  mountCount: 0,
   goToHunkCalls: [] as Array<-1 | 1>,
   lastProps: undefined as
     | {
@@ -36,6 +43,7 @@ vi.mock('./ProjectCodeViewer', () => ({
     ignoreWhitespace,
     viewerRef,
     onHunkStateChange,
+    onCreateComment,
   }: {
     before: string
     after: string
@@ -44,11 +52,15 @@ vi.mock('./ProjectCodeViewer', () => ({
     ignoreWhitespace?: boolean | undefined
     viewerRef?: React.RefObject<ProjectDiffViewerHandle | null> | undefined
     onHunkStateChange?: ((state: DiffHunkState) => void) | undefined
+    onCreateComment?: ((selection: CodeCommentSelection) => void) | undefined
   }) => {
     if (viewerMockState.throwInDiff) {
       throw new Error('Simulated Monaco load crash')
     }
     viewerMockState.lastProps = { renderSideBySide, wordWrap, ignoreWhitespace }
+    useEffect(() => {
+      viewerMockState.mountCount += 1
+    }, [])
     useImperativeHandle(
       viewerRef,
       () => ({
@@ -64,6 +76,23 @@ vi.mock('./ProjectCodeViewer', () => ({
     return (
       <div className="monaco-editor" data-testid="mock-monaco-diff">
         <textarea aria-label="Monaco hidden input" defaultValue="" />
+        {onCreateComment ? (
+          <button
+            type="button"
+            data-testid="mock-comment-trigger"
+            onClick={() =>
+              onCreateComment({
+                startLine: 1,
+                startColumn: 1,
+                endLine: 1,
+                endColumn: 8,
+                quote: after.split('\n')[0] ?? after,
+              })
+            }
+          >
+            Trigger comment
+          </button>
+        ) : null}
         <pre>
           {before} → {after}
         </pre>
@@ -78,6 +107,7 @@ vi.mock('./RecordedPatchViewer', () => ({
 
 beforeEach(() => {
   viewerMockState.throwInDiff = false
+  viewerMockState.mountCount = 0
   viewerMockState.goToHunkCalls = []
   viewerMockState.lastProps = undefined
   vi.stubGlobal(
@@ -533,5 +563,226 @@ describe('WholeSessionDiffView & WorkspaceChangesPanel Route A guards (High #4, 
     )
     await screen.findByText('Code viewer unavailable')
     consoleErrorSpy.mockRestore()
+  })
+})
+
+type ReadWorkingTreeDiffFn = NonNullable<DesktopBridge['readWorkingTreeDiff']>
+type ReadWorkingTreeDiffFileFn = NonNullable<DesktopBridge['readWorkingTreeDiffFile']>
+
+describe('Uncommitted working tree diff (M3-2 3B guards)', () => {
+  it('renders pre-Round-1 Uncommitted panel with HEAD branch and clean working tree state', async () => {
+    const sessionId = crypto.randomUUID()
+    const projectId = crypto.randomUUID()
+    const readWorkingTreeDiff = vi.fn<ReadWorkingTreeDiffFn>(async (input) => {
+      workingTreeDiffReadInputSchema.parse(input)
+      const page: WorkingTreeDiffPage = {
+        sessionId,
+        gitSupported: true,
+        branchName: 'main',
+        headCommitOid: 'a'.repeat(40),
+        fileCount: 0,
+        additions: 0,
+        deletions: 0,
+        files: [],
+        nextPath: null,
+        unavailableReason: null,
+      }
+      return { ok: true, value: page }
+    })
+    vi.stubGlobal('pact', { readWorkingTreeDiff })
+
+    render(
+      <WorkspaceChangesPanel
+        state={undefined}
+        sessionId={sessionId}
+        projectId={projectId}
+        expanded={false}
+        onClose={() => undefined}
+        onExpandedChange={() => undefined}
+      />,
+    )
+
+    const uncommittedTab = screen.getByRole('tab', { name: 'Uncommitted' })
+    expect(uncommittedTab.getAttribute('aria-selected')).toBe('true')
+    await screen.findByText('Clean working tree')
+    expect(screen.getByText('No uncommitted changes on main.')).toBeDefined()
+    expect(screen.getByText('HEAD (main)')).toBeDefined()
+  })
+
+  it('keeps ProjectDiffViewer mounted across same-hash focus refresh and dismisses stale comment drafts on contentHash change', async () => {
+    const sessionId = crypto.randomUUID()
+    const projectId = crypto.randomUUID()
+    const changeSetId = crypto.randomUUID()
+    let nowMs = 10_000
+    vi.spyOn(Date, 'now').mockImplementation(() => nowMs)
+
+    let afterHash = 'b'.repeat(64)
+    let afterBody = 'after-v1'
+    const readWorkingTreeDiff = vi.fn<ReadWorkingTreeDiffFn>(async (input) => {
+      workingTreeDiffReadInputSchema.parse(input)
+      return {
+        ok: true,
+        value: {
+          sessionId,
+          gitSupported: true,
+          branchName: 'feat/m3',
+          headCommitOid: 'd'.repeat(40),
+          fileCount: 1,
+          additions: 3,
+          deletions: 1,
+          files: [
+            {
+              ...makeFileChange('src/a.ts', 3, 1),
+              before: { hash: 'a'.repeat(64), bytes: 100, mode: 0o100644 },
+              after: { hash: afterHash, bytes: 120, mode: 0o100644 },
+            },
+          ],
+          nextPath: null,
+          unavailableReason: null,
+        },
+      }
+    })
+    const readWorkingTreeDiffFile = vi.fn<ReadWorkingTreeDiffFileFn>(async (input) => ({
+      ok: true,
+      value: {
+        ...makePreview(
+          sessionId,
+          changeSetId,
+          input.path,
+          input.side,
+          input.side === 'before' ? 'before-v1' : afterBody,
+        ),
+        file: {
+          sessionId,
+          relativePath: input.path,
+          absolutePath: `/repo/${input.path}`,
+          content: input.side === 'before' ? 'before-v1' : afterBody,
+          contentHash: input.side === 'before' ? 'a'.repeat(64) : afterHash,
+          lineCount: 1,
+          updatedAt: '2026-12-07T00:00:00.000Z',
+        },
+      },
+    }))
+    vi.stubGlobal('pact', { readWorkingTreeDiff, readWorkingTreeDiffFile })
+
+    const { container } = render(
+      <WorkspaceChangesPanel
+        state={undefined}
+        sessionId={sessionId}
+        projectId={projectId}
+        expanded={false}
+        onClose={() => undefined}
+        onExpandedChange={() => undefined}
+        onCreateComment={async () => true}
+      />,
+    )
+
+    await screen.findByText('before-v1 → after-v1')
+    expect(viewerMockState.mountCount).toBe(1)
+
+    // Open an inline Anchored Comment on the Uncommitted diff and type a draft.
+    fireEvent.click(screen.getByTestId('mock-comment-trigger'))
+    const commentInput = screen.getByLabelText<HTMLTextAreaElement>('Comment')
+    fireEvent.change(commentInput, { target: { value: 'Check edge case' } })
+    expect(container.querySelector('[data-pact-uncommitted-comment-editor]')).not.toBeNull()
+
+    // Focus refresh after >1.5s throttle with identical hashes keeps Monaco mounted & comment intact.
+    nowMs += 2_000
+    act(() => {
+      window.dispatchEvent(new Event('focus'))
+    })
+    await waitFor(() => expect(readWorkingTreeDiff).toHaveBeenCalledTimes(2))
+    expect(viewerMockState.mountCount).toBe(1)
+    expect(screen.getByText('before-v1 → after-v1')).toBeDefined()
+    expect(screen.getByLabelText<HTMLTextAreaElement>('Comment').value).toBe('Check edge case')
+
+    // Updating after.hash and manually refreshing updates diff and dismisses the stale comment draft.
+    afterHash = 'c'.repeat(64)
+    afterBody = 'after-v2'
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh uncommitted changes' }))
+    await screen.findByText('before-v1 → after-v2')
+    expect(container.querySelector('[data-pact-uncommitted-comment-editor]')).toBeNull()
+  })
+
+  it('skips background readWorkingTreeDiff count fetches while the Uncommitted tab is active', async () => {
+    const f = makeSessionDiffFixture()
+    const readWorkingTreeDiff = vi.fn<ReadWorkingTreeDiffFn>(async () => ({
+      ok: true,
+      value: {
+        sessionId: f.sessionId,
+        gitSupported: true,
+        branchName: 'main',
+        headCommitOid: 'e'.repeat(40),
+        fileCount: 1,
+        additions: 5,
+        deletions: 2,
+        files: [f.files[0]!],
+        nextPath: null,
+        unavailableReason: null,
+      },
+    }))
+    const readWorkingTreeDiffFile = vi.fn<ReadWorkingTreeDiffFileFn>(async (input) => ({
+      ok: true,
+      value: makePreview(f.sessionId, f.changeSetId, input.path, input.side, `${input.side}-wt`),
+    }))
+    vi.stubGlobal('pact', {
+      readSessionDiff: vi.fn<ReadSessionDiffFn>(async () => ({ ok: true, value: f.page() })),
+      readSessionDiffFile: vi.fn<ReadSessionDiffFileFn>(async (input) => ({
+        ok: true,
+        value: makePreview(f.sessionId, f.changeSetId, input.path, input.side, `${input.side}-ws`),
+      })),
+      readWorkingTreeDiff,
+      readWorkingTreeDiffFile,
+      readWorkspaceChangeFile: vi.fn<DesktopBridge['readWorkspaceChangeFile']>(async (input) => ({
+        ok: true,
+        value: makePreview(f.sessionId, f.changeSetId, input.path, 'after', 'reply-after'),
+      })),
+      readWorkspaceChanges: vi.fn<DesktopBridge['readWorkspaceChanges']>(async () => ({
+        ok: true,
+        value: {
+          changeSet: {
+            id: f.changeSetId,
+            runId: crypto.randomUUID(),
+            sessionId: f.sessionId,
+            projectId: crypto.randomUUID(),
+            agentId: 'claude',
+            state: 'ready',
+            revision: 1,
+            fileCount: 2,
+            undoableFileCount: 2,
+            additions: 10,
+            deletions: 4,
+            countsAvailable: true,
+            undoUnavailableReason: null,
+            createdAt: '2026-11-30T00:00:00.000Z',
+            finalizedAt: '2026-11-30T00:00:05.000Z',
+          },
+          files: f.files,
+          nextPath: null,
+        },
+      })),
+    })
+
+    render(
+      <WorkspaceChangesPanel
+        state={f.state}
+        canShowUncommitted
+        expanded={false}
+        onClose={() => undefined}
+        onExpandedChange={() => undefined}
+      />,
+    )
+
+    const uncommittedTab = screen.getByRole('tab', { name: /Uncommitted/u })
+    await waitFor(() => expect(uncommittedTab.textContent).toContain('1'))
+    expect(readWorkingTreeDiff).toHaveBeenCalledTimes(1)
+
+    // Switching to Uncommitted mounts WholeSessionDiffView (1 fetch) without a duplicate background count fetch.
+    fireEvent.click(uncommittedTab)
+    await screen.findByText('before-wt → after-wt')
+    expect(readWorkingTreeDiff).toHaveBeenCalledTimes(2)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh uncommitted changes' }))
+    await waitFor(() => expect(readWorkingTreeDiff).toHaveBeenCalledTimes(3))
   })
 })

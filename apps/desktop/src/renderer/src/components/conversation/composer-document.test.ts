@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { defaultBuiltInSessionAdvisorRole } from '@pact/contracts'
+import { defaultBuiltInSessionAdvisorRole, parseComposerCommandPrefix } from '@pact/contracts'
 
 import {
   composerHasContent,
@@ -8,8 +8,11 @@ import {
   composerPactCommand,
   editComposerDocument,
   extractBtwSideChatDraft,
+  extractComposerFileMentions,
   extractMainSyncDraft,
+  formatWorkspaceFileMentionToken,
   indexComposerLists,
+  normalizeWorkspaceFilePath,
   releaseComposerRoute,
   resolveComposerRoute,
   wholeComposerAtoms,
@@ -270,6 +273,61 @@ describe('routing current and returned drafts', () => {
       route: undefined,
       skills: [{ id: 'c'.repeat(64), agentId: 'agy', name: 'trace', start: 9, end: 15 }],
       returnedInputOperationId: undefined,
+    })
+  })
+})
+
+describe('workspace file mentions', () => {
+  it('formats root extensionless files with @./ prefix so they never collide with @role routing', () => {
+    expect(normalizeWorkspaceFilePath('.\\src\\auth\\token-store.ts')).toBe(
+      'src/auth/token-store.ts',
+    )
+    expect(formatWorkspaceFileMentionToken('Makefile')).toBe('@./Makefile')
+    expect(formatWorkspaceFileMentionToken('./Dockerfile')).toBe('@./Dockerfile')
+    expect(formatWorkspaceFileMentionToken('src/auth/token-store.ts')).toBe(
+      '@src/auth/token-store.ts',
+    )
+    expect(formatWorkspaceFileMentionToken('.gitignore')).toBe('@.gitignore')
+
+    const text = '@./Makefile check build targets'
+    expect(parseComposerCommandPrefix(text, []).roleSlug).toBeUndefined()
+    expect(resolveComposerRoute(document(text), 'codex').route).toEqual({ type: 'primary' })
+  })
+
+  it('extracts plausible workspace paths across trailing-space and message modes while rejecting non-files', () => {
+    const sample =
+      '@./Makefile @./Makefile. @.gitignore @.github/workflows/ci.yml @src/auth/token-store.ts @. @.. @../etc/passwd foo@bar.com @pact/contracts @advisor'
+
+    expect(
+      extractComposerFileMentions(sample, { requireTrailingSpace: true }).map((entry) => ({
+        path: entry.path,
+        name: entry.name,
+      })),
+    ).toEqual([
+      { path: './Makefile', name: 'Makefile' },
+      { path: '.gitignore', name: '.gitignore' },
+      { path: '.github/workflows/ci.yml', name: 'ci.yml' },
+      { path: 'src/auth/token-store.ts', name: 'token-store.ts' },
+    ])
+
+    expect(
+      extractComposerFileMentions(sample, { requireTrailingSpace: false }).map((entry) => ({
+        path: entry.path,
+        name: entry.name,
+      })),
+    ).toEqual([
+      { path: './Makefile', name: 'Makefile' },
+      { path: './Makefile', name: 'Makefile' },
+      { path: '.gitignore', name: '.gitignore' },
+      { path: '.github/workflows/ci.yml', name: 'ci.yml' },
+      { path: 'src/auth/token-store.ts', name: 'token-store.ts' },
+    ])
+
+    expect(
+      wholeComposerAtoms(document('Inspect @src/auth/token-store.ts now'), { start: 12, end: 15 }),
+    ).toEqual({
+      start: 8,
+      end: 32,
     })
   })
 })

@@ -31,6 +31,7 @@ import type { ProjectFileTarget } from '../conversation/MessageMarkdown'
 import type { FileLocation } from './file-location'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { OpenInSplitButton } from './OpenInSplitButton'
 import { NATIVE_PLAIN_LINE_LIMIT, PlainFileViewer } from './PlainFileViewer'
 import { projectFileLanguage } from './project-file-language'
 
@@ -59,6 +60,10 @@ export interface ProjectFileCommentOptions {
 interface ProjectFilePanelProps {
   state: ProjectFilePanelState
   expanded: boolean
+  projectId?: string | undefined
+  sessionId?: string | undefined
+  worktreeId?: string | undefined
+  platform?: string | undefined
   onClose: () => void
   onBackToSideChat?: (() => void) | undefined
   onExpandedChange: (expanded: boolean) => void
@@ -68,6 +73,7 @@ interface ProjectFilePanelProps {
     body: string,
     options?: ProjectFileCommentOptions,
   ) => Promise<FileCommentSaveOutcome>
+  onNotice?: ((message: string) => void) | undefined
   commentingDisabled?: boolean | undefined
 }
 
@@ -159,11 +165,16 @@ function resolveViewerLanguage(file: ProjectFile | undefined): string | undefine
 export function ProjectFilePanel({
   state,
   expanded,
+  projectId,
+  sessionId,
+  worktreeId,
+  platform,
   onClose,
   onBackToSideChat,
   onExpandedChange,
   onRetry,
   onCreateComment,
+  onNotice,
   commentingDisabled = false,
 }: ProjectFilePanelProps): React.JSX.Element {
   const { t } = useI18n()
@@ -206,6 +217,10 @@ export function ProjectFilePanel({
       ? retained
       : undefined
   const showContent = Boolean(state.file && !state.loading && !state.error)
+  const workspacePath =
+    state.file && !state.file.isExternal
+      ? (state.file.anchorPath ?? state.file.relativePath.replaceAll('\\', '/'))
+      : undefined
   const displayPath = state.file?.absolutePath ?? state.target.path
   const fileLabel = state.file?.relativePath ?? state.target.path
   const lineLabel = formatLineLabel(state.file?.lineStart, state.file?.lineEnd, t)
@@ -240,6 +255,20 @@ export function ProjectFilePanel({
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-1">
+          {showContent && workspacePath && projectId ? (
+            <OpenInSplitButton
+              projectId={projectId}
+              sessionId={sessionId}
+              worktreeId={worktreeId}
+              targetKind="file"
+              relativePath={workspacePath}
+              line={state.file?.lineStart ?? state.target.lineStart}
+              column={state.target.startColumn}
+              copyText={workspacePath}
+              platform={platform}
+              onNotice={onNotice}
+            />
+          ) : null}
           {state.file && !state.loading && !state.error && !viewerLanguage ? (
             <button
               className={`pact-pressable grid size-8 cursor-pointer place-items-center rounded-control hover:bg-surface-muted hover:text-primary ${wrapPlain ? 'bg-surface-muted text-primary' : 'text-secondary'}`}

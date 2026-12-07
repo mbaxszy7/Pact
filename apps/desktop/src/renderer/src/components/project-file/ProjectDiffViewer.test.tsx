@@ -308,7 +308,7 @@ describe('ProjectDiffViewer Route A lifecycle & hunk sync (High #4, Medium #7)',
 
     // 2. Synchronous onDidUpdateDiff during setModel was NOT dropped, auto-jumped to line 20,
     // synced modifiedEditor cursor position to line 20, and did NOT reset scrollTop back to 0 (Medium #7).
-    expect(hunkHistory.at(-1)).toEqual({ currentIndex: 0, total: 2 })
+    expect(hunkHistory.at(-1)).toEqual({ currentIndex: 0, total: 2, currentLine: 20 })
     expect(monacoHarness.getModifiedEditor().getPosition().lineNumber).toBe(20)
     expect(monacoHarness.getModifiedEditor().scrollTop).toBe(400)
 
@@ -316,7 +316,7 @@ describe('ProjectDiffViewer Route A lifecycle & hunk sync (High #4, Medium #7)',
     act(() => {
       monacoHarness.emitDiffUpdate()
     })
-    expect(hunkHistory.at(-1)).toEqual({ currentIndex: 0, total: 2 })
+    expect(hunkHistory.at(-1)).toEqual({ currentIndex: 0, total: 2, currentLine: 20 })
 
     // Step to hunk 2 via originalEditor's next-hunk action -> cursor moves to line 57.
     const originalNextAction = monacoHarness
@@ -325,7 +325,7 @@ describe('ProjectDiffViewer Route A lifecycle & hunk sync (High #4, Medium #7)',
     act(() => {
       originalNextAction?.run()
     })
-    expect(hunkHistory.at(-1)).toEqual({ currentIndex: 1, total: 2 })
+    expect(hunkHistory.at(-1)).toEqual({ currentIndex: 1, total: 2, currentLine: 57 })
     expect(monacoHarness.getModifiedEditor().getPosition().lineNumber).toBe(57)
 
     // 4. Switch to File B with ASYNC diff: hunk state MUST reset to (-1, 0) immediately so File A's count never lingers!
@@ -349,7 +349,7 @@ describe('ProjectDiffViewer Route A lifecycle & hunk sync (High #4, Medium #7)',
     act(() => {
       monacoHarness.emitDiffUpdate()
     })
-    expect(hunkHistory.at(-1)).toEqual({ currentIndex: 0, total: 1 })
+    expect(hunkHistory.at(-1)).toEqual({ currentIndex: 0, total: 1, currentLine: 10 })
     expect(monacoHarness.getModifiedEditor().getPosition().lineNumber).toBe(10)
 
     // 5. Switch back to pooled File A -> restores viewState (line 57, hunk index 1/2) without jumping back to line 20!
@@ -370,7 +370,7 @@ describe('ProjectDiffViewer Route A lifecycle & hunk sync (High #4, Medium #7)',
       scrollTop: 1140,
       lineNumber: 57,
     })
-    expect(hunkHistory.at(-1)).toEqual({ currentIndex: 1, total: 2 })
+    expect(hunkHistory.at(-1)).toEqual({ currentIndex: 1, total: 2, currentLine: 57 })
     expect(monacoHarness.getModifiedEditor().scrollTop).toBe(1140)
 
     // 6. Unmount / dispose resets hunk state cleanly to (-1, 0).
