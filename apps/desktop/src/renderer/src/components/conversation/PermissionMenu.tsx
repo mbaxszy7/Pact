@@ -10,15 +10,17 @@ import {
 } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
-import type {
-  AgentRun,
-  CollaborationSession,
-  RuntimeAgentId,
-  SessionPermissionMode,
-  SessionPermissionSaveInput,
+import {
+  hasActiveWritableRole,
+  type AgentRun,
+  type CollaborationSession,
+  type RuntimeAgentId,
+  type SessionPermissionMode,
+  type SessionPermissionSaveInput,
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { hidePopoverSafely } from './conversation-view-helpers'
 
 const modeIcons = {
   native: Settings2,
@@ -97,15 +99,17 @@ export function PermissionMenu({
         open.current &&
         (panel.current?.contains(document.activeElement) ||
           document.activeElement === trigger.current)
-      panel.current?.hidePopover()
+      hidePopoverSafely(panel.current)
     } else if (resumeFocus.current) {
       resumeFocus.current = false
       trigger.current?.focus({ preventScroll: true })
     }
   }, [visible])
-  const isLeadReadOnly =
-    agent === session.settings.lead.agentId && session.settings.lead.capability === 'read_only'
-  if (isLeadReadOnly) {
+  const allRolesReadOnly =
+    agent === session.settings.lead.agentId &&
+    session.settings.lead.capability === 'read_only' &&
+    !hasActiveWritableRole(session.settings.roles)
+  if (allRolesReadOnly) {
     return (
       <div className="flex min-h-8 min-w-0 max-w-full items-center text-caption">
         <button
@@ -123,7 +127,10 @@ export function PermissionMenu({
       </div>
     )
   }
-  const roleLabel = t('conversation.role.lead')
+  const roleLabel =
+    agent === session.settings.lead.agentId && session.settings.lead.capability === 'read_only'
+      ? t('conversation.permission.writable_roles')
+      : t('conversation.role.lead')
   const fallbackMode: SessionPermissionMode = agent === 'codex' ? 'native' : 'ask'
   const selected: SessionPermissionMode =
     agent === session.settings.lead.agentId
@@ -161,7 +168,7 @@ export function PermissionMenu({
   ): Promise<void> => {
     if (inFlight.current) return
     if (mode === selected) {
-      panel.current?.hidePopover()
+      hidePopoverSafely(panel.current)
       return
     }
     if (mode === 'full' && !confirmedFullAccess) {
@@ -181,7 +188,7 @@ export function PermissionMenu({
       })
       if (!mounted.current) return
       if (saved) {
-        panel.current?.hidePopover()
+        hidePopoverSafely(panel.current)
       } else onNotice(t('conversation.permission.save_failed'))
     } finally {
       inFlight.current = false

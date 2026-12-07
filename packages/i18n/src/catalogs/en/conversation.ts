@@ -1079,6 +1079,47 @@ export const enConversationCatalog = {
   'conversation.mention.status_deleted': 'Deleted',
   'conversation.composer.mention_menu_aria': 'Roles and files',
   'conversation.composer.mention_button_aria': 'Mention role or file (@)',
+  'conversation.permission.writable_roles': 'Writable roles',
+
+  // Context & multi-role usage observability (4A)
+  'conversation.usage.trigger_aria': 'Context and usage: {summary}',
+  'conversation.usage.popover_aria': 'Session context and usage',
+  'conversation.usage.context_title': '{role} context',
+  'conversation.usage.used_only': '{used} used',
+  'conversation.usage.compacted': 'Context compacted',
+  'conversation.usage.near_limit': 'Near limit',
+  'conversation.usage.fork_session': 'Fork session',
+  'conversation.usage.roles_heading': 'By role',
+  'conversation.usage.cache_hit': '{percent}% cached',
+  'conversation.usage.runs_count': {
+    one: '{count} run',
+    other: '{count} runs',
+  },
+  'conversation.usage.compaction_tick_title': '~80% auto-compaction mark',
+
+  // Loop circuit breaker (4B)
+  'conversation.breaker.aria': 'Loop protection',
+  'conversation.breaker.paused_badge': 'Paused',
+  'conversation.breaker.repeat_tool': 'Repeated {tool} ({count}x)',
+  'conversation.breaker.repeat_error': 'Repeated errors ({count}x)',
+  'conversation.breaker.repeat_delegation': 'Repeated {role} failures ({count}x)',
+  'conversation.breaker.repeat_generic': 'Repeated action ({count}x)',
+  'conversation.breaker.action.steer': 'Steer',
+  'conversation.breaker.action.ignore': 'Ignore',
+  'conversation.breaker.action.continue': 'Continue',
+  'conversation.breaker.action.stop': 'Stop',
+  'conversation.breaker.action.dismiss': 'Dismiss',
+  'conversation.breaker.auto_pause': 'Auto-pause',
+  'conversation.breaker.auto_pause_title': 'Pause automatically when a loop repeats',
+  'conversation.breaker.action_failed': 'Couldn’t update loop protection. Try again.',
+
+  // Composer single-line role roster bar (4E)
+  'conversation.composer.roster_aria': 'Session roles',
+  'conversation.composer.roster_more_aria': 'Show all {count} roles',
+  'conversation.composer.roster_all_roles': 'All roles ({count})',
+  'conversation.composer.roster_default_model': 'Default',
+  'conversation.composer.roster_edit_aria': 'Session settings',
+  'conversation.composer.roster_popover_aria': 'All configured roles',
 } as const
 
 export type ConversationCatalog = typeof enConversationCatalog

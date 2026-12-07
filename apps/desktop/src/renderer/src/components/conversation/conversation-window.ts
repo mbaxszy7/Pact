@@ -67,6 +67,7 @@ export interface ConversationViewProjection {
   rebuildInputRecovery?: ConversationSnapshot['rebuildInputRecovery']
   sessionIssues?: SessionIssues | undefined
   queue?: ConversationQueueState | undefined
+  loopBreaker?: ConversationSnapshot['loopBreaker']
   collaborationTask?: CollaborationTask | null | undefined
   collaborationRevision?: number | undefined
 }
@@ -590,6 +591,7 @@ export function windowFromPage(page: MessagePage): ConversationWindow {
         rebuildInputRecovery: page.header.rebuildInputRecovery,
         sessionIssues: page.header.sessionIssues,
         queue: page.header.queue,
+        loopBreaker: page.header.loopBreaker,
       },
       messageMeta: pageMeta(page),
       activityMeta: {},
@@ -827,6 +829,9 @@ export function mergeMessagePage(
           ? current.view.sessionIssues
           : (page.header.sessionIssues ?? current.view.sessionIssues),
         queue: keepCurrentValues ? current.view.queue : page.header.queue,
+        loopBreaker: keepCurrentValues
+          ? current.view.loopBreaker
+          : (page.header.loopBreaker ?? current.view.loopBreaker),
         collaborationRevision: sameIncarnation ? current.view.collaborationRevision : undefined,
         commentsRevision,
       },
@@ -1561,6 +1566,7 @@ export function mergeConversationPatch(
           : patch.rebuildInputRecovery,
       sessionIssues: patch.sessionIssues ?? current.view.sessionIssues,
       queue: patch.queue === undefined ? current.view.queue : patch.queue,
+      loopBreaker: patch.loopBreaker === undefined ? current.view.loopBreaker : patch.loopBreaker,
       collaborationRevision:
         patch.collaborationNotification?.revision ?? current.view.collaborationRevision,
     },

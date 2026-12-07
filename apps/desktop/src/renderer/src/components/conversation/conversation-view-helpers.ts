@@ -369,6 +369,22 @@ export const speakerForegroundClass = (id: RuntimeAgentId | undefined): string =
       ? 'text-speaker-agy-foreground'
       : 'text-speaker-codex-foreground'
 
+export const speakerDotClass = (id: RuntimeAgentId | undefined): string =>
+  id === 'claude'
+    ? 'bg-speaker-claude-foreground'
+    : id === 'agy'
+      ? 'bg-speaker-agy-foreground'
+      : 'bg-speaker-codex-foreground'
+
+export function hidePopoverSafely(element: HTMLElement | null): void {
+  if (!element || typeof element.hidePopover !== 'function') return
+  try {
+    element.hidePopover()
+  } catch {
+    // Already hidden or popover API unavailable.
+  }
+}
+
 export function commentSourceLabel(
   anchor: CommentAnchor,
   currentSession?: Pick<CollaborationSession, 'id' | 'parentSessionId'>,

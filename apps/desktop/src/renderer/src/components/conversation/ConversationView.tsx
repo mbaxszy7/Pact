@@ -92,9 +92,11 @@ import { CurrentPlanPanel } from './CurrentPlanPanel'
 import { DelegationProposalBar } from './DelegationProposalBar'
 import { EditorialMessageItem, type ConversationTranscriptRow } from './EditorialMessageItem'
 import { ImageGallery } from './ImageGallery'
+import { useLoopBreakerControl } from './LoopBreakerBar'
 import { NativePermissionCard } from './NativePermissionCard'
 import { ActiveReviewDock } from './ReviewFindingsCard'
 import { NativeForkRecovery, SessionForkDialog, type SessionForkOpening } from './SessionFork'
+import { useSessionUsage } from './SessionUsageControl'
 import { TaskReplacementConfirmation } from './TaskReplacementConfirmation'
 import { commentDraftSaveSucceeded, hasDecisionAnswers, sameDecision } from './useConversation'
 import {
@@ -1690,6 +1692,25 @@ export function ConversationView({
     [session.id],
   )
 
+  const sessionUsage = useSessionUsage({
+    session,
+    isSideChat,
+    latestRun,
+    activeRun,
+    composerMention,
+  })
+  const loopBreaker = useLoopBreakerControl({
+    sessionId: session.id,
+    snapshotState: snapshot?.loopBreaker,
+    onNotice,
+  })
+  const latestForkableMessageId = useMemo(() => {
+    if (isSideChat || !onForkSessionCreated || !snapshot?.messages.length) return undefined
+    return [...snapshot.messages]
+      .toReversed()
+      .find((item) => item.role === 'assistant' && item.state === 'complete')?.id
+  }, [isSideChat, onForkSessionCreated, snapshot?.messages])
+
   const saveComment = async (): Promise<void> => {
     if (!commentEditor?.body.trim() || disabled || savingComment) return
     const submitted =
@@ -2358,6 +2379,14 @@ export function ConversationView({
         reviewRepairSelection={reviewRepair.activeReviewSelection}
         onClearReviewRepairSelection={reviewRepair.clearSelection}
         fixSubmitting={reviewRepair.fixSubmitting}
+        sessionUsage={sessionUsage.usage}
+        usageTargetRoleId={sessionUsage.targetRoleId}
+        onRefreshSessionUsage={sessionUsage.refresh}
+        onForkFromUsage={
+          latestForkableMessageId ? () => requestForkForMessage(latestForkableMessageId) : undefined
+        }
+        loopBreaker={loopBreaker.state}
+        onRespondLoopBreaker={loopBreaker.respond}
         workspaceRecoveryRequired={workspaceRecoveryRequired}
         recoveringWorkspace={recoveringWorkspace}
         onRecoverWorkspace={workspaceRecoveryRequired ? handleRecoverWorkspace : undefined}
