@@ -2616,7 +2616,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     Object.defineProperty(typeAt, 'getTargetRanges', { value: () => [] })
     fireEvent(editor, typeAt)
 
-    const listbox = await screen.findByRole('listbox', { name: 'Message recipients' })
+    const listbox = await screen.findByRole('listbox', { name: 'Roles and files' })
     const options = within(listbox).getAllByRole('option')
     expect(options.map((option) => option.textContent)).toEqual([
       expect.stringContaining('@advisor'),
@@ -2815,7 +2815,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     Object.defineProperty(typeAt, 'getTargetRanges', { value: () => [] })
     fireEvent(editor, typeAt)
 
-    const listbox = await screen.findByRole('listbox', { name: 'Message recipients' })
+    const listbox = await screen.findByRole('listbox', { name: 'Roles and files' })
     const options = within(listbox).getAllByRole('option')
     expect(options.map((option) => option.textContent)).toEqual([
       expect.stringContaining('@advisor'),

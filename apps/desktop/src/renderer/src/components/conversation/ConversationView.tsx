@@ -105,6 +105,11 @@ import { useConversationReviewRepair } from './useConversationReviewRepair'
 import { useConversationTranscriptVirtualizer } from './useConversationTranscriptVirtualizer'
 import { useConversationWorkspaceChanges } from './useConversationWorkspaceChanges'
 import { useSkillComposer } from './useSkillComposer'
+import {
+  recordWorkspaceRecentFile,
+  useComposerWorkspaceActions,
+  useWorkspaceFileMentionSearch,
+} from './useWorkspaceFileMentionSearch'
 
 function isDelegatedSpecialistRow(
   row: ConversationTranscriptRow,
@@ -814,22 +819,35 @@ export function ConversationView({
     const allowed = option.token === '@Main' ? effectiveMainSyncEnabled : agentActionsEnabled
     if (!allowed) return false
     const queryText = (mentionQuery?.query ?? '').toLowerCase()
-    if (!queryText) return true
+    if (!queryText) return mentionQuery?.atLineStart || !composerMention
     return (
       option.token.slice(1).toLowerCase().startsWith(queryText) ||
       option.label.toLowerCase().includes(queryText)
     )
   })
+  const fileMentionSearch = useWorkspaceFileMentionSearch({
+    open: Boolean(mentionQuery && visible && !composerDisabled && !inputTakeover),
+    projectId: session.projectId,
+    sessionId: session.id,
+    query: mentionQuery?.query ?? '',
+  })
+  const totalMentionItems = filteredMentionOptions.length + fileMentionSearch.hits.length
+  const clampedMentionIndex =
+    totalMentionItems > 0 ? Math.min(activeMentionIndex, totalMentionItems - 1) : 0
   const mentionListOpen = Boolean(
     mentionQuery &&
-    filteredMentionOptions.length > 0 &&
     visible &&
     !composerDisabled &&
-    !inputTakeover,
+    !inputTakeover &&
+    (totalMentionItems > 0 ||
+      fileMentionSearch.loading ||
+      (fileMentionSearch.settled && Boolean(mentionQuery.query))),
   )
   const mentionListId = `message-recipients-${session.id}`
   const activeMentionId = mentionListOpen
-    ? `${mentionListId}-${filteredMentionOptions[activeMentionIndex]?.token.slice(1) ?? 'none'}`
+    ? clampedMentionIndex < filteredMentionOptions.length
+      ? `${mentionListId}-${filteredMentionOptions[clampedMentionIndex]?.token.slice(1) ?? 'none'}`
+      : `${mentionListId}-file-${clampedMentionIndex - filteredMentionOptions.length}`
     : undefined
 
   useEffect(() => {
@@ -847,9 +865,13 @@ export function ConversationView({
     }
   }, [snapshot, history.window?.messageMeta, onNotice, onOpenProjectFile])
 
-  const openProjectFile = useCallback((target: ProjectFileTarget): void => {
-    messageInteractionRef.current.onOpenProjectFile(target)
-  }, [])
+  const openProjectFile = useCallback(
+    (target: ProjectFileTarget): void => {
+      recordWorkspaceRecentFile(session.id, target.path)
+      messageInteractionRef.current.onOpenProjectFile(target)
+    },
+    [session.id],
+  )
 
   const { renderWorkspaceChanges } = useConversationWorkspaceChanges({
     sessionId: session.id,
@@ -1302,6 +1324,23 @@ export function ConversationView({
     setMentionQuery(undefined)
     setActiveMentionIndex(0)
   }
+
+  const { chooseFileMention, triggerMentionButton } = useComposerWorkspaceActions({
+    sessionId: session.id,
+    composerRef,
+    editorValue,
+    composerDisabled,
+    inputTakeover,
+    mentionQuery,
+    dismissMentionMenu,
+    clearMentionMenu: () => {
+      setMentionQuery(undefined)
+      setActiveMentionIndex(0)
+    },
+    documentAfterEdits,
+    onNotice,
+    t,
+  })
 
   const submitAnswers = async (): Promise<void> => {
     if (!decisionReply || questionDisabled || !decisionAnswersReady) return
@@ -2182,9 +2221,13 @@ export function ConversationView({
         activeSkillId={activeSkillId}
         mentionQuery={mentionQuery}
         filteredMentionOptions={filteredMentionOptions}
+        fileMentionHits={fileMentionSearch.hits}
+        fileMentionsLoading={fileMentionSearch.loading}
+        fileMentionsStale={fileMentionSearch.stale}
+        fileMentionsSettled={fileMentionSearch.settled}
         mentionListOpen={mentionListOpen}
         mentionListId={mentionListId}
-        activeMentionIndex={activeMentionIndex}
+        activeMentionIndex={clampedMentionIndex}
         activeMentionId={activeMentionId}
         sessionSettingsSaving={sessionSettingsSaving}
         queueDockRef={queueDockRef}
@@ -2208,6 +2251,8 @@ export function ConversationView({
         onUpdateComposer={updateComposer}
         onChooseSkill={chooseSkill}
         onChooseMention={chooseMention}
+        onChooseFileMention={chooseFileMention}
+        onTriggerMention={triggerMentionButton}
         onDismissMentionMenu={dismissMentionMenu}
         onClearMentionQuery={() => setMentionQuery(undefined)}
         onActiveMentionIndexChange={setActiveMentionIndex}

@@ -3,7 +3,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import type { ProjectFile } from '@pact/contracts'
+import type { DesktopBridge, ProjectFile } from '@pact/contracts'
 
 import { ProjectFilePanel } from './ProjectFilePanel'
 
@@ -13,7 +13,10 @@ vi.mock('./ProjectCodeViewer', () => ({
   },
 }))
 
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  vi.unstubAllGlobals()
+})
 
 describe('Project File Panel', () => {
   it('keeps a small plain file selectable and offers wrapping without a navigation toolbar', () => {
@@ -185,6 +188,79 @@ describe('Project File Panel', () => {
     const source = await screen.findByRole('textbox', { name: 'short.unknown source' })
     if (!(source instanceof HTMLTextAreaElement)) throw new Error('Expected textarea')
     expect(source.value.slice(source.selectionStart, source.selectionEnd)).toBe('row 12')
+  })
+
+  it('hides OpenInSplitButton for external files and shows it with normalized path for project files', async () => {
+    const projectId = '00000000-0000-4000-8000-000000000010'
+    const sessionId = '00000000-0000-4000-8000-000000000020'
+    const openInEditor = vi.fn<NonNullable<DesktopBridge['openInEditor']>>(async () => ({
+      ok: true as const,
+      value: {
+        opened: true as const,
+        editorId: 'vscode' as const,
+        preferredEditor: 'vscode' as const,
+        preferenceStatus: 'unchanged' as const,
+      },
+    }))
+    vi.stubGlobal('pact', {
+      listInstalledEditors: vi.fn<NonNullable<DesktopBridge['listInstalledEditors']>>(async () => ({
+        ok: true as const,
+        value: {
+          platform: 'darwin',
+          preferredEditor: 'vscode' as const,
+          preferenceStatus: 'known' as const,
+          editors: [{ id: 'vscode' as const, name: 'VS Code', available: true }],
+        },
+      })),
+      openInEditor,
+    })
+
+    const externalFile: ProjectFile = {
+      ...projectFile('../../plan.md', '# External Plan'),
+      isExternal: true,
+    }
+    const view = render(
+      <ProjectFilePanel
+        state={{ target: { path: externalFile.relativePath }, file: externalFile, loading: false }}
+        projectId={projectId}
+        sessionId={sessionId}
+        expanded={false}
+        onClose={() => undefined}
+        onExpandedChange={() => undefined}
+        onRetry={() => undefined}
+        onCreateComment={async () => true}
+      />,
+    )
+
+    expect(screen.queryByRole('button', { name: /Open in /u })).toBeNull()
+    expect(screen.queryByRole('button', { name: /Reveal in/u })).toBeNull()
+
+    const internalFile = projectFile('src/auth/token-store.ts', 'export const ok = true\n')
+    view.rerender(
+      <ProjectFilePanel
+        state={{ target: { path: internalFile.relativePath }, file: internalFile, loading: false }}
+        projectId={projectId}
+        sessionId={sessionId}
+        expanded={false}
+        onClose={() => undefined}
+        onExpandedChange={() => undefined}
+        onRetry={() => undefined}
+        onCreateComment={async () => true}
+      />,
+    )
+
+    const openButton = await screen.findByRole('button', { name: 'Open in VS Code' })
+    fireEvent.click(openButton)
+    await waitFor(() =>
+      expect(openInEditor).toHaveBeenCalledExactlyOnceWith({
+        editorId: 'vscode',
+        projectId,
+        sessionId,
+        targetKind: 'file',
+        relativePath: 'src/auth/token-store.ts',
+        persistPreference: true,
+      }),
+    )
   })
 })
 

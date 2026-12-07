@@ -3,6 +3,7 @@ import {
   ArrowRight,
   Check,
   ChevronDown,
+  Code2,
   Copy,
   Folder,
   FolderOpen,
@@ -29,6 +30,7 @@ import type {
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { useInstalledEditors } from '../project-file/OpenInSplitButton'
 import {
   summarizeWorktreeDeliveryAction,
   type WorktreeDeliveryModalMode,
@@ -92,6 +94,7 @@ export function ProjectContextMenu({
   const [loadingWorktrees, setLoadingWorktrees] = useState(false)
   const [newBaseRef, setNewBaseRef] = useState('')
   const [newBranchName, setNewBranchName] = useState('')
+  const installedEditors = useInstalledEditors(open === 'folder', platform)
   const folderTrigger = useRef<HTMLButtonElement>(null)
   const branchTrigger = useRef<HTMLButtonElement>(null)
   const folderMenu = useRef<HTMLDivElement>(null)
@@ -683,6 +686,45 @@ export function ProjectContextMenu({
             {context?.folderName ?? t('conversation.project_menu.folder_title')}
           </p>
         )}
+        {installedEditors.supported && installedEditors.availableIdes.length > 0 ? (
+          <>
+            {[
+              ...(installedEditors.primaryEditor ? [installedEditors.primaryEditor] : []),
+              ...installedEditors.availableIdes.filter(
+                (editor) => editor.id !== installedEditors.primaryEditor?.id,
+              ),
+            ].map((editor) => (
+              <button
+                key={editor.id}
+                type="button"
+                role="menuitem"
+                className={itemClass}
+                disabled={!context || acting || installedEditors.opening}
+                onClick={() => {
+                  folderMenu.current?.hidePopover()
+                  void installedEditors.openTarget(
+                    {
+                      editorId: editor.id,
+                      projectId,
+                      ...(sessionId ? { sessionId } : {}),
+                      ...(worktree ? { worktreeId: worktree.id } : {}),
+                      targetKind: 'directory',
+                      persistPreference: true,
+                    },
+                    editor.name,
+                    onNotice,
+                  )
+                }}
+              >
+                <Code2 aria-hidden="true" className="size-4" strokeWidth={1.75} />
+                <span className="truncate font-medium">
+                  {t('editor.open_in', { editor: editor.name })}
+                </span>
+              </button>
+            ))}
+            <div className="my-1 border-t border-border" />
+          </>
+        ) : null}
         <button
           type="button"
           role="menuitem"

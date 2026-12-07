@@ -26,8 +26,10 @@ import {
   composerDifference,
   composerPactCommand,
   composerListCommand,
+  extractComposerFileMentions,
   formatComposerLists,
   indexComposerLists,
+  normalizeWorkspaceFilePath,
   replaceComposerDocument,
   sameComposerDocument,
   wholeComposerAtoms,
@@ -87,6 +89,7 @@ export function ComposerEditor({
   onCursor,
   onKeyDown,
   onSkillOpen,
+  onFileMentionOpen,
   onImages,
   onNotice,
   editorRef,
@@ -105,6 +108,7 @@ export function ComposerEditor({
   onKeyDown: (event: KeyboardEvent) => void
   onImages?: ((files: readonly File[]) => void) | undefined
   onSkillOpen: (skill: SkillSelection) => void
+  onFileMentionOpen?: ((path: string) => void) | undefined
   onNotice: (message: string) => void
   editorRef: Ref<ComposerEditorHandle>
   controls?: string | undefined
@@ -121,6 +125,7 @@ export function ComposerEditor({
     onCursor,
     onKeyDown,
     onSkillOpen,
+    onFileMentionOpen,
     onImages,
     onNotice,
     disabled,
@@ -198,7 +203,8 @@ export function ComposerEditor({
       const marker = ownedMarkers.current.get(node)
       if (marker !== undefined) return marker.length
       const atom = ownedAtoms.current.get(node)
-      if (atom) return atom.name.length + 1
+      if (atom)
+        return ('kind' in atom && atom.kind === 'file' ? atom.path.length : atom.name.length) + 1
       if (node instanceof Text) return node.data.length
       if (node instanceof HTMLBRElement) return isPlaceholderBreak(node) ? 0 : 1
       return (
@@ -354,25 +360,37 @@ export function ComposerEditor({
       ownedRows.current.clear()
       ownedTailBreak.current = undefined
       const pact = allowPactCommands ? composerPactCommand(documentValue) : undefined
-      const tokens: ComposerAtom[] = (
-        pact ? [...documentValue.skills, pact] : documentValue.skills
-      ).toSorted((a, b) => a.start - b.start)
+      const fileMentions = extractComposerFileMentions(documentValue.text, {
+        requireTrailingSpace: true,
+      })
+      const tokens: ComposerAtom[] = [
+        ...documentValue.skills,
+        ...(pact ? [pact] : []),
+        ...fileMentions,
+      ].toSorted((a, b) => a.start - b.start)
       let tokenAt = 0
       const append = (target: Node, start: number, end: number): void => {
         let cursor = start
         while (tokenAt < tokens.length && tokens[tokenAt]!.start < end) {
           const token = tokens[tokenAt++]!
+          const expectedText =
+            'kind' in token && token.kind === 'file' ? `@${token.path}` : `/${token.name}`
           if (
             token.start < cursor ||
             token.end > end ||
-            documentValue.text.slice(token.start, token.end) !== `/${token.name}`
+            documentValue.text.slice(token.start, token.end) !== expectedText
           )
             continue
           if (token.start > cursor)
             target.appendChild(
               document.createTextNode(documentValue.text.slice(cursor, token.start)),
             )
-          const identity = 'agentId' in token ? token.id : `pact:${token.name}`
+          const identity =
+            'agentId' in token
+              ? token.id
+              : token.kind === 'file'
+                ? `file:${token.path}`
+                : `pact:${token.name}`
           const number = occurrences.get(identity) ?? 0
           occurrences.set(identity, number + 1)
           const key = `${identity}:${number}`
@@ -676,7 +694,7 @@ export function ComposerEditor({
         const skill = ownedAtoms.current.get(node)
         if (skill) {
           const start = chars
-          appendText(`/${skill.name}`)
+          appendText('kind' in skill && skill.kind === 'file' ? `@${skill.path}` : `/${skill.name}`)
           if ('agentId' in skill) skills.push({ ...skill, start, end: chars })
           return
         }
@@ -791,6 +809,7 @@ export function ComposerEditor({
       onCursor,
       onKeyDown,
       onSkillOpen,
+      onFileMentionOpen,
       onImages,
       onNotice,
       disabled,
@@ -968,10 +987,14 @@ export function ComposerEditor({
           const pact = callbacks.current.allowPactCommands
             ? composerPactCommand(edited.document)
             : undefined
+          const expectedNonSkillAtoms = [
+            ...(pact ? [pact] : []),
+            ...extractComposerFileMentions(edited.document.text, { requireTrailingSpace: true }),
+          ].toSorted((a, b) => a.start - b.start)
           repaint ||=
             JSON.stringify(
               [...ownedAtoms.current.values()].filter((atom) => !('agentId' in atom)),
-            ) !== JSON.stringify(pact ? [pact] : [])
+            ) !== JSON.stringify(expectedNonSkillAtoms)
           try {
             const index = indexComposerLists(edited.document.text)
             const markers = index.rows
@@ -1041,16 +1064,22 @@ export function ComposerEditor({
                 (entry) =>
                   entry.id === skill.id && entry.name === skill.name && entry.start === start,
               )
-            : callbacks.current.allowPactCommands
-              ? composerPactCommand(model.current)
-              : undefined
+            : 'kind' in skill && skill.kind === 'file'
+              ? extractComposerFileMentions(model.current.text, {
+                  requireTrailingSpace: true,
+                }).find((entry) => entry.path === skill.path && entry.start === start)
+              : callbacks.current.allowPactCommands
+                ? composerPactCommand(model.current)
+                : undefined
         if (
           current &&
           current.start === start &&
           (event.key === 'Backspace' || event.key === 'Delete')
         ) {
           event.preventDefault()
-          replace({ start: current.start, end: current.end }, '')
+          const isFile = 'kind' in current && current.kind === 'file'
+          const eatSpace = isFile && model.current.text[current.end] === ' ' ? 1 : 0
+          replace({ start: current.start, end: current.end + eatSpace }, '')
           return
         }
       }
@@ -1283,6 +1312,28 @@ export function ComposerEditor({
                 strokeWidth={1.75}
               />
               <span className="min-w-0 break-all">{atom.token.name}</span>
+            </button>
+          ) : atom.token.kind === 'file' ? (
+            <button
+              type="button"
+              contentEditable={false}
+              data-pact-file-mention={normalizeWorkspaceFilePath(atom.token.path)}
+              aria-label={t('conversation.mention.open_file_aria', {
+                path: normalizeWorkspaceFilePath(atom.token.path),
+              })}
+              title={normalizeWorkspaceFilePath(atom.token.path)}
+              className="mx-0.5 inline-flex max-w-full cursor-pointer items-baseline gap-0.5 rounded-md border border-border-strong bg-surface-raised px-1.5 py-0.5 align-baseline font-mono text-caption font-medium leading-normal text-primary hover:border-focus focus-visible:outline-2 focus-visible:outline-focus"
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => {
+                if ('kind' in atom.token && atom.token.kind === 'file') {
+                  callbacks.current.onFileMentionOpen?.(normalizeWorkspaceFilePath(atom.token.path))
+                }
+              }}
+            >
+              <span aria-hidden="true" className="text-focus">
+                @
+              </span>
+              <span className="min-w-0 truncate">{atom.token.name}</span>
             </button>
           ) : (
             <span

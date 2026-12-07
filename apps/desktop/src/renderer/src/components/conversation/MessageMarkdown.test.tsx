@@ -307,6 +307,46 @@ describe('MessageMarkdown code surfaces and typography', () => {
   })
 })
 
+describe('MessageMarkdown workspace file mention pills', () => {
+  it('decorates workspace file mentions with exact projection offsets while skipping inline code and non-files', () => {
+    const onOpenProjectFile = vi.fn<(target: ProjectFileTarget) => void>()
+    const content =
+      'Check @src/auth/token-store.ts, @./Makefile., @.gitignore, `@src/code.ts`, and @pact/contracts.'
+    const { container } = render(
+      <MessageMarkdown content={content} onOpenProjectFile={onOpenProjectFile} />,
+    )
+
+    const tokenStoreButton = container.querySelector<HTMLButtonElement>(
+      'button[title="src/auth/token-store.ts"]',
+    )
+    const makefileButton = container.querySelector<HTMLButtonElement>('button[title="Makefile"]')
+    const gitignoreButton = container.querySelector<HTMLButtonElement>('button[title=".gitignore"]')
+    expect(tokenStoreButton?.querySelector('span:last-child')?.textContent).toBe('token-store.ts')
+    expect(makefileButton?.querySelector('span:last-child')?.textContent).toBe('Makefile')
+    expect(gitignoreButton?.querySelector('span:last-child')?.textContent).toBe('.gitignore')
+
+    expect(container.querySelector('button[title="src/code.ts"]')).toBeNull()
+    expect(container.querySelector('button[title="pact/contracts"]')).toBeNull()
+
+    fireEvent.click(tokenStoreButton!)
+    fireEvent.click(makefileButton!)
+    fireEvent.click(gitignoreButton!)
+    expect(onOpenProjectFile.mock.calls).toEqual([
+      [{ path: 'src/auth/token-store.ts' }],
+      [{ path: 'Makefile' }],
+      [{ path: '.gitignore' }],
+    ])
+
+    const spans = [...container.querySelectorAll<HTMLElement>('[data-pact-projection-start]')]
+    expect(spans.map((span) => span.textContent).join('')).toBe(markdownVisibleProjection(content))
+    for (const span of spans) {
+      const start = Number(span.dataset.pactProjectionStart)
+      const end = Number(span.dataset.pactProjectionEnd)
+      expect(end - start).toBe((span.textContent ?? '').length)
+    }
+  })
+})
+
 function installRangeGeometry(range: Range): void {
   Object.defineProperties(range, {
     getClientRects: {

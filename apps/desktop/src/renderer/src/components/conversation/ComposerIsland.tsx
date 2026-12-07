@@ -1,6 +1,7 @@
 /* oxlint-disable jsx-a11y/prefer-tag-over-role -- Composer autocomplete follows the ARIA listbox pattern; native select/options cannot insert inline Mention tokens. */
 import {
   ArrowUp,
+  AtSign,
   BookOpen,
   Check,
   CornerUpLeft,
@@ -36,9 +37,9 @@ import {
   type SessionPermissionSaveInput,
   type SessionSpeedSaveInput,
   type SideChatSyncMainReceipt,
+  type WorkspaceFileSearchHit,
 } from '@pact/contracts'
 
-import type { ComposerDocument } from './composer-document'
 import type { ComposerEditorHandle } from './ComposerEditor'
 import type { ConversationViewProjection, nativeInputRequests } from './conversation-window'
 import type { DraftImage } from './image-client'
@@ -54,6 +55,7 @@ import type { ComposerEdit, ComposerSkillOption, useSkillComposer } from './useS
 import { useI18n } from '../../i18n/LocaleProvider'
 import { InputReplacement } from '../ui/InputReplacement'
 import { CollaborationQuestionCard } from './CollaborationQuestionCard'
+import { extractComposerFileMentions, type ComposerDocument } from './composer-document'
 import { ComposerEditor } from './ComposerEditor'
 import {
   agentName,
@@ -379,6 +381,10 @@ export interface ComposerIslandProps {
   activeSkillId?: string | undefined
   mentionQuery?: MentionQuery | undefined
   filteredMentionOptions: readonly MentionOption[]
+  fileMentionHits?: readonly WorkspaceFileSearchHit[] | undefined
+  fileMentionsLoading?: boolean | undefined
+  fileMentionsStale?: boolean | undefined
+  fileMentionsSettled?: boolean | undefined
   mentionListOpen: boolean
   mentionListId: string
   activeMentionIndex: number
@@ -409,6 +415,8 @@ export interface ComposerIslandProps {
   onUpdateComposer: (value: string, cursor: number, edits?: ComposerEdit[]) => void
   onChooseSkill: (entry: ComposerSkillOption) => void
   onChooseMention: (option: MentionOption) => void
+  onChooseFileMention?: ((hit: WorkspaceFileSearchHit) => void) | undefined
+  onTriggerMention?: (() => void) | undefined
   onDismissMentionMenu: () => void
   onClearMentionQuery: () => void
   onActiveMentionIndexChange: (updater: number | ((index: number) => number)) => void
@@ -454,6 +462,8 @@ export interface ComposerIslandProps {
   onClearReviewRepairSelection?: (() => void) | undefined
   fixSubmitting?: boolean | undefined
 }
+
+const EMPTY_FILE_MENTION_HITS: readonly WorkspaceFileSearchHit[] = []
 
 export function ComposerIsland({
   session,
@@ -528,6 +538,10 @@ export function ComposerIsland({
   activeSkillId,
   mentionQuery,
   filteredMentionOptions,
+  fileMentionHits = EMPTY_FILE_MENTION_HITS,
+  fileMentionsLoading = false,
+  fileMentionsStale = false,
+  fileMentionsSettled = false,
   mentionListOpen,
   mentionListId,
   activeMentionIndex,
@@ -554,6 +568,8 @@ export function ComposerIsland({
   onUpdateComposer,
   onChooseSkill,
   onChooseMention,
+  onChooseFileMention,
+  onTriggerMention,
   onDismissMentionMenu,
   onClearMentionQuery,
   onActiveMentionIndexChange,
@@ -1247,6 +1263,7 @@ export function ComposerIsland({
                     admitEdit={history.admitComposerEdit}
                     onCursor={onCursorChanged}
                     onSkillOpen={(skill) => onOpenSkillDocument?.(skill)}
+                    onFileMentionOpen={(path) => onOpenProjectFile({ path })}
                     onNotice={onNotice}
                     onImages={
                       onAddComposerImages ? (files) => void onAddComposerImages(files) : undefined
@@ -1357,26 +1374,75 @@ export function ComposerIsland({
                         onClearMentionQuery()
                         return
                       }
-                      if (mentionQuery && filteredMentionOptions.length > 0) {
-                        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                      if (
+                        range.start === range.end &&
+                        (event.key === 'Backspace' || event.key === 'Delete')
+                      ) {
+                        const fileAtoms = extractComposerFileMentions(editingDocument.text, {
+                          requireTrailingSpace: true,
+                        })
+                        const hitAtom = fileAtoms.find((atom) => {
+                          const hasTrailingSpace = editingDocument.text[atom.end] === ' '
+                          if (event.key === 'Backspace') {
+                            return (
+                              range.start === atom.end ||
+                              (hasTrailingSpace && range.start === atom.end + 1)
+                            )
+                          }
+                          return range.start === atom.start
+                        })
+                        if (hitAtom) {
                           event.preventDefault()
-                          const direction = event.key === 'ArrowDown' ? 1 : -1
-                          onActiveMentionIndexChange(
-                            (index) =>
-                              (index + direction + filteredMentionOptions.length) %
-                              filteredMentionOptions.length,
-                          )
+                          const trailingSpace = editingDocument.text[hitAtom.end] === ' ' ? 1 : 0
+                          const removeEnd = hitAtom.end + trailingSpace
+                          const next = `${editingDocument.text.slice(0, hitAtom.start)}${editingDocument.text.slice(removeEnd)}`
+                          onUpdateComposer(next, hitAtom.start, [
+                            { start: hitAtom.start, end: removeEnd, text: '' },
+                          ])
+                          onClearMentionQuery()
                           return
                         }
-                        if ((event.key === 'Enter' || event.key === 'Tab') && !event.shiftKey) {
-                          event.preventDefault()
-                          const option = filteredMentionOptions[activeMentionIndex]
-                          if (option) onChooseMention(option)
-                          return
-                        }
+                      }
+                      const totalMentionItems =
+                        filteredMentionOptions.length + fileMentionHits.length
+                      if (mentionQuery && mentionListOpen) {
                         if (event.key === 'Escape') {
                           event.preventDefault()
                           onDismissMentionMenu()
+                          return
+                        }
+                        if (
+                          (event.key === 'ArrowDown' || event.key === 'ArrowUp') &&
+                          totalMentionItems > 0
+                        ) {
+                          event.preventDefault()
+                          const direction = event.key === 'ArrowDown' ? 1 : -1
+                          onActiveMentionIndexChange((index) => {
+                            const next = (index + direction + totalMentionItems) % totalMentionItems
+                            window.requestAnimationFrame(() => {
+                              const el = mentionMenuRef.current?.querySelector<HTMLElement>(
+                                `[data-mention-index="${next}"]`,
+                              )
+                              el?.scrollIntoView?.({ block: 'nearest' })
+                            })
+                            return next
+                          })
+                          return
+                        }
+                        if (
+                          (event.key === 'Enter' || event.key === 'Tab') &&
+                          !event.shiftKey &&
+                          totalMentionItems > 0
+                        ) {
+                          event.preventDefault()
+                          if (activeMentionIndex < filteredMentionOptions.length) {
+                            const option = filteredMentionOptions[activeMentionIndex]
+                            if (option) onChooseMention(option)
+                          } else if (!fileMentionsStale) {
+                            const fileHit =
+                              fileMentionHits[activeMentionIndex - filteredMentionOptions.length]
+                            if (fileHit) onChooseFileMention?.(fileHit)
+                          }
                           return
                         }
                       }
@@ -1579,71 +1645,208 @@ export function ComposerIsland({
                     }}
                     className="pact-mention-menu overflow-y-auto rounded-panel border border-border bg-menu-surface p-1.5 shadow-popover"
                     role="listbox"
-                    aria-label={t('conversation.composer.recipients_aria')}
+                    aria-label={t('conversation.composer.mention_menu_aria')}
+                    aria-busy={fileMentionsLoading}
                   >
-                    {filteredMentionOptions.map((option, index) => {
-                      const Icon = option.icon
-                      const active = index === activeMentionIndex
-                      const isRoleOption = option.capability !== undefined
-                      return (
-                        <button
-                          id={`${mentionListId}-${option.token.slice(1)}`}
-                          key={option.token}
-                          type="button"
-                          role="option"
-                          aria-selected={active}
-                          className={`flex min-h-9 w-full cursor-pointer items-start justify-between gap-2.5 rounded-control px-2.5 py-1.5 text-left text-caption ${active ? 'bg-surface-muted text-primary' : 'text-secondary hover:bg-surface-muted/70 hover:text-primary'}`}
-                          onMouseEnter={() => onActiveMentionIndexChange(index)}
-                          onMouseDown={(event) => event.preventDefault()}
-                          onClick={() => onChooseMention(option)}
-                        >
-                          {isRoleOption ? (
-                            <>
-                              <span className="min-w-0 flex-1">
-                                <span className="flex flex-wrap items-center gap-1.5">
-                                  <span className="font-mono font-medium text-primary">
+                    {filteredMentionOptions.length > 0 ? (
+                      <div>
+                        {fileMentionHits.length > 0 || fileMentionsLoading ? (
+                          <p className="px-2.5 pt-1 pb-1 text-[11px] font-medium text-tertiary">
+                            {t('conversation.mention.roles_group')}
+                          </p>
+                        ) : null}
+                        {filteredMentionOptions.map((option, index) => {
+                          const Icon = option.icon
+                          const active = index === activeMentionIndex
+                          const isRoleOption = option.capability !== undefined
+                          return (
+                            <button
+                              id={`${mentionListId}-${option.token.slice(1)}`}
+                              key={option.token}
+                              type="button"
+                              role="option"
+                              data-mention-index={index}
+                              aria-selected={active}
+                              className={`flex min-h-9 w-full cursor-pointer items-start justify-between gap-2.5 rounded-control px-2.5 py-1.5 text-left text-caption ${active ? 'bg-surface-muted text-primary' : 'text-secondary hover:bg-surface-muted/70 hover:text-primary'}`}
+                              onMouseEnter={() => onActiveMentionIndexChange(index)}
+                              onMouseDown={(event) => event.preventDefault()}
+                              onClick={() => onChooseMention(option)}
+                            >
+                              {isRoleOption ? (
+                                <>
+                                  <span className="min-w-0 flex-1">
+                                    <span className="flex flex-wrap items-center gap-1.5">
+                                      <span className="font-mono font-medium text-primary">
+                                        {option.token}
+                                      </span>
+                                      <span className="text-caption text-tertiary">
+                                        {option.label}
+                                      </span>
+                                    </span>
+                                    <span className="mt-0.5 block truncate text-caption text-secondary">
+                                      {option.description}
+                                    </span>
+                                  </span>
+                                  <span
+                                    className={`mt-0.5 shrink-0 rounded-pill px-2 py-0.5 text-[11px] font-medium ${
+                                      option.capability === 'write'
+                                        ? 'bg-status-ready-muted text-status-ready-foreground'
+                                        : 'bg-status-info-muted text-status-info-foreground'
+                                    }`}
+                                  >
+                                    {option.capability === 'write'
+                                      ? t('conversation.composer.capability_edit')
+                                      : t('conversation.expert.read_only')}
+                                  </span>
+                                </>
+                              ) : (
+                                <>
+                                  <span className="flex min-w-0 flex-1 items-center gap-2">
+                                    <Icon
+                                      aria-hidden="true"
+                                      className="size-3.5 shrink-0"
+                                      strokeWidth={1.75}
+                                    />
+                                    <span className="font-medium text-primary">{option.label}</span>
+                                    <span className="truncate text-caption text-tertiary">
+                                      {option.description}
+                                    </span>
+                                  </span>
+                                  <span className="shrink-0 font-mono text-caption text-tertiary">
                                     {option.token}
                                   </span>
-                                  <span className="text-caption text-tertiary">{option.label}</span>
-                                </span>
-                                <span className="mt-0.5 block truncate text-caption text-secondary">
-                                  {option.description}
-                                </span>
-                              </span>
-                              <span
-                                className={`mt-0.5 shrink-0 rounded-pill px-2 py-0.5 text-[11px] font-medium ${
-                                  option.capability === 'write'
-                                    ? 'bg-status-ready-muted text-status-ready-foreground'
-                                    : 'bg-status-info-muted text-status-info-foreground'
-                                }`}
+                                </>
+                              )}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    ) : null}
+
+                    {fileMentionHits.length > 0 || fileMentionsLoading ? (
+                      <div
+                        className={
+                          filteredMentionOptions.length > 0
+                            ? 'mt-1 border-t border-border pt-1'
+                            : undefined
+                        }
+                      >
+                        <div className="flex items-center justify-between gap-2 px-2.5 pt-1 pb-1 text-[11px] font-medium text-tertiary">
+                          <span>{t('conversation.mention.files_group')}</span>
+                          {fileMentionsLoading ? (
+                            <span className="inline-flex items-center gap-1">
+                              <LoaderCircle aria-hidden="true" className="size-3 animate-spin" />
+                              {t('conversation.mention.searching')}
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className={fileMentionsStale ? 'pointer-events-none opacity-45' : ''}>
+                          {fileMentionHits.map((hit, fileIndex) => {
+                            const index = filteredMentionOptions.length + fileIndex
+                            const active = index === activeMentionIndex
+                            const shortDir = hit.parentDir
+                              ? hit.parentDir.split('/').length > 2
+                                ? `…/${hit.parentDir.split('/').slice(-2).join('/')}/`
+                                : `${hit.parentDir}/`
+                              : ''
+                            const hasHighlight =
+                              hit.matchStart !== undefined &&
+                              hit.matchLength !== undefined &&
+                              hit.matchLength > 0 &&
+                              hit.matchStart >= 0 &&
+                              hit.matchStart + hit.matchLength <= hit.name.length
+                            const statusBadgeClass =
+                              hit.gitStatus === 'A'
+                                ? 'bg-diff-added-muted text-diff-added-foreground'
+                                : hit.gitStatus === 'D'
+                                  ? 'bg-diff-removed-muted text-diff-removed-foreground'
+                                  : 'bg-status-warning-muted text-status-warning-foreground'
+                            const statusLabel =
+                              hit.gitStatus === 'A'
+                                ? t('conversation.mention.status_added')
+                                : hit.gitStatus === 'R'
+                                  ? t('conversation.mention.status_renamed')
+                                  : hit.gitStatus === 'D'
+                                    ? t('conversation.mention.status_deleted')
+                                    : t('conversation.mention.status_modified')
+                            return (
+                              <button
+                                id={`${mentionListId}-file-${fileIndex}`}
+                                key={hit.path}
+                                type="button"
+                                role="option"
+                                data-mention-index={index}
+                                aria-selected={active}
+                                title={hit.path}
+                                className={`flex min-h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-control px-2.5 py-1.5 text-left text-caption ${active ? 'bg-surface-muted text-primary' : 'text-secondary hover:bg-surface-muted/70 hover:text-primary'}`}
+                                onMouseEnter={() => onActiveMentionIndexChange(index)}
+                                onMouseDown={(event) => event.preventDefault()}
+                                onClick={() => {
+                                  if (!fileMentionsStale) onChooseFileMention?.(hit)
+                                }}
                               >
-                                {option.capability === 'write'
-                                  ? t('conversation.composer.capability_edit')
-                                  : t('conversation.expert.read_only')}
-                              </span>
-                            </>
-                          ) : (
-                            <>
-                              <span className="flex min-w-0 flex-1 items-center gap-2">
-                                <Icon
-                                  aria-hidden="true"
-                                  className="size-3.5 shrink-0"
-                                  strokeWidth={1.75}
-                                />
-                                <span className="font-medium text-primary">{option.label}</span>
-                                <span className="truncate text-caption text-tertiary">
-                                  {option.description}
+                                <span className="flex min-w-0 flex-1 items-baseline gap-2">
+                                  <span className="shrink-0 font-mono font-medium text-primary">
+                                    {hasHighlight ? (
+                                      <>
+                                        {hit.name.slice(0, hit.matchStart)}
+                                        <strong className="font-semibold text-focus">
+                                          {hit.name.slice(
+                                            hit.matchStart,
+                                            hit.matchStart! + hit.matchLength!,
+                                          )}
+                                        </strong>
+                                        {hit.name.slice(hit.matchStart! + hit.matchLength!)}
+                                      </>
+                                    ) : (
+                                      hit.name
+                                    )}
+                                  </span>
+                                  {shortDir ? (
+                                    <span className="min-w-0 truncate font-mono text-[11px] text-tertiary">
+                                      {shortDir}
+                                    </span>
+                                  ) : null}
                                 </span>
-                              </span>
-                              <span className="shrink-0 font-mono text-caption text-tertiary">
-                                {option.token}
-                              </span>
-                            </>
-                          )}
-                        </button>
-                      )
-                    })}
+                                {hit.gitStatus ? (
+                                  <span
+                                    aria-label={statusLabel}
+                                    title={statusLabel}
+                                    className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${statusBadgeClass}`}
+                                  >
+                                    {hit.gitStatus}
+                                  </span>
+                                ) : null}
+                              </button>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    ) : null}
+
+                    {filteredMentionOptions.length === 0 &&
+                    fileMentionHits.length === 0 &&
+                    !fileMentionsLoading &&
+                    fileMentionsSettled ? (
+                      <p className="px-2.5 py-3 text-center text-caption text-tertiary">
+                        {t('conversation.mention.empty')}
+                      </p>
+                    ) : null}
                   </div>
+
+                  {onTriggerMention ? (
+                    <button
+                      type="button"
+                      className="pact-pressable grid size-8 shrink-0 cursor-pointer place-items-center rounded-lg text-secondary hover:bg-surface-muted hover:text-primary disabled:cursor-default disabled:opacity-40"
+                      aria-label={t('conversation.composer.mention_button_aria')}
+                      title={t('conversation.composer.mention_button_aria')}
+                      disabled={composerDisabled || inputTakeover}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={onTriggerMention}
+                    >
+                      <AtSign className="size-4" aria-hidden="true" strokeWidth={1.75} />
+                    </button>
+                  ) : null}
 
                   {onChooseComposerImages ? (
                     <button

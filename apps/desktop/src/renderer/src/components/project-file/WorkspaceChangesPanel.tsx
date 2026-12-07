@@ -30,6 +30,7 @@ import type {
 import type { FileCommentSaveOutcome } from './ProjectFilePanel'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { OpenInSplitButton } from './OpenInSplitButton'
 import { PlainFileViewer } from './PlainFileViewer'
 import { projectFileLanguage } from './project-file-language'
 import {
@@ -48,6 +49,7 @@ import {
   WholeSessionDiffView,
   WorkspaceChangesScopeBar,
   type DiffViewerPreferences,
+  type WorkspaceChangesScope,
 } from './WholeSessionDiffView'
 import {
   FILE_KIND_BADGE,
@@ -97,7 +99,11 @@ interface SettledPreviewSnapshot {
 }
 
 interface WorkspaceChangesPanelProps {
-  state: WorkspaceChangesPanelState
+  state?: WorkspaceChangesPanelState | undefined
+  sessionId?: string | undefined
+  projectId?: string | undefined
+  worktreeId?: string | undefined
+  platform?: string | undefined
   expanded: boolean
   onClose: () => void
   onBackToSideChat?: (() => void) | undefined
@@ -121,22 +127,123 @@ interface WorkspaceChangesPanelProps {
   onConfirmExternalNavigation?: ((target: WorkspaceChangesNavigationTarget) => void) | undefined
   onFocusChanges?: (() => void) | undefined
   canShowWholeSession?: boolean | undefined
+  canShowUncommitted?: boolean | undefined
   sessionDiffRefreshToken?: string | number | undefined
   onRequestRevertAll?: ((baselineCheckpointId: string) => void) | undefined
+  onNotice?: ((message: string) => void) | undefined
   worktreeDelivery?: WorktreeDeliveryBarProps | undefined
 }
 
 export function WorkspaceChangesPanel(props: WorkspaceChangesPanelProps): React.JSX.Element {
+  if (!props.state) {
+    return (
+      <UncommittedOnlyChangesPanel
+        key={`uncommitted:${props.sessionId ?? ''}`}
+        sessionId={props.sessionId ?? ''}
+        projectId={props.projectId}
+        worktreeId={props.worktreeId}
+        platform={props.platform}
+        expanded={props.expanded}
+        onClose={props.onClose}
+        onBackToSideChat={props.onBackToSideChat}
+        onExpandedChange={props.onExpandedChange}
+        onCreateComment={props.onCreateComment}
+        commentingDisabled={props.commentingDisabled}
+        sessionDiffRefreshToken={props.sessionDiffRefreshToken}
+        onNotice={props.onNotice}
+        worktreeDelivery={props.worktreeDelivery}
+      />
+    )
+  }
   return (
     <SavedChangesPanel
       key={JSON.stringify([props.state.sessionId, props.state.changeSetId])}
       {...props}
+      state={props.state}
     />
+  )
+}
+
+function UncommittedOnlyChangesPanel({
+  sessionId,
+  projectId,
+  worktreeId,
+  platform,
+  expanded,
+  onClose,
+  onBackToSideChat,
+  onExpandedChange,
+  onCreateComment,
+  commentingDisabled = false,
+  sessionDiffRefreshToken = 0,
+  onNotice,
+  worktreeDelivery,
+}: Omit<WorkspaceChangesPanelProps, 'state'> & { sessionId: string }): React.JSX.Element {
+  const { t } = useI18n()
+  const [diffPrefs, setDiffPrefs] = useState<DiffViewerPreferences>(DEFAULT_DIFF_VIEWER_PREFERENCES)
+  const [uncommittedCount, setUncommittedCount] = useState<number | null>(null)
+  const scopeIdPrefix = useId()
+  const uncommittedTabId = `${scopeIdPrefix}-uncommitted-tab`
+  const uncommittedPanelId = `${scopeIdPrefix}-uncommitted-panel`
+
+  return (
+    <section className="flex h-full min-h-0 flex-col" aria-labelledby="workspace-changes-title">
+      {onBackToSideChat ? (
+        <div className="flex h-10 shrink-0 items-center border-b border-border px-3">
+          <button
+            type="button"
+            className="pact-pressable inline-flex h-7 cursor-pointer items-center gap-1 rounded-control px-2 text-caption font-medium text-secondary transition-colors hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
+            onClick={onBackToSideChat}
+          >
+            <ChevronLeft aria-hidden="true" className="size-4" strokeWidth={1.75} />
+            {t('file.back_to_side_chat')}
+          </button>
+        </div>
+      ) : null}
+
+      <WorkspaceChangesScopeBar
+        scope="uncommitted"
+        showReplyTab={false}
+        showSessionTab={false}
+        showUncommittedTab
+        wholeSessionCount={null}
+        uncommittedCount={uncommittedCount}
+        expanded={expanded}
+        uncommittedTabId={uncommittedTabId}
+        uncommittedPanelId={uncommittedPanelId}
+        onScopeChange={() => undefined}
+        onExpandedChange={onExpandedChange}
+        onClose={onClose}
+      />
+
+      {worktreeDelivery ? <WorktreeDeliveryBar {...worktreeDelivery} /> : null}
+
+      <WholeSessionDiffView
+        source="uncommitted"
+        sessionId={sessionId}
+        projectId={projectId}
+        worktreeId={worktreeId}
+        platform={platform}
+        refreshToken={sessionDiffRefreshToken}
+        titleId="workspace-changes-title"
+        panelId={uncommittedPanelId}
+        labelledById={uncommittedTabId}
+        diffPrefs={diffPrefs}
+        onChangeDiffPrefs={setDiffPrefs}
+        onFileCountChange={setUncommittedCount}
+        onCreateComment={onCreateComment}
+        commentingDisabled={commentingDisabled}
+        onNotice={onNotice}
+      />
+    </section>
   )
 }
 
 function SavedChangesPanel({
   state,
+  projectId,
+  worktreeId,
+  platform,
   expanded,
   onClose,
   onBackToSideChat,
@@ -152,10 +259,14 @@ function SavedChangesPanel({
   onConfirmExternalNavigation,
   onFocusChanges,
   canShowWholeSession = !onBackToSideChat,
+  canShowUncommitted = false,
   sessionDiffRefreshToken = 0,
   onRequestRevertAll,
+  onNotice,
   worktreeDelivery,
-}: WorkspaceChangesPanelProps): React.JSX.Element {
+}: Omit<WorkspaceChangesPanelProps, 'state'> & {
+  state: WorkspaceChangesPanelState
+}): React.JSX.Element {
   const { t } = useI18n()
   const effectivePath = filePath ?? state.path
   const effectiveState: WorkspaceChangesPanelState =
@@ -164,19 +275,28 @@ function SavedChangesPanel({
 
   const showWholeSessionTab =
     canShowWholeSession && !onBackToSideChat && typeof window.pact?.readSessionDiff === 'function'
+  const showUncommittedTab =
+    canShowUncommitted &&
+    !onBackToSideChat &&
+    typeof window.pact?.readWorkingTreeDiff === 'function'
+  const showScopeBar = showWholeSessionTab || showUncommittedTab
   const scopeIdPrefix = useId()
   const replyTabId = `${scopeIdPrefix}-reply-tab`
   const sessionTabId = `${scopeIdPrefix}-session-tab`
+  const uncommittedTabId = `${scopeIdPrefix}-uncommitted-tab`
   const replyPanelId = `${scopeIdPrefix}-reply-panel`
   const sessionPanelId = `${scopeIdPrefix}-session-panel`
+  const uncommittedPanelId = `${scopeIdPrefix}-uncommitted-panel`
   const replyScopeKey = `${effectiveState.path}:${changesNavigationToken ?? 0}`
-  const [scopeState, setScopeState] = useState<{ scope: 'reply' | 'session'; key: string }>(() => ({
-    scope: 'reply',
-    key: replyScopeKey,
-  }))
-  const scope: 'reply' | 'session' = scopeState.key === replyScopeKey ? scopeState.scope : 'reply'
+  const [scopeState, setScopeState] = useState<{ scope: WorkspaceChangesScope; key: string }>(
+    () => ({
+      scope: 'reply',
+      key: replyScopeKey,
+    }),
+  )
+  const scope: WorkspaceChangesScope = scopeState.key === replyScopeKey ? scopeState.scope : 'reply'
   const setScope = useCallback(
-    (nextScope: 'reply' | 'session'): void => {
+    (nextScope: WorkspaceChangesScope): void => {
       setScopeState({ scope: nextScope, key: replyScopeKey })
     },
     [replyScopeKey],
@@ -196,9 +316,64 @@ function SavedChangesPanel({
     },
     [countRequestKey],
   )
+  const [uncommittedCountState, setUncommittedCountState] = useState<{
+    key: string
+    count: number | null
+  }>({ key: countRequestKey, count: null })
+  const uncommittedCount =
+    uncommittedCountState.key === countRequestKey ? uncommittedCountState.count : null
+  const handleUncommittedCountChange = useCallback(
+    (count: number | null): void => {
+      setUncommittedCountState({ key: countRequestKey, count })
+    },
+    [countRequestKey],
+  )
 
   useEffect(() => {
-    if (!showWholeSessionTab || typeof window.pact?.readSessionDiff !== 'function') return undefined
+    if (
+      !showUncommittedTab ||
+      scope === 'uncommitted' ||
+      typeof window.pact?.readWorkingTreeDiff !== 'function'
+    ) {
+      return undefined
+    }
+    let cancelled = false
+    const key = countRequestKey
+    const loadCount = async (): Promise<void> => {
+      try {
+        const result = await window.pact.readWorkingTreeDiff?.({
+          sessionId: effectiveState.sessionId,
+          ignoreWhitespace: diffPrefs.ignoreWhitespace,
+        })
+        if (!result || cancelled) return
+        if (result.ok && result.value.gitSupported && !result.value.unavailableReason) {
+          setUncommittedCountState({ key, count: result.value.fileCount })
+        } else {
+          setUncommittedCountState({ key, count: null })
+        }
+      } catch {
+        if (!cancelled) setUncommittedCountState({ key, count: null })
+      }
+    }
+    void loadCount()
+    return () => {
+      cancelled = true
+    }
+  }, [
+    showUncommittedTab,
+    scope,
+    effectiveState.sessionId,
+    countRequestKey,
+    diffPrefs.ignoreWhitespace,
+  ])
+
+  useEffect(() => {
+    if (
+      !showWholeSessionTab ||
+      scope === 'session' ||
+      typeof window.pact?.readSessionDiff !== 'function'
+    )
+      return undefined
     let cancelled = false
     const key = countRequestKey
     const loadCount = async (): Promise<void> => {
@@ -223,7 +398,13 @@ function SavedChangesPanel({
     return () => {
       cancelled = true
     }
-  }, [showWholeSessionTab, effectiveState.sessionId, countRequestKey, diffPrefs.ignoreWhitespace])
+  }, [
+    showWholeSessionTab,
+    scope,
+    effectiveState.sessionId,
+    countRequestKey,
+    diffPrefs.ignoreWhitespace,
+  ])
 
   const [replyHunkState, setReplyHunkState] = useState<DiffHunkState>({
     currentIndex: -1,
@@ -1127,15 +1308,21 @@ function SavedChangesPanel({
         </div>
       ) : null}
 
-      {showWholeSessionTab ? (
+      {showScopeBar ? (
         <WorkspaceChangesScopeBar
           scope={scope}
+          showReplyTab
+          showSessionTab={showWholeSessionTab}
+          showUncommittedTab={showUncommittedTab}
           wholeSessionCount={wholeSessionCount}
+          uncommittedCount={uncommittedCount}
           expanded={expanded}
           replyTabId={replyTabId}
           sessionTabId={sessionTabId}
+          uncommittedTabId={uncommittedTabId}
           replyPanelId={replyPanelId}
           sessionPanelId={sessionPanelId}
+          uncommittedPanelId={uncommittedPanelId}
           onScopeChange={setScope}
           onExpandedChange={onExpandedChange}
           onClose={onClose}
@@ -1146,7 +1333,11 @@ function SavedChangesPanel({
 
       {showWholeSessionTab && scope === 'session' ? (
         <WholeSessionDiffView
+          source="session"
           sessionId={effectiveState.sessionId}
+          projectId={projectId}
+          worktreeId={worktreeId}
+          platform={platform}
           preferredPath={effectiveState.path}
           refreshToken={sessionDiffRefreshToken}
           titleId="workspace-changes-title"
@@ -1156,16 +1347,38 @@ function SavedChangesPanel({
           onChangeDiffPrefs={setDiffPrefs}
           onFileCountChange={handleWholeSessionCountChange}
           onRequestRevertAll={onRequestRevertAll}
+          onCreateComment={onCreateComment}
+          commentingDisabled={commentingDisabled}
+          onNotice={onNotice}
+        />
+      ) : showUncommittedTab && scope === 'uncommitted' ? (
+        <WholeSessionDiffView
+          source="uncommitted"
+          sessionId={effectiveState.sessionId}
+          projectId={projectId}
+          worktreeId={worktreeId}
+          platform={platform}
+          preferredPath={effectiveState.path}
+          refreshToken={sessionDiffRefreshToken}
+          titleId="workspace-changes-title"
+          panelId={uncommittedPanelId}
+          labelledById={uncommittedTabId}
+          diffPrefs={diffPrefs}
+          onChangeDiffPrefs={setDiffPrefs}
+          onFileCountChange={handleUncommittedCountChange}
+          onCreateComment={onCreateComment}
+          commentingDisabled={commentingDisabled}
+          onNotice={onNotice}
         />
       ) : (
         <div
-          id={showWholeSessionTab ? replyPanelId : undefined}
-          role={showWholeSessionTab ? 'tabpanel' : undefined}
-          aria-labelledby={showWholeSessionTab ? replyTabId : undefined}
+          id={showScopeBar ? replyPanelId : undefined}
+          role={showScopeBar ? 'tabpanel' : undefined}
+          aria-labelledby={showScopeBar ? replyTabId : undefined}
           className="flex min-h-0 flex-1 flex-col"
         >
           <header
-            className={`shrink-0 border-b border-border bg-surface-muted/70 px-3 ${showWholeSessionTab ? 'pt-0 pb-2' : 'py-2'}`}
+            className={`shrink-0 border-b border-border bg-surface-muted/70 px-3 ${showScopeBar ? 'pt-0 pb-2' : 'py-2'}`}
           >
             <div className="flex items-center gap-1.5">
               <button
@@ -1255,7 +1468,7 @@ function SavedChangesPanel({
                     <ChevronRight aria-hidden="true" className="size-4" strokeWidth={1.75} />
                   )}
                 </button>
-                {!showWholeSessionTab ? (
+                {!showScopeBar ? (
                   <>
                     <button
                       className="pact-pressable grid size-8 cursor-pointer place-items-center rounded-lg text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
@@ -1489,20 +1702,35 @@ function SavedChangesPanel({
             </div>
           </header>
 
-          <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-border px-3 text-[11px] text-tertiary">
-            <span className="min-w-0 truncate font-mono" title={effectiveState.path}>
+          <div className="flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-1 text-[11px] text-tertiary">
+            <span className="min-w-0 flex-1 truncate font-mono" title={effectiveState.path}>
               {effectiveState.path}
             </span>
-            {mode === 'diff' && displayBefore && displayAfter ? (
-              <DiffControlsStrip
-                prefs={diffPrefs}
-                hunkState={replyHunkState}
-                onChangePrefs={setDiffPrefs}
-                onGoToHunk={(direction) => replyDiffViewerRef.current?.goToHunk(direction)}
-              />
-            ) : canCommentOnAfter ? (
-              <span className="shrink-0">{t('changes.select_code_to_comment')}</span>
-            ) : null}
+            <div className="flex shrink-0 items-center gap-1.5">
+              {mode === 'diff' && displayBefore && displayAfter ? (
+                <DiffControlsStrip
+                  prefs={diffPrefs}
+                  hunkState={replyHunkState}
+                  onChangePrefs={setDiffPrefs}
+                  onGoToHunk={(direction) => replyDiffViewerRef.current?.goToHunk(direction)}
+                />
+              ) : canCommentOnAfter ? (
+                <span className="shrink-0">{t('changes.select_code_to_comment')}</span>
+              ) : null}
+              {projectId && currentFile?.kind !== 'deleted' ? (
+                <OpenInSplitButton
+                  projectId={projectId}
+                  sessionId={effectiveState.sessionId}
+                  worktreeId={worktreeId}
+                  targetKind="file"
+                  relativePath={effectiveState.path}
+                  line={replyHunkState.currentLine}
+                  copyText={effectiveState.path}
+                  platform={platform}
+                  onNotice={onNotice}
+                />
+              ) : null}
+            </div>
           </div>
 
           {changedFiles.error ? (

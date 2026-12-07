@@ -948,4 +948,18 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.actions.invalid_returned_page': '退回的输入分页无效。',
   'conversation.actions.prev_input_available': '之前的输入仍可恢复。',
   'conversation.actions.stop_failed': '无法停止本次运行。',
+
+  // Unified @ mention (roles + workspace files)
+  'conversation.mention.roles_group': '角色',
+  'conversation.mention.files_group': '文件',
+  'conversation.mention.searching': '搜索中…',
+  'conversation.mention.empty': '未找到匹配的角色或文件',
+  'conversation.mention.limit_reached': '每条消息最多引用 {max} 个文件。',
+  'conversation.mention.open_file_aria': '打开 {path}',
+  'conversation.mention.status_modified': '已修改',
+  'conversation.mention.status_added': '新增',
+  'conversation.mention.status_renamed': '重命名',
+  'conversation.mention.status_deleted': '已删除',
+  'conversation.composer.mention_menu_aria': '角色与文件',
+  'conversation.composer.mention_button_aria': '提及角色或文件 (@)',
 }
