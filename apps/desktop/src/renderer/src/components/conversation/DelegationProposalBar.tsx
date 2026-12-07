@@ -10,6 +10,8 @@ import type {
 
 import { DELEGATION_READ_ONLY_MAX_LIMIT, DELEGATION_WRITE_MAX_LIMIT } from '@pact/contracts'
 
+import { useI18n } from '../../i18n/LocaleProvider'
+
 export interface DelegationProposalBarProps {
   readonly delegation: RoleDelegationSummary
   readonly role?: SessionRole | undefined
@@ -36,6 +38,7 @@ export function DelegationProposalBar({
   disabled = false,
   onRespond,
 }: DelegationProposalBarProps): React.JSX.Element {
+  const { t } = useI18n()
   const [submitting, setSubmitting] = useState<{
     delegationId: string
     decision: RoleDelegationDecision
@@ -69,44 +72,63 @@ export function DelegationProposalBar({
 
   switch (kind) {
     case 'read_only_ask':
-      headline = `Lead wants to consult ${slug}`
+      headline = t('conversation.delegation.read_only_ask.headline', { slug })
       detail = ` — ${delegation.goal}`
-      primaryLabel = 'Ask once'
-      secondary = { label: 'Auto-approve in session', decision: 'allow_session' }
-      dismissLabel = 'Skip'
-      dismissTitle = 'Skip consultation'
+      primaryLabel = t('conversation.delegation.read_only_ask.primary')
+      secondary = {
+        label: t('conversation.delegation.read_only_ask.secondary'),
+        decision: 'allow_session',
+      }
+      dismissLabel = t('conversation.delegation.skip')
+      dismissTitle = t('conversation.delegation.skip_consult_title')
       break
     case 'write_git':
-      headline = `Lead wants ${slug} to edit files`
+      headline = t('conversation.delegation.write.headline', { slug })
       detail = ` — ${delegation.goal}`
-      primaryLabel = 'Allow once'
-      secondary = { label: `Allow ${slug} in session`, decision: 'allow_session' }
-      dismissLabel = 'Decline'
-      dismissTitle = 'Decline edit delegation'
+      primaryLabel = t('conversation.delegation.allow_once')
+      secondary = {
+        label: t('conversation.delegation.allow_session', { slug }),
+        decision: 'allow_session',
+      }
+      dismissLabel = t('conversation.delegation.decline')
+      dismissTitle = t('conversation.delegation.decline_title')
       break
     case 'write_non_git':
-      headline = `Lead wants ${slug} to edit files`
-      detail = ' — not a Git repo, so edits can’t be undone in Pact.'
-      primaryLabel = 'Allow once without Undo'
+      headline = t('conversation.delegation.write.headline', { slug })
+      detail = t('conversation.delegation.write_non_git.detail')
+      primaryLabel = t('conversation.delegation.write_non_git.primary')
       secondary = undefined
-      dismissLabel = 'Decline'
-      dismissTitle = 'Decline edit delegation'
+      dismissLabel = t('conversation.delegation.decline')
+      dismissTitle = t('conversation.delegation.decline_title')
       break
     case 'limit_write':
-      headline = `${DELEGATION_WRITE_MAX_LIMIT} edit delegations reached`
-      detail = ` — Lead wants ${slug} to ${delegation.goal}`
-      primaryLabel = 'Allow once'
-      secondary = { label: 'No limit in this session', decision: 'disable_limit_and_allow' }
-      dismissLabel = 'Skip'
-      dismissTitle = 'Skip and let Lead finish'
+      headline = t('conversation.delegation.limit_write.headline', {
+        limit: DELEGATION_WRITE_MAX_LIMIT,
+      })
+      detail = t('conversation.delegation.limit_write.detail', { slug, goal: delegation.goal })
+      primaryLabel = t('conversation.delegation.allow_once')
+      secondary = {
+        label: t('conversation.delegation.no_limit_session'),
+        decision: 'disable_limit_and_allow',
+      }
+      dismissLabel = t('conversation.delegation.skip')
+      dismissTitle = t('conversation.delegation.skip_finish_title')
       break
     case 'limit_read_only':
-      headline = `${DELEGATION_READ_ONLY_MAX_LIMIT} read-only consultations reached`
-      detail = ` — Lead wants to ask ${slug} about ${delegation.goal}`
-      primaryLabel = 'Ask once'
-      secondary = { label: 'No limit in this session', decision: 'disable_limit_and_allow' }
-      dismissLabel = 'Skip'
-      dismissTitle = 'Skip and let Lead finish'
+      headline = t('conversation.delegation.limit_read_only.headline', {
+        limit: DELEGATION_READ_ONLY_MAX_LIMIT,
+      })
+      detail = t('conversation.delegation.limit_read_only.detail', {
+        slug,
+        goal: delegation.goal,
+      })
+      primaryLabel = t('conversation.delegation.read_only_ask.primary')
+      secondary = {
+        label: t('conversation.delegation.no_limit_session'),
+        decision: 'disable_limit_and_allow',
+      }
+      dismissLabel = t('conversation.delegation.skip')
+      dismissTitle = t('conversation.delegation.skip_finish_title')
       break
   }
 
@@ -121,7 +143,7 @@ export function DelegationProposalBar({
 
   return (
     <section
-      aria-label="Role delegation approval"
+      aria-label={t('conversation.delegation.aria')}
       data-pact-delegation-bar={kind}
       data-pact-delegation-id={delegation.id}
       className={`flex flex-wrap items-center gap-x-2.5 gap-y-2 rounded-panel border px-3 py-2 text-caption ${
@@ -157,7 +179,7 @@ export function DelegationProposalBar({
           onClick={() => trigger('allow_once')}
           className="pact-pressable inline-flex h-7 cursor-pointer items-center whitespace-nowrap rounded-lg border border-transparent bg-surface-inverse px-2.5 text-caption font-medium text-inverse hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
         >
-          {pendingDecision === 'allow_once' ? 'Starting…' : primaryLabel}
+          {pendingDecision === 'allow_once' ? t('conversation.delegation.starting') : primaryLabel}
         </button>
         {secondary ? (
           <button
@@ -166,7 +188,7 @@ export function DelegationProposalBar({
             onClick={() => trigger(secondary.decision)}
             className="pact-pressable inline-flex h-7 cursor-pointer items-center whitespace-nowrap rounded-lg border border-border-strong bg-surface-raised px-2.5 text-caption font-medium text-primary hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
           >
-            {pendingDecision === secondary.decision ? 'Saving…' : secondary.label}
+            {pendingDecision === secondary.decision ? t('common.saving') : secondary.label}
           </button>
         ) : null}
         <button

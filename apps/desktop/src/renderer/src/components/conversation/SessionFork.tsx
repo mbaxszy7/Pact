@@ -1,5 +1,5 @@
 import { Check, LoaderCircle, Split, TriangleAlert } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import {
   defaultLeadPermissionMode,
@@ -16,6 +16,7 @@ import {
 
 import type { NativeInputDraft } from './useConversation'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import { NativeInputCard } from './NativeInputCard'
 import { NativePermissionCard } from './NativePermissionCard'
 
@@ -26,7 +27,6 @@ const names: Record<RuntimeAgentId, string> = {
   codex: 'Codex',
   agy: 'Antigravity',
 }
-const modeNames = { native: 'Native', ask: 'Ask', auto: 'Auto', full: 'Full access' }
 const working = (operation: SessionForkOperation | undefined): boolean =>
   !!operation &&
   operation.sides.some((side) => ['prepared', 'forking', 'initializing'].includes(side.state))
@@ -45,6 +45,7 @@ export function NativeForkStates({
   busy?: string | undefined
   onAction?: (agentId: RuntimeAgentId, action: 'check' | 'initialize' | 'continue') => void
 }): React.JSX.Element {
+  const { t } = useI18n()
   return (
     <div className="divide-y divide-border rounded-control border border-border">
       {operation.sides.map((side) => {
@@ -64,7 +65,11 @@ export function NativeForkStates({
               )}
               {names[side.agentId]}
               <span className="ml-auto font-normal text-secondary">
-                {side.state === 'ready' ? 'Ready' : active ? 'Initializing…' : 'Needs confirmation'}
+                {side.state === 'ready'
+                  ? t('conversation.fork.state.ready')
+                  : active
+                    ? t('conversation.fork.state.initializing')
+                    : t('conversation.fork.state.needs_confirmation')}
               </span>
             </div>
             {side.reason ? <p className="mt-2 break-words text-secondary">{side.reason}</p> : null}
@@ -76,7 +81,9 @@ export function NativeForkStates({
                   disabled={!!busy}
                   onClick={() => onAction(side.agentId, 'check')}
                 >
-                  {busy === `${side.agentId}:check` ? 'Checking…' : 'Check status'}
+                  {busy === `${side.agentId}:check`
+                    ? t('common.checking')
+                    : t('conversation.queue.check_status')}
                 </button>
                 {side.canInitialize ? (
                   <button
@@ -85,7 +92,7 @@ export function NativeForkStates({
                     disabled={!!busy}
                     onClick={() => onAction(side.agentId, 'initialize')}
                   >
-                    Complete setup
+                    {t('conversation.fork.complete_setup')}
                   </button>
                 ) : side.canContinue ? (
                   <button
@@ -94,7 +101,7 @@ export function NativeForkStates({
                     disabled={!!busy}
                     onClick={() => onAction(side.agentId, 'continue')}
                   >
-                    Finish fork setup
+                    {t('conversation.fork.finish_setup')}
                   </button>
                 ) : null}
               </div>
@@ -120,6 +127,17 @@ export function SessionForkDialog({
   onCreated: (change: SessionCatalogChange, enter: boolean) => void
   suspended?: boolean | undefined
 }): React.JSX.Element {
+  const { t } = useI18n()
+  const tRef = useRef(t)
+  useLayoutEffect(() => {
+    tRef.current = t
+  }, [t])
+  const modeNames = {
+    native: t('conversation.fork.mode.native'),
+    ask: t('conversation.fork.mode.ask'),
+    auto: t('conversation.fork.mode.auto'),
+    full: t('conversation.fork.mode.full'),
+  }
   const dialog = useRef<HTMLDialogElement>(null)
   const pausedFocus = useRef<HTMLElement | undefined>(undefined)
   const alive = useRef(true)
@@ -182,10 +200,7 @@ export function SessionForkDialog({
               result.value.operation.sourceMessageId !== messageId ||
               result.value.change.session.id !== next.sessionId
             ) {
-              if (alive.current)
-                setError(
-                  'The forked session was created, but the sidebar didn’t update. Try creating again to reload it.',
-                )
+              if (alive.current) setError(tRef.current('conversation.fork.sidebar_not_updated'))
               return undefined
             }
             onCreated(result.value.change, false)
@@ -204,10 +219,7 @@ export function SessionForkDialog({
             return undefined
           })
           .catch(() => {
-            if (alive.current)
-              setError(
-                'The forked session was created, but the sidebar didn’t update. Try creating again to reload it.',
-              )
+            if (alive.current) setError(tRef.current('conversation.fork.sidebar_not_updated'))
           })
           .finally(() => {
             receiptRecovering.current = false
@@ -269,14 +281,29 @@ export function SessionForkDialog({
                     : `${model.displayName} — ${selected}`
               setModelLabels(labels)
             }
-          } else setError(result.ok ? 'Unexpected fork preparation.' : result.error.message)
-        } else setError('Couldn’t check agent history. Close this dialog and try again.')
+          } else {
+            const noHistoryMatch = !result.ok
+              ? /^(Claude|Codex|Antigravity) has no confirmed native history at this message\. The Lead Agent needs native history before a fork can be created\.$/u.exec(
+                  result.error.message,
+                )
+              : null
+            setError(
+              result.ok
+                ? tRef.current('conversation.fork.unexpected_prepare')
+                : noHistoryMatch
+                  ? tRef.current('conversation.fork.no_native_history', {
+                      agent: noHistoryMatch[1]!,
+                    })
+                  : result.error.message,
+            )
+          }
+        } else setError(tRef.current('conversation.fork.check_history_failed'))
         setPreparing(false)
         return undefined
       })
       .catch(() => {
         if (alive.current && current) {
-          setError('Couldn’t check agent history. Close this dialog and try again.')
+          setError(tRef.current('conversation.fork.check_history_failed'))
           setPreparing(false)
         }
       })
@@ -322,7 +349,7 @@ export function SessionForkDialog({
       const result = await window.pact.forkSession(request)
       if (!alive.current) return
       if (!result.ok || result.value.kind !== 'created') {
-        setError(result.ok ? 'Unexpected fork creation result.' : result.error.message)
+        setError(result.ok ? t('conversation.fork.unexpected_create') : result.error.message)
         return
       }
       changeRef.current = result.value.change
@@ -337,10 +364,7 @@ export function SessionForkDialog({
       if (alive.current && latest.ok && latest.value.kind === 'state' && latest.value.operation)
         accept(latest.value.operation)
     } catch {
-      if (alive.current)
-        setError(
-          'Fork status wasn’t confirmed. Retrying uses the same fork and won’t create a duplicate.',
-        )
+      if (alive.current) setError(t('conversation.fork.status_unconfirmed'))
     } finally {
       creationPending.current = false
       if (alive.current) {
@@ -411,18 +435,17 @@ export function SessionForkDialog({
       <div className="flex items-center gap-2">
         <Split className="size-5 rotate-90" aria-hidden="true" />
         <h2 id="pact-fork-heading" className="text-body font-medium">
-          Fork conversation
+          {t('conversation.fork.heading')}
         </h2>
       </div>
       <p id="pact-fork-description" className="mt-3 text-body text-secondary">
-        Copies conversation history up to this reply and shares current project files. Your original
-        session stays unchanged.
+        {t('conversation.fork.description')}
       </p>
       <div className="mt-4 max-h-[60vh] space-y-4 overflow-y-auto">
         {preparing ? (
           <output className="flex items-center gap-2 text-caption text-secondary">
             <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
-            Checking agent history…
+            {t('conversation.fork.checking_history')}
           </output>
         ) : null}
         {prepared && !operation ? (
@@ -432,12 +455,14 @@ export function SessionForkDialog({
             </blockquote>
             <dl className="space-y-2 text-caption">
               <div className="flex flex-wrap justify-between gap-2">
-                <dt className="font-medium">{names[prepared.settings.lead.agentId]} · Lead</dt>
+                <dt className="font-medium">
+                  {names[prepared.settings.lead.agentId]} · {t('conversation.role.lead')}
+                </dt>
                 <dd className="min-w-0 max-w-full break-words text-right text-secondary">
                   {modelLabels[prepared.settings.lead.agentId] ??
                     prepared.settings.lead.model ??
-                    'Native model'}{' '}
-                  · {prepared.settings.lead.effort ?? 'Native effort'} ·{' '}
+                    t('conversation.fork.native_model')}{' '}
+                  · {prepared.settings.lead.effort ?? t('conversation.fork.native_effort')} ·{' '}
                   {
                     modeNames[
                       prepared.settings.lead.permissionMode ??
@@ -478,7 +503,7 @@ export function SessionForkDialog({
       </div>
       <div className="mt-5 flex justify-end gap-2 border-t border-border pt-4">
         <button type="button" className={secondary} disabled={blockedClose} onClick={onClose}>
-          {operation ? 'Close' : 'Cancel'}
+          {operation ? t('common.close') : t('common.cancel')}
         </button>
         {!operation || (!receiptKnown && !blockedClose) ? (
           <button
@@ -488,12 +513,16 @@ export function SessionForkDialog({
             onClick={() => void create()}
           >
             {creating ? <span className="primary-action-spinner" aria-hidden="true" /> : null}
-            {creating ? 'Creating…' : full?.length ? 'Create fork with Full access' : 'Create fork'}
+            {creating
+              ? t('conversation.fork.creating')
+              : full?.length
+                ? t('conversation.fork.create_full')
+                : t('conversation.fork.create')}
           </button>
         ) : blockedClose ? (
           <button type="button" className="primary-action-button" disabled>
             <span className="primary-action-spinner" aria-hidden="true" />
-            Creating…
+            {t('conversation.fork.creating')}
           </button>
         ) : null}
       </div>
@@ -506,6 +535,7 @@ export function NativeForkRecovery({
 }: {
   operation: SessionForkOperation
 }): React.JSX.Element | null {
+  const { t } = useI18n()
   const [busy, setBusy] = useState<string>()
   const [error, setError] = useState<string>()
   if (operation.ready) return null
@@ -525,16 +555,16 @@ export function NativeForkRecovery({
       })
       if (!result.ok) setError(result.error.message)
     } catch {
-      setError('Setup wasn’t confirmed. Click Check status to verify.')
+      setError(t('conversation.fork.setup_unconfirmed'))
     } finally {
       setBusy(undefined)
     }
   }
   return (
-    <section className="mt-group" aria-label="Native fork confirmation">
-      <h3 className="text-body font-medium">Finish fork setup</h3>
+    <section className="mt-group" aria-label={t('conversation.fork.recovery_aria')}>
+      <h3 className="text-body font-medium">{t('conversation.fork.finish_setup')}</h3>
       <p className="mb-3 mt-1 text-caption text-secondary">
-        Conversation history is ready. Sending unlocks once both agents finish setup.
+        {t('conversation.fork.recovery_desc')}
       </p>
       <NativeForkStates
         operation={operation}

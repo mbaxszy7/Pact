@@ -11,7 +11,14 @@ import {
   LoaderCircle,
   RefreshCw,
 } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from 'react'
 
 import type {
   ProjectContext,
@@ -21,6 +28,7 @@ import type {
   WorktreeDeliveryStatus,
 } from '@pact/contracts'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import {
   summarizeWorktreeDeliveryAction,
   type WorktreeDeliveryModalMode,
@@ -69,6 +77,11 @@ export function ProjectContextMenu({
   onNotice: (message: string) => void
   platform?: string | undefined
 }): React.JSX.Element {
+  const { t } = useI18n()
+  const tRef = useRef(t)
+  useLayoutEffect(() => {
+    tRef.current = t
+  }, [t])
   const [context, setContext] = useState<ProjectContext>()
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string>()
@@ -134,7 +147,7 @@ export function ProjectContextMenu({
           } else setError(result.error.message)
         } catch {
           if (mounted.current && isVisible.current && generation === readGeneration.current)
-            setError('Couldn’t read project details. Try again.')
+            setError(tRef.current('conversation.project_menu.read_failed'))
         }
       }
     } finally {
@@ -196,7 +209,7 @@ export function ProjectContextMenu({
       feedbackTimer.current = setTimeout(() => setCopied(undefined), 1_600)
       close(kind)
     } catch {
-      if (mounted.current) onNotice('Couldn’t copy to the clipboard. Try again.')
+      if (mounted.current) onNotice(t('conversation.project_menu.copy_failed'))
     } finally {
       actionPending.current = false
       if (mounted.current) setActing(false)
@@ -214,8 +227,7 @@ export function ProjectContextMenu({
       if (result.ok) close('folder')
       else onNotice(result.error.message)
     } catch {
-      if (mounted.current)
-        onNotice('Couldn’t open the project folder. Try copying its path instead.')
+      if (mounted.current) onNotice(t('conversation.project_menu.open_failed'))
     } finally {
       actionPending.current = false
       if (mounted.current) setActing(false)
@@ -267,8 +279,8 @@ export function ProjectContextMenu({
       : worktree?.branchName
         ? worktree.branchName
         : git?.state === 'detached'
-          ? `Detached · ${git.commit}`
-          : 'Branch unavailable'
+          ? t('conversation.project_menu.detached', { commit: git.commit })
+          : t('conversation.project_menu.branch_unavailable')
   const BranchIcon =
     copied === 'branch' ? Check : git?.state === 'detached' ? GitCommitHorizontal : GitBranch
   const FolderIcon = copied === 'folder' ? Check : Folder
@@ -309,7 +321,7 @@ export function ProjectContextMenu({
           aria-live="polite"
         >
           <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" strokeWidth={1.75} />
-          <span>Creating worktree…</span>
+          <span>{t('conversation.project_menu.creating_worktree')}</span>
         </span>
       </div>
     )
@@ -320,10 +332,10 @@ export function ProjectContextMenu({
       <output className="sr-only" aria-live="polite">
         {copied === 'folder'
           ? worktree
-            ? 'Worktree path copied'
-            : 'Project path copied'
+            ? t('conversation.project_menu.worktree_path_copied')
+            : t('conversation.project_menu.project_path_copied')
           : copied === 'branch'
-            ? 'Branch name copied'
+            ? t('conversation.project_menu.branch_copied')
             : ''}
       </output>
       {worktree ? (
@@ -333,8 +345,11 @@ export function ProjectContextMenu({
           popoverTarget={folderId}
           className="pact-project-trigger pact-project-branch"
           style={{ anchorName: `--${folderId}` }}
-          title={`Isolated worktree: ${branchLabel} · ${worktree.canonicalPath}`}
-          aria-label={`Isolated worktree: ${branchLabel}`}
+          title={t('conversation.project_menu.worktree_title', {
+            branch: branchLabel,
+            path: worktree.canonicalPath,
+          })}
+          aria-label={t('conversation.project_menu.worktree_aria', { branch: branchLabel })}
           aria-haspopup="menu"
           aria-expanded={open === 'folder'}
           aria-controls={folderId}
@@ -359,8 +374,10 @@ export function ProjectContextMenu({
             popoverTarget={folderId}
             className="pact-project-trigger pact-project-folder"
             style={{ anchorName: `--${folderId}` }}
-            title={context?.directoryPath ?? error ?? 'Project folder'}
-            aria-label={`Project folder: ${context?.folderName ?? 'Loading'}`}
+            title={context?.directoryPath ?? error ?? t('conversation.project_menu.folder_title')}
+            aria-label={t('conversation.project_menu.folder_aria', {
+              name: context?.folderName ?? t('conversation.project_menu.loading'),
+            })}
             aria-haspopup="menu"
             aria-expanded={open === 'folder'}
             aria-controls={folderId}
@@ -377,7 +394,10 @@ export function ProjectContextMenu({
               />
             )}
             <span className="truncate">
-              {context?.folderName ?? (error ? 'Project unavailable' : 'Project')}
+              {context?.folderName ??
+                (error
+                  ? t('conversation.project_menu.project_unavailable')
+                  : t('conversation.project_menu.project_fallback'))}
             </span>
             <ChevronDown aria-hidden="true" className="pact-project-chevron size-3 shrink-0" />
           </button>
@@ -391,7 +411,7 @@ export function ProjectContextMenu({
                 className="pact-project-trigger pact-project-branch"
                 style={{ anchorName: `--${branchId}` }}
                 title={branchLabel}
-                aria-label={`Git branch: ${branchLabel}`}
+                aria-label={t('conversation.project_menu.git_branch_aria', { branch: branchLabel })}
                 aria-haspopup="menu"
                 aria-expanded={open === 'branch'}
                 aria-controls={branchId}
@@ -416,7 +436,11 @@ export function ProjectContextMenu({
         popover="auto"
         role="menu"
         tabIndex={-1}
-        aria-label={worktree ? 'Worktree actions' : 'Project folder actions'}
+        aria-label={
+          worktree
+            ? t('conversation.project_menu.worktree_actions_aria')
+            : t('conversation.project_menu.folder_actions_aria')
+        }
         className={`pact-project-popover pact-composer-popover ${showWorktreeSwitcher ? '!w-[332px]' : ''}`}
         style={{ positionAnchor: `--${folderId}` }}
         onKeyDown={(event) => {
@@ -448,21 +472,23 @@ export function ProjectContextMenu({
           <>
             <div className="mx-1.5 mb-1.5 rounded-control bg-surface-muted px-2.5 py-2">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-caption font-medium text-primary">Isolated worktree</span>
+                <span className="text-caption font-medium text-primary">
+                  {t('worktree_section.isolated_title')}
+                </span>
                 <span className="rounded-pill border border-border px-1.5 py-0.5 text-[10px] text-secondary">
-                  Locked
+                  {t('conversation.project_menu.locked')}
                 </span>
               </div>
               <p className="mt-1 truncate font-mono text-[11px] text-secondary">
-                Branch: {branchLabel}
+                {t('conversation.project_menu.branch_prefix', { branch: branchLabel })}
               </p>
               <p className="truncate font-mono text-[11px] text-tertiary">
-                Base: {worktree.baseRef}
+                {t('conversation.project_menu.base_prefix', { base: worktree.baseRef })}
               </p>
             </div>
             {worktreeDelivery?.status && worktree.status === 'active'
               ? (() => {
-                  const summary = summarizeWorktreeDeliveryAction(worktreeDelivery.status)
+                  const summary = summarizeWorktreeDeliveryAction(worktreeDelivery.status, t)
                   const disabled = summary.popoverAction === null
                   return (
                     <>
@@ -497,8 +523,12 @@ export function ProjectContextMenu({
         ) : showWorktreeSwitcher ? (
           <div className="space-y-1.5 px-1.5 pb-1.5">
             <div className="flex items-center justify-between px-1.5 pt-1 text-[11px] text-tertiary">
-              <span className="font-medium">Session workspace</span>
-              <span className="font-mono text-[10px]">Editable until 1st message</span>
+              <span className="font-medium">
+                {t('conversation.project_menu.session_workspace')}
+              </span>
+              <span className="font-mono text-[10px]">
+                {t('conversation.project_menu.editable_until_first')}
+              </span>
             </div>
 
             <button
@@ -521,10 +551,14 @@ export function ProjectContextMenu({
                   strokeWidth={1.75}
                 />
                 <span className="min-w-0">
-                  <span className="block text-caption font-medium">Main directory</span>
+                  <span className="block text-caption font-medium">
+                    {t('worktree_section.main_title')}
+                  </span>
                   <span className="block truncate font-mono text-[11px] text-secondary">
                     {projectName ??
-                      (worktree ? 'Project root' : (context?.folderName ?? 'Project'))}
+                      (worktree
+                        ? t('terminal.dir_menu.project_root')
+                        : (context?.folderName ?? t('conversation.project_menu.project_fallback')))}
                     {worktreeOverview?.currentBranch ? ` · ${worktreeOverview.currentBranch}` : ''}
                   </span>
                 </span>
@@ -537,32 +571,32 @@ export function ProjectContextMenu({
             <div className="space-y-2 rounded-control border border-border bg-surface-muted p-2">
               <div className="flex items-center gap-1.5 text-caption font-medium text-primary">
                 <GitBranch aria-hidden="true" className="size-3.5 text-focus" strokeWidth={1.9} />
-                <span>New isolated worktree</span>
+                <span>{t('conversation.project_menu.new_worktree')}</span>
               </div>
               <div className="grid grid-cols-2 gap-1.5">
                 <select
-                  aria-label="Worktree base branch"
+                  aria-label={t('conversation.project_menu.base_branch_aria')}
                   value={newBaseRef}
                   disabled={loadingWorktrees || branchOptions.length === 0}
                   onChange={(event) => setNewBaseRef(event.target.value)}
                   className="h-7 rounded-[6px] border border-border bg-surface-raised px-2 text-[11px] text-primary focus-visible:outline-2 focus-visible:outline-focus"
                 >
                   {branchOptions.length === 0 ? (
-                    <option value="">Base: HEAD</option>
+                    <option value="">{t('conversation.project_menu.base_head')}</option>
                   ) : (
                     branchOptions.map((branch) => (
                       <option key={branch} value={branch}>
-                        Base: {branch}
+                        {t('conversation.project_menu.base_prefix', { base: branch })}
                       </option>
                     ))
                   )}
                 </select>
                 <input
                   type="text"
-                  aria-label="New worktree branch name"
+                  aria-label={t('conversation.project_menu.new_branch_aria')}
                   value={newBranchName}
                   onChange={(event) => setNewBranchName(event.target.value)}
-                  placeholder="Branch (auto)"
+                  placeholder={t('conversation.project_menu.branch_auto_placeholder')}
                   className="h-7 rounded-[6px] border border-border bg-surface-raised px-2 font-mono text-[11px] text-primary placeholder:text-tertiary focus-visible:outline-2 focus-visible:outline-focus"
                 />
               </div>
@@ -577,14 +611,14 @@ export function ProjectContextMenu({
                 }
                 className="h-7 w-full cursor-pointer rounded-[6px] bg-surface-inverse px-2.5 text-[11px] font-medium text-inverse transition-opacity hover:opacity-90"
               >
-                Create &amp; switch worktree
+                {t('conversation.project_menu.create_switch')}
               </button>
             </div>
 
             {preservedWorktrees.length > 0 || activeOtherWorktrees.length > 0 ? (
               <div className="space-y-1 border-t border-border pt-1.5">
                 <p className="px-1.5 text-[10px] font-medium uppercase tracking-wider text-tertiary">
-                  Existing worktrees
+                  {t('conversation.project_menu.existing_worktrees')}
                 </p>
                 {preservedWorktrees.slice(0, 4).map((item) => (
                   <button
@@ -599,9 +633,13 @@ export function ProjectContextMenu({
                       <span className="block truncate font-mono text-caption font-medium text-primary">
                         {item.branchName}
                       </span>
-                      <span className="block text-[11px] text-tertiary">Preserved · reuse</span>
+                      <span className="block text-[11px] text-tertiary">
+                        {t('conversation.project_menu.preserved_reuse')}
+                      </span>
                     </span>
-                    <span className="shrink-0 text-[11px] font-medium text-focus">Use</span>
+                    <span className="shrink-0 text-[11px] font-medium text-focus">
+                      {t('conversation.project_menu.use')}
+                    </span>
                   </button>
                 ))}
                 {activeOtherWorktrees.slice(0, 4).map((item) => (
@@ -614,7 +652,11 @@ export function ProjectContextMenu({
                         {item.branchName}
                       </p>
                       <p className="truncate text-[11px] text-tertiary">
-                        In use by “{item.activeSessionTitle ?? 'Active session'}”
+                        {t('worktree_section.in_use_by', {
+                          title:
+                            item.activeSessionTitle ??
+                            t('worktree_section.active_session_fallback'),
+                        })}
                       </p>
                     </div>
                     {item.activeSessionId && onJumpToSession ? (
@@ -626,7 +668,7 @@ export function ProjectContextMenu({
                         }}
                         className="inline-flex shrink-0 items-center gap-0.5 rounded-[6px] border border-border px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-surface-muted"
                       >
-                        <span>Jump</span>
+                        <span>{t('conversation.project_menu.jump')}</span>
                         <ArrowRight aria-hidden="true" className="size-3" />
                       </button>
                     ) : null}
@@ -637,7 +679,9 @@ export function ProjectContextMenu({
             <div className="border-t border-border" />
           </div>
         ) : (
-          <p className="pact-composer-menu-heading">{context?.folderName ?? 'Project folder'}</p>
+          <p className="pact-composer-menu-heading">
+            {context?.folderName ?? t('conversation.project_menu.folder_title')}
+          </p>
         )}
         <button
           type="button"
@@ -650,15 +694,15 @@ export function ProjectContextMenu({
           <span className="font-medium">
             {worktree
               ? platform === 'darwin'
-                ? 'Open worktree in Finder'
+                ? t('conversation.project_menu.open_worktree_finder')
                 : platform === 'win32'
-                  ? 'Show worktree in Explorer'
-                  : 'Open worktree folder'
+                  ? t('conversation.project_menu.open_worktree_explorer')
+                  : t('conversation.project_menu.open_worktree_folder')
               : platform === 'darwin'
-                ? 'Open in Finder'
+                ? t('conversation.project_menu.open_finder')
                 : platform === 'win32'
-                  ? 'Show in Explorer'
-                  : 'Open folder'}
+                  ? t('conversation.project_menu.open_explorer')
+                  : t('conversation.project_menu.open_folder')}
           </span>
           {acting ? (
             <LoaderCircle aria-hidden="true" className="ml-auto size-3.5 animate-spin" />
@@ -672,7 +716,11 @@ export function ProjectContextMenu({
           onClick={() => void copy('folder')}
         >
           <Copy aria-hidden="true" className="size-4" strokeWidth={1.75} />
-          <span className="font-medium">{worktree ? 'Copy worktree path' : 'Copy path'}</span>
+          <span className="font-medium">
+            {worktree
+              ? t('conversation.project_menu.copy_worktree_path')
+              : t('conversation.project_menu.copy_path')}
+          </span>
         </button>
         {worktree && !canSwitchWorkspace ? (
           <button
@@ -683,7 +731,7 @@ export function ProjectContextMenu({
             onClick={() => void copy('branch')}
           >
             <GitBranch aria-hidden="true" className="size-4" strokeWidth={1.75} />
-            <span className="font-medium">Copy branch name</span>
+            <span className="font-medium">{t('conversation.project_menu.copy_branch')}</span>
           </button>
         ) : null}
         {error ? (
@@ -695,7 +743,7 @@ export function ProjectContextMenu({
             onClick={() => void refresh()}
           >
             <RefreshCw aria-hidden="true" className="size-4" strokeWidth={1.75} />
-            <span className="font-medium">Retry</span>
+            <span className="font-medium">{t('side_chats.retry')}</span>
           </button>
         ) : null}
         {context || error ? (
@@ -715,7 +763,7 @@ export function ProjectContextMenu({
         popover="auto"
         role="menu"
         tabIndex={-1}
-        aria-label="Git branch actions"
+        aria-label={t('conversation.project_menu.branch_actions_aria')}
         className="pact-project-popover pact-composer-popover"
         style={{ positionAnchor: `--${branchId}` }}
         onKeyDown={(event) => menuKeyDown(event, 'branch')}
@@ -730,7 +778,9 @@ export function ProjectContextMenu({
         }}
       >
         <p className="pact-composer-menu-heading">
-          {git?.state === 'detached' ? 'Detached HEAD' : 'Current branch'}
+          {git?.state === 'detached'
+            ? t('conversation.project_menu.detached_head')
+            : t('conversation.project_menu.current_branch')}
         </p>
         {git?.state === 'branch' ? (
           <button
@@ -741,13 +791,15 @@ export function ProjectContextMenu({
             onClick={() => void copy('branch')}
           >
             <Copy aria-hidden="true" className="size-4" strokeWidth={1.75} />
-            <span className="font-medium">Copy branch name</span>
+            <span className="font-medium">{t('conversation.project_menu.copy_branch')}</span>
             {loading ? (
               <LoaderCircle aria-hidden="true" className="ml-auto size-3.5 animate-spin" />
             ) : null}
           </button>
         ) : git?.state === 'detached' ? (
-          <p className="px-3 py-2 leading-relaxed text-secondary">No branch is checked out.</p>
+          <p className="px-3 py-2 leading-relaxed text-secondary">
+            {t('conversation.project_menu.no_branch')}
+          </p>
         ) : (
           <button
             type="button"
@@ -757,7 +809,9 @@ export function ProjectContextMenu({
             onClick={() => void refresh()}
           >
             <RefreshCw aria-hidden="true" className="size-4" strokeWidth={1.75} />
-            <span className="font-medium">{loading ? 'Refreshing…' : 'Retry'}</span>
+            <span className="font-medium">
+              {loading ? t('conversation.project_menu.refreshing') : t('side_chats.retry')}
+            </span>
           </button>
         )}
         <p className="pact-composer-menu-detail font-mono">
@@ -765,7 +819,7 @@ export function ProjectContextMenu({
             ? git.name
             : git?.state === 'detached'
               ? git.commit
-              : 'Branch unavailable'}
+              : t('conversation.project_menu.branch_unavailable')}
         </p>
       </div>
     </div>

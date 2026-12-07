@@ -5,6 +5,7 @@ import type { AgentActivity, ConversationPageActivity, RuntimeAgentId } from '@p
 
 import type { ExpandedActivityBody, LoadMoreActivityBody } from './conversation-window'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import { speakerForegroundClass, speakerLineClass } from './conversation-view-helpers'
 import { LargeActivityPreview } from './LargeBodyPreview'
 
@@ -37,6 +38,7 @@ export function AgentActivityList({
   expandedBody,
   onLoadMoreBody,
 }: AgentActivityListProps): React.JSX.Element | null {
+  const { t } = useI18n()
   const [expanded, setExpanded] = useState(active || defaultExpanded)
   // Exit-retained mount state keeps the timeline DOM present during the 0fr collapse transition
   // so CSS grid-template-rows animates smoothly without snapping closed on unmount.
@@ -75,8 +77,12 @@ export function AgentActivityList({
   if (activities.length === 0) return null
 
   const label = active
-    ? `Working · ${activities.length} ${partial ? 'steps shown' : activities.length === 1 ? 'step' : 'steps'}`
-    : `Work log · ${activities.length} ${partial ? 'steps shown' : activities.length === 1 ? 'step' : 'steps'}`
+    ? partial
+      ? t('conversation.activity.working_steps_shown', { count: activities.length })
+      : t('conversation.activity.working_steps', { count: activities.length })
+    : partial
+      ? t('conversation.activity.log_steps_shown', { count: activities.length })
+      : t('conversation.activity.log_steps', { count: activities.length })
   const guideBorderClass = agentId ? speakerLineClass(agentId) : 'border-border-strong'
   const statusAccentClass =
     failedCount > 0
@@ -89,7 +95,7 @@ export function AgentActivityList({
   return (
     <section
       className={`agent-activity border-l-2 pl-3 ${guideBorderClass}`}
-      aria-label="Agent activity"
+      aria-label={t('conversation.activity.aria')}
     >
       <button
         ref={headerRef}
@@ -188,7 +194,9 @@ export function AgentActivityList({
                         {activity.detail}
                       </p>
                     ) : activity.kind === 'reasoning' && activity.status === 'running' ? (
-                      <p className="mt-0.5 text-caption text-tertiary">Preparing a summary…</p>
+                      <p className="mt-0.5 text-caption text-tertiary">
+                        {t('conversation.activity.preparing_summary')}
+                      </p>
                     ) : null}
                   </div>
                   <ActivityStatus activity={activity} />
@@ -198,7 +206,7 @@ export function AgentActivityList({
             <button
               className="mt-1 flex min-h-7 w-full cursor-pointer items-center justify-between rounded-control px-1 text-caption text-tertiary transition-colors duration-150 hover:text-secondary focus-visible:outline-2 focus-visible:outline-focus"
               type="button"
-              aria-label="Collapse work log"
+              aria-label={t('conversation.activity.collapse_aria')}
               aria-controls={detailsId}
               aria-expanded
               onClick={() => {
@@ -207,7 +215,7 @@ export function AgentActivityList({
                 setExpanded(false)
               }}
             >
-              <span>Collapse</span>
+              <span>{t('conversation.activity.collapse')}</span>
               <ChevronUp aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.8} />
             </button>
           </div>
@@ -218,10 +226,11 @@ export function AgentActivityList({
 }
 
 function ActivityStatus({ activity }: { activity: AgentActivity }): React.JSX.Element {
+  const { t } = useI18n()
   if (activity.status === 'running') {
     return (
       <LoaderCircle
-        aria-label="Running"
+        aria-label={t('conversation.activity.status.running')}
         className="session-activity-spin mt-0.5 size-3 shrink-0 text-tertiary"
         strokeWidth={1.8}
       />
@@ -230,7 +239,7 @@ function ActivityStatus({ activity }: { activity: AgentActivity }): React.JSX.El
   if (activity.status === 'failed') {
     return (
       <X
-        aria-label="Failed"
+        aria-label={t('conversation.activity.status.failed')}
         className="mt-0.5 size-3 shrink-0 text-status-danger-foreground"
         strokeWidth={1.9}
       />
@@ -239,7 +248,7 @@ function ActivityStatus({ activity }: { activity: AgentActivity }): React.JSX.El
   if (activity.status === 'interrupted') {
     return (
       <Square
-        aria-label="Stopped"
+        aria-label={t('conversation.activity.status.stopped')}
         className="mt-0.5 size-2.5 shrink-0 text-tertiary"
         strokeWidth={2}
       />
@@ -247,7 +256,7 @@ function ActivityStatus({ activity }: { activity: AgentActivity }): React.JSX.El
   }
   return (
     <Check
-      aria-label="Completed"
+      aria-label={t('conversation.activity.status.completed')}
       className="mt-0.5 size-3 shrink-0 text-tertiary"
       strokeWidth={1.9}
     />

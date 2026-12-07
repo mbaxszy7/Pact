@@ -86,6 +86,8 @@ export function LocaleProvider({ children }: { children: ReactNode }): React.JSX
     document.documentElement.dir = snapshot.effective.direction
   }, [snapshot.effective.locale, snapshot.effective.direction])
 
+  const runtime = useMemo(() => createI18n(snapshot.effective.locale), [snapshot.effective.locale])
+
   const setPreference = useCallback(
     async (preference: SupportedLocalePreference): Promise<void> => {
       if (!hasLocaleBridge()) {
@@ -109,15 +111,13 @@ export function LocaleProvider({ children }: { children: ReactNode }): React.JSX
           setSaveError(result.error.message)
         }
       } catch {
-        setSaveError('Couldn’t save language setting. Try again.')
+        setSaveError(runtime.t('appearance.language.save_failed'))
       } finally {
         setSaving(false)
       }
     },
-    [],
+    [runtime],
   )
-
-  const runtime = useMemo(() => createI18n(snapshot.effective.locale), [snapshot.effective.locale])
 
   const value = useMemo<LocaleContextValue>(
     () => ({

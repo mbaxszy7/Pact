@@ -17,6 +17,7 @@ import type { ConversationViewProjection } from './conversation-window'
 import type { ReviewRepairSelection } from './ReviewFindingsCard'
 import type { ConversationHistoryControls } from './useConversation'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import {
   buildFindingsRefreshKey,
   resolveSessionRoleLabel,
@@ -88,6 +89,7 @@ export function useConversationReviewRepair({
   onNotice,
   refreshTaskPlan,
 }: UseConversationReviewRepairOptions) {
+  const { t } = useI18n()
   const [selectionState, setSelectionState] = useState<ReviewRepairSelection | undefined>(undefined)
   const [fixSubmitting, setFixSubmitting] = useState(false)
 
@@ -169,7 +171,7 @@ export function useConversationReviewRepair({
     const trimmedNote = options.note?.trim() ?? ''
     const includeComments = Boolean(options.attachDraftComments)
     if (includeComments && history.draftsLoading) {
-      onNotice('Comment drafts are still loading. Try again in a moment.')
+      onNotice(t('conversation.review_fix.drafts_loading'))
       return false
     }
     const isSubset = Boolean(
@@ -207,7 +209,7 @@ export function useConversationReviewRepair({
       if (!response.ok) {
         onNotice(
           response.error.code === 'INTERNAL'
-            ? 'This fix action could not start. Refresh and try again.'
+            ? t('conversation.review_fix.start_failed_internal')
             : response.error.message,
         )
         if (response.error.code === 'CONFLICT' && includeComments) {
@@ -225,7 +227,7 @@ export function useConversationReviewRepair({
       refreshTaskPlan()
       return true
     } catch {
-      onNotice('Couldn’t start that fix action. Refresh and try again.')
+      onNotice(t('conversation.review_fix.start_failed'))
       refreshTaskPlan()
       return false
     } finally {
@@ -241,7 +243,7 @@ export function useConversationReviewRepair({
     const result = validateReviewFixComposerDraft({
       document,
       targetActor,
-      targetActorLabel: resolveSessionRoleLabel(session.settings, { agentId: targetActor }),
+      targetActorLabel: resolveSessionRoleLabel(session.settings, { agentId: targetActor }, { t }),
       defaultRecipient,
       secondaryAgentId,
       staged,
@@ -251,6 +253,7 @@ export function useConversationReviewRepair({
       hasDraftComments:
         draftComments.length > 0 ||
         Boolean(history.draftPage?.hasMore || history.draftPage?.hasEarlier),
+      t,
     })
     if (!result.ok) {
       onNotice(result.notice)

@@ -18,6 +18,7 @@ import {
   type SessionSettings,
 } from '@pact/contracts'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import { resolveSessionRoleLabel } from './conversation-view-helpers'
 
 interface QueueMessageBarProps {
@@ -60,6 +61,7 @@ export function QueueMessageBar({
   onSetEnabled,
   onCheckStatus,
 }: QueueMessageBarProps): React.JSX.Element | null {
+  const { t } = useI18n()
   const id = useId().replaceAll(':', '')
   const menuId = `queue-actions-${id}`
   const trigger = useRef<HTMLButtonElement>(null)
@@ -123,23 +125,26 @@ export function QueueMessageBar({
     return !queue.enabled ? (
       <div className="flex min-h-8 items-center gap-2 px-2 text-caption text-secondary">
         <ListEnd aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.75} />
-        <span>Queue disabled</span>
+        <span>{t('conversation.queue.disabled')}</span>
         <button
           type="button"
           disabled={busy}
           className="ml-auto min-h-7 rounded-control px-2 font-medium text-primary hover:bg-surface-muted disabled:opacity-40"
           onClick={() => void onSetEnabled(true)}
         >
-          Enable queue
+          {t('conversation.queue.enable')}
         </button>
       </div>
     ) : null
   }
   const formatAgentOrRole = (agentId: RuntimeAgentId): string =>
     sessionSettings
-      ? resolveSessionRoleLabel(sessionSettings, { agentId })
+      ? resolveSessionRoleLabel(sessionSettings, { agentId }, { t })
       : agentDisplayName(agentId)
-  const name = entry.recipient === 'all' ? 'All Agents' : formatAgentOrRole(entry.recipient)
+  const name =
+    entry.recipient === 'all'
+      ? t('conversation.role.all_agents')
+      : formatAgentOrRole(entry.recipient)
   const respondingLabel =
     respondingRoleLabel ?? (respondingAgentId ? formatAgentOrRole(respondingAgentId) : undefined)
   const agentMismatchReason =
@@ -147,31 +152,34 @@ export function QueueMessageBar({
     entry.recipient !== 'all' &&
     entry.recipient !== respondingAgentId &&
     !entry.workflowCommand
-      ? `${respondingLabel ?? agentDisplayName(respondingAgentId)} is replying right now, so this message for ${name} can’t be steered.`
+      ? t('conversation.queue.agent_mismatch', {
+          responding: respondingLabel ?? agentDisplayName(respondingAgentId),
+          target: name,
+        })
       : undefined
   const steerInfoId = `queue-steer-info-${id}`
   const stoppingBackground = backgroundStatus === 'stopping'
   const stateLabel = stoppingBackground
-    ? 'Stopping…'
+    ? t('conversation.stop.stopping')
     : entry.state === 'dispatching'
-      ? 'Sending message…'
+      ? t('conversation.queue.state.sending')
       : entry.state === 'unknown'
-        ? 'Delivery unconfirmed'
+        ? t('conversation.queue.state.unconfirmed')
         : entry.state === 'paused'
-          ? 'Queue paused'
+          ? t('conversation.queue.state.paused')
           : !queue.enabled
-            ? 'Queue disabled'
+            ? t('conversation.queue.disabled')
             : backgroundStatus === 'waiting_incomplete'
-              ? 'Waiting for background work · Response incomplete'
+              ? t('conversation.queue.state.waiting_incomplete')
               : backgroundStatus === 'waiting'
-                ? 'Waiting for background work'
-                : 'Queued'
+                ? t('conversation.queue.state.waiting')
+                : t('conversation.queue.state.queued')
   const attachments = [
-    entry.imageCount ? `${entry.imageCount} ${entry.imageCount === 1 ? 'image' : 'images'}` : '',
+    entry.imageCount ? t('conversation.queue.attachments.images', { count: entry.imageCount }) : '',
     entry.commentCount
-      ? `${entry.commentCount} ${entry.commentCount === 1 ? 'Comment' : 'Comments'}`
+      ? t('conversation.queue.attachments.comments', { count: entry.commentCount })
       : '',
-    entry.skillCount ? `${entry.skillCount} ${entry.skillCount === 1 ? 'Skill' : 'Skills'}` : '',
+    entry.skillCount ? t('conversation.queue.attachments.skills', { count: entry.skillCount }) : '',
   ]
     .filter(Boolean)
     .join(' · ')
@@ -207,7 +215,7 @@ export function QueueMessageBar({
         )}
         <span className="shrink-0 font-medium text-secondary">{name}</span>
         <span className="min-w-0 flex-1 truncate text-primary" title={entry.preview || attachments}>
-          {entry.preview || attachments || 'Message'}
+          {entry.preview || attachments || t('conversation.comment_source.message')}
         </span>
         <div className="flex shrink-0 items-center gap-0.5">
           {showSteer ? (
@@ -216,21 +224,21 @@ export function QueueMessageBar({
               disabled={busy || locked || !canSteer}
               title={
                 canSteer
-                  ? 'Send to the current response'
+                  ? t('conversation.queue.steer_title')
                   : (agentMismatchReason ?? steerUnavailableReason)
               }
               className="inline-flex min-h-8 items-center gap-1.5 rounded-control px-2 font-medium text-secondary hover:bg-surface-raised hover:text-primary disabled:cursor-default disabled:opacity-40"
               onClick={() => void onSteer()}
             >
               <CornerDownRight aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-              Steer
+              {t('conversation.queue.steer')}
             </button>
           ) : null}
           {showSteer && !canSteer && agentMismatchReason ? (
             <span className="group relative inline-flex shrink-0">
               <button
                 type="button"
-                aria-label="Why Steer is unavailable"
+                aria-label={t('conversation.queue.steer_info_aria')}
                 aria-describedby={steerInfoId}
                 className="grid size-7 place-items-center rounded-control text-secondary hover:bg-surface-raised hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
               >
@@ -248,8 +256,12 @@ export function QueueMessageBar({
           <button
             type="button"
             className={iconButton}
-            aria-label="Remove queued message"
-            title={removableDelivery ? 'Cancel and remove message' : 'Remove queued message'}
+            aria-label={t('conversation.queue.remove_aria')}
+            title={
+              removableDelivery
+                ? t('conversation.queue.cancel_remove_title')
+                : t('conversation.queue.remove_aria')
+            }
             disabled={busy || (locked && !removableDelivery)}
             onClick={() => void onRemove()}
           >
@@ -259,8 +271,8 @@ export function QueueMessageBar({
             ref={trigger}
             type="button"
             className={iconButton}
-            aria-label="Queued message actions"
-            title="More actions"
+            aria-label={t('conversation.queue.actions_aria')}
+            title={t('conversation.queue.more_actions')}
             popoverTarget={menuId}
             aria-haspopup="menu"
             aria-expanded={open}
@@ -297,9 +309,11 @@ export function QueueMessageBar({
           <span>
             {replacementWait ? (
               <>
-                {`Waiting for ${formatAgentOrRole(replacementWait.actor)}'s current response.`}
+                {t('conversation.queue.waiting_actor', {
+                  actor: formatAgentOrRole(replacementWait.actor),
+                })}
                 <br />
-                {`Then start this task instead of continuing /${replacementWait.kind}.`}
+                {t('conversation.queue.then_replace', { kind: replacementWait.kind })}
               </>
             ) : (
               <>
@@ -307,7 +321,7 @@ export function QueueMessageBar({
                 {stoppingBackground
                   ? ''
                   : removableDelivery
-                    ? ' · The original execution was rebuilt. You can remove this item from the Pact queue; its delivery remains unconfirmed.'
+                    ? t('conversation.queue.rebuilt_unconfirmed')
                     : entry.reason
                       ? ` · ${entry.reason}`
                       : ''}
@@ -322,7 +336,7 @@ export function QueueMessageBar({
               onClick={() => void onResume()}
             >
               <Play aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-              Resume queue
+              {t('conversation.queue.resume')}
             </button>
           ) : null}
           {attachments && entry.preview ? <span>{attachments}</span> : null}
@@ -333,7 +347,7 @@ export function QueueMessageBar({
               className="min-h-6 rounded-control px-1.5 font-medium text-primary hover:bg-surface-raised disabled:opacity-40"
               onClick={() => void checkStatus()}
             >
-              {checking ? 'Checking…' : 'Check status'}
+              {checking ? t('common.checking') : t('conversation.queue.check_status')}
             </button>
           ) : null}
         </div>
@@ -344,7 +358,7 @@ export function QueueMessageBar({
         popover="auto"
         role="menu"
         tabIndex={-1}
-        aria-label="Queued message actions"
+        aria-label={t('conversation.queue.actions_aria')}
         className="pact-composer-popover w-56 max-w-[calc(100vw-2rem)]"
         style={{
           positionAnchor: `--${menuId}`,
@@ -371,7 +385,7 @@ export function QueueMessageBar({
           }}
         >
           <Pencil aria-hidden="true" className="size-4" strokeWidth={1.75} />
-          <span>Edit message</span>
+          <span>{t('conversation.queue.edit_message')}</span>
         </button>
         <button
           type="button"
@@ -384,7 +398,9 @@ export function QueueMessageBar({
           }}
         >
           <ListEnd aria-hidden="true" className="size-4" strokeWidth={1.75} />
-          <span>{queue.enabled ? 'Disable queue' : 'Enable queue'}</span>
+          <span>
+            {queue.enabled ? t('conversation.queue.disable') : t('conversation.queue.enable')}
+          </span>
         </button>
       </div>
     </div>

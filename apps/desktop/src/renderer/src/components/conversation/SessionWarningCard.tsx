@@ -8,6 +8,8 @@ import {
   type SessionIssues,
 } from '@pact/contracts'
 
+import { useI18n } from '../../i18n/LocaleProvider'
+
 function focusCancel(button: HTMLButtonElement | null): void {
   button?.focus()
 }
@@ -37,6 +39,7 @@ export function SessionWarningCard({
   onRetry: (issue: SessionIssue) => Promise<boolean>
   onRebuild: (issue: SessionIssue, operationId: string) => Promise<boolean>
 }): React.JSX.Element | null {
+  const { t } = useI18n()
   const [confirmation, setConfirmation] = useState<{ scope: string; operationId: string }>()
   const [working, setWorking] = useState<string>()
   const [error, setError] = useState<string>()
@@ -61,7 +64,7 @@ export function SessionWarningCard({
       await action()
     } catch (failure) {
       setError(
-        failure instanceof Error ? failure.message : 'Couldn’t send that request. Try again.',
+        failure instanceof Error ? failure.message : t('conversation.warning.request_failed'),
       )
     } finally {
       inFlight.current = false
@@ -89,7 +92,11 @@ export function SessionWarningCard({
   return (
     <section
       className={`text-caption ${tone}`}
-      aria-label={compact ? 'Background work' : 'Session recovery'}
+      aria-label={
+        compact
+          ? t('conversation.warning.background_aria')
+          : t('conversation.warning.recovery_aria')
+      }
       data-pact-session-warning
       aria-busy={busy}
     >
@@ -97,14 +104,15 @@ export function SessionWarningCard({
         <>
           <h3 className="flex items-center gap-2 font-medium">
             <TriangleAlert className="size-4 shrink-0" aria-hidden="true" />
-            Rebuild {agentDisplayName(confirming.agentId)} session?
+            {t('conversation.warning.rebuild_title', {
+              agent: agentDisplayName(confirming.agentId),
+            })}
           </h3>
           <p className="mt-2 leading-relaxed">
-            Starts a new agent session. Chat history and drafts stay saved; the earlier task won’t
-            run again.
-            {confirming.abandon ? ' Earlier work may still modify files.' : null}
+            {t('conversation.warning.rebuild_desc')}
+            {confirming.abandon ? t('conversation.warning.rebuild_abandon') : null}
             {confirming.previousCreationUnconfirmed
-              ? ' A previous attempt may have created a session.'
+              ? t('conversation.warning.rebuild_prev_unconfirmed')
               : null}
           </p>
           <div className="mt-3 flex justify-end gap-1.5">
@@ -118,7 +126,7 @@ export function SessionWarningCard({
               }}
               className="h-8 cursor-pointer rounded-control px-3 hover:bg-surface-raised/40 focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50"
             >
-              Cancel
+              {t('common.cancel')}
             </button>
             <button
               type="button"
@@ -128,7 +136,9 @@ export function SessionWarningCard({
               }
               className="h-8 cursor-pointer rounded-control bg-surface-inverse px-3 font-medium text-inverse hover:opacity-90 focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50"
             >
-              {working ? 'Rebuilding…' : 'Confirm rebuild'}
+              {working
+                ? t('conversation.warning.rebuilding')
+                : t('conversation.warning.confirm_rebuild')}
             </button>
           </div>
         </>
@@ -165,7 +175,11 @@ export function SessionWarningCard({
                       }
                     >
                       {value.agents.length > 1 ? `${agentDisplayName(issue.agentId)} · ` : null}
-                      {stopping ? 'Stopping…' : checking ? 'Checking…' : issue.title}
+                      {stopping
+                        ? t('conversation.stop.stopping')
+                        : checking
+                          ? t('common.checking')
+                          : issue.title}
                       {!inProgress && issue.phase === 'background_check' && issue.reason ? (
                         <span className="font-normal text-tertiary"> — {issue.reason}</span>
                       ) : null}
@@ -185,7 +199,9 @@ export function SessionWarningCard({
                       }
                       className="min-h-7 shrink-0 rounded-control px-2 font-medium text-primary hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50"
                     >
-                      {issue.action === 'rebuild' ? 'Rebuild…' : 'Check session'}
+                      {issue.action === 'rebuild'
+                        ? t('conversation.warning.rebuild_ellipsis')
+                        : t('conversation.warning.check_session')}
                     </button>
                   ) : null}
                 </div>
@@ -230,7 +246,9 @@ export function SessionWarningCard({
                         ) : (
                           <RotateCcw className="size-3.5" aria-hidden="true" />
                         )}
-                        {working === `check:${scopeOf(issue)}` ? 'Checking…' : 'Check session'}
+                        {working === `check:${scopeOf(issue)}`
+                          ? t('common.checking')
+                          : t('conversation.warning.check_session')}
                       </button>
                     ) : null}
                     <button
@@ -252,12 +270,12 @@ export function SessionWarningCard({
                         <RotateCcw className="size-3.5" aria-hidden="true" />
                       ) : null}
                       {issue.action === 'rebuild'
-                        ? 'Rebuild…'
+                        ? t('conversation.warning.rebuild_ellipsis')
                         : working === scopeOf(issue)
-                          ? 'Checking…'
+                          ? t('common.checking')
                           : issue.action === 'retry_check'
-                            ? 'Check session'
-                            : 'Retry'}
+                            ? t('conversation.warning.check_session')
+                            : t('side_chats.retry')}
                     </button>
                   </div>
                 ) : null}

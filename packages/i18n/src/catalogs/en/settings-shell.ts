@@ -19,6 +19,7 @@ export const enSettingsShellCatalog = {
   'appearance.language.follow_system': 'Follow system',
   'appearance.language.follow_system_resolved': 'Following system: {language}',
   'appearance.language.description': 'Interface display language',
+  'appearance.language.save_failed': 'Couldn’t save language setting. Try again.',
   'appearance.theme.heading': 'Theme',
   'appearance.theme.system': 'Follow system',
   'appearance.theme.light': 'Light',

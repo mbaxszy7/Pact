@@ -1,9 +1,12 @@
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
 
+import type { I18nRuntime } from '@pact/i18n'
+
 import {
   agentDisplayName,
   PACT_COMPOSER_SKILLS,
   parseComposerCommandPrefix,
+  RETIRED_AGENT_MENTION_ERROR,
   RETIRED_ALL_MENTION_ERROR,
   resolveAdvisorRole,
   resolveConfiguredAgents,
@@ -15,6 +18,7 @@ import {
   type CollaborationSession,
 } from '@pact/contracts'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import {
   extractBtwSideChatDraft,
   resolveComposerRoute,
@@ -41,6 +45,34 @@ export interface ComposerEdit {
   text: string
 }
 type Page = SkillCatalogPage & { startOffset: number }
+const SKILL_STATIC_ERROR_KEYS: Record<
+  string,
+  | 'conversation.skill.discovery_unavailable'
+  | 'conversation.skill.retired_all'
+  | 'conversation.skill.retired_agent'
+  | 'conversation.skill.retired_build'
+  | 'conversation.skill.too_many'
+  | 'conversation.skill.changed_select_again'
+  | 'conversation.skill.choose_one_role'
+  | 'conversation.skill.choose_one_pact'
+> = {
+  'Native Skill discovery is unavailable. Open / again to refresh its catalog.':
+    'conversation.skill.discovery_unavailable',
+  [RETIRED_ALL_MENTION_ERROR]: 'conversation.skill.retired_all',
+  [RETIRED_AGENT_MENTION_ERROR]: 'conversation.skill.retired_agent',
+  '/build has been retired. Send your request directly to the Lead Agent, or use /plan or /review.':
+    'conversation.skill.retired_build',
+  'Too many skills selected at once (over capacity).': 'conversation.skill.too_many',
+  'The selected skill command changed. Select it again.': 'conversation.skill.changed_select_again',
+  'Choose one target role for this message.': 'conversation.skill.choose_one_role',
+  'Choose one Pact Skill for this task.': 'conversation.skill.choose_one_pact',
+}
+
+function localizeSkillMessage(message: string, t: I18nRuntime['t']): string {
+  const key = SKILL_STATIC_ERROR_KEYS[message]
+  return key ? t(key) : message
+}
+
 const encoder = new TextEncoder()
 const agentName = (id: RuntimeAgentId): string => agentDisplayName(id)
 const queryAt = (
@@ -89,6 +121,7 @@ export function useSkillComposer(input: {
   mainTargetAgentId?: RuntimeAgentId | undefined
   disabled: boolean
 }) {
+  const { t } = useI18n()
   const isSideChat = Boolean(input.session.parentSessionId)
   const [queryState, setQuery] = useState<Query>()
   const dismissedQuery = useRef<Query | undefined>(undefined)
@@ -185,7 +218,7 @@ export function useSkillComposer(input: {
   const settled = menuReady === menuKey
   // Retain one bounded window while its replacement arrives; never blank it per keystroke.
   const currentPages = menuOwner === menuIdentity ? pages : {}
-  const search = (query?.text ?? '').toLocaleLowerCase()
+  const search = (query?.text ?? '').toLowerCase()
   const visiblePages: Partial<Record<Agent, Page>> = {}
   for (const agent of agents) {
     const page = currentPages[agent]
@@ -193,7 +226,7 @@ export function useSkillComposer(input: {
       visiblePages[agent] = {
         ...page,
         skills: page.skills.filter((entry) =>
-          `${entry.name} ${entry.description}`.toLocaleLowerCase().includes(search),
+          `${entry.name} ${entry.description}`.toLowerCase().includes(search),
         ),
       }
     }
@@ -214,10 +247,10 @@ export function useSkillComposer(input: {
         name,
         description:
           name === 'plan'
-            ? 'Clarify, plan and collaborate'
+            ? t('conversation.skill.pact_plan_desc')
             : name === 'review'
-              ? 'Review code and handle feedback'
-              : 'Ask a side question in a new side chat',
+              ? t('conversation.skill.pact_review_desc')
+              : t('conversation.skill.pact_btw_desc'),
       }))
   const VISIBLE_SKILLS_PER_AGENT = pactOptions.length ? 18 : 20
   const options: ComposerSkillOption[] = [
@@ -272,30 +305,43 @@ export function useSkillComposer(input: {
     const page = currentPages[agent]
     if (!page) return ''
     const start = optionStarts[agent] ?? 0
-    return `${page.startOffset + start + 1}–${page.startOffset + Math.min(start + VISIBLE_SKILLS_PER_AGENT, page.skills.length)} of ${page.total}`
+    return t('conversation.skill.range_of', {
+      start: page.startOffset + start + 1,
+      end: page.startOffset + Math.min(start + VISIBLE_SKILLS_PER_AGENT, page.skills.length),
+      total: page.total,
+    })
   }
   const targetLabel = (target: Agent): string =>
     route.type === 'main'
-      ? `the main chat target (${agentName(target)})`
+      ? t('conversation.skill.target_main', { agent: agentName(target) })
       : route.type === 'primary'
-        ? `your Lead Agent (${agentName(target)})`
+        ? t('conversation.skill.target_lead', { agent: agentName(target) })
         : route.type === 'role'
           ? `@${route.roleSlug} (${agentName(target)})`
           : route.type === 'agent'
-            ? `your selected Agent @${target} (${agentName(target)})`
+            ? t('conversation.skill.target_selected', { target, agent: agentName(target) })
             : agentName(target)
   const inactiveTarget =
     !input.returnedInputOperationId && route.type !== 'main'
       ? effectiveTargets.find((target) => !configuredAgents.includes(target))
       : undefined
   const inactiveTargetWarning = inactiveTarget
-    ? `${agentName(inactiveTarget)} is not configured in this ${isSideChat ? 'side chat' : 'session'}.`
+    ? t(
+        isSideChat
+          ? 'conversation.skill.not_configured_side_chat'
+          : 'conversation.skill.not_configured_session',
+        { agent: agentName(inactiveTarget) },
+      )
     : undefined
   const wrong = btwHandoffActive
     ? undefined
     : input.selections.find((entry) => !effectiveTargets.includes(entry.agentId))
   const sourceWarning = wrong
-    ? `/${wrong.name} belongs to ${agentName(wrong.agentId)}. It does not match ${targetLabel(effectiveTargets[0]!)}.`
+    ? t('conversation.skill.wrong_agent', {
+        name: wrong.name,
+        owner: agentName(wrong.agentId),
+        target: targetLabel(effectiveTargets[0]!),
+      })
     : undefined
   const retiredAllWarning =
     route.type === 'all' ||
@@ -303,11 +349,11 @@ export function useSkillComposer(input: {
     input.mention?.route.type === 'all' ||
     btwDraft?.route?.type === 'all' ||
     btwDraft?.mention?.route.type === 'all'
-      ? RETIRED_ALL_MENTION_ERROR
+      ? t('conversation.skill.retired_all')
       : undefined
   const sideChatCommandError =
     isSideChat && (prefix.pact || prefix.btw)
-      ? 'Pact commands (/plan, /review, /btw) can only be used in the main chat.'
+      ? t('conversation.composer.commands_main_only')
       : undefined
 
   const loadMenu = useEffectEvent(async (expectedKey: string, alive: () => boolean) => {
@@ -323,11 +369,11 @@ export function useSkillComposer(input: {
           refresh: false,
         })
         if (result.ok) directory[agent] = windowPage(result.value, result.value.skills, 0, false)
-        else failures[agent] = result.error.message
+        else failures[agent] = localizeSkillMessage(result.error.message, t)
       }),
     ).catch(() => {
       for (const agent of agents) {
-        failures[agent] = 'Skills could not be loaded.'
+        failures[agent] = t('conversation.skill.load_failed')
       }
     })
     if (alive()) {
@@ -377,8 +423,7 @@ export function useSkillComposer(input: {
         let offset = 0,
           generation: string | undefined
         for (let page = 0; page < 83; page++) {
-          if (Date.now() >= deadline)
-            throw new Error('Couldn’t finish checking skills in time. Try again.')
+          if (Date.now() >= deadline) throw new Error(t('conversation.skill.check_timeout'))
           // oxlint-disable-next-line no-await-in-loop -- One bounded, generation-fenced ordered page reader.
           const result = await window.pact.readSkillCatalog({
             sessionId: input.session.id,
@@ -391,7 +436,10 @@ export function useSkillComposer(input: {
           })
           if (!alive()) return
           if (!result.ok) {
-            setValidation({ key: expectedKey, warning: result.error.message })
+            setValidation({
+              key: expectedKey,
+              warning: localizeSkillMessage(result.error.message, t),
+            })
             return
           }
           generation = result.value.generation
@@ -403,7 +451,10 @@ export function useSkillComposer(input: {
         if (missing) {
           setValidation({
             key: expectedKey,
-            warning: `/${missing} is unavailable for ${targetLabel(target)}.`,
+            warning: t('conversation.skill.unavailable_for', {
+              name: missing,
+              target: targetLabel(target),
+            }),
           })
           return
         }
@@ -413,7 +464,10 @@ export function useSkillComposer(input: {
         if (changed) {
           setValidation({
             key: expectedKey,
-            warning: `/${changed.name} changed in ${targetLabel(target)}. Select it again.`,
+            warning: t('conversation.skill.changed_in', {
+              name: changed.name,
+              target: targetLabel(target),
+            }),
           })
           return
         }
@@ -423,7 +477,7 @@ export function useSkillComposer(input: {
       if (alive())
         setValidation({
           key: expectedKey,
-          warning: 'The selected Skills could not be verified. Open / to try again.',
+          warning: t('conversation.skill.verify_failed'),
         })
     }
   })
@@ -538,12 +592,16 @@ export function useSkillComposer(input: {
           first,
           backward ? Math.max(0, Math.min(VISIBLE_SKILLS_PER_AGENT, incoming.length) - 1) : 0,
         )
-      } else setErrors((current) => ({ ...current, [agent]: result.error.message }))
+      } else
+        setErrors((current) => ({
+          ...current,
+          [agent]: localizeSkillMessage(result.error.message, t),
+        }))
     } catch {
       if (revision === request.current)
         setErrors((current) => ({
           ...current,
-          [agent]: 'More Skills could not be loaded. Try again.',
+          [agent]: t('conversation.skill.load_more_failed'),
         }))
     } finally {
       if (revision === request.current) setPagingOwner('')
@@ -573,7 +631,7 @@ export function useSkillComposer(input: {
       void window.pact.cancelSkillCatalog(input.session.id).catch(() => undefined)
     },
     warning:
-      prefix.error ??
+      (prefix.error ? localizeSkillMessage(prefix.error, t) : undefined) ??
       retiredAllWarning ??
       sideChatCommandError ??
       inactiveTargetWarning ??

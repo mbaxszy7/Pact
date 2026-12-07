@@ -1,6 +1,7 @@
 import { MessageCirclePlus, MessagesSquare } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import {
   selectedTextRange,
   projectionBoundaryOffset,
@@ -74,6 +75,11 @@ function DocumentSelectionSurface({
 }: MessageSelectionSurfaceProps & {
   documentSelection: DocumentSelectionAdapter
 }): React.JSX.Element {
+  const { t } = useI18n()
+  const tRef = useRef(t)
+  useLayoutEffect(() => {
+    tRef.current = t
+  }, [t])
   const hostRef = useRef<HTMLDivElement>(null)
   const actionRef = useRef<HTMLButtonElement>(null)
   const logical = useRef<LogicalSelection | undefined>(undefined)
@@ -134,7 +140,7 @@ function DocumentSelectionSurface({
       value.coverage = new Uint8Array(0)
       value.coverageStart = start
       value.phase = 'invalid'
-      value.error = 'Select at most 20,000 characters for one Comment.'
+      value.error = tRef.current('conversation.selection.max_chars')
       return
     }
     const marks = new Uint8Array(end - start)
@@ -188,9 +194,7 @@ function DocumentSelectionSurface({
       (value.origin === 'user' && value.coverage.some((mark) => mark !== 1))
     ) {
       value.phase = 'invalid'
-      value.error =
-        value.error ??
-        'This selection includes text that cannot be quoted. Select original text only.'
+      value.error = value.error ?? tRef.current('conversation.selection.unquotable')
       publish()
       return
     }
@@ -204,7 +208,7 @@ function DocumentSelectionSurface({
       const quote = await latest.current.adapter.resolveRange(range, controller.signal)
       if (controller.signal.aborted || logical.current !== value) return
       if (quote.length !== range.endOffset - range.startOffset)
-        throw new Error('The complete selection could not be verified.')
+        throw new Error(tRef.current('conversation.selection.verify_incomplete'))
       value.quote = quote
       value.phase = 'ready'
       value.error = undefined
@@ -213,7 +217,10 @@ function DocumentSelectionSurface({
     } catch (error) {
       if (controller.signal.aborted || logical.current !== value) return
       value.phase = 'invalid'
-      value.error = error instanceof Error ? error.message : 'The selection could not be verified.'
+      value.error =
+        error instanceof Error
+          ? error.message
+          : tRef.current('conversation.selection.verify_failed')
       publish()
     }
   }
@@ -312,7 +319,7 @@ function DocumentSelectionSurface({
               frame = undefined
               value.phase = 'invalid'
               value.movementFailed = true
-              value.error = 'Document loading failed. Retry loading, then select the text again.'
+              value.error = tRef.current('conversation.selection.doc_load_failed')
               actions.current.publish()
             })
             .finally(() => {
@@ -440,10 +447,10 @@ function DocumentSelectionSurface({
           const to = Number(span.dataset.pactProjectionEnd ?? span.dataset.pactSourceEnd)
           return from <= reveal.startOffset && to > reveal.startOffset
         })
-      if (!start) throw new Error('The original selection position is unavailable.')
+      if (!start) throw new Error(tRef.current('conversation.selection.position_unavailable'))
       const text = start.firstChild
       if (!(text instanceof Text) || !text.length)
-        throw new Error('The original selection position is unavailable.')
+        throw new Error(tRef.current('conversation.selection.position_unavailable'))
       const offset =
         start.dataset.pactProjectionStart === undefined
           ? 0
@@ -452,21 +459,23 @@ function DocumentSelectionSurface({
       position.setStart(text, offset)
       position.setEnd(text, Math.min(text.length, offset + 1))
       const root = latest.current.adapter.viewport.current
-      if (!root) throw new Error('The document viewport is unavailable.')
+      if (!root) throw new Error(tRef.current('conversation.selection.viewport_unavailable'))
       const bounds = root.getBoundingClientRect()
       latest.current.adapter.scrollViewport(
         root.scrollTop + position.getBoundingClientRect().top - bounds.top - root.clientHeight / 2,
       )
       const located = position.getBoundingClientRect()
       if (located.bottom <= bounds.top || located.top >= bounds.bottom)
-        throw new Error('The original selection position is outside the viewport.')
+        throw new Error(tRef.current('conversation.selection.outside_viewport'))
       paint()
       latest.current.adapter.onRevealApplied?.(reveal.id)
     })().catch((error: unknown) => {
       if (!controller.signal.aborted && logical.current === value) {
         value.phase = 'invalid'
         value.error =
-          error instanceof Error ? error.message : 'Couldn’t locate that selection here.'
+          error instanceof Error
+            ? error.message
+            : tRef.current('conversation.selection.locate_failed')
         publish()
       }
     })
@@ -587,7 +596,9 @@ function DocumentSelectionSurface({
       if (!controller.signal.aborted && logical.current === active) {
         active.phase = 'invalid'
         active.error =
-          error instanceof Error ? error.message : 'Couldn’t extend that selection here.'
+          error instanceof Error
+            ? error.message
+            : tRef.current('conversation.selection.extend_failed')
         publish()
       }
     }
@@ -600,7 +611,7 @@ function DocumentSelectionSurface({
       role="textbox"
       aria-readonly="true"
       aria-multiline="true"
-      aria-label="Plan text"
+      aria-label={t('conversation.selection.plan_text_aria')}
       className="relative min-w-0 break-words text-body leading-relaxed text-primary outline-none"
       onKeyDown={(event) => {
         void keyboard(event)
@@ -617,7 +628,7 @@ function DocumentSelectionSurface({
           type="button"
           className="absolute z-10 inline-flex h-8 w-32 items-center justify-center gap-1.5 whitespace-nowrap rounded-control bg-surface-inverse px-2.5 text-caption font-medium text-inverse shadow-popover transition-[filter] duration-150 ease-out-pact hover:brightness-95 active:brightness-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
           style={{ left: view.left, top: view.top }}
-          aria-label="Comment on selected text"
+          aria-label={t('conversation.selection.comment_aria')}
           onPointerDown={(event) => event.preventDefault()}
           onClick={() => {
             const value = logical.current
@@ -627,11 +638,13 @@ function DocumentSelectionSurface({
           }}
         >
           <MessageCirclePlus aria-hidden="true" className="size-4 shrink-0" strokeWidth={1.75} />
-          Add comment
+          {t('file.comment.add')}
         </button>
       ) : null}
       {view?.phase === 'verifying' ? (
-        <output className="block text-caption text-secondary">Checking selection…</output>
+        <output className="block text-caption text-secondary">
+          {t('conversation.selection.checking')}
+        </output>
       ) : null}
       {view?.phase === 'invalid' && view.error ? (
         <div className="text-caption text-secondary">
@@ -645,7 +658,7 @@ function DocumentSelectionSurface({
                 else void verify()
               }}
             >
-              Try again
+              {t('common.retry')}
             </button>
           ) : null}
         </div>
@@ -663,6 +676,7 @@ function NativeMessageSelectionSurface({
   onCreateComment,
   onAskInSideChat,
 }: MessageSelectionSurfaceProps): React.JSX.Element {
+  const { t } = useI18n()
   const hostRef = useRef<HTMLDivElement>(null)
   const actionRef = useRef<HTMLDivElement>(null)
   const cancelPendingSelectionCaptureRef = useRef<(() => void) | undefined>(undefined)
@@ -797,8 +811,8 @@ function NativeMessageSelectionSurface({
             <button
               className="inline-flex h-7 items-center justify-center gap-1.5 whitespace-nowrap rounded-[calc(var(--radius-control)-2px)] px-2.5 text-caption font-medium text-inverse transition-[filter] duration-150 ease-out-pact hover:brightness-95 active:brightness-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
               type="button"
-              aria-label="Comment on selected text"
-              title="Comment on selected text"
+              aria-label={t('conversation.selection.comment_aria')}
+              title={t('conversation.selection.comment_aria')}
               onMouseDown={(event) => event.preventDefault()}
               onMouseUp={(event) => event.stopPropagation()}
               onKeyUp={(event) => event.stopPropagation()}
@@ -818,7 +832,7 @@ function NativeMessageSelectionSurface({
                 className="size-4 shrink-0"
                 strokeWidth={1.75}
               />
-              Add comment
+              {t('file.comment.add')}
             </button>
           ) : null}
           {onCreateComment && onAskInSideChat ? (
@@ -828,8 +842,8 @@ function NativeMessageSelectionSurface({
             <button
               className="inline-flex h-7 items-center justify-center gap-1.5 whitespace-nowrap rounded-[calc(var(--radius-control)-2px)] px-2.5 text-caption font-medium text-inverse transition-[filter] duration-150 ease-out-pact hover:brightness-95 active:brightness-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
               type="button"
-              aria-label="Ask in side chat"
-              title="Ask in side chat"
+              aria-label={t('conversation.selection.ask_side_chat')}
+              title={t('conversation.selection.ask_side_chat')}
               onMouseDown={(event) => event.preventDefault()}
               onMouseUp={(event) => event.stopPropagation()}
               onKeyUp={(event) => event.stopPropagation()}
@@ -845,7 +859,7 @@ function NativeMessageSelectionSurface({
               }}
             >
               <MessagesSquare aria-hidden="true" className="size-4 shrink-0" strokeWidth={1.75} />
-              Ask in side chat
+              {t('conversation.selection.ask_side_chat')}
             </button>
           ) : null}
         </div>

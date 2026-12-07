@@ -3,6 +3,8 @@ import { useEffect, useId, useRef } from 'react'
 
 import { agentDisplayName, type CollaborationTask, type RuntimeAgentId } from '@pact/contracts'
 
+import { useI18n } from '../../i18n/LocaleProvider'
+
 interface TaskReplacementConfirmationProps {
   task: CollaborationTask
   command: 'plan' | 'build' | 'review'
@@ -35,6 +37,7 @@ export function TaskReplacementConfirmation({
   onCancel,
   onConfirm,
 }: TaskReplacementConfirmationProps): React.JSX.Element {
+  const { t } = useI18n()
   const dialogRef = useRef<HTMLDialogElement>(null)
   const cancelRef = useRef<HTMLButtonElement>(null)
   const pausedFocus = useRef<HTMLElement | undefined>(undefined)
@@ -74,11 +77,13 @@ export function TaskReplacementConfirmation({
     >
       <div className="pact-archive-heading">
         <h2 id={headingId} className="text-subtitle font-medium">
-          {running ? 'Queue a new task?' : 'Replace the current task?'}
+          {running
+            ? t('conversation.replacement.title_queue')
+            : t('conversation.replacement.title_replace')}
         </h2>
         <button
           type="button"
-          aria-label="Cancel task replacement"
+          aria-label={t('conversation.replacement.cancel_aria')}
           disabled={busy}
           onClick={onCancel}
           className="pact-archive-close text-secondary hover:bg-surface-muted hover:text-primary disabled:opacity-45"
@@ -88,21 +93,23 @@ export function TaskReplacementConfirmation({
       </div>
       <div className="pact-archive-content">
         <p className="pact-archive-target text-body font-medium">
-          Current task · /{task.kind}
+          {t('conversation.replacement.current_task', { kind: task.kind })}
           {task.task ? ` · ${task.task}` : ''}
         </p>
         <div id={descriptionId} className="space-y-2 text-body text-secondary">
           {running ? (
             <p>
-              {actorLabel ?? agentDisplayName(actor)} finishes this response first.{' '}
-              {unreviewedChanges
-                ? 'Current changes won’t be reviewed.'
-                : 'The current task will end.'}
+              {t(
+                unreviewedChanges
+                  ? 'conversation.replacement.running_unreviewed'
+                  : 'conversation.replacement.running_end',
+                { actor: actorLabel ?? agentDisplayName(actor) },
+              )}
             </p>
           ) : (
             <>
               <p>{summary}</p>
-              <p>Replacing this task ends the current workflow. Your chat history stays saved.</p>
+              <p>{t('conversation.replacement.replace_desc')}</p>
             </>
           )}
         </div>
@@ -120,7 +127,7 @@ export function TaskReplacementConfirmation({
           onClick={onCancel}
           className="h-9 rounded-control border border-border bg-surface-muted px-panel text-body font-medium text-primary hover:bg-surface-raised disabled:opacity-45"
         >
-          Keep current task
+          {t('conversation.replacement.keep_current')}
         </button>
         <button
           type="button"
@@ -130,11 +137,11 @@ export function TaskReplacementConfirmation({
         >
           {busy
             ? running
-              ? 'Queueing…'
-              : 'Starting…'
+              ? t('conversation.replacement.queueing')
+              : t('conversation.delegation.starting')
             : running
-              ? 'Queue new task'
-              : `Replace and start /${command}`}
+              ? t('conversation.replacement.queue_new')
+              : t('conversation.replacement.replace_start', { command })}
         </button>
       </div>
     </dialog>

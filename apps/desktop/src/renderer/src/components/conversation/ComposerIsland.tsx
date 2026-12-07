@@ -51,6 +51,7 @@ import type {
 } from './useConversation'
 import type { ComposerEdit, ComposerSkillOption, useSkillComposer } from './useSkillComposer'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import { InputReplacement } from '../ui/InputReplacement'
 import { CollaborationQuestionCard } from './CollaborationQuestionCard'
 import { ComposerEditor } from './ComposerEditor'
@@ -106,6 +107,7 @@ export function CommentEditorCard({
   onSave: () => Promise<void>
   onClose: () => void
 }): React.JSX.Element {
+  const { t } = useI18n()
   return (
     <section
       className="rounded-2xl border border-border bg-surface-raised p-3 shadow-sheet"
@@ -119,13 +121,15 @@ export function CommentEditorCard({
           </span>
           <div className="min-w-0">
             <h2 id="comment-editor-title" className="text-caption font-medium text-primary">
-              {editor.commentId ? 'Edit comment' : 'New comment'}
+              {editor.commentId
+                ? t('conversation.comment_editor.edit_title')
+                : t('conversation.comment_editor.new_title')}
             </h2>
             <p
               className="mt-0.5 line-clamp-2 text-caption leading-relaxed text-secondary"
               title={editor.quote}
             >
-              {commentSourceLabel(editor.anchor, session)} · “{editor.quote}”
+              {commentSourceLabel(editor.anchor, session, t)} · “{editor.quote}”
             </p>
             {editor.anchor.type === 'unavailable' ? (
               <p className="mt-1 text-caption text-secondary">{editor.anchor.reason}</p>
@@ -135,8 +139,8 @@ export function CommentEditorCard({
         <button
           className="pact-pressable grid size-7 shrink-0 cursor-pointer place-items-center rounded-control text-secondary hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
           type="button"
-          aria-label="Close Comment editor"
-          title="Close"
+          aria-label={t('conversation.comment_editor.close_aria')}
+          title={t('common.close')}
           disabled={recoveryLocked}
           onClick={onClose}
         >
@@ -148,8 +152,8 @@ export function CommentEditorCard({
           ref={textareaRef}
           className="field-sizing-content min-h-12 max-h-40 min-w-0 flex-1 resize-none bg-transparent px-1 py-1 text-body leading-relaxed text-primary outline-none placeholder:text-tertiary"
           value={editor.body}
-          placeholder="What should the Agent notice?"
-          aria-label="Comment"
+          placeholder={t('file.comment.placeholder')}
+          aria-label={t('conversation.comment_editor.comment_aria')}
           disabled={recoveryLocked}
           onChange={(event) => onChange({ ...editor, body: event.target.value })}
           onKeyDown={(event) => {
@@ -168,17 +172,17 @@ export function CommentEditorCard({
         >
           {editor.commentId
             ? saving
-              ? 'Saving…'
-              : 'Save comment'
+              ? t('common.saving')
+              : t('file.comment.save')
             : saving
-              ? 'Adding…'
-              : 'Add comment'}
+              ? t('conversation.comment_editor.adding')
+              : t('file.comment.add')}
         </button>
       </div>
       <p className="mt-2.5 px-1 text-caption text-tertiary">
         {editor.commentId
-          ? 'Enter to save · Shift+Enter for a new line'
-          : 'Enter to add · Shift+Enter for a new line'}
+          ? t('file.comment.shortcut_hint')
+          : t('conversation.comment_editor.add_shortcut')}
       </p>
     </section>
   )
@@ -203,17 +207,21 @@ export function CommentDraftChips({
   onOpenComment: (comment: AnchoredComment) => void
   onRemoveCommentDraft: (commentId: string) => Promise<boolean>
 }): React.JSX.Element {
+  const { t } = useI18n()
   return (
     <>
       {draftComments.length > 0 ? (
         <div
           className="flex max-h-20 w-full flex-wrap gap-1.5 overflow-y-auto px-2 pt-1"
-          aria-label="Attached Comment drafts"
+          aria-label={t('conversation.comment_editor.drafts_aria')}
         >
           {draftComments.map((comment) => {
             const collapsedQuote = comment.anchor.quote.replace(/\s+/gu, ' ').trim()
             const draftLabel =
-              comment.body.trim() || (collapsedQuote ? `“${collapsedQuote}”` : 'Quoted selection')
+              comment.body.trim() ||
+              (collapsedQuote
+                ? `“${collapsedQuote}”`
+                : t('conversation.comment_editor.quoted_selection'))
             return (
               <span
                 key={comment.id}
@@ -230,13 +238,13 @@ export function CommentDraftChips({
                   disabled={recoveryLocked}
                   onClick={() => onEditComment(comment)}
                 >
-                  {commentSourceLabel(comment.anchor, session)} · {draftLabel}
+                  {commentSourceLabel(comment.anchor, session, t)} · {draftLabel}
                 </button>
                 {comment.anchor.type !== 'unavailable' ? (
                   <button
                     type="button"
-                    aria-label="Return to Comment source"
-                    title="Return to source"
+                    aria-label={t('conversation.comment_editor.return_source_aria')}
+                    title={t('conversation.comment_editor.return_source_title')}
                     disabled={recoveryLocked}
                     onClick={() => onOpenComment(comment)}
                     className="grid size-6 shrink-0 cursor-pointer place-items-center rounded-control hover:bg-status-info/15 focus-visible:outline-2 focus-visible:outline-focus"
@@ -247,7 +255,7 @@ export function CommentDraftChips({
                 <button
                   className="grid size-4 shrink-0 cursor-pointer place-items-center rounded-full hover:bg-status-info/15"
                   type="button"
-                  aria-label="Remove Comment draft"
+                  aria-label={t('conversation.comment_editor.remove_draft_aria')}
                   disabled={disabled}
                   onClick={() => void onRemoveCommentDraft(comment.id)}
                 >
@@ -260,7 +268,7 @@ export function CommentDraftChips({
       ) : null}
       {history.draftPage?.hasMore || history.draftPage?.hasEarlier ? (
         <div
-          aria-label="Comment draft pages"
+          aria-label={t('conversation.comment_editor.draft_pages_aria')}
           className="flex gap-2 px-2 text-caption text-secondary"
         >
           {history.draftPage.hasEarlier ? (
@@ -270,7 +278,7 @@ export function CommentDraftChips({
               onClick={history.firstDraftPage}
               className="min-h-7 cursor-pointer rounded-control px-1.5 hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-45"
             >
-              First drafts
+              {t('conversation.comment_editor.first_drafts')}
             </button>
           ) : null}
           {history.draftPage.hasMore ? (
@@ -280,7 +288,7 @@ export function CommentDraftChips({
               onClick={history.loadMoreDrafts}
               className="min-h-7 cursor-pointer rounded-control px-1.5 hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-45"
             >
-              More drafts
+              {t('conversation.comment_editor.more_drafts')}
             </button>
           ) : null}
         </div>
@@ -575,6 +583,7 @@ export function ComposerIsland({
   onClearReviewRepairSelection,
   fixSubmitting = false,
 }: ComposerIslandProps): React.JSX.Element {
+  const { t } = useI18n()
   const [imageDropActive, setImageDropActive] = useState(false)
   const [switchingWorkspace, setSwitchingWorkspace] = useState(false)
   const [recreatingWorktree, setRecreatingWorktree] = useState(false)
@@ -692,7 +701,7 @@ export function ComposerIsland({
       <div className={`pact-input-dock-inner mx-auto flex ${CONVERSATION_WIDTH} flex-col gap-2`}>
         {worktreeMissing && effectiveWorktree ? (
           <section
-            aria-label="Worktree recovery"
+            aria-label={t('conversation.composer.worktree_recovery_aria')}
             data-pact-worktree-missing-banner
             className="rounded-control bg-status-warning-muted px-group py-3 text-caption text-status-warning-foreground"
           >
@@ -704,13 +713,25 @@ export function ComposerIsland({
                     className="size-4 shrink-0"
                     strokeWidth={1.75}
                   />
-                  Worktree directory is missing on disk
+                  {t('conversation.composer.worktree_missing_title')}
                 </h3>
                 <p className="mt-1 leading-relaxed opacity-90">
-                  <span className="font-mono">{effectiveWorktree.canonicalPath}</span> was removed
-                  outside Pact. Recreate the worktree from branch{' '}
-                  <span className="font-mono">{effectiveWorktree.branchName}</span> or archive this
-                  session to keep its chat history.
+                  {(() => {
+                    const [beforePath, afterPath = ''] = t(
+                      'conversation.composer.worktree_missing_body',
+                      { path: '\uE000', branch: '\uE001' },
+                    ).split('\uE000')
+                    const [between, afterBranch = ''] = afterPath.split('\uE001')
+                    return (
+                      <>
+                        {beforePath}
+                        <span className="font-mono">{effectiveWorktree.canonicalPath}</span>
+                        {between}
+                        <span className="font-mono">{effectiveWorktree.branchName}</span>
+                        {afterBranch}
+                      </>
+                    )
+                  })()}
                 </p>
               </div>
               <div className="flex shrink-0 items-center gap-2">
@@ -721,7 +742,7 @@ export function ComposerIsland({
                     onClick={() => onArchiveSession(session.id)}
                     className="h-8 cursor-pointer rounded-control border border-current/30 px-3 text-caption font-medium hover:bg-surface-raised/30 focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-45"
                   >
-                    Archive session
+                    {t('conversation.composer.archive_session')}
                   </button>
                 ) : null}
                 {onRecreateWorktree ? (
@@ -734,7 +755,9 @@ export function ComposerIsland({
                     {recreatingWorktree ? (
                       <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" />
                     ) : null}
-                    {recreatingWorktree ? 'Recreating…' : 'Recreate worktree'}
+                    {recreatingWorktree
+                      ? t('conversation.composer.recreating')
+                      : t('conversation.composer.recreate_worktree')}
                   </button>
                 ) : null}
               </div>
@@ -743,7 +766,7 @@ export function ComposerIsland({
         ) : null}
         {workspaceRecoveryRequired && onRecoverWorkspace ? (
           <section
-            aria-label="Workspace recovery"
+            aria-label={t('conversation.composer.workspace_recovery_aria')}
             data-pact-workspace-recovery-banner
             className="rounded-control bg-status-warning-muted px-group py-3 text-caption text-status-warning-foreground"
           >
@@ -755,11 +778,10 @@ export function ComposerIsland({
                     className="size-4 shrink-0"
                     strokeWidth={1.75}
                   />
-                  Workspace changes need recovery
+                  {t('conversation.composer.workspace_recovery_title')}
                 </h3>
                 <p className="mt-1 leading-relaxed opacity-90">
-                  An earlier undo was interrupted mid-write. Restore the latest safety snapshot to
-                  unlock edits.
+                  {t('conversation.composer.workspace_recovery_desc')}
                 </p>
               </div>
               <button
@@ -768,7 +790,9 @@ export function ComposerIsland({
                 onClick={onRecoverWorkspace}
                 className="pact-pressable shrink-0 cursor-pointer rounded-lg bg-surface-inverse px-3 py-1.5 text-caption font-medium text-inverse hover:opacity-90 focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
               >
-                {recoveringWorkspace ? 'Checking…' : 'Restore snapshot'}
+                {recoveringWorkspace
+                  ? t('common.checking')
+                  : t('conversation.composer.restore_snapshot')}
               </button>
             </div>
           </section>
@@ -829,12 +853,12 @@ export function ComposerIsland({
               }
               canSteer={!inputTakeover && !stopping && canSteerQueuedInput}
               steerUnavailableReason={
-                inputTakeover ? 'Resolve the current interaction first.' : steerUnavailableReason
+                inputTakeover ? t('conversation.steer.resolve_first') : steerUnavailableReason
               }
               respondingAgentId={respondingAgentId}
               sessionSettings={session.settings}
               respondingRoleLabel={
-                activeRun ? resolveSessionRoleLabel(session.settings, activeRun) : undefined
+                activeRun ? resolveSessionRoleLabel(session.settings, activeRun, { t }) : undefined
               }
               onSteer={queueActions.steer}
               onRemove={queueActions.remove}
@@ -869,6 +893,7 @@ export function ComposerIsland({
                               speakerLabel={resolveSessionRoleLabel(
                                 session.settings,
                                 requestRun ?? { agentId },
+                                { t },
                               )}
                               onRespond={onRespondNativeInput}
                               draft={nativeInputDrafts[request.id]}
@@ -889,13 +914,14 @@ export function ComposerIsland({
                       content: planRecovery ? (
                         (planRecoveryCard ?? (
                           <section
-                            aria-label="Plan recovery required"
+                            aria-label={t('conversation.composer.plan_recovery_required')}
                             className="rounded-2xl border border-border-strong bg-surface-raised px-group py-panel text-caption shadow-island"
                           >
-                            <p className="font-medium text-primary">Plan recovery required</p>
+                            <p className="font-medium text-primary">
+                              {t('conversation.composer.plan_recovery_required')}
+                            </p>
                             <p className="mt-1 text-secondary">
-                              Restore the saved plan to continue. Your previous answers and message
-                              draft are kept.
+                              {t('conversation.composer.plan_recovery_desc')}
                             </p>
                           </section>
                         ))
@@ -904,8 +930,8 @@ export function ComposerIsland({
                           {inputGateState === 'incomplete' ? (
                             <p role="status" className="px-group text-caption text-secondary">
                               {incompleteCanAnswer
-                                ? 'Your previous reply was not confirmed. You can send a follow-up answer.'
-                                : 'Your previous reply needs recovery before another answer can be sent.'}
+                                ? t('conversation.composer.reply_unconfirmed_can_answer')
+                                : t('conversation.composer.reply_needs_recovery')}
                             </p>
                           ) : null}
                           <CollaborationQuestionCard
@@ -926,6 +952,7 @@ export function ComposerIsland({
                                   preferAdvisor:
                                     decisionStage === 'plan_review' ||
                                     decisionStage === 'code_review',
+                                  t,
                                 },
                               )
                             })()}
@@ -941,7 +968,7 @@ export function ComposerIsland({
                         </div>
                       ) : (
                         <section
-                          aria-label="Answer progress"
+                          aria-label={t('conversation.composer.answer_progress_aria')}
                           className="flex items-center gap-group rounded-2xl border border-border-strong bg-surface-raised px-group py-panel text-caption shadow-island"
                         >
                           <LoaderCircle
@@ -951,13 +978,13 @@ export function ComposerIsland({
                           <div className="min-w-0 flex-1">
                             <p className="font-medium text-primary">
                               {inputGateState === 'queued'
-                                ? 'Answers queued'
+                                ? t('conversation.composer.answers_queued')
                                 : responseInProgress
-                                  ? 'Processing your answers'
-                                  : 'Answers sent'}
+                                  ? t('conversation.composer.processing_answers')
+                                  : t('conversation.composer.answers_sent')}
                             </p>
                             <p className="mt-1 text-secondary">
-                              Your message draft is kept until these questions are resolved.
+                              {t('conversation.composer.draft_kept_until_resolved')}
                             </p>
                           </div>
                           {showStop ? (
@@ -967,7 +994,9 @@ export function ComposerIsland({
                               onClick={() => void onRequestStop()}
                               className="pact-pressable min-h-8 cursor-pointer rounded-xl px-3 font-medium text-primary hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus"
                             >
-                              {stopping ? 'Stopping…' : 'Stop'}
+                              {stopping
+                                ? t('conversation.stop.stopping')
+                                : t('conversation.composer.stop')}
                             </button>
                           ) : null}
                         </section>
@@ -1007,10 +1036,12 @@ export function ComposerIsland({
                   type="button"
                   className="pact-pressable min-h-7 cursor-pointer self-start rounded-control px-2 text-caption font-medium text-secondary hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
                   disabled={composerDisabled || sending || stopping || queueActions.pending}
-                  title="Replace the current draft with the returned message"
+                  title={t('conversation.composer.restore_returned_title')}
                   onClick={() => void onReturnQueueMessageToComposer(true)}
                 >
-                  {history.restoringInput ? 'Restoring…' : 'Restore returned message'}
+                  {history.restoringInput
+                    ? t('conversation.composer.restoring')
+                    : t('conversation.composer.restore_returned')}
                 </button>
               ) : null}
 
@@ -1026,8 +1057,9 @@ export function ComposerIsland({
                       strokeWidth={1.75}
                     />
                     <span className="truncate">
-                      Sent to main chat
-                      {lastMainSync.receipt.disposition === 'queued' ? ' (queued)' : ''}
+                      {lastMainSync.receipt.disposition === 'queued'
+                        ? t('conversation.composer.sent_to_main_queued')
+                        : t('conversation.composer.sent_to_main')}
                     </span>
                   </span>
                   <div className="flex shrink-0 items-center gap-2">
@@ -1037,12 +1069,12 @@ export function ComposerIsland({
                         className="cursor-pointer font-medium text-focus hover:underline focus-visible:outline-2 focus-visible:outline-focus"
                         onClick={() => onViewMainMessage(lastMainSync.receipt)}
                       >
-                        View
+                        {t('conversation.composer.view')}
                       </button>
                     ) : null}
                     <button
                       type="button"
-                      aria-label="Dismiss main chat notification"
+                      aria-label={t('conversation.composer.dismiss_main_sync_aria')}
                       className="grid size-5 cursor-pointer place-items-center rounded-control text-tertiary hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
                       onClick={onDismissMainSync}
                     >
@@ -1103,22 +1135,24 @@ export function ComposerIsland({
                   {!planPanelExpanded && reviewRepairSelection ? (
                     <div
                       className="flex w-full flex-wrap items-center gap-1.5 px-2 pt-1"
-                      aria-label="Selected review findings to repair"
+                      aria-label={t('conversation.composer.selected_findings_aria')}
                     >
                       <span
                         data-pact-repair-scope-chip
                         className={`inline-flex items-center gap-1.5 rounded-pill px-2.5 py-1 text-caption font-medium ${speakerCrestClasses(reviewRepairSelection.repairActor)}`}
                       >
                         <span>
-                          {formatReviewRepairScopeLabel(reviewRepairSelection)} ·{' '}
-                          {resolveSessionRoleLabel(session.settings, {
-                            agentId: reviewRepairSelection.repairActor,
-                          })}
+                          {formatReviewRepairScopeLabel(reviewRepairSelection, t)} ·{' '}
+                          {resolveSessionRoleLabel(
+                            session.settings,
+                            { agentId: reviewRepairSelection.repairActor },
+                            { t },
+                          )}
                         </span>
                         {onClearReviewRepairSelection ? (
                           <button
                             type="button"
-                            aria-label="Clear selected review findings"
+                            aria-label={t('conversation.composer.clear_selected_findings_aria')}
                             disabled={disabled || fixSubmitting}
                             onClick={onClearReviewRepairSelection}
                             className="grid size-4 shrink-0 cursor-pointer place-items-center rounded-full hover:bg-black/10 dark:hover:bg-white/15"
@@ -1135,19 +1169,21 @@ export function ComposerIsland({
                     <div className="mb-1 flex flex-wrap items-center gap-2 px-2 text-caption text-secondary">
                       <span>
                         {history.restoringInput
-                          ? 'Restoring unsent message…'
+                          ? t('conversation.composer.restoring_unsent')
                           : returnedInput.state === 'installed' &&
                               (composer || composerImages.length || draftComments.length)
-                            ? 'Unsent message restored'
-                            : 'Previous unsent message is available'}
+                            ? t('conversation.composer.unsent_restored')
+                            : t('conversation.composer.unsent_available')}
                       </span>
                       <span>
                         ·{' '}
                         {returnedInput.route.type === 'all'
-                          ? `${resolveSessionRoleLabel(session.settings, { agentId: returnedInput.route.firstAgentId })} → ${resolveSessionRoleLabel(session.settings, { agentId: returnedInput.route.secondAgentId })}`
-                          : resolveSessionRoleLabel(session.settings, {
-                              agentId: returnedInput.route.agentId,
-                            })}
+                          ? `${resolveSessionRoleLabel(session.settings, { agentId: returnedInput.route.firstAgentId }, { t })} → ${resolveSessionRoleLabel(session.settings, { agentId: returnedInput.route.secondAgentId }, { t })}`
+                          : resolveSessionRoleLabel(
+                              session.settings,
+                              { agentId: returnedInput.route.agentId },
+                              { t },
+                            )}
                       </span>
                       {returnedInput.state === 'pending' ||
                       (!composer &&
@@ -1170,7 +1206,7 @@ export function ComposerIsland({
                             )}
                             onClick={() => void history.restoreReturnedInput?.()}
                           >
-                            Restore to input
+                            {t('conversation.composer.restore_to_input')}
                           </button>
                           {returnedInput.state === 'pending' ? (
                             <button
@@ -1179,7 +1215,7 @@ export function ComposerIsland({
                               disabled={Boolean(history.restoringInput)}
                               onClick={() => void history.discardReturnedInput?.()}
                             >
-                              Dismiss
+                              {t('terminal.dismiss')}
                             </button>
                           ) : null}
                           {returnedInput.state === 'pending' &&
@@ -1187,7 +1223,7 @@ export function ComposerIsland({
                             composerImages.length ||
                             composerMention ||
                             draftComments.length) ? (
-                            <span>Sending your current draft replaces the returned message.</span>
+                            <span>{t('conversation.composer.sending_replaces_returned')}</span>
                           ) : null}
                         </>
                       ) : null}
@@ -1231,14 +1267,20 @@ export function ComposerIsland({
                     }
                     placeholder={
                       isSideChat && sideChatSettingsState === 'loading'
-                        ? 'Loading side chat settings…'
+                        ? t('conversation.empty.loading_side_chat')
                         : reviewRepairSelection && agentActionsEnabled
-                          ? `Optional note for ${resolveSessionRoleLabel(session.settings, { agentId: reviewRepairSelection.repairActor })}, or press Send…`
+                          ? t('conversation.composer.placeholder_repair', {
+                              role: resolveSessionRoleLabel(
+                                session.settings,
+                                { agentId: reviewRepairSelection.repairActor },
+                                { t },
+                              ),
+                            })
                           : agentActionsEnabled
-                            ? 'What should we tackle next?'
+                            ? t('conversation.composer.placeholder_default')
                             : isSideChat && effectiveMainSyncEnabled
-                              ? 'Mention @Main to send to main chat'
-                              : 'Agent actions are paused'
+                              ? t('conversation.composer.placeholder_main_only')
+                              : t('conversation.composer.placeholder_paused')
                     }
                     disabled={composerDisabled || inputTakeover}
                     onKeyDown={(event) => {
@@ -1369,7 +1411,7 @@ export function ComposerIsland({
                     }}
                     id={`skills-${session.id}`}
                     role="listbox"
-                    aria-label="Native Skills"
+                    aria-label={t('conversation.composer.native_skills_aria')}
                     aria-hidden={!skillMenuOpen}
                     aria-busy={skillComposer.loading}
                     inert={!skillMenuOpen}
@@ -1449,7 +1491,7 @@ export function ComposerIsland({
                                 </span>
                                 <span className="shrink-0 text-tertiary">
                                   {entry.source === 'native'
-                                    ? 'Native'
+                                    ? t('conversation.composer.skill_source_native')
                                     : entry.source[0]!.toUpperCase() + entry.source.slice(1)}
                                 </span>
                               </button>
@@ -1464,7 +1506,7 @@ export function ComposerIsland({
                         !skillComposer.errors[agent] &&
                         !skillComposer.pages[agent]?.skills.length ? (
                           <p className="px-2.5 py-2 text-caption text-tertiary">
-                            No matching Skills.
+                            {t('conversation.composer.no_matching_skills')}
                           </p>
                         ) : null}
                         {skillComposer.canPrevious(agent) || skillComposer.canMore(agent) ? (
@@ -1473,7 +1515,9 @@ export function ComposerIsland({
                               <button
                                 type="button"
                                 className="min-h-8 cursor-pointer rounded-control px-2 text-caption text-secondary hover:bg-surface-muted disabled:opacity-50"
-                                aria-label={`Previous ${agentName(agent)} Skills`}
+                                aria-label={t('conversation.composer.prev_agent_skills_aria', {
+                                  agent: agentName(agent),
+                                })}
                                 disabled={skillComposer.loading}
                                 onMouseDown={(event) => event.preventDefault()}
                                 onClick={() => {
@@ -1481,7 +1525,7 @@ export function ComposerIsland({
                                   void skillComposer.more(agent, true)
                                 }}
                               >
-                                Previous Skills
+                                {t('conversation.composer.prev_skills')}
                               </button>
                             ) : (
                               <span />
@@ -1493,7 +1537,9 @@ export function ComposerIsland({
                               <button
                                 type="button"
                                 className="min-h-8 cursor-pointer rounded-control px-2 text-caption text-secondary hover:bg-surface-muted disabled:opacity-50"
-                                aria-label={`More ${agentName(agent)} Skills`}
+                                aria-label={t('conversation.composer.more_agent_skills_aria', {
+                                  agent: agentName(agent),
+                                })}
                                 disabled={skillComposer.loading}
                                 onMouseDown={(event) => event.preventDefault()}
                                 onClick={() => {
@@ -1501,7 +1547,7 @@ export function ComposerIsland({
                                   void skillComposer.more(agent)
                                 }}
                               >
-                                More Skills
+                                {t('conversation.composer.more_skills')}
                               </button>
                             ) : null}
                           </div>
@@ -1514,7 +1560,7 @@ export function ComposerIsland({
                         className="flex items-center gap-2 px-2.5 py-2 text-caption text-tertiary"
                       >
                         <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" />
-                        Loading native Skills…
+                        {t('conversation.composer.loading_skills')}
                       </p>
                     ) : null}
                   </div>
@@ -1533,7 +1579,7 @@ export function ComposerIsland({
                     }}
                     className="pact-mention-menu overflow-y-auto rounded-panel border border-border bg-menu-surface p-1.5 shadow-popover"
                     role="listbox"
-                    aria-label="Message recipients"
+                    aria-label={t('conversation.composer.recipients_aria')}
                   >
                     {filteredMentionOptions.map((option, index) => {
                       const Icon = option.icon
@@ -1571,7 +1617,9 @@ export function ComposerIsland({
                                     : 'bg-status-info-muted text-status-info-foreground'
                                 }`}
                               >
-                                {option.capability === 'write' ? 'Edit' : 'Read-only'}
+                                {option.capability === 'write'
+                                  ? t('conversation.composer.capability_edit')
+                                  : t('conversation.expert.read_only')}
                               </span>
                             </>
                           ) : (
@@ -1601,8 +1649,8 @@ export function ComposerIsland({
                     <button
                       type="button"
                       className="pact-pressable grid size-8 shrink-0 cursor-pointer place-items-center rounded-lg text-secondary hover:bg-surface-muted hover:text-primary disabled:cursor-default disabled:opacity-40"
-                      aria-label="Add images"
-                      title="Add images · paste or drop also works"
+                      aria-label={t('conversation.composer.add_images_aria')}
+                      title={t('conversation.composer.add_images_title')}
                       disabled={composerDisabled || choosingImages}
                       aria-busy={choosingImages}
                       onClick={() => void onChooseComposerImages()}
@@ -1655,17 +1703,31 @@ export function ComposerIsland({
                         type="button"
                         aria-label={
                           isMainRoute
-                            ? 'Send to main'
+                            ? t('conversation.composer.send_to_main')
                             : reviewRepairSelection
-                              ? `${formatReviewRepairSendLabel(reviewRepairSelection)} with ${resolveSessionRoleLabel(session.settings, { agentId: reviewRepairSelection.repairActor })}`
-                              : 'Send message'
+                              ? t('conversation.composer.send_repair_with', {
+                                  action: formatReviewRepairSendLabel(reviewRepairSelection, t),
+                                  role: resolveSessionRoleLabel(
+                                    session.settings,
+                                    { agentId: reviewRepairSelection.repairActor },
+                                    { t },
+                                  ),
+                                })
+                              : t('conversation.composer.send_message')
                         }
                         title={
                           isMainRoute
-                            ? 'Send to main'
+                            ? t('conversation.composer.send_to_main')
                             : reviewRepairSelection
-                              ? `${formatReviewRepairSendLabel(reviewRepairSelection)} with ${resolveSessionRoleLabel(session.settings, { agentId: reviewRepairSelection.repairActor })}`
-                              : 'Send message'
+                              ? t('conversation.composer.send_repair_with', {
+                                  action: formatReviewRepairSendLabel(reviewRepairSelection, t),
+                                  role: resolveSessionRoleLabel(
+                                    session.settings,
+                                    { agentId: reviewRepairSelection.repairActor },
+                                    { t },
+                                  ),
+                                })
+                              : t('conversation.composer.send_message')
                         }
                         disabled={
                           worktreeMissing ||
@@ -1696,8 +1758,8 @@ export function ComposerIsland({
                           <>
                             <span>
                               {fixSubmitting
-                                ? 'Sending…'
-                                : formatReviewRepairSendLabel(reviewRepairSelection)}
+                                ? t('conversation.composer.sending')
+                                : formatReviewRepairSendLabel(reviewRepairSelection, t)}
                             </span>
                             {fixSubmitting ? (
                               <LoaderCircle
@@ -1729,7 +1791,9 @@ export function ComposerIsland({
                     <div
                       key={`${session.id}-${session.settings.lead.agentId}`}
                       role="group"
-                      aria-label={`${agentName(session.settings.lead.agentId)} settings`}
+                      aria-label={t('conversation.composer.agent_settings_aria', {
+                        agent: agentName(session.settings.lead.agentId),
+                      })}
                       className="pact-agent-controls text-caption"
                     >
                       <PermissionMenu
@@ -1796,13 +1860,13 @@ export function ComposerIsland({
                   className="flex items-center gap-2 px-2 text-caption text-secondary"
                   role="alert"
                 >
-                  Couldn’t load comments.
+                  {t('conversation.composer.comments_load_failed')}
                   <button
                     className="min-h-8 cursor-pointer font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-focus"
                     type="button"
                     onClick={() => history.retryDrafts()}
                   >
-                    Retry
+                    {t('side_chats.retry')}
                   </button>
                 </p>
               ) : null}

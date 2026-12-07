@@ -191,18 +191,6 @@ export default defineConfig({
       },
     },
     {
-      // Pre-existing Renderer Intl call sites tracked for i18n-2 / i18n-3 migration;
-      // all other and newly added Renderer source files are strictly enforced.
-      files: [
-        'apps/desktop/src/renderer/src/components/conversation/CheckpointRestoreModal.tsx',
-        'apps/desktop/src/renderer/src/components/conversation/LargeBodyPreview.tsx',
-        'apps/desktop/src/renderer/src/components/conversation/conversation-view-helpers.ts',
-      ],
-      rules: {
-        'pact/no-ambient-intl-locale': 'off',
-      },
-    },
-    {
       files: ['packages/i18n/src/**/*.{ts,tsx}'],
       rules: {
         'no-restricted-imports': [
