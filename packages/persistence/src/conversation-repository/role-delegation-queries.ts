@@ -947,6 +947,7 @@ export function enqueueRoleDelegation(
       activeRole.id,
       activeRole.capability,
       turnWriteAccess,
+      { delegated: true },
     )
 
     transaction
@@ -1811,6 +1812,7 @@ export function beginDelegatedSpecialistRun(
       activeRole.id,
       activeRole.capability,
       turnWriteAccess,
+      { delegated: true },
     )
     const bindingGeneration =
       rolePersistence === 'ephemeral_cold'

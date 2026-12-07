@@ -17,6 +17,7 @@ import {
   defaultBuiltInAdvisorRole,
   defaultBuiltInSessionAdvisorRole,
   defaultSessionSettingsGetInputSchema,
+  deriveRolePersistence,
   LEAD_ROLE_ID,
   MAX_COMPACT_ROSTER_BYTES,
   MAX_DELEGATION_SUMMARY_BYTES,
@@ -987,5 +988,40 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
         targetRoleSlug: 'advisor',
       }).success,
     ).toBe(true)
+
+    // 6. Role persistence matrix: plan_review and plan-phase reviewer replies resume persistently,
+    //    while code_review, delegated read-only consultations, and direct read-only turns stay cold.
+    expect(deriveRolePersistence(LEAD_ROLE_ID, 'read_only', 'read_only')).toBe('persistent')
+    expect(deriveRolePersistence('custom-coder', 'write', 'write')).toBe('persistent')
+    expect(
+      deriveRolePersistence(BUILTIN_ADVISOR_ROLE_ID, 'read_only', 'read_only', {
+        collaborationStage: 'plan_review',
+      }),
+    ).toBe('persistent')
+    expect(
+      deriveRolePersistence(BUILTIN_ADVISOR_ROLE_ID, 'read_only', 'read_only', {
+        collaborationStage: 'reply',
+        planReviewReply: true,
+      }),
+    ).toBe('persistent')
+    expect(
+      deriveRolePersistence(BUILTIN_ADVISOR_ROLE_ID, 'read_only', 'read_only', {
+        collaborationStage: 'code_review',
+      }),
+    ).toBe('ephemeral_cold')
+    expect(
+      deriveRolePersistence('custom-coder', 'write', 'read_only', {
+        collaborationStage: 'code_review',
+      }),
+    ).toBe('ephemeral_cold')
+    expect(
+      deriveRolePersistence(BUILTIN_ADVISOR_ROLE_ID, 'read_only', 'read_only', {
+        collaborationStage: 'plan_review',
+        delegated: true,
+      }),
+    ).toBe('ephemeral_cold')
+    expect(deriveRolePersistence(BUILTIN_ADVISOR_ROLE_ID, 'read_only', 'read_only')).toBe(
+      'ephemeral_cold',
+    )
   })
 })

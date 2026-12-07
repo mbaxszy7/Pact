@@ -568,13 +568,35 @@ export function resolveConfiguredAgents(settings: {
   return [...unique]
 }
 
+export interface RolePersistenceContext {
+  readonly collaborationStage?:
+    | 'plan'
+    | 'plan_review'
+    | 'implement'
+    | 'code_review'
+    | 'collaborate'
+    | 'respond'
+    | 'repair'
+    | 'reply'
+    | undefined
+  readonly planReviewReply?: boolean | undefined
+  readonly delegated?: boolean | undefined
+}
+
 export function deriveRolePersistence(
   roleId: string,
   capability: RoleCapability,
   turnWriteAccess: TurnWriteAccess,
+  context?: RolePersistenceContext,
 ): RolePersistence {
   if (roleId === LEAD_ROLE_ID) return 'persistent'
   if (capability === 'write' && turnWriteAccess === 'write') return 'persistent'
+  if (
+    !context?.delegated &&
+    (context?.collaborationStage === 'plan_review' || context?.planReviewReply === true)
+  ) {
+    return 'persistent'
+  }
   return 'ephemeral_cold'
 }
 

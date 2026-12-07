@@ -396,15 +396,8 @@ export function beginNativeRebuild(
             and(eq(sessionRoles.sessionId, input.sessionId), eq(sessionRoles.id, targetRoleId)),
           )
           .get()
-        if (
-          !roleRow ||
-          roleRow.retiredAt !== null ||
-          roleRow.capability !== 'write' ||
-          roleRow.agentId !== input.agentId
-        ) {
-          throw new RunOperationConflictError(
-            'The recovery CLI does not match an active file-editing role.',
-          )
+        if (!roleRow || roleRow.retiredAt !== null || roleRow.agentId !== input.agentId) {
+          throw new RunOperationConflictError('The recovery CLI does not match an active role.')
         }
       }
     }
@@ -1709,13 +1702,7 @@ export function nativeRecoveryBlocksInput(
   const activeRoleRows = repo.database
     .select({ id: sessionRoles.id })
     .from(sessionRoles)
-    .where(
-      and(
-        eq(sessionRoles.sessionId, sessionId),
-        eq(sessionRoles.capability, 'write'),
-        isNull(sessionRoles.retiredAt),
-      ),
-    )
+    .where(and(eq(sessionRoles.sessionId, sessionId), isNull(sessionRoles.retiredAt)))
     .all()
   const activeRoleIds = new Set([LEAD_ROLE_ID, ...activeRoleRows.map((row) => row.id)])
   const contexts = repo.database

@@ -985,7 +985,11 @@ export class RunExecutor {
           : 'write'
       const effectiveRolePersistence =
         run.rolePersistence ??
-        deriveRolePersistence(effectiveRoleId, effectiveRoleCapability, effectiveTurnWriteAccess)
+        deriveRolePersistence(effectiveRoleId, effectiveRoleCapability, effectiveTurnWriteAccess, {
+          collaborationStage:
+            promptEnvelope.collaborationAuthorization?.stage ?? promptEnvelope.collaboration?.stage,
+          delegated: Boolean(run.delegationId),
+        })
       const effectiveSubagentDepth: 0 | 1 = run.delegationId ? 1 : 0
       const effectiveModel = run.model ?? resolvedRoleConfig.model
       const effectiveEffort = run.effort ?? resolvedRoleConfig.effort

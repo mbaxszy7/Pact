@@ -1095,7 +1095,7 @@ export class PactPeerToolServer {
                     this.collaborationAuthorization,
                   ),
                   description:
-                    'Submit the current independent review conclusion after writing its natural-language report. needs_user requires up to three explicit questions with optional choices; other verdicts must omit questions. Optionally include up to 24 concise prioritized structured findings (omit location for plan/architecture findings; keep total payload well under 64 KiB). Only the current root reviewer can submit; this never starts another turn or permits project edits.',
+                    'Submit the current independent review conclusion before writing your final natural-language review report (do not write the report beforehand or repeat it). needs_user requires up to three explicit questions with optional choices; other verdicts must omit questions. Optionally include up to 24 concise prioritized structured findings (omit location for plan/architecture findings; keep total payload well under 64 KiB). Only the current root reviewer can submit; this never starts another turn or permits project edits.',
                   inputSchema: collaborationReviewWireInputSchema.toJSONSchema(),
                   annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
                 },
@@ -1460,7 +1460,7 @@ export class PactPeerToolServer {
                 {
                   type: 'text',
                   text: verdict
-                    ? 'Verdict validated. Include a non-empty natural-language review report in your assistant response before ending this root turn; Pact will bind the conclusion to the reviewed sources after normal completion.'
+                    ? 'Verdict validated. Write your concise natural-language review report once in your final assistant response (do not repeat any report text already written) and end this root turn; Pact will bind the conclusion to the reviewed sources after normal completion.'
                     : 'No independent review is active for this root turn.',
                 },
               ],

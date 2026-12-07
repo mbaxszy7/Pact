@@ -723,7 +723,7 @@ export class AgyRunMcpServer {
       tools.push({
         name: 'submit_review',
         description:
-          'Submit the current independent review conclusion after writing its natural-language report. needs_user requires 1 to 3 explicit questions with selection ("single"|"multiple") and optional options ([{ label, description? }]); other verdicts must omit questions. Optionally include up to 24 concise prioritized structured findings (omit location for plan/architecture findings; keep total payload well under 64 KiB). Only the current root reviewer can submit; this never starts another turn or permits project edits.',
+          'Submit the current independent review conclusion before writing your final natural-language review report (do not write the report beforehand or repeat it). needs_user requires 1 to 3 explicit questions with selection ("single"|"multiple") and optional options ([{ label, description? }]); other verdicts must omit questions. Optionally include up to 24 concise prioritized structured findings (omit location for plan/architecture findings; keep total payload well under 64 KiB). Only the current root reviewer can submit; this never starts another turn or permits project edits.',
         inputSchema: collaborationReviewWireInputSchema.toJSONSchema(),
       })
     }
@@ -1064,7 +1064,7 @@ export class AgyRunMcpServer {
         content: [
           {
             type: 'text',
-            text: 'Verdict validated. Include a non-empty natural-language review report in your assistant response before ending this root turn; Pact will bind it after normal completion.',
+            text: 'Verdict validated. Write your concise natural-language review report once in your final assistant response (do not repeat any report text already written) and end this root turn; Pact will bind it after normal completion.',
           },
         ],
       }

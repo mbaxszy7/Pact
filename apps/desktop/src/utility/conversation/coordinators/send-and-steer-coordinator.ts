@@ -1340,8 +1340,20 @@ export class SendAndSteerCoordinator {
       const roleConfig = isLegacySecondaryWriteContinuation
         ? { ...baseRoleConfig, roleCapability: 'write' as const }
         : baseRoleConfig
-      // /review @<writable_role>, replyToDecision to a read-only run, and failed read-only retries
-      // MUST preserve turnWriteAccess='read_only' & ephemeral_cold (I3 / §1.2.4).
+      const isPlanReviewReply = (targetRoleId: string): boolean =>
+        Boolean(
+          options.collaboration &&
+          options.collaboration.kind === 'plan' &&
+          options.collaboration.stage === 'reply' &&
+          targetRoleId === (options.collaboration.reviewerRoleId ?? BUILTIN_ADVISOR_ROLE_ID) &&
+          replyDecisionRun?.collaboration?.stage !== 'code_review' &&
+          (replyDecisionRun?.collaboration?.stage === 'plan_review' ||
+            options.collaboration.review?.stage === 'plan_review' ||
+            !options.collaboration.codeRunId),
+        )
+      // /review @<writable_role>, code_review, and delegated read-only consultations stay
+      // ephemeral_cold; plan_review (and plan-phase replies to the reviewer) resume persistently
+      // while remaining strictly turnWriteAccess='read_only'.
       const turnWriteAccess =
         roleConfig.roleCapability === 'read_only' ||
         isReviewStage ||
@@ -1356,6 +1368,10 @@ export class SendAndSteerCoordinator {
         roleConfig.roleId,
         roleConfig.roleCapability,
         turnWriteAccess,
+        {
+          collaborationStage: options.collaboration?.stage,
+          planReviewReply: isPlanReviewReply(roleConfig.roleId),
+        },
       )
       const skillInvocation = await this.core.skills.prepareSkillInvocation(
         input,
@@ -1663,6 +1679,10 @@ export class SendAndSteerCoordinator {
           effectiveRoleConfig.roleId,
           effectiveRoleConfig.roleCapability,
           liveTurnWriteAccess,
+          {
+            collaborationStage: options.collaboration?.stage,
+            planReviewReply: isPlanReviewReply(effectiveRoleConfig.roleId),
+          },
         )
         if (liveTurnWriteAccess !== turnWriteAccess || liveRolePersistence !== rolePersistence) {
           throw new RunOperationConflictError(
