@@ -102,6 +102,7 @@ export interface CodexAdapterRuntime {
   latestExecutorId: string
   readonly evidenceCacheWork: NativeMemoryReservation
   readonly terminalEvidence: Map<string, Extract<NativeProbeResult, { kind: 'ended' }>>
+  readonly ephemeralTerminalRunIds: Set<string>
   readonly nativeRebuildReceipts: Map<string, NativeRebuildReceipt>
   connection: CodexAppServerConnection | undefined
   connectionStarting: { key: string; task: Promise<CodexAppServerConnection> } | undefined
@@ -1069,6 +1070,79 @@ export function probeIdentity(input: AgentNativeProbeInput): NativeEvidenceIdent
   }
 }
 
+export function readConfirmedTerminalEvidence(
+  terminalEvidence: Map<string, Extract<NativeProbeResult, { kind: 'ended' }>>,
+  input: AgentNativeProbeInput,
+  identity: NativeEvidenceIdentity,
+  connectionExecutorId: string,
+): Extract<NativeProbeResult, { kind: 'ended' }> | undefined {
+  const entry = terminalEvidence.get(input.requestId)
+  if (!entry) return undefined
+  terminalEvidence.delete(input.requestId)
+  terminalEvidence.set(input.requestId, entry)
+  if (
+    entry.identity.nativeSessionId !== input.nativeSessionId ||
+    entry.identity.bindingGeneration !== input.bindingGeneration ||
+    (input.nativeTurnId && entry.identity.nativeTurnId !== input.nativeTurnId)
+  )
+    return undefined
+  return {
+    ...entry,
+    source:
+      entry.identity.executorId === connectionExecutorId ? 'live_terminal' : 'stored_terminal',
+    identity: {
+      ...entry.identity,
+      ...identity,
+      ...(entry.identity.executorId ? { executorId: entry.identity.executorId } : {}),
+    },
+  }
+}
+
+export function resolveEphemeralCodexProbe(
+  runtime: Pick<CodexAdapterRuntime, 'terminalEvidence' | 'executorId'>,
+  connection: CodexAppServerConnection,
+  owner: NativeBackground | undefined,
+  thread: unknown,
+  input: AgentNativeProbeInput,
+  identity: NativeEvidenceIdentity,
+): NativeProbeResult {
+  const status = thread && typeof thread === 'object' ? Reflect.get(thread, 'status') : null
+  const active =
+    Boolean(status) && typeof status === 'object' && Reflect.get(status, 'type') === 'active'
+  if (owner?.connection === connection && input.executorId === owner.connection.executorId) {
+    connection.replayBackgroundNotifications()
+    const replayed = readConfirmedTerminalEvidence(
+      runtime.terminalEvidence,
+      input,
+      identity,
+      connection.executorId,
+    )
+    if (replayed) return replayed
+    if (
+      active &&
+      owner.primaryTurnId &&
+      (!input.nativeTurnId || owner.primaryTurnId === input.nativeTurnId)
+    ) {
+      return {
+        kind: owner.interactions.size ? 'waiting_user' : 'running',
+        identity: {
+          ...identity,
+          nativeTurnId: owner.primaryTurnId,
+          executorId: runtime.executorId,
+        },
+        source: 'live_runtime',
+      }
+    }
+  }
+  return {
+    kind: 'no_evidence',
+    identity,
+    reason: active
+      ? 'The ephemeral native thread still reports active work.'
+      : 'Ephemeral native threads do not retain persisted turn history.',
+  }
+}
+
 export function matchingTurn(turns: unknown, input: AgentNativeProbeInput): object | undefined {
   if (!Array.isArray(turns) || turns.length > 1000) return undefined
   const matches = turns.filter(
@@ -1391,7 +1465,7 @@ export function buildCodexStartupRequest(
     method: 'thread/start',
     params: {
       cwd: input.cwd,
-      ephemeral: false,
+      ephemeral: input.rolePersistence === 'ephemeral_cold',
       allowProviderModelFallback: false,
       config: toolConfig.config,
       ...(readOnly || (input.permissionMode && input.permissionMode !== 'native')

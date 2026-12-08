@@ -703,13 +703,11 @@ export class CodexTurnNativeObserver {
       Reflect.get(eventParams, 'turnId') ??
       (eventTurn && typeof eventTurn === 'object' ? Reflect.get(eventTurn, 'id') : undefined)
     // S3-F2: A root userMessage carrying our exact clientUserMessageId (input.runId) is
-    // cryptographic/ID proof of root Turn ownership after foreground Stop releases before
-    // turn/start ACK arrives (so background interruption can target the exact turn without
-    // half-binding a still-waiting foreground turn/start and dropping its assistant text).
+    // exact ID proof of root Turn ownership after foreground releases before turn/start ACK
+    // arrives (whether due to Stop or RPC timeout, without stealing an active foreground turn/start).
     if (
       root &&
       background.foregroundReleased &&
-      background.stopRequested &&
       !background.primaryTurnId &&
       delivery.phase === 'possibly_delivered' &&
       typeof eventTurnId === 'string' &&

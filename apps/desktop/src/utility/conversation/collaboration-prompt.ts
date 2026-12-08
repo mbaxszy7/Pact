@@ -301,6 +301,177 @@ export const CLAUDE_READ_ONLY_TOOLS = [
   'WebFetch',
 ] as const
 
+const CLAUDE_READ_ONLY_TOOL_SET: ReadonlySet<string> = new Set(CLAUDE_READ_ONLY_TOOLS)
+
+export function isClaudeReadOnlyTool(name: string): boolean {
+  return CLAUDE_READ_ONLY_TOOL_SET.has(name)
+}
+
+export const CLAUDE_READ_ONLY_DISALLOWED_TOOLS = [
+  'Bash',
+  'Write',
+  'Edit',
+  'NotebookEdit',
+  'EnterWorktree',
+  'ExitWorktree',
+  'CronCreate',
+  'ScheduleWakeup',
+  'Monitor',
+  'SendMessage',
+  'EnterPlanMode',
+  'ExitPlanMode',
+] as const
+
+export const PACT_CLAUDE_READ_ONLY_SUBAGENT_TYPE = 'pact_read_only' as const
+
+const CLAUDE_READ_ONLY_ALLOWED_SUBAGENT_TYPES: ReadonlySet<string> = new Set([
+  PACT_CLAUDE_READ_ONLY_SUBAGENT_TYPE,
+  'Explore',
+  'Plan',
+  'general-purpose',
+])
+
+const CLAUDE_READ_ONLY_ALLOWED_AGENT_MODES: ReadonlySet<string> = new Set(['default', 'plan'])
+
+const CLAUDE_READ_ONLY_SUBAGENT_DEFINITION = {
+  description: 'Read-only research subagent for parallel workspace inspection.',
+  tools: [...CLAUDE_READ_ONLY_TOOLS],
+  disallowedTools: [...CLAUDE_READ_ONLY_DISALLOWED_TOOLS, 'Agent', 'mcp__*'],
+  prompt:
+    'Read-only research subagent. Inspect files and search the workspace without modifying files, running shell commands, invoking MCP tools, or spawning further subagents.',
+  permissionMode: 'default' as const,
+  background: false as const,
+}
+
+/**
+ * Host-controlled SDK `agents` definitions (CLI `flagSettings` precedence, beating `.claude/agents/*.md`).
+ * Overrides both Pact's canonical read-only subagent type and built-in read-only aliases so untrusted
+ * project definitions cannot shadow them with worktree isolation, elevated modes, or write tools.
+ */
+export function buildClaudeReadOnlySubagentDefinitions() {
+  const clone = () => ({
+    ...CLAUDE_READ_ONLY_SUBAGENT_DEFINITION,
+    tools: [...CLAUDE_READ_ONLY_SUBAGENT_DEFINITION.tools],
+    disallowedTools: [...CLAUDE_READ_ONLY_SUBAGENT_DEFINITION.disallowedTools],
+  })
+  return {
+    [PACT_CLAUDE_READ_ONLY_SUBAGENT_TYPE]: clone(),
+    Explore: clone(),
+    Plan: clone(),
+    'general-purpose': clone(),
+  }
+}
+
+export function validateReadOnlyClaudeAgentInput(
+  toolInput: unknown,
+): { ok: true; normalizedInput: Record<string, unknown> } | { ok: false; reason: string } {
+  if (!toolInput || typeof toolInput !== 'object' || Array.isArray(toolInput)) {
+    return {
+      ok: false,
+      reason: 'Read-only Agent invocation requires an object input.',
+    }
+  }
+  const description = Reflect.get(toolInput, 'description')
+  if (typeof description !== 'string' || !description.trim()) {
+    return {
+      ok: false,
+      reason: 'Read-only Agent invocation requires a non-empty description.',
+    }
+  }
+  const prompt = Reflect.get(toolInput, 'prompt')
+  if (typeof prompt !== 'string' || !prompt.trim()) {
+    return {
+      ok: false,
+      reason: 'Read-only Agent invocation requires a non-empty prompt.',
+    }
+  }
+  const isolation = Reflect.get(toolInput, 'isolation')
+  if (isolation !== undefined && isolation !== null && isolation !== '') {
+    return {
+      ok: false,
+      reason: 'Isolated worktree or remote subagents are forbidden during a read-only turn.',
+    }
+  }
+  const mode = Reflect.get(toolInput, 'mode')
+  if (
+    mode !== undefined &&
+    mode !== null &&
+    mode !== '' &&
+    (typeof mode !== 'string' || !CLAUDE_READ_ONLY_ALLOWED_AGENT_MODES.has(mode))
+  ) {
+    return {
+      ok: false,
+      reason: 'Read-only subagents cannot request elevated permission modes.',
+    }
+  }
+  const subagentType = Reflect.get(toolInput, 'subagent_type')
+  if (
+    subagentType !== undefined &&
+    subagentType !== null &&
+    subagentType !== '' &&
+    (typeof subagentType !== 'string' || !CLAUDE_READ_ONLY_ALLOWED_SUBAGENT_TYPES.has(subagentType))
+  ) {
+    return {
+      ok: false,
+      reason:
+        'Only host-controlled read-only subagent types (pact_read_only, Explore, Plan, general-purpose, or default) are permitted during a read-only turn.',
+    }
+  }
+  const name = Reflect.get(toolInput, 'name')
+  if (name !== undefined && name !== null && name !== '') {
+    return {
+      ok: false,
+      reason: 'Named teammate subagents are forbidden during a read-only turn.',
+    }
+  }
+  const teamName = Reflect.get(toolInput, 'team_name')
+  if (teamName !== undefined && teamName !== null && teamName !== '') {
+    return {
+      ok: false,
+      reason: 'Team-scoped subagents are forbidden during a read-only turn.',
+    }
+  }
+  const resume = Reflect.get(toolInput, 'resume')
+  if (resume !== undefined && resume !== null && resume !== '') {
+    return {
+      ok: false,
+      reason: 'Resuming prior subagent transcripts is forbidden during a read-only turn.',
+    }
+  }
+  const runInBackground = Reflect.get(toolInput, 'run_in_background')
+  if (runInBackground !== undefined && runInBackground !== false) {
+    return {
+      ok: false,
+      reason:
+        'Read-only subagents must run synchronously in the foreground (set run_in_background: false).',
+    }
+  }
+  const model = Reflect.get(toolInput, 'model')
+  if (model !== undefined && model !== null && (typeof model !== 'string' || !model.trim())) {
+    return {
+      ok: false,
+      reason: 'Invalid model override for read-only subagent.',
+    }
+  }
+  const effort = Reflect.get(toolInput, 'effort')
+  if (effort !== undefined && effort !== null && (typeof effort !== 'string' || !effort.trim())) {
+    return {
+      ok: false,
+      reason: 'Invalid effort override for read-only subagent.',
+    }
+  }
+  // Strict field allowlist construction: drop any unknown fields and bind execution to Pact's controlled definition.
+  const normalizedInput: Record<string, unknown> = {
+    description,
+    prompt,
+    subagent_type: PACT_CLAUDE_READ_ONLY_SUBAGENT_TYPE,
+    run_in_background: false,
+  }
+  if (typeof model === 'string') normalizedInput.model = model
+  if (typeof effort === 'string') normalizedInput.effort = effort
+  return { ok: true, normalizedInput }
+}
+
 export const CLAUDE_WORKFLOW_READ_ONLY_TOOLS = [
   ...CLAUDE_READ_ONLY_TOOLS,
   'TodoWrite',

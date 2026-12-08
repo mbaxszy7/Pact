@@ -465,6 +465,12 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
     let leadDelegationToolNames: string[] = []
     let leadDelegationResponse: { isError?: boolean | undefined; body: unknown } | undefined
     let promptCalls = 0
+    let onActiveTurn:
+      | ((
+          opts: NonNullable<Parameters<typeof claudeQueryFn>[0]['options']>,
+          sessionId: string,
+        ) => Promise<void>)
+      | undefined
     const requestPermission = vi.fn<() => Promise<'allow'>>(async () => 'allow')
     const requestUserInput = vi.fn<
       () => Promise<{ action: 'accept'; values: Record<string, string> }>
@@ -632,6 +638,11 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
               // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic Claude SDK stream fixtures.
               yield okToolResultMsg as unknown as SDKMessage
             }
+            if (onActiveTurn) {
+              const runCheck = onActiveTurn
+              onActiveTurn = undefined
+              await runCheck(opts, sessionId)
+            }
             const assistantMsg = {
               type: 'assistant',
               session_id: sessionId,
@@ -740,6 +751,80 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
     // 2. Same-CLI @advisor (read_only, ephemeral_cold) even when permissionMode='full' is passed!
     const advisorSourceRunId = randomUUID()
     const advisorGrant = randomUUID()
+    let activeCanUseAgentAllow: unknown
+    let activePreToolUseAgentAllow: unknown
+    let activeAbortedCanUseAgentDeny: unknown
+    let activeAbortedPreToolUseAgentDeny: unknown
+    let activeWrongSessionPreToolUseAgentDeny: unknown
+    onActiveTurn = async (activeOpts, activeSessionId) => {
+      const liveSignal = new AbortController().signal
+      const abortedController = new AbortController()
+      abortedController.abort()
+      const liveCanUse = activeOpts.canUseTool!
+      activeCanUseAgentAllow = await liveCanUse(
+        'Agent',
+        {
+          description: 'Analyze shard A',
+          prompt: 'Inspect logs/a.log',
+          subagent_type: 'Explore',
+          unexpected_field: 'must-be-dropped',
+        },
+        { requestId: 'r-agent-ok', toolUseID: 'tu-agent-ok', signal: liveSignal },
+      )
+      activeAbortedCanUseAgentDeny = await liveCanUse(
+        'Agent',
+        { description: 'After stop', prompt: 'Should deny' },
+        {
+          requestId: 'r-agent-aborted',
+          toolUseID: 'tu-agent-aborted',
+          signal: abortedController.signal,
+        },
+      )
+      const liveHook = activeOpts.hooks!.PreToolUse![0]!.hooks[0]!
+      activePreToolUseAgentAllow = await liveHook(
+        {
+          hook_event_name: 'PreToolUse' as const,
+          session_id: activeSessionId,
+          transcript_path: '',
+          cwd,
+          tool_name: 'Agent',
+          tool_input: {
+            description: 'Check shard B',
+            prompt: 'Inspect logs/b.log',
+            unknown_passthrough: 'drop-me',
+          },
+          tool_use_id: 'tu-Agent-live',
+        },
+        'tu-Agent-live',
+        { signal: liveSignal },
+      )
+      activeAbortedPreToolUseAgentDeny = await liveHook(
+        {
+          hook_event_name: 'PreToolUse' as const,
+          session_id: activeSessionId,
+          transcript_path: '',
+          cwd,
+          tool_name: 'Agent',
+          tool_input: { description: 'After stop', prompt: 'Should deny' },
+          tool_use_id: 'tu-Agent-aborted',
+        },
+        'tu-Agent-aborted',
+        { signal: abortedController.signal },
+      )
+      activeWrongSessionPreToolUseAgentDeny = await liveHook(
+        {
+          hook_event_name: 'PreToolUse' as const,
+          session_id: 'foreign-session-id',
+          transcript_path: '',
+          cwd,
+          tool_name: 'Agent',
+          tool_input: { description: 'Foreign session', prompt: 'Should deny' },
+          tool_use_id: 'tu-Agent-foreign',
+        },
+        'tu-Agent-foreign',
+        { signal: liveSignal },
+      )
+    }
     await collectEvents(
       adapter.run(
         {
@@ -791,7 +876,45 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
     expect(advisorOpts?.permissionMode).toBe('default')
     expect(advisorOpts?.allowDangerouslySkipPermissions).toBeUndefined()
     expect(advisorOpts?.strictMcpConfig).toBe(true)
-    expect(advisorOpts?.tools).toEqual(['Read', 'Grep', 'Glob', 'LS', 'WebSearch', 'WebFetch'])
+    expect(advisorOpts?.tools).toEqual([
+      'Read',
+      'Grep',
+      'Glob',
+      'LS',
+      'WebSearch',
+      'WebFetch',
+      'Agent',
+    ])
+    expect(advisorOpts?.disallowedTools).toEqual(
+      expect.arrayContaining([
+        'Bash',
+        'Write',
+        'Edit',
+        'NotebookEdit',
+        'EnterWorktree',
+        'ExitWorktree',
+        'EnterPlanMode',
+        'ExitPlanMode',
+      ]),
+    )
+    // Task is an SDK alias for Agent: neither Task nor Agent may be disallowed on root read-only turns.
+    expect(advisorOpts?.disallowedTools).not.toContain('Task')
+    expect(advisorOpts?.disallowedTools).not.toContain('Agent')
+    // Host-controlled SDK agents override pact_read_only and built-in read-only types above repo .claude/agents/*.md.
+    expect(Object.keys(advisorOpts?.agents ?? {}).toSorted()).toEqual([
+      'Explore',
+      'Plan',
+      'general-purpose',
+      'pact_read_only',
+    ])
+    for (const def of Object.values(advisorOpts?.agents ?? {})) {
+      expect(def.tools).toEqual(['Read', 'Grep', 'Glob', 'LS', 'WebSearch', 'WebFetch'])
+      expect(def.disallowedTools).toEqual(
+        expect.arrayContaining(['Bash', 'Write', 'Edit', 'Agent', 'mcp__*']),
+      )
+      expect(def.permissionMode).toBe('default')
+      expect(def.background).toBe(false)
+    }
     expect(Object.keys(advisorOpts?.mcpServers ?? {})).toEqual([
       PACT_MCP_SERVER_NAMES.specialistSource,
     ])
@@ -803,9 +926,109 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       'Audit invariants without modifying files.',
     )
 
-    // Verify canUseTool hard-denies Write, Bash, and AskUserQuestion without surfacing prompts!
+    // Verify canUseTool & PreToolUse allowed validated root Agent DURING the active turn (with
+    // strict allowlist normalization), configured fail-closed onFailure:'block', AND deny Agent
+    // once aborted/stopped, on foreign session_id, or after turn completion!
+    expect(advisorOpts.hooks!.PreToolUse![0]!.onFailure).toBe('block')
+    expect(activeCanUseAgentAllow).toEqual({
+      behavior: 'allow',
+      toolUseID: 'tu-agent-ok',
+      updatedInput: {
+        description: 'Analyze shard A',
+        prompt: 'Inspect logs/a.log',
+        subagent_type: 'pact_read_only',
+        run_in_background: false,
+      },
+    })
+    expect(getStringField(activeAbortedCanUseAgentDeny, 'behavior')).toBe('deny')
+    expect(activePreToolUseAgentAllow).toEqual({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'allow',
+        updatedInput: {
+          description: 'Check shard B',
+          prompt: 'Inspect logs/b.log',
+          subagent_type: 'pact_read_only',
+          run_in_background: false,
+        },
+      },
+    })
+    expect(
+      getStringField(
+        getField(activeAbortedPreToolUseAgentDeny, 'hookSpecificOutput'),
+        'permissionDecision',
+      ),
+    ).toBe('deny')
+    expect(
+      getStringField(
+        getField(activeWrongSessionPreToolUseAgentDeny, 'hookSpecificOutput'),
+        'permissionDecision',
+      ),
+    ).toBe('deny')
+
     const canUseTool = advisorOpts.canUseTool!
     const permSignal = new AbortController().signal
+    // After the turn has completed/released, even a syntactically valid Agent call is denied.
+    const postTerminalCanUseDeny = await canUseTool(
+      'Agent',
+      { description: 'Late agent', prompt: 'After terminal' },
+      { requestId: 'r-agent-late', toolUseID: 'tu-agent-late', signal: permSignal },
+    )
+    expect(postTerminalCanUseDeny?.behavior).toBe('deny')
+    const deniedAgentResults = await Promise.all(
+      (
+        [
+          ['nested-agent', { description: 'Nested', prompt: 'Recurse' }, { agentID: 'sub-1' }],
+          [
+            'worktree-isolation',
+            { description: 'Mutate', prompt: 'Edit', isolation: 'worktree' },
+            undefined,
+          ],
+          [
+            'remote-isolation',
+            { description: 'Cloud', prompt: 'Run', isolation: 'remote' },
+            undefined,
+          ],
+          [
+            'bypass-mode',
+            { description: 'Escalate', prompt: 'Edit', mode: 'bypassPermissions' },
+            undefined,
+          ],
+          [
+            'accept-edits-mode',
+            { description: 'Edit', prompt: 'Edit', mode: 'acceptEdits' },
+            undefined,
+          ],
+          [
+            'custom-subagent',
+            { description: 'Repo agent', prompt: 'Run', subagent_type: 'custom-writer' },
+            undefined,
+          ],
+          [
+            'named-teammate',
+            { description: 'Named', prompt: 'Spawn teammate', name: 'helper-1' },
+            undefined,
+          ],
+          [
+            'background-agent',
+            { description: 'Async', prompt: 'Bg', run_in_background: true },
+            undefined,
+          ],
+          ['team-agent', { description: 'Team', prompt: 'Join', team_name: 'team-1' }, undefined],
+          ['resume-agent', { description: 'Resume', prompt: 'Old', resume: 'prev-1' }, undefined],
+        ] as const
+      ).map(([label, badInput, extraOpts]) =>
+        canUseTool('Agent', badInput, {
+          requestId: `r-agent-${label}`,
+          toolUseID: `tu-agent-${label}`,
+          signal: permSignal,
+          ...extraOpts,
+        }),
+      ),
+    )
+    for (const deniedAgent of deniedAgentResults) {
+      expect(deniedAgent?.behavior).toBe('deny')
+    }
     const writeDeny = await canUseTool(
       'Write',
       { file_path: join(cwd, 'evil.txt'), content: 'x' },
@@ -827,17 +1050,22 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
     expect(requestPermission).not.toHaveBeenCalled()
     expect(requestUserInput).not.toHaveBeenCalled()
 
-    // Verify PreToolUse hook ALSO hard-denies Write/Bash/delegate_role even when !workflow, while allowing Read!
+    // Verify PreToolUse hook allows validated root Agent + strictly read-only subagent tools,
+    // while hard-denying Write/Bash/delegate_role, escalated Agent inputs, nested Agent, and subagent MCP/write calls!
     const preToolUseHook = advisorOpts.hooks!.PreToolUse![0]!.hooks[0]!
-    const runHook = async (toolName: string) => {
+    const runHook = async (
+      toolName: string,
+      options?: { toolInput?: unknown; agentId?: string },
+    ) => {
       const hookInput = {
         hook_event_name: 'PreToolUse' as const,
         session_id: 'sid',
         transcript_path: '',
         cwd,
         tool_name: toolName,
-        tool_input: {},
+        tool_input: options?.toolInput ?? {},
         tool_use_id: `tu-${toolName}`,
+        ...(options?.agentId ? { agent_id: options.agentId } : {}),
       }
       return preToolUseHook(hookInput, `tu-${toolName}`, { signal: permSignal })
     }
@@ -854,6 +1082,58 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       ),
     ).toBe('deny')
     expect(await runHook('Read')).toEqual({})
+    // After the turn has ended/released, PreToolUse must also deny late Agent invocations.
+    expect(
+      getStringField(
+        getField(
+          await runHook('Agent', {
+            toolInput: { description: 'Late shard', prompt: 'After turn end' },
+          }),
+          'hookSpecificOutput',
+        ),
+        'permissionDecision',
+      ),
+    ).toBe('deny')
+    const badAgentHookResults = await Promise.all(
+      [
+        { description: 'Worktree', prompt: 'Edit', isolation: 'worktree' },
+        { description: 'Remote', prompt: 'Run', isolation: 'remote' },
+        { description: 'Bypass', prompt: 'Edit', mode: 'bypassPermissions' },
+        { description: 'Auto', prompt: 'Edit', mode: 'auto' },
+        { description: 'Custom', prompt: 'Load repo agent', subagent_type: 'custom-writer' },
+        { description: 'Fork', prompt: 'Fork parent', subagent_type: 'fork' },
+        { description: 'Named', prompt: 'Teammate', name: 'teammate-1' },
+        { description: 'Async', prompt: 'Bg', run_in_background: true },
+        { description: 'Team', prompt: 'Join', team_name: 'team-1' },
+        { description: 'Resume', prompt: 'Old', resume: 'agent-old' },
+        { description: '', prompt: 'Missing description' },
+        { description: 'Missing prompt', prompt: '   ' },
+        ['not-an-object'],
+      ].map((badAgentInput) => runHook('Agent', { toolInput: badAgentInput })),
+    )
+    for (const res of badAgentHookResults) {
+      expect(getStringField(getField(res, 'hookSpecificOutput'), 'permissionDecision')).toBe('deny')
+    }
+    // Depth-1 subagent (agent_id present): ONLY CLAUDE_READ_ONLY_TOOLS allowed; nested Agent, writes, Bash, MCP denied.
+    expect(await runHook('Read', { agentId: 'sub-1' })).toEqual({})
+    expect(await runHook('Grep', { agentId: 'sub-1' })).toEqual({})
+    expect(await runHook('Glob', { agentId: 'sub-1' })).toEqual({})
+    const forbiddenSubagentResults = await Promise.all(
+      [
+        'Agent',
+        'Task',
+        'Write',
+        'Edit',
+        'Bash',
+        'AskUserQuestion',
+        'TodoWrite',
+        'mcp__pact_specialist_source__read_collaboration_source',
+        'mcp__pact_lead__delegate_role',
+      ].map((forbiddenSubagentTool) => runHook(forbiddenSubagentTool, { agentId: 'sub-1' })),
+    )
+    for (const res of forbiddenSubagentResults) {
+      expect(getStringField(getField(res, 'hookSpecificOutput'), 'permissionDecision')).toBe('deny')
+    }
 
     // Verify read-only @advisor declines MCP elicitation without prompting user.
     const advisorElicit = advisorOpts.onElicitation!
@@ -935,6 +1215,8 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       expect(planOpts?.permissionMode).toBe('plan')
       expect(planOpts?.allowDangerouslySkipPermissions).toBeUndefined()
       expect(planOpts?.strictMcpConfig).toBe(true)
+      expect(planOpts?.disallowedTools).toEqual(['Agent'])
+      expect(planOpts?.agents).toBeUndefined()
       expect(planOpts?.tools).toEqual([
         'Read',
         'Grep',
@@ -980,6 +1262,34 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       expect(
         getStringField(
           getField(await runPlanHook('Write'), 'hookSpecificOutput'),
+          'permissionDecision',
+        ),
+      ).toBe('deny')
+      expect(
+        getStringField(
+          getField(await runPlanHook('Agent'), 'hookSpecificOutput'),
+          'permissionDecision',
+        ),
+      ).toBe('deny')
+      expect(
+        getStringField(
+          getField(
+            await planHook(
+              {
+                hook_event_name: 'PreToolUse' as const,
+                session_id: 'sid-plan',
+                transcript_path: '',
+                cwd,
+                tool_name: 'Read',
+                tool_input: {},
+                tool_use_id: 'tu-plan-sub',
+                agent_id: 'sub-plan-1',
+              },
+              'tu-plan-sub',
+              { signal: permSignal },
+            ),
+            'hookSpecificOutput',
+          ),
           'permissionDecision',
         ),
       ).toBe('deny')
@@ -1380,8 +1690,11 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         }),
       ])
 
+      const leadStart = threadStarts[0]!
+      expect(getBooleanField(leadStart, 'ephemeral')).toBe(false)
       const advisorStart = threadStarts[1]!
       const advisorCfg = getField(advisorStart, 'config')
+      expect(getBooleanField(advisorStart, 'ephemeral')).toBe(true)
       expect(getStringField(advisorStart, 'sandbox')).toBe('read-only')
       expect(getStringField(advisorStart, 'approvalPolicy')).toBe('never')
       expect(getStringField(advisorStart, 'approvalsReviewer')).toBe('user')
@@ -1441,7 +1754,392 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
           ),
         ),
       ).rejects.toThrow(/different session role/u)
+      // 4. Probing an ephemeral Codex thread returns no_evidence cleanly without invoking thread/turns/list or thread/items/list!
+      const ephemeralMethods: string[] = []
+      harness.onFrame((frame) => {
+        const method = getStringField(frame, 'method')
+        const id = getField(frame, 'id')
+        if (!method) return
+        if (method === 'thread/turns/list' || method === 'thread/items/list') {
+          ephemeralMethods.push(method)
+          harness.send({
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32_600, message: `ephemeral threads do not support ${method}` },
+          })
+          return
+        }
+        if (method === 'thread/read') {
+          const params = getField(frame, 'params')
+          const tid = getStringField(params, 'threadId')
+          if (tid === 'th-advisor-cold-1') {
+            harness.send({
+              jsonrpc: '2.0',
+              id,
+              result: {
+                thread: {
+                  id: 'th-advisor-cold-1',
+                  ephemeral: true,
+                  path: null,
+                  status: { type: 'idle' },
+                },
+              },
+            })
+          }
+        }
+      })
+      const ephemeralProbe = await adapter.probeNativeStatus(
+        {
+          sessionId,
+          agentId: 'codex',
+          requestId: randomUUID(),
+          runId: randomUUID(),
+          nativeSessionId: 'th-advisor-cold-1',
+          bindingGeneration: 1,
+          cwd,
+          model: null,
+          effort: null,
+        },
+        new AbortController().signal,
+      )
+      expect(ephemeralProbe).toMatchObject({
+        kind: 'no_evidence',
+        reason: 'Ephemeral native threads do not retain persisted turn history.',
+      })
+      expect(ephemeralMethods).toEqual([])
     } finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('recovers Codex ephemeral turn/start lost-ACK completion via unique clientId without Stop and preserves cached terminalEvidence across App Server reconnect', async () => {
+    const cwd = await makeTempDir('pact-s3-codex-ephemeral-recovery-')
+    vi.useFakeTimers()
+    const sessionId = randomUUID()
+    let spawnCount = 0
+    const harnesses: Array<ReturnType<typeof createFakeProcessHarness>> = []
+    const methodsBySpawn: Array<{ spawn: number; method: string }> = []
+
+    const adapter = new CodexAgentAdapter('/fake/codex', () => {
+      spawnCount += 1
+      const currentSpawn = spawnCount
+      const harness = createFakeProcessHarness()
+      harnesses.push(harness)
+
+      harness.onFrame((frame) => {
+        const id = getField(frame, 'id')
+        const method = getStringField(frame, 'method')
+        if (!method) return
+        methodsBySpawn.push({ spawn: currentSpawn, method })
+
+        if (method === 'initialize') {
+          harness.send({ jsonrpc: '2.0', id, result: { userAgent: 'codex-test/0.171.0' } })
+          return
+        }
+        if (method === 'config/read') {
+          harness.send({ jsonrpc: '2.0', id, result: { config: {} } })
+          return
+        }
+        if (method === 'thread/start') {
+          const params = getField(frame, 'params')
+          const isEphemeral = getBooleanField(params, 'ephemeral') === true
+          const tid = isEphemeral
+            ? `th-ephemeral-spawn-${currentSpawn}`
+            : `th-persistent-spawn-${currentSpawn}`
+          harness.send({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              thread: {
+                id: tid,
+                ephemeral: isEphemeral,
+                path: isEphemeral ? null : `/tmp/${tid}.jsonl`,
+                status: { type: 'idle' },
+              },
+              model: 'gpt-5.4',
+              reasoningEffort: 'high',
+              approvalPolicy: isEphemeral ? 'never' : 'on-request',
+              approvalsReviewer: 'user',
+              sandbox: isEphemeral
+                ? { type: 'readOnly', networkAccess: false }
+                : { type: 'workspaceWrite', writableRoots: [], networkAccess: false },
+            },
+          })
+          return
+        }
+        if (method === 'turn/start') {
+          if (currentSpawn === 1) {
+            // Spawn 1: intentionally withhold turn/start ACK to simulate a genuine non-Stop RPC timeout!
+            return
+          }
+          const params = getField(frame, 'params')
+          const tid = getStringField(params, 'threadId') ?? ''
+          const turnId = `turn-persistent-${currentSpawn}`
+          harness.send({ jsonrpc: '2.0', id, result: { turn: { id: turnId } } })
+          harness.send({
+            jsonrpc: '2.0',
+            method: 'item/completed',
+            params: {
+              threadId: tid,
+              turnId,
+              item: { id: 'msg-p-1', type: 'agentMessage', text: 'Persistent answer' },
+            },
+          })
+          harness.send({
+            jsonrpc: '2.0',
+            method: 'turn/completed',
+            params: { threadId: tid, turn: { id: turnId, status: 'completed' } },
+          })
+          return
+        }
+        if (method === 'thread/read') {
+          const params = getField(frame, 'params')
+          const tid = getStringField(params, 'threadId')
+          if (currentSpawn === 1 && tid === 'th-ephemeral-spawn-1') {
+            harness.send({
+              jsonrpc: '2.0',
+              id,
+              result: {
+                thread: {
+                  id: tid,
+                  ephemeral: true,
+                  path: null,
+                  status: { type: 'idle' },
+                },
+              },
+            })
+            return
+          }
+          // Spawn 2 (fresh App Server after disconnect): ephemeral thread no longer exists.
+          harness.send({
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32_600, message: `thread not found: ${tid}` },
+          })
+          return
+        }
+        if (method === 'thread/turns/list' || method === 'thread/items/list') {
+          harness.send({
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32_600, message: `ephemeral threads do not support ${method}` },
+          })
+        }
+      })
+
+      return harness.child
+    })
+
+    try {
+      const runId = randomUUID()
+      const abortController = new AbortController()
+      let observedExecutorId: string | undefined
+
+      const runPromise = collectEvents(
+        adapter.run(
+          {
+            runId,
+            sessionId,
+            roleId: BUILTIN_ADVISOR_ROLE_ID,
+            roleSlug: 'advisor',
+            roleCapability: 'read_only',
+            rolePersistence: 'ephemeral_cold',
+            turnWriteAccess: 'read_only',
+            subagentDepth: 1,
+            permissionMode: 'full',
+            cwd,
+            model: 'gpt-5.4',
+            effort: 'high',
+            promptEnvelope: {
+              version: 'pact-agent-prompt-v1',
+              sessionId,
+              message: { id: randomUUID(), content: 'Ephemeral lost-ACK check' },
+              comments: [],
+            },
+            host: {
+              lifecycle: {
+                recordExecutor: (executorId) => {
+                  observedExecutorId = executorId
+                },
+              },
+            },
+          },
+          abortController.signal,
+        ),
+      ).catch((error: unknown) => error)
+
+      // Advance fake timers so turn/start hits its genuine RPC timeout WITHOUT aborting signal (non-Stop!).
+      for (
+        let tick = 0;
+        tick < 10 && !methodsBySpawn.some((e) => e.method === 'turn/start');
+        tick += 1
+      ) {
+        // oxlint-disable-next-line no-await-in-loop -- Step microtasks/fake timers until turn/start reaches fake child.
+        await vi.advanceTimersByTimeAsync(10)
+      }
+      expect(methodsBySpawn.some((entry) => entry.method === 'turn/start')).toBe(true)
+      await vi.advanceTimersByTimeAsync(35_000)
+      const runOutcome = await runPromise
+      expect(runOutcome).toMatchObject({ kind: 'unknown_delivery' })
+      expect(abortController.signal.aborted).toBe(false)
+      expect(observedExecutorId).toBeTruthy()
+      expect(adapter.hasActiveBackgroundWork(runId)).toBe(true)
+
+      const spawn1 = harnesses[0]!
+      // 1. Foreign clientId notification must NOT bind or confirm this run!
+      spawn1.send({
+        jsonrpc: '2.0',
+        method: 'item/started',
+        params: {
+          threadId: 'th-ephemeral-spawn-1',
+          turnId: 'turn-foreign-99',
+          item: { type: 'userMessage', clientId: randomUUID() },
+        },
+      })
+      spawn1.send({
+        jsonrpc: '2.0',
+        method: 'turn/completed',
+        params: {
+          threadId: 'th-ephemeral-spawn-1',
+          turn: { id: 'turn-foreign-99', status: 'completed' },
+        },
+      })
+      await vi.advanceTimersByTimeAsync(10)
+      const foreignProbe = await adapter.probeNativeStatus(
+        {
+          sessionId,
+          agentId: 'codex',
+          requestId: runId,
+          runId,
+          nativeSessionId: 'th-ephemeral-spawn-1',
+          bindingGeneration: 1,
+          executorId: observedExecutorId,
+          cwd,
+          model: null,
+          effort: null,
+        },
+        new AbortController().signal,
+      )
+      expect(foreignProbe.kind).toBe('no_evidence')
+      expect(adapter.hasActiveBackgroundWork(runId)).toBe(true)
+
+      // 2. Deliver the exact matching clientId echo + answer + completion: observer immediately
+      // binds, captures terminalEvidence, and releases background work WITHOUT waiting for Check!
+      spawn1.send({
+        jsonrpc: '2.0',
+        method: 'item/started',
+        params: {
+          threadId: 'th-ephemeral-spawn-1',
+          turnId: 'turn-ephemeral-1',
+          item: { type: 'userMessage', clientId: runId },
+        },
+      })
+      spawn1.send({
+        jsonrpc: '2.0',
+        method: 'item/completed',
+        params: {
+          threadId: 'th-ephemeral-spawn-1',
+          turnId: 'turn-ephemeral-1',
+          item: { id: 'msg-ephemeral-1', type: 'agentMessage', text: 'Recovered ephemeral answer' },
+        },
+      })
+      spawn1.send({
+        jsonrpc: '2.0',
+        method: 'turn/completed',
+        params: {
+          threadId: 'th-ephemeral-spawn-1',
+          turn: { id: 'turn-ephemeral-1', status: 'completed' },
+        },
+      })
+      await vi.advanceTimersByTimeAsync(10)
+      expect(adapter.hasActiveBackgroundWork(runId)).toBe(false)
+      expect(methodsBySpawn.some((entry) => entry.method === 'turn/interrupt')).toBe(false)
+
+      // 3. Disconnect spawn 1 BEFORE the first Check: cached ephemeral terminalEvidence MUST still survive!
+      await vi.advanceTimersByTimeAsync(6 * 60 * 1000)
+
+      const afterDisconnectProbe = await adapter.probeNativeStatus(
+        {
+          sessionId,
+          agentId: 'codex',
+          requestId: runId,
+          runId,
+          nativeSessionId: 'th-ephemeral-spawn-1',
+          bindingGeneration: 1,
+          executorId: observedExecutorId,
+          cwd,
+          model: null,
+          effort: null,
+        },
+        new AbortController().signal,
+      )
+      expect(afterDisconnectProbe).toMatchObject({
+        kind: 'ended',
+        outcome: 'completed',
+        source: 'stored_terminal',
+        identity: {
+          nativeSessionId: 'th-ephemeral-spawn-1',
+          nativeTurnId: 'turn-ephemeral-1',
+          executorId: observedExecutorId,
+        },
+        output: {
+          text: 'Recovered ephemeral answer',
+          completeness: 'complete',
+        },
+      })
+      expect(spawnCount).toBe(1)
+      expect(
+        methodsBySpawn.some(
+          (entry) => entry.method === 'thread/turns/list' || entry.method === 'thread/items/list',
+        ),
+      ).toBe(false)
+
+      // 4. Persistent thread WITH cached terminalEvidence whose native thread was deleted MUST
+      // still call thread/read and report missing (never returning stale ended for a broken binding)!
+      const persistentRunId = randomUUID()
+      await collectEvents(
+        adapter.run(
+          {
+            runId: persistentRunId,
+            sessionId,
+            roleId: LEAD_ROLE_ID,
+            roleSlug: LEAD_ROLE_ID,
+            roleCapability: 'write',
+            rolePersistence: 'persistent',
+            turnWriteAccess: 'write',
+            subagentDepth: 0,
+            permissionMode: 'native',
+            cwd,
+            model: 'gpt-5.4',
+            effort: 'high',
+            promptEnvelope: {
+              version: 'pact-agent-prompt-v1',
+              sessionId,
+              message: { id: randomUUID(), content: 'Persistent turn before deletion' },
+              comments: [],
+            },
+          },
+          new AbortController().signal,
+        ),
+      )
+      const persistentProbe = await adapter.probeNativeStatus(
+        {
+          sessionId,
+          agentId: 'codex',
+          requestId: persistentRunId,
+          runId: persistentRunId,
+          nativeSessionId: 'th-persistent-spawn-2',
+          bindingGeneration: 1,
+          cwd,
+          model: null,
+          effort: null,
+        },
+        new AbortController().signal,
+      )
+      expect(persistentProbe).toMatchObject({ kind: 'missing', source: 'native_error' })
+      expect(spawnCount).toBe(2)
+    } finally {
+      vi.useRealTimers()
       await adapter.dispose()
     }
   })

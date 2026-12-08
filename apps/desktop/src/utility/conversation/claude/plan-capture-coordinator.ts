@@ -45,7 +45,11 @@ import {
   claudePlanSubmissionFingerprint,
 } from '../claude-native-plan'
 import { mergeWorkflowInput, readWorkflowReview } from '../collaboration-answer'
-import { collaborationToolAllowed } from '../collaboration-prompt'
+import {
+  collaborationToolAllowed,
+  isClaudeReadOnlyTool,
+  validateReadOnlyClaudeAgentInput,
+} from '../collaboration-prompt'
 import { workspaceRelativePath } from '../native-file-changes'
 import { isRequestUuid } from './permissions-and-settings'
 
@@ -63,6 +67,7 @@ export interface ClaudePlanCaptureHost {
   readonly readOnlyStage: boolean
   readonly effectiveReadOnly: boolean
   readonly allowLeadInteractiveQuestions: boolean
+  readonly allowReadOnlySubagents: boolean
   readonly delegateRoleAllowed: boolean
   readonly peerServerName: string
   readonly titleToolName: string
@@ -1102,6 +1107,7 @@ export class ClaudePlanCaptureCoordinator {
       readOnlyStage,
       effectiveReadOnly,
       allowLeadInteractiveQuestions,
+      allowReadOnlySubagents,
       delegateRoleAllowed,
       peerServerName,
       retentionToolName,
@@ -1111,8 +1117,9 @@ export class ClaudePlanCaptureCoordinator {
     return {
       PreToolUse: [
         {
+          ...(effectiveReadOnly ? { onFailure: 'block' as const } : {}),
           hooks: [
-            async (hook) => {
+            async (hook, _toolUseId, hookOptions) => {
               if (hook.hook_event_name !== 'PreToolUse') return {}
               // Invariant I5: strictly deny subagent or unauthorized delegate_role invocations even in full mode.
               const isDelegateRoleTool =
@@ -1131,6 +1138,51 @@ export class ClaudePlanCaptureCoordinator {
               }
               if (!workflow) {
                 if (!effectiveReadOnly) return {}
+                if (hook.agent_id) {
+                  if (isClaudeReadOnlyTool(hook.tool_name)) return {}
+                  return {
+                    hookSpecificOutput: {
+                      hookEventName: 'PreToolUse' as const,
+                      permissionDecision: 'deny' as const,
+                      permissionDecisionReason:
+                        'Read-only subagents may only use built-in read-only inspection tools (Read, Grep, Glob, LS, WebSearch, WebFetch) and cannot spawn nested subagents or invoke Pact/MCP tools.',
+                    },
+                  }
+                }
+                if (allowReadOnlySubagents && hook.tool_name === 'Agent') {
+                  if (
+                    this.host.signal.aborted ||
+                    hookOptions.signal.aborted ||
+                    this.host.isTerminalOrReleased() ||
+                    hook.session_id !== resolvedSessionId
+                  ) {
+                    return {
+                      hookSpecificOutput: {
+                        hookEventName: 'PreToolUse' as const,
+                        permissionDecision: 'deny' as const,
+                        permissionDecisionReason:
+                          'Cannot spawn read-only subagents after the active root turn has stopped or ended.',
+                      },
+                    }
+                  }
+                  const validation = validateReadOnlyClaudeAgentInput(hook.tool_input)
+                  if (validation.ok) {
+                    return {
+                      hookSpecificOutput: {
+                        hookEventName: 'PreToolUse' as const,
+                        permissionDecision: 'allow' as const,
+                        updatedInput: validation.normalizedInput,
+                      },
+                    }
+                  }
+                  return {
+                    hookSpecificOutput: {
+                      hookEventName: 'PreToolUse' as const,
+                      permissionDecision: 'deny' as const,
+                      permissionDecisionReason: validation.reason,
+                    },
+                  }
+                }
                 const allowed =
                   !['Agent', 'Task', 'EnterPlanMode', 'ExitPlanMode'].includes(hook.tool_name) &&
                   collaborationToolAllowed(hook.tool_name, peerServerName, {
@@ -1144,6 +1196,16 @@ export class ClaudePlanCaptureCoordinator {
                     permissionDecision: 'deny' as const,
                     permissionDecisionReason:
                       'This turn is physically read-only. Only read-only inspection and authorized Pact tools are permitted.',
+                  },
+                }
+              }
+              if (hook.agent_id && (readOnlyStage || effectiveReadOnly)) {
+                return {
+                  hookSpecificOutput: {
+                    hookEventName: 'PreToolUse' as const,
+                    permissionDecision: 'deny' as const,
+                    permissionDecisionReason:
+                      'Subagent tool execution is not permitted during this read-only workflow stage.',
                   },
                 }
               }

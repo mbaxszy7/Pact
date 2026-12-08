@@ -862,7 +862,13 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
     ]
     const renderedPrompt = buildLeadCompactRosterPrompt([defaultBuiltInAdvisorRole('codex')])
     expect(renderedPrompt).toContain('Respect user-configured role ownership')
+    expect(renderedPrompt).toContain('native read-only subagents in parallel')
     expect(renderedPrompt).not.toContain('only when an isolated submodule')
+    const renderedReadOnlyLeadPrompt = buildLeadCompactRosterPrompt(
+      [defaultBuiltInAdvisorRole('codex')],
+      { leadReadOnly: true },
+    )
+    expect(renderedReadOnlyLeadPrompt).toContain('native read-only subagents in parallel')
 
     const renderedBytes = utf8ByteLength(buildLeadCompactRosterPrompt(rolesNearLimit))
     expect(renderedBytes).toBeGreaterThan(MAX_COMPACT_ROSTER_BYTES)

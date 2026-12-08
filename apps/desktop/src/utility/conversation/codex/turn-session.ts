@@ -218,6 +218,7 @@ export class CodexTurnSession {
     clearTimeout(this.runtime.idleTimer)
     this.runtime.idleTimer = undefined
     this.runtime.terminalEvidence.delete(input.runId)
+    this.runtime.ephemeralTerminalRunIds.delete(input.runId)
     this.runtime.admitEvidenceCache()
     let connection: CodexAppServerConnection | undefined
     let recoveryConfiguration: { model: string; effort: string | null; policy: object } | undefined
@@ -1753,11 +1754,7 @@ export class CodexTurnSession {
     } finally {
       foregroundScope.dispose()
       background.foregroundReleased = true
-      if (
-        background.stopRequested &&
-        !background.primaryTurnId &&
-        delivery.phase === 'possibly_delivered'
-      ) {
+      if (!background.primaryTurnId && delivery.phase === 'possibly_delivered') {
         observer.drainPendingOwnedFacts(false)
       }
       observer.handoffUndeliveredTerminalSnapshot()
