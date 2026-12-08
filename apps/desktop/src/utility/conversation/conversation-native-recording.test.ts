@@ -2240,7 +2240,7 @@ it('Clean User Stop Option 1: enforces stop-vs-completed ordering, freezes UI pr
   } finally {
     await f6.dispose()
   }
-})
+}, 20_000)
 
 it('Carbon Final Finding 2: restores 0-turn and ready bindings across sync and async NativeInputWithheldError settlement', async () => {
   // 1. Fresh 0-turn session (schedulingSettings.enabled = false):

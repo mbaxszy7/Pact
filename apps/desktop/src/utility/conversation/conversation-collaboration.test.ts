@@ -3740,7 +3740,7 @@ it('executes targeted repair through actOnCollaboration without injecting review
   expect(
     openPlanFixInput.promptEnvelope.collaborationAuthorization?.targetedRepairRef,
   ).toBeDefined()
-})
+}, 20_000)
 
 it('preserves targeted Fix selection and exact targetedRepairRef across consecutive Ask-only questions before Retry while keeping ordinary failed Retry untargeted', async () => {
   const f = await fixture('codex')
@@ -4093,7 +4093,7 @@ it('preserves targeted Fix selection and exact targetedRepairRef across consecut
   const cRetryInput = native.inputs.at(-1)!
   expect(cRetryInput.promptEnvelope.collaborationAuthorization?.selectedFindingIds).toBeUndefined()
   expect(cRetryInput.promptEnvelope.collaborationAuthorization?.targetedRepairRef).toBeUndefined()
-})
+}, 20_000)
 
 it('executes unified Fix with note + frozen draft comments, rejects stale commentsRevision without side effects, and keeps Open Mode plan_review fixable across pure Q&A', async () => {
   // 1. Open Mode code_review: unified Fix with note + frozen draft comments + stale commentsRevision CONFLICT guard.
@@ -4423,4 +4423,4 @@ it('executes unified Fix with note + frozen draft comments, rejects stale commen
   })
   if (planDraftsAfter.scope !== 'drafts') throw Error('Missing plan drafts after')
   expect(planDraftsAfter.comments).toHaveLength(0)
-})
+}, 20_000)

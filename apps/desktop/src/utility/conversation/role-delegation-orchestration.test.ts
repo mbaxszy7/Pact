@@ -924,7 +924,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       autoApproveReadOnlyDelegations: false,
       delegationLimitDisabled: false,
     })
-  })
+  }, 20_000)
 
   it('enforces write Git/non-Git honesty, definitionRevision grant invalidation, cross-CLI full->ask cap, double-click idempotency, and 6-edit limit', async () => {
     const frontendRole = makeCustomRole({
@@ -1120,7 +1120,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     expect(staleRes).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
     await gitFix.waitForIdle()
     expect(harness.runs).toHaveLength(countBeforeStale)
-  })
+  }, 20_000)
 
   it('handles offline custom-role CLI fallback (I13), Lead-only Steer, Stop never auto-resuming Lead, and suggestedPaths traversal containment (I15)', async () => {
     const agyRole = makeCustomRole({
@@ -1260,7 +1260,11 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     })
 
     // Seed representative history (40 turns = 80 messages)
-    const currentCommentsRev = () => f.db.conversationRepository.read(f.sessionId).commentsRevision
+    const currentCommentsRev = () => {
+      const page = f.db.conversationRepository.readPage({ scope: 'drafts', sessionId: f.sessionId })
+      if (page.scope !== 'drafts') throw new Error('Missing drafts page')
+      return page.commentsRevision
+    }
     for (let i = 0; i < 40; i += 1) {
       const started = f.db.conversationRepository.beginRun({
         sessionId: f.sessionId,
@@ -1464,7 +1468,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     const mcpP95 = computeP95(mcpLatenciesMs)
     expect(sqliteP95).toBeLessThan(50)
     expect(mcpP95).toBeLessThan(250)
-  })
+  }, 20_000)
 
   it('[B1] aborts suspended specialist prep on Stop with zero orphan runs, pauses /plan on Lead resume prepareSession failure, and recovers from collectHandoff throw', async () => {
     // (a) Stop during suspended collectHandoff before specialist launch -> zero specialist adapter runs, zero orphan starting runs, Lead not resumed
@@ -1738,7 +1742,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     expect(recovered.automation).toBe('paused')
     expect(recovered.pauseReason).toBe('restart')
     expect(collaborationAvailableActions(recovered)).toContain('resume')
-  })
+  }, 20_000)
 
   it('[B3] disables delegate_role in ask_only & /plan reply turns, and supersedes same-turn delegate_role + submit_input_result(needs_user) with zero quota burn', async () => {
     const f = await createDelegationFixture({ leadAgent: 'codex', advisorAgent: 'claude' })

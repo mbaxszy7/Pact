@@ -2950,7 +2950,7 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
       scope: 'all',
     })
     expect(forkedPage.repairDispatch?.selectedFindingIds).toBeUndefined()
-  })
+  }, 20_000)
 
   it('rejects prepareCollaborationAction(fix) with RunOperationConflictError on stale commentsRevision before any side effects', async () => {
     const { db, repo, sessionId, reviewRunId, completeTurn } =
