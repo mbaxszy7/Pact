@@ -48,6 +48,7 @@ export const enWorkspaceCatalog = {
   'workspace.shell.terminal_tooltip': 'Terminal (Ctrl+`)',
   'workspace.shell.tab_skill': 'Skill',
   'workspace.shell.tab_file': 'File',
+  'workspace.shell.tab_preview': 'Preview',
 
   // ProjectNavigation sidebar
   'nav.search_aria': 'Search workspace',

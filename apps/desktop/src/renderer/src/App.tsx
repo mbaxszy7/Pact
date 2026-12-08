@@ -958,6 +958,7 @@ function App(): React.JSX.Element {
                     onOpenWorkspaceChanges={panels.openSideChatWorkspaceChanges}
                     onPrepareWorkspaceChanges={panels.invalidateContextRead}
                     onOpenProjectFile={panels.openSideChatProjectFile}
+                    onOpenRichPreview={panels.openSideChatRichPreview}
                     onUndoWorkspaceChanges={undoSideChatWorkspaceChanges}
                     onUndoWorkspaceFile={(changeSetId, path) =>
                       undoSideChatWorkspaceChanges(changeSetId, path)
@@ -978,6 +979,7 @@ function App(): React.JSX.Element {
           }
           projectFilePanel={panels.projectFilePanel}
           projectFileSessionId={panels.projectFileSessionId}
+          richPreviewPanel={panels.richPreviewPanel}
           workspaceChangesPanel={panels.visibleWorkspaceChangesPanel}
           activeWorkspaceDiff={activeWorkspaceDiff}
           activeWorkspaceFilePath={
@@ -1104,6 +1106,7 @@ function App(): React.JSX.Element {
           onOpenWorkspaceChanges={panels.openWorkspaceChanges}
           onPrepareWorkspaceChanges={panels.invalidateContextRead}
           onOpenProjectFile={panels.openProjectFile}
+          onOpenRichPreview={panels.openRichPreview}
           onProjectFilePanelExpandedChange={panels.setProjectFilePanelExpanded}
           onRetryProjectFile={panels.retryProjectFile}
           onSelectSearchHit={handleSelectSearchHit}

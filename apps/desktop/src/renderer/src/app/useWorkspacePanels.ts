@@ -12,6 +12,7 @@ import type {
 import { MESSAGE_ANCHOR_TEXT_BASIS } from '@pact/contracts'
 
 import type { ProjectFileTarget } from '../components/conversation/MessageMarkdown'
+import type { RichPreviewPayload } from '../components/conversation/rich-media/rich-media-types'
 import type { SkillDocumentPanelState } from '../components/conversation/SkillDocumentPanel'
 import type {
   CommentDraftSaveOutcome,
@@ -64,6 +65,7 @@ export interface WorkspacePanelsFlow {
   projectFilePanelExpanded: boolean
   setProjectFilePanelExpanded: React.Dispatch<React.SetStateAction<boolean>>
   skillDocumentPanel: SkillDocumentPanelState | undefined
+  richPreviewPanel: RichPreviewPayload | undefined
   messageNavigation: MessageNavigationState | undefined
   setMessageNavigation: React.Dispatch<React.SetStateAction<MessageNavigationState | undefined>>
   overlayCloseToken: number
@@ -82,6 +84,8 @@ export interface WorkspacePanelsFlow {
     skill: Pick<SkillSelection, 'id' | 'agentId' | 'name'>,
   ) => Promise<void>
   openProjectFile: (target: ProjectFileTarget, sessionIdOverride?: string) => void
+  openRichPreview: (payload: RichPreviewPayload) => void
+  openSideChatRichPreview: (payload: RichPreviewPayload, sideChatId: string) => void
   openWorkspaceChanges: (
     changeSetId: string,
     path: string,
@@ -199,6 +203,7 @@ export function useWorkspacePanels({
   >()
   const [projectFilePanelExpanded, setProjectFilePanelExpanded] = useState(false)
   const [skillDocumentPanel, setSkillDocumentPanel] = useState<SkillDocumentPanelState>()
+  const [richPreviewPanel, setRichPreviewPanel] = useState<RichPreviewPayload | undefined>()
   const [messageNavigation, setMessageNavigationState] = useState<
     MessageNavigationState | undefined
   >()
@@ -248,6 +253,7 @@ export function useWorkspacePanels({
     skillDocumentRequestRef.current = undefined
     if (request) void window.pact.cancelSkillDocument(request).catch(() => undefined)
     setSkillDocumentPanel(undefined)
+    setRichPreviewPanel(undefined)
     return ++projectFileRequestRef.current
   }
 
@@ -460,6 +466,7 @@ export function useWorkspacePanels({
         commentId: _commentId,
         endColumn: _endColumn,
         expectedContentHash,
+        initialView: _initialView,
         lineEnd,
         lineStart,
         quote: _quote,
@@ -605,6 +612,38 @@ export function useWorkspacePanels({
     setSideChatsOpen(true)
     setPreviewBackToSideChatId(sideChatId)
     void readSkillDocument(sideChatId, skill)
+  }
+
+  const openRichPreview = (payload: RichPreviewPayload): void => {
+    cancelPendingNavigationTimer()
+    if (activeSideChatId) maybeDiscardEmptySideChat(activeSideChatId)
+    setActiveSideChatId(undefined)
+    setSideChatsOpen(false)
+    setPreviewBackToSideChatId(undefined)
+    invalidateContextRead()
+    setProjectFilePanel(undefined)
+    setProjectFileSessionId(undefined)
+    setWorkspaceChangesPanel(undefined)
+    setSessionSettingsEditorState(undefined)
+    setSessionSettingsOpen(false)
+    setRichPreviewPanel(payload)
+    onInspectorNavigateRef.current?.()
+    setFileNavigationToken((current) => current + 1)
+  }
+
+  const openSideChatRichPreview = (payload: RichPreviewPayload, sideChatId: string): void => {
+    cancelPendingNavigationTimer()
+    invalidateContextRead()
+    setProjectFilePanel(undefined)
+    setProjectFileSessionId(sideChatId)
+    setWorkspaceChangesPanel(undefined)
+    setSessionSettingsEditorState(undefined)
+    setSessionSettingsOpen(false)
+    setSideChatsOpen(true)
+    setPreviewBackToSideChatId(sideChatId)
+    setRichPreviewPanel(payload)
+    onInspectorNavigateRef.current?.()
+    setFileNavigationToken((current) => current + 1)
   }
 
   const applyWorkspaceChangesTarget = (
@@ -1019,6 +1058,7 @@ export function useWorkspacePanels({
     projectFilePanelExpanded,
     setProjectFilePanelExpanded,
     skillDocumentPanel,
+    richPreviewPanel,
     messageNavigation,
     setMessageNavigation,
     overlayCloseToken,
@@ -1031,6 +1071,8 @@ export function useWorkspacePanels({
     confirmExternalWorkspaceChanges,
     readSkillDocument,
     openProjectFile,
+    openRichPreview,
+    openSideChatRichPreview,
     openWorkspaceChanges,
     openSideChatProjectFile,
     openSideChatSkillDocument,

@@ -799,6 +799,7 @@ export function EditorialMessageItem({
           ) : visibleContent.trim() ? (
             <MessageMarkdown
               content={visibleContent}
+              streaming={message.state === 'streaming'}
               onOpenProjectFile={onOpenProjectFile}
               messageId={message.id}
               onCreateComment={recoveryLocked || inputTakeover ? undefined : onCreateMessageComment}
@@ -943,6 +944,7 @@ export function EditorialMessageItem({
                 <MessageMarkdown
                   content={visibleContent}
                   skills={isUser ? (message.skills ?? []) : undefined}
+                  streaming={message.state === 'streaming'}
                   onOpenProjectFile={onOpenProjectFile}
                   messageId={message.id}
                   onCreateComment={

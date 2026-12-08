@@ -10,6 +10,8 @@ import type {
   FileCommentAnchor,
   ProjectFile,
   ProjectFileReadInput,
+  ProjectImage,
+  ProjectImageReadInput,
   RpcResult,
 } from '@pact/contracts'
 
@@ -20,6 +22,7 @@ import {
   defaultResolveSessionWorkspaceRoot,
   type SessionWorkspaceRootResolver,
 } from '../session-workspace/session-workspace-root'
+import { ProjectImageReader } from './read-project-image'
 
 const MAX_FILE_BYTES = 1024 * 1024
 
@@ -30,6 +33,7 @@ export class ProjectFileReader {
     | { controller: AbortController; promise: Promise<RpcResult<ProjectFile>> }
     | undefined
   private disposed = false
+  private readonly images: ProjectImageReader
 
   constructor(
     private readonly sessions: SessionRepository,
@@ -39,10 +43,16 @@ export class ProjectFileReader {
       signal: AbortSignal,
     ) => Promise<DirectoryFileOperationResult>,
     private readonly resolveSessionWorkspaceRoot: SessionWorkspaceRootResolver = defaultResolveSessionWorkspaceRoot,
-  ) {}
+  ) {
+    this.images = new ProjectImageReader(sessions, projects, resolveSessionWorkspaceRoot)
+  }
 
   read(input: ProjectFileReadInput): Promise<RpcResult<ProjectFile>> {
     return this.readWithOptions(input, true)
+  }
+
+  readImage(input: ProjectImageReadInput): Promise<RpcResult<ProjectImage>> {
+    return this.images.read(input)
   }
 
   private readWithOptions(
@@ -72,6 +82,7 @@ export class ProjectFileReader {
 
   async dispose(): Promise<void> {
     this.disposed = true
+    this.images.dispose()
     const active = this.active
     active?.controller.abort()
     await active?.promise

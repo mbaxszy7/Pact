@@ -124,6 +124,7 @@ export const IPC_CHANNELS = {
   commentDraftRemove: 'pact:comment-draft:remove',
   commentSourceResolve: 'pact:comment-source:resolve',
   projectFileRead: 'pact:project-file:read',
+  projectImageRead: 'pact:project-image:read',
   workspaceChangesRead: 'pact:workspace-changes:read',
   workspaceChangeFileRead: 'pact:workspace-changes:file-read',
   workspaceChangesUndo: 'pact:workspace-changes:undo',

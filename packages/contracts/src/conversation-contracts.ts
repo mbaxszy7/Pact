@@ -1845,6 +1845,34 @@ export const projectFileSchema = z.strictObject({
 })
 export type ProjectFile = z.infer<typeof projectFileSchema>
 
+export const MAX_PROJECT_IMAGE_BYTES = 4 * 1024 * 1024
+
+export const projectImageMimeTypeSchema = z.enum([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+])
+export type ProjectImageMimeType = z.infer<typeof projectImageMimeTypeSchema>
+
+export const projectImageReadInputSchema = z.strictObject({
+  sessionId: z.string().uuid(),
+  path: z.string().min(1).max(4096),
+})
+export type ProjectImageReadInput = z.infer<typeof projectImageReadInputSchema>
+
+export const projectImageSchema = z.strictObject({
+  sessionId: z.string().uuid(),
+  relativePath: z.string().min(1).max(4096),
+  mimeType: projectImageMimeTypeSchema,
+  byteLength: z.number().int().positive().max(MAX_PROJECT_IMAGE_BYTES),
+  dataUrl: z
+    .string()
+    .min(1)
+    .max(Math.ceil((MAX_PROJECT_IMAGE_BYTES * 4) / 3) + 128),
+})
+export type ProjectImage = z.infer<typeof projectImageSchema>
+
 export const workspaceChangeFilePreviewSchema = z
   .discriminatedUnion('status', [
     z.strictObject({

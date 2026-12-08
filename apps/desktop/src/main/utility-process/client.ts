@@ -77,6 +77,8 @@ import {
   type ProjectDirectoryAddInput,
   type ProjectFile,
   type ProjectFileReadInput,
+  type ProjectImage,
+  type ProjectImageReadInput,
   type ProjectNameChange,
   type ProjectScript,
   type ProjectScriptDeleteInput,
@@ -484,6 +486,7 @@ export interface UtilityProcessClient {
   subscribeConversation(listener: (patch: ConversationPatch, progress: boolean) => void): () => void
   subscribeSessionNotifications?(listener: (event: SessionNotificationEvent) => void): () => void
   readProjectFile(input: ProjectFileReadInput): Promise<RpcResult<ProjectFile>>
+  readProjectImage(input: ProjectImageReadInput): Promise<RpcResult<ProjectImage>>
   listTerminals(input: TerminalListInput): Promise<RpcResult<TerminalListResult>>
   createTerminal(input: TerminalCreateInput): Promise<RpcResult<TerminalSummary>>
   setTerminalVisibility(
@@ -868,6 +871,14 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
       'project-file.response',
       WORKSPACE_OPERATION_TIMEOUT_MS,
       'Unexpected Project file response.',
+    )
+  }
+  readProjectImage(input: ProjectImageReadInput): Promise<RpcResult<ProjectImage>> {
+    return this.transport.callResult(
+      { type: 'project-image.read.request', input },
+      'project-image.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected Project image response.',
     )
   }
 

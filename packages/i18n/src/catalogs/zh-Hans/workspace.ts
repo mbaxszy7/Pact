@@ -45,6 +45,7 @@ export const zhHansWorkspaceCatalog: LocaleCatalog<WorkspaceCatalog> = {
   'workspace.shell.terminal_tooltip': '终端 (Ctrl+`)',
   'workspace.shell.tab_skill': 'Skill',
   'workspace.shell.tab_file': '文件',
+  'workspace.shell.tab_preview': '预览',
 
   // ProjectNavigation sidebar
   'nav.search_aria': '搜索工作区',

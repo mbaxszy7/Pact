@@ -104,6 +104,7 @@ export const diagnosticRequestTypeSchema = z.enum([
   'conversation.stop.request',
   'native-context.rebuild.request',
   'project-file.read.request',
+  'project-image.read.request',
   'workspace-changes.read.request',
   'workspace-changes.file-read.request',
   'workspace-changes.undo.request',

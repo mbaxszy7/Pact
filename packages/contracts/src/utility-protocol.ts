@@ -55,6 +55,8 @@ import {
   nativeContextRebuildInputSchema,
   projectFileReadInputSchema,
   projectFileSchema,
+  projectImageReadInputSchema,
+  projectImageSchema,
   workspaceChangeFilePreviewSchema,
   appearanceSettingsSchema,
   appearanceSettingsUpdateSchema,
@@ -98,6 +100,8 @@ import {
   type NativeContextRebuildInput,
   type ProjectFileReadInput,
   type ProjectFile,
+  type ProjectImageReadInput,
+  type ProjectImage,
   type WorkspaceChangeFilePreview,
   type AppearanceSettingsUpdate,
   type AppearanceSettingsReset,
@@ -912,6 +916,11 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     input: projectFileReadInputSchema,
   }),
   z.object({
+    type: z.literal('project-image.read.request'),
+    requestId: z.string().uuid(),
+    input: projectImageReadInputSchema,
+  }),
+  z.object({
     type: z.literal('workspace-changes.read.request'),
     requestId: z.string().uuid(),
     input: workspaceChangesReadInputSchema,
@@ -1407,6 +1416,11 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
     result: rpcResultSchema(projectFileSchema),
   }),
   z.object({
+    type: z.literal('project-image.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(projectImageSchema),
+  }),
+  z.object({
     type: z.literal('workspace-changes.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(workspaceChangesPageSchema),
@@ -1891,6 +1905,7 @@ export interface DesktopBridge {
   rebuildNativeContext(input: NativeContextRebuildInput): Promise<RpcResult<ConversationPatch>>
   onConversationChanged(listener: (patch: ConversationPatch) => void): () => void
   readProjectFile(input: ProjectFileReadInput): Promise<RpcResult<ProjectFile>>
+  readProjectImage?(input: ProjectImageReadInput): Promise<RpcResult<ProjectImage>>
   readWorkspaceChanges(input: WorkspaceChangesReadInput): Promise<RpcResult<WorkspaceChangesPage>>
   readWorkspaceChangeFile(
     input: WorkspaceChangeFileReadInput,

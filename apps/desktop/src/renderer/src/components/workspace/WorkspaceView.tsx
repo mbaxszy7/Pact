@@ -45,6 +45,7 @@ import type { ComposerDocument } from '../conversation/composer-document'
 import type { ConversationViewProjection } from '../conversation/conversation-window'
 import type { ProjectFileTarget } from '../conversation/MessageMarkdown'
 import type { MessageTextSelection } from '../conversation/MessageSelectionSurface'
+import type { RichPreviewPayload } from '../conversation/rich-media/rich-media-types'
 import type { SessionForkOpening } from '../conversation/SessionFork'
 import type {
   CommentDraftSaveOutcome,
@@ -62,6 +63,7 @@ import {
 } from '../conversation/CheckpointRestoreModal'
 import { nativeRecoveryTargets } from '../conversation/conversation-window'
 import { ConversationView, type ConversationViewProps } from '../conversation/ConversationView'
+import { RichPreviewInspectorPanel } from '../conversation/rich-media/RichPreviewInspectorPanel'
 import {
   SkillDocumentPanel,
   type SkillDocumentPanelState,
@@ -191,6 +193,7 @@ interface WorkspaceViewProps {
   resolveSideChatTitle?: ((sideChatId: string, fallbackTitle: string) => string) | undefined
   projectFilePanel?: WorkspaceProjectFilePanelState | undefined
   projectFileSessionId?: string | undefined
+  richPreviewPanel?: RichPreviewPayload | undefined
   workspaceChangesPanel?: WorkspaceChangesPanelState | undefined
   projectFilePanelExpanded: boolean
   conversation?: ConversationViewProjection | undefined
@@ -312,6 +315,7 @@ interface WorkspaceViewProps {
   ) => void
   onPrepareWorkspaceChanges: () => number
   onOpenProjectFile: (target: ProjectFileTarget) => void
+  onOpenRichPreview?: ((payload: RichPreviewPayload) => void) | undefined
   onProjectFilePanelExpandedChange: (expanded: boolean) => void
   onRetryProjectFile: () => void
   onSelectSearchHit?: ((hit: WorkspaceSearchHit) => void) | undefined
@@ -476,6 +480,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     canShowUncommittedChanges && uncommittedChangesSessionId === selectedSession?.id
   const previewOpen = Boolean(
     props.skillDocumentPanel ||
+    props.richPreviewPanel ||
     props.workspaceChangesPanel ||
     uncommittedChangesOpen ||
     props.projectFilePanel,
@@ -488,7 +493,9 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
 
   // Track external panel arrivals synchronously during render so the sliding-pill tab follows immediately.
   const hasChangesPanel = Boolean(props.workspaceChangesPanel || uncommittedChangesOpen)
-  const hasFilePanel = Boolean(props.skillDocumentPanel || props.projectFilePanel)
+  const hasFilePanel = Boolean(
+    props.skillDocumentPanel || props.richPreviewPanel || props.projectFilePanel,
+  )
   const changesNavigationToken = props.changesNavigationToken
   const fileNavigationToken = props.fileNavigationToken
   const changesFallbackSignal =
@@ -499,9 +506,11 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     fileNavigationToken === undefined
       ? props.skillDocumentPanel
         ? `skill:${props.skillDocumentPanel.sessionId}:${props.skillDocumentPanel.skill.id}`
-        : props.projectFilePanel
-          ? `file:${props.projectFilePanel.target.path}:${props.projectFilePanel.target.lineStart ?? ''}:${props.projectFilePanel.target.lineEnd ?? ''}`
-          : ''
+        : props.richPreviewPanel
+          ? `rich:${props.richPreviewPanel.kind}:${props.richPreviewPanel.title ?? ''}`
+          : props.projectFilePanel
+            ? `file:${props.projectFilePanel.target.path}:${props.projectFilePanel.target.lineStart ?? ''}:${props.projectFilePanel.target.lineEnd ?? ''}`
+            : ''
       : ''
   const sideChatNavigationToken = props.sideChatNavigationToken ?? 0
   const sessionSettingsNavigationToken = props.sessionSettingsNavigationToken ?? 0
@@ -637,7 +646,8 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     if (planAvailable) ids.push('plan')
     if (hasSideChatsTab) ids.push('sidechats')
     if (props.workspaceChangesPanel || uncommittedChangesOpen) ids.push('changes')
-    if (props.projectFilePanel || props.skillDocumentPanel) ids.push('file')
+    if (props.projectFilePanel || props.skillDocumentPanel || props.richPreviewPanel)
+      ids.push('file')
     if (props.sessionSettingsOpen) ids.push('settings')
     return ids
   }, [
@@ -650,12 +660,13 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     uncommittedChangesOpen,
     props.projectFilePanel,
     props.skillDocumentPanel,
+    props.richPreviewPanel,
     props.sessionSettingsOpen,
   ])
 
   const effectiveActiveTab: ContextInspectorTab = useMemo(() => {
     if (availableTabIds.includes(requestedTab)) return requestedTab
-    if (props.skillDocumentPanel || props.projectFilePanel) return 'file'
+    if (props.skillDocumentPanel || props.richPreviewPanel || props.projectFilePanel) return 'file'
     if (props.workspaceChangesPanel || uncommittedChangesOpen) return 'changes'
     if (props.sessionSettingsOpen) return 'settings'
     if (props.sideChatsOpen && hasSideChatsTab) return 'sidechats'
@@ -665,6 +676,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     availableTabIds,
     requestedTab,
     props.skillDocumentPanel,
+    props.richPreviewPanel,
     props.projectFilePanel,
     props.workspaceChangesPanel,
     uncommittedChangesOpen,
@@ -1254,6 +1266,19 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
           onRetry={props.onRetrySkillDocument}
         />
       )
+    } else if (props.richPreviewPanel) {
+      if (isSideChatPreview) {
+        fileStageKey = `rich:${props.richPreviewPanel.kind}:${props.richPreviewPanel.title ?? ''}`
+      }
+      filePanelNode = (
+        <RichPreviewInspectorPanel
+          payload={props.richPreviewPanel}
+          expanded={props.projectFilePanelExpanded}
+          onExpandedChange={props.onProjectFilePanelExpandedChange}
+          onClose={closeInspector}
+          onBackToSideChat={props.onBackToSideChat}
+        />
+      )
     } else if (props.projectFilePanel) {
       if (isSideChatPreview) {
         fileStageKey = `file:${props.projectFilePanel.target.path}`
@@ -1451,12 +1476,16 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
                       handleSelectInspectorTab('changes')
                     }
                   }}
-                  fileAvailable={Boolean(props.projectFilePanel || props.skillDocumentPanel)}
+                  fileAvailable={Boolean(
+                    props.projectFilePanel || props.skillDocumentPanel || props.richPreviewPanel,
+                  )}
                   fileOpen={isInspectorOpen && effectiveActiveTab === 'file'}
                   fileLabel={
                     props.skillDocumentPanel
                       ? t('workspace.shell.tab_skill')
-                      : t('workspace.shell.tab_file')
+                      : props.richPreviewPanel
+                        ? t('workspace.shell.tab_preview')
+                        : t('workspace.shell.tab_file')
                   }
                   onToggleFile={() => {
                     if (isInspectorOpen && effectiveActiveTab === 'file') closeInspector()
@@ -2078,6 +2107,7 @@ function WorkspaceContent({
               onOpenWorkspaceChanges={props.onOpenWorkspaceChanges}
               onPrepareWorkspaceChanges={props.onPrepareWorkspaceChanges}
               onOpenProjectFile={props.onOpenProjectFile}
+              onExpandPreview={props.onOpenRichPreview}
               onOpenComment={props.onOpenComment}
               onNotice={props.onNotice}
               projectName={
