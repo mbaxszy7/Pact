@@ -758,6 +758,9 @@ it('wires onForkSessionStarted into CheckpointRestoreModal and refreshes Whole s
     )
     expect(onForkSessionStarted).toHaveBeenCalledTimes(1)
   } finally {
+    // Unmount CheckpointRestoreModal before restoring HTMLDialogElement.prototype.close,
+    // otherwise afterEach cleanup() runs the dialog unmount effect after close() is deleted.
+    cleanup()
     for (const [name, descriptor] of [
       ['showModal', showDescriptor],
       ['close', closeDescriptor],

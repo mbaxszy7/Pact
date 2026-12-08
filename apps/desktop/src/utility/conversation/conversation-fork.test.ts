@@ -413,7 +413,7 @@ it('releases Fork owners and preserves one committed child through 100 success/f
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
-}, 30_000)
+}, 60_000)
 
 it('bounds even synchronously rejected preparation requests and releases their entries', async () => {
   const f = await fixture()

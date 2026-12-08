@@ -8,7 +8,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import type { AgentDelegationEnqueueInput } from '@pact/agent-runtime'
 import type { NormalizedAgentEvent } from '@pact/contracts'
@@ -32,17 +32,30 @@ import {
   buildAgyPactMcpServerName,
   buildAgyTieredMcpServerName,
 } from './agy-agent-adapter.js'
+import { configureAgyStorageChildScriptForTesting } from './agy-storage-runner.js'
 import { buildCompactArgsFingerprint } from './agy/frame-validator.js'
 import { McpCallCorrelator } from './agy/mcp-correlator.js'
 import { ClaudeAgentAdapter } from './claude-agent-adapter.js'
 import { CodexAgentAdapter } from './codex-agent-adapter.js'
 import { applyCodexWorkflowMcpToolCall } from './codex/types.js'
 import { ConversationRuntimeCore } from './conversation-runtime-core.js'
+import { nativeWorkerFixture } from './native-workers-fixture.test-support.js'
 import { PactPeerToolServer } from './pact-peer-tool-server.js'
 
 const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle')
 const tempDirs: string[] = []
 const openDbs: PactDatabase[] = []
+
+let workerFixture: Awaited<ReturnType<typeof nativeWorkerFixture>> | undefined
+beforeAll(async () => {
+  workerFixture = await nativeWorkerFixture(['agy-storage-child'])
+  configureAgyStorageChildScriptForTesting(workerFixture.paths['agy-storage-child'])
+}, 30_000)
+
+afterAll(async () => {
+  configureAgyStorageChildScriptForTesting(undefined)
+  await workerFixture?.dispose()
+})
 
 afterEach(async () => {
   while (openDbs.length > 0) {
