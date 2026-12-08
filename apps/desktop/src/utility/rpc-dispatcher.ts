@@ -506,6 +506,26 @@ export function dispatchUtilityRpcRequest(
         sessionWorkspace.setSidebarHidden(request.input),
       )
       return
+    case 'session-pin.set.request':
+      replySync('session-catalog.response', request.requestId, () =>
+        sessionWorkspace.setPinned(request.input),
+      )
+      return
+    case 'project-session-defaults.get.request':
+      replyAsync('project-session-defaults.get.response', request.requestId, () =>
+        sessionWorkspace.loadProjectDefaults(request.input),
+      )
+      return
+    case 'project-session-defaults.save.request':
+      replyAsync('project-session-defaults.state.response', request.requestId, () =>
+        sessionWorkspace.saveProjectDefaults(request.input),
+      )
+      return
+    case 'project-session-defaults.reset.request':
+      replySync('project-session-defaults.state.response', request.requestId, () =>
+        sessionWorkspace.resetProjectDefaults(request.input),
+      )
+      return
     case 'session-settings.get.request':
       replyAsync('session-settings.response', request.requestId, () =>
         sessionWorkspace.loadSettings(request.input),

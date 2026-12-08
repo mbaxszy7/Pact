@@ -1,4 +1,4 @@
-import { and, asc, eq } from 'drizzle-orm'
+import { and, asc, eq, sql } from 'drizzle-orm'
 
 import type { Project, ProjectCatalogState, ProjectNameChange } from '@pact/contracts'
 
@@ -6,8 +6,12 @@ import type { PactDrizzleDatabase } from './drizzle-database.js'
 
 import { liveProjects } from './live-predicates.js'
 import { updateProjectNativeVisibility } from './native-presence-metadata.js'
-import { projects } from './schema/index.js'
+import { projectSessionDefaults, projects } from './schema/index.js'
 import { assertArchiveCommit, workspaceArchiveBlocked } from './workspace-archive-repository.js'
+
+const hasCustomSessionDefaultsExpr = sql<number>`EXISTS (
+  SELECT 1 FROM ${projectSessionDefaults} d WHERE d.project_id = ${projects.id}
+)`
 
 export class ProjectCatalogRepository {
   constructor(private readonly database: PactDrizzleDatabase) {}
@@ -15,18 +19,32 @@ export class ProjectCatalogRepository {
   read(): ProjectCatalogState {
     return {
       projects: this.database
-        .select()
+        .select({
+          project: projects,
+          hasCustomSessionDefaults: hasCustomSessionDefaultsExpr,
+        })
         .from(projects)
         .where(liveProjects())
         .orderBy(asc(projects.createdAt))
         .all()
-        .map((project) => ProjectCatalogRepository.toProject(project)),
+        .map((row) =>
+          ProjectCatalogRepository.toProject(row.project, Boolean(row.hasCustomSessionDefaults)),
+        ),
     }
   }
 
   find(projectId: string): Project | undefined {
-    const project = this.database.select().from(projects).where(eq(projects.id, projectId)).get()
-    return project ? ProjectCatalogRepository.toProject(project) : undefined
+    const row = this.database
+      .select({
+        project: projects,
+        hasCustomSessionDefaults: hasCustomSessionDefaultsExpr,
+      })
+      .from(projects)
+      .where(eq(projects.id, projectId))
+      .get()
+    return row
+      ? ProjectCatalogRepository.toProject(row.project, Boolean(row.hasCustomSessionDefaults))
+      : undefined
   }
 
   add(project: Project): ProjectCatalogState {
@@ -94,7 +112,10 @@ export class ProjectCatalogRepository {
     })
   }
 
-  private static toProject(row: typeof projects.$inferSelect): Project {
+  private static toProject(
+    row: typeof projects.$inferSelect,
+    hasCustomSessionDefaults = false,
+  ): Project {
     const project: Project = {
       id: row.id,
       name: row.name,
@@ -103,6 +124,7 @@ export class ProjectCatalogRepository {
       createdAt: row.createdAt,
     }
     if (row.archivedAt) project.archivedAt = row.archivedAt
+    if (hasCustomSessionDefaults) project.hasCustomSessionDefaults = true
     return project
   }
 }

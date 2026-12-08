@@ -25,6 +25,92 @@ export const projects = sqliteTable('projects', {
   nextSessionGroupOrdinal: integer('next_session_group_ordinal').notNull().default(1),
 })
 
+export const projectSessionDefaults = sqliteTable(
+  'project_session_defaults',
+  {
+    projectId: text('project_id')
+      .primaryKey()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    leadAgentId: text('lead_agent_id', { enum: ['claude', 'codex', 'agy'] }).notNull(),
+    leadModel: text('lead_model'),
+    leadEffort: text('lead_effort'),
+    leadSpeed: text('lead_speed', { enum: ['native', 'standard', 'fast'] })
+      .notNull()
+      .default('native'),
+    leadCapability: text('lead_capability', { enum: ['read_only', 'write'] })
+      .notNull()
+      .default('write'),
+    permissionMode: text('permission_mode', { enum: ['native', 'ask', 'auto', 'full'] }),
+    updatedAt: text('updated_at').notNull(),
+  },
+  () => [
+    check(
+      'project_session_defaults_lead_agent_check',
+      sql.raw("lead_agent_id IN ('claude', 'codex', 'agy')"),
+    ),
+    check(
+      'project_session_defaults_lead_speed_check',
+      sql.raw("lead_speed IN ('native', 'standard', 'fast')"),
+    ),
+    check(
+      'project_session_defaults_lead_capability_check',
+      sql.raw("lead_capability IN ('read_only', 'write')"),
+    ),
+    check(
+      'project_session_defaults_permission_mode_check',
+      sql.raw("permission_mode IS NULL OR permission_mode IN ('native', 'ask', 'auto', 'full')"),
+    ),
+  ],
+)
+
+export const projectDefaultRoles = sqliteTable(
+  'project_default_roles',
+  {
+    projectId: text('project_id')
+      .notNull()
+      .references(() => projectSessionDefaults.projectId, { onDelete: 'cascade' }),
+    id: text('id').notNull(),
+    slug: text('slug').notNull(),
+    isBuiltin: integer('is_builtin', { mode: 'boolean' }).notNull().default(false),
+    displayName: text('display_name').notNull(),
+    specialty: text('specialty').notNull(),
+    capability: text('capability', { enum: ['read_only', 'write'] }).notNull(),
+    writeScopeJson: text('write_scope_json'),
+    agentId: text('agent_id', { enum: ['claude', 'codex', 'agy'] }).notNull(),
+    model: text('model'),
+    effort: text('effort'),
+    speed: text('speed', { enum: ['native', 'standard', 'fast'] })
+      .notNull()
+      .default('native'),
+    instructions: text('instructions').notNull().default(''),
+    position: integer('position').notNull().default(0),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.projectId, table.id] }),
+    uniqueIndex('project_default_roles_project_slug_unique').on(table.projectId, table.slug),
+    index('project_default_roles_project_position_idx').on(
+      table.projectId,
+      table.position,
+      table.id,
+    ),
+    check('project_default_roles_is_builtin_check', sql.raw('is_builtin IN (0, 1)')),
+    check(
+      'project_default_roles_capability_check',
+      sql.raw("capability IN ('read_only', 'write')"),
+    ),
+    check('project_default_roles_agent_check', sql.raw("agent_id IN ('claude', 'codex', 'agy')")),
+    check('project_default_roles_speed_check', sql.raw("speed IN ('native', 'standard', 'fast')")),
+    check(
+      'project_default_roles_builtin_advisor_check',
+      sql.raw(
+        "(is_builtin = 1 AND id = 'builtin:advisor' AND slug = 'advisor' AND capability = 'read_only') OR (is_builtin = 0 AND id <> 'builtin:advisor' AND slug <> 'advisor' AND id <> 'lead' AND slug <> 'lead')",
+      ),
+    ),
+  ],
+)
+
 export const projectScripts = sqliteTable(
   'project_scripts',
   {
@@ -163,8 +249,14 @@ export const sessions = sqliteTable(
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),
     archivedAt: text('archived_at'),
+    pinnedAt: text('pinned_at'),
   },
   (table) => [
+    index('sessions_project_pinned_idx')
+      .on(table.projectId, table.pinnedAt, table.id)
+      .where(
+        sql`${table.pinnedAt} IS NOT NULL AND ${table.parentSessionId} IS NULL AND ${table.status} <> 'archived'`,
+      ),
     index('sessions_native_recent_idx')
       .on(table.lastOpenedOrdinal, table.id)
       .where(

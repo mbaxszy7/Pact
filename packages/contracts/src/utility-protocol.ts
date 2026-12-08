@@ -29,6 +29,7 @@ import {
   sessionSettingsInputSchema,
   sessionArchiveInputSchema,
   sessionSidebarHiddenInputSchema,
+  sessionPinInputSchema,
   sessionRenameInputSchema,
   sessionMarkReadInputSchema,
   sessionSettingsEditorStateSchema,
@@ -64,6 +65,7 @@ import {
   type SessionGroupMutation,
   type SessionCreateInput,
   type SessionSidebarHiddenInput,
+  type SessionPinInput,
   type SessionRenameInput,
   type SessionMarkReadInput,
   type SessionSettingsEditorState,
@@ -235,6 +237,11 @@ import {
   defaultSessionSettingsGetInputSchema,
   defaultSessionSettingsEditorStateSchema,
   defaultSessionSettingsSaveInputSchema,
+  projectSessionDefaultsStateSchema,
+  projectSessionDefaultsEditorStateSchema,
+  projectSessionDefaultsGetInputSchema,
+  projectSessionDefaultsSaveInputSchema,
+  projectSessionDefaultsResetInputSchema,
   projectCatalogStateSchema,
   projectDirectoryAddInputSchema,
   projectArchiveInputSchema,
@@ -265,6 +272,11 @@ import {
   type RequestedAgentsInput,
   type DefaultSessionSettingsEditorState,
   type DefaultSessionSettingsSaveInput,
+  type ProjectSessionDefaultsState,
+  type ProjectSessionDefaultsEditorState,
+  type ProjectSessionDefaultsGetInput,
+  type ProjectSessionDefaultsSaveInput,
+  type ProjectSessionDefaultsResetInput,
   type ProjectCatalogState,
   type ProjectContextInput,
   type ProjectContext,
@@ -727,6 +739,26 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     type: z.literal('session-sidebar-hidden.set.request'),
     requestId: z.string().uuid(),
     input: sessionSidebarHiddenInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('session-pin.set.request'),
+    requestId: z.string().uuid(),
+    input: sessionPinInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('project-session-defaults.get.request'),
+    requestId: z.string().uuid(),
+    input: projectSessionDefaultsGetInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('project-session-defaults.save.request'),
+    requestId: z.string().uuid(),
+    input: projectSessionDefaultsSaveInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('project-session-defaults.reset.request'),
+    requestId: z.string().uuid(),
+    input: projectSessionDefaultsResetInputSchema,
   }),
   z.object({
     type: z.literal('session-settings.get.request'),
@@ -1233,6 +1265,16 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
     type: z.literal('default-session-settings.save.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(defaultSessionSettingsStateSchema),
+  }),
+  z.strictObject({
+    type: z.literal('project-session-defaults.get.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(projectSessionDefaultsEditorStateSchema),
+  }),
+  z.strictObject({
+    type: z.literal('project-session-defaults.state.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(projectSessionDefaultsStateSchema),
   }),
   z.strictObject({
     type: z.literal('provider-usage.snapshot.response'),
@@ -1753,6 +1795,16 @@ export interface DesktopBridge {
   setSessionSidebarHidden(
     input: SessionSidebarHiddenInput,
   ): Promise<RpcResult<SessionCatalogChange>>
+  setSessionPinned?(input: SessionPinInput): Promise<RpcResult<SessionCatalogChange>>
+  getProjectSessionDefaultsEditorState?(
+    input: ProjectSessionDefaultsGetInput,
+  ): Promise<RpcResult<ProjectSessionDefaultsEditorState>>
+  saveProjectSessionDefaults?(
+    input: ProjectSessionDefaultsSaveInput,
+  ): Promise<RpcResult<ProjectSessionDefaultsState>>
+  resetProjectSessionDefaults?(
+    input: ProjectSessionDefaultsResetInput,
+  ): Promise<RpcResult<ProjectSessionDefaultsState>>
   getSessionSettings(
     sessionId: string,
     requestedAgents?: RequestedAgentsInput,

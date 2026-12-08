@@ -52,6 +52,7 @@ type SessionNavigationAnchor = {
   id: string
   createdAt: string
   groupPosition?: number | undefined
+  pinnedAt?: string | undefined
 }
 export type SessionNavigationEntry = {
   session: CollaborationSession
@@ -69,6 +70,7 @@ export class StaleSessionGroupError extends Error {
 export interface SessionGroupHost {
   readonly database: PactDrizzleDatabase
   readonly find: (sessionId: string) => CollaborationSession | undefined
+  readonly hasPinnedSessions: (transaction: SessionDrizzleTransaction, projectId: string) => boolean
   readonly readNavigationWindow: (
     transaction: SessionDrizzleTransaction,
     projectId: string,
@@ -94,7 +96,10 @@ export function navigationCursor(
     direction,
     id: entry.session.id,
     createdAt: entry.session.createdAt,
-    groupPosition: entry.groupPosition ?? undefined,
+    ...(scope.kind === 'group' ? { groupPosition: entry.groupPosition ?? undefined } : {}),
+    ...(scope.kind === 'pinned' && entry.session.pinnedAt
+      ? { pinnedAt: entry.session.pinnedAt }
+      : {}),
   }
 }
 
@@ -114,7 +119,7 @@ function toSessionGroup(row: SessionGroupRow): SessionGroup {
 
 export function sameScope(left: SessionPageScope, right: SessionPageScope): boolean {
   if (left.kind !== right.kind) return false
-  if (left.kind === 'ungrouped') return true
+  if (left.kind === 'ungrouped' || left.kind === 'pinned') return true
   return right.kind === 'group' && left.groupId === right.groupId
 }
 
@@ -327,14 +332,17 @@ export function locateSessionNavigation(
         sessions: [],
         groups: [],
         hasGroups: false,
+        hasPinned: false,
       }
     }
     if (!membership.createdAt) throw new Error('The Session is unavailable for navigation.')
-    const scope = scopeOf(membership.groupId)
+    const isPinned = Boolean(membership.pinnedAt)
+    const scope: SessionPageScope = isPinned ? { kind: 'pinned' } : scopeOf(membership.groupId)
     const anchor = {
       id: input.sessionId,
       createdAt: membership.createdAt,
-      groupPosition: membership.groupPosition,
+      ...(isPinned ? { pinnedAt: membership.pinnedAt ?? undefined } : {}),
+      ...(!isPinned ? { groupPosition: membership.groupPosition } : {}),
     }
     const olderRows = host.readNavigationWindow(
       transaction,
@@ -354,12 +362,13 @@ export function locateSessionNavigation(
       anchor,
     )
     const window = [...newerRows.slice(0, 2).toReversed(), ...olderRows.slice(0, 3)]
-    const groupPage = membership.groupId
-      ? readSessionGroups(host.database, {
-          projectId: input.projectId,
-          aroundGroupId: membership.groupId,
-        })
-      : undefined
+    const groupPage =
+      !isPinned && membership.groupId
+        ? readSessionGroups(host.database, {
+            projectId: input.projectId,
+            aroundGroupId: membership.groupId,
+          })
+        : undefined
     const hasGroups = Boolean(
       groupPage ||
       transaction
@@ -369,6 +378,7 @@ export function locateSessionNavigation(
         .limit(1)
         .get(),
     )
+    const hasPinned = isPinned || host.hasPinnedSessions(transaction, input.projectId)
     const lastSession = window.at(-1)
     const firstSession = window[0]
     const result: LocatedSessionNavigation = {
@@ -377,6 +387,7 @@ export function locateSessionNavigation(
       sessions: window.map((entry) => entry.session),
       groups: groupPage?.groups ?? [],
       hasGroups,
+      hasPinned,
       ...(lastSession && olderRows.length > 3
         ? {
             nextCursor: navigationCursor(
@@ -955,6 +966,7 @@ function readMembership(
       projectId: sessions.projectId,
       status: sessions.status,
       archivedAt: sessions.archivedAt,
+      pinnedAt: sessions.pinnedAt,
       createdAt: sessions.createdAt,
     })
     .from(sessions)
@@ -996,6 +1008,7 @@ function readMembership(
     sessionId: input.sessionId,
     projectId: input.projectId,
     groupId: membership?.groupId ?? null,
+    ...(session.pinnedAt ? { pinnedAt: session.pinnedAt } : {}),
     archived: isSessionArchived(session),
     createdAt: session.createdAt,
     groupPosition: membership?.position,

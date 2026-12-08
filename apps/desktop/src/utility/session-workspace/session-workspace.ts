@@ -1,9 +1,15 @@
 import {
   resolveConfiguredAgents,
   type DefaultSessionSettingsEditorState,
+  type ProjectSessionDefaultsEditorState,
+  type ProjectSessionDefaultsGetInput,
+  type ProjectSessionDefaultsResetInput,
+  type ProjectSessionDefaultsSaveInput,
+  type ProjectSessionDefaultsState,
   type RequestedAgentsInput,
   type RpcResult,
   SessionArchiveInput,
+  SessionPinInput,
   SessionSidebarHiddenInput,
   SessionCatalogChange,
   SessionCatalogPage,
@@ -43,11 +49,13 @@ import {
   OversizedCatalogSessionError,
   ProjectCatalogRepository,
   SessionPermissionConfirmationError,
+  SessionPinLimitError,
   SessionRepository,
   SessionSettingsConflictError,
   SessionWorktreeConflictError,
   StaleCatalogCursorError,
   StaleSessionGroupError,
+  WorkspaceArchiveConflictError,
 } from '@pact/persistence'
 
 import { recordDiagnostic } from '../../diagnostics/utility-log'
@@ -274,14 +282,18 @@ export class SessionWorkspace {
     requestedAgents?: RequestedAgentsInput,
   ): Promise<RpcResult<DefaultSessionSettingsEditorState>> {
     const project = this.projects.find(projectId)
-    if (!project) {
+    if (!project || project.archivedAt) {
       return { ok: false, error: { code: 'VALIDATION', message: 'Project no longer exists.' } }
     }
 
-    const prepared = await this.defaultSettings.loadEditorState(
-      project.directoryPath,
-      requestedAgents,
-    )
+    const prepared =
+      typeof this.defaultSettings.loadProjectCreationEditorState === 'function'
+        ? await this.defaultSettings.loadProjectCreationEditorState(
+            projectId,
+            project.directoryPath,
+            requestedAgents,
+          )
+        : await this.defaultSettings.loadEditorState(project.directoryPath, requestedAgents)
     if (!prepared.ok) return prepared
     return prepared.value.current
       ? prepared
@@ -292,6 +304,40 @@ export class SessionWorkspace {
             message: 'Save App default settings before creating a Session.',
           },
         }
+  }
+
+  async loadProjectDefaults(
+    input: ProjectSessionDefaultsGetInput,
+  ): Promise<RpcResult<ProjectSessionDefaultsEditorState>> {
+    const project = this.projects.find(input.projectId)
+    if (!project || project.archivedAt) {
+      return { ok: false, error: { code: 'VALIDATION', message: 'Project no longer exists.' } }
+    }
+    return this.defaultSettings.loadProjectDefaultsEditorState(
+      input.projectId,
+      project.directoryPath,
+      input.requestedAgents,
+    )
+  }
+
+  async saveProjectDefaults(
+    input: ProjectSessionDefaultsSaveInput,
+  ): Promise<RpcResult<ProjectSessionDefaultsState>> {
+    const project = this.projects.find(input.projectId)
+    if (!project || project.archivedAt) {
+      return { ok: false, error: { code: 'VALIDATION', message: 'Project no longer exists.' } }
+    }
+    return this.defaultSettings.saveProjectDefaults(input, project.directoryPath)
+  }
+
+  resetProjectDefaults(
+    input: ProjectSessionDefaultsResetInput,
+  ): RpcResult<ProjectSessionDefaultsState> {
+    const project = this.projects.find(input.projectId)
+    if (!project || project.archivedAt) {
+      return { ok: false, error: { code: 'VALIDATION', message: 'Project no longer exists.' } }
+    }
+    return this.defaultSettings.resetProjectDefaults(input.projectId)
   }
 
   async create(input: SessionCreateInput): Promise<RpcResult<SessionCatalogChange>> {
@@ -316,10 +362,14 @@ export class SessionWorkspace {
           },
         }
       }
+      const effectiveDefaultPermission =
+        typeof this.defaultSettings.effectiveDefaultPermissionMode === 'function'
+          ? this.defaultSettings.effectiveDefaultPermissionMode(input.projectId)
+          : this.defaultSettings.currentDefaultPermissionMode?.()
       if (
         input.settings.permissionMode === 'full' &&
         input.confirmedFullAccess !== true &&
-        this.defaultSettings.currentDefaultPermissionMode() !== 'full'
+        (effectiveDefaultPermission !== 'full' || input.saveAsProjectDefaults === true)
       ) {
         return {
           ok: false,
@@ -332,6 +382,10 @@ export class SessionWorkspace {
       )
       if (!validation.ok) return validation
       const createdAt = new Date().toISOString()
+      const createOptions = {
+        confirmedFullAccess: input.confirmedFullAccess,
+        ...(input.saveAsProjectDefaults ? { saveAsProjectDefaults: true } : {}),
+      }
 
       const worktreeRequest = input.worktree
       if (worktreeRequest && worktreeRequest.mode !== 'main') {
@@ -349,22 +403,21 @@ export class SessionWorkspace {
             input.projectId,
             worktreeRequest.worktreeId,
           )
-          return {
-            ok: true,
-            value: this.sessions.create(
-              {
-                id: input.sessionId,
-                projectId: input.projectId,
-                title: 'New session',
-                createdAt,
-              },
-              input.settings,
-              input.groupId ?? null,
-              input.expectedGroupRevision,
-              { mode: 'reuse', worktreeId: worktreeRequest.worktreeId },
-              { confirmedFullAccess: input.confirmedFullAccess },
-            ),
-          }
+          const created = this.sessions.create(
+            {
+              id: input.sessionId,
+              projectId: input.projectId,
+              title: 'New session',
+              createdAt,
+            },
+            input.settings,
+            input.groupId ?? null,
+            input.expectedGroupRevision,
+            { mode: 'reuse', worktreeId: worktreeRequest.worktreeId },
+            createOptions,
+          )
+          if (input.saveAsProjectDefaults) this.defaultSettings.invalidateAutoCatalogCache?.()
+          return { ok: true, value: created }
         }
         let prepared: PreparedNewWorktree | undefined
         try {
@@ -389,8 +442,9 @@ export class SessionWorkspace {
               branchName: prepared.branchName,
               baseCommitOid: prepared.baseCommitOid,
             },
-            { confirmedFullAccess: input.confirmedFullAccess },
+            createOptions,
           )
+          if (input.saveAsProjectDefaults) this.defaultSettings.invalidateAutoCatalogCache?.()
           return {
             ok: true,
             value: {
@@ -409,22 +463,21 @@ export class SessionWorkspace {
         }
       }
 
-      return {
-        ok: true,
-        value: this.sessions.create(
-          {
-            id: input.sessionId,
-            projectId: input.projectId,
-            title: 'New session',
-            createdAt,
-          },
-          input.settings,
-          input.groupId ?? null,
-          input.expectedGroupRevision,
-          undefined,
-          { confirmedFullAccess: input.confirmedFullAccess },
-        ),
-      }
+      const created = this.sessions.create(
+        {
+          id: input.sessionId,
+          projectId: input.projectId,
+          title: 'New session',
+          createdAt,
+        },
+        input.settings,
+        input.groupId ?? null,
+        input.expectedGroupRevision,
+        undefined,
+        createOptions,
+      )
+      if (input.saveAsProjectDefaults) this.defaultSettings.invalidateAutoCatalogCache?.()
+      return { ok: true, value: created }
     } catch (error) {
       return SessionWorkspace.catalogMutationFailure(error, 'Session could not be created.')
     } finally {
@@ -504,6 +557,25 @@ export class SessionWorkspace {
         error,
         'Sidebar visibility could not be saved.',
       )
+    }
+  }
+
+  setPinned(input: SessionPinInput): RpcResult<SessionCatalogChange> {
+    try {
+      return { ok: true, value: this.sessions.setPinned(input) }
+    } catch (error) {
+      if (error instanceof SessionPinLimitError) {
+        return {
+          ok: false,
+          error: {
+            code: 'VALIDATION',
+            message: error.message,
+            messageKey: 'nav.pin_limit_reached',
+            messageParams: { max: error.max },
+          },
+        }
+      }
+      return SessionWorkspace.catalogMutationFailure(error, 'Session pin state could not be saved.')
     }
   }
 
@@ -718,7 +790,8 @@ export class SessionWorkspace {
     if (
       error instanceof SessionSettingsConflictError ||
       error instanceof StaleSessionGroupError ||
-      error instanceof SessionWorktreeConflictError
+      error instanceof SessionWorktreeConflictError ||
+      error instanceof WorkspaceArchiveConflictError
     ) {
       return { ok: false, error: { code: 'CONFLICT', message: error.message } }
     }

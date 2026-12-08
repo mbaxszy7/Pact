@@ -23,6 +23,8 @@ import {
   monacoIpcObservationSchema,
   projectContextSchema,
   projectDirectoryOpenResultSchema,
+  projectSessionDefaultsEditorStateSchema,
+  projectSessionDefaultsStateSchema,
   projectWorktreeOverviewSchema,
   sessionWorktreeMutationResultSchema,
   worktreeCommitResultSchema,
@@ -558,6 +560,44 @@ const bridge: DesktopBridge = {
       : { ok: false, error: { code: 'INTERNAL', message: 'Invalid undo merge response.' } }
   },
   setSessionSidebarHidden: (input) => invoke(IPC_CHANNELS.sessionSidebarHiddenSet, input),
+  setSessionPinned: async (input) => {
+    const result = rpcResultSchema(sessionCatalogChangeSchema).safeParse(
+      await invoke(IPC_CHANNELS.sessionPinSet, input),
+    )
+    return result.success
+      ? result.data
+      : { ok: false, error: { code: 'INTERNAL', message: 'Invalid session pin response.' } }
+  },
+  getProjectSessionDefaultsEditorState: async (input) => {
+    const result = rpcResultSchema(projectSessionDefaultsEditorStateSchema).safeParse(
+      await invoke(IPC_CHANNELS.projectSessionDefaultsGet, input),
+    )
+    return result.success
+      ? result.data
+      : { ok: false, error: { code: 'INTERNAL', message: 'Invalid project defaults response.' } }
+  },
+  saveProjectSessionDefaults: async (input) => {
+    const result = rpcResultSchema(projectSessionDefaultsStateSchema).safeParse(
+      await invoke(IPC_CHANNELS.projectSessionDefaultsSave, input),
+    )
+    return result.success
+      ? result.data
+      : {
+          ok: false,
+          error: { code: 'INTERNAL', message: 'Invalid project defaults save response.' },
+        }
+  },
+  resetProjectSessionDefaults: async (input) => {
+    const result = rpcResultSchema(projectSessionDefaultsStateSchema).safeParse(
+      await invoke(IPC_CHANNELS.projectSessionDefaultsReset, input),
+    )
+    return result.success
+      ? result.data
+      : {
+          ok: false,
+          error: { code: 'INTERNAL', message: 'Invalid project defaults reset response.' },
+        }
+  },
   getSessionSettings: (sessionId, requestedAgents) =>
     requestedAgents !== undefined
       ? invoke(IPC_CHANNELS.sessionSettingsGet, sessionId, requestedAgents)

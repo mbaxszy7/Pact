@@ -167,6 +167,7 @@ export const defaultSessionSettingsEditorStateSchema = z.strictObject({
   }),
   recommendedLeadAgentId: runtimeAgentIdSchema.optional(),
   current: defaultSessionSettingsStateSchema.optional(),
+  defaultsSource: z.enum(['app', 'project']).optional(),
 })
 export type DefaultSessionSettingsEditorState = z.infer<
   typeof defaultSessionSettingsEditorStateSchema
@@ -183,6 +184,60 @@ export const defaultSessionSettingsSaveInputSchema = z
   )
 export type DefaultSessionSettingsSaveInput = z.infer<typeof defaultSessionSettingsSaveInputSchema>
 
+export const projectSessionDefaultsModeSchema = z.enum(['inherit', 'custom'])
+export type ProjectSessionDefaultsMode = z.infer<typeof projectSessionDefaultsModeSchema>
+
+export const projectSessionDefaultsStateSchema = z.strictObject({
+  projectId: z.string().uuid(),
+  mode: projectSessionDefaultsModeSchema,
+  projectOverride: defaultSessionSettingsStateSchema.optional(),
+  appDefaults: defaultSessionSettingsStateSchema.optional(),
+  effective: defaultSessionSettingsStateSchema.optional(),
+})
+export type ProjectSessionDefaultsState = z.infer<typeof projectSessionDefaultsStateSchema>
+
+export const projectSessionDefaultsEditorStateSchema = z.strictObject({
+  projectId: z.string().uuid(),
+  mode: projectSessionDefaultsModeSchema,
+  modelCatalogs: z.strictObject({
+    claude: agentModelCatalogSchema,
+    codex: agentModelCatalogSchema,
+    agy: agentModelCatalogSchema,
+  }),
+  recommendedLeadAgentId: runtimeAgentIdSchema.optional(),
+  projectOverride: defaultSessionSettingsStateSchema.optional(),
+  appDefaults: defaultSessionSettingsStateSchema.optional(),
+  effective: defaultSessionSettingsStateSchema.optional(),
+})
+export type ProjectSessionDefaultsEditorState = z.infer<
+  typeof projectSessionDefaultsEditorStateSchema
+>
+
+export const projectSessionDefaultsGetInputSchema = z.strictObject({
+  projectId: z.string().uuid(),
+  requestedAgents: requestedAgentsInputSchema.optional(),
+})
+export type ProjectSessionDefaultsGetInput = z.infer<typeof projectSessionDefaultsGetInputSchema>
+
+export const projectSessionDefaultsSaveInputSchema = z
+  .strictObject({
+    projectId: z.string().uuid(),
+    settings: defaultSessionSettingsSchema,
+    confirmedFullAccess: z.boolean().optional(),
+  })
+  .refine(
+    (input) => input.settings.permissionMode !== 'full' || input.confirmedFullAccess === true,
+    'Full access requires explicit confirmation.',
+  )
+export type ProjectSessionDefaultsSaveInput = z.infer<typeof projectSessionDefaultsSaveInputSchema>
+
+export const projectSessionDefaultsResetInputSchema = z.strictObject({
+  projectId: z.string().uuid(),
+})
+export type ProjectSessionDefaultsResetInput = z.infer<
+  typeof projectSessionDefaultsResetInputSchema
+>
+
 export const projectKindSchema = z.enum(['git', 'directory'])
 export type ProjectKind = z.infer<typeof projectKindSchema>
 
@@ -193,6 +248,7 @@ export const projectSchema = z.strictObject({
   kind: projectKindSchema,
   createdAt: z.string().datetime(),
   archivedAt: z.string().datetime().optional(),
+  hasCustomSessionDefaults: z.literal(true).optional(),
 })
 export type Project = z.infer<typeof projectSchema>
 
@@ -286,6 +342,8 @@ export type SessionActivity = z.infer<typeof sessionActivitySchema>
 export const sessionTitleSourceSchema = z.enum(['placeholder', 'local', 'agent', 'user'])
 export type SessionTitleSource = z.infer<typeof sessionTitleSourceSchema>
 
+export const MAX_PINNED_SESSIONS_PER_PROJECT = 12
+
 export const collaborationSessionSchema = z.strictObject({
   id: z.string().uuid(),
   projectId: z.string().uuid(),
@@ -303,6 +361,7 @@ export const collaborationSessionSchema = z.strictObject({
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
   archivedAt: z.string().datetime().optional(),
+  pinnedAt: z.string().datetime().optional(),
   groupId: z.string().uuid().nullable().optional(),
   sidebarHidden: z.literal(true).optional(),
   parentSessionId: z.string().uuid().nullable().optional(),
@@ -404,6 +463,7 @@ export type SessionGroup = z.infer<typeof sessionGroupSchema>
 
 export const sessionPageScopeSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('ungrouped') }),
+  z.strictObject({ kind: z.literal('pinned') }),
   z.strictObject({ kind: z.literal('group'), groupId: z.string().uuid() }),
 ])
 export type SessionPageScope = z.infer<typeof sessionPageScopeSchema>
@@ -417,8 +477,13 @@ export const sessionPageCursorSchema = z
     createdAt: z.string().datetime(),
     id: z.string().uuid(),
     groupPosition: z.number().int().nonnegative().optional(),
+    pinnedAt: z.string().datetime().optional(),
   })
-  .refine((value) => (value.scope.kind === 'group') === (value.groupPosition !== undefined))
+  .refine(
+    (value) =>
+      (value.scope.kind === 'group') === (value.groupPosition !== undefined) &&
+      (value.scope.kind === 'pinned') === (value.pinnedAt !== undefined),
+  )
 export type SessionPageCursor = z.infer<typeof sessionPageCursorSchema>
 
 export const sessionPageInputSchema = z.strictObject({
@@ -438,6 +503,7 @@ export const sessionPageSchema = z.strictObject({
   nextCursor: sessionPageCursorSchema.optional(),
   previousCursor: sessionPageCursorSchema.optional(),
   hasGroups: z.boolean(),
+  hasPinned: z.boolean().optional(),
 })
 export type SessionPage = z.infer<typeof sessionPageSchema>
 
@@ -501,6 +567,7 @@ export const sessionMembershipSchema = z.strictObject({
   sessionId: z.string().uuid(),
   projectId: z.string().uuid(),
   groupId: z.string().uuid().nullable(),
+  pinnedAt: z.string().datetime().nullable().optional(),
   archived: z.boolean(),
   createdAt: z.string().datetime().optional(),
   groupPosition: z.number().int().nonnegative().optional(),
@@ -526,6 +593,7 @@ export const locatedSessionNavigationSchema = z.strictObject({
   nextGroupCursor: sessionGroupPageCursorSchema.optional(),
   previousGroupCursor: sessionGroupPageCursorSchema.optional(),
   hasGroups: z.boolean(),
+  hasPinned: z.boolean().optional(),
 })
 export type LocatedSessionNavigation = z.infer<typeof locatedSessionNavigationSchema>
 
