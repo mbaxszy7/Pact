@@ -21,6 +21,8 @@ export const enSettingsShellCatalog = {
   'appearance.language.description': 'Interface display language',
   'appearance.language.save_failed': 'Couldn’t save language setting. Try again.',
   'appearance.theme.heading': 'Theme',
+  'appearance.theme.description':
+    'Choose Warm Porcelain light, Midnight Slate dark, or match your OS.',
   'appearance.theme.system': 'Follow system',
   'appearance.theme.light': 'Light',
   'appearance.theme.dark': 'Dark',
@@ -29,7 +31,10 @@ export const enSettingsShellCatalog = {
   'appearance.material.system_desc':
     'Translucent when supported by your device and accessibility settings.',
   'appearance.material.solid': 'Solid',
+  'appearance.material.solid_desc': 'Opaque workspace surfaces for maximum visual clarity.',
   'appearance.material.translucent': 'Translucent',
+  'appearance.material.translucent_desc':
+    'Subtle desktop depth behind navigation while prose and code stay opaque.',
   'appearance.material.restart_required': 'Restart required.',
   'appearance.material.restart_detail':
     'Currently using {material}. Choose Exit from the tray menu, then reopen Pact. Closing the window keeps Pact running.',
@@ -51,21 +56,26 @@ export const enSettingsShellCatalog = {
 
   // About & updates
   'updates.title': 'About & updates',
+  'updates.subtitle': 'Version details, release notes, and automatic update preferences.',
+  'updates.tagline': 'Local-first multi-CLI coding workspace',
   'updates.version_aria': 'App version',
   'updates.status.available': 'Update available',
   'updates.status.newer': 'Newer than latest release',
   'updates.status.up_to_date': 'Up to date',
+  'updates.status.local_build': 'Local build',
   'updates.current_version': 'Current version',
   'updates.latest_release': 'Latest release',
   'updates.not_checked': 'Not checked',
   'updates.official_only': 'Automatic update checks are only available in official releases.',
   'updates.check_button': 'Check for updates',
-  'updates.view_github': 'View releases on GitHub',
+  'updates.view_github': 'GitHub Releases',
   'updates.retry': 'Retry',
   'updates.last_successful_check': 'Last successful check',
   'updates.last_checked': 'Last checked',
   'updates.preferences_aria': 'Update preferences',
   'updates.check_automatically': 'Check automatically',
+  'updates.check_automatically_desc':
+    'Check for new official releases on startup without downloading or interrupting active work.',
 
   // Default session & Session settings + Roles
   'session_settings.loading_aria': 'Loading default settings',

@@ -1,4 +1,4 @@
-import { ChevronDown } from 'lucide-react'
+import { Check, ChevronDown, Info, TriangleAlert } from 'lucide-react'
 import { useRef } from 'react'
 
 import type {
@@ -46,44 +46,73 @@ function toMaterialOpacity(strength: number): number {
   )
 }
 
-function PreferenceOptions<T extends string>({
-  name,
-  value,
-  options,
-  disabled,
-  onChange,
-}: {
-  name: string
-  value: T
-  options: ReadonlyArray<{ value: T; label: string; description?: string }>
-  disabled: boolean
-  onChange: (value: T) => void
-}): React.JSX.Element {
+function ThemePreviewThumb({ theme }: { theme: AppearanceTheme }): React.JSX.Element {
+  if (theme === 'system') {
+    return (
+      <div
+        aria-hidden="true"
+        className="grid h-[58px] grid-cols-2 overflow-hidden rounded-[7px] border border-border-strong"
+      >
+        <div className="flex flex-col gap-1 bg-[#ebf5ff] p-1.5">
+          <div className="flex flex-1 flex-col gap-1 rounded-[5px] border border-[#0a0d12]/10 bg-[#fafdff] p-1.5">
+            <span className="ml-auto h-2 w-3/4 rounded-sm bg-[#f1e6ff]" />
+            <span className="h-1 w-5 rounded-full bg-[#d96636]/85" />
+            <span className="h-1 w-4/5 rounded-full bg-[#0a0d12]/15" />
+          </div>
+        </div>
+        <div className="flex flex-col gap-1 bg-[#0f1720] p-1.5">
+          <div className="flex flex-1 flex-col gap-1 rounded-[5px] border border-[#f2f7fb]/10 bg-[#141e28] p-1.5">
+            <span className="ml-auto h-2 w-3/4 rounded-sm bg-[#2b2941]" />
+            <span className="h-1 w-5 rounded-full bg-[#6ee7a8]/85" />
+            <span className="h-1 w-4/5 rounded-full bg-[#f2f7fb]/20" />
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  const isLight = theme === 'light'
   return (
-    <div className="mt-group divide-y divide-border border-y border-border">
-      {options.map((option) => (
-        <label
-          key={option.value}
-          className="flex min-h-12 cursor-pointer items-center gap-group px-group py-2 hover:bg-surface-muted has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-[-2px] has-[:focus-visible]:outline-focus has-[:disabled]:cursor-not-allowed"
-        >
-          <input
-            className="size-4 shrink-0 accent-focus"
-            type="radio"
-            name={name}
-            value={option.value}
-            aria-label={option.label}
-            checked={value === option.value}
-            disabled={disabled}
-            onChange={() => onChange(option.value)}
-          />
-          <span className="min-w-0">
-            <span className="block text-body font-medium text-primary">{option.label}</span>
-            {option.description ? (
-              <span className="mt-0.5 block text-caption text-secondary">{option.description}</span>
-            ) : null}
-          </span>
-        </label>
-      ))}
+    <div
+      aria-hidden="true"
+      className={`grid h-[58px] grid-cols-[28%_72%] overflow-hidden rounded-[7px] border border-border-strong ${
+        isLight ? 'bg-[#ebf5ff]' : 'bg-[#0f1720]'
+      }`}
+    >
+      <div className="flex flex-col gap-1 p-1.5">
+        <div className="mb-0.5 flex gap-[3px]">
+          <span className="size-1 rounded-full bg-[#ff5f57]/75" />
+          <span className="size-1 rounded-full bg-[#febc2e]/75" />
+          <span className="size-1 rounded-full bg-[#28c840]/75" />
+        </div>
+        <span
+          className={`h-1 w-5/6 rounded-full ${isLight ? 'bg-[#0069e0]/25' : 'bg-[#67b1ff]/30'}`}
+        />
+        <span
+          className={`h-1 w-2/3 rounded-full ${isLight ? 'bg-[#0a0d12]/12' : 'bg-[#f2f7fb]/15'}`}
+        />
+        <span
+          className={`h-1 w-3/4 rounded-full ${isLight ? 'bg-[#0a0d12]/10' : 'bg-[#f2f7fb]/12'}`}
+        />
+      </div>
+      <div
+        className={`my-1 mr-1 flex flex-col gap-1 rounded-[5px] border p-1.5 ${
+          isLight ? 'border-[#0a0d12]/10 bg-[#fafdff]' : 'border-[#f2f7fb]/10 bg-[#141e28]'
+        }`}
+      >
+        <span
+          className={`ml-auto h-2 w-1/2 rounded-sm ${isLight ? 'bg-[#f1e6ff]' : 'bg-[#2b2941]'}`}
+        />
+        <span
+          className={`h-1 w-5 rounded-full ${isLight ? 'bg-[#d96636]/85' : 'bg-[#f79a72]/90'}`}
+        />
+        <span
+          className={`h-1 w-5/6 rounded-full ${isLight ? 'bg-[#0a0d12]/15' : 'bg-[#f2f7fb]/20'}`}
+        />
+        <span
+          className={`h-1 w-3/5 rounded-full ${isLight ? 'bg-[#0a0d12]/12' : 'bg-[#f2f7fb]/14'}`}
+        />
+      </div>
     </div>
   )
 }
@@ -113,10 +142,7 @@ export function AppearanceSettingsView({
   } = useI18n()
   const lastCommittedOpacity = useRef<number | undefined>(undefined)
 
-  const themeOptions: ReadonlyArray<{
-    value: AppearanceTheme
-    label: string
-  }> = [
+  const themeOptions: ReadonlyArray<{ value: AppearanceTheme; label: string }> = [
     { value: 'system', label: t('appearance.theme.system') },
     { value: 'light', label: t('appearance.theme.light') },
     { value: 'dark', label: t('appearance.theme.dark') },
@@ -125,15 +151,23 @@ export function AppearanceSettingsView({
   const materialOptions: ReadonlyArray<{
     value: WindowMaterial
     label: string
-    description?: string
+    description: string
   }> = [
     {
       value: 'system',
       label: t('appearance.material.system'),
       description: t('appearance.material.system_desc'),
     },
-    { value: 'solid', label: t('appearance.material.solid') },
-    { value: 'translucent', label: t('appearance.material.translucent') },
+    {
+      value: 'solid',
+      label: t('appearance.material.solid'),
+      description: t('appearance.material.solid_desc'),
+    },
+    {
+      value: 'translucent',
+      label: t('appearance.material.translucent'),
+      description: t('appearance.material.translucent_desc'),
+    },
   ]
 
   const fallbackDetail = (
@@ -174,219 +208,343 @@ export function AppearanceSettingsView({
   const selectedLanguageValue: SupportedLocalePreference =
     localePreference === 'en' || localePreference === 'zh-Hans' ? localePreference : 'system'
 
+  const activeMaterialDesc =
+    materialOptions.find((option) => option.value === settings?.windowMaterial)?.description ??
+    t('appearance.material.system_desc')
+
   return (
-    <main className="mx-auto flex min-h-full w-full max-w-[52rem] flex-col p-section sm:p-spacious">
+    <main className="mx-auto flex min-h-full w-full max-w-[48rem] flex-col px-section py-spacious sm:px-spacious">
       <header className="border-b border-border pb-section">
-        <h2 className="text-title font-medium tracking-[-0.025em] text-primary">
+        <h1 className="text-title font-medium tracking-[-0.025em] text-primary">
           {t('appearance.title')}
-        </h2>
-        <p className="mt-2 max-w-prose text-body text-secondary">
+        </h1>
+        <p className="mt-group max-w-[68ch] text-body leading-relaxed text-secondary">
           {platform === 'win32' ? t('appearance.subtitle_win') : t('appearance.subtitle_mac')}
         </p>
       </header>
 
-      <section
-        className="mt-section border-b border-border pb-section"
-        aria-labelledby="appearance-language-heading"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-group">
-          <div className="min-w-0">
-            <label
-              id="appearance-language-heading"
-              htmlFor="appearance-language-select"
-              className="block text-subtitle font-medium text-primary"
-            >
-              {t('appearance.language.label')}
-            </label>
-            <p className="mt-0.5 text-caption text-secondary">
-              {selectedLanguageValue === 'system'
-                ? t('appearance.language.follow_system_resolved', {
-                    language: UI_LANGUAGE_NATIVE_LABELS[systemLocale],
-                  })
-                : t('appearance.language.description')}
-            </p>
-          </div>
-          <span className="relative inline-block min-w-[10.5rem] shrink-0">
-            <select
-              id="appearance-language-select"
-              aria-labelledby="appearance-language-heading"
-              value={selectedLanguageValue}
-              disabled={localeSaving}
-              onChange={(event) => {
-                const next = event.currentTarget.value
-                if (next === 'system' || next === 'en' || next === 'zh-Hans') {
-                  void setLocalePreference(next)
-                }
-              }}
-              className="h-9 w-full cursor-pointer appearance-none rounded-control border border-border-strong bg-surface-raised py-0 pl-3 pr-8 text-body font-medium text-primary outline-none focus:border-focus focus:ring-2 focus:ring-accent-soft disabled:cursor-not-allowed disabled:bg-surface-muted disabled:opacity-60"
-            >
-              <option value="system">{t('appearance.language.follow_system')}</option>
-              <option value="en">{UI_LANGUAGE_NATIVE_LABELS.en}</option>
-              <option value="zh-Hans">{UI_LANGUAGE_NATIVE_LABELS['zh-Hans']}</option>
-            </select>
-            <ChevronDown
-              aria-hidden="true"
-              className={`pointer-events-none absolute right-2.5 top-1/2 size-4 -translate-y-1/2 text-secondary ${localeSaving ? 'opacity-45' : ''}`}
-              strokeWidth={1.75}
-            />
-          </span>
-        </div>
-        {localeSaveError ? (
-          <p className="mt-2 text-caption text-danger" role="alert">
-            {localeSaveError}
-          </p>
-        ) : null}
-      </section>
-
-      {loading ? (
-        <output className="mt-section block text-body text-secondary">
-          {t('appearance.loading')}
-        </output>
-      ) : null}
-
-      {loadError ? (
-        <div className="mt-section border-y border-border py-group" role="alert">
-          <p className="text-body font-medium text-danger">{t('appearance.load_error')}</p>
-          <p className="mt-1 text-caption text-secondary">{loadError}</p>
-          <button
-            className="mt-group h-9 rounded-control border border-border bg-surface-raised px-4 text-body font-medium text-primary hover:bg-surface-muted"
-            type="button"
-            onClick={onRetry}
-          >
-            {t('common.retry')}
-          </button>
-        </div>
-      ) : null}
-
-      {settings && effective ? (
-        <div className="flex-1">
-          <section className="mt-section" aria-labelledby="appearance-theme-heading">
-            <h3 id="appearance-theme-heading" className="text-subtitle font-medium text-primary">
-              {t('appearance.theme.heading')}
-            </h3>
-            <PreferenceOptions
-              name="appearance-theme"
-              value={settings.theme}
-              options={themeOptions}
-              disabled={saving}
-              onChange={onThemeChange}
-            />
-          </section>
-
-          <section className="mt-spacious" aria-labelledby="appearance-material-heading">
-            <h3 id="appearance-material-heading" className="text-subtitle font-medium text-primary">
-              {t('appearance.material.heading')}
-            </h3>
-            <PreferenceOptions
-              name="appearance-material"
-              value={settings.windowMaterial}
-              options={materialOptions}
-              disabled={saving}
-              onChange={onMaterialChange}
-            />
-            {effective.restartRequired ? (
-              <output className="mt-group block rounded-control bg-surface-muted px-group py-2 text-caption text-secondary">
-                <span className="font-medium text-primary">
-                  {t('appearance.material.restart_required')}
-                </span>{' '}
-                {t('appearance.material.restart_detail', {
-                  material:
-                    effective.windowMaterial === 'solid'
-                      ? t('appearance.material.solid')
-                      : t('appearance.material.translucent'),
-                })}
-              </output>
-            ) : null}
-            {fallbackMessage ? (
-              <output className="mt-group block rounded-control bg-surface-muted px-group py-2 text-caption text-secondary">
-                <span className="font-medium text-primary">
-                  {t('appearance.material.using_solid')}
-                </span>{' '}
-                {fallbackMessage}
-              </output>
-            ) : null}
-          </section>
-
-          <section
-            className="mt-spacious border-t border-border pt-section"
-            aria-labelledby="appearance-opacity-heading"
-          >
-            <div className="flex items-baseline justify-between gap-group">
-              <h3
-                id="appearance-opacity-heading"
-                className="text-subtitle font-medium text-primary"
+      <div className="flex flex-1 flex-col gap-5 py-section">
+        {/* Card 1: Interface Language */}
+        <section
+          className="rounded-card border border-border bg-surface-raised p-5"
+          aria-labelledby="appearance-language-heading"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-group">
+            <div className="min-w-0 flex-1">
+              <label
+                id="appearance-language-heading"
+                htmlFor="appearance-language-select"
+                className="block text-body font-medium tracking-[-0.01em] text-primary"
               >
-                {t('appearance.opacity.heading')}
-              </h3>
-              <output className="text-body font-medium text-primary" htmlFor="appearance-opacity">
-                {effectStrength}
-              </output>
-            </div>
-            <input
-              id="appearance-opacity"
-              className="mt-group w-full accent-focus disabled:cursor-not-allowed"
-              type="range"
-              min={0}
-              max={100}
-              value={effectStrength}
-              disabled={!backgroundEffectActive}
-              aria-labelledby="appearance-opacity-heading"
-              aria-describedby={backgroundEffectActive ? undefined : 'appearance-opacity-help'}
-              aria-valuetext={t('appearance.opacity.valuetext', { value: effectStrength })}
-              onInput={(event) => {
-                lastCommittedOpacity.current = undefined
-                onMaterialOpacityPreview(toMaterialOpacity(Number(event.currentTarget.value)))
-              }}
-              onPointerUp={(event) =>
-                commitOpacity(toMaterialOpacity(Number(event.currentTarget.value)))
-              }
-              onKeyUp={(event) => {
-                if (event.key.startsWith('Arrow') || event.key === 'Home' || event.key === 'End') {
-                  commitOpacity(toMaterialOpacity(Number(event.currentTarget.value)))
-                }
-              }}
-              onBlur={(event) =>
-                commitOpacity(toMaterialOpacity(Number(event.currentTarget.value)))
-              }
-            />
-            <div className="flex justify-between gap-group text-caption text-secondary">
-              <span>{t('appearance.opacity.subtle')}</span>
-              <span>{t('appearance.opacity.strong')}</span>
-            </div>
-            {!backgroundEffectActive ? (
-              <p id="appearance-opacity-help" className="mt-2 text-caption text-secondary">
-                {effective.restartRequired
-                  ? settings.windowMaterial === 'translucent' ||
-                    settings.windowMaterial === 'system'
-                    ? t('appearance.opacity.help_restart_translucent')
-                    : t('appearance.opacity.help_restart_other')
-                  : fallbackMessage
-                    ? t('appearance.opacity.help_solid_fallback')
-                    : t('appearance.opacity.help_choose_translucent')}
+                {t('appearance.language.label')}
+              </label>
+              <p className="mt-0.5 text-caption text-secondary">
+                {selectedLanguageValue === 'system'
+                  ? t('appearance.language.follow_system_resolved', {
+                      language: UI_LANGUAGE_NATIVE_LABELS[systemLocale],
+                    })
+                  : t('appearance.language.description')}
               </p>
-            ) : null}
-          </section>
-
-          <footer className="mt-spacious flex flex-wrap items-center justify-between gap-group border-t border-border pt-section">
-            <output className="text-caption text-secondary">
-              {saving ? t('common.saving') : saveError ? t('common.not_saved') : t('common.saved')}
-            </output>
-            <button
-              className="h-9 rounded-control border border-border bg-surface-raised px-4 text-body font-medium text-primary hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-50"
-              type="button"
-              disabled={saving || defaultValues}
-              onClick={onReset}
-            >
-              {t('appearance.restore_defaults')}
-            </button>
-          </footer>
-
-          {saveError ? (
-            <p className="mt-group text-body text-danger" role="alert">
-              {saveError}
+            </div>
+            <span className="relative inline-block w-48 shrink-0">
+              <select
+                id="appearance-language-select"
+                aria-labelledby="appearance-language-heading"
+                value={selectedLanguageValue}
+                disabled={localeSaving}
+                onChange={(event) => {
+                  const next = event.currentTarget.value
+                  if (next === 'system' || next === 'en' || next === 'zh-Hans') {
+                    void setLocalePreference(next)
+                  }
+                }}
+                className="h-9 w-full cursor-pointer appearance-none rounded-control border border-border-strong bg-surface py-0 pl-3 pr-8 text-body font-medium text-primary outline-none focus:border-focus focus:ring-2 focus:ring-accent-soft disabled:cursor-not-allowed disabled:bg-surface-muted disabled:opacity-60"
+              >
+                <option value="system">{t('appearance.language.follow_system')}</option>
+                <option value="en">{UI_LANGUAGE_NATIVE_LABELS.en}</option>
+                <option value="zh-Hans">{UI_LANGUAGE_NATIVE_LABELS['zh-Hans']}</option>
+              </select>
+              <ChevronDown
+                aria-hidden="true"
+                className={`pointer-events-none absolute right-2.5 top-1/2 size-4 -translate-y-1/2 text-secondary ${localeSaving ? 'opacity-45' : ''}`}
+                strokeWidth={1.75}
+              />
+            </span>
+          </div>
+          {localeSaveError ? (
+            <p className="mt-2.5 text-caption text-danger" role="alert">
+              {localeSaveError}
             </p>
           ) : null}
-        </div>
+        </section>
+
+        {loading ? (
+          <output className="block rounded-card border border-border bg-surface-raised p-5 text-body text-secondary">
+            {t('appearance.loading')}
+          </output>
+        ) : null}
+
+        {loadError ? (
+          <div className="rounded-card bg-danger-muted p-5 text-body text-danger" role="alert">
+            <p className="font-medium">{t('appearance.load_error')}</p>
+            <p className="mt-1 text-caption opacity-90">{loadError}</p>
+            <button
+              className="mt-group h-9 rounded-control border border-current px-4 text-body font-medium hover:bg-surface-raised/20"
+              type="button"
+              onClick={onRetry}
+            >
+              {t('common.retry')}
+            </button>
+          </div>
+        ) : null}
+
+        {settings && effective ? (
+          <>
+            {/* Card 2: Theme (3-column visual preview cards with native radio inputs) */}
+            <section
+              className="flex flex-col gap-3.5 rounded-card border border-border bg-surface-raised p-5"
+              aria-labelledby="appearance-theme-heading"
+            >
+              <div className="min-w-0">
+                <h2
+                  id="appearance-theme-heading"
+                  className="text-body font-medium tracking-[-0.01em] text-primary"
+                >
+                  {t('appearance.theme.heading')}
+                </h2>
+                <p className="mt-0.5 text-caption text-secondary">
+                  {t('appearance.theme.description')}
+                </p>
+              </div>
+              <div
+                className="grid grid-cols-1 gap-3 sm:grid-cols-3"
+                role="radiogroup"
+                aria-labelledby="appearance-theme-heading"
+              >
+                {themeOptions.map((option) => {
+                  const selected = settings.theme === option.value
+                  return (
+                    <label
+                      key={option.value}
+                      className={`group flex cursor-pointer flex-col gap-2 rounded-[10px] border p-2 transition-colors has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-focus has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-60 ${
+                        selected
+                          ? 'border-focus bg-surface ring-2 ring-accent-soft'
+                          : 'border-border-strong bg-surface hover:border-tertiary'
+                      }`}
+                    >
+                      <input
+                        className="sr-only"
+                        type="radio"
+                        name="appearance-theme"
+                        value={option.value}
+                        aria-label={option.label}
+                        checked={selected}
+                        disabled={saving}
+                        onChange={() => onThemeChange(option.value)}
+                      />
+                      <ThemePreviewThumb theme={option.value} />
+                      <span className="flex items-center justify-between px-0.5">
+                        <span className="text-caption font-medium text-primary">
+                          {option.label}
+                        </span>
+                        {selected ? (
+                          <span
+                            aria-hidden="true"
+                            className="grid size-4 place-items-center rounded-pill bg-focus text-white"
+                          >
+                            <Check className="size-2.5" strokeWidth={2.6} />
+                          </span>
+                        ) : (
+                          <span
+                            aria-hidden="true"
+                            className="size-4 rounded-pill border border-border-strong"
+                          />
+                        )}
+                      </span>
+                    </label>
+                  )
+                })}
+              </div>
+            </section>
+
+            {/* Card 3: Window Background + Transparency Strength */}
+            <section
+              className="flex flex-col gap-4 rounded-card border border-border bg-surface-raised p-5"
+              aria-labelledby="appearance-material-heading"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-group">
+                <div className="min-w-0 flex-1">
+                  <h2
+                    id="appearance-material-heading"
+                    className="text-body font-medium tracking-[-0.01em] text-primary"
+                  >
+                    {t('appearance.material.heading')}
+                  </h2>
+                  <p className="mt-0.5 text-caption text-secondary">{activeMaterialDesc}</p>
+                </div>
+                <div
+                  className="inline-flex shrink-0 rounded-control border border-border-strong bg-surface-muted p-0.5"
+                  role="radiogroup"
+                  aria-labelledby="appearance-material-heading"
+                >
+                  {materialOptions.map((option) => {
+                    const selected = settings.windowMaterial === option.value
+                    return (
+                      <label
+                        key={option.value}
+                        className={`cursor-pointer rounded-md px-3 py-1 text-caption font-medium transition-colors has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-1 has-[:focus-visible]:outline-focus has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-50 ${
+                          selected
+                            ? 'bg-surface-raised text-primary shadow-xs'
+                            : 'text-secondary hover:text-primary'
+                        }`}
+                      >
+                        <input
+                          className="sr-only"
+                          type="radio"
+                          name="appearance-material"
+                          value={option.value}
+                          aria-label={option.label}
+                          checked={selected}
+                          disabled={saving}
+                          onChange={() => onMaterialChange(option.value)}
+                        />
+                        <span>{option.label}</span>
+                      </label>
+                    )
+                  })}
+                </div>
+              </div>
+
+              {effective.restartRequired ? (
+                <output className="flex items-start gap-2 rounded-control border border-status-warning/30 bg-status-warning-muted px-3 py-2 text-caption text-status-warning-foreground">
+                  <TriangleAlert
+                    aria-hidden="true"
+                    className="mt-0.5 size-3.5 shrink-0"
+                    strokeWidth={1.85}
+                  />
+                  <span>
+                    <strong className="font-medium">
+                      {t('appearance.material.restart_required')}
+                    </strong>{' '}
+                    {t('appearance.material.restart_detail', {
+                      material:
+                        effective.windowMaterial === 'solid'
+                          ? t('appearance.material.solid')
+                          : t('appearance.material.translucent'),
+                    })}
+                  </span>
+                </output>
+              ) : null}
+
+              {fallbackMessage ? (
+                <output className="flex items-start gap-2 rounded-control border border-border bg-surface-muted px-3 py-2 text-caption text-secondary">
+                  <Info
+                    aria-hidden="true"
+                    className="mt-0.5 size-3.5 shrink-0 text-tertiary"
+                    strokeWidth={1.75}
+                  />
+                  <span>
+                    <strong className="font-medium text-primary">
+                      {t('appearance.material.using_solid')}
+                    </strong>{' '}
+                    {fallbackMessage}
+                  </span>
+                </output>
+              ) : null}
+
+              <div
+                className={`flex flex-col gap-2.5 border-t border-border pt-4 transition-opacity ${
+                  backgroundEffectActive ? '' : 'opacity-55'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-group">
+                  <label
+                    id="appearance-opacity-heading"
+                    htmlFor="appearance-opacity"
+                    className="text-body font-medium tracking-[-0.01em] text-primary"
+                  >
+                    {t('appearance.opacity.heading')}
+                  </label>
+                  <output
+                    className="inline-flex h-5.5 items-center rounded-pill border border-border bg-surface-muted px-2 text-caption font-medium tabular-nums text-primary"
+                    htmlFor="appearance-opacity"
+                  >
+                    {effectStrength}%
+                  </output>
+                </div>
+                <input
+                  id="appearance-opacity"
+                  className="pact-range"
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={effectStrength}
+                  disabled={!backgroundEffectActive}
+                  aria-labelledby="appearance-opacity-heading"
+                  aria-describedby={backgroundEffectActive ? undefined : 'appearance-opacity-help'}
+                  aria-valuetext={t('appearance.opacity.valuetext', { value: effectStrength })}
+                  onInput={(event) => {
+                    lastCommittedOpacity.current = undefined
+                    onMaterialOpacityPreview(toMaterialOpacity(Number(event.currentTarget.value)))
+                  }}
+                  onPointerUp={(event) =>
+                    commitOpacity(toMaterialOpacity(Number(event.currentTarget.value)))
+                  }
+                  onKeyUp={(event) => {
+                    if (
+                      event.key.startsWith('Arrow') ||
+                      event.key === 'Home' ||
+                      event.key === 'End'
+                    ) {
+                      commitOpacity(toMaterialOpacity(Number(event.currentTarget.value)))
+                    }
+                  }}
+                  onBlur={(event) =>
+                    commitOpacity(toMaterialOpacity(Number(event.currentTarget.value)))
+                  }
+                />
+                <div className="flex justify-between gap-group text-[11.5px] text-tertiary">
+                  <span>{t('appearance.opacity.subtle')}</span>
+                  <span>{t('appearance.opacity.strong')}</span>
+                </div>
+                {!backgroundEffectActive ? (
+                  <p id="appearance-opacity-help" className="text-caption text-secondary">
+                    {effective.restartRequired
+                      ? settings.windowMaterial === 'translucent' ||
+                        settings.windowMaterial === 'system'
+                        ? t('appearance.opacity.help_restart_translucent')
+                        : t('appearance.opacity.help_restart_other')
+                      : fallbackMessage
+                        ? t('appearance.opacity.help_solid_fallback')
+                        : t('appearance.opacity.help_choose_translucent')}
+                  </p>
+                ) : null}
+              </div>
+            </section>
+          </>
+        ) : null}
+      </div>
+
+      {settings && effective ? (
+        <footer className="flex flex-wrap items-center justify-between gap-group border-t border-border pt-section">
+          <div className="text-caption text-tertiary">
+            {saveError ? (
+              <p className="text-danger" role="alert">
+                {saveError}
+              </p>
+            ) : (
+              <output>{saving ? t('common.saving') : t('common.saved')}</output>
+            )}
+          </div>
+          <button
+            className="h-9 rounded-control border border-border-strong bg-surface-raised px-4 text-body font-medium text-primary hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-45"
+            type="button"
+            disabled={saving || defaultValues}
+            onClick={onReset}
+          >
+            {t('appearance.restore_defaults')}
+          </button>
+        </footer>
       ) : null}
     </main>
   )
