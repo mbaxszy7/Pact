@@ -17,18 +17,24 @@ import {
   isFullHtmlDocument,
   parseEmbedHeightMessage,
 } from './html-sandbox'
+import { HtmlSandboxEmbed } from './HtmlSandboxEmbed'
 import {
   acquireHtmlIframeSlot,
   activeHtmlIframeCount,
   MAX_ACTIVE_HTML_IFRAMES,
   releaseHtmlIframeSlot,
+  resetHtmlIframePoolForTests,
   setHtmlIframeSlotVisibility,
 } from './iframe-viewport-pool'
 import { splitMathSegments } from './KatexMath'
 import { MAX_RICH_PAYLOAD_BYTES, RichPreviewContext } from './rich-media-types'
 import { RichPreviewInspectorPanel } from './RichPreviewInspectorPanel'
-import { sanitizeSvgMarkup } from './svg-sanitizer'
-import { resetWorkspaceImageCacheForTests } from './WorkspaceImageEmbed'
+import { sanitizeSvgDocument, sanitizeSvgMarkup } from './svg-sanitizer'
+import {
+  MAX_PENDING_IMAGE_QUEUE,
+  resetWorkspaceImageCacheForTests,
+  WorkspaceImageEmbed,
+} from './WorkspaceImageEmbed'
 
 const TEST_PREVIEW_CTX = { sessionId: 'sess-1' }
 const TEST_NONCE = 'a'.repeat(16)
@@ -36,6 +42,7 @@ const OTHER_NONCE = 'b'.repeat(16)
 
 afterEach(() => {
   cleanup()
+  resetHtmlIframePoolForTests()
   resetWorkspaceImageCacheForTests()
   vi.restoreAllMocks()
 })
@@ -208,6 +215,95 @@ describe('HTML sandbox isolation & CSP hardening', () => {
     for (const id of ['slot-1', 'slot-3', 'slot-4', 'slot-5']) releaseHtmlIframeSlot(id)
     expect(activeHtmlIframeCount()).toBe(0)
   })
+
+  it('promotes a still-visible evicted preview automatically once an active slot releases', () => {
+    const evicted: string[] = []
+    const granted: string[] = []
+    for (let i = 1; i <= MAX_ACTIVE_HTML_IFRAMES; i++) {
+      const id = `vis-${i}`
+      expect(
+        acquireHtmlIframeSlot(
+          id,
+          true,
+          () => evicted.push(id),
+          () => granted.push(id),
+        ),
+      ).toBe(true)
+    }
+    // 5th visible preview evicts vis-1 (LRU) into waitingVisible
+    expect(
+      acquireHtmlIframeSlot(
+        'vis-5',
+        true,
+        () => evicted.push('vis-5'),
+        () => granted.push('vis-5'),
+      ),
+    ).toBe(true)
+    expect(evicted).toEqual(['vis-1'])
+    expect(granted).toEqual([])
+
+    // Releasing vis-2 immediately promotes still-visible vis-1 while staying at 4 active slots
+    releaseHtmlIframeSlot('vis-2')
+    expect(granted).toEqual(['vis-1'])
+    expect(activeHtmlIframeCount()).toBe(MAX_ACTIVE_HTML_IFRAMES)
+  })
+
+  it('delivers pact-render at most once per iframe instance across duplicate ready signals and theme changes', async () => {
+    const posted: unknown[] = []
+
+    const { container, rerender } = render(
+      <HtmlSandboxEmbed html="<button>Hi</button>" fullHeight />,
+    )
+    const firstFrame = container.querySelector('iframe')!
+    const firstWindow = firstFrame.contentWindow!
+    vi.spyOn(firstWindow, 'postMessage').mockImplementation((msg: unknown) => {
+      posted.push(msg)
+    })
+
+    // onLoad sends lightweight ping, NOT full HTML payload
+    fireEvent.load(firstFrame)
+    expect(
+      posted.filter(
+        (m) => typeof m === 'object' && m !== null && Reflect.get(m, 'type') === 'pact-render',
+      ),
+    ).toHaveLength(0)
+
+    // First pact-sandbox-ready delivers pact-render once
+    window.dispatchEvent(
+      new MessageEvent('message', { source: firstWindow, data: { type: 'pact-sandbox-ready' } }),
+    )
+    // Duplicate ready signals and theme flips must NOT re-send pact-render
+    window.dispatchEvent(
+      new MessageEvent('message', { source: firstWindow, data: { type: 'pact-sandbox-ready' } }),
+    )
+    window.dispatchEvent(
+      new MessageEvent('message', { source: firstWindow, data: { type: 'pact-sandbox-ready' } }),
+    )
+    document.documentElement.dataset.theme = 'light'
+    await new Promise((r) => setTimeout(r, 10))
+    expect(
+      posted.filter(
+        (m) => typeof m === 'object' && m !== null && Reflect.get(m, 'type') === 'pact-render',
+      ),
+    ).toHaveLength(1)
+
+    // Updating HTML remounts a new iframe instance which receives pact-render once
+    rerender(<HtmlSandboxEmbed html="<button>Next</button>" fullHeight />)
+    const secondFrame = container.querySelector('iframe')!
+    expect(secondFrame).not.toBe(firstFrame)
+    const secondWindow = secondFrame.contentWindow!
+    vi.spyOn(secondWindow, 'postMessage').mockImplementation((msg: unknown) => {
+      posted.push(msg)
+    })
+    window.dispatchEvent(
+      new MessageEvent('message', { source: secondWindow, data: { type: 'pact-sandbox-ready' } }),
+    )
+    expect(
+      posted.filter(
+        (m) => typeof m === 'object' && m !== null && Reflect.get(m, 'type') === 'pact-render',
+      ),
+    ).toHaveLength(2)
+  })
 })
 
 describe('SVG allowlist sanitizer', () => {
@@ -313,6 +409,48 @@ describe('SVG allowlist sanitizer', () => {
     expect(dagDoc.querySelector('#chained')).toBeNull()
     expect(dagDoc.querySelector('#direct')).not.toBeNull()
     expect(dagDoc.querySelector('rect')?.getAttribute('style')).toBeNull()
+  })
+
+  it('reconstructs mixed-case XML attributes canonically and isolates two SVGs with colliding IDs as standalone img documents', () => {
+    const mixedCaseSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><rect width="20" height="20" STYLE="position: fixed; z-index: 9999; fill: red;" style="stroke: blue;" /></svg>'
+    const cleaned = sanitizeSvgDocument(mixedCaseSvg, { theme: 'dark' })
+    expect(cleaned).not.toBeNull()
+    const htmlDoc = new DOMParser().parseFromString(cleaned!.markup, 'text/html')
+    const rect = htmlDoc.querySelector('rect')!
+    expect(rect.getAttribute('STYLE')).toBeNull()
+    expect(rect.getAttribute('style')).toContain('fill: red')
+    expect(rect.getAttribute('style')).toContain('stroke: blue')
+    expect(rect.getAttribute('style')).not.toContain('position')
+    expect(rect.getAttribute('style')).not.toContain('z-index')
+    expect(cleaned!.markup).toContain('width="40"')
+    expect(cleaned!.markup).toContain('height="40"')
+    expect(cleaned!.markup).toContain('color: #f2f7fb')
+
+    const dualMarkdown = [
+      '```svg',
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><title>Red Box</title><defs><linearGradient id="g"><stop offset="0%" stop-color="#f00"/></linearGradient></defs><rect width="32" height="32" fill="url(#g)"/></svg>',
+      '```',
+      '',
+      '```svg',
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><title>Blue Box</title><defs><linearGradient id="g"><stop offset="0%" stop-color="#00f"/></linearGradient></defs><rect width="32" height="32" fill="url(#g)"/></svg>',
+      '```',
+    ].join('\n')
+
+    const { container } = render(
+      <MessageMarkdown content={dualMarkdown} onOpenProjectFile={() => undefined} />,
+    )
+    // Rendered strictly as standalone image/svg+xml <img> documents with zero host DOM <svg> injection
+    expect(container.querySelectorAll('[data-pact-svg-embed] svg')).toHaveLength(0)
+    const imgs = [...container.querySelectorAll<HTMLImageElement>('[data-pact-svg-embed] img')]
+    expect(imgs).toHaveLength(2)
+    expect(imgs[0]?.alt).toBe('Red Box')
+    expect(imgs[1]?.alt).toBe('Blue Box')
+    expect(imgs[0]?.src).toMatch(/^data:image\/svg\+xml;charset=utf-8,/u)
+    expect(decodeURIComponent(imgs[0]!.src)).toContain('#f00')
+    expect(decodeURIComponent(imgs[0]!.src)).not.toContain('#00f')
+    expect(decodeURIComponent(imgs[1]!.src)).toContain('#00f')
+    expect(decodeURIComponent(imgs[1]!.src)).not.toContain('#f00')
   })
 })
 
@@ -530,6 +668,151 @@ describe('Declarative chart, KaTeX, Diff, GitHub Alerts, HTML links, and local i
     expect(maxInFlight).toBeLessThanOrEqual(3)
     // 5 unique paths -> duplicate docs/1.png coalesced into single IPC call
     expect(readProjectImage).toHaveBeenCalledTimes(5)
+  })
+
+  it('reuses a dispatched in-flight IPC across unmount/remount, enforces queue bounds, and recovers on img decode error', async () => {
+    const tinyDataUrl =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADUlEQVQImWP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg=='
+    const deferred = new Map<
+      string,
+      Array<
+        (res: {
+          ok: true
+          value: {
+            sessionId: string
+            relativePath: string
+            mimeType: 'image/png'
+            byteLength: number
+            dataUrl: string
+          }
+        }) => void
+      >
+    >()
+    let activeCalls = 0
+    let maxActiveCalls = 0
+    const readProjectImage = vi.fn<
+      (input: { sessionId: string; path: string }) => Promise<{
+        ok: true
+        value: {
+          sessionId: string
+          relativePath: string
+          mimeType: 'image/png'
+          byteLength: number
+          dataUrl: string
+        }
+      }>
+    >(({ path }) => {
+      activeCalls += 1
+      maxActiveCalls = Math.max(maxActiveCalls, activeCalls)
+      return new Promise((resolve) => {
+        const list = deferred.get(path) ?? []
+        list.push((res) => {
+          activeCalls -= 1
+          resolve(res)
+        })
+        deferred.set(path, list)
+      })
+    })
+    Object.defineProperty(window, 'pact', {
+      configurable: true,
+      value: { readProjectImage },
+    })
+
+    // 1. Dispatch IPC, unmount before settlement, remount -> must share the single in-flight IPC
+    const firstMount = render(
+      <RichPreviewContext.Provider value={TEST_PREVIEW_CTX}>
+        <WorkspaceImageEmbed src="docs/remount.png" alt="Remount" />
+      </RichPreviewContext.Provider>,
+    )
+    expect(readProjectImage).toHaveBeenCalledTimes(1)
+    firstMount.unmount()
+
+    const secondMount = render(
+      <RichPreviewContext.Provider value={TEST_PREVIEW_CTX}>
+        <WorkspaceImageEmbed src="docs/remount.png" alt="Remount" />
+      </RichPreviewContext.Provider>,
+    )
+    expect(readProjectImage).toHaveBeenCalledTimes(1)
+    deferred.get('docs/remount.png')!.shift()!({
+      ok: true,
+      value: {
+        sessionId: 'sess-1',
+        relativePath: 'docs/remount.png',
+        mimeType: 'image/png',
+        byteLength: 68,
+        dataUrl: tinyDataUrl,
+      },
+    })
+    await waitFor(() => {
+      expect(secondMount.container.querySelector('img[alt="Remount"]')).not.toBeNull()
+    })
+
+    // 2. Decode failure clears cache and transitions to retryable error state
+    fireEvent.error(secondMount.container.querySelector('img[alt="Remount"]')!)
+    await waitFor(() => {
+      expect(secondMount.getByRole('button', { name: 'Try again' })).not.toBeNull()
+    })
+    fireEvent.click(secondMount.getByRole('button', { name: 'Try again' }))
+    expect(readProjectImage).toHaveBeenCalledTimes(2)
+    deferred.get('docs/remount.png')!.shift()!({
+      ok: true,
+      value: {
+        sessionId: 'sess-1',
+        relativePath: 'docs/remount.png',
+        mimeType: 'image/png',
+        byteLength: 68,
+        dataUrl: tinyDataUrl,
+      },
+    })
+    await waitFor(() => {
+      expect(secondMount.container.querySelector('img[alt="Remount"]')).not.toBeNull()
+    })
+    secondMount.unmount()
+
+    // 3. Exceeding active (3) + MAX_PENDING_IMAGE_QUEUE defers excess reads cleanly and still finishes all images
+    resetWorkspaceImageCacheForTests()
+    readProjectImage.mockClear()
+    const totalImages = MAX_PENDING_IMAGE_QUEUE + 6
+    const manyPaths = Array.from({ length: totalImages }, (_, idx) => `docs/many-${idx}.png`)
+    const manyView = render(
+      <RichPreviewContext.Provider value={TEST_PREVIEW_CTX}>
+        {manyPaths.map((p, idx) => (
+          <WorkspaceImageEmbed key={p} src={p} alt={`Many ${idx}`} />
+        ))}
+      </RichPreviewContext.Provider>,
+    )
+    expect(maxActiveCalls).toBeLessThanOrEqual(3)
+
+    // Drain batches as they arrive until every single image resolves
+    for (let round = 0; round < totalImages + 5; round += 1) {
+      let drained = false
+      for (const [path, list] of deferred.entries()) {
+        while (list.length > 0) {
+          drained = true
+          list.shift()!({
+            ok: true,
+            value: {
+              sessionId: 'sess-1',
+              relativePath: path,
+              mimeType: 'image/png',
+              byteLength: 68,
+              dataUrl: tinyDataUrl,
+            },
+          })
+        }
+      }
+      if (!drained) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Flush microtasks between simulated IPC settlements.
+        await new Promise((r) => setTimeout(r, 5))
+      } else {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Flush React state updates after each resolved batch.
+        await new Promise((r) => setTimeout(r, 5))
+      }
+      if (manyView.container.querySelectorAll('img').length === totalImages) break
+    }
+    expect(manyView.container.querySelectorAll('img')).toHaveLength(totalImages)
+    expect(maxActiveCalls).toBeLessThanOrEqual(3)
+    expect(readProjectImage).toHaveBeenCalledTimes(totalImages)
   })
 
   it('preserves paginated tree-mode code blocks and data-pact-source-start alias spans without RichBlockFrame or offset drift', () => {

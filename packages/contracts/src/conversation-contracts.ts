@@ -30,6 +30,7 @@ import {
   reviewFindingsWorkspaceStateSchema,
   settledReviewFindingSchema,
 } from './collaboration.js'
+import { PROJECT_IMAGE_PREVIEW_BYTES } from './directory-file-operations.js'
 import { agentSpeedSchema, sessionPermissionModeSchema } from './execution-settings.js'
 import { conversationImageSchema, conversationImagesSchema } from './images.js'
 import { appErrorSchema, CONVERSATION_INTEREST_ITEMS } from './ipc-and-health.js'
@@ -1845,7 +1846,7 @@ export const projectFileSchema = z.strictObject({
 })
 export type ProjectFile = z.infer<typeof projectFileSchema>
 
-export const MAX_PROJECT_IMAGE_BYTES = 4 * 1024 * 1024
+export const MAX_PROJECT_IMAGE_BYTES = PROJECT_IMAGE_PREVIEW_BYTES
 
 export const projectImageMimeTypeSchema = z.enum([
   'image/png',

@@ -1,6 +1,8 @@
 import { z } from 'zod'
 
 export const PROJECT_FILE_PREVIEW_BYTES = 1024 * 1024
+export const PROJECT_IMAGE_PREVIEW_BYTES = 4 * 1024 * 1024
+export const PROJECT_IMAGE_PREVIEW_BASE64_BYTES = Math.ceil(PROJECT_IMAGE_PREVIEW_BYTES / 3) * 4
 export const PROJECT_FILE_PREVIEW_TIMEOUT_MS = 5_000
 export const MAX_DIRECTORY_DEPTH = 128
 export const MAX_DIRECTORY_REQUEST_BYTES = 64 * 1024
@@ -14,7 +16,7 @@ const previewComponent = z
     'Invalid preview file-name component.',
   )
 export const directoryFileOperationInputSchema = z.strictObject({
-  operation: z.literal('preview'),
+  operation: z.enum(['preview', 'imagePreview']),
   rootPath: z.string().min(1).max(4096),
   rootDevice: z.string().regex(/^\d{1,40}$/u),
   rootInode: z.string().regex(/^\d{1,40}$/u),
@@ -46,6 +48,15 @@ export const directoryFileOperationResultSchema = z.discriminatedUnion('ok', [
       .strictObject({
         content: z.string().max(PROJECT_FILE_PREVIEW_BYTES),
         updatedAt: z.string().datetime(),
+      })
+      .optional(),
+    imagePreview: z
+      .strictObject({
+        relativePath: z.string().min(1).max(4096),
+        mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp', 'image/gif']),
+        width: z.number().int().positive(),
+        height: z.number().int().positive(),
+        dataBase64: z.string().min(1).max(PROJECT_IMAGE_PREVIEW_BASE64_BYTES),
       })
       .optional(),
   }),

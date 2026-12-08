@@ -1,5 +1,5 @@
 import { Check, Copy, Maximize2 } from 'lucide-react'
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 
 import { useI18n } from '../../../i18n/LocaleProvider'
 import { ChartEmbed } from './ChartEmbed'
@@ -7,10 +7,11 @@ import { HtmlSandboxEmbed } from './HtmlSandboxEmbed'
 import { MermaidEmbed } from './MermaidEmbed'
 import {
   isRichPayloadWithinBudget,
+  readCurrentDocumentTheme,
   useRichPreviewContext,
   type RichPreviewKind,
 } from './rich-media-types'
-import { sanitizeSvgMarkup } from './svg-sanitizer'
+import { sanitizeSvgDocument } from './svg-sanitizer'
 
 interface RichBlockFrameProps {
   kind: RichPreviewKind
@@ -167,11 +168,11 @@ export function RichBlockFrame({
           {kind === 'html' ? (
             <HtmlSandboxEmbed html={code} title={kindLabel} fullHeight={fullHeight} />
           ) : kind === 'mermaid' ? (
-            <MermaidEmbed code={code} onShowCode={() => setView('code')} />
+            <MermaidEmbed code={code} title={kindLabel} onShowCode={() => setView('code')} />
           ) : kind === 'chart' ? (
             <ChartEmbed code={code} onShowCode={() => setView('code')} />
           ) : (
-            <SanitizedSvgEmbed svg={code} onShowCode={() => setView('code')} />
+            <SanitizedSvgEmbed svg={code} title={kindLabel} onShowCode={() => setView('code')} />
           )}
         </div>
       ) : (
@@ -189,14 +190,31 @@ export function RichBlockFrame({
 
 function SanitizedSvgEmbed({
   svg,
+  title,
   onShowCode,
 }: {
   svg: string
+  title: string
   onShowCode: () => void
 }): React.JSX.Element {
   const { t } = useI18n()
-  const cleaned = sanitizeSvgMarkup(svg)
-  if (!cleaned) {
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => readCurrentDocumentTheme())
+  const renderKey = `${theme}\0${svg}`
+  const [failedKey, setFailedKey] = useState<string | undefined>()
+
+  useEffect(() => {
+    const observer = new MutationObserver(() => {
+      setTheme(readCurrentDocumentTheme())
+    })
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme'],
+    })
+    return () => observer.disconnect()
+  }, [])
+
+  const documentResult = useMemo(() => sanitizeSvgDocument(svg, { theme }), [svg, theme])
+  if (!documentResult || failedKey === renderKey) {
     return (
       <div className="flex items-center justify-between gap-2 px-3 py-3 text-caption text-secondary">
         <span>{t('message.preview.render_error')}</span>
@@ -211,11 +229,14 @@ function SanitizedSvgEmbed({
     )
   }
   return (
-    <div
-      className="overflow-auto p-3.5 [&_svg]:mx-auto"
-      data-pact-svg-embed
-      // SVG has been parsed with DOMParser and filtered through the strict allowlist sanitizer.
-      dangerouslySetInnerHTML={{ __html: cleaned }}
-    />
+    <div className="overflow-auto p-3.5" data-pact-svg-embed>
+      <img
+        src={documentResult.dataUrl}
+        alt={documentResult.title ?? title}
+        className="mx-auto block h-auto max-w-full"
+        draggable={false}
+        onError={() => setFailedKey(renderKey)}
+      />
+    </div>
   )
 }

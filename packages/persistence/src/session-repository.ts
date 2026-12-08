@@ -2298,11 +2298,10 @@ export class SessionRepository {
           .run()
         bumpCatalogRevision(transaction)
       }
-      return {
-        ...this.change(input.sessionId),
+      return this.change(input.sessionId, {
         groupRevision: revision,
         ...(dissolvedGroupId ? { dissolvedGroupId } : {}),
-      }
+      })
     })
   }
 
@@ -2310,14 +2309,17 @@ export class SessionRepository {
     return setSessionPinnedQuery(
       {
         database: this.database,
-        change: (sessionId) => this.change(sessionId),
+        change: (sessionId, groupRevision) => this.change(sessionId, { groupRevision }),
         conflictError: (message) => new SessionSettingsConflictError(message),
       },
       input,
     )
   }
 
-  change(sessionId: string): SessionCatalogChange {
+  change(
+    sessionId: string,
+    extra?: { groupRevision?: number | undefined; dissolvedGroupId?: string | undefined },
+  ): SessionCatalogChange {
     const session = this.find(sessionId)
     if (!session) throw new Error('Session does not exist.')
     const revision = this.database
@@ -2341,6 +2343,8 @@ export class SessionRepository {
       revision,
       session,
       ...(worktreeRemoved ? { worktreeRemoved: true } : {}),
+      ...(extra?.groupRevision !== undefined ? { groupRevision: extra.groupRevision } : {}),
+      ...(extra?.dissolvedGroupId ? { dissolvedGroupId: extra.dissolvedGroupId } : {}),
     }
     if (SessionRepository.responseBytes(result) > SESSION_CATALOG_PAGE_BYTES) {
       throw new OversizedCatalogSessionError(session)
