@@ -21,7 +21,7 @@ interface PendingDelta {
   metadataBytes: number
 }
 
-export class StreamBufferLimitError extends Error {}
+class StreamBufferLimitError extends Error {}
 
 /** One Run's committed-only stream, with independent checkpoint/publication clocks. */
 export class AgentStreamBuffer {

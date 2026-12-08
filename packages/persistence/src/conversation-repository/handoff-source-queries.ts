@@ -1135,7 +1135,7 @@ export function documentReference(
   return { id: body.id, sha256: body.hash, bytes: body.bytes, chars: body.chars }
 }
 
-export function backgroundReportDocument(
+function backgroundReportDocument(
   repo: ConversationRepositoryHost,
   sessionId: string,
   messageId: string,

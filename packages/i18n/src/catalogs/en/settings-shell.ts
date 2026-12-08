@@ -426,4 +426,3 @@ export const enSettingsShellCatalog = {
 } as const
 
 export type SettingsShellCatalog = typeof enSettingsShellCatalog
-export type SettingsShellCatalogKey = keyof SettingsShellCatalog

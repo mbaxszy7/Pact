@@ -11,7 +11,7 @@ import {
 import { useI18n } from '../../../i18n/LocaleProvider'
 import { SettingsSelect } from './SettingsSelect'
 
-export function resolveEffectivePermissionMode(
+function resolveEffectivePermissionMode(
   permissionMode: SessionPermissionMode | undefined,
   leadAgentId: RuntimeAgentId,
 ): SessionPermissionMode {

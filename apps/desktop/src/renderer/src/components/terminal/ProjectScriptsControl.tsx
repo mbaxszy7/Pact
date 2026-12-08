@@ -47,7 +47,7 @@ const ICON_LABEL_KEYS: Record<ProjectScriptIcon, Parameters<I18nRuntime['t']>[0]
   debug: 'scripts.icon.debug',
 }
 
-export function ScriptIconGlyph({
+function ScriptIconGlyph({
   icon,
   className = 'size-3.5 shrink-0',
 }: {

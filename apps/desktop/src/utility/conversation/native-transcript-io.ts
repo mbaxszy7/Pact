@@ -17,7 +17,7 @@ export const TEXT_BYTES = 8 * 1024 * 1024
 export const MAX_BYTES = 32 * 1024 * 1024
 export const MAX_RECORDS = 10_000
 // Individual records share the aggregate read bound, rather than a smaller message gate.
-export const MAX_LINE_BYTES = MAX_BYTES
+export const MAX_LINE_BYTES = 32 * 1024 * 1024
 export const UUID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu
 
 export type RecordValue = Record<string, unknown>

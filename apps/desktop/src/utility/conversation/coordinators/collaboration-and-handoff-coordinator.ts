@@ -67,7 +67,7 @@ export async function loadCollaborationBasis(
   return { ...(original ? { original } : {}), ...(latest ? { latest } : {}) }
 }
 
-export function deriveCollaborationNotification(
+function deriveCollaborationNotification(
   conversations: ConversationRepository,
   task: CollaborationTask,
 ): ConversationPatch['collaborationNotification'] {

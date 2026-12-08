@@ -22,21 +22,21 @@ import {
   type AgySqliteFileIdentity,
 } from './agy-sqlite-file'
 
-export const SQLITE_HEADER_MAGIC = Buffer.from('SQLite format 3\0', 'ascii')
+const SQLITE_HEADER_MAGIC = Buffer.from('SQLite format 3\0', 'ascii')
 export const SQLITE_WAL_INDEX_HEADER_BYTES = 136
-export const SQLITE_WAL_VERSION = 3_007_000
-export const SQLITE_MAX_SCHEMA_FORMAT = 4
+const SQLITE_WAL_VERSION = 3_007_000
+const SQLITE_MAX_SCHEMA_FORMAT = 4
 
-export const MAX_IDENTITY_WAL_SCAN_BYTES = 64 * 1024 * 1024
+const MAX_IDENTITY_WAL_SCAN_BYTES = 64 * 1024 * 1024
 export const MAX_FALLBACK_SNAPSHOT_TOTAL_BYTES = 256 * 1024 * 1024
-export const MAX_TRAJECTORY_METADATA_PAGES = 256
-export const MAX_TRAJECTORY_RECORD_BYTES = 1024 * 1024
-export const MAX_TRAJECTORY_OVERFLOW_HOPS = 64
+const MAX_TRAJECTORY_METADATA_PAGES = 256
+const MAX_TRAJECTORY_RECORD_BYTES = 1024 * 1024
+const MAX_TRAJECTORY_OVERFLOW_HOPS = 64
 export const MAX_FALLBACK_TABLE_DDL_BYTES = 64 * 1024
-export const MAX_SCHEMA_CATALOG_TOTAL_BYTES = 512 * 1024
-export const MAX_SCHEMA_CATALOG_ENTRIES = 1024
-export const MAX_STAT_ROWS = 4_096
-export const MAX_IDENTITY_WAL_SHRINK_PRUNE_WORK = 262_144
+const MAX_SCHEMA_CATALOG_TOTAL_BYTES = 512 * 1024
+const MAX_SCHEMA_CATALOG_ENTRIES = 1024
+const MAX_STAT_ROWS = 4_096
+const MAX_IDENTITY_WAL_SHRINK_PRUNE_WORK = 262_144
 
 export interface AgySchemaCatalogBudget {
   readonly maxItemSqlBytes?: number
@@ -273,7 +273,7 @@ function readUInt16Native(buf: Buffer, offset: number, littleEndian: boolean): n
   return littleEndian ? buf.readUInt16LE(offset) : buf.readUInt16BE(offset)
 }
 
-export function walChecksumStep(
+function walChecksumStep(
   buf: Buffer,
   offset: number,
   length: number,
@@ -314,7 +314,7 @@ export function decodeSqliteVarint(
   throw new Error('Malformed SQLite varint.')
 }
 
-export function sqliteSerialTypeByteLengthBig(serialType: bigint): bigint {
+function sqliteSerialTypeByteLengthBig(serialType: bigint): bigint {
   if (serialType <= 0n || serialType === 8n || serialType === 9n) return 0n
   if (serialType === 1n) return 1n
   if (serialType === 2n) return 2n
@@ -331,7 +331,7 @@ export function sqliteSerialTypeByteLengthBig(serialType: bigint): bigint {
   throw new Error('Invalid SQLite serial type.')
 }
 
-export function sqliteSerialTypeByteLength(serialType: bigint): number {
+function sqliteSerialTypeByteLength(serialType: bigint): number {
   const byteLen = sqliteSerialTypeByteLengthBig(serialType)
   if (byteLen < 0n || byteLen > BigInt(MAX_TRAJECTORY_RECORD_BYTES)) {
     throw new AgyIdentityFallbackError('SQLite record column exceeds fast-path byte budget.')
@@ -515,7 +515,7 @@ interface ValidatedWalIndexHeader {
   readonly aSaltRaw: Buffer
 }
 
-export function parseValidatedWalIndexHeader(
+function parseValidatedWalIndexHeader(
   shmBuf: Buffer,
   expectedPageSize: number,
   nativeLittleEndian: boolean,
@@ -1013,7 +1013,7 @@ function scanPublishedWalBoundaryFromView(input: {
  * non-empty catalogs, so `0..4` are all treated as valid and MUST undergo full catalog pre-scan
  * (never silently skipped!). Only `schemaFormat > 4` is rejected as unsupported.
  */
-export function validateEffectivePageOneHeader(
+function validateEffectivePageOneHeader(
   effectivePage1: Buffer,
   expectedPageSize: number,
 ):
@@ -1092,7 +1092,7 @@ function estimateCommaSeparatedColumnsInDdl(sql: string): number {
   return Math.min(2048, commas + 1)
 }
 
-export interface AgyPreScannedTableInfo {
+interface AgyPreScannedTableInfo {
   readonly name: string
   readonly rootPage: number
   readonly sql: string
@@ -1678,7 +1678,7 @@ export function preScanStagedSqliteSchemaCatalog(
   }
 }
 
-export function openPreScannedReadOnlyDatabase(
+function openPreScannedReadOnlyDatabase(
   proof: AgyPreScannedSqliteProof,
   tempDirToCleanOnClose?: string,
 ): Database.Database {
@@ -1733,7 +1733,7 @@ export interface AgyReadImageControl {
   readonly onLeafObserved?: () => void
 }
 
-export interface AgyMaterializedSnapshot {
+interface AgyMaterializedSnapshot {
   readonly stagedDbPath: string
   readonly tempDir: string
   readonly proof: AgyPreScannedSqliteProof

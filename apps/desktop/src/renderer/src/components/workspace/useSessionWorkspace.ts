@@ -107,7 +107,7 @@ const membership = async ({
 const groupDetail = async (input: SessionGroupDetailInput): Promise<SessionGroupDetail> =>
   unwrapRpcResult(await window.pact.getSessionGroup(input))
 
-export type SessionPinOutcome =
+type SessionPinOutcome =
   | { ok: true; session: CollaborationSession }
   | {
       ok: false

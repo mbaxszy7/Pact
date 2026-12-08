@@ -483,7 +483,7 @@ function extractRootAccessibleTitle(root: Element): string | undefined {
   return undefined
 }
 
-export function svgMarkupToDataUrl(sanitizedSvg: string): string {
+function svgMarkupToDataUrl(sanitizedSvg: string): string {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(sanitizedSvg)}`
 }
 

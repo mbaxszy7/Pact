@@ -128,7 +128,7 @@ export interface EditorialMessageItemProps {
   findingsRefreshKey?: string | undefined
 }
 
-export function SpeakerCrest({
+function SpeakerCrest({
   agentId,
   label,
   compact = false,

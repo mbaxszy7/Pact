@@ -24,7 +24,7 @@ const DIFF_DECORATION_WIDTH = 26
 const MAX_POOLED_MODELS = 16
 const MAX_POOLED_DIFF_ENTRIES = Math.floor(MAX_POOLED_MODELS / 2)
 
-export interface CodeCommentRange {
+interface CodeCommentRange {
   startLine: number
   startColumn: number
   endLine: number

@@ -16,12 +16,12 @@ import { tokenizeSearchQuery } from '@pact/persistence'
 import { canonicalizePathSync } from '../session-workspace/session-workspace-root'
 import { workspaceGitBuffer } from '../workspace-changes/workspace-git'
 
-export const WORKSPACE_FILE_CACHE_MAX_ROOTS = 4
-export const WORKSPACE_FILE_CACHE_MAX_BYTES = 8 * 1024 * 1024
-export const WORKSPACE_FILE_CACHE_TTL_MS = 15_000
-export const WORKSPACE_FILE_LIST_MAX_PATHS = 20_000
-export const WORKSPACE_FILE_LIST_MAX_BYTES = 2 * 1024 * 1024
-export const WORKSPACE_FILE_LIST_TIMEOUT_MS = 1_500
+const WORKSPACE_FILE_CACHE_MAX_ROOTS = 4
+const WORKSPACE_FILE_CACHE_MAX_BYTES = 8 * 1024 * 1024
+const WORKSPACE_FILE_CACHE_TTL_MS = 15_000
+const WORKSPACE_FILE_LIST_MAX_PATHS = 20_000
+const WORKSPACE_FILE_LIST_MAX_BYTES = 2 * 1024 * 1024
+const WORKSPACE_FILE_LIST_TIMEOUT_MS = 1_500
 
 const NON_GIT_SKIP_DIRS = new Set([
   '.git',
@@ -100,7 +100,7 @@ function parseNullDelimitedGitPaths(stdout: Buffer): WorkspaceFileListingResult 
  * Bounded, non-symlink BFS fallback for non-Git directories (`<= 20,000` paths, `<= 2 MiB`,
  * deadline enforced via `AbortSignal`). Never follows symbolic links.
  */
-export async function enumerateNonGitFiles(
+async function enumerateNonGitFiles(
   root: string,
   signal: AbortSignal,
 ): Promise<WorkspaceFileListingResult> {

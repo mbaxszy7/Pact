@@ -956,7 +956,7 @@ const copy = (node: CollaborationMarkdownNode): CollaborationMarkdownNode => ({
 })
 
 /** Display aliases never become counterfeit source selections; unchanged spans keep their exact offsets. */
-export function readableCollaborationTree(
+function readableCollaborationTree(
   tree: CollaborationMarkdownNode,
   context: CollaborationDisplayContext,
   splitAliases = false,

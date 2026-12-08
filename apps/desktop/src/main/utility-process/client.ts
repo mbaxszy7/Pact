@@ -223,12 +223,7 @@ import {
   type UtilityTransportResult,
 } from './transport-core'
 
-export type {
-  NativeQuitPreparationAttempt,
-  UtilityProcessStartOptions,
-  UtilityRequestPayload,
-  UtilityTransportResult,
-}
+export type { UtilityProcessStartOptions, UtilityRequestPayload, UtilityTransportResult }
 
 const RUNTIME_PREPARATION_TIMEOUT_MS = 30_000
 const CONVERSATION_PREPARATION_IPC_TIMEOUT_MS = 40_000

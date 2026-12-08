@@ -1150,4 +1150,3 @@ export const enConversationCatalog = {
 } as const
 
 export type ConversationCatalog = typeof enConversationCatalog
-export type ConversationCatalogKey = keyof ConversationCatalog

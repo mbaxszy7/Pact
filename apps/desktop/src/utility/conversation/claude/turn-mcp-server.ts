@@ -40,7 +40,7 @@ import {
 } from '../collaboration-prompt'
 import { readFrozenSourceTool } from '../frozen-source-reader'
 
-export interface ClaudeOpenPlanPublishState {
+interface ClaudeOpenPlanPublishState {
   chunks: Buffer[]
   byteLength: number
   completedMarkdown?: string

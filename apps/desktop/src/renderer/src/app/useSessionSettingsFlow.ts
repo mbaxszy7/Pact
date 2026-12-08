@@ -151,7 +151,7 @@ export function useRuntimePreparationFlow({
   }
 }
 
-export interface StartSessionCreationOptions {
+interface StartSessionCreationOptions {
   forceForm?: boolean | undefined
 }
 

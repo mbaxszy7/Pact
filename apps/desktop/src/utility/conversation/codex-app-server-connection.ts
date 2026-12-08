@@ -31,11 +31,10 @@ import {
 export const CODEX_MAX_FRAME_BYTES = NATIVE_OWNER_WORKING_BYTES / 8
 export const CODEX_QUEUE_HIGH_WATER_BYTES = 4 * 1024 * 1024
 export const CODEX_QUEUE_LOW_WATER_BYTES = 2 * 1024 * 1024
-export const CODEX_QUEUE_HARD_LIMIT_BYTES = 8 * 1024 * 1024
-export const CODEX_QUEUE_MESSAGE_LIMIT = 4_096
-export const CODEX_PENDING_REQUEST_LIMIT = 64
+const CODEX_QUEUE_MESSAGE_LIMIT = 4_096
+const CODEX_PENDING_REQUEST_LIMIT = 64
 export const CODEX_OUTBOUND_DRAIN_TIMEOUT_MS = 10_000
-export const CODEX_SHUTDOWN_TIMEOUT_MS = 2_000
+const CODEX_SHUTDOWN_TIMEOUT_MS = 2_000
 const CODEX_FORCE_EXIT_TIMEOUT_MS = 1_000
 const CODEX_STDERR_LIMIT_BYTES = 16 * 1024
 const CODEX_INLINE_ENCODING_MEMORY_BYTES = 256 * 1024
@@ -83,7 +82,7 @@ interface PendingRequest {
   physicalResolve: (result: CodexRequestPhysicalCompletion) => void
 }
 
-export type CodexRequestPhysicalCompletion = 'reply' | 'not_sent' | 'connection_closed'
+type CodexRequestPhysicalCompletion = 'reply' | 'not_sent' | 'connection_closed'
 export interface CodexRequestOperation {
   readonly requestId: number | null
   result: Promise<object>

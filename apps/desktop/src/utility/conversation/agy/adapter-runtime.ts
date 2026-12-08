@@ -3,20 +3,12 @@ import type {
   NativeEvidenceIdentity,
   NativeInitializationWitness,
   NativeProbeResult,
-  NormalizedAgentEvent,
-  SessionPermissionMode,
   SkillBinding,
 } from '@pact/contracts'
 
-import type {
-  AgyAcpConnection,
-  AgyAcpConnectionPool,
-  AgyIngress,
-  AgyOrderedSessionStream,
-  AgyPoolLease,
-} from '../agy-acp-connection'
+import type { AgyAcpConnectionPool } from '../agy-acp-connection'
 import type { NativeCheckOperation } from '../native-check-operation'
-import type { AgyTrajectoryIdentityClientResult, NativeForkFiles } from '../native-fork-files'
+import type { NativeForkFiles } from '../native-fork-files'
 import type { AgySkillProbeOwner } from '../native-skill-catalog'
 import type { NativeMemoryReservation } from '../native-working-memory'
 import type { AgyLifecycleCoordinator } from './fork-and-rebuild'
@@ -99,23 +91,4 @@ export interface AgyAdapterRuntime {
     fact: AgyRecordableEvidence,
     nativeTurnId?: string,
   ): void
-}
-
-export type AgyBootstrapTrajectoryLoaderParams = {
-  readonly resolvedSessionId: string | undefined
-  readonly cwd: string
-  readonly observationSignal: AbortSignal
-  readonly callerSignal: AbortSignal
-  readonly loadSignal: AbortSignal
-}
-
-export type AgyBootstrapTrajectoryLoaderResult = AgyTrajectoryIdentityClientResult
-
-export type {
-  AgyAcpConnection,
-  AgyIngress,
-  AgyOrderedSessionStream,
-  AgyPoolLease,
-  NormalizedAgentEvent,
-  SessionPermissionMode,
 }

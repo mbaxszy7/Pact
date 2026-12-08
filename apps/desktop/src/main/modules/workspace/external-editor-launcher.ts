@@ -21,21 +21,21 @@ import {
 
 import type { UtilityProcessClient } from '../../utility-process/client'
 
-export type EditorLaunchStyle = 'cursor-goto' | 'vscode-goto' | 'direct-path' | 'jetbrains-line'
+type EditorLaunchStyle = 'cursor-goto' | 'vscode-goto' | 'direct-path' | 'jetbrains-line'
 export type EditorSpawnMode = 'detached-gui' | 'short-lived-helper'
 
-export interface MacAppBundleSpec {
+interface MacAppBundleSpec {
   readonly appName: string
   readonly bundleIds: readonly string[]
   readonly cliRelativePaths: readonly string[]
 }
 
-export interface WindowsInstallCandidate {
+interface WindowsInstallCandidate {
   readonly envBase: 'LOCALAPPDATA' | 'ProgramFiles' | 'ProgramFiles(x86)'
   readonly relativePath: string
 }
 
-export interface WindowsJetBrainsScanSpec {
+interface WindowsJetBrainsScanSpec {
   readonly envBase: 'LOCALAPPDATA' | 'ProgramFiles' | 'ProgramFiles(x86)'
   readonly parentRelPath: string
   readonly dirPrefix: string
@@ -267,7 +267,7 @@ const MAX_INFO_PLIST_BYTES = 256 * 1024
 const MAX_JETBRAINS_SCAN_ENTRIES = 32
 const PLUTIL_TIMEOUT_MS = 500
 
-export class ExternalEditorError extends Error {
+class ExternalEditorError extends Error {
   constructor(
     readonly code: 'VALIDATION' | 'PERMISSION_DENIED' | 'RUNTIME_UNAVAILABLE' | 'INTERNAL',
     message: string,
@@ -752,7 +752,7 @@ async function readBinaryPlistBundleId(
   })
 }
 
-export async function readMacBundleIdentifier(
+async function readMacBundleIdentifier(
   bundlePath: string,
   signal: AbortSignal,
 ): Promise<string | null> {
@@ -1118,20 +1118,20 @@ async function verifyCachedResolvedTarget(
   )
 }
 
-export interface EditorSpawnOptions {
+interface EditorSpawnOptions {
   readonly mode: EditorSpawnMode
   readonly cwd: string
   readonly env: NodeJS.ProcessEnv
 }
 
-export type ExternalEditorSpawner = (
+type ExternalEditorSpawner = (
   executable: string,
   args: readonly string[],
   mode: EditorSpawnMode,
   spawnOptions?: EditorSpawnOptions,
 ) => Promise<void>
 
-export interface ExternalEditorShell {
+interface ExternalEditorShell {
   openPath(path: string): Promise<string>
   showItemInFolder(path: string): void
 }

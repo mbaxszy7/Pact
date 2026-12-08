@@ -38,8 +38,8 @@ import {
 } from '../workspace-changes/workspace-restore-engine'
 import { SessionWorktreeError } from './session-worktree-manager'
 
-export const GIT_OID_PATTERN = /^[a-f0-9]{40,64}$/u
-export const INSPECT_TIMEOUT_MS = 8_000
+const GIT_OID_PATTERN = /^[a-f0-9]{40,64}$/u
+const INSPECT_TIMEOUT_MS = 8_000
 const RECOVERY_TIMEOUT_MS = 5_000
 const GIT_IN_PROGRESS_REFS = [
   'MERGE_HEAD',
@@ -172,7 +172,7 @@ export function parseMergeTreeOutputZ(stdout: Buffer): {
   return { treeOid, conflictPaths }
 }
 
-export function parsePorcelainV1Z(stdout: Buffer): ParsedPorcelainCounts {
+function parsePorcelainV1Z(stdout: Buffer): ParsedPorcelainCounts {
   if (stdout.length === 0) {
     return { total: 0, modified: 0, added: 0, deleted: 0, hasUnmerged: false, paths: [] }
   }
@@ -212,14 +212,14 @@ export function parsePorcelainV1Z(stdout: Buffer): ParsedPorcelainCounts {
   return { total, modified, added, deleted, hasUnmerged, paths }
 }
 
-export function sanitizeGitIdentField(raw: string | null): string | null {
+function sanitizeGitIdentField(raw: string | null): string | null {
   if (!raw) return null
   const stripped = raw.replace(/[<>\r\n]/gu, '').trim()
   if (!stripped || /^[\s.,:;"']+$/u.test(stripped)) return null
   return truncateContractText(stripped, 256)
 }
 
-export function readErrnoCode(error: unknown): string | undefined {
+function readErrnoCode(error: unknown): string | undefined {
   if (typeof error !== 'object' || error === null || !('code' in error)) return undefined
   const code = (error as { code?: unknown }).code
   return typeof code === 'string' ? code : undefined
@@ -260,7 +260,7 @@ export function toAppError(error: unknown, fallbackMessage: string): AppError {
   return { code: 'INTERNAL', message: fallbackMessage }
 }
 
-export async function fileExists(targetPath: string): Promise<boolean> {
+async function fileExists(targetPath: string): Promise<boolean> {
   try {
     await access(targetPath)
     return true
@@ -301,7 +301,7 @@ export async function detectInProgressGitOperation(gitDir: string): Promise<stri
  * matching `git-config(1)`: `~/.gitconfig` overrides the active XDG config (`$XDG_CONFIG_HOME/git/config`
  * when `XDG_CONFIG_HOME` is non-empty, otherwise `~/.config/git/config` — never both).
  */
-export function orderedUserGitConfigPaths(): string[] {
+function orderedUserGitConfigPaths(): string[] {
   const home = process.env['HOME'] || process.env['USERPROFILE'] || homedir()
   const xdg = process.env['XDG_CONFIG_HOME']?.trim()
   const candidates: string[] = []

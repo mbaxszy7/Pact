@@ -30,7 +30,7 @@ type SessionWindow = Omit<SessionPage, 'sessions'> & {
   refresh?: boolean
 }
 type GroupWindow = SessionGroupPage & { touched: number }
-export type NavigationProject = {
+type NavigationProject = {
   hasGroups: boolean
   hasPinned?: boolean | undefined
   revision: number

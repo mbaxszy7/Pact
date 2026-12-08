@@ -5,7 +5,7 @@ import type { DiagnosticStatus, SessionReminder as SessionReminderModel } from '
 import { APP_TOAST_DURATION_MS, type AppToastTone } from '../components/workspace/AppToast'
 import { useI18n } from '../i18n/LocaleProvider'
 
-export interface AppToastState {
+interface AppToastState {
   id: number
   message: string
   tone: AppToastTone

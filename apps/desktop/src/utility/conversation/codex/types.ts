@@ -273,14 +273,14 @@ export interface CodexConnectionManagerPort {
   ): Promise<object>
 }
 
-export function extractCodexRpcErrorMessage(error: unknown): string | undefined {
+function extractCodexRpcErrorMessage(error: unknown): string | undefined {
   if (typeof error === 'string') return error
   if (!error || typeof error !== 'object' || Array.isArray(error)) return undefined
   const message = Reflect.get(error, 'message')
   return typeof message === 'string' ? message : undefined
 }
 
-export function formatCodexRpcErrorMessage(error: unknown, fallback: string, prefix = ''): string {
+function formatCodexRpcErrorMessage(error: unknown, fallback: string, prefix = ''): string {
   const rawMessage = extractCodexRpcErrorMessage(error)
   let detail = rawMessage ? sanitizeNativeTerminalFailure(rawMessage) : ''
   if (!detail && error && typeof error === 'object' && !Array.isArray(error)) {
@@ -369,7 +369,7 @@ export const CODEX_INJECT_TARGET_BYTES = 768 * 1024
 export const CODEX_FEATURE_PROBE_TIMEOUT_MS = 2_000
 export const CODEX_FEATURE_PROBE_EXIT_MS = 1_000
 export const CODEX_FEATURE_PROBE_BYTES = 64 * 1024
-export const CODEX_FEATURE_PROBE_LINES = 256
+const CODEX_FEATURE_PROBE_LINES = 256
 export const CODEX_STOP_TIMEOUT_MS = 5_000
 export const CODEX_STOP_COMMANDS = 64
 export const CODEX_STOP_IDENTITY_BYTES = 64 * 1024
@@ -391,7 +391,7 @@ export interface CodexRunConfiguration {
   mcpServerName?: PactMcpServerName | undefined
 }
 
-export type OwnedCodexProcess = {
+type OwnedCodexProcess = {
   child: ChildProcessWithoutNullStreams
   close: (deadlineAt?: number) => Promise<void>
 }
@@ -407,7 +407,7 @@ export interface EarlyNativeFact {
   candidateKind?: 'root_turn' | 'startup_hook' | 'child' | undefined
 }
 
-export const CODEX_MAX_REASONING_ITEMS = 64
+const CODEX_MAX_REASONING_ITEMS = 64
 export const CODEX_MAX_REASONING_PREFIX_BYTES = 2 * 1024 * 1024
 
 /** Connection-level notifications carry no thread/turn/child context and must never enter per-Run early buffers (S3-F1). */
@@ -452,7 +452,7 @@ const CODEX_MISSING_THREAD_STOPWORDS = new Set([
 ])
 
 /** Strict classifier for confirmed missing Codex thread/rollout on `thread/resume` (S3-F7 / A-F8). */
-export function isCodexMissingThreadError(
+function isCodexMissingThreadError(
   rawMessage: string,
   rpcCode?: unknown,
   expectedThreadId?: string,
@@ -1034,7 +1034,7 @@ export function samePermissionPolicy(actual: unknown, expected: object): boolean
   )
 }
 
-export function sameSandboxPolicy(actual: unknown, expected: unknown): boolean {
+function sameSandboxPolicy(actual: unknown, expected: unknown): boolean {
   return isDeepStrictEqual(normalizeSandboxPolicy(actual), normalizeSandboxPolicy(expected))
 }
 
@@ -1265,7 +1265,7 @@ export function toolFailed(item: object): boolean {
   )
 }
 
-export function stringValue(value: unknown): string {
+function stringValue(value: unknown): string {
   if (typeof value === 'string') return value
   if (Array.isArray(value) && value.every((part) => typeof part === 'string')) {
     return value.join(' ')

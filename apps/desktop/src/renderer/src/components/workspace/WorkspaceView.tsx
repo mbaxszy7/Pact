@@ -106,7 +106,7 @@ import {
 import { ProjectEmptyState, ProjectReadyState } from './WorkspaceEmptyStates'
 import { WorkspaceShell } from './WorkspaceShell'
 
-export interface ActiveWorkspaceDiffTarget {
+interface ActiveWorkspaceDiffTarget {
   sessionId: string
   changeSetId: string
   path: string

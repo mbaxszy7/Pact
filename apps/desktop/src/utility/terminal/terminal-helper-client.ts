@@ -46,13 +46,13 @@ const LC_SEGMENT_64 = 0x19
 const LC_CODE_SIGNATURE = 0x1d
 const LINKEDIT_SEGNAME = Buffer.from('__LINKEDIT\0\0\0\0\0\0', 'ascii')
 
-export interface TerminalHelperActivity {
+interface TerminalHelperActivity {
   hasActiveChild: boolean
   childCount: number
   foregroundCommand: string | null
 }
 
-export interface TerminalHelperShellExit {
+interface TerminalHelperShellExit {
   exitCode: number | null
   signal: string | null
 }

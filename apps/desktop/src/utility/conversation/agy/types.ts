@@ -42,7 +42,7 @@ export const AGY_PROBE_TIMEOUT_MS = 4_000
 export const AGY_PROBE_MAX_BYTES = 16 * 1024
 export const AGY_MAX_TOOL_STATES = 64
 export const AGY_MAX_TOOL_STATE_BYTES = 8 * 1024 * 1024
-export const AGY_MAX_FOREGROUND_DEDUP_ID_CHARS = 512
+const AGY_MAX_FOREGROUND_DEDUP_ID_CHARS = 512
 export const AGY_MAX_FOREGROUND_DEDUP_ID_COUNT = 4_096
 export const AGY_MAX_FOREGROUND_DEDUP_BYTES = 512 * 1024
 export const AGY_MAX_REASONING_ITEMS = 64
@@ -93,7 +93,7 @@ export interface AgyRebuildSeedChunkRecord {
   resolvedImages?: ReadonlyMap<string, AgentPromptImage>
 }
 
-export interface AgyRebuildSeedWriteResult {
+interface AgyRebuildSeedWriteResult {
   seedHash: string
   chunkCount: number
   stepCount: number
@@ -491,8 +491,8 @@ export async function awaitPhysicalCompletionBounded(
   }
 }
 
-export const AGY_MAX_TOOL_JSON_DEPTH = 16
-export const AGY_MAX_TOOL_JSON_NODES = 65_536
+const AGY_MAX_TOOL_JSON_DEPTH = 16
+const AGY_MAX_TOOL_JSON_NODES = 65_536
 export const AGY_CONFIG_OPTION_POST_REPLY_WINDOW_MS = 50
 export const AGY_MAX_PENDING_EVENTS = 2_048
 export const AGY_MAX_PENDING_EVENT_BYTES = 4 * 1024 * 1024
@@ -666,7 +666,7 @@ export function deterministicUuid(seed: string): string {
   ].join('-')
 }
 
-export function parseSemverParts(raw: string): [number, number, number] | undefined {
+function parseSemverParts(raw: string): [number, number, number] | undefined {
   const match = /(\d+)\.(\d+)\.(\d+)/u.exec(raw)
   if (!match) return undefined
   return [Number(match[1]), Number(match[2]), Number(match[3])]
@@ -719,7 +719,7 @@ export interface CompactArgsFingerprint {
   readonly approxBytes: number
 }
 
-export interface ValidatedAgyTokenEvidence {
+interface ValidatedAgyTokenEvidence {
   readonly suppliedCount: number
   readonly allCanonicalTokens: readonly string[]
   readonly hasInvalidToken: boolean

@@ -24,7 +24,7 @@ import {
   type NativeBackground,
 } from './types'
 
-export interface CodexTurnDeliveryState {
+interface CodexTurnDeliveryState {
   phase: 'before_dispatch' | 'possibly_delivered' | 'accepted' | 'terminal'
 }
 

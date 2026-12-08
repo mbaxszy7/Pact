@@ -37,16 +37,10 @@ import {
 import { LogicalIpcWorkerTraffic, observeWorkerTraffic } from '../../shared/logical-ipc-traffic'
 import { AgentExecutionError } from './agent-execution-error'
 import {
-  confirmAgyRebuildColdLoad,
   isValidAgyTrajectoryId,
-  resolveAgyAppDataDir,
-  serializeAgyRebuildSeed,
   type AgyColdInspectionInput,
   type AgyColdInspectionResult,
   type AgyConfirmRebuildColdLoadInput,
-  type AgyConsumedInputReceipt,
-  type AgyForkInput,
-  type AgyForkOperationResult,
   type AgyRebuildSeedChunk,
   type AgyRebuildSeedInput,
   type AgyRebuildSeedResult,
@@ -66,22 +60,13 @@ import {
 import { NativeWorkingMemory, NATIVE_OWNER_WORKING_BYTES } from './native-working-memory'
 
 export {
-  confirmAgyRebuildColdLoad,
-  resolveAgyAppDataDir,
-  serializeAgyRebuildSeed,
   type AgyColdInspectionInput,
   type AgyColdInspectionResult,
   type AgyConfirmRebuildColdLoadInput,
-  type AgyConsumedInputReceipt,
-  type AgyForkInput,
-  type AgyForkOperationResult,
   type AgyRebuildInitializationWitness,
-  type AgyNativeForkCutMetadata,
-  type AgyRebuildSeedChunk,
   type AgyRebuildSeedInput,
   type AgyRebuildSeedResult,
   type AgyRebuildSeedVerificationInput,
-  type AgyTrajectoryIdentityResult,
 }
 
 function digest(hash: unknown): boolean {

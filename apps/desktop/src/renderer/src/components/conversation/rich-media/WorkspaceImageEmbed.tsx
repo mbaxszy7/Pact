@@ -535,7 +535,7 @@ function parseVersionedImageId(id: string): { cacheKey: string; version: number 
   return { cacheKey: id.slice(0, idx), version }
 }
 
-export function LocalImageLightbox({
+function LocalImageLightbox({
   image,
   suspended = false,
   onClose,

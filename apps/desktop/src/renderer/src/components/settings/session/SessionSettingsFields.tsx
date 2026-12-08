@@ -34,7 +34,7 @@ export interface SessionPairNotice {
   text: string
 }
 
-export interface ActivePairCatalogPayload {
+interface ActivePairCatalogPayload {
   modelCatalogs: {
     claude: AgentModelCatalog
     codex: AgentModelCatalog
@@ -65,7 +65,7 @@ const UNLOADED_ACTIVE_PAIR_CATALOG_SUFFIX = ' in the active pair to load its mod
 const UNLOADED_CONFIGURED_CATALOG_SUFFIX = ' for the Lead or a custom role to load its models.'
 const UNREADY_ACTIVE_PAIR_CATALOG_SUFFIX = ' must be ready before models can be loaded.'
 
-export function normalizeAgentSetKey(agents: readonly RuntimeAgentId[]): string {
+function normalizeAgentSetKey(agents: readonly RuntimeAgentId[]): string {
   const unique = new Set<RuntimeAgentId>(agents)
   return AGENTS.filter((agentId) => unique.has(agentId)).join(':')
 }
@@ -83,7 +83,7 @@ export function isUnloadedPairCatalog(catalog: AgentModelCatalog | undefined): b
   )
 }
 
-export function mergeFetchedPairCatalogs(
+function mergeFetchedPairCatalogs(
   previous: Partial<Record<RuntimeAgentId, AgentModelCatalog>>,
   incoming: ActivePairCatalogPayload['modelCatalogs'],
   agents: readonly RuntimeAgentId[],

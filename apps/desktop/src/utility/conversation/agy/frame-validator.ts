@@ -43,9 +43,9 @@ export function hasValidArtifactMetadata(args: Record<string, unknown> | undefin
   return Object.keys(meta).length > 0
 }
 
-export const SAFE_BRAIN_COMPONENT_PATTERN = /^[A-Za-z0-9._-]+$/u
+const SAFE_BRAIN_COMPONENT_PATTERN = /^[A-Za-z0-9._-]+$/u
 
-export function isEnoentFsError(error: unknown): boolean {
+function isEnoentFsError(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT'
 }
 
@@ -65,7 +65,7 @@ export function verifyNonSymlinkBrainEntry(
   }
 }
 
-export function resolveBrainPlanThreeSegmentFileName(
+function resolveBrainPlanThreeSegmentFileName(
   baseRoot: string,
   candidatePath: string,
   nativeSessionId: string,
@@ -265,7 +265,7 @@ export function parseRootProgressToken(raw: unknown): StructuredProgressToken | 
   }
 }
 
-export const PACT_SEMANTIC_ARG_KEYS = new Set([
+const PACT_SEMANTIC_ARG_KEYS = new Set([
   'verdict',
   'questions',
   'findings',
@@ -296,10 +296,10 @@ export const PACT_SEMANTIC_ARG_KEYS = new Set([
   'suggestedPaths',
 ])
 
-export const AGY_CANONICAL_HASH_MAX_DEPTH = 12
-export const AGY_CANONICAL_HASH_MAX_NODES = 16_384
+const AGY_CANONICAL_HASH_MAX_DEPTH = 12
+const AGY_CANONICAL_HASH_MAX_NODES = 16_384
 
-export function updateCanonicalJsonHash(
+function updateCanonicalJsonHash(
   hasher: ReturnType<typeof createHash>,
   value: unknown,
   depth = 0,
@@ -353,7 +353,7 @@ export function updateCanonicalJsonHash(
   return true
 }
 
-export function computeFullDigestFromKeyDigests(keyDigests: ReadonlyMap<string, string>): string {
+function computeFullDigestFromKeyDigests(keyDigests: ReadonlyMap<string, string>): string {
   const sorted = [...keyDigests.entries()].toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
   const hasher = createHash('sha256')
   hasher.update('{')
@@ -480,10 +480,7 @@ export function compareArgsFingerprints(
   return 'subset'
 }
 
-export function fingerprintsConflict(
-  a: CompactArgsFingerprint,
-  b: CompactArgsFingerprint,
-): boolean {
+function fingerprintsConflict(a: CompactArgsFingerprint, b: CompactArgsFingerprint): boolean {
   for (const [key, hashA] of a.keyDigests) {
     const hashB = b.keyDigests.get(key)
     if (hashB !== undefined && hashB !== hashA) {
@@ -493,7 +490,7 @@ export function fingerprintsConflict(
   return false
 }
 
-export function resolveFrameArgsEvidence(
+function resolveFrameArgsEvidence(
   frameArgs: Record<string, unknown> | undefined,
   frameRawInput: Record<string, unknown> | undefined,
 ):
@@ -539,7 +536,7 @@ export function resolveFrameArgsEvidence(
     : { kind: 'conflict' }
 }
 
-export const TRAJECTORY_IDENTITY_KEYS = [
+const TRAJECTORY_IDENTITY_KEYS = [
   'trajectoryId',
   'trajectory_id',
   'antigravity.google/trajectory_id',
@@ -547,9 +544,9 @@ export const TRAJECTORY_IDENTITY_KEYS = [
   'antigravity.google/root_trajectory_id',
 ] as const
 
-export const STEP_INDEX_KEYS = ['stepIdx', 'step_idx'] as const
+const STEP_INDEX_KEYS = ['stepIdx', 'step_idx'] as const
 
-export const SESSION_IDENTITY_KEYS = [
+const SESSION_IDENTITY_KEYS = [
   'sessionId',
   'session_id',
   'antigravity.google/conversation_id',
@@ -558,9 +555,9 @@ export const SESSION_IDENTITY_KEYS = [
   'root_conversation_id',
 ] as const
 
-export const EXECUTION_IDENTITY_KEYS = ['executionId', 'execution_id'] as const
+const EXECUTION_IDENTITY_KEYS = ['executionId', 'execution_id'] as const
 
-export function extractSuppliedTrajectoryAndStepEvidence(
+function extractSuppliedTrajectoryAndStepEvidence(
   containers: ReadonlyArray<Record<string, unknown> | undefined>,
 ): {
   readonly trajectoryId?: string
@@ -955,7 +952,7 @@ export type ParsedAgyPromptTerminalReply =
       readonly message: string
     }
 
-export const AGY_MAX_EXECUTION_ID_BYTES = 256
+const AGY_MAX_EXECUTION_ID_BYTES = 256
 
 /**
  * Extracts ONLY the public string `message` or bounded numeric `code` from a JSON-RPC

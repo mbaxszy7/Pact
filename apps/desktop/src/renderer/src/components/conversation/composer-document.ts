@@ -459,12 +459,12 @@ export function sameComposerDocument(a: ComposerDocument, b: ComposerDocument): 
   )
 }
 
-export const COMPOSER_LIST_ITEMS = 1_024
+const COMPOSER_LIST_ITEMS = 1_024
 const COMPOSER_INDEX_ROWS = 2_048
 const COMPOSER_INDEX_BYTES = 128 * 1_024
 const listEncoder = new TextEncoder()
 
-export interface ComposerRow {
+interface ComposerRow {
   start: number
   contentStart: number
   end: number
@@ -473,7 +473,7 @@ export interface ComposerRow {
   parent?: number
   orphanPrefixEnd?: number
 }
-export interface ComposerListGroup {
+interface ComposerListGroup {
   start: number
   end: number
   startNumber: string
@@ -566,7 +566,7 @@ export function indexComposerLists(text: string): ComposerListIndex {
   return result
 }
 
-export function composerRowAt(index: ComposerListIndex, position: number): ComposerRow | undefined {
+function composerRowAt(index: ComposerListIndex, position: number): ComposerRow | undefined {
   return index.rows.find((row) => position >= row.start && position <= row.end)
 }
 

@@ -745,7 +745,7 @@ function parseStoredSelectedFindingIds(
  * Shared mutual verifier for targeted repair receipts and frozen Run authorizations.
  * Used across Retry inheritance and confirmed-unsent receipt rebinding.
  */
-export function assertTargetedReceiptMatchesAuthorization(
+function assertTargetedReceiptMatchesAuthorization(
   receipt:
     | Pick<
         typeof collaborationActionReceipts.$inferSelect,

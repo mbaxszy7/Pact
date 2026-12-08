@@ -43,7 +43,7 @@ export function recordWorkspaceRecentFile(sessionId: string | undefined, rawPath
   }
 }
 
-export function getWorkspaceRecentFiles(sessionId: string | undefined): readonly string[] {
+function getWorkspaceRecentFiles(sessionId: string | undefined): readonly string[] {
   if (!sessionId) return []
   return recentFilesBySession.get(sessionId) ?? []
 }

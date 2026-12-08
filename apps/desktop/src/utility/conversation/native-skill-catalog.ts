@@ -218,7 +218,7 @@ function optionalNullableString(
   return { valid: true, value }
 }
 
-export function parseNativeAgySkillOutput(raw: unknown): ParsedAgySkillRecord[] | undefined {
+function parseNativeAgySkillOutput(raw: unknown): ParsedAgySkillRecord[] | undefined {
   if (!isPlainRecord(raw)) return undefined
   if (raw.status !== 'SUCCESS' || raw.num_turns !== 0) return undefined
   const command = raw.command
@@ -293,7 +293,7 @@ export interface NativeSkillCatalogRecord {
   pluginId?: unknown
 }
 
-export type OwnedAgySkillProbeProcess = {
+type OwnedAgySkillProbeProcess = {
   child: ChildProcessWithoutNullStreams
   close?: (deadlineAt?: number) => Promise<void>
   readonly isSettled?: () => boolean

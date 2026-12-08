@@ -68,7 +68,7 @@ async function fetchInstalledEditors(
   return request
 }
 
-export function fileManagerActionLabel(
+function fileManagerActionLabel(
   targetKind: 'directory' | 'file',
   platform: string | undefined,
   t: I18nRuntime['t'],

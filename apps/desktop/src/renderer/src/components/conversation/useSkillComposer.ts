@@ -25,7 +25,7 @@ import {
   type ComposerDocument,
 } from './composer-document'
 
-export type PactSkillOption = {
+type PactSkillOption = {
   id: string
   agentId: 'pact'
   name: PactComposerSkill

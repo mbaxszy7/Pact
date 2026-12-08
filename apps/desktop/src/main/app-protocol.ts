@@ -4,7 +4,7 @@ import { pathToFileURL } from 'node:url'
 
 const APP_SCHEME = 'app'
 const SANDBOX_SCHEME = 'pact-sandbox'
-export const SANDBOX_PREVIEW_URL = 'pact-sandbox://preview/frame'
+const SANDBOX_PREVIEW_URL = 'pact-sandbox://preview/frame'
 
 const SANDBOX_CSP =
   "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"

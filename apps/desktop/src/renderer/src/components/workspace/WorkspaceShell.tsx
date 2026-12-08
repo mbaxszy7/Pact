@@ -11,7 +11,7 @@ import {
 
 import { useI18n } from '../../i18n/LocaleProvider'
 
-export interface WorkspaceLayoutState {
+interface WorkspaceLayoutState {
   navigationPanel: 'open' | 'closed'
   contextPanel: 'open' | 'closed'
 }

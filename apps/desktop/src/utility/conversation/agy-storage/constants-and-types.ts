@@ -86,19 +86,13 @@ export const EXECUTOR_TERMINATION_REASON_ERROR = 1
 
 export const EXECUTOR_TERMINATION_REASON_USER_CANCELED = 2
 
-export const EXECUTOR_TERMINATION_REASON_MAX_INVOCATIONS = 3
-
 export const EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL = 4
-
-export const EXECUTOR_TERMINATION_REASON_MAX_FORCED_INVOCATIONS = 6
 
 export const EXECUTOR_TERMINATION_REASON_TERMINAL_STEP_TYPE = 8
 
 export const EXECUTOR_TERMINATION_REASON_TERMINAL_CUSTOM_HOOK = 9
 
 export const EXECUTOR_TERMINATION_REASON_INJECTED_RESPONSE = 10
-
-export const EXECUTOR_TERMINATION_REASON_MAX_TOKEN_BUDGET_EXCEEDED = 11
 
 export const MAX_PROTOBUF_FIELD_NUMBER = (1 << 29) - 1
 
@@ -110,7 +104,7 @@ export function isValidAgyTrajectoryId(value: unknown): value is string {
   return typeof value === 'string' && AGY_TRAJECTORY_ID_PATTERN.test(value)
 }
 
-export const SAFE_ID_PATTERN = AGY_TRAJECTORY_ID_PATTERN
+export const SAFE_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,256}$/u
 
 export const SAFE_UPLOAD_NAME_PATTERN = /^[0-9a-z_.-]{1,255}$/iu
 
@@ -264,7 +258,7 @@ export interface AgyMediaCopyPlan {
   inlineData?: Buffer
 }
 
-export type AgyRebuildSeedSpeaker = 'user' | 'claude' | 'codex' | 'agy'
+type AgyRebuildSeedSpeaker = 'user' | 'claude' | 'codex' | 'agy'
 
 export type AgyRebuildSeedChunk =
   | NativeContextRebuildChunk
