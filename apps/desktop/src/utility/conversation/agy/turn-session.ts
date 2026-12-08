@@ -2184,6 +2184,15 @@ export class AgyTurnSession {
           compactTerminalCommitted = true
         }
 
+        if (parsedTerminal.usage && !foregroundReleased) {
+          yield {
+            agentId: 'agy',
+            type: 'run.usage.updated',
+            turnId: input.runId,
+            usage: parsedTerminal.usage,
+          }
+        }
+
         if (finalSnapshot !== undefined && !incompleteVisiblePrefix) {
           yield {
             agentId: 'agy',

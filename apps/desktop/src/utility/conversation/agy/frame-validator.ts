@@ -7,6 +7,7 @@ import type {
   CollaborationInputObservation,
   CollaborationReviewObservation,
   DelegateRoleInput,
+  RunUsageMetrics,
 } from '@pact/contracts'
 
 import { sanitizeNativeTerminalFailure } from '@pact/agent-runtime'
@@ -16,6 +17,7 @@ import type { AgyIngress } from '../agy-acp-connection'
 import { isValidAgyTrajectoryId } from '../agy-native-storage'
 import { isAgyBrainArtifactPath, workspaceRelativePath } from '../native-file-changes'
 import { safeNativePermissionText } from '../native-permission-wait'
+import { extractAgyUsageUpdate } from '../usage-metrics-normalizer'
 import {
   AGY_MCP_MAX_FINGERPRINT_BYTES,
   AGY_MCP_MAX_FINGERPRINT_KEYS,
@@ -945,6 +947,7 @@ export type ParsedAgyPromptTerminalReply =
       readonly ok: true
       readonly stopReason: string
       readonly executionId?: string | undefined
+      readonly usage?: RunUsageMetrics | undefined
     }
   | {
       readonly ok: false
@@ -1085,10 +1088,17 @@ export function parseAgyPromptTerminalReply(
       executionId = raw
     }
   }
+  const rawPromptUsage = isPlainObject(rpcResult.usage)
+    ? rpcResult.usage
+    : isPlainObject(rawMeta) && isPlainObject(rawMeta.usage)
+      ? rawMeta.usage
+      : undefined
+  const usage = rawPromptUsage ? extractAgyUsageUpdate(rawPromptUsage) : undefined
   return {
     ok: true,
     stopReason: rawStopReason,
     ...(executionId !== undefined ? { executionId } : {}),
+    ...(usage !== undefined ? { usage } : {}),
   }
 }
 

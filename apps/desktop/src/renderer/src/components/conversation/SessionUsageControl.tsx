@@ -52,10 +52,21 @@ function effectiveWorkTokens(row: RoleSessionUsageTotals): number {
   return row.inputTokens + row.outputTokens + row.cacheWriteTokens
 }
 
+function hasReportedTokenBreakdown(row: RoleSessionUsageTotals): boolean {
+  return (
+    row.inputTokens > 0 ||
+    row.outputTokens > 0 ||
+    row.cacheReadTokens > 0 ||
+    row.cacheWriteTokens > 0
+  )
+}
+
 function cacheHitPercent(row: RoleSessionUsageTotals): number | undefined {
+  if (row.cacheReadTokens <= 0) return undefined
   const denom = row.inputTokens + row.cacheReadTokens + row.cacheWriteTokens
   if (denom <= 0) return undefined
-  return Math.min(100, Math.max(0, Math.round((row.cacheReadTokens / denom) * 100)))
+  const percent = Math.min(100, Math.max(0, Math.round((row.cacheReadTokens / denom) * 100)))
+  return percent > 0 ? percent : undefined
 }
 
 function compareUsageTimestamps(left: string, right: string): number {
@@ -317,9 +328,7 @@ export function SessionUsageControl({
   const targetContext: RoleContextUsage | undefined = usage?.roleContexts.find(
     (entry) => entry.roleId === targetRoleId,
   )
-  const hasAnyTotals =
-    usage?.roleTotals.some((row) => effectiveWorkTokens(row) > 0 || row.cacheReadTokens > 0) ??
-    false
+  const hasAnyTotals = usage?.roleTotals.some(hasReportedTokenBreakdown) ?? false
   // If composer targets a specific writable role that has not run yet, stay quiet until data exists.
   if (!usage || (!targetContext && (targetRoleId !== LEAD_ROLE_ID || !hasAnyTotals))) {
     return null
@@ -403,6 +412,7 @@ function SessionUsageControlContent({
     if (b.roleId === LEAD_ROLE_ID && a.roleId !== LEAD_ROLE_ID) return 1
     return effectiveWorkTokens(b) - effectiveWorkTokens(a)
   })
+  const hasAnyRoleTotals = sortedTotals.some(hasReportedTokenBreakdown)
 
   return (
     <>
@@ -518,7 +528,7 @@ function SessionUsageControlContent({
             </div>
           ) : null}
 
-          {sortedTotals.length > 0 ? (
+          {hasAnyRoleTotals ? (
             <div
               className={
                 targetContext
@@ -531,7 +541,9 @@ function SessionUsageControlContent({
                   {t('conversation.usage.roles_heading')}
                 </span>
                 <span className="font-mono text-tertiary tabular-nums">
-                  {formatCompactTokens(totalEffectiveTokens)}
+                  {t('conversation.usage.total_tokens', {
+                    total: formatCompactTokens(totalEffectiveTokens),
+                  })}
                 </span>
               </div>
 
@@ -557,8 +569,9 @@ function SessionUsageControlContent({
 
               <div className="flex max-h-52 flex-col gap-1.5 overflow-y-auto pr-0.5">
                 {sortedTotals.map((row) => {
+                  const reported = hasReportedTokenBreakdown(row)
                   const rowWork = effectiveWorkTokens(row)
-                  const cachedPct = cacheHitPercent(row)
+                  const cachedPct = reported ? cacheHitPercent(row) : undefined
                   const label =
                     row.roleId === LEAD_ROLE_ID ? t('conversation.role.lead') : `@${row.roleSlug}`
                   return (
@@ -578,7 +591,7 @@ function SessionUsageControlContent({
                         </span>
                       </span>
                       <span className="shrink-0 font-mono text-secondary tabular-nums">
-                        {formatCompactTokens(rowWork)}
+                        {reported ? formatCompactTokens(rowWork) : '—'}
                         {cachedPct !== undefined ? (
                           <>
                             {' · '}

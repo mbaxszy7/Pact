@@ -1191,10 +1191,98 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
         }}
       />,
     )
-    expect(boundaries.getAllByText('0% cached')).toHaveLength(2)
-    expect(boundaries.getByText('100% cached')).toBeTruthy()
+    expect(boundaries.queryByText('0% cache hit')).toBeNull()
+    expect(boundaries.getByText('100% cache hit')).toBeTruthy()
+    expect(boundaries.getByText('10.2k tokens')).toBeTruthy()
+    const zeroRow = boundaries.container.querySelector('[data-pact-usage-role-row="lead"]')
+    expect(zeroRow?.textContent).not.toContain('cache hit')
     const noDenomRow = boundaries.container.querySelector('[data-pact-usage-role-row="role-empty"]')
-    expect(noDenomRow?.textContent).not.toContain('cached')
+    expect(noDenomRow?.textContent).not.toContain('cache hit')
+    boundaries.unmount()
+
+    // 5. Unreported token breakdown: hide "By role" when no role reported tokens; show "—" for unreported role alongside a reported role.
+    const contextOnly = render(
+      <SessionUsageControl
+        sessionId={session.id}
+        targetRoleId={LEAD_ROLE_ID}
+        isSideChat={false}
+        usage={{
+          sessionId: session.id,
+          roleContexts: [
+            {
+              roleId: LEAD_ROLE_ID,
+              roleSlug: LEAD_ROLE_ID,
+              roleDisplayName: 'Lead',
+              agentId: 'agy',
+              contextUsedTokens: 19_700,
+              contextWindowTokens: 1_000_000,
+              updatedAt: '2026-12-08T00:00:00.000Z',
+            },
+          ],
+          roleTotals: [
+            {
+              roleId: LEAD_ROLE_ID,
+              roleSlug: LEAD_ROLE_ID,
+              roleDisplayName: 'Lead',
+              agentId: 'agy',
+              capability: 'write',
+              runCount: 1,
+              inputTokens: 0,
+              outputTokens: 0,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              durationMs: 0,
+            },
+          ],
+        }}
+      />,
+    )
+    expect(contextOnly.queryByText('Session total')).toBeNull()
+    expect(contextOnly.getByText('19.7k / 1m · 2%')).toBeTruthy()
+    contextOnly.unmount()
+
+    const mixedReported = render(
+      <SessionUsageControl
+        sessionId={session.id}
+        targetRoleId={LEAD_ROLE_ID}
+        isSideChat={false}
+        usage={{
+          sessionId: session.id,
+          roleContexts: [],
+          roleTotals: [
+            {
+              roleId: LEAD_ROLE_ID,
+              roleSlug: LEAD_ROLE_ID,
+              roleDisplayName: 'Lead',
+              agentId: 'agy',
+              capability: 'write',
+              runCount: 1,
+              inputTokens: 0,
+              outputTokens: 0,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              durationMs: 0,
+            },
+            {
+              roleId: 'builtin:advisor',
+              roleSlug: 'advisor',
+              roleDisplayName: 'Advisor',
+              agentId: 'codex',
+              capability: 'read_only',
+              runCount: 1,
+              inputTokens: 5_000,
+              outputTokens: 400,
+              cacheReadTokens: 2_000,
+              cacheWriteTokens: 0,
+              durationMs: 1_200,
+            },
+          ],
+        }}
+      />,
+    )
+    const leadRow = mixedReported.container.querySelector('[data-pact-usage-role-row="lead"]')
+    expect(leadRow?.textContent).toContain('—')
+    expect(leadRow?.textContent).not.toContain('0')
   })
 })
 

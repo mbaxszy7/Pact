@@ -1089,8 +1089,9 @@ export const enConversationCatalog = {
   'conversation.usage.compacted': 'Context compacted',
   'conversation.usage.near_limit': 'Near limit',
   'conversation.usage.fork_session': 'Fork session',
-  'conversation.usage.roles_heading': 'By role',
-  'conversation.usage.cache_hit': '{percent}% cached',
+  'conversation.usage.roles_heading': 'Session total',
+  'conversation.usage.total_tokens': '{total} tokens',
+  'conversation.usage.cache_hit': '{percent}% cache hit',
   'conversation.usage.runs_count': {
     one: '{count} run',
     other: '{count} runs',

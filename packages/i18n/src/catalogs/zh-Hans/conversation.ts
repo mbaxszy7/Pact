@@ -972,8 +972,9 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.usage.compacted': '已完成上下文压缩',
   'conversation.usage.near_limit': '接近上限',
   'conversation.usage.fork_session': '分叉会话',
-  'conversation.usage.roles_heading': '各角色用量',
-  'conversation.usage.cache_hit': '{percent}% 缓存',
+  'conversation.usage.roles_heading': '会话累计消耗',
+  'conversation.usage.total_tokens': '{total} tokens',
+  'conversation.usage.cache_hit': '{percent}% 缓存命中',
   'conversation.usage.runs_count': {
     other: '{count} 轮',
   },

@@ -186,7 +186,8 @@ export function extractCodexTokenUsage(rawParams: unknown): RunUsageMetrics | un
 }
 
 /**
- * Extracts live context occupancy & optional token breakdowns from Antigravity ACP `usage_update`.
+ * Extracts live context occupancy & optional token breakdowns from Antigravity ACP
+ * `usage_update` notifications and `session/prompt` terminal `PromptResponse.usage` payloads.
  * Never fabricates `contextWindowTokens` when `size` is absent or non-positive.
  */
 export function extractAgyUsageUpdate(rawUpdate: unknown): RunUsageMetrics | undefined {
@@ -197,26 +198,58 @@ export function extractAgyUsageUpdate(rawUpdate: unknown): RunUsageMetrics | und
   const contextWindowTokens = clampPosInt(
     readNum(rawUpdate, 'size', 'contextWindowTokens', 'context_window_tokens', 'limit'),
   )
-  const nestedUsage = isRecord(rawUpdate.usage) ? rawUpdate.usage : rawUpdate
-  const inputTokens = clampNonNegInt(readNum(nestedUsage, 'inputTokens', 'input_tokens'))
-  const outputTokens = clampNonNegInt(readNum(nestedUsage, 'outputTokens', 'output_tokens'))
+  const rawMetaCandidate: unknown = Reflect.get(rawUpdate, '_meta')
+  const rawMeta = isRecord(rawMetaCandidate) ? rawMetaCandidate : undefined
+  const nestedUsage = isRecord(rawUpdate.usage)
+    ? rawUpdate.usage
+    : rawMeta && isRecord(rawMeta.usage)
+      ? rawMeta.usage
+      : rawUpdate
+  const inputTokens = clampNonNegInt(
+    readNum(nestedUsage, 'inputTokens', 'input_tokens', 'promptTokens', 'prompt_tokens'),
+  )
+  const rawOutputTokens = clampNonNegInt(
+    readNum(nestedUsage, 'outputTokens', 'output_tokens', 'completionTokens', 'completion_tokens'),
+  )
+  const thoughtTokens = clampNonNegInt(
+    readNum(nestedUsage, 'thoughtTokens', 'thought_tokens', 'reasoningTokens', 'reasoning_tokens'),
+  )
+  const totalTokens = clampNonNegInt(readNum(nestedUsage, 'totalTokens', 'total_tokens'))
   const cacheReadTokens = clampNonNegInt(
     readNum(
       nestedUsage,
+      'cachedReadTokens',
+      'cached_read_tokens',
       'cacheReadTokens',
       'cache_read_tokens',
       'cacheReadInputTokens',
       'cache_read_input_tokens',
+      'cachedInputTokens',
+      'cached_input_tokens',
     ),
   )
   const cacheWriteTokens = clampNonNegInt(
     readNum(
       nestedUsage,
+      'cachedWriteTokens',
+      'cached_write_tokens',
       'cacheWriteTokens',
       'cache_write_tokens',
       'cacheCreationInputTokens',
       'cache_creation_input_tokens',
     ),
+  )
+  // ACP `thoughtTokens` is emitted alongside `outputTokens` on thinking models; fold only when not already included in `totalTokens`.
+  const outputTokens =
+    rawOutputTokens !== undefined && thoughtTokens !== undefined
+      ? totalTokens === undefined ||
+        (inputTokens ?? 0) + rawOutputTokens + thoughtTokens <= totalTokens
+        ? Math.min(MAX_USAGE_TOKEN_COUNT, rawOutputTokens + thoughtTokens)
+        : rawOutputTokens
+      : (rawOutputTokens ?? thoughtTokens)
+  const durationMs = clampNonNegInt(
+    readNum(nestedUsage, 'durationMs', 'duration_ms'),
+    MAX_USAGE_DURATION_MS,
   )
 
   return nonEmptyUsage({
@@ -226,5 +259,6 @@ export function extractAgyUsageUpdate(rawUpdate: unknown): RunUsageMetrics | und
     ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
     ...(contextUsedTokens !== undefined ? { contextUsedTokens } : {}),
     ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
   })
 }

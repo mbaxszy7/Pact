@@ -249,6 +249,18 @@ describe('M4-3 Project Quick Scripts UI', () => {
       ok: true,
       script: makeScript({ name: input.name, command: input.command, icon: input.icon }),
     }))
+    const importScripts = vi.fn<ProjectScriptsController['importScripts']>(async (items) => ({
+      ok: true,
+      imported: items.map((item, idx) =>
+        makeScript({
+          id: `22222222-2222-4222-8222-22222222222${idx}`,
+          name: item.name,
+          command: item.command,
+          icon: item.icon,
+          sortOrder: idx + 1,
+        }),
+      ),
+    }))
     const deleteScript = vi.fn<ProjectScriptsController['deleteScript']>(async () => ({ ok: true }))
     const reorderScripts = vi.fn<ProjectScriptsController['reorderScripts']>(async () => ({
       ok: true,
@@ -257,6 +269,7 @@ describe('M4-3 Project Quick Scripts UI', () => {
       ok: true,
       found: true,
       scripts: [
+        { name: 'lint', command: 'pnpm lint', suggestedIcon: 'lint' },
         { name: 'typecheck', command: 'pnpm run typecheck', suggestedIcon: 'lint' },
         { name: 'test', command: 'pnpm run test', suggestedIcon: 'test' },
       ],
@@ -279,6 +292,7 @@ describe('M4-3 Project Quick Scripts UI', () => {
       setRunningScriptId: vi.fn<(id: string | undefined) => void>(),
       applyRunSuccess: vi.fn<(script: ProjectScript) => void>(),
       saveScript,
+      importScripts,
       deleteScript,
       reorderScripts,
       previewPackageJson,
@@ -297,22 +311,28 @@ describe('M4-3 Project Quick Scripts UI', () => {
     await waitFor(() => {
       expect(view.container.querySelector('[data-pkg-script-item="typecheck"]')).toBeTruthy()
     })
-    const candidate = view.container.querySelector('[data-pkg-script-item="typecheck"]')
-    if (candidate instanceof HTMLButtonElement) fireEvent.click(candidate)
 
-    // Strictly read-only prefill: clicking candidate NEVER auto-saves.
+    // Already-saved script is marked Added and disabled.
+    const existingRow = view.container.querySelector('[data-pkg-script-item="lint"]')
+    const existingCheckbox = existingRow?.querySelector('input[type="checkbox"]')
+    expect(existingRow?.textContent).toContain('Added')
+    expect(existingCheckbox).toHaveProperty('disabled', true)
+
+    // Select all picks remaining importable scripts without auto-saving.
+    const selectAllBtn = view.container.querySelector('[data-project-scripts-pkg-select-all]')
+    expect(selectAllBtn).toBeTruthy()
+    if (selectAllBtn instanceof HTMLButtonElement) fireEvent.click(selectAllBtn)
+    expect(importScripts).not.toHaveBeenCalled()
     expect(saveScript).not.toHaveBeenCalled()
-    expect(view.getByLabelText('Name')).toHaveProperty('value', 'typecheck')
-    expect(view.getByLabelText('Command')).toHaveProperty('value', 'pnpm run typecheck')
 
-    const saveBtn = view.container.querySelector('[data-project-scripts-save-btn]')
-    if (saveBtn instanceof HTMLButtonElement) fireEvent.click(saveBtn)
+    const importBtn = view.container.querySelector('[data-project-scripts-pkg-import-btn]')
+    expect(importBtn?.textContent).toBe('Import selected (2)')
+    if (importBtn instanceof HTMLButtonElement) fireEvent.click(importBtn)
     await waitFor(() => {
-      expect(saveScript).toHaveBeenCalledWith({
-        name: 'typecheck',
-        command: 'pnpm run typecheck',
-        icon: 'lint',
-      })
+      expect(importScripts).toHaveBeenCalledWith([
+        { name: 'typecheck', command: 'pnpm run typecheck', icon: 'lint' },
+        { name: 'test', command: 'pnpm run test', icon: 'test' },
+      ])
     })
   })
 
@@ -474,6 +494,10 @@ describe('M4-3 Project Quick Scripts UI', () => {
       saveScript: vi.fn<ProjectScriptsController['saveScript']>(async () => ({
         ok: true,
         script: existing,
+      })),
+      importScripts: vi.fn<ProjectScriptsController['importScripts']>(async () => ({
+        ok: true,
+        imported: [],
       })),
       deleteScript: vi.fn<ProjectScriptsController['deleteScript']>(async () => ({ ok: true })),
       reorderScripts: vi.fn<ProjectScriptsController['reorderScripts']>(async () => ({ ok: true })),
