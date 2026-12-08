@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import {
   directoryFileOperationResultSchema,
   PROJECT_FILE_PREVIEW_BYTES,
+  PROJECT_IMAGE_PREVIEW_BASE64_BYTES,
   type DirectoryFileOperationInput,
   type DirectoryFileOperationResult,
 } from '@pact/contracts'
@@ -12,7 +13,7 @@ export type DirectoryWorkerFault = 'preview-grow' | 'preview-leaf-swap' | 'previ
 
 const leafSwapSource = `import fs from 'node:fs';
 const real = fs.promises;
-export const link = real.link, lstat = real.lstat, rename = real.rename, stat = real.stat;
+export const link = real.link, lstat = real.lstat, readlink = real.readlink, rename = real.rename, stat = real.stat;
 let swapped = false;
 export async function open(path, ...args) {
   if (!swapped && path === './' + process.env.PACT_TEST_FAULT_LEAF) {
@@ -118,7 +119,12 @@ export async function runDirectoryWorker(
       env.PACT_TEST_FAULT_LEAF = input.name
       if (fault.target) env.PACT_TEST_FAULT_TARGET = fault.target
     }
-    const budget = input.operation === 'preview' ? PROJECT_FILE_PREVIEW_BYTES + 1 : 64 * 1024
+    const budget =
+      input.operation === 'imagePreview'
+        ? PROJECT_IMAGE_PREVIEW_BASE64_BYTES + 8192
+        : input.operation === 'preview'
+          ? PROJECT_FILE_PREVIEW_BYTES + 1
+          : 64 * 1024
     const child = spawn(
       process.execPath,
       [

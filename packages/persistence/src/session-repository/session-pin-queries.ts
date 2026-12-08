@@ -25,7 +25,7 @@ export class SessionPinLimitError extends Error {
 
 export interface SessionPinHost {
   readonly database: PactDrizzleDatabase
-  readonly change: (sessionId: string) => SessionCatalogChange
+  readonly change: (sessionId: string, groupRevision?: number) => SessionCatalogChange
   readonly conflictError: (message: string) => Error
 }
 
@@ -119,8 +119,5 @@ export function setSessionPinned(
     return nextRevision
   })
 
-  return {
-    ...host.change(input.sessionId),
-    groupRevision,
-  }
+  return host.change(input.sessionId, groupRevision)
 }

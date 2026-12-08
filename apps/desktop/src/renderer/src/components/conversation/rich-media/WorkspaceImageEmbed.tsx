@@ -18,6 +18,8 @@ const MAX_CACHE_ENTRIES = 24
 const MAX_CACHE_BYTES = 16 * 1024 * 1024
 const IMAGE_CACHE_TTL_MS = 30_000
 const MAX_CLIENT_CONCURRENT_READS = 3
+export const MAX_PENDING_IMAGE_QUEUE = 24
+const IMAGE_QUEUE_WAIT_TIMEOUT_MS = 10_000
 
 interface CachedImage {
   dataUrl: string
@@ -32,23 +34,45 @@ type ImageReadOutcome =
 
 const imageCache = new Map<string, CachedImage>()
 let imageCacheBytes = 0
+let cacheGeneration = 0
+
+interface QueuedWaiter {
+  wake: () => void
+  cancel: () => void
+}
 
 interface InFlightImageRead {
-  promise: Promise<ImageReadOutcome>
+  state: 'queued' | 'dispatched' | 'settled'
   refs: number
-  controller: AbortController
+  invalidated: boolean
+  generation: number
+  promise: Promise<ImageReadOutcome>
+  cancelQueued?: (() => void) | undefined
 }
 
 const inFlightReads = new Map<string, InFlightImageRead>()
-const pendingQueue: Array<() => void> = []
+const pendingQueue: QueuedWaiter[] = []
+const capacityListeners = new Set<() => void>()
 let activeClientReads = 0
 
+function notifyCapacityListeners(): void {
+  if (capacityListeners.size === 0) return
+  for (const listener of Array.from(capacityListeners)) {
+    listener()
+  }
+}
+
 export function resetWorkspaceImageCacheForTests(): void {
-  for (const entry of inFlightReads.values()) entry.controller.abort()
+  cacheGeneration += 1
+  for (const waiter of pendingQueue.splice(0)) waiter.cancel()
+  for (const entry of inFlightReads.values()) {
+    entry.invalidated = true
+    entry.state = 'settled'
+  }
   imageCache.clear()
   imageCacheBytes = 0
   inFlightReads.clear()
-  pendingQueue.length = 0
+  capacityListeners.clear()
   activeClientReads = 0
 }
 
@@ -63,6 +87,16 @@ function readCachedImage(key: string): CachedImage | undefined {
   imageCache.delete(key)
   imageCache.set(key, hit)
   return hit
+}
+
+function invalidateCachedImage(key: string): void {
+  const existing = imageCache.get(key)
+  if (existing) {
+    imageCacheBytes -= existing.byteLength
+    imageCache.delete(key)
+  }
+  const inFlight = inFlightReads.get(key)
+  if (inFlight) inFlight.invalidated = true
 }
 
 function writeCachedImage(key: string, dataUrl: string, path: string, byteLength: number): void {
@@ -85,87 +119,128 @@ function writeCachedImage(key: string, dataUrl: string, path: string, byteLength
   imageCacheBytes += byteLength
 }
 
-function acquireClientSlot(signal: AbortSignal): Promise<boolean> {
-  if (signal.aborted) return Promise.resolve(false)
-  if (activeClientReads < MAX_CLIENT_CONCURRENT_READS) {
-    activeClientReads += 1
-    return Promise.resolve(true)
-  }
-  return new Promise<boolean>((resolve) => {
-    const wake = (): void => {
-      signal.removeEventListener('abort', onAbort)
-      if (signal.aborted) {
-        releaseClientSlot()
-        resolve(false)
-        return
-      }
-      resolve(true)
-    }
-    const onAbort = (): void => {
-      const idx = pendingQueue.indexOf(wake)
-      if (idx >= 0) pendingQueue.splice(idx, 1)
-      resolve(false)
-    }
-    signal.addEventListener('abort', onAbort, { once: true })
-    pendingQueue.push(wake)
-  })
-}
-
 function releaseClientSlot(): void {
   const next = pendingQueue.shift()
   if (next) {
-    next()
+    next.wake()
+    notifyCapacityListeners()
     return
   }
   activeClientReads = Math.max(0, activeClientReads - 1)
+  notifyCapacityListeners()
 }
+
+type ImageReadSubscription =
+  | { status: 'subscribed'; promise: Promise<ImageReadOutcome>; release: () => void }
+  | { status: 'deferred' }
 
 function subscribeWorkspaceImageRead(
   cacheKey: string,
   sessionId: string,
   path: string,
-): { promise: Promise<ImageReadOutcome>; release: () => void } {
+): ImageReadSubscription {
   let entry = inFlightReads.get(cacheKey)
-  if (entry && !entry.controller.signal.aborted) {
+  if (entry && entry.state !== 'settled' && !entry.invalidated) {
     entry.refs += 1
   } else {
-    const controller = new AbortController()
-    const promise = (async (): Promise<ImageReadOutcome> => {
-      const acquired = await acquireClientSlot(controller.signal)
-      if (!acquired) return { ok: false }
+    if (
+      activeClientReads >= MAX_CLIENT_CONCURRENT_READS &&
+      pendingQueue.length >= MAX_PENDING_IMAGE_QUEUE
+    ) {
+      return { status: 'deferred' }
+    }
+
+    const generation = cacheGeneration
+    const created: InFlightImageRead = {
+      state: 'queued',
+      refs: 1,
+      invalidated: false,
+      generation,
+      promise: Promise.resolve({ ok: false }),
+    }
+
+    let slotPromise: Promise<boolean> | undefined
+    if (activeClientReads < MAX_CLIENT_CONCURRENT_READS) {
+      activeClientReads += 1
+      created.state = 'dispatched'
+    } else {
+      slotPromise = new Promise<boolean>((resolve) => {
+        let settled = false
+        const removeFromQueue = (): void => {
+          const idx = pendingQueue.indexOf(waiter)
+          if (idx >= 0) pendingQueue.splice(idx, 1)
+        }
+        const cancel = (): void => {
+          if (settled) return
+          settled = true
+          window.clearTimeout(waitTimer)
+          removeFromQueue()
+          created.state = 'settled'
+          created.cancelQueued = undefined
+          if (inFlightReads.get(cacheKey) === created) inFlightReads.delete(cacheKey)
+          resolve(false)
+          notifyCapacityListeners()
+        }
+        const wake = (): void => {
+          if (settled) return
+          settled = true
+          window.clearTimeout(waitTimer)
+          created.state = 'dispatched'
+          created.cancelQueued = undefined
+          resolve(true)
+        }
+        const waiter: QueuedWaiter = { wake, cancel }
+        const waitTimer = window.setTimeout(cancel, IMAGE_QUEUE_WAIT_TIMEOUT_MS)
+        created.cancelQueued = cancel
+        pendingQueue.push(waiter)
+      })
+    }
+
+    created.promise = (async (): Promise<ImageReadOutcome> => {
+      if (slotPromise) {
+        const acquired = await slotPromise
+        if (!acquired) return { ok: false }
+      }
       try {
-        if (controller.signal.aborted) return { ok: false }
         const result = await window.pact?.readProjectImage?.({ sessionId, path })
         if (!result?.ok) return { ok: false }
         const { dataUrl, byteLength, relativePath } = result.value
-        writeCachedImage(cacheKey, dataUrl, relativePath, byteLength)
+        if (
+          !created.invalidated &&
+          created.generation === cacheGeneration &&
+          inFlightReads.get(cacheKey) === created
+        ) {
+          writeCachedImage(cacheKey, dataUrl, relativePath, byteLength)
+        }
         return { ok: true, dataUrl, path: relativePath, byteLength }
       } catch {
         return { ok: false }
       } finally {
+        created.state = 'settled'
+        if (inFlightReads.get(cacheKey) === created) {
+          inFlightReads.delete(cacheKey)
+        }
         releaseClientSlot()
       }
     })()
-    entry = { promise, refs: 1, controller }
-    inFlightReads.set(cacheKey, entry)
-    const captured = entry
-    void promise.finally(() => {
-      if (inFlightReads.get(cacheKey) === captured) {
-        inFlightReads.delete(cacheKey)
-      }
-    })
+
+    inFlightReads.set(cacheKey, created)
+    entry = created
   }
+
   const bound = entry
   let released = false
   return {
+    status: 'subscribed',
     promise: bound.promise,
     release: () => {
       if (released) return
       released = true
       bound.refs = Math.max(0, bound.refs - 1)
-      if (bound.refs === 0) {
-        if (inFlightReads.get(cacheKey) === bound) inFlightReads.delete(cacheKey)
-        bound.controller.abort()
+      // Drop unmounted queued entries immediately; keep already-dispatched IPCs owned
+      // until settlement so remounts share them and late responses cannot clobber newer reads.
+      if (bound.refs === 0 && bound.state === 'queued') {
+        bound.cancelQueued?.()
       }
     },
   }
@@ -202,6 +277,8 @@ export function WorkspaceImageEmbed({
   const isLocal = isLocalWorkspaceImagePath(rawSrc)
   const cleanPath = isLocal ? cleanLocalImagePath(rawSrc) : ''
   const [retryCount, setRetryCount] = useState(0)
+  const [visible, setVisible] = useState(() => typeof IntersectionObserver !== 'function')
+  const placeholderRef = useRef<HTMLSpanElement>(null)
   const cacheKey =
     sessionId && isLocal
       ? `${sessionId}:${cacheScope ?? 'root'}:${cacheVersion ?? 0}:${cleanPath}`
@@ -217,26 +294,91 @@ export function WorkspaceImageEmbed({
     | undefined
   >()
 
+  const needsPlaceholder =
+    isLocal && Boolean(sessionId) && canReadBridge && !cached && fetched?.key !== requestKey
+
   useEffect(() => {
-    if (!isLocal || !sessionId || !cacheKey || !requestKey || cached || !canReadBridge) {
+    if (!needsPlaceholder || typeof IntersectionObserver !== 'function') return undefined
+    const element = placeholderRef.current
+    if (!element) return undefined
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries.at(-1)
+        if (!entry) return
+        setVisible(entry.isIntersecting)
+      },
+      { rootMargin: '200px 0px' },
+    )
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [needsPlaceholder])
+
+  useEffect(() => {
+    if (
+      !isLocal ||
+      !sessionId ||
+      !cacheKey ||
+      !requestKey ||
+      cached ||
+      !canReadBridge ||
+      !visible
+    ) {
       return undefined
     }
+    if (fetched?.key === requestKey) return undefined
     let active = true
-    const sub = subscribeWorkspaceImageRead(cacheKey, sessionId, cleanPath)
-    void (async () => {
-      const outcome = await sub.promise
+    let releaseSub: (() => void) | undefined
+    let onCapacity: (() => void) | undefined
+
+    const startRead = (): void => {
       if (!active) return
-      if (!outcome.ok) {
-        setFetched({ key: requestKey, status: 'error' })
+      const sub = subscribeWorkspaceImageRead(cacheKey, sessionId, cleanPath)
+      if (sub.status === 'deferred') {
+        if (!onCapacity) {
+          onCapacity = () => {
+            if (!active) return
+            if (onCapacity) capacityListeners.delete(onCapacity)
+            onCapacity = undefined
+            startRead()
+          }
+          capacityListeners.add(onCapacity)
+        }
         return
       }
-      setFetched({ key: requestKey, status: 'ready', dataUrl: outcome.dataUrl, path: outcome.path })
-    })()
+      releaseSub = sub.release
+      void (async () => {
+        const outcome = await sub.promise
+        if (!active) return
+        if (!outcome.ok) {
+          setFetched({ key: requestKey, status: 'error' })
+          return
+        }
+        setFetched({
+          key: requestKey,
+          status: 'ready',
+          dataUrl: outcome.dataUrl,
+          path: outcome.path,
+        })
+      })()
+    }
+
+    startRead()
     return () => {
       active = false
-      sub.release()
+      if (onCapacity) capacityListeners.delete(onCapacity)
+      releaseSub?.()
     }
-  }, [cacheKey, cached, canReadBridge, cleanPath, isLocal, requestKey, sessionId])
+  }, [
+    cacheKey,
+    cached,
+    canReadBridge,
+    cleanPath,
+    fetched?.key,
+    isLocal,
+    requestKey,
+    sessionId,
+    visible,
+  ])
 
   // Never trigger silent external network image loads inside messages.
   if (isWeb) {
@@ -253,11 +395,14 @@ export function WorkspaceImageEmbed({
     )
   }
 
-  const resolved = cached
-    ? { status: 'ready' as const, dataUrl: cached.dataUrl, path: cached.path }
-    : fetched?.key === requestKey
+  const resolved =
+    fetched && fetched.key === requestKey && fetched.status === 'error'
       ? fetched
-      : undefined
+      : cached
+        ? { status: 'ready' as const, dataUrl: cached.dataUrl, path: cached.path }
+        : fetched && fetched.key === requestKey
+          ? fetched
+          : undefined
 
   if (!isLocal || !sessionId || !canReadBridge || resolved?.status === 'error') {
     const canRetry = isLocal && Boolean(sessionId) && canReadBridge && resolved?.status === 'error'
@@ -273,7 +418,11 @@ export function WorkspaceImageEmbed({
           <button
             type="button"
             className="ml-1 inline-flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 font-medium text-primary hover:bg-surface-raised"
-            onClick={() => setRetryCount((n) => n + 1)}
+            onClick={() => {
+              if (cacheKey) invalidateCachedImage(cacheKey)
+              setVisible(true)
+              setRetryCount((n) => n + 1)
+            }}
           >
             <RotateCcw aria-hidden="true" className="size-3" strokeWidth={1.75} />
             <span>{t('common.retry')}</span>
@@ -285,13 +434,21 @@ export function WorkspaceImageEmbed({
 
   if (resolved?.status !== 'ready') {
     return (
-      <span className="my-1.5 inline-flex items-center gap-1.5 rounded-control border border-border bg-surface-muted px-2.5 py-1.5 text-caption text-tertiary">
+      <span
+        ref={placeholderRef}
+        className="my-1.5 inline-flex items-center gap-1.5 rounded-control border border-border bg-surface-muted px-2.5 py-1.5 text-caption text-tertiary"
+      >
         {t('message.preview.image_loading')}
       </span>
     )
   }
 
   const name = alt?.trim() || basenameOf(resolved.path)
+  const handleDecodeError = (): void => {
+    if (cacheKey) invalidateCachedImage(cacheKey)
+    if (requestKey) setFetched({ key: requestKey, status: 'error' })
+  }
+
   return (
     <button
       type="button"
@@ -312,6 +469,7 @@ export function WorkspaceImageEmbed({
         alt={name}
         className="block max-h-60 max-w-full object-contain"
         loading="lazy"
+        onError={handleDecodeError}
       />
     </button>
   )
@@ -321,13 +479,16 @@ export function LocalImageLightbox({
   image,
   suspended = false,
   onClose,
+  onDecodeError,
 }: {
   image: LocalWorkspaceImageItem | undefined
   suspended?: boolean | undefined
   onClose: () => void
+  onDecodeError?: ((id: string) => void) | undefined
 }): React.JSX.Element | null {
   const { t } = useI18n()
   const dialogRef = useRef<HTMLDialogElement>(null)
+  const [failedId, setFailedId] = useState<string | undefined>()
 
   useEffect(() => {
     const dialog = dialogRef.current
@@ -380,11 +541,23 @@ export function LocalImageLightbox({
           </button>
         </div>
         <div className="min-h-0 flex-1 overflow-auto bg-canvas/60 p-4">
-          <img
-            src={image.dataUrl}
-            alt={image.name}
-            className="mx-auto block max-h-[74dvh] max-w-full rounded-control object-contain"
-          />
+          {failedId === image.id ? (
+            <div className="flex items-center justify-center gap-2 p-8 text-body text-secondary">
+              <ImageOff aria-hidden="true" className="size-4 text-tertiary" strokeWidth={1.75} />
+              <span>{t('message.preview.image_unavailable')}</span>
+            </div>
+          ) : (
+            <img
+              src={image.dataUrl}
+              alt={image.name}
+              className="mx-auto block max-h-[74dvh] max-w-full rounded-control object-contain"
+              onError={() => {
+                invalidateCachedImage(image.id)
+                setFailedId(image.id)
+                onDecodeError?.(image.id)
+              }}
+            />
+          )}
         </div>
       </div>
     </dialog>

@@ -2,22 +2,25 @@ import { useEffect, useId, useState } from 'react'
 
 import { useI18n } from '../../../i18n/LocaleProvider'
 import { readCurrentDocumentTheme } from './rich-media-types'
-import { sanitizeSvgMarkup } from './svg-sanitizer'
+import { sanitizeSvgDocument } from './svg-sanitizer'
 
 interface MermaidEmbedProps {
   code: string
+  title?: string | undefined
   onShowCode?: (() => void) | undefined
 }
 
 let renderSequence = 0
 
-export function MermaidEmbed({ code, onShowCode }: MermaidEmbedProps): React.JSX.Element {
+export function MermaidEmbed({ code, title, onShowCode }: MermaidEmbedProps): React.JSX.Element {
   const { t } = useI18n()
   const baseId = useId().replace(/[^a-zA-Z0-9]/gu, '')
   const [theme, setTheme] = useState<'light' | 'dark'>(() => readCurrentDocumentTheme())
   const renderKey = `${theme}\0${code}`
   const [result, setResult] = useState<
-    { key: string; status: 'ready'; svg: string } | { key: string; status: 'error' } | undefined
+    | { key: string; status: 'ready'; dataUrl: string; title?: string | undefined }
+    | { key: string; status: 'error' }
+    | undefined
   >()
 
   useEffect(() => {
@@ -50,12 +53,17 @@ export function MermaidEmbed({ code, onShowCode }: MermaidEmbedProps): React.JSX
         const diagramId = `pact-mermaid-${baseId}-${++renderSequence}`
         const { svg } = await mermaid.render(diagramId, code)
         if (!active) return
-        const sanitized = sanitizeSvgMarkup(svg, { allowScopedStyleForId: diagramId })
+        const sanitized = sanitizeSvgDocument(svg, { allowScopedStyleForId: diagramId, theme })
         if (!sanitized) {
           setResult({ key: renderKey, status: 'error' })
           return
         }
-        setResult({ key: renderKey, status: 'ready', svg: sanitized })
+        setResult({
+          key: renderKey,
+          status: 'ready',
+          dataUrl: sanitized.dataUrl,
+          title: sanitized.title,
+        })
       } catch {
         if (active) setResult({ key: renderKey, status: 'error' })
       }
@@ -94,11 +102,14 @@ export function MermaidEmbed({ code, onShowCode }: MermaidEmbedProps): React.JSX
   }
 
   return (
-    <div
-      className="overflow-auto p-3.5 [&_svg]:mx-auto"
-      data-pact-mermaid-embed
-      // SVG has been parsed with DOMParser and filtered through the strict allowlist sanitizer.
-      dangerouslySetInnerHTML={{ __html: activeResult.svg }}
-    />
+    <div className="overflow-auto p-3.5" data-pact-mermaid-embed>
+      <img
+        src={activeResult.dataUrl}
+        alt={activeResult.title ?? title ?? t('message.preview.kind_mermaid')}
+        className="mx-auto block h-auto max-w-full"
+        draggable={false}
+        onError={() => setResult({ key: renderKey, status: 'error' })}
+      />
+    </div>
   )
 }

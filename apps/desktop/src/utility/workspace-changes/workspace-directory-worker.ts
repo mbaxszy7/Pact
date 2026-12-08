@@ -1,15 +1,33 @@
 import { createHash } from 'node:crypto'
 import { constants, type BigIntStats } from 'node:fs'
-import { lstat, open, stat } from 'node:fs/promises'
-import { sep } from 'node:path'
+import { lstat, open, readlink, stat } from 'node:fs/promises'
+import { extname, isAbsolute, relative, resolve, sep } from 'node:path'
 
 import {
   directoryFileOperationInputSchema,
   directoryFileOperationResultSchema,
+  MAX_DIRECTORY_DEPTH,
   PROJECT_FILE_PREVIEW_BYTES,
+  PROJECT_IMAGE_PREVIEW_BYTES,
   type DirectoryFileOperationInput,
   type DirectoryFileOperationResult,
 } from '@pact/contracts/directory-file-operations'
+
+import {
+  parseRasterImageHeader,
+  withinRasterDecodeBudget,
+  type RasterImageMimeType,
+} from '../project-file/raster-image-header.js'
+
+const MAX_SYMLINK_HOPS = 16
+const IMAGE_READ_CHUNK_BYTES = 64 * 1024
+const IMAGE_EXTENSION_MIME: Readonly<Record<string, RasterImageMimeType>> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+}
 
 type FailureCode = Extract<DirectoryFileOperationResult, { ok: false }>['code']
 class DirectoryFileError extends Error {
@@ -38,10 +56,22 @@ function isMissing(error: unknown): boolean {
   return error instanceof Error && Reflect.get(error, 'code') === 'ENOENT'
 }
 
-async function verifyRootDirectory(input: DirectoryFileOperationInput): Promise<void> {
-  for (const value of [...input.directories, input.name])
-    if (value.includes(sep))
-      throw new DirectoryFileError('UNSUPPORTED', 'Invalid preview file-name component.')
+function isContainedRelativePath(rel: string): boolean {
+  return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+}
+
+function normalizeSymlinkTarget(rawTarget: string): string | undefined {
+  if (!rawTarget || rawTarget.includes('\0')) return undefined
+  if (/^(?:\\\\\?|\\\?\?)\\[a-z]:[\\/]/iu.test(rawTarget)) {
+    return rawTarget.slice(4)
+  }
+  if (/^(?:\\\\|\/\/|\\\?\?\\)/u.test(rawTarget)) {
+    return undefined
+  }
+  return rawTarget
+}
+
+async function verifyRootIdentity(input: DirectoryFileOperationInput): Promise<void> {
   const root = await stat('.', { bigint: true })
   if (
     !root.isDirectory() ||
@@ -49,6 +79,13 @@ async function verifyRootDirectory(input: DirectoryFileOperationInput): Promise<
     root.ino.toString() !== input.rootInode
   )
     throw new DirectoryFileError('PATH_CHANGED', 'The Project directory identity changed.')
+}
+
+async function verifyRootDirectory(input: DirectoryFileOperationInput): Promise<void> {
+  for (const value of [...input.directories, input.name])
+    if (value.includes(sep))
+      throw new DirectoryFileError('UNSUPPORTED', 'Invalid preview file-name component.')
+  await verifyRootIdentity(input)
 }
 
 /** Read-only preview traversal uses this process's anchored cwd, never a reconstructed absolute path. */
@@ -136,9 +173,216 @@ async function readPreview(
   }
 }
 
+/**
+ * Walks from the verified workspace root component-by-component, rejecting remote/UNC or
+ * root-escaping symlinks via `readlink()` before any target access, and verifies every entered
+ * directory `(dev, ino)` against TOCTOU swaps.
+ */
+async function enterContainedImagePath(
+  input: DirectoryFileOperationInput,
+): Promise<{ leafName: string; named: BigIntStats; relativePath: string }> {
+  await verifyRootDirectory(input)
+  const rootReal = process.cwd()
+  const stack: string[] = []
+  const pending: string[] = [...input.directories, input.name]
+  let hops = 0
+
+  while (pending.length > 0) {
+    if (Date.now() >= input.deadlineAt)
+      throw new DirectoryFileError('CANCELLED', 'Image preview timed out.')
+    const component = pending.shift()!
+    if (
+      !component ||
+      component === '.' ||
+      component === '..' ||
+      component.includes('/') ||
+      component.includes('\\') ||
+      component.includes('\0')
+    ) {
+      throw new DirectoryFileError('UNSUPPORTED', 'Invalid image path component.')
+    }
+    // oxlint-disable-next-line no-await-in-loop -- Each component is checked against the anchored cwd before stepping.
+    const named = await lstat(`./${component}`, { bigint: true })
+    if (named.isSymbolicLink()) {
+      hops += 1
+      if (hops > MAX_SYMLINK_HOPS)
+        throw new DirectoryFileError('UNSUPPORTED', 'Too many symbolic links.')
+      // oxlint-disable-next-line no-await-in-loop -- Inspect symlink target without following or touching remote targets.
+      const rawTarget = await readlink(`./${component}`)
+      const cleanedTarget = normalizeSymlinkTarget(rawTarget)
+      if (!cleanedTarget)
+        throw new DirectoryFileError(
+          'UNSUPPORTED',
+          'Inline image previews must stay inside this workspace.',
+        )
+      let nextSegments: string[]
+      if (isAbsolute(cleanedTarget)) {
+        const rel = relative(rootReal, resolve(cleanedTarget))
+        if (!isContainedRelativePath(rel))
+          throw new DirectoryFileError(
+            'UNSUPPORTED',
+            'Inline image previews must stay inside this workspace.',
+          )
+        nextSegments = rel.split(/[\\/]/u).filter(Boolean)
+      } else {
+        const resolvedStack = [...stack]
+        for (const seg of cleanedTarget.split(/[\\/]/u)) {
+          if (!seg || seg === '.') continue
+          if (seg === '..') {
+            if (resolvedStack.length === 0)
+              throw new DirectoryFileError(
+                'UNSUPPORTED',
+                'Inline image previews must stay inside this workspace.',
+              )
+            resolvedStack.pop()
+          } else {
+            resolvedStack.push(seg)
+          }
+        }
+        nextSegments = resolvedStack
+      }
+      if (
+        nextSegments.length === 0 ||
+        nextSegments.length + pending.length > MAX_DIRECTORY_DEPTH + 1
+      )
+        throw new DirectoryFileError(
+          'UNSUPPORTED',
+          'Inline image previews must stay inside this workspace.',
+        )
+      process.chdir(rootReal)
+      // oxlint-disable-next-line no-await-in-loop -- Re-verify anchored workspace root identity after resetting cwd.
+      await verifyRootIdentity(input)
+      stack.length = 0
+      pending.unshift(...nextSegments)
+      continue
+    }
+
+    if (pending.length > 0) {
+      if (!named.isDirectory())
+        throw new DirectoryFileError(
+          'UNSUPPORTED',
+          'Non-directory ancestors cannot be traversed for image previews.',
+        )
+      process.chdir(`./${component}`)
+      // oxlint-disable-next-line no-await-in-loop -- Verify the entered directory matches the checked lstat identity.
+      const entered = await stat('.', { bigint: true })
+      if (!sameObject(named, entered) || !entered.isDirectory())
+        throw new DirectoryFileError(
+          'PATH_CHANGED',
+          'A Project directory changed during navigation.',
+        )
+      stack.push(component)
+      continue
+    }
+
+    return {
+      leafName: component,
+      named,
+      relativePath: [...stack, component].join('/'),
+    }
+  }
+
+  throw new DirectoryFileError('UNSUPPORTED', 'This path does not point to an image file.')
+}
+
+async function readImagePreview(
+  input: DirectoryFileOperationInput,
+): Promise<DirectoryFileOperationResult> {
+  const { leafName, named, relativePath } = await enterContainedImagePath(input)
+  if (Date.now() >= input.deadlineAt)
+    throw new DirectoryFileError('CANCELLED', 'Image preview timed out.')
+  const expectedMime = IMAGE_EXTENSION_MIME[extname(leafName).toLowerCase()]
+  if (!expectedMime) throw new DirectoryFileError('UNSUPPORTED', 'Unsupported inline image format.')
+  if (!named.isFile() || named.isSymbolicLink())
+    throw new DirectoryFileError('UNSUPPORTED', 'This path is not a regular image file.')
+
+  const leaf = `./${leafName}`
+  const handle = await open(
+    leaf,
+    constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0),
+  )
+  try {
+    const before = await handle.stat({ bigint: true })
+    if (!before.isFile() || !sameObject(named, before))
+      throw new DirectoryFileError(
+        'PATH_CHANGED',
+        'This image changed while being read. Try again.',
+      )
+    if (before.size <= 0n) throw new DirectoryFileError('UNSUPPORTED', 'This image file is empty.')
+    if (before.size > BigInt(PROJECT_IMAGE_PREVIEW_BYTES))
+      throw new DirectoryFileError('TOO_LARGE', 'Image exceeds the 4 MiB preview limit.')
+
+    const targetBytes = Number(before.size)
+    const buffer = Buffer.allocUnsafe(targetBytes + 1)
+    let length = 0
+    while (length < buffer.length) {
+      if (Date.now() >= input.deadlineAt)
+        throw new DirectoryFileError('CANCELLED', 'Image preview timed out.')
+      const toRead = Math.min(IMAGE_READ_CHUNK_BYTES, buffer.length - length)
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Bounded sequential descriptor read up to size + 1.
+      const { bytesRead } = await handle.read(buffer, length, toRead, length)
+      if (!bytesRead) break
+      length += bytesRead
+    }
+    const after = await handle.stat({ bigint: true })
+    const stillNamed = await lstat(leaf, { bigint: true })
+    if (
+      length !== targetBytes ||
+      length <= 0 ||
+      length > PROJECT_IMAGE_PREVIEW_BYTES ||
+      !stableVersion(before, after) ||
+      !stableVersion(after, stillNamed) ||
+      stillNamed.isSymbolicLink()
+    ) {
+      throw new DirectoryFileError(
+        'PATH_CHANGED',
+        'This image changed while being read. Try again.',
+      )
+    }
+    const bytes = buffer.subarray(0, length)
+    const header = parseRasterImageHeader(bytes)
+    if (!header || header.mimeType !== expectedMime) {
+      throw new DirectoryFileError(
+        'UNSUPPORTED',
+        'File contents do not match a valid supported image.',
+      )
+    }
+    if (!withinRasterDecodeBudget(length, header)) {
+      throw new DirectoryFileError(
+        'TOO_LARGE',
+        'Image dimensions exceed the preview decoding budget.',
+      )
+    }
+    if (Date.now() >= input.deadlineAt)
+      throw new DirectoryFileError('CANCELLED', 'Image preview timed out.')
+
+    return {
+      ok: true,
+      existed: true,
+      hash: createHash('sha256').update(bytes).digest('hex'),
+      bytes: length,
+      mode: Number(after.mode & 0o7777n),
+      device: after.dev.toString(),
+      inode: after.ino.toString(),
+      imagePreview: {
+        relativePath,
+        mimeType: header.mimeType,
+        width: header.width,
+        height: header.height,
+        dataBase64: bytes.toString('base64'),
+      },
+    }
+  } finally {
+    await handle.close()
+  }
+}
+
 async function execute(input: DirectoryFileOperationInput): Promise<DirectoryFileOperationResult> {
   if (Date.now() >= input.deadlineAt)
     throw new DirectoryFileError('CANCELLED', 'File preview timed out.')
+  if (input.operation === 'imagePreview') {
+    return readImagePreview(input)
+  }
   await enterDirectory(input)
   return readPreview(`./${input.name}`, input.deadlineAt)
 }

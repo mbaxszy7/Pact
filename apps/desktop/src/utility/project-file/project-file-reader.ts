@@ -44,7 +44,12 @@ export class ProjectFileReader {
     ) => Promise<DirectoryFileOperationResult>,
     private readonly resolveSessionWorkspaceRoot: SessionWorkspaceRootResolver = defaultResolveSessionWorkspaceRoot,
   ) {
-    this.images = new ProjectImageReader(sessions, projects, resolveSessionWorkspaceRoot)
+    this.images = new ProjectImageReader(
+      sessions,
+      projects,
+      directoryOperation,
+      resolveSessionWorkspaceRoot,
+    )
   }
 
   read(input: ProjectFileReadInput): Promise<RpcResult<ProjectFile>> {
@@ -82,10 +87,9 @@ export class ProjectFileReader {
 
   async dispose(): Promise<void> {
     this.disposed = true
-    this.images.dispose()
     const active = this.active
     active?.controller.abort()
-    await active?.promise
+    await Promise.all([this.images.dispose(), active?.promise])
   }
 
   private async readFile(

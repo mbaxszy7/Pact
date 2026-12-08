@@ -1,13 +1,14 @@
-import { constants as fsConstants } from 'node:fs'
-import { open, realpath } from 'node:fs/promises'
-import { extname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { lstat, realpath } from 'node:fs/promises'
+import { isAbsolute, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import type { ProjectCatalogRepository, SessionRepository } from '@pact/persistence'
 
 import {
-  MAX_PROJECT_IMAGE_BYTES,
+  MAX_DIRECTORY_DEPTH,
   PROJECT_FILE_PREVIEW_TIMEOUT_MS,
+  type DirectoryFileOperationInput,
+  type DirectoryFileOperationResult,
   type ProjectImage,
   type ProjectImageMimeType,
   type ProjectImageReadInput,
@@ -18,16 +19,9 @@ import {
   defaultResolveSessionWorkspaceRoot,
   type SessionWorkspaceRootResolver,
 } from '../session-workspace/session-workspace-root'
+import { parseRasterImageHeader } from './raster-image-header'
 
 const MAX_CONCURRENT_IMAGE_READS = 4
-
-const EXTENSION_MIME: Readonly<Record<string, ProjectImageMimeType>> = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
-}
 
 function isContainedRelativePath(rel: string): boolean {
   return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
@@ -73,81 +67,68 @@ function normalizeRequestedImagePath(rawPath: string): string | undefined {
 }
 
 export function detectRasterImageMime(buffer: Buffer): ProjectImageMimeType | undefined {
-  if (
-    buffer.length >= 8 &&
-    buffer[0] === 0x89 &&
-    buffer[1] === 0x50 &&
-    buffer[2] === 0x4e &&
-    buffer[3] === 0x47 &&
-    buffer[4] === 0x0d &&
-    buffer[5] === 0x0a &&
-    buffer[6] === 0x1a &&
-    buffer[7] === 0x0a
-  ) {
-    return 'image/png'
-  }
-  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
-    return 'image/jpeg'
-  }
-  if (
-    buffer.length >= 6 &&
-    buffer[0] === 0x47 &&
-    buffer[1] === 0x49 &&
-    buffer[2] === 0x46 &&
-    buffer[3] === 0x38 &&
-    (buffer[4] === 0x37 || buffer[4] === 0x39) &&
-    buffer[5] === 0x61
-  ) {
-    return 'image/gif'
-  }
-  if (
-    buffer.length >= 12 &&
-    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
-    buffer.subarray(8, 12).toString('ascii') === 'WEBP'
-  ) {
-    return 'image/webp'
-  }
-  return undefined
+  return parseRasterImageHeader(buffer)?.mimeType
+}
+
+interface ActiveImageRead {
+  controller: AbortController
+  promise: Promise<RpcResult<ProjectImage>>
 }
 
 export class ProjectImageReader {
-  private activeCount = 0
+  private readonly active = new Set<ActiveImageRead>()
   private disposed = false
 
   constructor(
     private readonly sessions: SessionRepository,
     private readonly projects: ProjectCatalogRepository,
+    private readonly directoryOperation: (
+      input: DirectoryFileOperationInput,
+      signal: AbortSignal,
+    ) => Promise<DirectoryFileOperationResult>,
     private readonly resolveSessionWorkspaceRoot: SessionWorkspaceRootResolver = defaultResolveSessionWorkspaceRoot,
   ) {}
 
-  dispose(): void {
+  async dispose(): Promise<void> {
     this.disposed = true
+    const current = [...this.active]
+    for (const item of current) item.controller.abort()
+    await Promise.all(current.map((item) => item.promise))
   }
 
-  async read(input: ProjectImageReadInput): Promise<RpcResult<ProjectImage>> {
-    if (this.disposed || this.activeCount >= MAX_CONCURRENT_IMAGE_READS) {
-      return {
+  read(input: ProjectImageReadInput): Promise<RpcResult<ProjectImage>> {
+    if (this.disposed || this.active.size >= MAX_CONCURRENT_IMAGE_READS) {
+      return Promise.resolve({
         ok: false,
         error: {
           code: 'RUNTIME_UNAVAILABLE',
           message: 'Image preview is busy or closing. Try again.',
         },
-      }
+      })
     }
-    this.activeCount += 1
     const controller = new AbortController()
+    const deadlineAt = Date.now() + PROJECT_FILE_PREVIEW_TIMEOUT_MS
     const timer = setTimeout(() => controller.abort(), PROJECT_FILE_PREVIEW_TIMEOUT_MS)
-    try {
-      return await this.readContainedImage(input, controller.signal)
-    } finally {
-      clearTimeout(timer)
-      this.activeCount -= 1
+    const entry: ActiveImageRead = {
+      controller,
+      promise: Promise.resolve({
+        ok: false,
+        error: { code: 'INTERNAL', message: 'Could not read this workspace image.' },
+      }),
     }
+    const promise = this.readContainedImage(input, controller.signal, deadlineAt).finally(() => {
+      clearTimeout(timer)
+      this.active.delete(entry)
+    })
+    entry.promise = promise
+    this.active.add(entry)
+    return promise
   }
 
   private async readContainedImage(
     input: ProjectImageReadInput,
     signal: AbortSignal,
+    deadlineAt: number,
   ): Promise<RpcResult<ProjectImage>> {
     try {
       const localPath = normalizeRequestedImagePath(input.path)
@@ -179,13 +160,28 @@ export class ProjectImageReader {
       const effectiveCwd = this.resolveSessionWorkspaceRoot(session, project).effectiveCwd
       const projectRoot = await realpath(effectiveCwd)
       signal.throwIfAborted()
+      const rootStat = await lstat(projectRoot, { bigint: true })
+      signal.throwIfAborted()
+      if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+        return {
+          ok: false,
+          error: { code: 'VALIDATION', message: 'The workspace root is unavailable.' },
+        }
+      }
 
-      // Lexical containment check BEFORE touching the filesystem at requestedPath
-      // so untrusted UNC/external paths can never trigger SMB/filesystem probes.
-      const requestedPath = isAbsolute(localPath)
+      // Pure lexical containment check before dispatching to the anchored worker:
+      // untrusted paths never trigger `realpath()` or filesystem/SMB probes in Utility.
+      const resolvedLocal = isAbsolute(localPath)
         ? resolve(localPath)
         : resolve(projectRoot, localPath)
-      if (!isContainedRelativePath(relative(projectRoot, requestedPath))) {
+      let lexicalRel = relative(projectRoot, resolvedLocal)
+      if (!isContainedRelativePath(lexicalRel) && isAbsolute(localPath)) {
+        const resolvedEffective = resolve(effectiveCwd)
+        if (resolvedEffective !== projectRoot) {
+          lexicalRel = relative(resolvedEffective, resolvedLocal)
+        }
+      }
+      if (!isContainedRelativePath(lexicalRel)) {
         return {
           ok: false,
           error: {
@@ -195,11 +191,9 @@ export class ProjectImageReader {
         }
       }
 
-      const canonicalPath = await realpath(requestedPath)
-      signal.throwIfAborted()
-
-      const relativePath = relative(projectRoot, canonicalPath)
-      if (!isContainedRelativePath(relativePath)) {
+      const parts = lexicalRel.split(sep).filter(Boolean)
+      const name = parts.pop()
+      if (!name || parts.length > MAX_DIRECTORY_DEPTH) {
         return {
           ok: false,
           error: {
@@ -209,81 +203,66 @@ export class ProjectImageReader {
         }
       }
 
-      const ext = extname(canonicalPath).toLowerCase()
-      const expectedMime = EXTENSION_MIME[ext]
-      if (!expectedMime) {
-        return {
-          ok: false,
-          error: { code: 'VALIDATION', message: 'Unsupported inline image format.' },
-        }
-      }
-
-      const openFlags =
-        fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0)
-      const handle = await open(canonicalPath, openFlags)
-      try {
-        const stats = await handle.stat()
-        signal.throwIfAborted()
-        if (!stats.isFile()) {
-          return {
-            ok: false,
-            error: { code: 'VALIDATION', message: 'This path is not a regular image file.' },
-          }
-        }
-        if (stats.size <= 0 || stats.size > MAX_PROJECT_IMAGE_BYTES) {
-          return {
-            ok: false,
-            error: { code: 'VALIDATION', message: 'Image exceeds the 4 MiB preview limit.' },
-          }
-        }
-        const chunks: Buffer[] = []
-        let total = 0
-        while (total <= MAX_PROJECT_IMAGE_BYTES) {
-          signal.throwIfAborted()
-          const remaining = MAX_PROJECT_IMAGE_BYTES + 1 - total
-          const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, remaining))
-          // oxlint-disable-next-line eslint/no-await-in-loop -- Bounded streaming read capped at MAX_PROJECT_IMAGE_BYTES + 1.
-          const { bytesRead } = await handle.read(chunk, 0, chunk.length, total)
-          if (bytesRead === 0) break
-          chunks.push(bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead))
-          total += bytesRead
-        }
-        if (total <= 0 || total > MAX_PROJECT_IMAGE_BYTES) {
-          return {
-            ok: false,
-            error: { code: 'VALIDATION', message: 'Image exceeds the 4 MiB preview limit.' },
-          }
-        }
-        const imageBytes = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total)
-        const detectedMime = detectRasterImageMime(imageBytes)
-        if (!detectedMime || detectedMime !== expectedMime) {
+      const read = await this.directoryOperation(
+        {
+          operation: 'imagePreview',
+          rootPath: projectRoot,
+          rootDevice: rootStat.dev.toString(),
+          rootInode: rootStat.ino.toString(),
+          directories: parts,
+          name,
+          deadlineAt,
+        },
+        signal,
+      )
+      if (!read.ok) {
+        if (read.code === 'CANCELLED' || signal.aborted) {
           return {
             ok: false,
             error: {
-              code: 'VALIDATION',
-              message: 'File contents do not match a supported image.',
+              code: this.disposed ? 'RUNTIME_UNAVAILABLE' : 'TIMEOUT',
+              message: this.disposed ? 'Image preview is closing.' : 'Image preview timed out.',
             },
           }
         }
-        const normalizedRelative = sep === '\\' ? relativePath.split('\\').join('/') : relativePath
         return {
-          ok: true,
-          value: {
-            sessionId: input.sessionId,
-            relativePath: normalizedRelative,
-            mimeType: detectedMime,
-            byteLength: total,
-            dataUrl: `data:${detectedMime};base64,${imageBytes.toString('base64')}`,
+          ok: false,
+          error: {
+            code:
+              read.code === 'UNSUPPORTED' ||
+              read.code === 'TOO_LARGE' ||
+              read.code === 'PATH_CHANGED'
+                ? 'VALIDATION'
+                : 'INTERNAL',
+            message: read.message,
           },
         }
-      } finally {
-        await handle.close()
+      }
+      if (!read.existed || !read.imagePreview) {
+        return {
+          ok: false,
+          error: { code: 'VALIDATION', message: 'Could not read this workspace image.' },
+        }
+      }
+      const { relativePath, mimeType, dataBase64 } = read.imagePreview
+      return {
+        ok: true,
+        value: {
+          sessionId: input.sessionId,
+          relativePath,
+          mimeType,
+          byteLength: read.bytes,
+          dataUrl: `data:${mimeType};base64,${dataBase64}`,
+        },
       }
     } catch {
       if (signal.aborted) {
         return {
           ok: false,
-          error: { code: 'TIMEOUT', message: 'Image preview timed out.' },
+          error: {
+            code: this.disposed ? 'RUNTIME_UNAVAILABLE' : 'TIMEOUT',
+            message: this.disposed ? 'Image preview is closing.' : 'Image preview timed out.',
+          },
         }
       }
       return {

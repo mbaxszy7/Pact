@@ -1,49 +1,51 @@
 /**
- * Strict allowlist DOM sanitizer for untrusted SVG payloads rendered inline.
- * Strips `<script>`, `<foreignObject>`, `<iframe>`, `<object>`, `<embed>`, `<style>`,
- * `<animate*>`, `<a>`, `<image>`, all `on*` handlers, unsafe CSS `url(...)`/`image-set(...)`,
- * CSS escape smuggling, layout/overlay positioning, XML CDATASection/HTML5 integration-point
- * mXSS payloads, recursive/DAG `<use>` amplification, and any non-local `href` / `xlink:href`.
+ * Strict allowlist DOM sanitizer for untrusted SVG payloads rendered as standalone
+ * `image/svg+xml` documents.
+ * Reconstructs every permitted attribute under its canonical SVG XML name (eliminating
+ * mixed-case XML vs HTML5 collisions), flattens `<title>`/`<desc>` integration points,
+ * converts CDATA to plain text, strips unsafe CSS/URLs/handlers, prunes recursive/DAG `<use>`
+ * amplification, and passes an HTML5 round-trip check as defense-in-depth.
  */
 
 const SVG_NAMESPACE = 'http://www.w3.org/2000/svg'
+const XLINK_NAMESPACE = 'http://www.w3.org/1999/xlink'
 const MAX_SVG_NODES = 2500
 const MAX_SVG_USE_NODES = 64
 
-const ALLOWED_TAGS = new Set([
-  'svg',
-  'g',
-  'defs',
-  'symbol',
-  'clippath',
-  'mask',
-  'lineargradient',
-  'radialgradient',
-  'stop',
-  'pattern',
-  'title',
-  'desc',
-  'path',
-  'rect',
-  'circle',
-  'ellipse',
-  'line',
-  'polyline',
-  'polygon',
-  'text',
-  'tspan',
-  'textpath',
-  'marker',
-  'filter',
-  'fegaussianblur',
-  'fedropshadow',
-  'feoffset',
-  'feblend',
-  'fecolormatrix',
-  'femerge',
-  'femergenode',
-  'use',
-])
+const CANONICAL_TAGS: Readonly<Record<string, string>> = {
+  svg: 'svg',
+  g: 'g',
+  defs: 'defs',
+  symbol: 'symbol',
+  clippath: 'clipPath',
+  mask: 'mask',
+  lineargradient: 'linearGradient',
+  radialgradient: 'radialGradient',
+  stop: 'stop',
+  pattern: 'pattern',
+  title: 'title',
+  desc: 'desc',
+  path: 'path',
+  rect: 'rect',
+  circle: 'circle',
+  ellipse: 'ellipse',
+  line: 'line',
+  polyline: 'polyline',
+  polygon: 'polygon',
+  text: 'text',
+  tspan: 'tspan',
+  textpath: 'textPath',
+  marker: 'marker',
+  filter: 'filter',
+  fegaussianblur: 'feGaussianBlur',
+  fedropshadow: 'feDropShadow',
+  feoffset: 'feOffset',
+  feblend: 'feBlend',
+  fecolormatrix: 'feColorMatrix',
+  femerge: 'feMerge',
+  femergenode: 'feMergeNode',
+  use: 'use',
+}
 
 const TEXT_ONLY_TAGS = new Set(['title', 'desc'])
 
@@ -55,91 +57,92 @@ const ALLOWED_HREF_TAGS = new Set([
   'pattern',
 ])
 
-const ALLOWED_ATTRS = new Set([
-  'id',
-  'class',
-  'viewbox',
-  'width',
-  'height',
-  'x',
-  'y',
-  'x1',
-  'y1',
-  'x2',
-  'y2',
-  'cx',
-  'cy',
-  'r',
-  'rx',
-  'ry',
-  'dx',
-  'dy',
-  'd',
-  'points',
-  'transform',
-  'fill',
-  'fill-opacity',
-  'fill-rule',
-  'stroke',
-  'stroke-width',
-  'stroke-opacity',
-  'stroke-linecap',
-  'stroke-linejoin',
-  'stroke-dasharray',
-  'stroke-dashoffset',
-  'stroke-miterlimit',
-  'opacity',
-  'color',
-  'font-family',
-  'font-size',
-  'font-weight',
-  'font-style',
-  'text-anchor',
-  'dominant-baseline',
-  'alignment-baseline',
-  'letter-spacing',
-  'word-spacing',
-  'offset',
-  'stop-color',
-  'stop-opacity',
-  'gradientunits',
-  'gradienttransform',
-  'spreadmethod',
-  'patternunits',
-  'patterntransform',
-  'clip-path',
-  'clip-rule',
-  'mask',
-  'filter',
-  'marker-start',
-  'marker-mid',
-  'marker-end',
-  'markerwidth',
-  'markerheight',
-  'refx',
-  'refy',
-  'orient',
-  'markerunits',
-  'preserveaspectratio',
-  'xmlns',
-  'xmlns:xlink',
-  'role',
-  'aria-label',
-  'aria-hidden',
-  'stddeviation',
-  'in',
-  'in2',
-  'mode',
-  'result',
-  'values',
-  'type',
-  'flood-color',
-  'flood-opacity',
-  'style',
-  'href',
-  'xlink:href',
-  'startoffset',
-])
+/** Maps lowercase attribute name -> canonical SVG XML attribute name. */
+const CANONICAL_ATTRS: Readonly<Record<string, string>> = {
+  id: 'id',
+  class: 'class',
+  viewbox: 'viewBox',
+  width: 'width',
+  height: 'height',
+  x: 'x',
+  y: 'y',
+  x1: 'x1',
+  y1: 'y1',
+  x2: 'x2',
+  y2: 'y2',
+  cx: 'cx',
+  cy: 'cy',
+  r: 'r',
+  rx: 'rx',
+  ry: 'ry',
+  dx: 'dx',
+  dy: 'dy',
+  d: 'd',
+  points: 'points',
+  transform: 'transform',
+  fill: 'fill',
+  'fill-opacity': 'fill-opacity',
+  'fill-rule': 'fill-rule',
+  stroke: 'stroke',
+  'stroke-width': 'stroke-width',
+  'stroke-opacity': 'stroke-opacity',
+  'stroke-linecap': 'stroke-linecap',
+  'stroke-linejoin': 'stroke-linejoin',
+  'stroke-dasharray': 'stroke-dasharray',
+  'stroke-dashoffset': 'stroke-dashoffset',
+  'stroke-miterlimit': 'stroke-miterlimit',
+  opacity: 'opacity',
+  color: 'color',
+  'font-family': 'font-family',
+  'font-size': 'font-size',
+  'font-weight': 'font-weight',
+  'font-style': 'font-style',
+  'text-anchor': 'text-anchor',
+  'dominant-baseline': 'dominant-baseline',
+  'alignment-baseline': 'alignment-baseline',
+  'letter-spacing': 'letter-spacing',
+  'word-spacing': 'word-spacing',
+  offset: 'offset',
+  'stop-color': 'stop-color',
+  'stop-opacity': 'stop-opacity',
+  gradientunits: 'gradientUnits',
+  gradienttransform: 'gradientTransform',
+  spreadmethod: 'spreadMethod',
+  patternunits: 'patternUnits',
+  patterntransform: 'patternTransform',
+  'clip-path': 'clip-path',
+  'clip-rule': 'clip-rule',
+  mask: 'mask',
+  filter: 'filter',
+  'marker-start': 'marker-start',
+  'marker-mid': 'marker-mid',
+  'marker-end': 'marker-end',
+  markerwidth: 'markerWidth',
+  markerheight: 'markerHeight',
+  refx: 'refX',
+  refy: 'refY',
+  orient: 'orient',
+  markerunits: 'markerUnits',
+  preserveaspectratio: 'preserveAspectRatio',
+  xmlns: 'xmlns',
+  'xmlns:xlink': 'xmlns:xlink',
+  role: 'role',
+  'aria-label': 'aria-label',
+  'aria-hidden': 'aria-hidden',
+  stddeviation: 'stdDeviation',
+  in: 'in',
+  in2: 'in2',
+  mode: 'mode',
+  result: 'result',
+  values: 'values',
+  type: 'type',
+  'flood-color': 'flood-color',
+  'flood-opacity': 'flood-opacity',
+  style: 'style',
+  href: 'href',
+  'xlink:href': 'xlink:href',
+  startoffset: 'startOffset',
+}
 
 const ALLOWED_STYLE_PROPS = new Set([
   'fill',
@@ -254,11 +257,23 @@ interface SanitizeCounters {
   nodes: number
   uses: number
   overflow: boolean
+  usesXlink: boolean
   allowScopedStyleForId?: string | undefined
 }
 
 function isElementNode(node: Node): node is Element {
   return node.nodeType === Node.ELEMENT_NODE
+}
+
+function removeAllAttributes(element: Element): Attr[] {
+  const snapshot = Array.from(element.attributes)
+  for (const attr of snapshot) {
+    if (attr.namespaceURI) {
+      element.removeAttributeNS(attr.namespaceURI, attr.localName)
+    }
+    element.removeAttribute(attr.name)
+  }
+  return snapshot
 }
 
 function sanitizeElement(element: Element, counters: SanitizeCounters): void {
@@ -274,10 +289,8 @@ function sanitizeElement(element: Element, counters: SanitizeCounters): void {
   }
 
   const tag = element.localName.toLowerCase()
-  if (tag === 'style' && counters.allowScopedStyleForId) {
-    for (const attr of Array.from(element.attributes)) {
-      element.removeAttribute(attr.name)
-    }
+  if (tag === 'style' && counters.allowScopedStyleForId && element.localName === 'style') {
+    removeAllAttributes(element)
     const cleanedCss = sanitizeScopedStyleCss(
       element.textContent ?? '',
       counters.allowScopedStyleForId,
@@ -290,7 +303,8 @@ function sanitizeElement(element: Element, counters: SanitizeCounters): void {
     return
   }
 
-  if (!ALLOWED_TAGS.has(tag)) {
+  const canonicalTag = CANONICAL_TAGS[tag]
+  if (!canonicalTag || element.localName !== canonicalTag) {
     element.remove()
     return
   }
@@ -303,35 +317,57 @@ function sanitizeElement(element: Element, counters: SanitizeCounters): void {
     }
   }
 
-  for (const attr of Array.from(element.attributes)) {
-    const name = attr.name.toLowerCase()
+  // Strip every attribute first and rebuild strictly under canonical SVG XML names so
+  // mixed-case attributes (e.g. `STYLE` + `style`) cannot collide or survive HTML5 folding.
+  const rawAttributes = removeAllAttributes(element)
+  const keptAttrs = new Map<string, string>()
+
+  for (const attr of rawAttributes) {
+    const lower = attr.name.toLowerCase()
     const value = attr.value.trim()
-    if (name.startsWith('on') || !ALLOWED_ATTRS.has(name)) {
-      element.removeAttribute(attr.name)
+    if (lower.startsWith('on')) continue
+    const canonical = CANONICAL_ATTRS[lower]
+    if (!canonical) continue
+
+    if (lower === 'xmlns') {
+      if (value === SVG_NAMESPACE) keptAttrs.set('xmlns', SVG_NAMESPACE)
       continue
     }
-    if (name === 'href' || name === 'xlink:href') {
-      if (!ALLOWED_HREF_TAGS.has(tag) || !LOCAL_FRAGMENT_PATTERN.test(value)) {
-        element.removeAttribute(attr.name)
-      }
+    if (lower === 'xmlns:xlink') {
+      if (value === XLINK_NAMESPACE) keptAttrs.set('xmlns:xlink', XLINK_NAMESPACE)
       continue
     }
-    if (name === 'style') {
+    if (lower === 'href' || lower === 'xlink:href') {
+      if (!ALLOWED_HREF_TAGS.has(tag) || !LOCAL_FRAGMENT_PATTERN.test(value)) continue
+      if (canonical === 'xlink:href') counters.usesXlink = true
+      keptAttrs.set(canonical, value)
+      continue
+    }
+    if (lower === 'style') {
       const cleaned = sanitizeDeclarations(value)
-      if (cleaned) element.setAttribute('style', cleaned)
-      else element.removeAttribute(attr.name)
+      if (!cleaned) continue
+      const existing = keptAttrs.get('style')
+      keptAttrs.set('style', existing ? `${existing}; ${cleaned}` : cleaned)
       continue
     }
-    if (hasUnsafeUrlReference(value)) {
-      element.removeAttribute(attr.name)
+    if (hasUnsafeUrlReference(value)) continue
+    keptAttrs.set(canonical, value)
+  }
+
+  for (const [name, value] of keptAttrs) {
+    if (name === 'xlink:href') {
+      element.setAttributeNS(XLINK_NAMESPACE, 'xlink:href', value)
+    } else if (name === 'xmlns' || name === 'xmlns:xlink') {
+      element.setAttributeNS('http://www.w3.org/2000/xmlns/', name, value)
+    } else {
+      element.setAttribute(name, value)
     }
   }
 
   // HTML5 §13.2.6 treats SVG <title> and <desc> as HTML integration points.
   // Flatten them to plain text so no child element or CDATA section can trigger mXSS.
   if (TEXT_ONLY_TAGS.has(tag)) {
-    const plainText = element.textContent ?? ''
-    element.textContent = plainText
+    element.textContent = element.textContent ?? ''
     return
   }
 
@@ -339,7 +375,6 @@ function sanitizeElement(element: Element, counters: SanitizeCounters): void {
     if (isElementNode(child)) {
       sanitizeElement(child, counters)
     } else if (child.nodeType === Node.CDATA_SECTION_NODE) {
-      // Never emit raw <![CDATA[...]]> across the XML -> HTML5 innerHTML boundary.
       child.replaceWith(counters.doc.createTextNode(child.textContent ?? ''))
     } else if (child.nodeType !== Node.TEXT_NODE) {
       child.remove()
@@ -362,7 +397,12 @@ function pruneUnsafeUseReferences(root: Element): void {
 
   const useElements = allElements.filter((el) => el.localName.toLowerCase() === 'use')
   for (const useEl of useElements) {
-    const href = (useEl.getAttribute('href') ?? useEl.getAttribute('xlink:href') ?? '').trim()
+    const href = (
+      useEl.getAttribute('href') ??
+      useEl.getAttributeNS(XLINK_NAMESPACE, 'href') ??
+      useEl.getAttribute('xlink:href') ??
+      ''
+    ).trim()
     if (!LOCAL_FRAGMENT_PATTERN.test(href)) {
       useEl.remove()
       continue
@@ -382,8 +422,8 @@ function pruneUnsafeUseReferences(root: Element): void {
 }
 
 /**
- * Round-trip check through the HTML5 parser to guarantee no XML-vs-HTML5 parsing differential
- * (mXSS) can introduce non-SVG namespace elements or unpermitted `<style>` elements.
+ * Round-trip check through the HTML5 parser as defense-in-depth to verify no XML-vs-HTML5
+ * differential can introduce non-SVG elements or unpermitted `<style>` blocks.
  */
 function passesHtml5RoundTripCheck(serialized: string, allowStyle: boolean): boolean {
   const htmlDoc = new DOMParser().parseFromString(serialized, 'text/html')
@@ -400,9 +440,47 @@ function passesHtml5RoundTripCheck(serialized: string, allowStyle: boolean): boo
       if (!allowStyle) return false
       continue
     }
-    if (!ALLOWED_TAGS.has(tag)) return false
+    if (!(tag in CANONICAL_TAGS)) return false
   }
   return true
+}
+
+function applyStandaloneDimensions(root: Element): void {
+  const viewBox = root.getAttribute('viewBox')
+  if (!viewBox) return
+  const parts = viewBox
+    .trim()
+    .split(/[\s,]+/u)
+    .map(Number)
+  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return
+  const vbWidth = parts[2]!
+  const vbHeight = parts[3]!
+  if (vbWidth <= 0 || vbHeight <= 0) return
+
+  const widthAttr = root.getAttribute('width')?.trim() ?? ''
+  const heightAttr = root.getAttribute('height')?.trim() ?? ''
+  if (!widthAttr || widthAttr.endsWith('%')) {
+    root.setAttribute('width', String(Math.ceil(vbWidth)))
+  }
+  if (!heightAttr || heightAttr.endsWith('%')) {
+    root.setAttribute('height', String(Math.ceil(vbHeight)))
+  }
+}
+
+function extractRootAccessibleTitle(root: Element): string | undefined {
+  const ariaLabel = root.getAttribute('aria-label')?.trim()
+  if (ariaLabel) return ariaLabel.slice(0, 200)
+  for (const child of Array.from(root.children)) {
+    if (child.localName === 'title') {
+      const text = child.textContent?.trim()
+      if (text) return text.slice(0, 200)
+    }
+  }
+  return undefined
+}
+
+export function svgMarkupToDataUrl(sanitizedSvg: string): string {
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(sanitizedSvg)}`
 }
 
 export interface SanitizeSvgOptions {
@@ -411,9 +489,23 @@ export interface SanitizeSvgOptions {
    * `#<id>` and restricted to safe SVG presentation properties. Never pass for raw user/model SVG.
    */
   allowScopedStyleForId?: string | undefined
+  /**
+   * Explicit theme color injected on root `<svg>` so standalone `image/svg+xml` `<img>` documents
+   * resolve `currentColor` consistently in light and dark modes.
+   */
+  theme?: 'light' | 'dark' | undefined
 }
 
-export function sanitizeSvgMarkup(rawSvg: string, options?: SanitizeSvgOptions): string | null {
+export interface SanitizedSvgDocument {
+  markup: string
+  dataUrl: string
+  title?: string | undefined
+}
+
+export function sanitizeSvgDocument(
+  rawSvg: string,
+  options?: SanitizeSvgOptions,
+): SanitizedSvgDocument | null {
   if (typeof DOMParser === 'undefined' || typeof XMLSerializer === 'undefined') return null
   const trimmed = rawSvg.trim()
   if (!trimmed) return null
@@ -421,13 +513,14 @@ export function sanitizeSvgMarkup(rawSvg: string, options?: SanitizeSvgOptions):
   const doc = parser.parseFromString(trimmed, 'image/svg+xml')
   if (doc.querySelector('parsererror')) return null
   const root = doc.documentElement
-  if (!root || root.localName.toLowerCase() !== 'svg') return null
+  if (!root || root.localName !== 'svg') return null
 
   const counters: SanitizeCounters = {
     doc,
     nodes: 0,
     uses: 0,
     overflow: false,
+    usesXlink: false,
     allowScopedStyleForId: options?.allowScopedStyleForId,
   }
   sanitizeElement(root, counters)
@@ -435,15 +528,35 @@ export function sanitizeSvgMarkup(rawSvg: string, options?: SanitizeSvgOptions):
   pruneUnsafeUseReferences(root)
 
   if (!root.getAttribute('xmlns')) {
-    root.setAttribute('xmlns', SVG_NAMESPACE)
+    root.setAttributeNS('http://www.w3.org/2000/xmlns/', 'xmlns', SVG_NAMESPACE)
   }
-  const existingStyle = root.getAttribute('style')
-  const sizing = 'max-width: 100%; height: auto; display: block;'
-  root.setAttribute('style', existingStyle ? `${existingStyle}; ${sizing}` : sizing)
+  if (counters.usesXlink && !root.getAttribute('xmlns:xlink')) {
+    root.setAttributeNS('http://www.w3.org/2000/xmlns/', 'xmlns:xlink', XLINK_NAMESPACE)
+  }
+  applyStandaloneDimensions(root)
 
+  const themeColor =
+    options?.theme === 'light' ? '#0a0d12' : options?.theme === 'dark' ? '#f2f7fb' : undefined
+  const existingStyle = root.getAttribute('style')
+  const styleParts = [
+    ...(themeColor ? [`color: ${themeColor}`] : []),
+    ...(existingStyle ? [existingStyle] : []),
+    'max-width: 100%; height: auto; display: block;',
+  ]
+  root.setAttribute('style', styleParts.join('; '))
+
+  const title = extractRootAccessibleTitle(root)
   const serialized = new XMLSerializer().serializeToString(root)
   if (!passesHtml5RoundTripCheck(serialized, Boolean(options?.allowScopedStyleForId))) {
     return null
   }
-  return serialized
+  return {
+    markup: serialized,
+    dataUrl: svgMarkupToDataUrl(serialized),
+    ...(title ? { title } : {}),
+  }
+}
+
+export function sanitizeSvgMarkup(rawSvg: string, options?: SanitizeSvgOptions): string | null {
+  return sanitizeSvgDocument(rawSvg, options)?.markup ?? null
 }

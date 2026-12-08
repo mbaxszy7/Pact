@@ -34,6 +34,7 @@ export function HtmlSandboxEmbed({
   )
   const containerRef = useRef<HTMLDivElement>(null)
   const iframeRef = useRef<HTMLIFrameElement>(null)
+  const deliveredIframeRef = useRef<HTMLIFrameElement | null>(null)
   const [height, setHeight] = useState(HTML_SANDBOX_DEFAULT_HEIGHT)
   const [poolMounted, setPoolMounted] = useState(false)
   const [initialTheme] = useState<'light' | 'dark'>(() => readCurrentDocumentTheme())
@@ -50,9 +51,12 @@ export function HtmlSandboxEmbed({
     const element = containerRef.current
     if (!element) return undefined
 
+    const onEvict = (): void => setPoolMounted(false)
+    const onGrant = (): void => setPoolMounted(true)
+
     const handleVisibility = (visible: boolean): void => {
       if (visible) {
-        const granted = acquireHtmlIframeSlot(slotId, true, () => setPoolMounted(false))
+        const granted = acquireHtmlIframeSlot(slotId, true, onEvict, onGrant)
         if (granted) setPoolMounted(true)
       } else {
         setHtmlIframeSlotVisibility(slotId, false)
@@ -60,7 +64,7 @@ export function HtmlSandboxEmbed({
     }
 
     if (typeof IntersectionObserver !== 'function') {
-      const granted = acquireHtmlIframeSlot(slotId, true, () => setPoolMounted(false))
+      const granted = acquireHtmlIframeSlot(slotId, true, onEvict, onGrant)
       const timer = window.setTimeout(() => {
         if (granted) setPoolMounted(true)
       }, 0)
@@ -101,22 +105,35 @@ export function HtmlSandboxEmbed({
     return () => observer.disconnect()
   }, [mounted])
 
-  const deliverHtml = useCallback((): void => {
-    const target = iframeRef.current?.contentWindow
-    if (!target) return
+  // Deliver the full HTML payload at most once per mounted iframe DOM instance.
+  const deliverHtmlOnce = useCallback((): void => {
+    const frame = iframeRef.current
+    const target = frame?.contentWindow
+    if (!frame || !target || deliveredIframeRef.current === frame) return
+    deliveredIframeRef.current = frame
     target.postMessage({ type: 'pact-render', html: srcdoc }, '*')
     target.postMessage({ type: 'pact-theme', theme: readCurrentDocumentTheme() }, '*')
   }, [srcdoc])
 
+  // Lightweight ready probe on iframe load in case the initial bootstrap ready raced listener attach.
+  const probeSandboxReady = useCallback((): void => {
+    const frame = iframeRef.current
+    if (!frame || deliveredIframeRef.current === frame) return
+    frame.contentWindow?.postMessage({ type: 'pact-sandbox-ping' }, '*')
+  }, [])
+
   // Deliver payload on sandbox-ready handshake and validate height updates strictly by source + nonce.
   useEffect(() => {
-    if (!mounted) return undefined
+    if (!mounted) {
+      deliveredIframeRef.current = null
+      return undefined
+    }
     const onMessage = (event: MessageEvent): void => {
       const expectedWindow = iframeRef.current?.contentWindow ?? null
       if (!expectedWindow || event.source !== expectedWindow) return
       const data: unknown = event.data
       if (data && typeof data === 'object' && Reflect.get(data, 'type') === 'pact-sandbox-ready') {
-        deliverHtml()
+        deliverHtmlOnce()
         return
       }
       if (fullHeight) return
@@ -124,8 +141,11 @@ export function HtmlSandboxEmbed({
       if (nextHeight !== undefined) setHeight(nextHeight)
     }
     window.addEventListener('message', onMessage)
-    return () => window.removeEventListener('message', onMessage)
-  }, [mounted, fullHeight, nonceToken, deliverHtml])
+    probeSandboxReady()
+    return () => {
+      window.removeEventListener('message', onMessage)
+    }
+  }, [mounted, fullHeight, nonceToken, deliverHtmlOnce, probeSandboxReady])
 
   return (
     <div
@@ -143,7 +163,7 @@ export function HtmlSandboxEmbed({
           referrerPolicy="no-referrer"
           src={HTML_SANDBOX_FRAME_URL}
           className="block h-full w-full border-0 bg-surface"
-          onLoad={deliverHtml}
+          onLoad={probeSandboxReady}
         />
       ) : (
         <div className="flex h-full w-full items-center justify-center bg-surface-muted/40 text-caption text-tertiary">
