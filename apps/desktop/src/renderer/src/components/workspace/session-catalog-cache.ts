@@ -22,6 +22,7 @@ export interface SessionCatalogCache {
 }
 
 export const UNGROUPED = { kind: 'ungrouped' } as const
+export const PINNED = { kind: 'pinned' } as const
 
 type SessionWindow = Omit<SessionPage, 'sessions'> & {
   ids: string[]
@@ -31,6 +32,7 @@ type SessionWindow = Omit<SessionPage, 'sessions'> & {
 type GroupWindow = SessionGroupPage & { touched: number }
 export type NavigationProject = {
   hasGroups: boolean
+  hasPinned?: boolean | undefined
   revision: number
   groups?: GroupWindow | undefined
   windows: Record<string, SessionWindow>
@@ -43,10 +45,11 @@ export interface SessionNavigationCache {
 }
 
 export function scopeKey(scope: SessionPageScope): string {
-  return scope.kind === 'group' ? scope.groupId : 'ungrouped'
+  return scope.kind === 'group' ? scope.groupId : scope.kind
 }
 
 export function sessionScope(session: CollaborationSession): SessionPageScope {
+  if (session.pinnedAt) return PINNED
   return session.groupId ? { kind: 'group', groupId: session.groupId } : UNGROUPED
 }
 
@@ -134,13 +137,14 @@ export function boundNavigation(
       items += windowItems
       bytes += windowBytes
       for (const id of window.ids) retain(id)
+      const isProjectWindow = key === 'ungrouped' || key === 'pinned'
       if (
         !pinned &&
-        !visible.has(key === 'ungrouped' ? projectId : key) &&
+        !visible.has(isProjectWindow ? projectId : key) &&
         !(selectedId && window.ids.includes(selectedId))
       ) {
         candidates.push({
-          priority: key === 'ungrouped' ? 2 : 1,
+          priority: isProjectWindow ? 2 : 1,
           touched: window.touched,
           remove: () => {
             const current = projects[projectId]!
@@ -196,8 +200,11 @@ export function installNavigationPages(
         existing && existing.updatedAt === session.updatedAt
           ? { ...session, activity: existing.activity, status: existing.status }
           : sessionFromCatalogSnapshot(session, existing, page.revision, previous?.revision)
-      // Organization revision governs membership independently of Session timestamps.
-      entities.set(session.id, { ...next, groupId: session.groupId })
+      // Organization revision governs membership and pinning independently of Session timestamps.
+      const merged: CollaborationSession = { ...next, groupId: session.groupId }
+      if (session.pinnedAt !== undefined) merged.pinnedAt = session.pinnedAt
+      else delete merged.pinnedAt
+      entities.set(session.id, merged)
     }
     const merge = previous && direction && previous.revision === page.revision
     const { sessions: _sessions, ...metadata } = page
@@ -214,10 +221,17 @@ export function installNavigationPages(
       ...(merge && direction === 'newer' ? { nextCursor: previous.nextCursor } : {}),
       touched: performance.now(),
     }
+    const hasPinned =
+      page.hasPinned !== undefined
+        ? page.hasPinned
+        : page.scope.kind === 'pinned'
+          ? window.ids.length > 0 || Boolean(window.nextCursor || window.previousCursor)
+          : project.hasPinned
     navigation.projects[page.projectId] = {
       ...project,
       revision: page.groupRevision,
       hasGroups: page.hasGroups,
+      ...(hasPinned !== undefined ? { hasPinned } : {}),
       windows: { ...project.windows, [key]: window },
     }
   }
@@ -525,32 +539,103 @@ export function acceptSessionCatalogChange(
       change.revision,
       window?.revision,
     )
-    // Scoped pages and organization receipts own membership and sidebar visibility.
+    // Scoped pages and organization receipts own membership, pinning, and sidebar visibility.
     const organization = currentOrganization ? incoming : (existing ?? incoming)
-    const session = {
+    const session: CollaborationSession = {
       ...snapshot,
       groupId: organization.groupId,
       sidebarHidden: organization.sidebarHidden,
     }
+    if (session.status !== 'archived' && !session.sidebarHidden && organization.pinnedAt) {
+      session.pinnedAt = organization.pinnedAt
+    } else {
+      delete session.pinnedAt
+    }
+    const nextKey = scopeKey(sessionScope(session))
     const sessions = current.sessions.filter((item) => item.id !== session.id)
     if (session.status !== 'archived') sessions.push(session)
     const navigation = { ...current.navigation, projects: { ...current.navigation.projects } }
-    if (project && change.groupRevision !== undefined && change.groupRevision > project.revision) {
-      navigation.projects[incoming.projectId] = { ...project, revision: change.groupRevision }
-    }
-    if (project && window && (session.status === 'archived' || session.sidebarHidden)) {
-      navigation.projects[incoming.projectId] = {
-        ...navigation.projects[incoming.projectId]!,
-        windows: {
-          ...project.windows,
-          [key]: {
-            ...window,
-            ids: window.ids.filter((id) => id !== session.id),
-            ...(window.revision < change.revision && (window.nextCursor || window.previousCursor)
+    if (project) {
+      let nextProject: NavigationProject =
+        change.groupRevision !== undefined && change.groupRevision > project.revision
+          ? { ...project, revision: change.groupRevision }
+          : project
+      const nextWindows = { ...nextProject.windows }
+      let windowsChanged = false
+      let nextHasPinned = nextProject.hasPinned
+
+      if (session.status === 'archived' || session.sidebarHidden) {
+        const sourceWindow = nextWindows[key]
+        if (sourceWindow && sourceWindow.ids.includes(session.id)) {
+          const remainingIds = sourceWindow.ids.filter((id) => id !== session.id)
+          nextWindows[key] = {
+            ...sourceWindow,
+            ids: remainingIds,
+            ...(sourceWindow.revision < change.revision &&
+            (sourceWindow.nextCursor || sourceWindow.previousCursor)
               ? { refresh: true }
               : {}),
-          },
-        },
+          }
+          windowsChanged = true
+          if (
+            key === 'pinned' &&
+            remainingIds.length === 0 &&
+            !sourceWindow.nextCursor &&
+            !sourceWindow.previousCursor
+          ) {
+            nextHasPinned = false
+          }
+        }
+      } else if (existing && key !== nextKey) {
+        const sourceWindow = nextWindows[key]
+        if (sourceWindow && sourceWindow.ids.includes(session.id)) {
+          const remainingIds = sourceWindow.ids.filter((id) => id !== session.id)
+          nextWindows[key] = {
+            ...sourceWindow,
+            ids: remainingIds,
+            ...(sourceWindow.nextCursor || sourceWindow.previousCursor ? { refresh: true } : {}),
+          }
+          windowsChanged = true
+          if (
+            key === 'pinned' &&
+            remainingIds.length === 0 &&
+            !sourceWindow.nextCursor &&
+            !sourceWindow.previousCursor
+          ) {
+            nextHasPinned = false
+          }
+        }
+        const targetWindow = nextWindows[nextKey]
+        if (nextKey === 'pinned') {
+          nextHasPinned = true
+          if (targetWindow) {
+            const mergedIds = targetWindow.ids.includes(session.id)
+              ? targetWindow.ids
+              : [session.id, ...targetWindow.ids]
+            nextWindows.pinned = {
+              ...targetWindow,
+              ids: mergedIds,
+              ...(targetWindow.nextCursor || targetWindow.previousCursor ? { refresh: true } : {}),
+            }
+            windowsChanged = true
+          }
+        } else if (targetWindow) {
+          nextWindows[nextKey] = { ...targetWindow, refresh: true }
+          windowsChanged = true
+        }
+      } else if (!existing && nextKey === 'pinned') {
+        nextHasPinned = true
+      }
+
+      if (windowsChanged || nextHasPinned !== nextProject.hasPinned) {
+        nextProject = {
+          ...nextProject,
+          ...(nextHasPinned !== undefined ? { hasPinned: nextHasPinned } : {}),
+          windows: nextWindows,
+        }
+      }
+      if (nextProject !== project) {
+        navigation.projects[incoming.projectId] = nextProject
       }
     }
     if (!existing && session.status !== 'archived') navigation.recentId = session.id

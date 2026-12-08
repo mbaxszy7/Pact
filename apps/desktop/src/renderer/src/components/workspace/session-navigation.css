@@ -104,8 +104,8 @@
   background: transparent;
   border-radius: inherit;
 }
-.pact-nav-group-body[data-session-menu] > button[data-nav-primary] {
-  padding-inline-end: 4rem;
+.pact-nav-group-body[data-session-menu]:is(:hover, :focus-within) > button[data-nav-primary] {
+  padding-inline-end: 5.5rem;
 }
 .pact-nav-group-body:has(> button[data-selected='true']) {
   background: color-mix(in srgb, var(--pact-group-accent) 20%, var(--pact-surface-muted));

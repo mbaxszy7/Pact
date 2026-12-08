@@ -14,7 +14,10 @@ import {
 } from '@pact/contracts'
 
 import type { SettingsPage } from '../components/workspace/SettingsNavigation'
-import type { SessionWorkspaceFlow } from '../components/workspace/useSessionWorkspace'
+import type {
+  SessionCreateOptions,
+  SessionWorkspaceFlow,
+} from '../components/workspace/useSessionWorkspace'
 
 import { useDefaultSessionSettings } from '../components/settings/session/useDefaultSessionSettings'
 import { sessionScope } from '../components/workspace/session-catalog-cache'
@@ -167,6 +170,7 @@ export interface SessionSettingsFlow {
     projectId: string,
     nextSettings: DefaultSessionSettings,
     worktree?: SessionCreateWorktreeInput,
+    options?: SessionCreateOptions,
   ) => Promise<void>
   openSessionSettings: (sessionId: string) => Promise<void>
   saveSessionSettings: (sessionId: string, nextSettings: DefaultSessionSettings) => Promise<void>
@@ -258,6 +262,7 @@ export function useSessionSettingsFlow({
     projectId: string,
     nextSettings: DefaultSessionSettings,
     worktree?: SessionCreateWorktreeInput,
+    options?: SessionCreateOptions,
   ): Promise<void> => {
     const selectionEpoch = beginUserSelection()
     const openingId = crypto.randomUUID()
@@ -267,6 +272,7 @@ export function useSessionSettingsFlow({
       creatingGroupId,
       worktree,
       onNotice,
+      options,
     )
     if (!created || created.status === 'archived') return
     const currentProjects = queryClient.getQueryData<ProjectCatalogState>(

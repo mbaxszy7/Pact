@@ -14,6 +14,8 @@ import {
   LoaderCircle,
   MessageSquare,
   MoreHorizontal,
+  Pin,
+  PinOff,
   Plus,
   Pencil,
   RefreshCw,
@@ -62,7 +64,7 @@ import type { SessionWorkspaceFlow } from './useSessionWorkspace'
 
 import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
 import { ProviderUsagePanel } from './ProviderUsagePanel'
-import { scopeKey, UNGROUPED } from './session-catalog-cache'
+import { PINNED, scopeKey, UNGROUPED } from './session-catalog-cache'
 import {
   useNavigationRowMotion,
   useSessionNavigationDrag,
@@ -101,6 +103,8 @@ interface ProjectNavigationProps {
   onArchiveProject: (projectId: string) => void
   onRenameProject: (projectId: string, name: string) => Promise<RpcResult<ProjectNameChange>>
   onOpenSettings: (page: Exclude<SettingsPage, null>) => void
+  onOpenProjectDefaults?: ((projectId: string) => void) | undefined
+  onPinNotice?: ((message: string) => void) | undefined
   onRetrySessions: () => void
   onStartSession: (projectId: string, groupId?: string) => void
   onSelectSession: (sessionId: string) => void
@@ -127,10 +131,12 @@ type NavigationRow =
       kind: 'session'
       session: CollaborationSession
       group?: SessionGroup | undefined
+      pinned?: boolean
       bodyHead?: boolean
       bodyTail?: boolean
       pending?: boolean
     }
+  | { key: string; kind: 'pin-divider'; projectId: string }
   | {
       key: string
       kind: 'drop-slot'
@@ -216,12 +222,14 @@ export function ProjectNavigation({
   onArchiveProject,
   onRenameProject,
   onOpenSettings,
+  onOpenProjectDefaults,
+  onPinNotice,
   onRetrySessions,
   onStartSession,
   onSelectSession,
   onArchiveSession,
 }: ProjectNavigationProps): React.JSX.Element {
-  const { t } = useI18n()
+  const { t, tKey } = useI18n()
   const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(() => new Set())
   const [revealedGroupId, setRevealedGroupId] = useState<string>()
   const [editor, setEditor] = useState<GroupEditorState>()
@@ -276,7 +284,36 @@ export function ProjectNavigation({
   const navigation = workspace.catalog?.navigation
   // The explicit post-dissolve read owns navigation until the saved layout is ready.
   const busy =
-    workspace.writingOrganization || workspace.creating || dissolve?.phase === 'refreshing'
+    workspace.writingOrganization ||
+    workspace.creating ||
+    Boolean(workspace.pinningSessionId) ||
+    dissolve?.phase === 'refreshing'
+
+  const togglePinSession = async (session: CollaborationSession): Promise<void> => {
+    if (busy) return
+    const nextPinned = !session.pinnedAt
+    const outcome = await workspace.setPinned(session.id, nextPinned)
+    if (!outcome) return
+    if (outcome.ok) {
+      setNotice({ message: nextPinned ? t('nav.session_pinned') : t('nav.session_unpinned') })
+      if (!nextPinned && outcome.session.groupId) {
+        setRevealedGroupId(outcome.session.groupId)
+      }
+      setHighlight(outcome.session.id)
+      window.clearTimeout(highlightTimer.current)
+      highlightTimer.current = window.setTimeout(() => setHighlight(undefined), 1500)
+      return
+    }
+    const localized =
+      (outcome.error.messageKey
+        ? tKey(outcome.error.messageKey, outcome.error.messageParams)
+        : undefined) ?? outcome.error.message
+    if (onPinNotice) {
+      onPinNotice(localized)
+    } else {
+      setNotice({ message: localized, visible: true })
+    }
+  }
 
   const expandProject = (projectId: string): void => {
     setCollapsedProjects((current) => {
@@ -434,7 +471,43 @@ export function ProjectNavigation({
       )
       result.push({ key: `project:${id}`, kind: 'project', project, afterGroups })
       if (collapsedProjects.has(id)) continue
-      const movingSession = moving?.session.projectId === id ? moving.session : undefined
+      const afterProjectIndex = result.length
+      const pinnedWindow = state?.windows.pinned
+      if (pinnedWindow?.previousCursor && !pinnedWindow.refresh) {
+        result.push({
+          kind: 'session-page',
+          key: `sessions:${id}:pinned:newer`,
+          input: { projectId: id, scope: PINNED, cursor: pinnedWindow.previousCursor },
+          label: t('nav.load_newer_sessions'),
+        })
+      }
+      for (const sessionId of pinnedWindow?.ids ?? []) {
+        const session = entities.get(sessionId)
+        if (!session || session.status === 'archived' || session.sidebarHidden || !session.pinnedAt)
+          continue
+        result.push({ key: `session:${session.id}`, kind: 'session', session, pinned: true })
+      }
+      if (
+        pinnedWindow?.refresh ||
+        pinnedWindow?.nextCursor ||
+        (!pinnedWindow && state?.hasPinned)
+      ) {
+        const cursor = pinnedWindow?.refresh ? undefined : pinnedWindow?.nextCursor
+        result.push({
+          kind: 'session-page',
+          key: `sessions:${id}:pinned:older`,
+          input: { projectId: id, scope: PINNED, cursor },
+          label: pinnedWindow?.refresh
+            ? t('nav.refresh_sessions')
+            : pinnedWindow
+              ? t('nav.load_more_pinned_sessions')
+              : t('nav.load_pinned_sessions'),
+        })
+      }
+      const pinnedEndIndex = result.length
+      const hasPinnedRows = pinnedEndIndex > afterProjectIndex
+      const movingSession =
+        moving?.session.projectId === id && !moving.session.pinnedAt ? moving.session : undefined
       const targetGroupId =
         movingSession &&
         moving &&
@@ -521,6 +594,7 @@ export function ProjectNavigation({
             !session ||
             session.status === 'archived' ||
             session.sidebarHidden ||
+            session.pinnedAt ||
             (session.groupId ?? null) !== (group?.id ?? null)
           )
             continue
@@ -556,48 +630,57 @@ export function ProjectNavigation({
         }
       }
       addScope()
-      if (!state?.hasGroups) continue
-      const groupPage = state.groups
-      const refreshGroups = groupPage && groupPage.revision < state.revision
-      if (groupPage?.previousCursor && !refreshGroups)
-        result.push({
-          kind: 'group-page',
-          key: `groups:${id}:newer`,
-          label: t('nav.load_earlier_groups'),
-          input: { projectId: id, cursor: groupPage.previousCursor },
-        })
-      for (const group of groupPage?.groups ?? []) {
-        const revealing = highlight && entities.get(highlight)?.groupId === group.id
-        const collapsed =
-          group.collapsed &&
-          group.id !== drag.hoverGroup &&
-          group.id !== revealedGroupId &&
-          group.id !== moving?.groupId &&
-          !revealing
-        const header = {
-          key: `group:${group.id}`,
-          kind: 'group' as const,
-          group,
-          collapsed,
+      if (state?.hasGroups) {
+        const groupPage = state.groups
+        const refreshGroups = groupPage && groupPage.revision < state.revision
+        if (groupPage?.previousCursor && !refreshGroups)
+          result.push({
+            kind: 'group-page',
+            key: `groups:${id}:newer`,
+            label: t('nav.load_earlier_groups'),
+            input: { projectId: id, cursor: groupPage.previousCursor },
+          })
+        for (const group of groupPage?.groups ?? []) {
+          const highlighted = highlight ? entities.get(highlight) : undefined
+          const revealing = highlighted && !highlighted.pinnedAt && highlighted.groupId === group.id
+          const collapsed =
+            group.collapsed &&
+            group.id !== drag.hoverGroup &&
+            group.id !== revealedGroupId &&
+            group.id !== moving?.groupId &&
+            !revealing
+          const header = {
+            key: `group:${group.id}`,
+            kind: 'group' as const,
+            group,
+            collapsed,
+          }
+          result.push(header)
+          if (!collapsed) addScope(group)
+          else {
+            const slot = slotFor(group)
+            if (slot) result.push(dropSlot(slot, group))
+          }
         }
-        result.push(header)
-        if (!collapsed) addScope(group)
-        else {
-          const slot = slotFor(group)
-          if (slot) result.push(dropSlot(slot, group))
-        }
+        if (!groupPage || refreshGroups || groupPage.nextCursor)
+          result.push({
+            kind: 'group-page',
+            key: `groups:${id}:older`,
+            label: refreshGroups
+              ? t('nav.refresh_groups')
+              : groupPage
+                ? t('nav.load_more_groups')
+                : t('nav.load_groups'),
+            input: { projectId: id, cursor: refreshGroups ? undefined : groupPage?.nextCursor },
+          })
       }
-      if (!groupPage || refreshGroups || groupPage.nextCursor)
-        result.push({
-          kind: 'group-page',
-          key: `groups:${id}:older`,
-          label: refreshGroups
-            ? t('nav.refresh_groups')
-            : groupPage
-              ? t('nav.load_more_groups')
-              : t('nav.load_groups'),
-          input: { projectId: id, cursor: refreshGroups ? undefined : groupPage?.nextCursor },
+      if (hasPinnedRows && result.length > pinnedEndIndex) {
+        result.splice(pinnedEndIndex, 0, {
+          key: `pin-divider:${id}`,
+          kind: 'pin-divider',
+          projectId: id,
         })
+      }
     }
     return result
   }, [
@@ -624,6 +707,7 @@ export function ProjectNavigation({
       const row = rows[index]
       if (row?.kind === 'project') return row.afterGroups ? 48 : 40
       if (row?.kind === 'group') return 44
+      if (row?.kind === 'pin-divider') return 9
       return row && 'group' in row && row.group ? 32 : 34
     },
     overscan: 6,
@@ -850,8 +934,12 @@ export function ProjectNavigation({
       if (!group) return
       setEditor(undefined)
       setNotice({ message: editor.id ? t('nav.group_updated') : t('nav.group_created') })
-      if (sessionId) await locate({ projectId, sessionId, focus: true }, generation, true)
-      else if (editor.id) setJump({ key: `group:${groupId}`, focus: true })
+      if (sessionId) {
+        if (!editor.id && member?.pinnedAt) {
+          await loadGroupWindow(projectId, groupId, false, generation)
+        }
+        await locate({ projectId, sessionId, focus: true }, generation, true)
+      } else if (editor.id) setJump({ key: `group:${groupId}`, focus: true })
       else await loadGroupWindow(projectId, groupId, true, generation)
     } finally {
       if (member) setMoving(undefined)
@@ -927,10 +1015,33 @@ export function ProjectNavigation({
     )
     let content: React.ReactNode
     if (target.kind === 'project') {
-      content = item(t('nav.menu.new_session_group'), () => {
-        closeMenu(false)
-        setEditor({ anchor, projectId: target.project.id, name: '', color: 'gray' })
-      })
+      content = (
+        <>
+          {item(t('nav.menu.new_session_group'), () => {
+            closeMenu(false)
+            setEditor({ anchor, projectId: target.project.id, name: '', color: 'gray' })
+          })}
+          {onOpenProjectDefaults ? (
+            <button
+              type="button"
+              role="menuitem"
+              className={MENU_ITEM}
+              disabled={busy}
+              onClick={() => {
+                closeMenu(false)
+                onOpenProjectDefaults(target.project.id)
+              }}
+            >
+              <span className="min-w-0 flex-1 truncate">{t('nav.menu.project_defaults')}</span>
+              {target.project.hasCustomSessionDefaults ? (
+                <span className="shrink-0 rounded-full bg-status-info-muted px-1.5 py-0.5 text-[10.5px] font-medium text-status-info-foreground">
+                  {t('nav.menu.project_defaults_customized')}
+                </span>
+              ) : null}
+            </button>
+          ) : null}
+        </>
+      )
     } else if (target.kind === 'group') {
       const group = target.group
       const edit = (): void => {
@@ -1035,7 +1146,17 @@ export function ProjectNavigation({
             )}
         </>
       ) : (
-        item(t('nav.menu.move_to_group'), openPicker)
+        <>
+          {item(
+            session.pinnedAt ? t('nav.menu.unpin_session') : t('nav.menu.pin_session'),
+            () => {
+              closeMenu(false)
+              void togglePinSession(session)
+            },
+            busy,
+          )}
+          {item(t('nav.menu.move_to_group'), openPicker)}
+        </>
       )
     }
     return createPortal(
@@ -1407,8 +1528,25 @@ export function ProjectNavigation({
                 </li>
               )
             }
+            if (row.kind === 'pin-divider') {
+              return (
+                <li
+                  key={row.key}
+                  {...attributes}
+                  aria-hidden="true"
+                  data-pin-divider={row.projectId}
+                  data-drop-project={row.projectId}
+                  data-drop-group=""
+                  className="ml-group px-2 py-1"
+                >
+                  <div className="h-px bg-border" />
+                </li>
+              )
+            }
             if (row.kind === 'session') {
               const { session, group } = row
+              const isPinned = Boolean(row.pinned || session.pinnedAt)
+              const pinningThis = workspace.pinningSessionId === session.id
               const sessionTitle = resolveDisplayTitle(
                 session.title,
                 session.titlePlaceholderKind,
@@ -1423,6 +1561,7 @@ export function ProjectNavigation({
                   {...attributes}
                   className={`group/session relative ml-group ${group ? 'pact-nav-group-body h-8 pl-2' : 'h-[34px] rounded-xl'}`}
                   data-session-menu={session.id}
+                  data-session-pinned={isPinned || undefined}
                   data-session-located={highlight === session.id}
                   data-drop-project={session.projectId}
                   data-drop-group={group?.id ?? ''}
@@ -1431,7 +1570,7 @@ export function ProjectNavigation({
                   data-group-tail={row.bodyTail || undefined}
                   aria-busy={row.pending || undefined}
                   onPointerDown={(event) => {
-                    if (!busy && !row.pending)
+                    if (!busy && !row.pending && !isPinned)
                       drag.start(event, {
                         kind: 'session',
                         id: session.id,
@@ -1441,7 +1580,7 @@ export function ProjectNavigation({
                   }}
                 >
                   <button
-                    className={`relative flex h-8 w-full touch-pan-y select-none items-center gap-2 rounded-xl px-2 text-left text-caption text-secondary transition-colors duration-150 hover:bg-row-hover hover:text-primary group-hover/session:pr-16 group-focus-within/session:pr-16 data-[selected=true]:bg-navigation-selected data-[selected=true]:font-medium data-[selected=true]:text-primary ${hasIndicator ? 'pr-9 [@media(hover:none)]:pr-[5.5rem] [@media(hover:none)]:group-hover/session:pr-[5.5rem] [@media(hover:none)]:group-focus-within/session:pr-[5.5rem]' : '[@media(hover:none)]:pr-16'}`}
+                    className={`relative flex h-8 w-full touch-pan-y select-none items-center gap-2 rounded-xl px-2 text-left text-caption text-secondary transition-colors duration-150 hover:bg-row-hover hover:text-primary group-hover/session:pr-[5.5rem] group-focus-within/session:pr-[5.5rem] data-[selected=true]:bg-navigation-selected data-[selected=true]:font-medium data-[selected=true]:text-primary ${hasIndicator ? 'pr-9 [@media(hover:none)]:pr-[7.25rem] [@media(hover:none)]:group-hover/session:pr-[7.25rem] [@media(hover:none)]:group-focus-within/session:pr-[7.25rem]' : '[@media(hover:none)]:pr-[5.5rem]'}`}
                     data-selected={selected}
                     aria-disabled={row.pending || undefined}
                     aria-current={selected ? 'page' : undefined}
@@ -1462,7 +1601,22 @@ export function ProjectNavigation({
                       onSelectSession(session.id)
                     }}
                   >
-                    {session.worktree ? (
+                    {isPinned ? (
+                      <>
+                        <Pin
+                          aria-hidden="true"
+                          className="size-3.5 shrink-0 text-focus"
+                          strokeWidth={1.85}
+                        />
+                        {session.worktree ? (
+                          <GitBranch
+                            aria-hidden="true"
+                            className="-ml-1 size-3 shrink-0 text-focus/80"
+                            strokeWidth={1.9}
+                          />
+                        ) : null}
+                      </>
+                    ) : session.worktree ? (
                       <GitBranch
                         aria-hidden="true"
                         className="size-3.5 shrink-0 text-focus"
@@ -1494,27 +1648,47 @@ export function ProjectNavigation({
                       selected={selected}
                     />
                   </button>
-                  <div className="pointer-events-none absolute right-0.5 top-0.5 flex opacity-0 transition-opacity duration-150 ease-out group-hover/session:pointer-events-auto group-hover/session:opacity-100 group-focus-within/session:pointer-events-auto group-focus-within/session:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
+                  <div className="pointer-events-none absolute right-0.5 top-0.5 flex items-center opacity-0 transition-opacity duration-150 ease-out group-hover/session:pointer-events-auto group-hover/session:opacity-100 group-focus-within/session:pointer-events-auto group-focus-within/session:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
+                    <button
+                      className={`${ACTION} ${isPinned ? 'text-focus hover:text-focus' : ''}`}
+                      type="button"
+                      aria-label={
+                        isPinned
+                          ? t('nav.session.unpin_aria', { title: sessionTitle })
+                          : t('nav.session.pin_aria', { title: sessionTitle })
+                      }
+                      title={isPinned ? t('nav.session.unpin_title') : t('nav.session.pin_title')}
+                      disabled={busy}
+                      onClick={() => void togglePinSession(session)}
+                    >
+                      {pinningThis ? (
+                        <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" />
+                      ) : isPinned ? (
+                        <PinOff aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                      ) : (
+                        <Pin aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                      )}
+                    </button>
+                    <button
+                      className={ACTION}
+                      type="button"
+                      aria-label={t('nav.session.archive_aria', { title: sessionTitle })}
+                      title={t('nav.session.archive_title')}
+                      disabled={archivingSessionId === session.id}
+                      onClick={() => onArchiveSession(session.id)}
+                    >
+                      {archivingSessionId === session.id ? (
+                        <LoaderCircle aria-hidden="true" className="size-4 animate-spin" />
+                      ) : (
+                        <Archive aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                      )}
+                    </button>
                     {menuButton(
                       row.key,
                       { kind: 'session', session },
                       t('nav.session_actions_aria', { title: sessionTitle }),
                     )}
                   </div>
-                  <button
-                    className={`${ACTION} pointer-events-none absolute right-7 top-0.5 opacity-0 transition-opacity duration-150 ease-out group-hover/session:pointer-events-auto group-hover/session:opacity-100 group-focus-within/session:pointer-events-auto group-focus-within/session:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100`}
-                    type="button"
-                    aria-label={t('nav.session.archive_aria', { title: sessionTitle })}
-                    title={t('nav.session.archive_title')}
-                    disabled={archivingSessionId === session.id}
-                    onClick={() => onArchiveSession(session.id)}
-                  >
-                    {archivingSessionId === session.id ? (
-                      <LoaderCircle aria-hidden="true" className="size-4 animate-spin" />
-                    ) : (
-                      <Archive aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-                    )}
-                  </button>
                 </li>
               )
             }
@@ -1909,7 +2083,7 @@ function SessionActivityIndicator({
 }): React.JSX.Element | null {
   const { t } = useI18n()
   const layoutClass =
-    'pointer-events-none absolute right-2 top-1/2 grid size-6 shrink-0 -translate-y-1/2 place-items-center transition-opacity duration-150 group-hover/session:opacity-0 group-focus-within/session:opacity-0 [@media(hover:none)]:right-[3.75rem] [@media(hover:none)]:opacity-100 [@media(hover:none)]:group-hover/session:opacity-100 [@media(hover:none)]:group-focus-within/session:opacity-100'
+    'pointer-events-none absolute right-2 top-1/2 grid size-6 shrink-0 -translate-y-1/2 place-items-center transition-opacity duration-150 group-hover/session:opacity-0 group-focus-within/session:opacity-0 [@media(hover:none)]:right-[5.5rem] [@media(hover:none)]:opacity-100 [@media(hover:none)]:group-hover/session:opacity-100 [@media(hover:none)]:group-focus-within/session:opacity-100'
   if (activity.state === 'idle') {
     if (selected || !hasUnread) return null
     const newReply = t('nav.activity.new_reply')

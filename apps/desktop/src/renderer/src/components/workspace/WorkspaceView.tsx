@@ -53,7 +53,7 @@ import type {
   ConversationFlow,
 } from '../conversation/useConversation'
 import type { NavigationIntent } from './ProjectNavigation'
-import type { SessionWorkspaceFlow } from './useSessionWorkspace'
+import type { SessionCreateOptions, SessionWorkspaceFlow } from './useSessionWorkspace'
 
 import { useI18n } from '../../i18n/LocaleProvider'
 import {
@@ -144,6 +144,7 @@ interface WorkspaceViewProps {
   updateAvailable?: boolean
   settingsPage: SettingsPage
   settingsView?: ReactNode
+  projectDefaultsView?: ReactNode
   runtimeNotice?: ReactNode
   archiveNotice?: ReactNode
   toastNotice?: ReactNode
@@ -220,6 +221,9 @@ interface WorkspaceViewProps {
   onRetry: () => void
   onRetrySessions: () => void
   onOpenSettings: (page: Exclude<SettingsPage, null>) => void
+  onOpenProjectDefaults?:
+    | ((projectId: string, options?: { returnToCreate?: boolean }) => void)
+    | undefined
   onBackToApp: () => void
   onStartSession: (projectId: string, groupId?: string) => void
   onCancelSessionCreation: () => void
@@ -227,6 +231,7 @@ interface WorkspaceViewProps {
     projectId: string,
     settings: DefaultSessionSettings,
     worktree?: SessionCreateWorktreeInput,
+    options?: SessionCreateOptions,
   ) => void
   onBindSessionWorktree?: (sessionId: string, target: SessionCreateWorktreeInput) => Promise<void>
   onRecreateSessionWorktree?: (sessionId: string) => Promise<void>
@@ -627,7 +632,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
       : undefined
 
   const availableTabIds = useMemo<ContextInspectorTab[]>(() => {
-    if (!selectedSession || props.settingsPage) return []
+    if (!selectedSession || props.settingsPage || props.projectDefaultsView) return []
     const ids: ContextInspectorTab[] = []
     if (planAvailable) ids.push('plan')
     if (hasSideChatsTab) ids.push('sidechats')
@@ -638,6 +643,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   }, [
     selectedSession,
     props.settingsPage,
+    props.projectDefaultsView,
     planAvailable,
     hasSideChatsTab,
     props.workspaceChangesPanel,
@@ -670,7 +676,10 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
 
   const planOpen = Boolean(planAvailable && planPane?.open)
   const isInspectorOpen = Boolean(
-    selectedSession && !props.settingsPage && (rightContextOpen || planOpen),
+    selectedSession &&
+    !props.settingsPage &&
+    !props.projectDefaultsView &&
+    (rightContextOpen || planOpen),
   )
   const isPlanActive = isInspectorOpen && effectiveActiveTab === 'plan'
   const isContextExpanded =
@@ -828,7 +837,8 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     activeProject &&
     manageScriptsProjectId === activeProject.id &&
     !props.settingsPage &&
-    !creatingProject,
+    !creatingProject &&
+    !props.projectDefaultsView,
   )
 
   useEffect(() => {
@@ -851,6 +861,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     activeTerminalProjectId &&
     !props.settingsPage &&
     !creatingProject &&
+    !props.projectDefaultsView &&
     !props.nativePresentationSuspended &&
     activeTerminalUi?.open,
   )
@@ -884,6 +895,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
         !activeTerminalProjectId ||
         props.settingsPage ||
         creatingProject ||
+        props.projectDefaultsView ||
         props.nativePresentationSuspended ||
         isContextExpanded
       ) {
@@ -907,6 +919,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     activeTerminalProjectId,
     props.settingsPage,
     creatingProject,
+    props.projectDefaultsView,
     props.nativePresentationSuspended,
     isContextExpanded,
     handleToggleActiveProjectTerminal,
@@ -1307,7 +1320,10 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   }, [props.sideChatsPanel, closeInspector])
 
   const canRenderInspector = Boolean(
-    selectedSession && !props.settingsPage && (availableTabIds.length > 0 || isInspectorOpen),
+    selectedSession &&
+    !props.settingsPage &&
+    !props.projectDefaultsView &&
+    (availableTabIds.length > 0 || isInspectorOpen),
   )
 
   const planPaneValue = useMemo(
@@ -1375,6 +1391,12 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
               onArchiveProject={props.onArchiveProject}
               onRenameProject={props.onRenameProject}
               onOpenSettings={props.onOpenSettings}
+              onOpenProjectDefaults={
+                props.onOpenProjectDefaults
+                  ? (projectId) => props.onOpenProjectDefaults!(projectId)
+                  : undefined
+              }
+              onPinNotice={props.onNotice}
               onRetrySessions={props.onRetrySessions}
               onStartSession={props.onStartSession}
               onSelectSession={props.onSelectSession}
@@ -1383,7 +1405,10 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
           )
         }
         workspaceHeader={
-          selectedSession && !props.settingsPage && !creatingProject ? (
+          selectedSession &&
+          !props.settingsPage &&
+          !creatingProject &&
+          !props.projectDefaultsView ? (
             <div className="flex h-full min-w-0 items-center gap-group">
               <div className="min-w-0 flex-1">
                 <SessionHeader
@@ -1474,7 +1499,10 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
                 />
               </div>
             </div>
-          ) : activeProject && !props.settingsPage && !creatingProject ? (
+          ) : activeProject &&
+            !props.settingsPage &&
+            !creatingProject &&
+            !props.projectDefaultsView ? (
             <div className="flex h-full min-w-0 items-center justify-between gap-group">
               <div className="flex min-w-0 items-center gap-2">
                 <span className="grid size-7 shrink-0 place-items-center text-secondary">
@@ -1727,6 +1755,7 @@ function WorkspaceContentWithTerminals({
     activeProjectId &&
     !props.settingsPage &&
     !creatingProject &&
+    !props.projectDefaultsView &&
     !props.nativePresentationSuspended &&
     activeUi?.open,
   )
@@ -1783,6 +1812,7 @@ function WorkspaceContentWithTerminals({
           activeProjectId === projectId &&
           !props.settingsPage &&
           !creatingProject &&
+          !props.projectDefaultsView &&
           !props.nativePresentationSuspended
         const activeTerminalForProject =
           list.find((item) => item.id === ui.activeTerminalId) ?? list[0]
@@ -1919,6 +1949,8 @@ function WorkspaceContent({
 }): ReactNode {
   if (props.settingsPage && props.settingsView && (!selectedSession || creatingProject))
     return props.settingsView
+  if (props.projectDefaultsView && (!selectedSession || creatingProject))
+    return props.projectDefaultsView
   if (creatingProject) {
     return (
       <SessionCreationView
@@ -1931,14 +1963,19 @@ function WorkspaceContent({
         error={props.sessionError}
         onCancel={props.onCancelSessionCreation}
         onRetry={() => props.onStartSession(creatingProject.id, props.creatingGroupId)}
-        onCreate={(settings, worktree) =>
-          props.onCreateSession(creatingProject.id, settings, worktree)
+        onCreate={(settings, worktree, options) =>
+          props.onCreateSession(creatingProject.id, settings, worktree, options)
         }
         onJumpToSession={(sessionId) => {
           props.onCancelSessionCreation()
           props.onSelectSession(sessionId)
         }}
         onOpenAppDefaults={() => props.onOpenSettings('session-defaults')}
+        onOpenProjectDefaults={
+          props.onOpenProjectDefaults
+            ? () => props.onOpenProjectDefaults!(creatingProject.id, { returnToCreate: true })
+            : undefined
+        }
       />
     )
   }
@@ -1953,15 +1990,14 @@ function WorkspaceContent({
             }
           : undefined))
       : undefined
+    const overlayView = props.settingsPage ? props.settingsView : props.projectDefaultsView
     return (
       <div className="relative h-full min-h-0 overflow-hidden">
-        {props.settingsPage ? (
-          <div className="absolute inset-0 overflow-auto">{props.settingsView}</div>
-        ) : null}
+        {overlayView ? <div className="absolute inset-0 overflow-auto">{overlayView}</div> : null}
         <div
           className="h-full"
-          style={{ opacity: props.settingsPage ? 0 : 1 }}
-          inert={Boolean(props.settingsPage)}
+          style={{ opacity: overlayView ? 0 : 1 }}
+          inert={Boolean(overlayView)}
         >
           <ConversationErrorBoundary key={selectedSession.id}>
             <ConversationViewWithDiff
