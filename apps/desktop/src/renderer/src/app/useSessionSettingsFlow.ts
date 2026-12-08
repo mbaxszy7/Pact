@@ -151,9 +151,14 @@ export function useRuntimePreparationFlow({
   }
 }
 
+export interface StartSessionCreationOptions {
+  forceForm?: boolean | undefined
+}
+
 export interface SessionSettingsFlow {
   creatingProjectId: string | undefined
   creatingGroupId: string | undefined
+  quickCreatingProjectId: string | undefined
   creationEditorState: DefaultSessionSettingsEditorState | undefined
   creationLoading: boolean
   sessionSettingsEditorState: SessionSettingsEditorState | undefined
@@ -164,7 +169,11 @@ export interface SessionSettingsFlow {
   sessionSettingsOpen: boolean
   sessionSettingsNavigationToken: number
   setSessionSettingsOpen: React.Dispatch<React.SetStateAction<boolean>>
-  startSessionCreation: (projectId: string, groupId?: string) => Promise<void>
+  startSessionCreation: (
+    projectId: string,
+    groupId?: string,
+    options?: StartSessionCreationOptions,
+  ) => Promise<void>
   cancelSessionCreation: () => void
   createSession: (
     projectId: string,
@@ -208,6 +217,8 @@ export function useSessionSettingsFlow({
   const queryClient = useQueryClient()
   const [creatingProjectId, setCreatingProjectId] = useState<string | undefined>()
   const [creatingGroupId, setCreatingGroupId] = useState<string | undefined>()
+  const [quickCreatingProjectId, setQuickCreatingProjectId] = useState<string | undefined>()
+  const quickCreatingRef = useRef(false)
   const [creationEditorState, setCreationEditorState] = useState<
     DefaultSessionSettingsEditorState | undefined
   >()
@@ -231,8 +242,54 @@ export function useSessionSettingsFlow({
     setSessionSettingsOpen(false)
   }
 
-  const startSessionCreation = async (projectId: string, groupId?: string): Promise<void> => {
-    const selectionEpoch = beginUserSelection()
+  const commitCreateSession = async (
+    projectId: string,
+    nextSettings: DefaultSessionSettings,
+    groupId: string | undefined,
+    worktree: SessionCreateWorktreeInput | undefined,
+    options: SessionCreateOptions | undefined,
+    selectionEpoch: number,
+  ): Promise<boolean> => {
+    const openingId = crypto.randomUUID()
+    const created = await sessionWorkspace.create(
+      projectId,
+      nextSettings,
+      groupId,
+      worktree,
+      onNotice,
+      options,
+    )
+    if (!created || created.status === 'archived') return false
+    const currentProjects = queryClient.getQueryData<ProjectCatalogState>(
+      projectCatalogQueryKeys.catalog,
+    )
+    if (!currentProjects?.projects.some((project) => project.id === projectId)) return false
+    if (selectionEpoch !== userSelectionEpochRef.current) {
+      void sessionWorkspace
+        .loadPage({ projectId, scope: sessionScope(created) })
+        .catch(() => undefined)
+      return true
+    }
+    setNativeAttentionOpen(false)
+    setSettingsPage(null)
+    setSessionSettingsOpen(false)
+    setCreatingProjectId(undefined)
+    setCreatingGroupId(undefined)
+    setCreationEditorState(undefined)
+    onPrepareCreation()
+    setSelectedProjectId(projectId)
+    sessionWorkspace.retainSelected(created.id)
+    setSelectedSessionId(created.id)
+    requestSessionLocation(projectId, created.id)
+    recordSessionOpened(created.id, openingId)
+    return true
+  }
+
+  const openCreationForm = (
+    projectId: string,
+    groupId: string | undefined,
+    prepared?: DefaultSessionSettingsEditorState,
+  ): void => {
     setNativeAttentionOpen(false)
     onPrepareCreation()
     setSettingsPage(null)
@@ -240,8 +297,49 @@ export function useSessionSettingsFlow({
     setSelectedProjectId(projectId)
     setCreatingProjectId(projectId)
     setCreatingGroupId(groupId)
-    setCreationEditorState(undefined)
+    setCreationEditorState(prepared)
     setSessionSettingsOpen(false)
+  }
+
+  const startSessionCreation = async (
+    projectId: string,
+    groupId?: string,
+    options?: StartSessionCreationOptions,
+  ): Promise<void> => {
+    if (quickCreatingRef.current) return
+    const selectionEpoch = beginUserSelection()
+    const project = queryClient
+      .getQueryData<ProjectCatalogState>(projectCatalogQueryKeys.catalog)
+      ?.projects.find((item) => item.id === projectId)
+
+    // Projects with saved custom session defaults create a session directly in one click;
+    // any load/validation error falls back cleanly to the SessionCreationView form.
+    if (!options?.forceForm && project?.hasCustomSessionDefaults) {
+      quickCreatingRef.current = true
+      setQuickCreatingProjectId(projectId)
+      try {
+        const prepared = await sessionWorkspace.prepareCreation(projectId)
+        if (selectionEpoch !== userSelectionEpochRef.current) return
+        if (prepared?.defaultsSource === 'project' && prepared.current?.settings) {
+          const created = await commitCreateSession(
+            projectId,
+            prepared.current.settings,
+            groupId,
+            undefined,
+            undefined,
+            selectionEpoch,
+          )
+          if (created || selectionEpoch !== userSelectionEpochRef.current) return
+        }
+        openCreationForm(projectId, groupId, prepared)
+      } finally {
+        quickCreatingRef.current = false
+        setQuickCreatingProjectId(undefined)
+      }
+      return
+    }
+
+    openCreationForm(projectId, groupId, undefined)
     setCreationLoading(true)
     try {
       const prepared = await sessionWorkspace.prepareCreation(projectId)
@@ -265,35 +363,14 @@ export function useSessionSettingsFlow({
     options?: SessionCreateOptions,
   ): Promise<void> => {
     const selectionEpoch = beginUserSelection()
-    const openingId = crypto.randomUUID()
-    const created = await sessionWorkspace.create(
+    await commitCreateSession(
       projectId,
       nextSettings,
       creatingGroupId,
       worktree,
-      onNotice,
       options,
+      selectionEpoch,
     )
-    if (!created || created.status === 'archived') return
-    const currentProjects = queryClient.getQueryData<ProjectCatalogState>(
-      projectCatalogQueryKeys.catalog,
-    )
-    if (!currentProjects?.projects.some((project) => project.id === projectId)) return
-    if (selectionEpoch !== userSelectionEpochRef.current) {
-      void sessionWorkspace
-        .loadPage({ projectId, scope: sessionScope(created) })
-        .catch(() => undefined)
-      return
-    }
-    setCreatingProjectId(undefined)
-    setCreatingGroupId(undefined)
-    setCreationEditorState(undefined)
-    onPrepareCreation()
-    setSelectedProjectId(projectId)
-    sessionWorkspace.retainSelected(created.id)
-    setSelectedSessionId(created.id)
-    requestSessionLocation(projectId, created.id)
-    recordSessionOpened(created.id, openingId)
   }
 
   const openSessionSettings = async (sessionId: string): Promise<void> => {
@@ -328,6 +405,7 @@ export function useSessionSettingsFlow({
   return {
     creatingProjectId,
     creatingGroupId,
+    quickCreatingProjectId,
     creationEditorState,
     creationLoading,
     sessionSettingsEditorState,

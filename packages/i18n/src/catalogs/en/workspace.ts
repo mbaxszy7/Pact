@@ -98,6 +98,7 @@ export const enWorkspaceCatalog = {
   'nav.group_actions_aria': 'Group {name} actions',
   'nav.session_actions_aria': 'Session {title} actions',
   'nav.menu.new_session_group': 'New Session group',
+  'nav.menu.new_session_custom': 'New Session with options…',
   'nav.menu.project_defaults': 'Project defaults…',
   'nav.menu.project_defaults_customized': 'Customized',
   'nav.menu.pin_session': 'Pin',
