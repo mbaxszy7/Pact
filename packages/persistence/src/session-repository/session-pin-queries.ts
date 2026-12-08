@@ -56,7 +56,7 @@ export function setSessionPinned(
   host: SessionPinHost,
   input: SessionPinInput,
 ): SessionCatalogChange {
-  const groupRevision = host.database.transaction((transaction) => {
+  return host.database.transaction((transaction) => {
     const row = transaction
       .select({
         id: sessions.id,
@@ -83,8 +83,8 @@ export function setSessionPinned(
     }
 
     const { revision } = readGroupRevision(transaction, row.projectId)
-    if (input.pinned && row.pinnedAt !== null) return revision
-    if (!input.pinned && row.pinnedAt === null) return revision
+    if (input.pinned && row.pinnedAt !== null) return host.change(input.sessionId, revision)
+    if (!input.pinned && row.pinnedAt === null) return host.change(input.sessionId, revision)
 
     if (input.pinned) {
       const pinnedCount =
@@ -116,8 +116,6 @@ export function setSessionPinned(
       .where(eq(projects.id, row.projectId))
       .run()
     bumpCatalogRevision(transaction)
-    return nextRevision
+    return host.change(input.sessionId, nextRevision)
   })
-
-  return host.change(input.sessionId, groupRevision)
 }

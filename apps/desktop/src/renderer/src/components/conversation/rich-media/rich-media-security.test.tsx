@@ -31,6 +31,8 @@ import { MAX_RICH_PAYLOAD_BYTES, RichPreviewContext } from './rich-media-types'
 import { RichPreviewInspectorPanel } from './RichPreviewInspectorPanel'
 import { sanitizeSvgDocument, sanitizeSvgMarkup } from './svg-sanitizer'
 import {
+  getWorkspaceImageSchedulerStatsForTests,
+  MAX_DEFERRED_IMAGE_WAITERS,
   MAX_PENDING_IMAGE_QUEUE,
   resetWorkspaceImageCacheForTests,
   WorkspaceImageEmbed,
@@ -452,6 +454,24 @@ describe('SVG allowlist sanitizer', () => {
     expect(decodeURIComponent(imgs[1]!.src)).toContain('#00f')
     expect(decodeURIComponent(imgs[1]!.src)).not.toContain('#f00')
   })
+
+  it('ignores Object.prototype property names on untrusted SVG attributes without crashing React render', () => {
+    const protoSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect constructor="1" toString="2" valueOf="3" width="12" height="12" fill="#0af" /></svg>'
+    const doc = sanitizeSvgDocument(protoSvg, { theme: 'dark' })
+    expect(doc).not.toBeNull()
+    expect(doc!.markup).not.toContain('constructor')
+    expect(doc!.markup).not.toContain('toString')
+    expect(doc!.markup).not.toContain('valueOf')
+
+    const { container } = render(
+      <MessageMarkdown
+        content={`\`\`\`svg\n${protoSvg}\n\`\`\``}
+        onOpenProjectFile={() => undefined}
+      />,
+    )
+    expect(container.querySelector('[data-pact-svg-embed] img')).not.toBeNull()
+  })
 })
 
 describe('Declarative chart, KaTeX, Diff, GitHub Alerts, HTML links, and local images', () => {
@@ -769,10 +789,63 @@ describe('Declarative chart, KaTeX, Diff, GitHub Alerts, HTML links, and local i
     })
     secondMount.unmount()
 
-    // 3. Exceeding active (3) + MAX_PENDING_IMAGE_QUEUE defers excess reads cleanly and still finishes all images
+    // 3. Dual subscribers: versioned decode failure & retry share ONE fresh IPC without clobbering newer reads
+    resetWorkspaceImageCacheForTests()
+    readProjectImage.mockClear()
+    const dualView = render(
+      <RichPreviewContext.Provider value={TEST_PREVIEW_CTX}>
+        <WorkspaceImageEmbed src="docs/shared.png" alt="Shared A" />
+        <WorkspaceImageEmbed src="docs/shared.png" alt="Shared B" />
+      </RichPreviewContext.Provider>,
+    )
+    expect(readProjectImage).toHaveBeenCalledTimes(1)
+    deferred.get('docs/shared.png')!.shift()!({
+      ok: true,
+      value: {
+        sessionId: 'sess-1',
+        relativePath: 'docs/shared.png',
+        mimeType: 'image/png',
+        byteLength: 68,
+        dataUrl: tinyDataUrl,
+      },
+    })
+    await waitFor(() => {
+      expect(dualView.container.querySelectorAll('img')).toHaveLength(2)
+    })
+    // Instance A fails decode and clicks Retry -> starts v2 IPC
+    fireEvent.error(dualView.container.querySelector('img[alt="Shared A"]')!)
+    await waitFor(() => {
+      expect(dualView.getByRole('button', { name: 'Try again' })).not.toBeNull()
+    })
+    fireEvent.click(dualView.getByRole('button', { name: 'Try again' }))
+    expect(readProjectImage).toHaveBeenCalledTimes(2)
+    // Instance B now fails decode on stale v1 and clicks Retry -> MUST NOT invalidate v2 or start a 3rd IPC
+    fireEvent.error(dualView.container.querySelector('img[alt="Shared B"]')!)
+    await waitFor(() => {
+      expect(dualView.getByRole('button', { name: 'Try again' })).not.toBeNull()
+    })
+    fireEvent.click(dualView.getByRole('button', { name: 'Try again' }))
+    expect(readProjectImage).toHaveBeenCalledTimes(2)
+    deferred.get('docs/shared.png')!.shift()!({
+      ok: true,
+      value: {
+        sessionId: 'sess-1',
+        relativePath: 'docs/shared.png',
+        mimeType: 'image/png',
+        byteLength: 68,
+        dataUrl: tinyDataUrl,
+      },
+    })
+    await waitFor(() => {
+      expect(dualView.container.querySelectorAll('img')).toHaveLength(2)
+    })
+    dualView.unmount()
+
+    // 4. Exceeding active (3) + MAX_PENDING_IMAGE_QUEUE defers excess reads with bounded waiters and O(1) wake-one
     resetWorkspaceImageCacheForTests()
     readProjectImage.mockClear()
     const totalImages = MAX_PENDING_IMAGE_QUEUE + 6
+    const expectedDeferred = totalImages - 3 - MAX_PENDING_IMAGE_QUEUE
     const manyPaths = Array.from({ length: totalImages }, (_, idx) => `docs/many-${idx}.png`)
     const manyView = render(
       <RichPreviewContext.Provider value={TEST_PREVIEW_CTX}>
@@ -782,6 +855,9 @@ describe('Declarative chart, KaTeX, Diff, GitHub Alerts, HTML links, and local i
       </RichPreviewContext.Provider>,
     )
     expect(maxActiveCalls).toBeLessThanOrEqual(3)
+    const initialStats = getWorkspaceImageSchedulerStatsForTests()
+    expect(initialStats.deferred).toBe(expectedDeferred)
+    expect(initialStats.deferred).toBeLessThanOrEqual(MAX_DEFERRED_IMAGE_WAITERS)
 
     // Drain batches as they arrive until every single image resolves
     for (let round = 0; round < totalImages + 5; round += 1) {
@@ -813,6 +889,8 @@ describe('Declarative chart, KaTeX, Diff, GitHub Alerts, HTML links, and local i
     expect(manyView.container.querySelectorAll('img')).toHaveLength(totalImages)
     expect(maxActiveCalls).toBeLessThanOrEqual(3)
     expect(readProjectImage).toHaveBeenCalledTimes(totalImages)
+    // Wake-one guarantees exactly one wake per deferred entry (zero O(N^2) broadcast).
+    expect(getWorkspaceImageSchedulerStatsForTests().wakes).toBe(expectedDeferred)
   })
 
   it('preserves paginated tree-mode code blocks and data-pact-source-start alias spans without RichBlockFrame or offset drift', () => {

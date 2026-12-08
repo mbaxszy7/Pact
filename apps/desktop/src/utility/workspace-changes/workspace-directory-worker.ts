@@ -175,15 +175,16 @@ async function readPreview(
 
 /**
  * Walks from the verified workspace root component-by-component, rejecting remote/UNC or
- * root-escaping symlinks via `readlink()` before any target access, and verifies every entered
- * directory `(dev, ino)` against TOCTOU swaps.
+ * root-escaping symlinks via `readlink()` before any target access, resolving `..` dynamically
+ * against the actually traversed directory stack, and verifying every entered directory `(dev, ino)`
+ * against TOCTOU swaps.
  */
 async function enterContainedImagePath(
   input: DirectoryFileOperationInput,
 ): Promise<{ leafName: string; named: BigIntStats; relativePath: string }> {
   await verifyRootDirectory(input)
   const rootReal = process.cwd()
-  const stack: string[] = []
+  const stack: Array<{ name: string; dev: bigint; ino: bigint }> = []
   const pending: string[] = [...input.directories, input.name]
   let hops = 0
 
@@ -191,10 +192,31 @@ async function enterContainedImagePath(
     if (Date.now() >= input.deadlineAt)
       throw new DirectoryFileError('CANCELLED', 'Image preview timed out.')
     const component = pending.shift()!
+    if (component === '..') {
+      // Only reachable via validated symlink targets; step back strictly inside the verified stack.
+      if (stack.length === 0)
+        throw new DirectoryFileError(
+          'UNSUPPORTED',
+          'Inline image previews must stay inside this workspace.',
+        )
+      stack.pop()
+      process.chdir('..')
+      // oxlint-disable-next-line no-await-in-loop -- Verify parent directory identity after stepping up.
+      const parent = await stat('.', { bigint: true })
+      const expected = stack.at(-1)
+      const matchesExpected = expected
+        ? parent.dev === expected.dev && parent.ino === expected.ino
+        : parent.dev.toString() === input.rootDevice && parent.ino.toString() === input.rootInode
+      if (!parent.isDirectory() || !matchesExpected)
+        throw new DirectoryFileError(
+          'PATH_CHANGED',
+          'A Project directory changed during navigation.',
+        )
+      continue
+    }
     if (
       !component ||
       component === '.' ||
-      component === '..' ||
       component.includes('/') ||
       component.includes('\\') ||
       component.includes('\0')
@@ -224,35 +246,23 @@ async function enterContainedImagePath(
             'Inline image previews must stay inside this workspace.',
           )
         nextSegments = rel.split(/[\\/]/u).filter(Boolean)
+        process.chdir(rootReal)
+        // oxlint-disable-next-line no-await-in-loop -- Re-verify anchored workspace root identity after resetting cwd.
+        await verifyRootIdentity(input)
+        stack.length = 0
       } else {
-        const resolvedStack = [...stack]
-        for (const seg of cleanedTarget.split(/[\\/]/u)) {
-          if (!seg || seg === '.') continue
-          if (seg === '..') {
-            if (resolvedStack.length === 0)
-              throw new DirectoryFileError(
-                'UNSUPPORTED',
-                'Inline image previews must stay inside this workspace.',
-              )
-            resolvedStack.pop()
-          } else {
-            resolvedStack.push(seg)
-          }
-        }
-        nextSegments = resolvedStack
+        // Preserve `..` segments in symlink targets so they execute against the real traversed
+        // directory stack instead of collapsing lexically across unvisited symlinked directories.
+        nextSegments = cleanedTarget.split(/[\\/]/u).filter((seg) => seg.length > 0 && seg !== '.')
       }
       if (
         nextSegments.length === 0 ||
-        nextSegments.length + pending.length > MAX_DIRECTORY_DEPTH + 1
+        stack.length + nextSegments.length + pending.length > MAX_DIRECTORY_DEPTH + 1
       )
         throw new DirectoryFileError(
           'UNSUPPORTED',
           'Inline image previews must stay inside this workspace.',
         )
-      process.chdir(rootReal)
-      // oxlint-disable-next-line no-await-in-loop -- Re-verify anchored workspace root identity after resetting cwd.
-      await verifyRootIdentity(input)
-      stack.length = 0
       pending.unshift(...nextSegments)
       continue
     }
@@ -271,14 +281,14 @@ async function enterContainedImagePath(
           'PATH_CHANGED',
           'A Project directory changed during navigation.',
         )
-      stack.push(component)
+      stack.push({ name: component, dev: entered.dev, ino: entered.ino })
       continue
     }
 
     return {
       leafName: component,
       named,
-      relativePath: [...stack, component].join('/'),
+      relativePath: [...stack.map((item) => item.name), component].join('/'),
     }
   }
 
