@@ -52,7 +52,7 @@ export interface ProjectFilePanelState {
   requestId?: number | undefined
 }
 
-export interface ProjectFileCommentOptions {
+interface ProjectFileCommentOptions {
   commentId?: string | undefined
   sessionId?: string | undefined
   requestId?: string | undefined

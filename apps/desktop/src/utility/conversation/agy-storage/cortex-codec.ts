@@ -73,7 +73,7 @@ function decodeToolCall(buffer: Buffer): DecodedCortexToolCall {
   }
 }
 
-export function decodeSourceTrajectoryStepInfo(buffer: Buffer): DecodedSourceTrajectoryStepInfo {
+function decodeSourceTrajectoryStepInfo(buffer: Buffer): DecodedSourceTrajectoryStepInfo {
   const fields = decodeProtobufFields(buffer)
   let trajectoryId: string | undefined
   let stepIndex: number | undefined

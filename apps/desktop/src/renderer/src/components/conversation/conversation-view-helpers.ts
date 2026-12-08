@@ -55,9 +55,9 @@ export const ignoreSkillChanges = (_value: SkillSelection[]): void => undefined
 export const TRANSCRIPT_OVERSCAN = 4
 export const CONVERSATION_WIDTH = 'w-full max-w-[clamp(44rem,82cqw,52rem)]'
 export const OLDER_HISTORY_SCROLL_THRESHOLD = 160
-export const WORKSPACE_FILES_LRU_LIMIT = 8
-export const MAX_CONCURRENT_WORKSPACE_FILE_LOADS = 2
-export const MAX_WORKSPACE_FILE_LOAD_WAITERS = 12
+const WORKSPACE_FILES_LRU_LIMIT = 8
+const MAX_CONCURRENT_WORKSPACE_FILE_LOADS = 2
+const MAX_WORKSPACE_FILE_LOAD_WAITERS = 12
 
 export interface WorkspaceFileLoadIntent {
   expand: boolean
@@ -436,17 +436,6 @@ export function hasVisibleChanges(run: AgentRun | undefined): boolean {
 
 export function hasRecordingWarning(run: AgentRun | undefined): boolean {
   return Boolean(run?.dispatchPhase === 'ended' && run.workspaceRecordingUnavailableReason)
-}
-
-export function handoffSourceLabel(run: AgentRun): string | undefined {
-  const peerIds = [...new Set(run.handoffSourceAgents ?? [])]
-  if (peerIds.length === 1) return agentName(peerIds[0]!)
-  if (peerIds.length === 2) return `${agentName(peerIds[0]!)} and ${agentName(peerIds[1]!)}`
-  if (peerIds.length > 2) {
-    const names = peerIds.map((id) => agentName(id))
-    return `${names.slice(0, -1).join(', ')}, and ${names.at(-1)!}`
-  }
-  return undefined
 }
 
 export interface MentionQuery {
@@ -858,4 +847,88 @@ export function findLatestForkableMessageId(input: {
       canFork: input.canFork,
     }),
   )?.id
+}
+
+function isDelegatedSpecialistRow(
+  row: import('./EditorialMessageItem').ConversationTranscriptRow,
+  runsById: ReadonlyMap<string, AgentRun>,
+): boolean {
+  const { message } = row
+  const run = row.run ?? (message?.runId ? runsById.get(message.runId) : undefined)
+  if (message) {
+    if (
+      message.role === 'user' ||
+      message.role === 'system' ||
+      isConversationBackgroundReport(message)
+    ) {
+      return false
+    }
+    const roleId = message.roleId ?? run?.roleId ?? LEAD_ROLE_ID
+    const delegationId = message.delegationId ?? run?.delegationId
+    return Boolean(delegationId) && roleId !== LEAD_ROLE_ID
+  }
+  if (!row.context && !row.key.startsWith('changes:') && run) {
+    return Boolean(run.delegationId) && (run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID
+  }
+  return false
+}
+
+function rowHasBottomHoverSlot(
+  row: import('./EditorialMessageItem').ConversationTranscriptRow,
+  runsById: ReadonlyMap<string, AgentRun>,
+): boolean {
+  const { message } = row
+  if (!message || message.role === 'system') return false
+  if (message.role === 'user' && message.workflowHandoff) return false
+  return !isDelegatedSpecialistRow(row, runsById)
+}
+
+export function transcriptRowSpacing(
+  row: import('./EditorialMessageItem').ConversationTranscriptRow,
+  nextRow: import('./EditorialMessageItem').ConversationTranscriptRow | undefined,
+  runsById: ReadonlyMap<string, AgentRun>,
+): { paddingClass: string; compactHoverSlot: boolean } {
+  if (!nextRow) return { paddingClass: 'pb-4', compactHoverSlot: false }
+
+  const isUser = row.message?.role === 'user'
+  const nextIsUser = nextRow.message?.role === 'user'
+  const isSystem = row.message?.role === 'system'
+  const nextIsSystem = nextRow.message?.role === 'system'
+  const hasHoverSlot = rowHasBottomHoverSlot(row, runsById)
+
+  // Clear round boundary: generous breathing room before the next user turn.
+  if (nextIsUser) {
+    if (isUser) return { paddingClass: 'pb-5', compactHoverSlot: false }
+    return {
+      paddingClass: hasHoverSlot ? 'pb-9' : 'pb-11',
+      compactHoverSlot: false,
+    }
+  }
+
+  // User prompt coupled cleanly to the first assistant response of the same round.
+  if (isUser) {
+    return {
+      paddingClass: row.message?.workflowHandoff ? 'pb-3' : 'pb-2',
+      compactHoverSlot: false,
+    }
+  }
+
+  // System dividers keep neutral editorial rhythm.
+  if (isSystem || nextIsSystem) {
+    return { paddingClass: 'pb-4', compactHoverSlot: false }
+  }
+
+  // Same-turn cluster (Lead ↔ delegated Role rows ↔ resumed Lead / reviewer).
+  const isSpecialist = isDelegatedSpecialistRow(row, runsById)
+  const nextIsSpecialist = isDelegatedSpecialistRow(nextRow, runsById)
+  if (isSpecialist && nextIsSpecialist) {
+    return { paddingClass: 'pb-2', compactHoverSlot: false }
+  }
+  if (isSpecialist) {
+    return { paddingClass: 'pb-2.5', compactHoverSlot: false }
+  }
+  if (hasHoverSlot) {
+    return { paddingClass: 'pb-0', compactHoverSlot: true }
+  }
+  return { paddingClass: 'pb-2.5', compactHoverSlot: false }
 }

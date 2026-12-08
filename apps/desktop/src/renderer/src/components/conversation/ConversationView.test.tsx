@@ -2450,6 +2450,116 @@ describe('task replacement confirmation', () => {
     expect(props.onSend).not.toHaveBeenCalled()
   })
 
+  it('evicts Fork dialog and @ mention overlay on A -> B -> A session prop roundtrip', async () => {
+    const base = fixture()
+    const assistantMessageId = crypto.randomUUID()
+    base.snapshot!.forkBlocked = false
+    base.snapshot!.messages = [
+      {
+        id: assistantMessageId,
+        sessionId: base.session.id,
+        role: 'assistant',
+        agentId: 'claude',
+        content: 'Completed Lead reply eligible for Fork.',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 1,
+        createdAt: base.session.createdAt,
+        updatedAt: base.session.updatedAt,
+      },
+    ]
+
+    const forkPrepare = vi.fn<DesktopBridge['forkSession']>().mockResolvedValue({
+      ok: true,
+      value: {
+        kind: 'prepared',
+        prepared: {
+          sourceSessionId: base.session.id,
+          messageId: assistantMessageId,
+          messageRevision: 0,
+          settingsRevision: base.session.settingsRevision,
+          sourceRevision: 'a'.repeat(64),
+          sequence: 1,
+          preview: 'Completed Lead reply eligible for Fork.',
+          settings: base.session.settings,
+        },
+      },
+    })
+    const getSessionSettings = vi.fn<DesktopBridge['getSessionSettings']>(async () => ({
+      ok: true,
+      value: {
+        session: base.session,
+        modelCatalogs: {
+          claude: {
+            agentId: 'claude',
+            status: 'available',
+            checkedAt: base.session.createdAt,
+            models: [],
+          },
+          codex: {
+            agentId: 'codex',
+            status: 'available',
+            checkedAt: base.session.createdAt,
+            models: [],
+          },
+        },
+      },
+    }))
+    vi.stubGlobal('pact', {
+      ...composerBridgeFixture(),
+      forkSession: forkPrepare,
+      getSessionSettings,
+    })
+    const sessionA = base.session
+    const sessionB = { ...base.session, id: crypto.randomUUID() }
+    let composerText = ''
+    const renderProps = (session: typeof sessionA, text: string) => ({
+      ...base,
+      session,
+      composer: text,
+      onComposerChange: (next: string) => {
+        composerText = next
+      },
+      onForkSessionCreated: vi.fn<() => void>(),
+    })
+
+    const mounted = render(<ConversationView {...renderProps(sessionA, composerText)} />)
+
+    // 1. Open Fork dialog in session A
+    fireEvent.click(screen.getByRole('button', { name: /Fork/i }))
+    await waitFor(() => expect(forkPrepare).toHaveBeenCalledTimes(1))
+    await screen.findByRole('dialog')
+
+    // 2. Open @ mention listbox in session A
+    const editor = screen.getByRole('combobox', { name: 'Message' })
+    act(() => editor.focus())
+    const typeAt = new InputEvent('beforeinput', {
+      inputType: 'insertText',
+      data: '@',
+      bubbles: true,
+      cancelable: true,
+    })
+    Object.defineProperty(typeAt, 'getTargetRanges', { value: () => [] })
+    fireEvent(editor, typeAt)
+    mounted.rerender(<ConversationView {...renderProps(sessionA, composerText || '@')} />)
+    await screen.findByRole('listbox', { name: 'Roles and files' })
+
+    // 3. Switch A -> B: both overlays clear immediately
+    mounted.rerender(<ConversationView {...renderProps(sessionB, '')} />)
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(screen.queryByRole('listbox', { name: 'Roles and files' })).toBeNull()
+    })
+
+    // 4. Switch B -> A: neither stale Fork dialog nor stale @ mention menu resurrects
+    mounted.rerender(<ConversationView {...renderProps(sessionA, composerText || '@')} />)
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(screen.queryByRole('listbox', { name: 'Roles and files' })).toBeNull()
+    })
+    expect(forkPrepare).toHaveBeenCalledTimes(1)
+  })
+
   it('offers no standalone End task action', async () => {
     const { props } = replacementFixture()
     render(<ConversationView {...props} />)

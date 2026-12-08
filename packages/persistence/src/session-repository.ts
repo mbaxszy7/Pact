@@ -1,19 +1,4 @@
-import {
-  and,
-  asc,
-  desc,
-  eq,
-  gt,
-  gte,
-  inArray,
-  isNull,
-  lt,
-  lte,
-  ne,
-  or,
-  sql,
-  type SQL,
-} from 'drizzle-orm'
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, ne, or, sql } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
 
 import type {
@@ -82,25 +67,12 @@ import {
   saveProjectOverrideTx,
   SessionPermissionConfirmationError,
 } from './default-session-settings-repository.js'
-import {
-  liveProjects,
-  liveRootSessions,
-  liveSessions,
-  liveSideChatsOf,
-  sidebarVisibleSessions,
-} from './live-predicates.js'
-import {
-  refreshNativeSessionMetadata,
-  updateSessionNativeMetadata,
-} from './native-presence-metadata.js'
+import { liveRootSessions, liveSideChatsOf, sidebarVisibleSessions } from './live-predicates.js'
+import { updateSessionNativeMetadata } from './native-presence-metadata.js'
 import {
   agentRuns,
-  collaborationInputs,
-  collaborationTasks,
-  conversationInputBatches,
   conversationMessages,
   nativeForkIntents,
-  nativeRebuildOperations,
   roleDelegations,
   sessionCatalogRevisions,
   sessionRoles,
@@ -110,8 +82,6 @@ import {
   sessionForkOperations,
   nativeAgentContexts,
   projects,
-  nativePresenceMetadata,
-  sessionOpenOperations,
   sessionGroups,
   sessionGroupMembers,
 } from './schema/index.js'
@@ -120,7 +90,6 @@ import {
   syncSessionSearchDocTx,
   syncWorktreeSearchDocTx,
 } from './search-index-mutations.js'
-import { isRetiredAgentRecoverySettled } from './session-issues.js'
 import {
   deriveSessionActivity,
   hasUnreadSessionMessage,
@@ -149,19 +118,39 @@ import {
   updateSessionGroup as updateSessionGroupQuery,
 } from './session-repository/session-group-queries.js'
 import {
+  findNativeRow as findNativeRowQuery,
+  finishNativeInitialization as finishNativeInitializationQuery,
+  nativeAttention as nativeAttentionQuery,
+  nativeAttentionTotal as nativeAttentionTotalQuery,
+  nativeInitializationPage as nativeInitializationPageQuery,
+  nativeInitialized as nativeInitializedQuery,
+  nativeNeedsAttention as nativeNeedsAttentionQuery,
+  nativeQuitRecent as nativeQuitRecentQuery,
+  nativeRecent as nativeRecentQuery,
+  recordNativeOpened as recordNativeOpenedQuery,
+  resolveNativeSession as resolveNativeSessionQuery,
+  updateNativeJumpListSuppression as updateNativeJumpListSuppressionQuery,
+} from './session-repository/session-native-queries.js'
+import {
   hasPinnedSessionsTx,
   pinnedRootSessionsPredicate,
   SessionPinLimitError,
   setSessionPinned as setSessionPinnedQuery,
 } from './session-repository/session-pin-queries.js'
 import {
-  applySessionRoleReconciliationTx,
   parseWriteApprovalGrants,
-  planSessionRoleReconciliation,
   readActiveSessionRolesMapTx,
-  resetRoleNativeContextForCliSwitch,
   toSessionRole,
 } from './session-repository/session-role-queries.js'
+import {
+  buildReplacementGateQueries,
+  buildSessionSettingsRevisionValues,
+  saveSessionPermission as saveSessionPermissionMutation,
+  saveSessionSettings as saveSessionSettingsMutation,
+  saveSessionSpeed as saveSessionSpeedMutation,
+  SessionSettingsConflictError,
+  type SessionSettingsHost,
+} from './session-repository/session-settings-mutations.js'
 import {
   SessionWorktreeConflictError,
   toSessionWorktreeSummary,
@@ -171,8 +160,8 @@ import { trimToSurrogateSafePrefix } from './side-chat-persistence.js'
 export {
   SessionPermissionConfirmationError,
   SessionPinLimitError,
+  SessionSettingsConflictError,
   StaleSessionGroupError,
-  toSessionRole,
 }
 import {
   assertArchiveCommit,
@@ -182,7 +171,6 @@ import {
 
 type SessionRow = typeof sessions.$inferSelect
 type SettingsRevisionRow = typeof sessionSettingsRevisions.$inferSelect
-type SettingsRevisionValues = typeof sessionSettingsRevisions.$inferInsert
 type DrizzleTransaction = Parameters<Parameters<PactDrizzleDatabase['transaction']>[0]>[0]
 
 type NavigationAnchor = {
@@ -192,16 +180,6 @@ type NavigationAnchor = {
   pinnedAt?: string | undefined
 }
 type NavigationEntry = { session: CollaborationSession; groupPosition: number | null }
-
-function nativeMenuText(value: string): string {
-  // Native menu labels must not retain control characters from user-owned titles.
-  return (
-    value
-      .replace(/\p{Cc}/gu, ' ')
-      .trim()
-      .slice(0, 120) || 'Untitled'
-  )
-}
 
 export interface NewSessionRecord {
   id: string
@@ -222,13 +200,6 @@ export class OversizedCatalogSessionError extends Error {
       ? `Session “${session.title.slice(0, 60)}” (${session.id.slice(0, 8)})`
       : 'A Session'
     super(`${identity} exceeds the 1 MiB Catalog limit. Its saved data was not truncated.`)
-  }
-}
-
-export class SessionSettingsConflictError extends Error {
-  constructor(message: string) {
-    super(message)
-    this.name = 'SessionSettingsConflictError'
   }
 }
 
@@ -256,286 +227,73 @@ const sessionForkErrorExpr = sql<number>`EXISTS (
 export class SessionRepository {
   constructor(private readonly database: PactDrizzleDatabase) {}
 
+  private settingsHost(): SessionSettingsHost {
+    return {
+      database: this.database,
+      find: (id) => this.find(id),
+      change: (id) => this.change(id),
+    }
+  }
+
   nativeInitialized(): boolean {
-    return (
-      this.database
-        .select({ initialized: nativePresenceMetadata.initialized })
-        .from(nativePresenceMetadata)
-        .where(eq(nativePresenceMetadata.id, 1))
-        .get()?.initialized === true
-    )
+    return nativeInitializedQuery(this.database)
   }
 
   nativeInitializationPage(after?: string): string[] {
-    return this.database
-      .select({ id: sessions.id })
-      .from(sessions)
-      .where(after ? gt(sessions.id, after) : undefined)
-      .orderBy(asc(sessions.id))
-      .limit(25)
-      .all()
-      .map((row) => row.id)
+    return nativeInitializationPageQuery(this.database, after)
   }
 
   finishNativeInitialization(): void {
-    this.database
-      .update(nativePresenceMetadata)
-      .set({ initialized: true })
-      .where(eq(nativePresenceMetadata.id, 1))
-      .run()
+    finishNativeInitializationQuery(this.database)
   }
 
   nativeAttentionTotal(): number {
-    return (
-      this.database
-        .select({ total: nativePresenceMetadata.attentionTotal })
-        .from(nativePresenceMetadata)
-        .where(eq(nativePresenceMetadata.id, 1))
-        .get()?.total ?? 0
-    )
+    return nativeAttentionTotalQuery(this.database)
   }
 
   nativeNeedsAttention(sessionId: string): boolean {
-    return (
-      this.database
-        .select({ attention: sessions.needsAttention })
-        .from(sessions)
-        .where(eq(sessions.id, sessionId))
-        .get()?.attention === true
-    )
+    return nativeNeedsAttentionQuery(this.database, sessionId)
   }
 
   nativeRecent(): NativeSessionRow[] {
-    const ids = this.database.all<{ id: string }>(sql`
-      SELECT ${sessions.id} AS id
-      FROM ${sessions} INDEXED BY sessions_native_recent_idx
-      WHERE ${sessions.workspaceVisible} = 1
-        AND ${sessions.needsAttention} = 0
-        AND ${sessions.lastOpenedOrdinal} IS NOT NULL
-        AND ${sessions.parentSessionId} IS NULL
-      ORDER BY ${sessions.lastOpenedOrdinal} DESC, ${sessions.id} DESC
-      LIMIT 18
-    `)
-    return ids.flatMap((row) => {
-      const item = this.findNativeRow(row.id)
-      return item ? [item] : []
-    })
+    return nativeRecentQuery(this.database)
   }
 
   nativeQuitRecent(): NativeSessionRow[] {
-    // The two indexed partitions cover every visible opened Session. Their top
-    // five can contribute at most ten candidates to the final five.
-    const select = (attention: boolean) =>
-      this.database.all<{ id: string; ordinal: number | null }>(
-        attention
-          ? sql`
-              SELECT ${sessions.id} AS id, ${sessions.lastOpenedOrdinal} AS ordinal
-              FROM ${sessions} INDEXED BY sessions_native_attention_idx
-              WHERE ${sessions.workspaceVisible} = 1
-                AND ${sessions.needsAttention} = 1
-                AND ${sessions.lastOpenedOrdinal} IS NOT NULL
-              ORDER BY ${sessions.lastOpenedOrdinal} DESC, ${sessions.id} DESC
-              LIMIT 5
-            `
-          : sql`
-              SELECT ${sessions.id} AS id, ${sessions.lastOpenedOrdinal} AS ordinal
-              FROM ${sessions} INDEXED BY sessions_native_recent_idx
-              WHERE ${sessions.workspaceVisible} = 1
-                AND ${sessions.needsAttention} = 0
-                AND ${sessions.lastOpenedOrdinal} IS NOT NULL
-                AND ${sessions.parentSessionId} IS NULL
-              ORDER BY ${sessions.lastOpenedOrdinal} DESC, ${sessions.id} DESC
-              LIMIT 5
-            `,
-      )
-    return [...select(false), ...select(true)]
-      .toSorted(
-        (a, b) => (b.ordinal ?? 0) - (a.ordinal ?? 0) || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
-      )
-      .slice(0, 5)
-      .flatMap((item) => {
-        const row = this.findNativeRow(item.id)
-        return row ? [row] : []
-      })
+    return nativeQuitRecentQuery(this.database)
   }
 
   nativeAttention(after?: {
     ordinal: number
     id: string
   }): Array<{ row: NativeSessionRow; ordinal: number }> {
-    const read = (tail: SQL | undefined, limit: number) =>
-      this.database
-        .select({ id: sessions.id, ordinal: sessions.lastOpenedOrdinal })
-        .from(sessions)
-        .where(and(sql`${sessions.workspaceVisible} = 1 AND ${sessions.needsAttention} = 1`, tail))
-        .orderBy(desc(sessions.lastOpenedOrdinal), desc(sessions.id))
-        .limit(limit)
-        .all()
-    const ids =
-      after?.ordinal === 0
-        ? read(and(isNull(sessions.lastOpenedOrdinal), lt(sessions.id, after.id)), 14)
-        : read(
-            after
-              ? and(
-                  lte(sessions.lastOpenedOrdinal, after.ordinal),
-                  or(
-                    lt(sessions.lastOpenedOrdinal, after.ordinal),
-                    and(eq(sessions.lastOpenedOrdinal, after.ordinal), lt(sessions.id, after.id)),
-                  ),
-                )
-              : undefined,
-            14,
-          )
-    // Seek opened and never-opened partitions independently. A nullable OR tail
-    // otherwise scans every earlier attention entry before reaching this page.
-    if (after && after.ordinal > 0 && ids.length < 14)
-      ids.push(...read(isNull(sessions.lastOpenedOrdinal), 14 - ids.length))
-    return ids.flatMap((item) => {
-      const row = this.findNativeRow(item.id)
-      return row ? [{ row, ordinal: item.ordinal ?? 0 }] : []
-    })
+    return nativeAttentionQuery(this.database, after)
   }
 
   /** Metadata only: no directory probe, native connection, body read, or task admission. */
   findNativeRow(sessionId: string): NativeSessionRow | undefined {
-    const row = this.database
-      .select({
-        session: {
-          id: sessions.id,
-          projectId: sessions.projectId,
-          parentSessionId: sessions.parentSessionId,
-          title: sessions.title,
-          titleSource: sessions.titleSource,
-          lastSeen: sessions.lastSeenMessageSequence,
-          attention: sessions.needsAttention,
-          suppressed: sessions.jumpListSuppressed,
-          removalObserved: sessions.jumpListRemovalObserved,
-        },
-        projectName: projects.name,
-        completedSequence: sql<
-          number | null
-        >`(SELECT sequence FROM conversation_messages WHERE session_id=${sessions.id} AND role='assistant' AND state='complete' AND is_visible=1 ORDER BY sequence DESC LIMIT 1)`,
-      })
-      .from(sessions)
-      .innerJoin(projects, eq(projects.id, sessions.projectId))
-      .where(and(eq(sessions.id, sessionId), liveSessions(), liveProjects()))
-      .get()
-    if (!row) return undefined
-    const projectedTitle = projectSessionTitle(
-      row.session.title,
-      row.session.titleSource,
-      row.session.parentSessionId ? 'side_chat' : 'session',
-    )
-    return {
-      sessionId: row.session.id,
-      projectId: row.session.projectId,
-      title: nativeMenuText(projectedTitle.title),
-      ...(projectedTitle.titlePlaceholderKind
-        ? { titlePlaceholderKind: projectedTitle.titlePlaceholderKind }
-        : {}),
-      projectName: nativeMenuText(row.projectName),
-      state: row.session.attention ? 'attention' : 'idle',
-      unread: hasUnreadSessionMessage(row.session.lastSeen, row.completedSequence ?? undefined),
-      jumpListSuppressed: row.session.suppressed,
-      jumpListRemovalObserved: row.session.removalObserved,
-    }
+    return findNativeRowQuery(this.database, sessionId)
   }
 
   resolveNativeSession(sessionId: string): SessionCatalogChange {
-    return this.database.transaction((transaction) => {
-      const row = this.findNativeRow(sessionId)
-      if (!row) throw new Error('This Session or its Project is archived or no longer available.')
-      const meta = transaction
-        .select({ parentSessionId: sessions.parentSessionId })
-        .from(sessions)
-        .where(eq(sessions.id, sessionId))
-        .get()
-      if (meta?.parentSessionId) {
-        if (!this.findNativeRow(meta.parentSessionId))
-          throw new Error('This Session or its Project is archived or no longer available.')
-        const resolvedSideChat = this.find(sessionId)
-        const result: SessionCatalogChange = {
-          ...this.change(meta.parentSessionId),
-          groupRevision: readGroupRevision(transaction, row.projectId).revision,
-          ...(resolvedSideChat ? { resolvedSideChat } : {}),
-        }
-        if (SessionRepository.responseBytes(result) > SESSION_CATALOG_PAGE_BYTES) {
-          throw new OversizedCatalogSessionError(result.session)
-        }
-        return result
-      }
-      return {
-        ...this.change(sessionId),
-        groupRevision: readGroupRevision(transaction, row.projectId).revision,
-      }
-    })
+    return resolveNativeSessionQuery(
+      {
+        database: this.database,
+        find: (id) => this.find(id),
+        change: (id) => this.change(id),
+        responseBytes: (value) => SessionRepository.responseBytes(value),
+        oversizedError: (session) => new OversizedCatalogSessionError(session),
+      },
+      sessionId,
+    )
   }
 
   recordNativeOpened(input: NativeSessionOpenInput): boolean {
-    return this.database.transaction((transaction) => {
-      if (!this.findNativeRow(input.sessionId)) throw new Error('This Session is unavailable.')
-      const target = transaction
-        .select({ parentSessionId: sessions.parentSessionId })
-        .from(sessions)
-        .where(eq(sessions.id, input.sessionId))
-        .get()
-      if (target?.parentSessionId) return false
-      const prior = transaction
-        .select()
-        .from(sessionOpenOperations)
-        .where(eq(sessionOpenOperations.openingId, input.openingId))
-        .get()
-      if (prior) {
-        if (prior.sessionId !== input.sessionId)
-          throw new Error('This opening already belongs to another Session.')
-        return false
-      }
-      const ordinal = transaction
-        .update(nativePresenceMetadata)
-        .set({ openingOrdinal: sql`${nativePresenceMetadata.openingOrdinal} + 1` })
-        .where(eq(nativePresenceMetadata.id, 1))
-        .returning({ value: nativePresenceMetadata.openingOrdinal })
-        .get().value
-      transaction
-        .insert(sessionOpenOperations)
-        .values({ ...input, ordinal })
-        .run()
-      transaction
-        .update(sessions)
-        .set({ lastOpenedOrdinal: ordinal, jumpListSuppressed: false })
-        .where(eq(sessions.id, input.sessionId))
-        .run()
-      return true
-    })
+    return recordNativeOpenedQuery(this.database, input)
   }
 
   updateNativeJumpListSuppression(input: NativeJumpListSuppressionInput): boolean {
-    return this.database.transaction((transaction) => {
-      let changed = 0
-      if (input.clearedSessionIds.length)
-        changed += transaction
-          .update(sessions)
-          .set({ jumpListRemovalObserved: false })
-          .where(
-            and(
-              inArray(sessions.id, input.clearedSessionIds),
-              eq(sessions.jumpListRemovalObserved, true),
-            ),
-          )
-          .run().changes
-      if (input.removedSessionIds.length)
-        changed += transaction
-          .update(sessions)
-          .set({ jumpListSuppressed: true, jumpListRemovalObserved: true })
-          .where(
-            and(
-              inArray(sessions.id, input.removedSessionIds),
-              eq(sessions.jumpListRemovalObserved, false),
-            ),
-          )
-          .run().changes
-      return changed > 0
-    })
+    return updateNativeJumpListSuppressionQuery(this.database, input)
   }
 
   readPage(projectId: string, cursor?: SessionCatalogCursor): SessionCatalogPage {
@@ -1565,447 +1323,24 @@ export class SessionRepository {
     rawSettings: SessionSettingsSavePayload | SessionSettings,
     expectedRevision?: number,
   ): SessionCatalogChange {
-    return this.saveSettingsInternal(sessionId, rawSettings, {
-      allowPermissionMutation: false,
-      ...(expectedRevision !== undefined ? { expectedRevision } : {}),
-    })
-  }
-
-  private saveSettingsInternal(
-    sessionId: string,
-    rawSettings: SessionSettingsSavePayload | SessionSettings,
-    options: { allowPermissionMutation: boolean; expectedRevision?: number },
-  ): SessionCatalogChange {
-    let topologyChanged = false
-    this.database.transaction((transaction) => {
-      const current = transaction.select().from(sessions).where(eq(sessions.id, sessionId)).get()
-      if (!current) throw new Error('Session does not exist.')
-      if (current.archivedAt || current.status === 'archived') {
-        throw new SessionSettingsConflictError('This Session is archived.')
-      }
-      if (current.parentSessionId) {
-        throw new SessionSettingsConflictError(
-          'Side chat settings are inherited from the parent Session.',
-        )
-      }
-      if (
-        options.expectedRevision !== undefined &&
-        current.settingsRevision !== options.expectedRevision
-      ) {
-        throw new SessionSettingsConflictError(
-          'Session settings changed while editing. Reload settings and try again.',
-        )
-      }
-      const validated = sessionSettingsSavePayloadSchema.safeParse(rawSettings)
-      if (!validated.success) {
-        throw new SessionSettingsConflictError(
-          validated.error.issues[0]?.message ?? 'Session settings are invalid.',
-        )
-      }
-      const next = validated.data
-
-      const currentSettingsRow = transaction
-        .select()
-        .from(sessionSettingsRevisions)
-        .where(
-          and(
-            eq(sessionSettingsRevisions.sessionId, sessionId),
-            eq(sessionSettingsRevisions.revision, current.settingsRevision),
-          ),
-        )
-        .get()
-      if (!currentSettingsRow) {
-        throw new Error('Current Session settings revision is missing.')
-      }
-
-      const updatedAt = new Date().toISOString()
-      const leadAgentChanged = currentSettingsRow.leadAgentId !== next.lead.agentId
-      const nextLeadCapability = next.lead.capability ?? currentSettingsRow.leadCapability
-      const leadCapabilityChanged = currentSettingsRow.leadCapability !== nextLeadCapability
-      let nextLeadPermissionMode = options.allowPermissionMutation
-        ? (next.lead.permissionMode ?? currentSettingsRow.leadPermissionMode)
-        : currentSettingsRow.leadPermissionMode
-
-      const rolePlan = planSessionRoleReconciliation(transaction, sessionId, next.roles)
-      const gatedRoleIds = leadAgentChanged
-        ? [LEAD_ROLE_ID, ...rolePlan.gatedRoleIds]
-        : rolePlan.gatedRoleIds
-
-      if (gatedRoleIds.length > 0) {
-        topologyChanged = true
-        SessionRepository.assertSafeRoleReplacement(transaction, sessionId, gatedRoleIds)
-      } else if (leadCapabilityChanged) {
-        SessionRepository.assertSafeLeadCapabilityChange(transaction, sessionId)
-      }
-
-      if (leadAgentChanged) {
-        if (nextLeadPermissionMode === 'full') {
-          nextLeadPermissionMode = 'ask'
-        }
-        resetRoleNativeContextForCliSwitch(
-          transaction,
-          sessionId,
-          LEAD_ROLE_ID,
-          next.lead.agentId,
-          updatedAt,
-        )
-      }
-
-      const { nextGrantsJson } = applySessionRoleReconciliationTx(
-        transaction,
-        sessionId,
-        rolePlan,
-        current.autoApproveWriteGrantsJson,
-        updatedAt,
-      )
-
-      // Atomically bump sessions.settings_revision so concurrent Fork confirmations fail cleanly (I9).
-      const revision = current.settingsRevision + 1
-      transaction
-        .insert(sessionSettingsRevisions)
-        .values(
-          SessionRepository.settingsValues(
-            sessionId,
-            revision,
-            {
-              lead: {
-                agentId: next.lead.agentId,
-                model: next.lead.model,
-                effort: next.lead.effort,
-                speed: leadAgentChanged
-                  ? 'native'
-                  : (next.lead.speed ?? currentSettingsRow.leadSpeed ?? 'native'),
-                capability: nextLeadCapability,
-                permissionMode: nextLeadPermissionMode,
-              },
-            },
-            updatedAt,
-          ),
-        )
-        .run()
-      transaction
-        .update(sessions)
-        .set({
-          settingsRevision: revision,
-          autoApproveWriteGrantsJson: nextGrantsJson,
-          updatedAt,
-        })
-        .where(eq(sessions.id, sessionId))
-        .run()
-      if (topologyChanged) {
-        refreshNativeSessionMetadata(transaction, sessionId)
-      }
-      transaction
-        .update(sessionCatalogRevisions)
-        .set({ revision: sql`${sessionCatalogRevisions.revision} + 1` })
-        .where(eq(sessionCatalogRevisions.id, 1))
-        .run()
-    })
-
-    return this.change(sessionId)
+    return saveSessionSettingsMutation(
+      this.settingsHost(),
+      sessionId,
+      rawSettings,
+      expectedRevision,
+    )
   }
 
   static replacementGateQueries(sessionId: string, retiredRoleIds: readonly string[]) {
-    return {
-      activeRun: sql`
-        SELECT id FROM ${agentRuns} INDEXED BY agent_runs_one_active_per_session
-        WHERE ${agentRuns.sessionId} = ${sessionId}
-          AND ${agentRuns.forkSourceRunId} IS NULL
-          AND ${agentRuns.controlDisposition} <> 'abandoned'
-          AND ${agentRuns.status} IN ('starting', 'running', 'recovering')
-        LIMIT 1
-      `,
-      unreadyFork: sql`
-        SELECT id FROM ${sessionForkOperations}
-        WHERE ${sessionForkOperations.sessionId} = ${sessionId}
-          AND ${sessionForkOperations.ready} = 0
-        LIMIT 1
-      `,
-      queuedInput: sql`
-        SELECT id FROM ${collaborationInputs} INDEXED BY collaboration_inputs_pending_session
-        WHERE ${collaborationInputs.sessionId} = ${sessionId}
-          AND ${collaborationInputs.state} IN ('accepted', 'blocked')
-        LIMIT 1
-      `,
-      pendingRoute: sql`
-        SELECT id FROM ${conversationMessages} INDEXED BY conversation_messages_pending_route_idx
-        WHERE ${conversationMessages.routePendingAgentId} IN ('claude', 'codex', 'agy')
-          AND ${conversationMessages.sessionId} = ${sessionId}
-          AND ${conversationMessages.routePendingAgentId} IS NOT NULL
-        LIMIT 1
-      `,
-      pendingPreparedBatch: sql`
-        SELECT id FROM ${conversationInputBatches} INDEXED BY conversation_input_batches_preparing_session_idx
-        WHERE ${conversationInputBatches.sessionId} = ${sessionId}
-          AND ${conversationInputBatches.dispatchState} = 'prepared'
-        LIMIT 1
-      `,
-      pendingPausedBatch: sql`
-        SELECT id FROM ${conversationInputBatches} INDEXED BY conversation_input_batches_paused_session_idx
-        WHERE ${conversationInputBatches.sessionId} = ${sessionId}
-          AND ${conversationInputBatches.dispatchState} = 'paused'
-        LIMIT 1
-      `,
-      activeTask: sql`
-        SELECT state_json AS stateJson FROM ${collaborationTasks} INDEXED BY collaboration_tasks_active_session
-        WHERE ${collaborationTasks.sessionId} = ${sessionId}
-          AND ${collaborationTasks.active} = 1
-        LIMIT 1
-      `,
-      retired: retiredRoleIds.map((retiredRoleId) => ({
-        retiredRoleId,
-        unsettledRun: sql`
-          SELECT id FROM ${agentRuns} INDEXED BY agent_runs_native_quit_unsettled_idx
-          WHERE ${agentRuns.sessionId} = ${sessionId}
-            AND ${agentRuns.forkSourceRunId} IS NULL
-            AND ((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned')
-              OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
-              OR (${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${agentRuns.nativeOutcome} IS NULL))
-            AND ${agentRuns.roleId} = ${retiredRoleId}
-            AND (${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
-              OR (${agentRuns.controlDisposition} <> 'abandoned'
-                AND ${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted')
-                AND ${agentRuns.nativeOutcome} IS NULL))
-          LIMIT 1
-        `,
-        pendingRebuildStage: sql`
-          SELECT id FROM ${nativeRebuildOperations} INDEXED BY native_rebuild_operations_one_pending_idx
-          WHERE ${nativeRebuildOperations.sessionId} = ${sessionId}
-            AND ${nativeRebuildOperations.roleId} = ${retiredRoleId}
-            AND ${nativeRebuildOperations.stage} IN ('preparing', 'creating', 'seeding', 'unconfirmed')
-          LIMIT 1
-        `,
-        pendingRebuildWork: sql`
-          SELECT id FROM ${nativeRebuildOperations} INDEXED BY native_rebuild_operations_unsettled_work_idx
-          WHERE ${nativeRebuildOperations.sessionId} = ${sessionId}
-            AND ${nativeRebuildOperations.roleId} = ${retiredRoleId}
-            AND ${nativeRebuildOperations.nativeWorkState} IN ('pending', 'unknown')
-          LIMIT 1
-        `,
-        context: sql`
-          SELECT
-            continuation_state AS continuationState,
-            recovery_action AS recoveryAction,
-            recovery_failure_kind AS recoveryFailureKind,
-            permission_requests_json AS permissionRequestsJson
-          FROM ${nativeAgentContexts}
-          WHERE ${nativeAgentContexts.sessionId} = ${sessionId}
-            AND ${nativeAgentContexts.roleId} = ${retiredRoleId}
-          LIMIT 1
-        `,
-      })),
-    }
-  }
-
-  private static assertSafeLeadCapabilityChange(
-    transaction: DrizzleTransaction,
-    sessionId: string,
-  ): void {
-    const activeLeadRun = transaction.get<{ id: string }>(sql`
-      SELECT id FROM ${agentRuns} INDEXED BY agent_runs_one_active_per_session
-      WHERE ${agentRuns.sessionId} = ${sessionId}
-        AND ${agentRuns.forkSourceRunId} IS NULL
-        AND ${agentRuns.controlDisposition} <> 'abandoned'
-        AND ${agentRuns.status} IN ('starting', 'running', 'recovering')
-        AND ${agentRuns.roleId} = ${LEAD_ROLE_ID}
-      LIMIT 1
-    `)
-    if (activeLeadRun) {
-      throw new SessionSettingsConflictError(
-        'Wait until the current Lead Agent turn finishes before changing Lead access level.',
-      )
-    }
-
-    const unsettledLeadWrite = transaction.get<{ id: string }>(sql`
-      SELECT id FROM ${agentRuns} INDEXED BY agent_runs_native_quit_unsettled_idx
-      WHERE ${agentRuns.sessionId} = ${sessionId}
-        AND ${agentRuns.forkSourceRunId} IS NULL
-        AND ((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned')
-          OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
-          OR (${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${agentRuns.nativeOutcome} IS NULL))
-        AND ${agentRuns.roleId} = ${LEAD_ROLE_ID}
-        AND ${agentRuns.turnWriteAccess} = 'write'
-        AND (
-          ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
-          OR (
-            ${agentRuns.controlDisposition} <> 'abandoned'
-            AND ${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted')
-            AND ${agentRuns.nativeOutcome} IS NULL
-          )
-        )
-      LIMIT 1
-    `)
-    if (unsettledLeadWrite) {
-      throw new SessionSettingsConflictError(
-        'Wait for the Lead Agent’s pending file-edit effects to settle before changing Lead access level.',
-      )
-    }
-  }
-
-  private static assertSafeRoleReplacement(
-    transaction: DrizzleTransaction,
-    sessionId: string,
-    retiredRoleIds: readonly string[],
-  ): void {
-    const queries = SessionRepository.replacementGateQueries(sessionId, retiredRoleIds)
-    const replacingLead = retiredRoleIds.includes(LEAD_ROLE_ID)
-    if (transaction.get<{ id: string }>(queries.activeRun)) {
-      throw new SessionSettingsConflictError(
-        'Wait until the current Agent turn finishes before replacing an Agent in this Session.',
-      )
-    }
-
-    if (transaction.get<{ id: string }>(queries.unreadyFork)) {
-      throw new SessionSettingsConflictError(
-        'Finish initializing the forked Session before replacing an Agent.',
-      )
-    }
-
-    if (replacingLead && transaction.get<{ id: string }>(queries.queuedInput)) {
-      throw new SessionSettingsConflictError(
-        'Send, return, or remove the queued message before replacing an Agent in this Session.',
-      )
-    }
-
-    if (replacingLead && transaction.get<{ id: string }>(queries.pendingRoute)) {
-      throw new SessionSettingsConflictError(
-        'Wait for the pending message sequence to finish before replacing an Agent in this Session.',
-      )
-    }
-
-    if (
-      replacingLead &&
-      (transaction.get<{ id: string }>(queries.pendingPreparedBatch) ||
-        transaction.get<{ id: string }>(queries.pendingPausedBatch))
-    ) {
-      throw new SessionSettingsConflictError(
-        'Finish or cancel the pending message preparation before replacing an Agent in this Session.',
-      )
-    }
-
-    if (replacingLead) {
-      const activeTask = transaction.get<{ stateJson: string }>(queries.activeTask)
-      if (activeTask) {
-        const parsedTask: unknown = JSON.parse(activeTask.stateJson)
-        const status =
-          typeof parsedTask === 'object' && parsedTask !== null
-            ? Reflect.get(parsedTask, 'status')
-            : undefined
-        const ending =
-          typeof parsedTask === 'object' && parsedTask !== null
-            ? Reflect.get(parsedTask, 'ending')
-            : undefined
-        if (status !== 'complete' && !ending) {
-          throw new SessionSettingsConflictError(
-            'Finish or end the current collaboration task before replacing the Lead Agent in this Session.',
-          )
-        }
-      }
-    }
-
-    for (const retired of queries.retired) {
-      if (transaction.get<{ id: string }>(retired.unsettledRun)) {
-        throw new SessionSettingsConflictError(
-          'Wait for the retiring role’s background effects and turn status to settle before replacing it.',
-        )
-      }
-
-      if (
-        transaction.get<{ id: string }>(retired.pendingRebuildStage) ||
-        transaction.get<{ id: string }>(retired.pendingRebuildWork)
-      ) {
-        throw new SessionSettingsConflictError(
-          'Finish or resolve the retiring role’s session rebuild before replacing it.',
-        )
-      }
-
-      const context = transaction.get<{
-        continuationState: string
-        recoveryAction: string | null
-        recoveryFailureKind: string | null
-        permissionRequestsJson: string | null
-      }>(retired.context)
-      if (context) {
-        const hasPendingPermission =
-          context.permissionRequestsJson !== null && context.permissionRequestsJson !== '[]'
-        if (
-          !isRetiredAgentRecoverySettled({
-            continuationState: context.continuationState,
-            recoveryAction: context.recoveryAction,
-            recoveryFailureKind: context.recoveryFailureKind,
-            hasPendingPermission,
-          })
-        ) {
-          throw new SessionSettingsConflictError(
-            'Resolve the retiring role’s pending approval, question, or recovery check before replacing it.',
-          )
-        }
-      }
-    }
+    return buildReplacementGateQueries(sessionId, retiredRoleIds)
   }
 
   savePermission(input: SessionPermissionSaveInput): SessionCatalogChange {
-    return this.database.transaction(() => {
-      const current = this.find(input.sessionId)
-      if (current?.parentSessionId) {
-        throw new SessionSettingsConflictError(
-          'Side chat settings are inherited from the parent Session.',
-        )
-      }
-      if (
-        !current ||
-        current.status === 'archived' ||
-        current.settingsRevision !== input.expectedRevision
-      )
-        throw new Error('Session settings changed. Reopen the permissions menu and try again.')
-      if (input.mode === 'full' && !input.confirmedFullAccess)
-        throw new Error('Full access requires explicit confirmation.')
-      if (input.agentId !== current.settings.lead.agentId) {
-        throw new SessionSettingsConflictError(
-          'Permissions can only be changed for the Session’s Lead Agent.',
-        )
-      }
-      const currentMode =
-        current.settings.lead.permissionMode ??
-        defaultLeadPermissionMode(current.settings.lead.agentId)
-      if (currentMode === input.mode) return this.change(input.sessionId)
-      return this.saveSettingsInternal(
-        input.sessionId,
-        {
-          lead: { ...current.settings.lead, permissionMode: input.mode },
-          roles: current.settings.roles.filter((role) => !role.retiredAt),
-        },
-        { allowPermissionMutation: true },
-      )
-    })
+    return saveSessionPermissionMutation(this.settingsHost(), input)
   }
 
   saveSpeed(input: SessionSpeedSaveInput): SessionCatalogChange {
-    return this.database.transaction(() => {
-      const current = this.find(input.sessionId)
-      if (current?.parentSessionId) {
-        throw new SessionSettingsConflictError(
-          'Side chat settings are inherited from the parent Session.',
-        )
-      }
-      if (
-        !current ||
-        current.status === 'archived' ||
-        current.settingsRevision !== input.expectedRevision
-      )
-        throw new Error('Session settings changed. Reopen the Speed menu and try again.')
-      if (input.agentId !== current.settings.lead.agentId) {
-        throw new SessionSettingsConflictError(
-          'Speed can only be changed for the Session’s Lead Agent.',
-        )
-      }
-      if ((current.settings.lead.speed ?? 'native') === input.speed)
-        return this.change(input.sessionId)
-      return this.saveSettings(input.sessionId, {
-        lead: { ...current.settings.lead, speed: input.speed },
-        roles: current.settings.roles.filter((role) => !role.retiredAt),
-      })
-    })
+    return saveSessionSpeedMutation(this.settingsHost(), input)
   }
 
   rename(sessionId: string, title: string): SessionCatalogChange {
@@ -2368,20 +1703,8 @@ export class SessionRepository {
     revision: number,
     settings: Pick<SessionSettings, 'lead'>,
     createdAt: string,
-  ): SettingsRevisionValues {
-    return {
-      sessionId,
-      revision,
-      leadAgentId: settings.lead.agentId,
-      leadModel: settings.lead.model,
-      leadEffort: settings.lead.effort,
-      leadSpeed: settings.lead.speed ?? 'native',
-      leadCapability: settings.lead.capability ?? 'write',
-      leadPermissionMode:
-        settings.lead.permissionMode ?? defaultLeadPermissionMode(settings.lead.agentId),
-      runningMessagePolicy: 'next_round',
-      createdAt,
-    }
+  ) {
+    return buildSessionSettingsRevisionValues(sessionId, revision, settings, createdAt)
   }
 
   private static toSession(

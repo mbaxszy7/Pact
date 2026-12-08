@@ -1,5 +1,5 @@
 /** Editor work and inverse history are operation budgets, independent of the Send text schema. */
-export const COMPOSER_EDIT_WORK_BYTES = 32 * 1024 * 1024
+const COMPOSER_EDIT_WORK_BYTES = 32 * 1024 * 1024
 export const COMPOSER_HISTORY_BYTES = 1024 * 1024
 export const COMPOSER_DRAFT_BYTES = 128 * 1024 * 1024
 export const COMPOSER_DRAFT_ITEMS = 512

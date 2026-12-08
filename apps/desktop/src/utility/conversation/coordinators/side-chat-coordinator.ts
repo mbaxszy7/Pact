@@ -34,7 +34,7 @@ import {
   PREPARATION_TIMEOUT_MS,
 } from '../conversation-types'
 
-export function stripLeadingMainToken(
+function stripLeadingMainToken(
   content: string,
   skills: NonNullable<ConversationSendInput['skills']>,
 ): { content: string; skills: NonNullable<ConversationSendInput['skills']> } {

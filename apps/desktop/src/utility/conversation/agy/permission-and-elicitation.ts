@@ -129,7 +129,7 @@ export function parseConfigOptions(raw: unknown): AcpConfigOptionEntry[] {
   return entries
 }
 
-export function collectAmbiguousPermissionOptionIds(options: readonly unknown[]): Set<string> {
+function collectAmbiguousPermissionOptionIds(options: readonly unknown[]): Set<string> {
   const seen = new Set<string>()
   const duplicates = new Set<string>()
   for (const option of options) {
@@ -276,7 +276,7 @@ export function buildAgyPermissionCard(
   }
 }
 
-export function choicesFromAgySchema(
+function choicesFromAgySchema(
   schema: Record<string, unknown>,
 ): NonNullable<NativeInputField['options']> | undefined {
   const source = schema.enum ?? schema.oneOf ?? schema.anyOf
@@ -307,7 +307,7 @@ export function choicesFromAgySchema(
   return choices
 }
 
-export function parseAgyFormField(id: string, raw: unknown, required: boolean): NativeInputField {
+function parseAgyFormField(id: string, raw: unknown, required: boolean): NativeInputField {
   if (
     !isPlainObject(raw) ||
     '$ref' in raw ||

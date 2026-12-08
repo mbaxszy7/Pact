@@ -19,6 +19,7 @@ import {
   NATIVE_PERMISSION_TIMEOUT_MS,
 } from '@pact/contracts'
 
+import type { ComposerMention } from './composer-document'
 import type { DraftImage } from './image-client'
 
 import { unwrapRpcResult } from '../../rpc-result'
@@ -152,13 +153,13 @@ export const EMPTY_ACTIVITY_META: ConversationWindow['activityMeta'] = {}
 export const EMPTY_COMPOSER_IMAGES: readonly DraftImage[] = []
 export const EMPTY_COMPOSER_SKILLS: SkillSelection[] = []
 export const bodyTextEncoder = new TextEncoder()
-export const MAX_SENT_COMMENTS = CONVERSATION_PAGE_ITEMS * 3
-export const MAX_SENT_COMMENT_PAGES = Math.ceil(MAX_SENT_COMMENTS / CONVERSATION_PAGE_ITEMS)
-export const MAX_SENT_COMMENT_BYTES = 48 * 1024 * 3
+const MAX_SENT_COMMENTS = CONVERSATION_PAGE_ITEMS * 3
+const MAX_SENT_COMMENT_PAGES = Math.ceil(MAX_SENT_COMMENTS / CONVERSATION_PAGE_ITEMS)
+const MAX_SENT_COMMENT_BYTES = 48 * 1024 * 3
 export const INITIAL_SYNC_TIMEOUT_MS = 15_000
 export const INLINE_INPUT_BYTES = 64 * 1024
-export const INPUT_UPLOAD_TIMEOUT_MS = 10_000
-export const INPUT_UPLOAD_CHARS = 8192
+const INPUT_UPLOAD_TIMEOUT_MS = 10_000
+const INPUT_UPLOAD_CHARS = 8192
 export const MAX_PENDING_SYNC_MAIN_SESSIONS = 32
 
 export interface PendingSyncMain {
@@ -542,7 +543,7 @@ export function liveNativeDraft(
   )
 }
 
-export type ConversationComposerMention = import('./composer-document').ComposerMention
+export type ConversationComposerMention = ComposerMention
 
 export interface ConversationComposerDraft {
   userInformation?: import('@pact/contracts').UserInformationDeclaration | undefined

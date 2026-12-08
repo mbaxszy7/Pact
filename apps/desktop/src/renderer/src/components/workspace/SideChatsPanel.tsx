@@ -21,7 +21,7 @@ import type { useSideChats } from './useSideChats'
 import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
 import { SideChatStage } from './SideChatStage'
 
-export const SIDE_CHAT_ROW_HEIGHT = 84
+const SIDE_CHAT_ROW_HEIGHT = 84
 const DEFAULT_VIEWPORT_HEIGHT = 672
 const MAX_DOM_ROWS = 100
 

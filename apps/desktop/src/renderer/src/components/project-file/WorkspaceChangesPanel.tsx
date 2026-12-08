@@ -68,11 +68,7 @@ import {
 } from './workspace-changes-helpers'
 import { WorktreeDeliveryBar, type WorktreeDeliveryBarProps } from './WorktreeDeliveryBar'
 
-export type {
-  WorkspaceChangesCommentOptions,
-  WorkspaceChangesNavigationTarget,
-  WorkspaceChangesPanelState,
-}
+export type { WorkspaceChangesPanelState }
 
 const ProjectCodeViewer = lazy(async () => {
   const module = await import('./ProjectCodeViewer')

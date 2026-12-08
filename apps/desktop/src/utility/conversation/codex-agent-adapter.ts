@@ -51,7 +51,6 @@ import { CodexConnectionManager } from './codex/connection-and-settings'
 import { CodexLifecycleCoordinator } from './codex/fork-and-rebuild'
 import { CodexTurnSession } from './codex/turn-session'
 import {
-  CODEX_INITIALIZATION_TIMEOUT_MS,
   CODEX_THREAD_RPC_TIMEOUT_MS,
   CODEX_TITLE_TIMEOUT_MS,
   CODEX_TURN_ACCEPT_TIMEOUT_MS,
@@ -83,14 +82,12 @@ import { NATIVE_OWNER_WORKING_BYTES, NativeWorkingMemory } from './native-workin
 import { PactPeerToolServer } from './pact-peer-tool-server'
 
 export {
-  CODEX_INITIALIZATION_TIMEOUT_MS,
   CODEX_THREAD_RPC_TIMEOUT_MS,
   CODEX_TITLE_TIMEOUT_MS,
   CODEX_TURN_ACCEPT_TIMEOUT_MS,
   acceptsCodexReroute,
   resolveCodexThreadConfiguration,
   resolveLoadedCodexConfiguration,
-  type CodexRunConfiguration,
 }
 
 export class CodexAgentAdapter implements AgentAdapter {

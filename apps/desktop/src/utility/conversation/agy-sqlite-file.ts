@@ -33,7 +33,7 @@ export interface AgySqliteFileIdentity {
   readonly ctimeNs: string
 }
 
-export interface AgyLockedViewVerifyResult {
+interface AgyLockedViewVerifyResult {
   readonly unchanged: boolean
   readonly reason?: string
 }
@@ -246,22 +246,11 @@ let cachedBinding: NativeAgySqliteFileBinding | undefined
 let cachedIdentity: AgySqliteFileModuleIdentity | undefined
 let activeTestHooks: AgySqliteFileTestHooks | undefined
 let activeOpenViewCount = 0
-let embeddedMetaOverrideForTesting: unknown = Symbol.for('pact.agy.unconfigured')
 
 export function setAgySqliteFileTestHooksForTesting(
   hooks: AgySqliteFileTestHooks | undefined,
 ): void {
   activeTestHooks = hooks
-}
-
-export function resetAgySqliteFileLoaderForTesting(): void {
-  cachedBinding = undefined
-  cachedIdentity = undefined
-  embeddedMetaOverrideForTesting = Symbol.for('pact.agy.unconfigured')
-}
-
-export function setEmbeddedAgySqliteFileMetaForTesting(meta: unknown): void {
-  embeddedMetaOverrideForTesting = meta
 }
 
 export function getOpenAgySqliteViewCountForTesting(): number {
@@ -336,11 +325,7 @@ function parseMetadataRecord(raw: unknown, sourceLabel: string): VerifiedAddonMe
 
 function getEmbeddedMetadata(): VerifiedAddonMetadata | null {
   const raw =
-    embeddedMetaOverrideForTesting !== Symbol.for('pact.agy.unconfigured')
-      ? embeddedMetaOverrideForTesting
-      : typeof __PACT_AGY_SQLITE_FILE_META__ !== 'undefined'
-        ? __PACT_AGY_SQLITE_FILE_META__
-        : null
+    typeof __PACT_AGY_SQLITE_FILE_META__ !== 'undefined' ? __PACT_AGY_SQLITE_FILE_META__ : null
   if (raw === null || raw === undefined) return null
   return parseMetadataRecord(raw, 'embedded metadata')
 }

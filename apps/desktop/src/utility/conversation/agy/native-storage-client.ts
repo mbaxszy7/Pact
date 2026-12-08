@@ -21,7 +21,7 @@ export function resolveEffectiveAgyAppDataDir(env: NodeJS.ProcessEnv = process.e
   return resolveAgyAppDataDir(env)
 }
 
-export interface AgyColdLoadConfirmInput {
+interface AgyColdLoadConfirmInput {
   cwd: string
   appDataDir?: string | undefined
   storageRoot?: string | undefined

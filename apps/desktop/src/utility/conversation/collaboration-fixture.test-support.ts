@@ -8,7 +8,7 @@ import {
   type RuntimeAgentId,
 } from '@pact/contracts'
 
-export function planAuthorization(
+function planAuthorization(
   runId: string,
   taskId: string,
   actor: RuntimeAgentId,

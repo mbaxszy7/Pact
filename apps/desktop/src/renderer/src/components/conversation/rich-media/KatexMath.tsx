@@ -119,7 +119,7 @@ export function splitMathSegments(text: string): MathSegment[] | null {
   return segments
 }
 
-export function renderKatexHtml(expr: string, displayMode: boolean): string {
+function renderKatexHtml(expr: string, displayMode: boolean): string {
   return renderToString(expr, {
     displayMode,
     throwOnError: false,

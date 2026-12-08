@@ -6,7 +6,6 @@ import { Worker } from 'node:worker_threads'
 import type { ProjectCatalogRepository } from '@pact/persistence'
 
 import {
-  MAX_PROJECT_SCRIPT_TAIL_BYTES,
   MAX_TERMINAL_COLS,
   MAX_TERMINAL_OUTPUT_CHUNK_BYTES,
   MAX_TERMINAL_ROWS,
@@ -58,6 +57,24 @@ import {
   resolveUserShell,
   TerminalHelperClient,
 } from './terminal-helper-client'
+import {
+  readTerminalPlainTail,
+  resolveTerminalTailWaiters,
+  runTerminalScriptCommand,
+  selectReusableScriptTerminal,
+  type ReusableScriptTerminalCandidate,
+  type RunScriptCommandInput,
+  type RunScriptCommandResult,
+  type TerminalScriptExecutionHost,
+  type TerminalTargetResolution,
+} from './terminal-script-execution'
+
+export {
+  selectReusableScriptTerminal,
+  type ReusableScriptTerminalCandidate,
+  type RunScriptCommandInput,
+  type RunScriptCommandResult,
+}
 
 const DEFAULT_COLS = 80
 const DEFAULT_ROWS = 24
@@ -134,12 +151,6 @@ interface ManagedTerminalEntry {
   suppressOutputPump?: boolean | undefined
 }
 
-export interface TerminalTargetResolution {
-  readonly cwd: string
-  readonly worktreeId: string | null
-  readonly worktreeBranch: string | null
-}
-
 export interface TerminalManagerOptions {
   projectCatalog: ProjectCatalogRepository
   helperExecutablePath?: string | undefined
@@ -160,63 +171,6 @@ export interface TerminalManagerOptions {
 
 export interface TerminalDisposeSummary {
   unconfirmedCount: number
-}
-
-export type ReusableScriptTerminalCandidate = TerminalSummary & {
-  readonly interactiveTouched?: boolean | undefined
-  readonly cwdPotentiallyChanged?: boolean | undefined
-  readonly scriptDispatchBusy?: boolean | undefined
-}
-
-/**
- * Pure terminal selection policy for Project Quick Scripts:
- * reuses ONLY a provably clean, idle (`state === 'running' && !hasActiveChild`) terminal whose
- * canonical `cwd` matches `targetCwd` and has no interactive edits, directory change, or in-flight
- * script dispatch (preferring `activeTerminalId`, else lowest `index`). Busy, dirty, exited,
- * closing, or different-CWD (e.g. main vs worktree) terminals are never hijacked.
- */
-export function selectReusableScriptTerminal<T extends ReusableScriptTerminalCandidate>(
-  terminals: readonly T[],
-  targetCwd: string,
-  activeTerminalId: string | null,
-): T | undefined {
-  const eligible = terminals
-    .filter(
-      (terminal) =>
-        terminal.state === 'running' &&
-        !terminal.hasActiveChild &&
-        !terminal.interactiveTouched &&
-        !terminal.cwdPotentiallyChanged &&
-        !terminal.scriptDispatchBusy &&
-        terminal.cwd === targetCwd,
-    )
-    .toSorted((a, b) => a.index - b.index)
-  if (eligible.length === 0) return undefined
-  if (activeTerminalId) {
-    const active = eligible.find((terminal) => terminal.id === activeTerminalId)
-    if (active) return active
-  }
-  return eligible[0]
-}
-
-const SCRIPT_DISPATCH_COOLDOWN_MS = 1_000
-const SCRIPT_CWD_CHANGE_RE = /\b(cd|chdir|pushd|popd|set-location|sl|read|read-host)\b/iu
-
-export interface RunScriptCommandInput {
-  readonly projectId: string
-  readonly sessionId?: string | undefined
-  readonly target?: 'session_workspace' | 'main_directory' | undefined
-  readonly title: string
-  readonly cols?: number | undefined
-  readonly rows?: number | undefined
-  /** Invoked synchronously right before PTY write to verify script version & retrieve command. */
-  readonly resolveCommand: () => RpcResult<string>
-}
-
-export interface RunScriptCommandResult {
-  readonly terminal: TerminalSummary
-  readonly reusedTerminal: boolean
-  readonly executedCommand: string
 }
 
 function closeAllTerminalDirectPorts(list?: readonly TerminalDirectPortLike[]): void {
@@ -1225,450 +1179,50 @@ export class TerminalManager {
     }
   }
 
+  private scriptExecutionHost(): TerminalScriptExecutionHost<ManagedTerminalEntry> {
+    return {
+      isDisposed: () => this.disposed,
+      isQuitSealed: () => this.options.isQuitSealed(),
+      projectCatalog: this.options.projectCatalog,
+      isProjectArchiveLocked: (projectId) => this.isProjectArchiveLocked(projectId),
+      isWorktreeArchiveLocked: (worktreeId) => this.isWorktreeArchiveLocked(worktreeId),
+      ...(this.options.resolveTerminalTarget
+        ? { resolveTerminalTarget: this.options.resolveTerminalTarget }
+        : {}),
+      ...(this.options.onMissingWorktree
+        ? { onMissingWorktree: this.options.onMissingWorktree }
+        : {}),
+      ...(this.options.isSessionOrWorktreeBusy
+        ? { isSessionOrWorktreeBusy: this.options.isSessionOrWorktreeBusy }
+        : {}),
+      terminals: this.terminals,
+      activeByProject: this.activeByProject,
+      workerRequestTimeoutMs: WORKER_REQUEST_TIMEOUT_MS,
+      createForScript: (createInput) =>
+        this.createInternal(createInput, { reserveForScript: true }),
+      shutdownEntry: (entry, shutdownOptions) => this.shutdownEntry(entry, shutdownOptions),
+      requestWorkerTail: (terminalId, maxBytes) =>
+        this.requestWorker('tail', {
+          type: 'tail',
+          terminalId,
+          maxBytes,
+        }),
+    }
+  }
+
   /**
    * Authoritative, single-owner script execution path for Project Quick Scripts.
-   * Enforces identical workspace admission checks (archive locks, busy worktrees, explicit
-   * session_workspace validation, canonical CWD verification) across BOTH clean-idle terminal
-   * reuse and reserved new-terminal spawning, re-validating `resolveCommand()` synchronously
-   * immediately before writing to the PTY.
    */
   async runScriptCommand(input: RunScriptCommandInput): Promise<RpcResult<RunScriptCommandResult>> {
-    const checkWorkspaceAdmission = (): RpcResult<TerminalTargetResolution> => {
-      if (this.disposed || this.options.isQuitSealed()) {
-        return {
-          ok: false,
-          error: {
-            code: 'CONFLICT',
-            message: 'Pact is preparing to exit. Cancel Exit before running scripts.',
-          },
-        }
-      }
-      if (this.isProjectArchiveLocked(input.projectId)) {
-        return {
-          ok: false,
-          error: {
-            code: 'WORKSPACE_BUSY',
-            message: 'This Project is being archived. Wait until archiving settles.',
-          },
-        }
-      }
-      const project = this.options.projectCatalog.find(input.projectId)
-      if (!project || project.archivedAt) {
-        return {
-          ok: false,
-          error: {
-            code: 'CONTEXT_UNAVAILABLE',
-            message: 'Select an active Project before running a script.',
-          },
-        }
-      }
-      const targetResolution: TerminalTargetResolution = this.options.resolveTerminalTarget
-        ? this.options.resolveTerminalTarget(input.projectId, input.sessionId, input.target)
-        : { cwd: project.directoryPath, worktreeId: null, worktreeBranch: null }
-      if (!targetResolution.cwd) {
-        return {
-          ok: false,
-          error: {
-            code: 'CONTEXT_UNAVAILABLE',
-            message: 'Target Session workspace is unavailable for this Project.',
-          },
-        }
-      }
-      if (
-        targetResolution.worktreeId &&
-        this.isWorktreeArchiveLocked(targetResolution.worktreeId)
-      ) {
-        return {
-          ok: false,
-          error: {
-            code: 'WORKSPACE_BUSY',
-            message: 'This worktree is being archived or removed. Wait until archiving settles.',
-          },
-        }
-      }
-      if (this.options.isSessionOrWorktreeBusy?.(input.sessionId, targetResolution.worktreeId)) {
-        return {
-          ok: false,
-          error: {
-            code: 'WORKSPACE_BUSY',
-            message: 'This Session’s workspace is being updated. Try again in a moment.',
-          },
-        }
-      }
-      return { ok: true, value: targetResolution }
-    }
-
-    const initialAdmission = checkWorkspaceAdmission()
-    if (!initialAdmission.ok) return initialAdmission
-
-    let canonicalTargetCwd: string
-    try {
-      canonicalTargetCwd = await realpath(initialAdmission.value.cwd)
-      const dirStat = await stat(canonicalTargetCwd)
-      if (!dirStat.isDirectory() || canonicalTargetCwd !== initialAdmission.value.cwd) {
-        return {
-          ok: false,
-          error: {
-            code: 'CONTEXT_UNAVAILABLE',
-            message: 'Target workspace directory is invalid or changed.',
-          },
-        }
-      }
-    } catch (dirError) {
-      if (
-        initialAdmission.value.worktreeId &&
-        dirError &&
-        typeof dirError === 'object' &&
-        'code' in dirError &&
-        dirError.code === 'ENOENT'
-      ) {
-        this.options.onMissingWorktree?.(initialAdmission.value.worktreeId)
-      }
-      return {
-        ok: false,
-        error: {
-          code: 'CONTEXT_UNAVAILABLE',
-          message: 'Target workspace directory is unavailable on disk.',
-        },
-      }
-    }
-
-    const afterPathAdmission = checkWorkspaceAdmission()
-    if (!afterPathAdmission.ok) return afterPathAdmission
-    if (
-      afterPathAdmission.value.cwd !== initialAdmission.value.cwd ||
-      afterPathAdmission.value.worktreeId !== initialAdmission.value.worktreeId
-    ) {
-      return {
-        ok: false,
-        error: {
-          code: 'CONFLICT',
-          message: 'Target workspace changed while preparing to run the script.',
-        },
-      }
-    }
-
-    // Attempt clean, provably idle same-CWD terminal reuse synchronously (zero await before write).
-    const now = Date.now()
-    const candidates: ReusableScriptTerminalCandidate[] = []
-    for (const entry of this.terminals.values()) {
-      if (entry.summary.projectId !== input.projectId) continue
-      candidates.push({
-        ...entry.summary,
-        interactiveTouched: entry.interactiveTouched,
-        cwdPotentiallyChanged: entry.cwdPotentiallyChanged,
-        scriptDispatchBusy:
-          entry.scriptDispatchInFlight ||
-          now < entry.scriptDispatchCooldownUntilMs ||
-          Boolean(entry.closingPromise) ||
-          entry.workerFaulted ||
-          entry.memoryExceeded,
-      })
-    }
-    const recordedActive = this.activeByProject.get(input.projectId) ?? null
-    const reusable = selectReusableScriptTerminal(candidates, canonicalTargetCwd, recordedActive)
-    if (reusable) {
-      const entry = this.terminals.get(reusable.id)
-      if (
-        entry &&
-        !entry.closingPromise &&
-        entry.summary.state === 'running' &&
-        !entry.summary.hasActiveChild &&
-        !entry.interactiveTouched &&
-        !entry.cwdPotentiallyChanged &&
-        !entry.scriptDispatchInFlight &&
-        now >= entry.scriptDispatchCooldownUntilMs &&
-        !entry.workerFaulted &&
-        !entry.memoryExceeded
-      ) {
-        const resolvedCmd = input.resolveCommand()
-        if (!resolvedCmd.ok) return resolvedCmd
-        const trimmed = resolvedCmd.value.trim()
-        if (!trimmed || /[\0\r\n]/u.test(trimmed)) {
-          return {
-            ok: false,
-            error: {
-              code: 'VALIDATION',
-              message: 'Script command must be a single line without null or newline characters.',
-            },
-          }
-        }
-        entry.scriptDispatchInFlight = true
-        entry.scriptDispatchCooldownUntilMs = now + SCRIPT_DISPATCH_COOLDOWN_MS
-        const written = entry.helper.writeInput(`${trimmed}\r`)
-        entry.scriptDispatchInFlight = false
-        if (written) {
-          if (SCRIPT_CWD_CHANGE_RE.test(trimmed)) entry.cwdPotentiallyChanged = true
-          this.activeByProject.set(entry.summary.projectId, entry.summary.id)
-          return {
-            ok: true,
-            value: {
-              terminal: entry.summary,
-              reusedTerminal: true,
-              executedCommand: trimmed,
-            },
-          }
-        }
-        entry.scriptDispatchCooldownUntilMs = 0
-      }
-    }
-
-    // Spawn an exclusively reserved terminal bound to the verified target CWD.
-    const created = await this.createInternal(
-      {
-        projectId: input.projectId,
-        requestId: randomUUID(),
-        title: input.title,
-        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
-        ...(input.target ? { target: input.target } : {}),
-        ...(input.cols !== undefined ? { cols: input.cols } : {}),
-        ...(input.rows !== undefined ? { rows: input.rows } : {}),
-      },
-      { reserveForScript: true },
-    )
-    if (!created.ok) return created
-
-    const entry = this.terminals.get(created.value.id)
-    if (!entry) {
-      return {
-        ok: false,
-        error: { code: 'CONFLICT', message: 'Terminal closed before script could start.' },
-      }
-    }
-    let committedWrite = false
-    try {
-      const postCreateAdmission = checkWorkspaceAdmission()
-      if (!postCreateAdmission.ok) return postCreateAdmission
-      if (
-        postCreateAdmission.value.cwd !== initialAdmission.value.cwd ||
-        postCreateAdmission.value.worktreeId !== initialAdmission.value.worktreeId ||
-        entry.summary.cwd !== canonicalTargetCwd
-      ) {
-        return {
-          ok: false,
-          error: {
-            code: 'CONFLICT',
-            message: 'Target workspace changed while the terminal was starting.',
-          },
-        }
-      }
-      if (
-        entry.closingPromise ||
-        entry.summary.state !== 'running' ||
-        entry.summary.hasActiveChild ||
-        entry.workerFaulted ||
-        entry.memoryExceeded
-      ) {
-        return {
-          ok: false,
-          error: { code: 'CONFLICT', message: 'Terminal session is not ready to accept input.' },
-        }
-      }
-      const resolvedCmd = input.resolveCommand()
-      if (!resolvedCmd.ok) return resolvedCmd
-      const trimmed = resolvedCmd.value.trim()
-      if (!trimmed || /[\0\r\n]/u.test(trimmed)) {
-        return {
-          ok: false,
-          error: {
-            code: 'VALIDATION',
-            message: 'Script command must be a single line without null or newline characters.',
-          },
-        }
-      }
-      entry.scriptDispatchCooldownUntilMs = Date.now() + SCRIPT_DISPATCH_COOLDOWN_MS
-      const written = entry.helper.writeInput(`${trimmed}\r`)
-      if (!written) {
-        entry.scriptDispatchCooldownUntilMs = 0
-        return {
-          ok: false,
-          error: {
-            code: 'RUNTIME_UNAVAILABLE',
-            message: 'Terminal process pipe is unavailable; command was not written.',
-          },
-        }
-      }
-      committedWrite = true
-      if (SCRIPT_CWD_CHANGE_RE.test(trimmed)) entry.cwdPotentiallyChanged = true
-      this.activeByProject.set(entry.summary.projectId, entry.summary.id)
-      return {
-        ok: true,
-        value: {
-          terminal: entry.summary,
-          reusedTerminal: false,
-          executedCommand: trimmed,
-        },
-      }
-    } finally {
-      entry.scriptDispatchInFlight = false
-      if (!committedWrite && this.terminals.get(entry.summary.id) === entry) {
-        // Release exclusively spawned empty terminal if pre-write admission or version check failed.
-        void this.shutdownEntry(entry, {
-          force: true,
-          graceMs: 0,
-          deadlineMs: 1_000,
-          reason: 'closed',
-        }).catch(() => undefined)
-      }
-    }
+    return runTerminalScriptCommand(this.scriptExecutionHost(), input)
   }
 
   private resolveTailWaiters(entry: ManagedTerminalEntry, forceAll = false): void {
-    if (entry.pendingTailWaiters.length === 0) return
-    const remaining: Array<{ targetSeq: number; resolve: () => void }> = []
-    for (const waiter of entry.pendingTailWaiters) {
-      if (forceAll || entry.ackedOutputSeq >= waiter.targetSeq) {
-        waiter.resolve()
-      } else {
-        remaining.push(waiter)
-      }
-    }
-    entry.pendingTailWaiters = remaining
-  }
-
-  private waitForOutputAck(entry: ManagedTerminalEntry, targetSeq: number): Promise<boolean> {
-    if (entry.ackedOutputSeq >= targetSeq) return Promise.resolve(true)
-    return new Promise((resolve) => {
-      let settled = false
-      const finish = (ok: boolean): void => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        entry.pendingTailWaiters = entry.pendingTailWaiters.filter((item) => item !== waiter)
-        resolve(ok)
-      }
-      const waiter = {
-        targetSeq,
-        resolve: () => finish(entry.ackedOutputSeq >= targetSeq),
-      }
-      const timer = setTimeout(() => finish(false), WORKER_REQUEST_TIMEOUT_MS)
-      entry.pendingTailWaiters.push(waiter)
-    })
+    resolveTerminalTailWaiters(entry, forceAll)
   }
 
   async readPlainTail(input: TerminalTailReadInput): Promise<RpcResult<TerminalTailReadResult>> {
-    const entry = this.terminals.get(input.terminalId)
-    if (!entry) {
-      return {
-        ok: false,
-        error: { code: 'CONTEXT_UNAVAILABLE', message: 'Terminal session was not found.' },
-      }
-    }
-    if (entry.workerFaulted || entry.memoryExceeded) {
-      return {
-        ok: false,
-        error: { code: 'CONTEXT_UNAVAILABLE', message: 'Terminal output buffer is unavailable.' },
-      }
-    }
-    if (!entry.workerCreated) {
-      if (entry.enqueuedOutputSeq > 0 || entry.outputBufferDegraded) {
-        return {
-          ok: false,
-          error: {
-            code: 'CONTEXT_UNAVAILABLE',
-            message: 'Terminal output buffer is recovering or unavailable.',
-          },
-        }
-      }
-      return {
-        ok: true,
-        value: {
-          terminalId: input.terminalId,
-          text: '',
-          truncated: false,
-          exitCode: entry.summary.exitCode ?? null,
-        },
-      }
-    }
-
-    const startEpoch = entry.summary.inputEpoch
-    const targetSeq = entry.enqueuedOutputSeq
-    if (entry.ackedOutputSeq < targetSeq) {
-      const acked = await this.waitForOutputAck(entry, targetSeq)
-      if (!acked) {
-        return {
-          ok: false,
-          error: {
-            code: 'CONTEXT_UNAVAILABLE',
-            message: 'Timed out waiting for terminal output buffer to catch up.',
-          },
-        }
-      }
-    }
-    if (
-      this.disposed ||
-      this.terminals.get(input.terminalId) !== entry ||
-      entry.summary.inputEpoch !== startEpoch ||
-      !entry.workerCreated ||
-      entry.workerFaulted ||
-      entry.memoryExceeded
-    ) {
-      return {
-        ok: false,
-        error: {
-          code: 'CONTEXT_UNAVAILABLE',
-          message: 'Terminal output buffer changed or became unavailable.',
-        },
-      }
-    }
-    const maxBytes = Math.min(
-      MAX_PROJECT_SCRIPT_TAIL_BYTES,
-      Math.max(256, Math.trunc(input.maxBytes ?? MAX_PROJECT_SCRIPT_TAIL_BYTES)),
-    )
-    try {
-      const rawReply = await this.requestWorker('tail', {
-        type: 'tail',
-        terminalId: input.terminalId,
-        maxBytes,
-      })
-      if (
-        this.disposed ||
-        this.terminals.get(input.terminalId) !== entry ||
-        entry.summary.inputEpoch !== startEpoch ||
-        !entry.workerCreated ||
-        entry.workerFaulted ||
-        entry.memoryExceeded
-      ) {
-        return {
-          ok: false,
-          error: {
-            code: 'CONTEXT_UNAVAILABLE',
-            message: 'Terminal output buffer changed while reading tail output.',
-          },
-        }
-      }
-      const replyText: unknown =
-        rawReply && typeof rawReply === 'object' ? Reflect.get(rawReply, 'text') : undefined
-      const replyTruncated: unknown =
-        rawReply && typeof rawReply === 'object' ? Reflect.get(rawReply, 'truncated') : undefined
-      if (typeof replyText !== 'string' || typeof replyTruncated !== 'boolean') {
-        return {
-          ok: false,
-          error: { code: 'INTERNAL', message: 'Invalid terminal worker tail response.' },
-        }
-      }
-      const tailDegraded =
-        entry.outputBufferDegraded ||
-        entry.outputFeedGapDetected ||
-        entry.ackedOutputSeq < targetSeq
-      return {
-        ok: true,
-        value: {
-          terminalId: input.terminalId,
-          text: replyText,
-          truncated: replyTruncated || tailDegraded,
-          exitCode: entry.summary.exitCode ?? null,
-        },
-      }
-    } catch (error) {
-      return {
-        ok: false,
-        error: {
-          code: 'INTERNAL',
-          message: error instanceof Error ? error.message : 'Could not read terminal tail output.',
-        },
-      }
-    }
+    return readTerminalPlainTail(this.scriptExecutionHost(), input)
   }
 
   listBlockingProjectSummaries(projectId: string): TerminalQuitSummaryRow[] {

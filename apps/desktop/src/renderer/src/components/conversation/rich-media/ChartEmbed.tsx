@@ -2,9 +2,9 @@ import { useMemo, useState } from 'react'
 
 import { useI18n } from '../../../i18n/LocaleProvider'
 
-export type DeclarativeChartType = 'bar' | 'line' | 'area' | 'pie' | 'donut'
+type DeclarativeChartType = 'bar' | 'line' | 'area' | 'pie' | 'donut'
 
-export interface DeclarativeChartDatum {
+interface DeclarativeChartDatum {
   label: string
   value: number
   color?: string | undefined

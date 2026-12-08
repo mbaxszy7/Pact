@@ -81,4 +81,3 @@ export const enFoundationCatalog = {
 } as const
 
 export type FoundationCatalog = typeof enFoundationCatalog
-export type FoundationCatalogKey = keyof FoundationCatalog

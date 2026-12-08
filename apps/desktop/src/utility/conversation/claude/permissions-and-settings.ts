@@ -906,7 +906,7 @@ export function describeTool(
   }
 }
 
-export function humanizeToolName(value: string): string {
+function humanizeToolName(value: string): string {
   return value
     .replace(/([a-z0-9])([A-Z])/gu, '$1 $2')
     .replace(/[_-]+/gu, ' ')

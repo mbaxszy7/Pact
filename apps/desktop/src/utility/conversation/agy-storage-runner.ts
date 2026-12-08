@@ -79,7 +79,7 @@ export interface AgyStorageHandle<T> {
   cancel(): void
 }
 
-export interface AgyStorageJobPort {
+interface AgyStorageJobPort {
   onMessage(listener: (message: unknown) => void): void
   postMessage(message: object): void
   close(): void

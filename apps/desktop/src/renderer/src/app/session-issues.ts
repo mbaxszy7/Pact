@@ -5,11 +5,11 @@ import type {
   SessionIssues,
 } from '@pact/contracts'
 
-export function isBlockingSessionIssuePhase(phase: SessionIssue['phase']): boolean {
+function isBlockingSessionIssuePhase(phase: SessionIssue['phase']): boolean {
   return phase !== 'resolved' && phase !== 'warning'
 }
 
-export function isRequiredSessionIssue(issue: SessionIssue): boolean {
+function isRequiredSessionIssue(issue: SessionIssue): boolean {
   return isBlockingSessionIssuePhase(issue.phase) || issue.abandon
 }
 

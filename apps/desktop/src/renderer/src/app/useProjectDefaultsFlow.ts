@@ -10,7 +10,7 @@ import {
   unwrapRpcResult,
 } from '../query-client'
 
-export const projectDefaultsQueryKeys = {
+const projectDefaultsQueryKeys = {
   editor: (projectId: string) => ['project-session-defaults', 'editor', projectId] as const,
 }
 

@@ -60,11 +60,7 @@ import {
   type AgyAgentAdapterOptions,
   type AgyCompletedPactPublishPlanCall,
   type AgyNativeStorageClient,
-  type AgyRebuildSeedChunkRecord,
-  type AgyRebuildSeedWriteResult,
-  type AgySteerConsumptionReceipt,
   type AgySteerEntry,
-  type OwnedAgyProbeProcess,
   type SessionModeState,
 } from './agy/types'
 import { NativeCheckOperation } from './native-check-operation'
@@ -84,10 +80,6 @@ export {
   type AgyAgentAdapterOptions,
   type AgyCompletedPactPublishPlanCall,
   type AgyNativeStorageClient,
-  type AgyRebuildSeedChunkRecord,
-  type AgyRebuildSeedWriteResult,
-  type AgySteerConsumptionReceipt,
-  type OwnedAgyProbeProcess,
 }
 
 export class AgyAgentAdapter implements AgentAdapter {

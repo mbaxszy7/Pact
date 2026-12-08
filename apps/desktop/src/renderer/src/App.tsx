@@ -56,11 +56,7 @@ import { formatWorktreeEnvSkipNotice } from './components/workspace/worktree-ui-
 import { useI18n } from './i18n/LocaleProvider'
 import { projectCatalogQueryKeys, sessionWorkspaceQueryKeys } from './query-client'
 
-export {
-  isBlockingSessionIssuePhase,
-  isRequiredSessionIssue,
-  requiredAgentsForSession,
-} from './app/session-issues'
+export { requiredAgentsForSession } from './app/session-issues'
 
 function App(): React.JSX.Element {
   const { t } = useI18n()

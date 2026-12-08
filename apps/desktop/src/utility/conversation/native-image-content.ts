@@ -32,12 +32,6 @@ export function setPromptCutoffSupplement(
   promptCutoffSupplements.set(envelope, supplement)
 }
 
-export function getPromptCutoffSupplement(
-  envelope: AgentPromptEnvelope,
-): PromptCutoffSupplement | undefined {
-  return promptCutoffSupplements.get(envelope)
-}
-
 export type CutoffSourceNavigator = (cutoffId: string) => CodexCollaborationSourceWireRead
 
 const PACT_CONTEXT_HEADER =
@@ -80,7 +74,7 @@ function buildCutoffSupplementSections(
   return sections
 }
 
-export function serializeAgentPromptEnvelopeWithCutoffs(
+function serializeAgentPromptEnvelopeWithCutoffs(
   envelope: AgentPromptEnvelope,
   navigate?: AgentSourceNavigation,
   navigateCutoff?: CutoffSourceNavigator,

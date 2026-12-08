@@ -6,7 +6,7 @@ export interface LogicalPayloadByteLimits {
 }
 export type LogicalPayloadProfile = 'plain-dto' | 'monaco-clone-data'
 
-export type LogicalPayloadIncompleteReason =
+type LogicalPayloadIncompleteReason =
   | 'invalid_limits'
   | 'byte_limit'
   | 'node_limit'

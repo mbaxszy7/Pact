@@ -40,7 +40,7 @@ import {
   type ComposerListIndex,
 } from './composer-document'
 
-export interface ComposerApplyOptions {
+interface ComposerApplyOptions {
   preserveExternalFocus?: boolean | undefined
   rethrowCapacity?: boolean | undefined
 }

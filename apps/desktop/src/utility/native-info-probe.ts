@@ -72,7 +72,7 @@ async function* idleClaudeInput(signal: AbortSignal): AsyncGenerator<never, void
   yield* []
 }
 
-export type ClaudeProbeQueryOptions = Omit<
+type ClaudeProbeQueryOptions = Omit<
   ClaudeQueryOptions,
   'abortController' | 'cwd' | 'pathToClaudeCodeExecutable' | 'spawnClaudeCodeProcess'
 >
@@ -145,7 +145,7 @@ export async function runClaudeInfoProbe<T>(request: ClaudeInfoProbeRequest<T>):
   }
 }
 
-export interface CodexInfoProbeTransport {
+interface CodexInfoProbeTransport {
   request(method: string, params: Record<string, unknown>): Promise<unknown>
 }
 

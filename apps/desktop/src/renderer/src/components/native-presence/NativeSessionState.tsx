@@ -16,7 +16,7 @@ import { useI18n } from '../../i18n/LocaleProvider'
 
 const defaultI18n = createI18n('en')
 
-export function nativeSessionStateLabel(
+function nativeSessionStateLabel(
   state: NativeQuitSessionRow['state'],
   t: I18nRuntime['t'] = defaultI18n.t,
 ): string {

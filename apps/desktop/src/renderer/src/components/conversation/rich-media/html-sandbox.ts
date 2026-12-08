@@ -23,7 +23,7 @@ const BLOCKED_HTTP_EQUIV = new Set([
  * When DOMParser is available, uses the browser's HTML5 parser so HTML comments, character
  * references, and malformed tags cannot spoof head structure.
  */
-export function stripUntrustedDocumentMeta(rawHtml: string): string {
+function stripUntrustedDocumentMeta(rawHtml: string): string {
   return rawHtml
     .replace(
       /<meta\b[^>]*\bhttp-equiv\s*=\s*(?:"(?:content-security-policy(?:-report-only)?|refresh)"|'(?:content-security-policy(?:-report-only)?|refresh)'|(?:content-security-policy(?:-report-only)?|refresh)(?=[\s/>]))[^>]*>/giu,

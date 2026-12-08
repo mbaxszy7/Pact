@@ -3,7 +3,6 @@ import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, use
 import { createPortal } from 'react-dom'
 
 import type {
-  AgentRun,
   AnchoredComment,
   CollaborationSession,
   RoleDelegationApprovalKind,
@@ -21,20 +20,12 @@ import type { ConversationImage } from '@pact/contracts/images'
 
 import {
   collaborationActor,
-  isCollaborationOpenMode,
-  isConversationBackgroundReport,
   LEAD_ROLE_ID,
-  otherAgent,
   parseComposerCommandPrefix,
-  resolveActiveRoles,
   resolveAdvisorRole,
-  resolveLegacyCompatibleTaskStageRoles,
   resolveRoleById,
-  resolveRoleBySlug,
-  validateSideChatMainSyncContent,
 } from '@pact/contracts'
 
-import type { PlanTextSelection, ReportTextSelection } from './CollaborationReview'
 import type { ComposerEditorHandle } from './ComposerEditor'
 import type { ConversationViewProjection } from './conversation-window'
 import type { DraftImage } from './image-client'
@@ -46,26 +37,15 @@ import type {
   ConversationHistoryControls,
   DecisionReplyContext,
 } from './useConversation'
-import type { ComposerEdit, ComposerSkillOption } from './useSkillComposer'
 
-import { MESSAGE_ANCHOR_TEXT_BASIS } from '../../../../shared/message-anchor-text'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { CollaborationActionBar, PlanRecoveryTakeoverCard } from './CollaborationActionBar'
 import {
-  composerDifference,
   composerHasContent,
-  extractBtwSideChatDraft,
-  extractMainSyncDraft,
-  replaceComposerDocument,
   resolveComposerRoute,
   type ComposerDocument,
 } from './composer-document'
-import {
-  CommentDraftChips,
-  CommentEditorCard,
-  ComposerIsland,
-  type CommentEditorState,
-} from './ComposerIsland'
+import { CommentDraftChips, CommentEditorCard, ComposerIsland } from './ComposerIsland'
 import {
   agentName,
   buildMentionOptions,
@@ -77,13 +57,10 @@ import {
   findLatestForkableMessageId,
   type AppendTerminalDraftHandler,
   ignoreSkillChanges,
-  localizeBuiltinAdvisorName,
-  mentionQueryAt,
   resolvePlanStatusLabel,
   resolvePlanStatusTone,
   resolveSessionRoleLabel,
-  sha256Hex,
-  type MentionOption,
+  transcriptRowSpacing,
   type MentionQuery,
 } from './conversation-view-helpers'
 import {
@@ -93,7 +70,7 @@ import {
 } from './conversation-window'
 import { CurrentPlanPanel } from './CurrentPlanPanel'
 import { DelegationProposalBar } from './DelegationProposalBar'
-import { EditorialMessageItem, type ConversationTranscriptRow } from './EditorialMessageItem'
+import { EditorialMessageItem } from './EditorialMessageItem'
 import { ImageGallery } from './ImageGallery'
 import { useLoopBreakerControl } from './LoopBreakerBar'
 import { NativePermissionCard } from './NativePermissionCard'
@@ -102,7 +79,9 @@ import { RichPreviewProvider, type RichPreviewPayload } from './rich-media/Works
 import { NativeForkRecovery, SessionForkDialog, type SessionForkOpening } from './SessionFork'
 import { useSessionUsage } from './SessionUsageControl'
 import { TaskReplacementConfirmation } from './TaskReplacementConfirmation'
-import { commentDraftSaveSucceeded, hasDecisionAnswers, sameDecision } from './useConversation'
+import { hasDecisionAnswers, sameDecision } from './useConversation'
+import { useConversationCommentComposer } from './useConversationCommentComposer'
+import { useConversationComposerController } from './useConversationComposerController'
 import {
   useConversationPlanPreview,
   type ConversationMessageNavigation,
@@ -113,93 +92,8 @@ import { useConversationWorkspaceChanges } from './useConversationWorkspaceChang
 import { useSkillComposer } from './useSkillComposer'
 import {
   recordWorkspaceRecentFile,
-  useComposerWorkspaceActions,
   useWorkspaceFileMentionSearch,
 } from './useWorkspaceFileMentionSearch'
-
-function isDelegatedSpecialistRow(
-  row: ConversationTranscriptRow,
-  runsById: ReadonlyMap<string, AgentRun>,
-): boolean {
-  const { message } = row
-  const run = row.run ?? (message?.runId ? runsById.get(message.runId) : undefined)
-  if (message) {
-    if (
-      message.role === 'user' ||
-      message.role === 'system' ||
-      isConversationBackgroundReport(message)
-    ) {
-      return false
-    }
-    const roleId = message.roleId ?? run?.roleId ?? LEAD_ROLE_ID
-    const delegationId = message.delegationId ?? run?.delegationId
-    return Boolean(delegationId) && roleId !== LEAD_ROLE_ID
-  }
-  if (!row.context && !row.key.startsWith('changes:') && run) {
-    return Boolean(run.delegationId) && (run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID
-  }
-  return false
-}
-
-function rowHasBottomHoverSlot(
-  row: ConversationTranscriptRow,
-  runsById: ReadonlyMap<string, AgentRun>,
-): boolean {
-  const { message } = row
-  if (!message || message.role === 'system') return false
-  if (message.role === 'user' && message.workflowHandoff) return false
-  return !isDelegatedSpecialistRow(row, runsById)
-}
-
-function transcriptRowSpacing(
-  row: ConversationTranscriptRow,
-  nextRow: ConversationTranscriptRow | undefined,
-  runsById: ReadonlyMap<string, AgentRun>,
-): { paddingClass: string; compactHoverSlot: boolean } {
-  if (!nextRow) return { paddingClass: 'pb-4', compactHoverSlot: false }
-
-  const isUser = row.message?.role === 'user'
-  const nextIsUser = nextRow.message?.role === 'user'
-  const isSystem = row.message?.role === 'system'
-  const nextIsSystem = nextRow.message?.role === 'system'
-  const hasHoverSlot = rowHasBottomHoverSlot(row, runsById)
-
-  // Clear round boundary: generous breathing room before the next user turn.
-  if (nextIsUser) {
-    if (isUser) return { paddingClass: 'pb-5', compactHoverSlot: false }
-    return {
-      paddingClass: hasHoverSlot ? 'pb-9' : 'pb-11',
-      compactHoverSlot: false,
-    }
-  }
-
-  // User prompt coupled cleanly to the first assistant response of the same round.
-  if (isUser) {
-    return {
-      paddingClass: row.message?.workflowHandoff ? 'pb-3' : 'pb-2',
-      compactHoverSlot: false,
-    }
-  }
-
-  // System dividers keep neutral editorial rhythm.
-  if (isSystem || nextIsSystem) {
-    return { paddingClass: 'pb-4', compactHoverSlot: false }
-  }
-
-  // Same-turn cluster (Lead ↔ delegated Role rows ↔ resumed Lead / reviewer).
-  const isSpecialist = isDelegatedSpecialistRow(row, runsById)
-  const nextIsSpecialist = isDelegatedSpecialistRow(nextRow, runsById)
-  if (isSpecialist && nextIsSpecialist) {
-    return { paddingClass: 'pb-2', compactHoverSlot: false }
-  }
-  if (isSpecialist) {
-    return { paddingClass: 'pb-2.5', compactHoverSlot: false }
-  }
-  if (hasHoverSlot) {
-    return { paddingClass: 'pb-0', compactHoverSlot: true }
-  }
-  return { paddingClass: 'pb-2.5', compactHoverSlot: false }
-}
 
 export interface ConversationViewProps {
   planPanelHost?: HTMLElement | null | undefined
@@ -409,18 +303,13 @@ export function ConversationView({
   messageNavigation,
 }: ConversationViewProps): React.JSX.Element {
   const { t } = useI18n()
+  const [prevSessionId, setPrevSessionId] = useState(session.id)
   const [forkPoint, setForkPoint] = useState<{
     sourceSessionId: string
     messageId: string
     opening?: SessionForkOpening | undefined
   }>()
-  useEffect(() => {
-    setForkPoint((current) => (current?.sourceSessionId === session.id ? current : undefined))
-  }, [session.id])
 
-  const [commentEditor, setCommentEditor] = useState<CommentEditorState | undefined>(undefined)
-  const [savingComment, setSavingComment] = useState(false)
-  const pendingCommentSave = useRef<CommentEditorState | undefined>(undefined)
   const composerRef = useRef<ComposerEditorHandle>(null)
   const [gallery, setGallery] = useState<{ images: ConversationImage[]; initialId: string }>()
   const openImageGallery = useCallback(
@@ -435,11 +324,48 @@ export function ConversationView({
     (images: ConversationImage[], initialId: string): void => setGallery({ images, initialId }),
     [],
   )
-  const dismissedMention = useRef<MentionQuery | undefined>(undefined)
-  const [mentionQuery, setMentionQuery] = useState<MentionQuery | undefined>()
-  const [activeMentionIndex, setActiveMentionIndex] = useState(0)
-  const commentTextareaRef = useRef<HTMLTextAreaElement>(null)
-  const commentFocusRef = useRef<{ visible: boolean; cancel?: () => void }>({ visible })
+  const [mentionState, setMentionState] = useState<{
+    sessionId: string
+    query: MentionQuery | undefined
+    activeIndex: number
+  }>({ sessionId: session.id, query: undefined, activeIndex: 0 })
+  if (prevSessionId !== session.id) {
+    setPrevSessionId(session.id)
+    if (forkPoint !== undefined) setForkPoint(undefined)
+    if (
+      mentionState.sessionId !== session.id ||
+      mentionState.query !== undefined ||
+      mentionState.activeIndex !== 0
+    ) {
+      setMentionState({ sessionId: session.id, query: undefined, activeIndex: 0 })
+    }
+  }
+  const mentionQuery = mentionState.sessionId === session.id ? mentionState.query : undefined
+  const activeMentionIndex = mentionState.sessionId === session.id ? mentionState.activeIndex : 0
+  const setMentionQuery = useCallback<
+    React.Dispatch<React.SetStateAction<MentionQuery | undefined>>
+  >(
+    (next) => {
+      setMentionState((current) => {
+        const prevQuery = current.sessionId === session.id ? current.query : undefined
+        const resolved = typeof next === 'function' ? next(prevQuery) : next
+        const prevIndex = current.sessionId === session.id ? current.activeIndex : 0
+        return { sessionId: session.id, query: resolved, activeIndex: prevIndex }
+      })
+    },
+    [session.id],
+  )
+  const setActiveMentionIndex = useCallback<React.Dispatch<React.SetStateAction<number>>>(
+    (next) => {
+      setMentionState((current) => {
+        const prevQuery = current.sessionId === session.id ? current.query : undefined
+        const prevIndex = current.sessionId === session.id ? current.activeIndex : 0
+        const resolved = typeof next === 'function' ? next(prevIndex) : next
+        return { sessionId: session.id, query: prevQuery, activeIndex: resolved }
+      })
+    },
+    [session.id],
+  )
   // Completed Markdown can skip Composer/stream renders; its stable event
   // handlers read the latest projection only when the user acts.
   const messageInteractionRef = useRef({
@@ -516,58 +442,11 @@ export function ConversationView({
   })
 
   const [answeredDecisionKey, setAnsweredDecisionKey] = useState<string>()
-  const [replacement, setReplacement] = useState<{
-    sessionId: string
-    taskId: string
-    command: 'plan' | 'build' | 'review'
-    draftToken: object
-  }>()
-  const [replacementBusy, setReplacementBusy] = useState(false)
-  const [replacementFailed, setReplacementFailed] = useState(false)
-  // One frozen replacement reference per confirmation; uncertain acknowledgments retry the same proof.
-  const replacementAttempt = useRef<{ taskId: string; revision: number } | undefined>(undefined)
-  const replacementRestoreFocus = useRef(false)
   const nativeRequests = nativeInputRequests(snapshot)
   const nativeQuestions = nativeRequests.filter(
     ({ request }) => request.kind && request.kind !== 'approval',
   )
   const inputTakeover = decisionTakeover || nativeQuestions.length > 0
-
-  const replacementDraftToken = useMemo(
-    () => ({}),
-    // oxlint-disable-next-line react-hooks/exhaustive-deps -- Deliberate identity token over the draft inputs.
-    [
-      composer,
-      composerSkills,
-      composerMention,
-      composerRoute,
-      composerReturnedInputOperationId,
-      composerImages,
-      snapshot?.commentsRevision,
-    ],
-  )
-  const replacementTask =
-    replacement && replacement.sessionId === session.id && unfinishedTask?.id === replacement.taskId
-      ? unfinishedTask
-      : undefined
-  const replacementDetails =
-    replacementTask && currentPlan?.sessionId === session.id ? currentPlan.replacement : undefined
-  useEffect(() => {
-    if (
-      replacement &&
-      (replacement.sessionId !== session.id ||
-        replacement.taskId !== unfinishedTask?.id ||
-        replacement.draftToken !== replacementDraftToken)
-    ) {
-      replacementAttempt.current = undefined
-      setReplacement(undefined)
-    }
-  }, [replacement, session.id, unfinishedTask?.id, replacementDraftToken])
-  useEffect(() => {
-    if (replacement || !replacementRestoreFocus.current) return
-    replacementRestoreFocus.current = false
-    composerRef.current?.focus()
-  }, [replacement])
 
   const showDecisionNotice = Boolean(
     decisionSource &&
@@ -672,10 +551,6 @@ export function ConversationView({
   )
 
   const isSideChat = Boolean(session.parentSessionId)
-  const [btwSubmitting, setBtwSubmitting] = useState(false)
-  const [lastMainSync, setLastMainSync] = useState<
-    { sideChatId: string; receipt: SideChatSyncMainReceipt } | undefined
-  >()
   const effectiveMainSyncEnabled = mainSyncEnabled ?? agentActionsEnabled
   const anyComposerActionEnabled =
     agentActionsEnabled || (isSideChat && effectiveMainSyncEnabled && Boolean(onSyncToMain))
@@ -725,7 +600,6 @@ export function ConversationView({
   const queue = snapshot?.queue
   const queueEnabled = queue?.enabled ?? true
   const queuedInput = queue?.input
-  const queueActions = history.queueActions
   const canSteerQueuedInput = Boolean(
     queuedInput &&
     queuedInput.recipient !== 'all' &&
@@ -805,6 +679,24 @@ export function ConversationView({
   const queuedBackgroundAgent = stoppingBackgroundInQueue
     ? stoppingBackgroundAgent
     : waitingBackgroundIssue?.agentId
+  const {
+    commentEditor,
+    setCommentEditor,
+    savingComment,
+    commentTextareaRef,
+    handleCreateMessageComment,
+    handleCreatePlanComment,
+    saveComment,
+    editDraftComment,
+  } = useConversationCommentComposer({
+    sessionId: session.id,
+    visible,
+    planPanelExpanded,
+    recoveryLocked,
+    disabled,
+    messageInteractionRef,
+    onSaveCommentDraft,
+  })
   const feedbackDraft = Boolean(
     unfinishedTask &&
     (composerContentReady ||
@@ -814,7 +706,6 @@ export function ConversationView({
       composerImages.length ||
       commentEditor?.body.trim()),
   )
-  const commentDraftId = commentEditor?.draftId
 
   const defaultRecipient =
     unfinishedTask && !composerPrefix.pact
@@ -859,12 +750,6 @@ export function ConversationView({
       ? `${mentionListId}-${filteredMentionOptions[clampedMentionIndex]?.token.slice(1) ?? 'none'}`
       : `${mentionListId}-file-${clampedMentionIndex - filteredMentionOptions.length}`
     : undefined
-
-  useEffect(() => {
-    dismissedMention.current = undefined
-    setMentionQuery(undefined)
-    setActiveMentionIndex(0)
-  }, [session.id])
 
   useLayoutEffect(() => {
     messageInteractionRef.current = {
@@ -1041,325 +926,6 @@ export function ConversationView({
     markNavigationApplied,
   })
 
-  useLayoutEffect(() => {
-    commentFocusRef.current.visible = visible
-    if (!visible) commentFocusRef.current.cancel?.()
-  }, [visible])
-
-  useLayoutEffect(() => {
-    const textarea = commentTextareaRef.current
-    if (
-      !commentDraftId ||
-      !commentFocusRef.current.visible ||
-      !textarea ||
-      document.activeElement === textarea
-    )
-      return undefined
-    const origin = document.activeElement
-    let active = true
-    let frame: number | undefined
-    const detach = (): void => {
-      document.removeEventListener('focusin', cancel, true)
-      window.removeEventListener('blur', cancel)
-      if (commentFocusRef.current.cancel === cancel) delete commentFocusRef.current.cancel
-    }
-    const cancel = (): void => {
-      active = false
-      detach()
-      if (frame !== undefined) cancelAnimationFrame(frame)
-      frame = undefined
-    }
-    commentFocusRef.current.cancel = cancel
-    document.addEventListener('focusin', cancel, true)
-    window.addEventListener('blur', cancel)
-    frame = requestAnimationFrame(() => {
-      if (!active) return
-      active = false
-      frame = undefined
-      detach()
-      if (
-        commentTextareaRef.current !== textarea ||
-        !commentFocusRef.current.visible ||
-        !textarea.isConnected ||
-        textarea.disabled ||
-        textarea.readOnly ||
-        document.activeElement !== origin ||
-        textarea.closest('[inert], [hidden], [aria-hidden="true"]')
-      )
-        return
-      for (let element: HTMLElement | null = textarea; element; element = element.parentElement) {
-        const style = getComputedStyle(element)
-        if (style.display === 'none' || style.visibility === 'hidden') return
-      }
-      textarea.focus()
-      if (document.activeElement === textarea)
-        textarea.setSelectionRange(textarea.value.length, textarea.value.length)
-    })
-    return cancel
-  }, [commentDraftId, planPanelExpanded])
-
-  const editorValue = useMemo<ComposerDocument>(
-    () => ({
-      text: composer,
-      skills: composerSkills,
-      mention: composerMention,
-      route: composerRoute,
-      returnedInputOperationId: composerReturnedInputOperationId,
-    }),
-    [composer, composerSkills, composerMention, composerRoute, composerReturnedInputOperationId],
-  )
-  const pactCommandHint = (() => {
-    if (isSideChat || !composerPrefix.pact || composerPrefix.error) return undefined
-    const activeRoles = resolveActiveRoles(session.settings.roles)
-    const advisorRole = resolveAdvisorRole(activeRoles)
-    const advisorLabel =
-      (advisorRole
-        ? localizeBuiltinAdvisorName(
-            advisorRole.displayName,
-            {
-              roleId: advisorRole.id,
-              roleSlug: advisorRole.slug,
-              isBuiltin: advisorRole.isBuiltin,
-            },
-            t,
-          )
-        : undefined) ?? t('session_settings.builtin_advisor_name')
-    const explicitRole = composerPrefix.roleSlug
-      ? resolveRoleBySlug(activeRoles, composerPrefix.roleSlug)
-      : undefined
-    const explicitRoleLabel = explicitRole
-      ? (localizeBuiltinAdvisorName(
-          explicitRole.displayName,
-          {
-            roleId: explicitRole.id,
-            roleSlug: explicitRole.slug,
-            isBuiltin: explicitRole.isBuiltin,
-          },
-          t,
-        ) ?? explicitRole.displayName)
-      : undefined
-    const inTaskReviewHint =
-      composerPrefix.pact === 'review' &&
-      unfinishedTask &&
-      !unfinishedTask.ending &&
-      isCollaborationOpenMode(unfinishedTask) &&
-      (unfinishedTask.kind === 'plan' || unfinishedTask.kind === 'build')
-    if (inTaskReviewHint) {
-      if (explicitRole && explicitRoleLabel) {
-        return t('conversation.hint.role_reviews_code_ro', {
-          name: explicitRoleLabel,
-          slug: explicitRole.slug,
-        })
-      }
-      const taskRoles = resolveLegacyCompatibleTaskStageRoles(unfinishedTask)
-      const taskPair: readonly [RuntimeAgentId, RuntimeAgentId] =
-        unfinishedTask.owner !== unfinishedTask.reviewer
-          ? [unfinishedTask.owner, unfinishedTask.reviewer]
-          : [taskRoles.planAuthor, taskRoles.planReviewer]
-      const fallbackReviewer = otherAgent(
-        unfinishedTask.unreviewedCodeActor ??
-          unfinishedTask.lastCodeActor ??
-          collaborationActor(unfinishedTask, 'implement'),
-        taskPair,
-      )
-      const fallbackLabel =
-        advisorRole && advisorRole.agentId === fallbackReviewer
-          ? advisorLabel
-          : resolveSessionRoleLabel(
-              session.settings,
-              { agentId: fallbackReviewer },
-              { preferAdvisor: true, t },
-            )
-      return t('conversation.hint.fallback_reviews_code', { label: fallbackLabel })
-    }
-    if (!composerPrefix.roleSlug) return undefined
-    if (!explicitRole || !explicitRoleLabel) return undefined
-    if (composerPrefix.pact === 'plan') {
-      if (explicitRole.capability !== 'read_only') {
-        return t('conversation.hint.plan_reviewer_ro', { slug: explicitRole.slug })
-      }
-      return t('conversation.hint.plan_draft_review', {
-        name: explicitRoleLabel,
-        slug: explicitRole.slug,
-      })
-    }
-    return t('conversation.hint.role_reviews_code_ro', {
-      name: explicitRoleLabel,
-      slug: explicitRole.slug,
-    })
-  })()
-
-  const dismissMentionMenu = (): void => {
-    dismissedMention.current = mentionQuery
-    setMentionQuery(undefined)
-  }
-  const updateMentionQuery = (text: string, cursor: number): void => {
-    const next = mentionQueryAt(text, cursor)
-    const dismissed = dismissedMention.current
-    if (
-      next &&
-      dismissed &&
-      next.start === dismissed.start &&
-      next.end === dismissed.end &&
-      next.query === dismissed.query
-    )
-      return
-    dismissedMention.current = undefined
-    setMentionQuery(next)
-  }
-  const acceptComposerDocument = (
-    document: ComposerDocument,
-    cursor: number,
-    composing: boolean,
-  ): boolean => {
-    if (onComposerDocumentChange) {
-      if (onComposerDocumentChange(document) === false) return false
-    } else {
-      onComposerChange(document.text)
-      onComposerSkillsChange(document.skills)
-      onComposerMentionChange(document.mention)
-    }
-    if (composing) {
-      skillComposer.close()
-      setMentionQuery(undefined)
-      return true
-    }
-    skillComposer.update(document.text, cursor, document.skills)
-    updateMentionQuery(document.text, cursor)
-    setActiveMentionIndex(0)
-    return true
-  }
-  const cursorChanged = (cursor: number): void => {
-    const current = composerRef.current?.document() ?? editorValue
-    skillComposer.update(current.text, cursor, current.skills)
-    updateMentionQuery(current.text, cursor)
-    setActiveMentionIndex(0)
-  }
-  const documentAfterEdits = (edits: ComposerEdit[]): ComposerDocument | undefined => {
-    let next = composerRef.current?.document() ?? editorValue
-    const nextChars =
-      next.text.length +
-      edits.reduce((sum, edit) => sum + edit.text.length - (edit.end - edit.start), 0)
-    if (history.admitComposerEdit?.(nextChars) === false) return undefined
-    for (const edit of edits.toSorted((a, b) => b.start - a.start))
-      next = replaceComposerDocument(next, edit)
-    return next
-  }
-  const updateComposer = (value: string, cursor: number, edits?: ComposerEdit[]): void => {
-    try {
-      const replacements = edits ?? [
-        composerDifference((composerRef.current?.document() ?? editorValue).text, value),
-      ]
-      const next = documentAfterEdits(replacements)
-      if (!next) return
-      composerRef.current?.apply(next, { start: cursor, end: cursor }, replacements)
-    } catch (editError) {
-      composerRef.current?.refuseEdit(
-        editError instanceof Error ? editError.message : t('conversation.composer.edit_failed'),
-      )
-    }
-  }
-  const chooseSkill = (entry: ComposerSkillOption): void => {
-    const skillReplacement = skillComposer.choose(entry)
-    if (!skillReplacement) return
-    const current = composerRef.current?.document() ?? editorValue
-    if (
-      history.admitComposerEdit?.(
-        current.text.length -
-          (skillReplacement.end - skillReplacement.start) +
-          skillReplacement.text.length,
-      ) === false
-    )
-      return
-    try {
-      const next = replaceComposerDocument(current, skillReplacement)
-      if (skillReplacement.skill)
-        next.skills = [...next.skills, skillReplacement.skill].toSorted((a, b) => a.start - b.start)
-      const cursor = skillReplacement.start + skillReplacement.text.length
-      composerRef.current?.focus()
-      composerRef.current?.apply(next, { start: cursor, end: cursor }, [skillReplacement])
-    } catch (editError) {
-      composerRef.current?.refuseEdit(
-        editError instanceof Error ? editError.message : t('conversation.composer.skill_failed'),
-      )
-    }
-  }
-
-  const chooseMention = (option: MentionOption): void => {
-    if (!mentionQuery) return
-    const current = composerRef.current?.document() ?? editorValue
-    const selectedMention = current.mention
-    const overlaps =
-      selectedMention &&
-      mentionQuery.start < selectedMention.end &&
-      mentionQuery.end > selectedMention.start
-    const range = overlaps ? selectedMention : mentionQuery
-    const suffix = current.text.slice(range.end)
-    const needsSpace = suffix.length === 0 || !/^\s/u.test(suffix)
-    const insertion = `${option.token}${needsSpace ? ' ' : ''}`
-    const previewText = current.text.slice(0, range.start) + insertion + suffix
-    const bindsLeadingRoute =
-      option.route.type === 'main'
-        ? isSideChat && /^[ \t]*@Main(?=\s|$)/iu.test(previewText)
-        : option.route.type === 'role'
-          ? parseComposerCommandPrefix(previewText, current.skills).roleSlug ===
-            option.route.roleSlug
-          : true
-    const remove = bindsLeadingRoute && selectedMention && !overlaps ? selectedMention : undefined
-    const start =
-      range.start - (remove && remove.start < range.start ? remove.end - remove.start : 0)
-    const edits: ComposerEdit[] = [{ start: range.start, end: range.end, text: insertion }]
-    if (remove) edits.push({ start: remove.start, end: remove.end, text: '' })
-    try {
-      const nextDocument = documentAfterEdits(edits)
-      if (!nextDocument) return
-      if (bindsLeadingRoute) {
-        nextDocument.mention = {
-          route: option.route,
-          token: option.token,
-          start,
-          end: start + option.token.length,
-        }
-        nextDocument.route = option.route
-      }
-      const cursor = start + insertion.length
-      composerRef.current?.focus()
-      composerRef.current?.apply(nextDocument, { start: cursor, end: cursor }, edits)
-    } catch (editError) {
-      composerRef.current?.refuseEdit(
-        editError instanceof Error ? editError.message : t('conversation.composer.mention_failed'),
-      )
-      return
-    }
-    setMentionQuery(undefined)
-    setActiveMentionIndex(0)
-  }
-
-  const { chooseFileMention, triggerMentionButton } = useComposerWorkspaceActions({
-    sessionId: session.id,
-    composerRef,
-    editorValue,
-    composerDisabled,
-    inputTakeover,
-    mentionQuery,
-    dismissMentionMenu,
-    clearMentionMenu: () => {
-      setMentionQuery(undefined)
-      setActiveMentionIndex(0)
-    },
-    documentAfterEdits,
-    onNotice,
-    t,
-  })
-
-  const submitAnswers = async (): Promise<void> => {
-    if (!decisionReply || questionDisabled || !decisionAnswersReady) return
-    const submittedKey = decisionKey
-    const sent = await onSend('', [], undefined, undefined, decisionReply)
-    if (sent) setAnsweredDecisionKey(submittedKey)
-    refreshTaskPlan()
-  }
-
   const reviewRepair = useConversationReviewRepair({
     session,
     snapshot,
@@ -1382,7 +948,14 @@ export function ConversationView({
       composerUserInformation,
     ),
     hasUnsavedCommentEditor: Boolean(commentEditor?.body.trim()),
-    getComposerDocument: () => composerRef.current?.document() ?? editorValue,
+    getComposerDocument: () =>
+      composerRef.current?.document() ?? {
+        text: composer,
+        skills: composerSkills,
+        mention: composerMention,
+        route: composerRoute,
+        returnedInputOperationId: composerReturnedInputOperationId,
+      },
     resetScrollForSubmit,
     onClearComposerText: (submittedRevision) => {
       if (onClearSubmittedDraft) onClearSubmittedDraft(submittedRevision)
@@ -1396,299 +969,89 @@ export function ConversationView({
     onNotice,
     refreshTaskPlan,
   })
+
+  const {
+    btwSubmitting,
+    lastMainSync,
+    setLastMainSync,
+    replacement,
+    replacementTask,
+    replacementBusy,
+    replacementFailed,
+    editorValue,
+    pactCommandHint,
+    dismissMentionMenu,
+    acceptComposerDocument,
+    cursorChanged,
+    updateComposer,
+    chooseSkill,
+    chooseMention,
+    chooseFileMention,
+    triggerMentionButton,
+    submitAnswers,
+    submit,
+    cancelReplacement,
+    confirmReplacement,
+    returnQueueMessageToComposer,
+  } = useConversationComposerController({
+    session,
+    snapshot,
+    history,
+    isSideChat,
+    activePair,
+    defaultRecipient,
+    unfinishedTask,
+    composer,
+    composerSkills,
+    composerMention,
+    composerRoute,
+    composerReturnedInputOperationId,
+    composerUserInformation,
+    composerRevision,
+    composerImages,
+    draftComments,
+    composerDisabled,
+    disabled,
+    commonComposerBlocked,
+    mainSyncComposerBlocked,
+    sending,
+    responseInProgress,
+    queueEnabled,
+    inputTakeover,
+    decisionKey,
+    decisionReply,
+    decisionAnswersReady,
+    questionDisabled,
+    hasStagedReviewSelection: Boolean(reviewRepair.activeReviewSelection),
+    submitStagedReviewFix: reviewRepair.submitStagedReviewFix,
+    composerRef,
+    skillComposer,
+    mentionQuery,
+    setMentionQuery,
+    setActiveMentionIndex,
+    setAnsweredDecisionKey,
+    setCommentEditorUndefined: () => setCommentEditor(undefined),
+    resetScrollForSubmit,
+    refreshTaskPlan,
+    onComposerChange,
+    onComposerDocumentChange,
+    onComposerSkillsChange,
+    onComposerMentionChange,
+    onClearSubmittedDraft,
+    onOpenBtwSideChat,
+    onSyncToMain,
+    onSend,
+    onNotice,
+    t,
+  })
+  const replacementDetails =
+    replacementTask && currentPlan?.sessionId === session.id ? currentPlan.replacement : undefined
   const showSend = !showStop || hasDraft || Boolean(reviewRepair.activeReviewSelection)
 
-  const submit = async (): Promise<void> => {
-    if (inputTakeover) return
-    const document = composerRef.current?.document() ?? editorValue
-    const prefix = parseComposerCommandPrefix(document.text, document.skills)
-    if (isSideChat && (prefix.pact || prefix.btw)) {
-      onNotice(t('conversation.composer.commands_main_only'))
-      return
-    }
-    const { route: effectiveRoute, sendRoute } = resolveComposerRoute(document, defaultRecipient, {
-      allowMainRoute: isSideChat,
-      secondaryAgentId: activePair[1],
-      roles: session.settings.roles,
-    })
-    if (effectiveRoute.type === 'all' || sendRoute?.type === 'all') {
-      onNotice(t('conversation.skill.retired_all'))
-      return
-    }
-    if (!isSideChat && reviewRepair.activeReviewSelection) {
-      await reviewRepair.submitStagedReviewFix(document)
-      return
-    }
-    if (!isSideChat && prefix.btw && !prefix.error) {
-      if (btwSubmitting || commonComposerBlocked || !onOpenBtwSideChat) return
-      if (decisionReply) {
-        onNotice(t('conversation.composer.btw_reply_first'))
-        return
-      }
-      if (
-        composerReturnedInputOperationId ||
-        returnedInput?.state === 'installed' ||
-        queue?.returnedInput?.operationId ||
-        composerUserInformation
-      ) {
-        onNotice(t('conversation.composer.btw_clear_saved'))
-        return
-      }
-      if (composerImages.length > 0 || draftComments.length > 0) {
-        onNotice(t('conversation.composer.btw_remove_attachments'))
-        return
-      }
-      const btwDraft = extractBtwSideChatDraft(document)
-      if (!btwDraft) return
-      const submittedRevision = composerRevision
-      setBtwSubmitting(true)
-      try {
-        const opened = await onOpenBtwSideChat(btwDraft)
-        if (opened) {
-          if (onClearSubmittedDraft) onClearSubmittedDraft(submittedRevision)
-          else if (onComposerDocumentChange) onComposerDocumentChange({ text: '', skills: [] })
-          else onComposerChange('')
-          skillComposer.close()
-          setMentionQuery(undefined)
-        }
-      } finally {
-        setBtwSubmitting(false)
-      }
-      return
-    }
-    if (isSideChat && effectiveRoute.type === 'main') {
-      if (mainSyncComposerBlocked || !onSyncToMain) return
-      const syncDraft = extractMainSyncDraft(document)
-      const trimmedLead = syncDraft.text.length - syncDraft.text.trimStart().length
-      const syncContent = syncDraft.text.trim()
-      if (
-        syncContent.length === 0 &&
-        composerImages.length === 0 &&
-        draftComments.length === 0 &&
-        !history.draftPage?.hasMore &&
-        !history.draftPage?.hasEarlier
-      ) {
-        onNotice(t('conversation.composer.write_before_main'))
-        return
-      }
-      const shiftedSkills = syncDraft.skills.map((entry) =>
-        Object.assign({}, entry, {
-          start: entry.start - trimmedLead,
-          end: entry.end - trimmedLead,
-        }),
-      )
-      const syncValidation = validateSideChatMainSyncContent(syncContent, shiftedSkills)
-      if (!syncValidation.ok) {
-        onNotice(syncValidation.message)
-        return
-      }
-      const receipt = await onSyncToMain(
-        syncContent,
-        draftComments.map((comment) => comment.id),
-        shiftedSkills,
-      )
-      if (receipt) {
-        setLastMainSync({ sideChatId: session.id, receipt })
-        skillComposer.close()
-        setMentionQuery(undefined)
-      }
-      return
-    }
-    if (responseInProgress && !queueEnabled && !unfinishedTask) return
-    if (responseInProgress && queuedInput) {
-      onNotice(t('conversation.composer.queue_full'))
-      return
-    }
-    if (
-      (!composerHasContent(document.text) &&
-        draftComments.length === 0 &&
-        composerImages.length === 0 &&
-        !decisionAnswersReady) ||
-      disabled
-    )
-      return
-    resetScrollForSubmit()
-    const removed = document.text.length - document.text.trimStart().length
-    if (decisionReply && prefix.pact) {
-      onNotice(t('conversation.composer.send_answers_before_command'))
-      return
-    }
-    if (replacement) return
-    const inTaskReview = Boolean(
-      prefix.pact === 'review' &&
-      unfinishedTask &&
-      !unfinishedTask.ending &&
-      isCollaborationOpenMode(unfinishedTask) &&
-      (unfinishedTask.kind === 'plan' || unfinishedTask.kind === 'build'),
-    )
-    if (prefix.pact && unfinishedTask && !inTaskReview) {
-      setReplacementFailed(false)
-      setReplacement({
-        sessionId: session.id,
-        taskId: unfinishedTask.id,
-        command: prefix.pact,
-        draftToken: replacementDraftToken,
-      })
-      return
-    }
-    const submittedDecisionKey = decisionKey
-    const targetRoute = sendRoute
-    const sent = await onSend(
-      document.text,
-      draftComments.map((comment) => comment.id),
-      targetRoute,
-      document.skills.map((entry) =>
-        Object.assign({}, entry, { start: entry.start - removed, end: entry.end - removed }),
-      ),
-    )
-    if (sent) {
-      setAnsweredDecisionKey(submittedDecisionKey)
-      refreshTaskPlan()
-      skillComposer.close()
-      setMentionQuery(undefined)
-    } else if (decisionReply) refreshTaskPlan()
-  }
-
-  const cancelReplacement = (): void => {
-    replacementAttempt.current = undefined
-    replacementRestoreFocus.current = true
-    setReplacementFailed(false)
-    setReplacement(undefined)
-  }
-  const confirmReplacement = async (): Promise<void> => {
-    const task = replacementTask
-    if (
-      !replacement ||
-      !task ||
-      replacementBusy ||
-      disabled ||
-      inputTakeover ||
-      queuedInput ||
-      sending
-    )
-      return
-    setReplacementBusy(true)
-    setReplacementFailed(false)
-    try {
-      const document = composerRef.current?.document() ?? editorValue
-      const prefix = parseComposerCommandPrefix(document.text, document.skills)
-      if (prefix.pact !== replacement.command || replacement.draftToken !== replacementDraftToken) {
-        cancelReplacement()
-        return
-      }
-      replacementAttempt.current ??= { taskId: task.id, revision: task.revision }
-      const removed = document.text.length - document.text.trimStart().length
-      const { sendRoute } = resolveComposerRoute(document, defaultRecipient, {
-        secondaryAgentId: activePair[1],
-        roles: session.settings.roles,
-      })
-      const sent = await onSend(
-        document.text,
-        draftComments.map((comment) => comment.id),
-        sendRoute,
-        document.skills.map((entry) =>
-          Object.assign({}, entry, { start: entry.start - removed, end: entry.end - removed }),
-        ),
-        undefined,
-        replacementAttempt.current,
-      )
-      if (sent) {
-        replacementAttempt.current = undefined
-        setReplacement(undefined)
-        refreshTaskPlan()
-        skillComposer.close()
-        setMentionQuery(undefined)
-      } else {
-        setReplacementFailed(true)
-        refreshTaskPlan()
-      }
-    } finally {
-      setReplacementBusy(false)
-    }
-  }
-
-  const returnQueueMessageToComposer = async (restore: boolean): Promise<boolean> => {
-    const restored = await (restore
-      ? queueActions?.restoreReturned()
-      : queueActions?.returnToComposer())
-    if (restored) {
-      setCommentEditor(undefined)
-      setMentionQuery(undefined)
-      skillComposer.close()
-      composerRef.current?.focus()
-    }
-    return Boolean(restored)
-  }
-
-  const createMessageComment = useCallback(
-    async (selection: {
-      messageId: string
-      startOffset: number
-      endOffset: number
-      quote: string
-    }): Promise<void> => {
-      const { snapshot: current, messageMeta } = messageInteractionRef.current
-      if (recoveryLocked) return
-      const message = current?.messages.find((candidate) => candidate.id === selection.messageId)
-      if (!message || messageMeta?.[message.id]?.oversized) return
-      const contentHash = await sha256Hex(message.content)
-      setCommentEditor({
-        draftId: crypto.randomUUID(),
-        anchor: {
-          type: 'message',
-          messageId: selection.messageId,
-          contentHash,
-          textBasis: MESSAGE_ANCHOR_TEXT_BASIS,
-          startOffset: selection.startOffset,
-          endOffset: selection.endOffset,
-          quote: selection.quote,
-        },
-        quote: selection.quote,
-        body: '',
-      })
-    },
-    [recoveryLocked],
-  )
-  const handleCreateMessageComment = useCallback(
-    (selection: Parameters<typeof createMessageComment>[0]): void => {
-      void createMessageComment(selection)
-    },
-    [createMessageComment],
-  )
-  const handleCreatePlanComment = useCallback(
-    (selection: PlanTextSelection | ReportTextSelection): void => {
-      const ownerSessionId = session.id
-      const current = messageInteractionRef.current
-      if (recoveryLocked || current.snapshot?.session.id !== ownerSessionId) return
-      void (
-        selection.contentHash
-          ? Promise.resolve(selection.contentHash)
-          : sha256Hex(selection.content)
-      ).then((contentHash) => {
-        if (messageInteractionRef.current.snapshot?.session.id !== ownerSessionId) return undefined
-        setCommentEditor({
-          draftId: crypto.randomUUID(),
-          anchor: {
-            type: 'message',
-            messageId: selection.messageId,
-            ...('plan' in selection ? { plan: selection.plan } : { report: selection.report }),
-            contentHash,
-            textBasis: selection.textBasis ?? MESSAGE_ANCHOR_TEXT_BASIS,
-            startOffset: selection.startOffset,
-            endOffset: selection.endOffset,
-            quote: selection.quote,
-          },
-          quote: selection.quote,
-          body: '',
-        })
-        return undefined
-      })
-    },
-    [session.id, recoveryLocked],
-  )
-
   const onForkSessionStartedRef = useRef(onForkSessionStarted)
-  onForkSessionStartedRef.current = onForkSessionStarted
+  useLayoutEffect(() => {
+    onForkSessionStartedRef.current = onForkSessionStarted
+  }, [onForkSessionStarted])
   const requestForkForMessage = useCallback(
     (messageId: string): void => {
       setForkPoint({
@@ -1739,69 +1102,6 @@ export function ConversationView({
     runsById,
   })
 
-  const saveComment = async (): Promise<void> => {
-    if (!commentEditor?.body.trim() || disabled || savingComment) return
-    const submitted =
-      pendingCommentSave.current?.draftId === commentEditor.draftId
-        ? pendingCommentSave.current
-        : commentEditor
-    pendingCommentSave.current = submitted
-    const requestedSessionId = session.id
-    setSavingComment(true)
-    try {
-      const saveInput = submitted.commentId
-        ? {
-            mode: 'edit' as const,
-            requestId: submitted.draftId,
-            sessionId: session.id,
-            commentId: submitted.commentId,
-            body: submitted.body,
-          }
-        : submitted.anchor.type === 'unavailable' || submitted.anchor.type === 'cutoff_message'
-          ? undefined
-          : {
-              mode: 'create' as const,
-              requestId: submitted.draftId,
-              sessionId: session.id,
-              commentId: submitted.draftId,
-              body: submitted.body,
-              anchor: submitted.anchor,
-            }
-      if (!saveInput) return
-      const saved = await onSaveCommentDraft(saveInput)
-      if (
-        typeof saved === 'object' &&
-        requestedSessionId === messageInteractionRef.current.snapshot?.session.id
-      ) {
-        pendingCommentSave.current = undefined
-        setCommentEditor((current) =>
-          current?.draftId === submitted.draftId
-            ? { ...current, draftId: crypto.randomUUID() }
-            : current,
-        )
-      } else if (
-        commentDraftSaveSucceeded(saved) &&
-        requestedSessionId === messageInteractionRef.current.snapshot?.session.id
-      ) {
-        pendingCommentSave.current = undefined
-        setCommentEditor((current) =>
-          current?.draftId === submitted.draftId
-            ? current.body === submitted.body
-              ? undefined
-              : {
-                  ...current,
-                  draftId: crypto.randomUUID(),
-                  commentId:
-                    typeof saved === 'string' ? saved : (submitted.commentId ?? submitted.draftId),
-                }
-            : current,
-        )
-      }
-    } finally {
-      setSavingComment(false)
-    }
-  }
-
   const commentEditorView = commentEditor ? (
     <CommentEditorCard
       editor={commentEditor}
@@ -1823,15 +1123,7 @@ export function ConversationView({
       history={history}
       recoveryLocked={recoveryLocked}
       disabled={disabled}
-      onEditComment={(comment) =>
-        setCommentEditor({
-          commentId: comment.id,
-          draftId: crypto.randomUUID(),
-          anchor: comment.anchor,
-          quote: comment.anchor.quote,
-          body: comment.body,
-        })
-      }
+      onEditComment={editDraftComment}
       onOpenComment={onOpenComment}
       onRemoveCommentDraft={onRemoveCommentDraft}
     />

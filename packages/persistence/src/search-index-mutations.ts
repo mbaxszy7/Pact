@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, inArray, isNull, ne, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, gt, inArray, isNull, ne } from 'drizzle-orm'
 
 import {
   WORKSPACE_SEARCH_DOC_MAX_BYTES,
@@ -263,7 +263,7 @@ export function extractPlanTitle(planText: string): string {
   return normalizeSingleLine(firstNonEmpty) || 'Plan'
 }
 
-export interface SearchDocumentUpsertInput {
+interface SearchDocumentUpsertInput {
   entityKind: WorkspaceSearchDbEntityKind
   entityId: string
   projectId: string
@@ -291,7 +291,7 @@ export interface SearchSyncOptions {
  * Uses `ON CONFLICT(entity_kind, entity_id) DO UPDATE` (never `INSERT OR REPLACE`) so FTS5
  * rowids and triggers stay stable and pass `integrity-check`.
  */
-export function upsertSearchDocumentTx(
+function upsertSearchDocumentTx(
   db: SearchMutationDb,
   doc: SearchDocumentUpsertInput,
   options?: SearchSyncOptions,
@@ -361,7 +361,7 @@ export function upsertSearchDocumentTx(
   return indexedBytes
 }
 
-export function deleteSearchDocumentTx(
+function deleteSearchDocumentTx(
   db: SearchMutationDb,
   entityKind: WorkspaceSearchDbEntityKind,
   entityId: string,
@@ -846,28 +846,3 @@ export function deleteCommentSearchDocsByIdsTx(
     deleteSearchDocumentTx(db, 'comment', id)
   }
 }
-
-export function markAllMessagesIncompleteAndSyncTx(
-  db: SearchMutationDb,
-  runId: string,
-  updatedAt: string,
-): void {
-  const rows = db
-    .select({ id: conversationMessages.id })
-    .from(conversationMessages)
-    .where(
-      and(
-        eq(conversationMessages.runId, runId),
-        eq(conversationMessages.role, 'assistant'),
-        eq(conversationMessages.isVisible, true),
-      ),
-    )
-    .all()
-  if (rows.length === 0) return
-  void updatedAt
-  for (const row of rows) {
-    syncMessageSearchDocTx(db, row.id)
-  }
-}
-
-export { sql }

@@ -23,7 +23,7 @@ import { ConversationErrorBoundary } from '../components/workspace/ConversationE
 import { useI18n } from '../i18n/LocaleProvider'
 import { requiredAgentsForSession } from './session-issues'
 
-export interface ActiveWorkspaceDiffTarget {
+interface ActiveWorkspaceDiffTarget {
   sessionId: string
   changeSetId: string
   path: string

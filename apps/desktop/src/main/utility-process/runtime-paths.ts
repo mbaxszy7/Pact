@@ -56,7 +56,7 @@ export function readConfiguredDefaultPaths(): ReturnType<typeof defaultProductPa
 }
 
 /** Data location only: isolated launches retain the normal IPC, permissions and runtime. */
-export function configureIsolatedProfile(): void {
+function configureIsolatedProfile(): void {
   const root = isolatedRoot()
   if (!root) return
   app.setPath('userData', realpathSync(join(root, 'electron-profile')))

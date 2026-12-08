@@ -6,7 +6,7 @@ import type {
 } from '@pact/contracts'
 import type { I18nRuntime } from '@pact/i18n'
 
-export const PREVIEW_CACHE_MAX_ENTRIES = 48
+const PREVIEW_CACHE_MAX_ENTRIES = 48
 export const MAX_COMMENT_DRAFTS = 8
 
 export interface WorkspaceChangesCommentOptions {

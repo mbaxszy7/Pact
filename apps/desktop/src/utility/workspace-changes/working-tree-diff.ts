@@ -20,9 +20,8 @@ import { workspaceGitBuffer } from './workspace-git'
 import { WorkspaceChangeError } from './workspace-restore-engine'
 
 /** Canonical Git empty tree OIDs used when diffing an unborn repository with zero commits. */
-export const GIT_EMPTY_TREE_OID_SHA1 = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
-export const GIT_EMPTY_TREE_OID_SHA256 =
-  '6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321'
+const GIT_EMPTY_TREE_OID_SHA1 = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
+const GIT_EMPTY_TREE_OID_SHA256 = '6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321'
 
 function stripBlobOids(entry: PersistedWorkspaceFileChange): WorkspaceFileChange {
   const { beforeBlobOid: _before, afterBlobOid: _after, ...publicFile } = entry

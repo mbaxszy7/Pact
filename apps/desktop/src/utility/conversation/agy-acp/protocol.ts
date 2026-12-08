@@ -85,8 +85,6 @@ export type AgyPoolIdleRetirement =
   | { readonly kind: 'busy' }
   | { readonly kind: 'retiring'; readonly physical: Promise<void> }
 
-export type PoolRetirement = AgyPoolIdleRetirement
-
 export type AgySessionCloseFailureReason =
   | 'rpc_error'
   | 'timeout'
@@ -340,7 +338,7 @@ export interface OutboundFrame {
   physicalResolve?: (() => void) | undefined
 }
 
-export function loopbackProxyExclusions(value: string | undefined): string {
+function loopbackProxyExclusions(value: string | undefined): string {
   if (value !== undefined && (typeof value !== 'string' || value.includes('\0')))
     throw new AgentExecutionError(
       'runtime_incompatible',
@@ -393,7 +391,7 @@ export function agyProcessEnvironment(
   return environment
 }
 
-export function hashEffectiveExecutionSettings(settings: RunEffectiveExecutionSettings): string {
+function hashEffectiveExecutionSettings(settings: RunEffectiveExecutionSettings): string {
   return createHash('sha256').update(JSON.stringify(settings)).digest('hex')
 }
 
@@ -580,7 +578,7 @@ export interface PoolCapacityWaiter {
 const MAX_AGY_GEMINI_DIR_BYTES = 4096
 const WINDOWS_ABSOLUTE_GEMINI_DIR_PATTERN = /^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/u
 
-export function hasAsciiControlChar(text: string): boolean {
+function hasAsciiControlChar(text: string): boolean {
   for (let index = 0; index < text.length; index += 1) {
     const code = text.charCodeAt(index)
     if (code <= 0x1f || code === 0x7f) {
@@ -606,7 +604,7 @@ export function isSafeAbsoluteAgyGeminiDir(
     : posixPath.isAbsolute(value)
 }
 
-export function assertSafeAgyGeminiDir(
+function assertSafeAgyGeminiDir(
   value: string,
   platform: NodeJS.Platform = process.platform,
 ): string {
@@ -649,7 +647,7 @@ export function resolveConfiguredAgyGeminiDir(
   return assertSafeAgyGeminiDir(raw, platform)
 }
 
-export function isSafeRelativeAgyAppDataDir(value: string): boolean {
+function isSafeRelativeAgyAppDataDir(value: string): boolean {
   return Boolean(
     value &&
     value.length <= 128 &&

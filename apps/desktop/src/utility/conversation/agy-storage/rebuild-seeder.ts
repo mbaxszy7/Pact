@@ -88,7 +88,7 @@ import {
   validateTrajectoryDatabase,
 } from './sqlite-validator'
 
-export function serializeAgyRebuildSeed(input: {
+function serializeAgyRebuildSeed(input: {
   rebuildId: string
   sourceHash?: string
   chunks: readonly AgyRebuildSeedChunk[]

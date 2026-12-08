@@ -34,7 +34,7 @@ export type SessionIssueRun = Pick<
       | 'rolePersistence'
     >
   >
-export type SessionIssueRebuild = Pick<
+type SessionIssueRebuild = Pick<
   NativeRebuildOperation,
   'id' | 'stage' | 'provisionalNativeSessionId' | 'checkAction' | 'failureReason'
 >

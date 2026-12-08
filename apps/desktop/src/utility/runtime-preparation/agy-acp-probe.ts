@@ -120,7 +120,7 @@ function readEnvCaseInsensitive(env: NodeJS.ProcessEnv, targetKey: string): stri
  * Derives a trusted absolute `%SystemRoot%\\System32\\cmd.exe` path without falling back to
  * bare `cmd.exe` or trusting relative/overridden `ComSpec`.
  */
-export function deriveTrustedWindowsCmdPath(env?: NodeJS.ProcessEnv): string | undefined {
+function deriveTrustedWindowsCmdPath(env?: NodeJS.ProcessEnv): string | undefined {
   const sourceEnv = env ?? process.env
   const systemRoot =
     readEnvCaseInsensitive(sourceEnv, 'SystemRoot') ?? readEnvCaseInsensitive(sourceEnv, 'WINDIR')
@@ -185,7 +185,7 @@ export function resolveTrustedWindowsCmdExe(
   return trustedCmd
 }
 
-export function resolvePactClientVersion(): string {
+function resolvePactClientVersion(): string {
   const rawIdentity = process.argv[6]
   if (rawIdentity) {
     try {

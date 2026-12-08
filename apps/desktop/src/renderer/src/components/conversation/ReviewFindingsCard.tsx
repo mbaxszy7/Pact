@@ -90,7 +90,7 @@ function normalizePosixPath(value: string): string {
   return value.replaceAll('\\', '/').replace(/^(?:\.\/)+/u, '')
 }
 
-export function countFindingDraftComments(
+function countFindingDraftComments(
   draftComments: readonly AnchoredComment[] | undefined,
   location: SettledReviewFinding['location'],
 ): number {
