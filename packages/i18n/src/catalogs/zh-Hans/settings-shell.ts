@@ -23,6 +23,7 @@ export const zhHansSettingsShellCatalog: LocaleCatalog<SettingsShellCatalog> = {
   'appearance.language.description': '应用界面显示语言',
   'appearance.language.save_failed': '无法保存语言设置，请重试。',
   'appearance.theme.heading': '主题',
+  'appearance.theme.description': '选择 Pact 的日间浅色、夜间深色或跟随系统外观。',
   'appearance.theme.system': '跟随系统',
   'appearance.theme.light': '浅色',
   'appearance.theme.dark': '深色',
@@ -30,7 +31,10 @@ export const zhHansSettingsShellCatalog: LocaleCatalog<SettingsShellCatalog> = {
   'appearance.material.system': '自动',
   'appearance.material.system_desc': '在设备与辅助功能设置支持时自动启用半透明效果。',
   'appearance.material.solid': '实色',
+  'appearance.material.solid_desc': '完全实色背景，文字与代码始终保持最高对比度。',
   'appearance.material.translucent': '半透明',
+  'appearance.material.translucent_desc':
+    '在侧边栏与画布层透出柔和桌面层次，正文与代码保持不透明。',
   'appearance.material.restart_required': '需要重启。',
   'appearance.material.restart_detail':
     '当前正在使用{material}。请从托盘菜单选择「退出」后重新打开 Pact；仅关闭窗口会让 Pact 继续在后台运行。',
@@ -52,21 +56,25 @@ export const zhHansSettingsShellCatalog: LocaleCatalog<SettingsShellCatalog> = {
 
   // About & updates
   'updates.title': '关于与更新',
+  'updates.subtitle': '查看当前安装版本、发行说明与自动检查更新偏好。',
+  'updates.tagline': '本地优先的多 CLI 协作桌面工作区',
   'updates.version_aria': '应用版本',
   'updates.status.available': '发现新版本',
   'updates.status.newer': '高于最新正式版',
   'updates.status.up_to_date': '已是最新版本',
+  'updates.status.local_build': '本地构建',
   'updates.current_version': '当前版本',
   'updates.latest_release': '最新版本',
   'updates.not_checked': '尚未检查',
   'updates.official_only': '自动检查更新仅在官方发行版中可用。',
   'updates.check_button': '检查更新',
-  'updates.view_github': '在 GitHub 查看发行说明',
+  'updates.view_github': 'GitHub 发行说明',
   'updates.retry': '重试',
   'updates.last_successful_check': '上次成功检查',
   'updates.last_checked': '上次检查',
   'updates.preferences_aria': '更新偏好',
   'updates.check_automatically': '自动检查更新',
+  'updates.check_automatically_desc': '启动 Pact 时自动检查官方新版本，不自动下载或打断当前会话。',
 
   // Default session & Session settings + Roles
   'session_settings.loading_aria': '正在加载默认设置',
