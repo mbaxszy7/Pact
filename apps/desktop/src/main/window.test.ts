@@ -17,6 +17,7 @@ const harness = vi.hoisted(() => ({
     }),
   ),
   nearestDisplay: vi.fn<(point: { x: number; y: number }) => void>(),
+  openExternal: vi.fn<(url: string) => Promise<void>>(async () => undefined),
 }))
 
 vi.mock('electron', () => ({
@@ -35,7 +36,7 @@ vi.mock('electron', () => ({
   },
   systemPreferences: { getAnimationSettings: () => harness.settings() },
   dialog: { showErrorBox: vi.fn<(title: string, content: string) => void>() },
-  shell: { openExternal: vi.fn<(url: string) => Promise<void>>() },
+  shell: { openExternal: (url: string) => harness.openExternal(url) },
 }))
 vi.mock('../../build/icon.png?asset', () => ({ default: 'pact-icon.png' }))
 
@@ -51,7 +52,12 @@ class FakeWindow extends EventEmitter {
     getURL: () => 'app://bundle/index.html',
     isDestroyed: () => this.destroyed,
     send: vi.fn<(channel: string, ...args: unknown[]) => void>(),
-    setWindowOpenHandler: vi.fn<(handler: unknown) => void>(),
+    setWindowOpenHandler:
+      vi.fn<
+        (
+          handler: (details: { url: string; referrer?: { url: string } }) => { action: string },
+        ) => void
+      >(),
   })
   readonly show = vi.fn<() => void>(() => {
     this.visible = true
@@ -412,5 +418,68 @@ describe('presentation fallback', () => {
     expect(window.visible).toBe(false)
     expect(window.opacity).toBe(1)
     expect(vi.getTimerCount()).toBe(0)
+  })
+})
+
+describe('subframe navigation and sandbox isolation lock', () => {
+  it('blocks subframe navigation to anything other than pact-sandbox://preview/frame and denies webview attachment', () => {
+    const { window } = workspace()
+    const frameEvent = (url: string, isMainFrame: boolean) => {
+      let prevented = false
+      const details = {
+        url,
+        isMainFrame,
+        preventDefault: () => {
+          prevented = true
+        },
+      }
+      window.webContents.emit('will-frame-navigate', details)
+      return prevented
+    }
+
+    // Sandboxed HTML preview host URL is the sole permitted subframe URL
+    expect(frameEvent('pact-sandbox://preview/frame', false)).toBe(false)
+
+    // Any external, local file, app origin, about:srcdoc, or javascript URL inside a subframe is strictly blocked
+    expect(frameEvent('about:srcdoc', false)).toBe(true)
+    expect(frameEvent('pact-sandbox://preview/other', false)).toBe(true)
+    expect(frameEvent('https://example.com', false)).toBe(true)
+    expect(frameEvent('http://127.0.0.1:8080/', false)).toBe(true)
+    expect(frameEvent('file:///etc/passwd', false)).toBe(true)
+    expect(frameEvent('app://bundle/index.html', false)).toBe(true)
+    expect(frameEvent('javascript:alert(1)', false)).toBe(true)
+
+    // Main frame still honors trusted bundle origin and blocks external or sandbox URLs
+    expect(frameEvent('app://bundle/index.html', true)).toBe(false)
+    expect(frameEvent('pact-sandbox://preview/frame', true)).toBe(true)
+    expect(frameEvent('https://example.com', true)).toBe(true)
+
+    // Webview attachment is unconditionally prevented
+    let webviewPrevented = false
+    window.webContents.emit('will-attach-webview', {
+      preventDefault: () => {
+        webviewPrevented = true
+      },
+    })
+    expect(webviewPrevented).toBe(true)
+  })
+
+  it('denies window.open from untrusted about:srcdoc sandbox referrers without calling shell.openExternal', () => {
+    harness.openExternal.mockClear()
+    const { window } = workspace()
+    const handler = window.webContents.setWindowOpenHandler.mock.calls.at(-1)?.[0]
+    expect(handler).toBeTypeOf('function')
+
+    expect(
+      handler!({ url: 'https://evil.example', referrer: { url: 'pact-sandbox://preview/frame' } }),
+    ).toEqual({
+      action: 'deny',
+    })
+    expect(harness.openExternal).not.toHaveBeenCalled()
+
+    expect(
+      handler!({ url: 'https://docs.example.com/', referrer: { url: 'app://bundle/index.html' } }),
+    ).toEqual({ action: 'deny' })
+    expect(harness.openExternal).toHaveBeenCalledExactlyOnceWith('https://docs.example.com/')
   })
 })

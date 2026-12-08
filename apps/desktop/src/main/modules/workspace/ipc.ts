@@ -13,6 +13,7 @@ import {
   projectContextInputSchema,
   projectNameChangeSchema,
   projectFileReadInputSchema,
+  projectImageReadInputSchema,
   projectSessionDefaultsGetInputSchema,
   projectSessionDefaultsResetInputSchema,
   projectSessionDefaultsSaveInputSchema,
@@ -557,6 +558,17 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
+  ipcMain.handle(IPC_CHANNELS.projectImageRead, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = projectImageReadInputSchema.safeParse(rawInput)
+    return input.success
+      ? utilityClient.readProjectImage(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'This image link is invalid.' },
+        })
+  })
+
   ipcMain.handle(IPC_CHANNELS.workspaceChangesRead, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = workspaceChangesReadInputSchema.safeParse(rawInput)
@@ -879,6 +891,7 @@ export function registerWorkspaceIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.sessionPermissionSave)
     ipcMain.removeHandler(IPC_CHANNELS.sessionSpeedSave)
     ipcMain.removeHandler(IPC_CHANNELS.projectFileRead)
+    ipcMain.removeHandler(IPC_CHANNELS.projectImageRead)
     ipcMain.removeHandler(IPC_CHANNELS.workspaceChangesRead)
     ipcMain.removeHandler(IPC_CHANNELS.workspaceChangeFileRead)
     ipcMain.removeHandler(IPC_CHANNELS.workspaceChangesUndo)

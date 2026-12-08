@@ -403,6 +403,11 @@ export function dispatchUtilityRpcRequest(
         projectFileReader.read(request.input),
       )
       return
+    case 'project-image.read.request':
+      replyAsync('project-image.response', request.requestId, () =>
+        projectFileReader.readImage(request.input),
+      )
+      return
 
     // ── Session Catalog, Groups & Settings ────────────────────────────────
     case 'session-catalog.get.request':

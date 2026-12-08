@@ -31,6 +31,8 @@ import type { ProjectFileTarget } from '../conversation/MessageMarkdown'
 import type { FileLocation } from './file-location'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { HtmlSandboxEmbed } from '../conversation/rich-media/HtmlSandboxEmbed'
+import { isRichPayloadWithinBudget } from '../conversation/rich-media/rich-media-types'
 import { OpenInSplitButton } from './OpenInSplitButton'
 import { NATIVE_PLAIN_LINE_LIMIT, PlainFileViewer } from './PlainFileViewer'
 import { projectFileLanguage } from './project-file-language'
@@ -180,6 +182,28 @@ export function ProjectFilePanel({
   const { t } = useI18n()
   const [wrapPlain, setWrapPlain] = useState(false)
   const viewerLanguage = resolveViewerLanguage(state.file)
+  const canPreviewHtml = Boolean(
+    state.file &&
+    !state.loading &&
+    !state.error &&
+    /\.html?$/iu.test(state.file.relativePath) &&
+    isRichPayloadWithinBudget(state.file.content),
+  )
+  const htmlRequestKey = `${state.requestId ?? ''}:${state.target.path}:${state.target.initialView ?? ''}`
+  const [htmlViewState, setHtmlViewState] = useState<{
+    key: string
+    mode: 'preview' | 'code'
+  }>({
+    key: htmlRequestKey,
+    mode: state.target.initialView === 'preview' ? 'preview' : 'code',
+  })
+  if (htmlViewState.key !== htmlRequestKey) {
+    setHtmlViewState({
+      key: htmlRequestKey,
+      mode: state.target.initialView === 'preview' ? 'preview' : 'code',
+    })
+  }
+  const showingHtmlPreview = canPreviewHtml && htmlViewState.mode === 'preview'
   // Retain the last loaded Monaco file across transient loading transitions so the persistent
   // Monaco editor stays mounted and swaps pooled ITextModels without a blank flash.
   const [retained, setRetained] = useState<
@@ -305,6 +329,39 @@ export function ProjectFilePanel({
           </button>
         </div>
       </header>
+      {canPreviewHtml ? (
+        <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border bg-surface-muted/50 px-panel text-caption">
+          <span className="truncate font-mono text-[11.5px] text-tertiary">
+            {t('message.preview.kind_html')}
+          </span>
+          <div className="inline-flex rounded-md bg-surface-muted p-0.5 ring-1 ring-inset ring-border">
+            <button
+              type="button"
+              aria-pressed={showingHtmlPreview}
+              className={`h-5 rounded px-2 text-[11.5px] font-medium transition-colors ${
+                showingHtmlPreview
+                  ? 'bg-surface-raised text-primary shadow-xs'
+                  : 'text-secondary hover:text-primary'
+              }`}
+              onClick={() => setHtmlViewState({ key: htmlRequestKey, mode: 'preview' })}
+            >
+              {t('message.preview.tab_preview')}
+            </button>
+            <button
+              type="button"
+              aria-pressed={!showingHtmlPreview}
+              className={`h-5 rounded px-2 text-[11.5px] font-medium transition-colors ${
+                !showingHtmlPreview
+                  ? 'bg-surface-raised text-primary shadow-xs'
+                  : 'text-secondary hover:text-primary'
+              }`}
+              onClick={() => setHtmlViewState({ key: htmlRequestKey, mode: 'code' })}
+            >
+              {t('message.preview.tab_code')}
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       {state.loading && !activeContent ? (
         <FileLoadingState label={t('file.preview.loading')} />
@@ -330,10 +387,16 @@ export function ProjectFilePanel({
           </div>
         </div>
       ) : null}
+      {showingHtmlPreview && state.file ? (
+        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-surface">
+          <HtmlSandboxEmbed html={state.file.content} title={fileName(fileLabel)} fullHeight />
+        </div>
+      ) : null}
       {activeContent ? (
         <div
           className={
-            showContent || (state.loading && Boolean(activeContent.language))
+            !showingHtmlPreview &&
+            (showContent || (state.loading && Boolean(activeContent.language)))
               ? 'relative flex min-h-0 flex-1 flex-col overflow-hidden'
               : 'hidden'
           }

@@ -10,6 +10,7 @@ import type {
 } from '@pact/contracts'
 
 import type { ProjectFileTarget } from '../components/conversation/MessageMarkdown'
+import type { RichPreviewPayload } from '../components/conversation/rich-media/rich-media-types'
 import type { ConversationFlow } from '../components/conversation/useConversation'
 import type { SideChatSettingsState } from './useSideChatFlow'
 import type { MessageNavigationState } from './useWorkspacePanels'
@@ -66,6 +67,7 @@ export interface SideChatDetailViewProps {
   ) => void
   onPrepareWorkspaceChanges: () => number
   onOpenProjectFile: (target: ProjectFileTarget, sideChatId: string) => void
+  onOpenRichPreview?: ((payload: RichPreviewPayload, sideChatId: string) => void) | undefined
   onUndoWorkspaceChanges: (changeSetId: string, path?: string) => Promise<boolean>
   onUndoWorkspaceFile?: ((changeSetId: string, path: string) => Promise<boolean>) | undefined
   onRecreateWorktree?: ((sessionId: string) => Promise<void>) | undefined
@@ -98,6 +100,7 @@ export function SideChatDetailView({
   onOpenWorkspaceChanges,
   onPrepareWorkspaceChanges,
   onOpenProjectFile,
+  onOpenRichPreview,
   onUndoWorkspaceChanges,
   onUndoWorkspaceFile,
   onRecreateWorktree,
@@ -266,6 +269,9 @@ export function SideChatDetailView({
             }
             onPrepareWorkspaceChanges={onPrepareWorkspaceChanges}
             onOpenProjectFile={(target) => onOpenProjectFile(target, sideChatId)}
+            onExpandPreview={
+              onOpenRichPreview ? (payload) => onOpenRichPreview(payload, sideChatId) : undefined
+            }
             onRecreateWorktree={onRecreateWorktree}
             messageNavigation={
               messageNavigation?.sessionId === sideChatId ? messageNavigation : undefined

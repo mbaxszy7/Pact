@@ -22,6 +22,8 @@ import {
   rendererFaultSchema,
   monacoIpcObservationSchema,
   projectContextSchema,
+  projectImageReadInputSchema,
+  projectImageSchema,
   projectDirectoryOpenResultSchema,
   projectSessionDefaultsEditorStateSchema,
   projectSessionDefaultsStateSchema,
@@ -669,6 +671,10 @@ const bridge: DesktopBridge = {
     invoke(IPC_CHANNELS.conversationRetry, { runId, ...options }),
   rebuildNativeContext: (input) => invoke(IPC_CHANNELS.nativeContextRebuild, input),
   readProjectFile: (input) => invoke(IPC_CHANNELS.projectFileRead, input),
+  readProjectImage: async (input) =>
+    rpcResultSchema(projectImageSchema).parse(
+      await invoke(IPC_CHANNELS.projectImageRead, projectImageReadInputSchema.parse(input)),
+    ),
   readWorkspaceChanges: (input) => invoke(IPC_CHANNELS.workspaceChangesRead, input),
   readWorkspaceChangeFile: (input) => invoke(IPC_CHANNELS.workspaceChangeFileRead, input),
   undoWorkspaceChanges: (input) => invoke(IPC_CHANNELS.workspaceChangesUndo, input),

@@ -1121,6 +1121,32 @@ export const enConversationCatalog = {
   'conversation.composer.roster_default_model': 'Default',
   'conversation.composer.roster_edit_aria': 'Session settings',
   'conversation.composer.roster_popover_aria': 'All configured roles',
+
+  // Rich message media & sandboxed previews (Module 5A)
+  'message.preview.tab_preview': 'Preview',
+  'message.preview.tab_code': 'Code',
+  'message.preview.expand_aria': 'Expand in side pane',
+  'message.preview.expand_title': 'Expand in side pane',
+  'message.preview.copy_code': 'Copy',
+  'message.preview.copied_code': 'Copied',
+  'message.preview.too_large': 'Preview unavailable (payload exceeds 256 KiB)',
+  'message.preview.render_error': 'Unable to render preview',
+  'message.preview.streaming': 'Preview available when message finishes',
+  'message.preview.paused_offscreen': 'Preview paused offscreen',
+  'message.preview.kind_html': 'HTML Preview',
+  'message.preview.kind_mermaid': 'Mermaid Diagram',
+  'message.preview.kind_chart': 'Chart',
+  'message.preview.kind_svg': 'SVG Graphic',
+  'message.preview.open_html_preview': 'Preview',
+  'message.preview.close_aria': 'Close preview',
+  'message.preview.alert_note': 'Note',
+  'message.preview.alert_tip': 'Tip',
+  'message.preview.alert_important': 'Important',
+  'message.preview.alert_warning': 'Warning',
+  'message.preview.alert_caution': 'Caution',
+  'message.preview.image_loading': 'Loading image…',
+  'message.preview.image_unavailable': 'Image preview unavailable',
+  'message.preview.image_open_aria': 'Inspect image {name}',
 } as const
 
 export type ConversationCatalog = typeof enConversationCatalog

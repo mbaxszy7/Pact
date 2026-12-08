@@ -1,4 +1,14 @@
-import { BookOpen, ExternalLink, FileText } from 'lucide-react'
+import {
+  AlertCircle,
+  BookOpen,
+  ExternalLink,
+  Eye,
+  FileText,
+  Info,
+  Lightbulb,
+  OctagonAlert,
+  TriangleAlert,
+} from 'lucide-react'
 import { createElement, memo, useLayoutEffect, useMemo, useRef, type RefObject } from 'react'
 import Markdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -10,12 +20,18 @@ import {
 } from '@pact/contracts'
 
 import { markdownProjectionRehypePlugin } from '../../../../shared/message-anchor-text'
+import { useI18n } from '../../i18n/LocaleProvider'
 import { extractComposerFileMentions, normalizeWorkspaceFilePath } from './composer-document'
 import {
   MessageSelectionSurface,
   type MessageTextSelection,
   type DocumentSelectionAdapter,
 } from './MessageSelectionSurface'
+import { CodeBlockView } from './rich-media/CodeBlockView'
+import { isFullHtmlDocument } from './rich-media/html-sandbox'
+import { renderTextWithKatex } from './rich-media/KatexMath'
+import { RichBlockFrame } from './rich-media/RichBlockFrame'
+import { WorkspaceImageEmbed } from './rich-media/WorkspaceImageEmbed'
 
 export interface ProjectFileTarget {
   path: string
@@ -26,6 +42,7 @@ export interface ProjectFileTarget {
   expectedContentHash?: string
   commentId?: string
   quote?: string
+  initialView?: 'preview' | 'code'
   /** Clamp unverified/drifted line targets on the live file instead of rejecting out-of-range lines. */
   clampLineRange?: boolean
   autoComment?: {
@@ -40,6 +57,7 @@ interface MessageMarkdownProps {
   content: string
   tree?: CollaborationMarkdownNode | undefined
   skills?: SkillSelection[] | undefined
+  streaming?: boolean | undefined
   onOpenProjectFile: (target: ProjectFileTarget) => void
   messageId?: string | undefined
   onCreateComment?: ((selection: MessageTextSelection) => void) | undefined
@@ -47,10 +65,172 @@ interface MessageMarkdownProps {
   documentSelection?: DocumentSelectionAdapter | undefined
 }
 
+type AlertKind = 'note' | 'tip' | 'important' | 'warning' | 'caution'
+
+interface HastLikeNode {
+  type?: unknown
+  tagName?: unknown
+  value?: unknown
+  properties?: Record<string, unknown> | undefined
+  data?: { meta?: unknown } | undefined
+  children?: HastLikeNode[] | undefined
+}
+
+const ALERT_PREFIX_PATTERN = /^(\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\r?\n)?)/u
+
+function richMarkdownRehypePlugin() {
+  return (tree: unknown): void => {
+    const visit = (candidate: unknown, inCode: boolean): void => {
+      if (!candidate || typeof candidate !== 'object') return
+      const node = candidate as HastLikeNode
+      const tag = typeof node.tagName === 'string' ? node.tagName : undefined
+      const nextInCode = inCode || tag === 'code' || tag === 'pre'
+
+      if (tag === 'code' && typeof node.data?.meta === 'string' && node.data.meta.trim()) {
+        node.properties = { ...node.properties, 'data-pact-code-meta': node.data.meta.trim() }
+      }
+      if (tag === 'span' && inCode) {
+        node.properties = { ...node.properties, 'data-pact-in-code': '1' }
+      }
+      if (tag === 'blockquote' && Array.isArray(node.children)) {
+        annotateAlertBlockquote(node)
+      }
+      if (Array.isArray(node.children)) {
+        for (const child of node.children) visit(child, nextInCode)
+      }
+    }
+    visit(tree, false)
+  }
+}
+
+function annotateAlertBlockquote(blockquote: HastLikeNode): void {
+  const firstParagraph = blockquote.children?.find(
+    (child) => child.type === 'element' && child.tagName === 'p',
+  )
+  if (!firstParagraph?.children?.length) return
+  const firstSpan = firstParagraph.children[0]
+  if (!firstSpan || firstSpan.type !== 'element' || firstSpan.tagName !== 'span') return
+  const firstText = firstSpan.children?.[0]
+  if (!firstText || firstText.type !== 'text' || typeof firstText.value !== 'string') return
+
+  const match = ALERT_PREFIX_PATTERN.exec(firstText.value)
+  if (!match?.[1] || !match[2]) return
+
+  const marker = match[1]
+  const kind = match[2].toLowerCase()
+  const remainder = firstText.value.slice(marker.length)
+  const rawStart = firstSpan.properties?.['data-pact-projection-start']
+  const rawEnd = firstSpan.properties?.['data-pact-projection-end']
+  const startOffset = typeof rawStart === 'number' ? rawStart : undefined
+  const endOffset = typeof rawEnd === 'number' ? rawEnd : undefined
+
+  blockquote.properties = { ...blockquote.properties, 'data-pact-alert': kind }
+
+  const markerNode: HastLikeNode = {
+    type: 'element',
+    tagName: 'span',
+    properties: {
+      'data-pact-alert-marker': '1',
+      ...(startOffset !== undefined
+        ? {
+            'data-pact-projection-start': startOffset,
+            'data-pact-projection-end': startOffset + marker.length,
+          }
+        : {}),
+    },
+    children: [{ type: 'text', value: marker }],
+  }
+  const replacements: HastLikeNode[] = [markerNode]
+  if (remainder.length > 0) {
+    replacements.push({
+      type: 'element',
+      tagName: 'span',
+      properties:
+        startOffset !== undefined && endOffset !== undefined
+          ? {
+              'data-pact-projection-start': startOffset + marker.length,
+              'data-pact-projection-end': endOffset,
+            }
+          : {},
+      children: [{ type: 'text', value: remainder }],
+    })
+  }
+  firstParagraph.children.splice(0, 1, ...replacements)
+}
+
+function isHastLikeNode(value: unknown): value is HastLikeNode {
+  return Boolean(value && typeof value === 'object')
+}
+
+function findHastCodeChild(node: unknown): HastLikeNode | undefined {
+  if (!isHastLikeNode(node) || !Array.isArray(node.children)) return undefined
+  for (const child of node.children) {
+    if (isHastLikeNode(child) && child.type === 'element' && child.tagName === 'code') {
+      return child
+    }
+  }
+  return undefined
+}
+
+function extractHastText(node: HastLikeNode | undefined): string {
+  if (!node) return ''
+  if (node.type === 'text' && typeof node.value === 'string') return node.value
+  if (!Array.isArray(node.children)) return ''
+  return node.children.map(extractHastText).join('')
+}
+
+function hasSourceAliasSpan(node: HastLikeNode | undefined): boolean {
+  if (!node) return false
+  if (node.properties?.['data-pact-source-start'] !== undefined) return true
+  if (!Array.isArray(node.children)) return false
+  return node.children.some(hasSourceAliasSpan)
+}
+
+function findProjectionSpanBounds(
+  node: HastLikeNode | undefined,
+): { start: number; end: number } | undefined {
+  if (!node) return undefined
+  let minStart: number | undefined
+  let maxEnd: number | undefined
+  const walk = (current: HastLikeNode): void => {
+    const rawStart = current.properties?.['data-pact-projection-start']
+    const rawEnd = current.properties?.['data-pact-projection-end']
+    if (rawStart !== undefined && rawEnd !== undefined) {
+      const s = Number(rawStart)
+      const e = Number(rawEnd)
+      if (Number.isInteger(s) && Number.isInteger(e)) {
+        minStart = minStart === undefined ? s : Math.min(minStart, s)
+        maxEnd = maxEnd === undefined ? e : Math.max(maxEnd, e)
+      }
+    }
+    if (Array.isArray(current.children)) {
+      for (const child of current.children) walk(child)
+    }
+  }
+  walk(node)
+  return minStart !== undefined && maxEnd !== undefined
+    ? { start: minStart, end: maxEnd }
+    : undefined
+}
+
+function extractCodeLanguage(className: unknown): string | undefined {
+  const list = Array.isArray(className)
+    ? className.filter((item): item is string => typeof item === 'string')
+    : typeof className === 'string'
+      ? className.split(/\s+/u)
+      : []
+  for (const token of list) {
+    const match = /^language-([a-z0-9_-]+)$/iu.exec(token)
+    if (match?.[1]) return match[1].toLowerCase()
+  }
+  return undefined
+}
+
 export const MessageMarkdown = memo(function MessageMarkdown({
   content,
   tree,
   skills,
+  streaming = false,
   onOpenProjectFile,
   messageId,
   onCreateComment,
@@ -129,14 +309,18 @@ export const MessageMarkdown = memo(function MessageMarkdown({
     if (ranges.length === 0) return undefined
     return { content: decorationContent, ranges: ranges.toSorted((a, b) => a.start - b.start) }
   }, [decorationContent, selectionKey])
+  const isTreeMode = Boolean(tree)
   // Semantic decoration identity keeps completed text stable across callback/metadata updates.
   const markdownComponents = useMemo(
     // oxlint-disable-next-line react/refs -- The factory stores this ref only in click handlers; it never reads current during render.
-    () => createMarkdownComponents(openProjectFileRef, decoration),
-    [decoration],
+    () => createMarkdownComponents(openProjectFileRef, decoration, streaming, isTreeMode),
+    [decoration, streaming, isTreeMode],
   )
   const remarkPlugins = useMemo(() => [remarkGfm], [])
-  const rehypePlugins = useMemo(() => [markdownProjectionRehypePlugin], [])
+  const rehypePlugins = useMemo(
+    () => [markdownProjectionRehypePlugin, richMarkdownRehypePlugin],
+    [],
+  )
   const renderedMarkdown = useMemo(
     () =>
       tree ? (
@@ -177,8 +361,10 @@ function renderProjectionTree(
   node: CollaborationMarkdownNode,
   components: Components,
   key = 'root',
+  inCode = false,
 ): React.ReactNode {
   if (node.type === 'text') return node.value ?? ''
+  const nextInCode = inCode || node.tagName === 'code' || node.tagName === 'pre'
   const children = (node.children ?? []).map((child, index) => {
     const properties = child.properties
     const identity =
@@ -191,11 +377,12 @@ function renderProjectionTree(
             : properties?.['data-pact-node-id'] !== undefined
               ? `node:${String(properties['data-pact-node-id'])}`
               : `child:${index}`
-    return renderProjectionTree(child, components, `${key}:${identity}`)
+    return renderProjectionTree(child, components, `${key}:${identity}`, nextInCode)
   })
   if (node.type === 'root') return children
   const tag = node.tagName ?? 'span'
   const props: Record<string, unknown> = { ...node.properties, key }
+  if (tag === 'span' && inCode) props['data-pact-in-code'] = '1'
   if (Array.isArray(props.className)) props.className = props.className.join(' ')
   for (const property of ['href', 'src'])
     if (typeof props[property] === 'string') props[property] = safeMarkdownUrl(props[property])
@@ -208,39 +395,83 @@ function renderProjectionTree(
 function createMarkdownComponents(
   onOpenProjectFile: RefObject<(target: ProjectFileTarget) => void>,
   decoration?: { content: string; ranges: SkillRange[] },
+  streaming = false,
+  isTreeMode = false,
 ): Components {
   return {
-    span: ({ node, children, ...props }) => {
+    span: ({ node, children, ...rawProps }) => {
+      const props = rawProps as Record<string, unknown>
+      const inCode = props['data-pact-in-code'] === '1'
+      const alertMarker = props['data-pact-alert-marker'] === '1'
+      const {
+        'data-pact-in-code': _inCode,
+        'data-pact-alert-marker': _alertMarker,
+        ...domProps
+      } = props
+
+      if (alertMarker) {
+        return (
+          <span aria-hidden="true" className="sr-only" {...domProps}>
+            {children}
+          </span>
+        )
+      }
+
       const text = typeof children === 'string' ? children : undefined
       const rawStart = node?.position?.start.offset
       const rawEnd = node?.position?.end.offset
-      const projectionStart = Number(node?.properties['data-pact-projection-start'])
+      const rawProjStart = node?.properties['data-pact-projection-start']
+      const projectionStart =
+        rawProjStart !== undefined && Number.isInteger(Number(rawProjStart))
+          ? Number(rawProjStart)
+          : undefined
+
       if (
         !decoration ||
         text === undefined ||
         rawStart === undefined ||
         rawEnd === undefined ||
-        !Number.isInteger(projectionStart) ||
+        projectionStart === undefined ||
         decoration.content.slice(rawStart, rawEnd) !== text
-      )
-        return <span {...props}>{children}</span>
+      ) {
+        if (!inCode && projectionStart !== undefined && text !== undefined && text.includes('$')) {
+          const mathRendered = renderTextWithKatex(text, projectionStart)
+          if (mathRendered) return <span>{mathRendered}</span>
+        }
+        return <span {...domProps}>{children}</span>
+      }
       const ranges = decoration.ranges.filter(
         (entry) => entry.start >= rawStart && entry.end <= rawEnd,
       )
-      if (!ranges.length) return <span {...props}>{children}</span>
+      if (!ranges.length) {
+        if (!inCode && text.includes('$')) {
+          const mathRendered = renderTextWithKatex(text, projectionStart)
+          if (mathRendered) return <span>{mathRendered}</span>
+        }
+        return <span {...domProps}>{children}</span>
+      }
       let cursor = 0
       const parts: React.ReactNode[] = []
       const plain = (end: number): void => {
-        if (end > cursor)
+        if (end <= cursor) return
+        const slice = text.slice(cursor, end)
+        const mathRendered =
+          !inCode && slice.includes('$')
+            ? renderTextWithKatex(slice, projectionStart + cursor)
+            : null
+        if (mathRendered) {
+          parts.push(<span key={`text-${cursor}`}>{mathRendered}</span>)
+        } else {
           parts.push(
             <span
               key={`text-${cursor}`}
               data-pact-projection-start={projectionStart + cursor}
               data-pact-projection-end={projectionStart + end}
             >
-              {text.slice(cursor, end)}
+              {slice}
             </span>,
           )
+        }
         cursor = end
       }
       for (const entry of ranges) {
@@ -321,7 +552,8 @@ function createMarkdownComponents(
     a: ({ href, children }) => {
       const target = href ? projectFileTarget(href) : undefined
       if (target) {
-        return (
+        const isHtmlFile = /\.html?$/iu.test(target.path)
+        const fileLinkButton = (
           <button
             className="inline-flex items-baseline gap-1 font-medium text-status-info-foreground underline decoration-status-info/40 underline-offset-4 hover:decoration-status-info"
             type="button"
@@ -335,6 +567,15 @@ function createMarkdownComponents(
             />
             <span>{children}</span>
           </button>
+        )
+        if (!isHtmlFile) return fileLinkButton
+        return (
+          <span className="inline-flex items-baseline gap-1.5">
+            {fileLinkButton}
+            <HtmlPreviewLinkButton
+              onClick={() => onOpenProjectFile.current({ ...target, initialView: 'preview' })}
+            />
+          </span>
         )
       }
       const isWebLink = href !== undefined && /^https?:/iu.test(href)
@@ -357,6 +598,7 @@ function createMarkdownComponents(
         </a>
       )
     },
+    img: ({ src, alt }) => <WorkspaceImageEmbed src={src} alt={alt} />,
     h1: ({ children }) => <h1 className="mb-2 mt-4 text-subtitle font-medium">{children}</h1>,
     h2: ({ children }) => <h2 className="mb-2 mt-4 text-body font-medium">{children}</h2>,
     h3: ({ children }) => <h3 className="mb-1 mt-3 text-body font-medium">{children}</h3>,
@@ -368,11 +610,33 @@ function createMarkdownComponents(
       </ol>
     ),
     li: ({ children }) => <li className="pl-0.5 leading-[1.65]">{children}</li>,
-    blockquote: ({ children }) => (
-      <blockquote className="my-3 border-l border-border-strong pl-3 text-secondary">
-        {children}
-      </blockquote>
-    ),
+    blockquote: ({ node, children, ...props }) => {
+      const alertAttr = (props as Record<string, unknown>)['data-pact-alert']
+      const alertKind =
+        alertAttr === 'note' ||
+        alertAttr === 'tip' ||
+        alertAttr === 'important' ||
+        alertAttr === 'warning' ||
+        alertAttr === 'caution'
+          ? alertAttr
+          : undefined
+      if (alertKind) {
+        return <AlertBlockquote kind={alertKind}>{children}</AlertBlockquote>
+      }
+      const nodeIdRaw = node?.properties?.['data-pact-node-id']
+      const nodeId =
+        typeof nodeIdRaw === 'string' || typeof nodeIdRaw === 'number'
+          ? String(nodeIdRaw)
+          : undefined
+      return (
+        <blockquote
+          data-pact-node-id={nodeId}
+          className="my-3 border-l border-border-strong pl-3 text-secondary"
+        >
+          {children}
+        </blockquote>
+      )
+    },
     code: ({ className, children }) => (
       <code
         className={`box-decoration-clone rounded-[5px] bg-code-surface px-[5px] py-[1px] font-mono text-[0.875em] text-code-foreground ring-1 ring-inset ring-code-border ${className ?? ''}`.trim()}
@@ -380,11 +644,99 @@ function createMarkdownComponents(
         {children}
       </code>
     ),
-    pre: ({ children }) => (
-      <pre className="my-3 overflow-auto rounded-control border border-code-border bg-code-block-surface p-3 font-mono text-code leading-relaxed text-code-foreground [&>code]:box-decoration-slice [&>code]:rounded-none [&>code]:border-0 [&>code]:bg-transparent [&>code]:p-0 [&>code]:text-[1em] [&>code]:text-inherit [&>code]:ring-0">
-        {children}
-      </pre>
-    ),
+    pre: ({ node, children }) => {
+      const hastNode = isHastLikeNode(node) ? node : undefined
+      const codeNode = findHastCodeChild(node)
+      const language = extractCodeLanguage(codeNode?.properties?.className)
+      const rawMeta: unknown =
+        codeNode?.properties?.['data-pact-code-meta'] ??
+        (codeNode?.data && typeof codeNode.data === 'object'
+          ? Reflect.get(codeNode.data, 'meta')
+          : undefined)
+      const meta = typeof rawMeta === 'string' ? rawMeta : ''
+      const rawCode = extractHastText(codeNode ?? hastNode)
+      const bounds = findProjectionSpanBounds(codeNode ?? hastNode)
+      const projectionStart = bounds?.start
+
+      // Paginated CollaborationDocumentView (`tree` mode) clones `<pre>` across 4096-char page
+      // boundaries and may contain aliased `data-pact-source-start` spans; keep raw code flow intact.
+      if (!isTreeMode) {
+        if (language === 'html' && /(?:^|\s)preview(?:\s|$)/iu.test(meta)) {
+          return (
+            <RichBlockFrame
+              kind="html"
+              code={rawCode}
+              languageLabel="html preview"
+              defaultView="preview"
+              streaming={streaming}
+              codeChildren={children}
+            />
+          )
+        }
+        if (language === 'html' && isFullHtmlDocument(rawCode)) {
+          return (
+            <RichBlockFrame
+              kind="html"
+              code={rawCode}
+              languageLabel="html"
+              defaultView="code"
+              streaming={streaming}
+              codeChildren={children}
+            />
+          )
+        }
+        if (language === 'mermaid') {
+          return (
+            <RichBlockFrame
+              kind="mermaid"
+              code={rawCode}
+              languageLabel="mermaid"
+              defaultView="preview"
+              streaming={streaming}
+              codeChildren={children}
+            />
+          )
+        }
+        if (language === 'chart') {
+          return (
+            <RichBlockFrame
+              kind="chart"
+              code={rawCode}
+              languageLabel="chart"
+              defaultView="preview"
+              streaming={streaming}
+              codeChildren={children}
+            />
+          )
+        }
+        if (language === 'svg') {
+          return (
+            <RichBlockFrame
+              kind="svg"
+              code={rawCode}
+              languageLabel="svg"
+              defaultView="preview"
+              streaming={streaming}
+              codeChildren={children}
+            />
+          )
+        }
+      }
+      const canColorDiff =
+        language === 'diff' &&
+        !isTreeMode &&
+        !hasSourceAliasSpan(codeNode ?? hastNode) &&
+        (!bounds || bounds.end - bounds.start === rawCode.length)
+      return (
+        <CodeBlockView
+          rawCode={rawCode}
+          language={canColorDiff ? 'diff' : undefined}
+          projectionStart={projectionStart}
+        >
+          {children}
+        </CodeBlockView>
+      )
+    },
     table: ({ children }) => (
       <div className="my-3 overflow-auto rounded-control border border-border">
         <table className="w-full border-collapse text-left text-caption">{children}</table>
@@ -398,6 +750,93 @@ function createMarkdownComponents(
     td: ({ children }) => <td className="border-b border-border px-3 py-2">{children}</td>,
     hr: () => <hr className="my-4 border-0 border-t border-border" />,
   }
+}
+
+function HtmlPreviewLinkButton({ onClick }: { onClick: () => void }): React.JSX.Element {
+  const { t } = useI18n()
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="pact-pressable inline-flex cursor-pointer items-center gap-1 rounded-md border border-border bg-surface-raised px-1.5 py-0.5 text-[11.5px] font-medium text-secondary transition-colors hover:border-focus hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
+    >
+      <Eye aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.75} />
+      <span>{t('message.preview.open_html_preview')}</span>
+    </button>
+  )
+}
+
+const ALERT_STYLES: Record<
+  AlertKind,
+  { border: string; bg: string; title: string; icon: typeof Info }
+> = {
+  note: {
+    border: 'border-l-status-info',
+    bg: 'bg-status-info-muted/45',
+    title: 'text-status-info-foreground',
+    icon: Info,
+  },
+  tip: {
+    border: 'border-l-status-ready',
+    bg: 'bg-status-ready-muted/45',
+    title: 'text-status-ready-foreground',
+    icon: Lightbulb,
+  },
+  important: {
+    border: 'border-l-focus',
+    bg: 'bg-accent-soft',
+    title: 'text-focus',
+    icon: AlertCircle,
+  },
+  warning: {
+    border: 'border-l-status-warning',
+    bg: 'bg-status-warning-muted/45',
+    title: 'text-status-warning-foreground',
+    icon: TriangleAlert,
+  },
+  caution: {
+    border: 'border-l-status-danger',
+    bg: 'bg-status-danger-muted/45',
+    title: 'text-status-danger-foreground',
+    icon: OctagonAlert,
+  },
+}
+
+function AlertBlockquote({
+  kind,
+  children,
+}: {
+  kind: AlertKind
+  children: React.ReactNode
+}): React.JSX.Element {
+  const { t } = useI18n()
+  const style = ALERT_STYLES[kind]
+  const Icon = style.icon
+  const label =
+    kind === 'note'
+      ? t('message.preview.alert_note')
+      : kind === 'tip'
+        ? t('message.preview.alert_tip')
+        : kind === 'important'
+          ? t('message.preview.alert_important')
+          : kind === 'warning'
+            ? t('message.preview.alert_warning')
+            : t('message.preview.alert_caution')
+
+  return (
+    <blockquote
+      data-pact-alert={kind}
+      className={`my-3 rounded-r-card border border-border border-l-3 ${style.border} ${style.bg} px-3.5 py-2.5 text-primary`}
+    >
+      <div className={`mb-1 flex items-center gap-1.5 text-caption font-semibold ${style.title}`}>
+        <Icon aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={2} />
+        <span>{label}</span>
+      </div>
+      <div className="text-body text-primary [&>p:first-child]:mt-0 [&>p:last-child]:mb-0">
+        {children}
+      </div>
+    </blockquote>
+  )
 }
 
 interface SkillRange {
