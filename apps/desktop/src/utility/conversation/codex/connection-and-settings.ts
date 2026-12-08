@@ -143,6 +143,7 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
       )
     }
     this.runtime.terminalEvidence.clear()
+    this.runtime.ephemeralTerminalRunIds.clear()
     this.runtime.evidenceCacheWork.release()
     for (const receipt of this.runtime.nativeRebuildReceipts.values()) {
       receipt.release?.()

@@ -108,6 +108,7 @@ export class CodexAgentAdapter implements AgentAdapter {
   ) {
     const evidenceCacheWork = new NativeWorkingMemory().reserve(0)
     const terminalEvidence = new Map<string, Extract<NativeProbeResult, { kind: 'ended' }>>()
+    const ephemeralTerminalRunIds = new Set<string>()
     const nativeRebuildReceipts = new Map<string, NativeRebuildReceipt>()
     const loadedThreadIds = new Set<string>()
     const loadedThreadConfigurations = new Map<string, CodexRunConfiguration>()
@@ -134,6 +135,7 @@ export class CodexAgentAdapter implements AgentAdapter {
       latestExecutorId: randomUUID(),
       evidenceCacheWork,
       terminalEvidence,
+      ephemeralTerminalRunIds,
       nativeRebuildReceipts,
       connection: undefined as CodexAppServerConnection | undefined,
       connectionStarting: undefined,
@@ -855,8 +857,11 @@ export class CodexAgentAdapter implements AgentAdapter {
         (sum, entry) => sum + freezeNativeJsonFrame(entry),
         0,
       )
-    while (this.runtime.terminalEvidence.size > 8 || bytes() > 16 * 1024 * 1024)
-      this.runtime.terminalEvidence.delete(this.runtime.terminalEvidence.keys().next().value!)
+    while (this.runtime.terminalEvidence.size > 8 || bytes() > 16 * 1024 * 1024) {
+      const oldest = this.runtime.terminalEvidence.keys().next().value!
+      this.runtime.terminalEvidence.delete(oldest)
+      this.runtime.ephemeralTerminalRunIds.delete(oldest)
+    }
     for (;;) {
       try {
         this.runtime.evidenceCacheWork.resize(bytes())
@@ -864,7 +869,9 @@ export class CodexAgentAdapter implements AgentAdapter {
       } catch (error) {
         if (!(error instanceof AgentExecutionError) || !this.runtime.terminalEvidence.size)
           throw error
-        this.runtime.terminalEvidence.delete(this.runtime.terminalEvidence.keys().next().value!)
+        const oldest = this.runtime.terminalEvidence.keys().next().value!
+        this.runtime.terminalEvidence.delete(oldest)
+        this.runtime.ephemeralTerminalRunIds.delete(oldest)
       }
     }
   }
@@ -906,6 +913,11 @@ export class CodexAgentAdapter implements AgentAdapter {
     if (!this.runtime.disposed) {
       this.runtime.terminalEvidence.delete(input.runId)
       this.runtime.terminalEvidence.set(input.runId, evidence)
+      if (input.rolePersistence === 'ephemeral_cold') {
+        this.runtime.ephemeralTerminalRunIds.add(input.runId)
+      } else {
+        this.runtime.ephemeralTerminalRunIds.delete(input.runId)
+      }
       this.admitEvidenceCache()
     }
     input.host?.lifecycle?.recordNativeEvidence?.(evidence)

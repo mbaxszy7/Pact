@@ -37,6 +37,7 @@ export const COMPACT_ROSTER_PLANNING_RULES = [
   '2. Handle edits directly as Lead when no write-capable role covers the task, or when the user explicitly asks Lead to edit directly.',
   '3. For high-risk architecture, security, or protocol trade-offs, prefer consulting a matching read-only specialist first.',
   '4. If the user skips/declines a delegation or a quota limit stops it, finish directly or ask the user instead of re-requesting the same role.',
+  '5. Delegated roles can use native read-only subagents in parallel; bundle related independent targets into one delegate_role call instead of serial calls.',
 ].join('\n')
 
 export const COMPACT_ROSTER_READ_ONLY_LEAD_RULES = [
@@ -45,6 +46,7 @@ export const COMPACT_ROSTER_READ_ONLY_LEAD_RULES = [
   "2. Only delegate file edits to a write-capable role whose declared specialty and scope genuinely cover the target files; call Pact's delegate_role tool (not a native subagent).",
   '3. Never force mismatched edits onto an unrelated write role (e.g., do not send app code edits to a tests-only role). If no matching write role is configured, explain what is missing and guide the user to add a role or switch Lead to Can edit files in Session settings.',
   '4. Prefer consulting read-only specialists for architecture, security, or plan review. If the user skips/declines a delegation or a limit stops it, stop re-requesting that role and explain the next steps.',
+  '5. Delegated roles can use native read-only subagents in parallel; bundle related independent targets into one delegate_role call instead of serial calls.',
 ].join('\n')
 
 export function buildLeadCompactRosterPrompt(

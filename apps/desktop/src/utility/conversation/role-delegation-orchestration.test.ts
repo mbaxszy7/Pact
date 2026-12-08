@@ -453,12 +453,15 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       Buffer.byteLength(harness.runs[0]!.promptEnvelope.compactRoster!, 'utf8'),
     ).toBeLessThanOrEqual(MAX_COMPACT_ROSTER_BYTES)
 
-    // Turn 2: @advisor runs cold read-only with NO compactRoster and NO enqueueDelegation
+    // Turn 2: @advisor runs cold read-only with NO compactRoster, NO enqueueDelegation, and parallel subagent guidance
     expect(harness.runs[1]!.roleId).toBe(BUILTIN_ADVISOR_ROLE_ID)
     expect(harness.runs[1]!.rolePersistence).toBe('ephemeral_cold')
     expect(harness.runs[1]!.turnWriteAccess).toBe('read_only')
     expect(harness.runs[1]!.subagentDepth).toBe(1)
     expect(harness.runs[1]!.promptEnvelope.compactRoster).toBeUndefined()
+    expect(harness.runs[1]!.promptEnvelope.message.content).toContain(
+      'native read-only subagents in parallel',
+    )
     expect(harness.runs[1]!.host?.workflow?.enqueueDelegation).toBeUndefined()
 
     // Turn 3: Lead resumed with untrusted_model_output delegationResolution + readable reportRef + microLedger <= 2 KiB

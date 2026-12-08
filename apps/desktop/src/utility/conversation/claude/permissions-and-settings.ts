@@ -23,6 +23,7 @@ import { NATIVE_PERMISSION_REQUESTS, nativePermissionRequestSchema } from '@pact
 
 import { AgentActivityDetail } from '../agent-activity-detail'
 import { AgentExecutionError, PermissionModeRejectedError } from '../agent-execution-error'
+import { validateReadOnlyClaudeAgentInput } from '../collaboration-prompt'
 import { cutoffSourceNavigator } from '../frozen-source-reader'
 import { claudePromptContent, nativeImagePreparationBytes } from '../native-image-content'
 import { encodeNativeJsonFrame, freezeNativeJsonFrame } from '../native-json-encoder'
@@ -46,6 +47,8 @@ export interface ClaudePermissionHandlerInput {
   readonly permissionMode?: SessionPermissionMode | undefined
   readonly readOnly?: boolean | undefined
   readonly allowAskUserQuestion?: boolean | undefined
+  readonly allowReadOnlySubagents?: boolean | undefined
+  readonly isTurnEnded?: (() => boolean) | undefined
   readonly requestPermission?: NativePermissionRequester | undefined
   readonly requestUserInput?: NativeUserInputRequester | undefined
 }
@@ -487,6 +490,27 @@ export function permissionHandler(
       return task
     }
     if (input.readOnly) {
+      if (toolName === 'Agent' && input.allowReadOnlySubagents === true && !options.agentID) {
+        if (signal.aborted || input.isTurnEnded?.()) {
+          return Promise.resolve({
+            ...denied,
+            message:
+              'Cannot spawn read-only subagents after the active root turn has stopped or ended.',
+          })
+        }
+        const validation = validateReadOnlyClaudeAgentInput(toolInput)
+        if (validation.ok) {
+          return Promise.resolve({
+            behavior: 'allow' as const,
+            toolUseID: options.toolUseID,
+            updatedInput: validation.normalizedInput,
+          })
+        }
+        return Promise.resolve({
+          ...denied,
+          message: validation.reason,
+        })
+      }
       return Promise.resolve({
         ...denied,
         message:

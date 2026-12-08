@@ -59,6 +59,8 @@ import {
   matchingTurn,
   observeThreadTitle,
   probeIdentity,
+  readConfirmedTerminalEvidence,
+  resolveEphemeralCodexProbe,
   storedTurnOutcome,
   threadTitle,
   type ApprovalItem,
@@ -873,11 +875,22 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
   ): Promise<NativeProbeResult> {
     if (input.target === 'initialized_binding') return this.probeInitializedBinding(input, signal)
     const identity = probeIdentity(input)
+    const readCachedEphemeralTerminal = () =>
+      this.runtime.ephemeralTerminalRunIds.has(input.requestId)
+        ? readConfirmedTerminalEvidence(
+            this.runtime.terminalEvidence,
+            input,
+            identity,
+            this.runtime.connection?.executorId ?? '',
+          )
+        : undefined
+    const cachedEphemeral = readCachedEphemeralTerminal()
+    if (cachedEphemeral) return cachedEphemeral
     const owner = [...this.runtime.nativeBackground].find(
       (candidate) =>
         candidate.input.runId === input.requestId &&
         candidate.primaryThreadId === input.nativeSessionId &&
-        candidate.input.bindingGeneration === input.bindingGeneration,
+        (candidate.input.bindingGeneration ?? 1) === input.bindingGeneration,
     )
     clearTimeout(this.runtime.idleTimer)
     this.runtime.idleTimer = undefined
@@ -892,6 +905,8 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
       )
       const error = Reflect.get(response, 'error')
       if (error) {
+        const latestEphemeral = readCachedEphemeralTerminal()
+        if (latestEphemeral) return latestEphemeral
         const detail = JSON.stringify(error)
         if (/not found|does not exist|unknown thread|missing thread/iu.test(detail))
           return { kind: 'missing', identity, source: 'native_error' }
@@ -908,30 +923,20 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
           false,
         )
       observeThreadTitle(thread, input.observeNativeTitle)
-      const terminal = this.runtime.terminalEvidence.get(input.requestId)
-      if (terminal) {
-        this.runtime.terminalEvidence.delete(input.requestId)
-        this.runtime.terminalEvidence.set(input.requestId, terminal)
-      }
-      if (
-        terminal &&
-        terminal.identity.nativeSessionId === input.nativeSessionId &&
-        terminal.identity.bindingGeneration === input.bindingGeneration &&
-        (!input.nativeTurnId || terminal.identity.nativeTurnId === input.nativeTurnId)
-      ) {
-        const confirmed = {
-          ...terminal,
-          source:
-            terminal.identity.executorId === connection.executorId
-              ? ('live_terminal' as const)
-              : ('stored_terminal' as const),
-          identity: {
-            ...terminal.identity,
-            ...identity,
-            ...(terminal.identity.executorId ? { executorId: terminal.identity.executorId } : {}),
-          },
-        }
-        if (confirmed.output?.completeness === 'complete' || !confirmed.identity.nativeTurnId)
+      const ephemeralThread =
+        thread && typeof thread === 'object' && Reflect.get(thread, 'ephemeral') === true
+      const confirmed = readConfirmedTerminalEvidence(
+        this.runtime.terminalEvidence,
+        input,
+        identity,
+        connection.executorId,
+      )
+      if (confirmed) {
+        if (
+          confirmed.output?.completeness === 'complete' ||
+          !confirmed.identity.nativeTurnId ||
+          ephemeralThread
+        )
           return confirmed
         try {
           const output = await this.readNativeOutput(
@@ -946,6 +951,9 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
         } catch {
           return confirmed
         }
+      }
+      if (ephemeralThread) {
+        return resolveEphemeralCodexProbe(this.runtime, connection, owner, thread, input, identity)
       }
       // A fresh App Server's historical interrupted/notLoaded projection is not
       // evidence that another executor stopped. Preserve text independently.
@@ -1101,6 +1109,8 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
         ...(output ? { output } : {}),
       }
     } catch (error) {
+      const latestEphemeral = readCachedEphemeralTerminal()
+      if (latestEphemeral) return latestEphemeral
       return {
         kind: 'no_evidence',
         identity,

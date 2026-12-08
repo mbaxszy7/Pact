@@ -40,8 +40,10 @@ import {
 } from '../agent-execution-error'
 import { ClaudeAnswerAssembler } from '../claude-answer-assembler'
 import {
+  CLAUDE_READ_ONLY_DISALLOWED_TOOLS,
   CLAUDE_READ_ONLY_TOOLS,
   CLAUDE_WORKFLOW_READ_ONLY_TOOLS,
+  buildClaudeReadOnlySubagentDefinitions,
   collaborationInputResultAllowed,
   collaborationInstructions,
   collaborationPlanMode,
@@ -125,6 +127,7 @@ export class ClaudeTurnSession {
   private readonly effectiveReadOnly: boolean
   private readonly isLeadRoot: boolean
   private readonly allowLeadInteractiveQuestions: boolean
+  private readonly allowReadOnlySubagents: boolean
   private readonly effectivePermissionMode: SessionPermissionMode | undefined
   private readonly mcpServerName: PactMcpServerName
   private readonly delegateRoleAllowed: boolean
@@ -289,6 +292,7 @@ export class ClaudeTurnSession {
       this.workflow && collaborationAskMode(this.workflow, this.authorization),
     )
     this.allowLeadInteractiveQuestions = isLeadRoot && !askOnlyStage && !this.nativeReview
+    this.allowReadOnlySubagents = !this.workflow && this.effectiveReadOnly
     this.effectivePermissionMode = this.effectiveReadOnly ? 'ask' : input.permissionMode
     this.mcpServerName = resolvePactMcpServerName({
       roleId: input.roleId,
@@ -365,6 +369,7 @@ export class ClaudeTurnSession {
       readOnlyStage: this.readOnlyStage,
       effectiveReadOnly: this.effectiveReadOnly,
       allowLeadInteractiveQuestions: this.allowLeadInteractiveQuestions,
+      allowReadOnlySubagents: this.allowReadOnlySubagents,
       delegateRoleAllowed: this.delegateRoleAllowed,
       peerServerName: this.mcpServerName,
       titleToolName: this.titleToolName,
@@ -1220,6 +1225,8 @@ export class ClaudeTurnSession {
               permissionMode: this.effectivePermissionMode,
               readOnly: this.effectiveReadOnly,
               allowAskUserQuestion: this.allowLeadInteractiveQuestions,
+              allowReadOnlySubagents: this.allowReadOnlySubagents,
+              isTurnEnded: () => this.terminalKnown || this.transportReleased,
               requestPermission: this.input.host?.interactions?.requestPermission,
               requestUserInput: this.input.host?.interactions?.requestUserInput,
             },
@@ -1264,14 +1271,24 @@ export class ClaudeTurnSession {
                 permissionMode: 'plan' as const,
                 planModeInstructions: collaborationPlanningInstructions,
                 tools: [...CLAUDE_WORKFLOW_READ_ONLY_TOOLS, 'Write', 'Edit', 'ExitPlanMode'],
+                disallowedTools: ['Agent'],
                 strictMcpConfig: true,
               }
             : this.effectiveReadOnly
               ? {
                   permissionMode: 'default' as const,
-                  tools: this.allowLeadInteractiveQuestions
-                    ? [...CLAUDE_WORKFLOW_READ_ONLY_TOOLS]
-                    : [...CLAUDE_READ_ONLY_TOOLS],
+                  tools: [
+                    ...(this.allowLeadInteractiveQuestions
+                      ? CLAUDE_WORKFLOW_READ_ONLY_TOOLS
+                      : CLAUDE_READ_ONLY_TOOLS),
+                    ...(this.allowReadOnlySubagents ? ['Agent'] : []),
+                  ],
+                  disallowedTools: this.allowReadOnlySubagents
+                    ? [...CLAUDE_READ_ONLY_DISALLOWED_TOOLS]
+                    : [...CLAUDE_READ_ONLY_DISALLOWED_TOOLS, 'Agent'],
+                  ...(this.allowReadOnlySubagents
+                    ? { agents: buildClaudeReadOnlySubagentDefinitions() }
+                    : {}),
                   strictMcpConfig: true,
                 }
               : permissionOptions(this.input.permissionMode)),

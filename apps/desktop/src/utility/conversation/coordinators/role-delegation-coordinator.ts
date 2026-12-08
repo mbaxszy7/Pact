@@ -96,7 +96,10 @@ function buildSpecialistTaskPrompt(input: {
     `Done criteria: ${input.doneCriteria}`,
   ]
   if (input.turnWriteAccess === 'read_only') {
-    lines.push('Access: Read-only. Do not attempt to edit files or run mutating commands.')
+    lines.push(
+      'Access: Read-only. Do not attempt to edit files or run mutating commands.',
+      'Parallelism: When this task spans multiple independent files, logs, or areas, you may use native read-only subagents in parallel and synthesize one concise result; skip subagents for simple single-target checks.',
+    )
   } else if (input.writeScope && input.writeScope.length > 0) {
     lines.push(`Suggested write scope (advisory): ${input.writeScope.join(', ')}`)
   }
