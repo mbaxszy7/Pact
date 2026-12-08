@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
+import { parseAgyPromptTerminalReply } from './agy/frame-validator'
 import {
   extractAgyUsageUpdate,
   extractClaudeAssistantUsage,
@@ -122,5 +123,45 @@ describe('usage-metrics-normalizer', () => {
     expect(noSize?.contextWindowTokens).toBeUndefined()
 
     expect(extractAgyUsageUpdate({ used: -5, size: Number.NaN })).toBeUndefined()
+
+    // Standard ACP PromptResponse.usage uses cachedReadTokens / cachedWriteTokens / thoughtTokens.
+    const acpPromptUsage = extractAgyUsageUpdate({
+      inputTokens: 19_200,
+      outputTokens: 320,
+      thoughtTokens: 180,
+      cachedReadTokens: 14_000,
+      cachedWriteTokens: 400,
+      totalTokens: 19_700,
+    })
+    expect(acpPromptUsage).toEqual({
+      inputTokens: 19_200,
+      outputTokens: 500,
+      cacheReadTokens: 14_000,
+      cacheWriteTokens: 400,
+    })
+
+    // Terminal session/prompt reply extracts result.usage cleanly.
+    const parsedReply = parseAgyPromptTerminalReply(
+      {
+        result: {
+          stopReason: 'end_turn',
+          usage: {
+            inputTokens: 12_000,
+            outputTokens: 450,
+            cachedReadTokens: 8_000,
+          },
+        },
+      },
+      undefined,
+    )
+    expect(parsedReply).toEqual({
+      ok: true,
+      stopReason: 'end_turn',
+      usage: {
+        inputTokens: 12_000,
+        outputTokens: 450,
+        cacheReadTokens: 8_000,
+      },
+    })
   })
 })

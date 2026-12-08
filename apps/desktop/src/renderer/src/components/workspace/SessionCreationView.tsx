@@ -311,28 +311,8 @@ export function SessionCreationView({
 
         <footer className="sticky bottom-0 -mx-section mt-section flex flex-wrap items-center justify-between gap-group border-t border-border bg-surface px-section py-group sm:-mx-spacious sm:px-spacious">
           <span className="text-caption text-tertiary">
-            {activeWorktreeOverview?.isGitRepo
-              ? !worktreeSelectionValid
-                ? t('session_create.footer.select_preserved')
-                : resolvedWorktreeInput?.mode === 'new'
-                  ? t('session_create.footer.new_worktree', {
-                      baseRef:
-                        resolvedWorktreeInput.baseRef ??
-                        activeWorktreeOverview.currentBranch ??
-                        'HEAD',
-                    })
-                  : resolvedWorktreeInput?.mode === 'reuse'
-                    ? t('session_create.footer.reuse_worktree', {
-                        branch:
-                          activeWorktreeOverview.worktrees.find(
-                            (item) => item.id === resolvedWorktreeInput.worktreeId,
-                          )?.branchName ?? '',
-                      })
-                    : activeWorktreeOverview.currentBranch
-                      ? t('session_create.footer.main_directory_branch', {
-                          branch: activeWorktreeOverview.currentBranch,
-                        })
-                      : t('session_create.footer.main_directory')
+            {activeWorktreeOverview?.isGitRepo && !worktreeSelectionValid
+              ? t('session_create.footer.select_preserved')
               : null}
           </span>
           <div className="flex items-center gap-group">

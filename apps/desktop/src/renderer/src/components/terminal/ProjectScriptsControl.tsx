@@ -141,6 +141,12 @@ export interface ProjectScriptsController {
   saveScript: (
     input: Omit<ProjectScriptSaveInput, 'projectId'>,
   ) => Promise<{ ok: true; script: ProjectScript } | { ok: false; message: string }>
+  importScripts: (
+    items: readonly Omit<ProjectScriptSaveInput, 'projectId' | 'id'>[],
+  ) => Promise<
+    | { ok: true; imported: ProjectScript[] }
+    | { ok: false; message: string; imported: ProjectScript[] }
+  >
   deleteScript: (scriptId: string) => Promise<{ ok: true } | { ok: false; message: string }>
   reorderScripts: (orderedIds: string[]) => Promise<{ ok: true } | { ok: false; message: string }>
   previewPackageJson: () => Promise<
@@ -327,6 +333,64 @@ export function useProjectScripts(projectId: string | undefined): ProjectScripts
     [loadScripts, runMutation, t],
   )
 
+  const importScripts = useCallback(
+    async (
+      items: readonly Omit<ProjectScriptSaveInput, 'projectId' | 'id'>[],
+    ): Promise<
+      | { ok: true; imported: ProjectScript[] }
+      | { ok: false; message: string; imported: ProjectScript[] }
+    > => {
+      if (items.length === 0) return { ok: true, imported: [] }
+      const result = await runMutation(t('scripts.error.save_failed'), async (pid) => {
+        if (typeof window.pact?.saveProjectScript !== 'function') {
+          return { ok: false as const, message: t('scripts.error.save_failed'), imported: [] }
+        }
+        const imported: ProjectScript[] = []
+        let failureMessage: string | undefined
+        for (const item of items) {
+          if (activeProjectIdRef.current !== pid) break
+          // oxlint-disable-next-line eslint/no-await-in-loop -- Persist selected scripts sequentially to preserve deterministic sortOrder and stop cleanly on limit/error.
+          const saved = await window.pact.saveProjectScript({ ...item, projectId: pid })
+          if (!saved.ok) {
+            failureMessage = saved.error.message
+            break
+          }
+          imported.push(saved.value)
+        }
+        if (imported.length > 0 && activeProjectIdRef.current === pid) {
+          mutationSeqRef.current += 1
+          const hasCompleteBaseline =
+            loadStatusRef.current.projectId === pid && loadStatusRef.current.status === 'loaded'
+          if (hasCompleteBaseline) {
+            setState((prev) => {
+              const byId = new Map<string, ProjectScript>(
+                (prev.projectId === pid ? prev.scripts : []).map((s) => [s.id, s]),
+              )
+              for (const s of imported) byId.set(s.id, s)
+              const next = Array.from(byId.values()).toSorted((a, b) => a.sortOrder - b.sortOrder)
+              return { projectId: pid, scripts: next, loadStatus: 'loaded', error: undefined }
+            })
+          } else {
+            await loadScripts(pid)
+          }
+        }
+        if (failureMessage) {
+          return { ok: false as const, message: failureMessage, imported }
+        }
+        return { ok: true as const, imported }
+      })
+      if (!result.ok) {
+        return {
+          ok: false,
+          message: result.message,
+          imported: 'imported' in result ? result.imported : [],
+        }
+      }
+      return result
+    },
+    [loadScripts, runMutation, t],
+  )
+
   const deleteScript = useCallback(
     (scriptId: string) =>
       runMutation(t('scripts.error.delete_failed'), async (pid) => {
@@ -398,6 +462,7 @@ export function useProjectScripts(projectId: string | undefined): ProjectScripts
     setRunningScriptId,
     applyRunSuccess,
     saveScript,
+    importScripts,
     deleteScript,
     reorderScripts,
     previewPackageJson,
@@ -498,10 +563,14 @@ export function ProjectScriptsMenuPopover({
           top: 'anchor(bottom)',
           right: 'anchor(right)',
           margin: '6px 0 0',
+          maxHeight: 'min(24rem, calc(100dvh - 6rem))',
           positionAnchor: `--${menuId}`,
           positionTryFallbacks: 'flip-block, flip-inline',
         }
-      : { positionAnchor: `--${menuId}` }
+      : {
+          positionAnchor: `--${menuId}`,
+          maxHeight: 'min(24rem, calc(100dvh - 6rem))',
+        }
 
   return (
     <div
@@ -514,75 +583,80 @@ export function ProjectScriptsMenuPopover({
       onKeyDown={handleKeyDown}
       className={
         placement === 'below'
-          ? 'pact-composer-popover !w-60'
-          : 'pact-project-popover pact-composer-popover !w-64'
+          ? 'pact-composer-popover !w-60 !overflow-hidden'
+          : 'pact-project-popover pact-composer-popover !w-64 !overflow-hidden'
       }
       style={anchorStyle}
     >
-      <div className="flex flex-col gap-0.5">
-        {scripts.map((script) => {
-          const isPrimary = script.id === primaryScriptId
-          const isRunning = runningScriptId === script.id
-          return (
+      <div className="flex max-h-[min(22.5rem,calc(100dvh-7.5rem))] flex-col">
+        <div className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto pr-0.5">
+          {scripts.map((script) => {
+            const isPrimary = script.id === primaryScriptId
+            const isRunning = runningScriptId === script.id
+            return (
+              <button
+                key={script.id}
+                type="button"
+                role="menuitem"
+                disabled={Boolean(runningScriptId)}
+                className="pact-composer-menu-item shrink-0"
+                onClick={() => {
+                  hidePopoverSafely(menuRef.current)
+                  onRunScript(script)
+                }}
+              >
+                {isRunning ? (
+                  <LoaderCircle
+                    aria-hidden="true"
+                    className="size-3.5 shrink-0 animate-spin text-focus"
+                    strokeWidth={2}
+                  />
+                ) : (
+                  <ScriptIconGlyph
+                    icon={script.icon}
+                    className="size-3.5 shrink-0 text-secondary"
+                  />
+                )}
+                <span className="min-w-0 flex-1 text-left">
+                  <span className="block truncate font-medium text-primary">{script.name}</span>
+                  <span className="block truncate font-mono text-[11px] text-tertiary">
+                    {script.command}
+                  </span>
+                </span>
+                {isPrimary ? (
+                  <Check
+                    aria-hidden="true"
+                    className="size-3.5 shrink-0 text-focus"
+                    strokeWidth={2}
+                  />
+                ) : null}
+              </button>
+            )
+          })}
+        </div>
+        {onOpenManage ? (
+          <div className="shrink-0">
+            <div className="my-1 h-px bg-border" />
             <button
-              key={script.id}
               type="button"
               role="menuitem"
-              disabled={Boolean(runningScriptId)}
+              data-project-scripts-manage-item
               className="pact-composer-menu-item"
               onClick={() => {
                 hidePopoverSafely(menuRef.current)
-                onRunScript(script)
+                onOpenManage()
               }}
             >
-              {isRunning ? (
-                <LoaderCircle
-                  aria-hidden="true"
-                  className="size-3.5 shrink-0 animate-spin text-focus"
-                  strokeWidth={2}
-                />
-              ) : (
-                <ScriptIconGlyph icon={script.icon} className="size-3.5 shrink-0 text-secondary" />
-              )}
-              <span className="min-w-0 flex-1 text-left">
-                <span className="block truncate font-medium text-primary">{script.name}</span>
-                <span className="block truncate font-mono text-[11px] text-tertiary">
-                  {script.command}
-                </span>
-              </span>
-              {isPrimary ? (
-                <Check
-                  aria-hidden="true"
-                  className="size-3.5 shrink-0 text-focus"
-                  strokeWidth={2}
-                />
-              ) : null}
+              <Settings2
+                aria-hidden="true"
+                className="size-3.5 shrink-0 text-secondary"
+                strokeWidth={1.8}
+              />
+              <span className="font-medium text-primary">{t('scripts.manage')}</span>
             </button>
-          )
-        })}
+          </div>
+        ) : null}
       </div>
-      {onOpenManage ? (
-        <>
-          <div className="my-1 h-px bg-border" />
-          <button
-            type="button"
-            role="menuitem"
-            data-project-scripts-manage-item
-            className="pact-composer-menu-item"
-            onClick={() => {
-              hidePopoverSafely(menuRef.current)
-              onOpenManage()
-            }}
-          >
-            <Settings2
-              aria-hidden="true"
-              className="size-3.5 shrink-0 text-secondary"
-              strokeWidth={1.8}
-            />
-            <span className="font-medium text-primary">{t('scripts.manage')}</span>
-          </button>
-        </>
-      ) : null}
     </div>
   )
 }
@@ -768,6 +842,7 @@ function ProjectScriptsModalBody({
   const [pkgError, setPkgError] = useState<string | undefined>()
   const [pkgScripts, setPkgScripts] = useState<PackageJsonScriptPreview[]>([])
   const [pkgLoaded, setPkgLoaded] = useState(false)
+  const [selectedPkgNames, setSelectedPkgNames] = useState<ReadonlySet<string>>(() => new Set())
   const aliveRef = useRef(true)
 
   useEffect(() => {
@@ -797,6 +872,25 @@ function ProjectScriptsModalBody({
 
   const { scripts, saving, loading, error: loadError } = controller
   const atLimit = !editingId && scripts.length >= MAX_PROJECT_SCRIPTS
+  const remainingSlots = Math.max(0, MAX_PROJECT_SCRIPTS - scripts.length)
+  const existingNames = useMemo(
+    () => new Set(scripts.map((item) => item.name.trim().toLowerCase())),
+    [scripts],
+  )
+  const existingCommands = useMemo(
+    () => new Set(scripts.map((item) => item.command.trim())),
+    [scripts],
+  )
+  const isPkgScriptAdded = (candidate: PackageJsonScriptPreview): boolean =>
+    existingNames.has(candidate.name.trim().toLowerCase()) ||
+    existingCommands.has(candidate.command.trim())
+  const importablePkgScripts = pkgScripts.filter((item) => !isPkgScriptAdded(item))
+  const effectiveSelectedPkg = importablePkgScripts.filter((item) =>
+    selectedPkgNames.has(item.name),
+  )
+  const maxSelectablePkg = Math.min(importablePkgScripts.length, remainingSlots)
+  const allSelectablePicked =
+    maxSelectablePkg > 0 && effectiveSelectedPkg.length >= maxSelectablePkg
 
   const resetForm = (): void => {
     setEditingId(undefined)
@@ -812,6 +906,7 @@ function ProjectScriptsModalBody({
     setCommand(script.command)
     setIcon(script.icon)
     setFormError(undefined)
+    setPkgOpen(false)
     window.requestAnimationFrame(() => nameInputRef.current?.focus())
   }
 
@@ -821,9 +916,9 @@ function ProjectScriptsModalBody({
       return
     }
     setPkgOpen(true)
+    setPkgError(undefined)
     if (pkgLoaded || pkgLoading) return
     setPkgLoading(true)
-    setPkgError(undefined)
     const result = await controller.previewPackageJson()
     if (!aliveRef.current) return
     setPkgLoading(false)
@@ -835,14 +930,59 @@ function ProjectScriptsModalBody({
     setPkgLoaded(true)
   }
 
-  const handlePickPkgScript = (candidate: PackageJsonScriptPreview): void => {
-    // Pure read-only prefill: populate form fields only, never save or execute; preserve editingId.
-    setName(candidate.name.slice(0, MAX_PROJECT_SCRIPT_NAME_CHARS))
-    setCommand(candidate.command.slice(0, MAX_PROJECT_SCRIPT_COMMAND_CHARS))
-    setIcon(candidate.suggestedIcon)
+  const handleTogglePkgSelection = (scriptName: string): void => {
+    setPkgError(undefined)
+    setSelectedPkgNames((prev) => {
+      const next = new Set(prev)
+      if (next.has(scriptName)) {
+        next.delete(scriptName)
+        return next
+      }
+      const currentValidCount = importablePkgScripts.filter((item) => next.has(item.name)).length
+      if (currentValidCount >= remainingSlots) return prev
+      next.add(scriptName)
+      return next
+    })
+  }
+
+  const handleToggleSelectAllPkg = (): void => {
+    setPkgError(undefined)
+    if (allSelectablePicked) {
+      setSelectedPkgNames(new Set())
+      return
+    }
+    setSelectedPkgNames(
+      new Set(importablePkgScripts.slice(0, maxSelectablePkg).map((item) => item.name)),
+    )
+  }
+
+  const handleImportSelectedPkg = async (): Promise<void> => {
+    if (saving || effectiveSelectedPkg.length === 0) return
+    setPkgError(undefined)
     setFormError(undefined)
+    const batch = effectiveSelectedPkg.slice(0, remainingSlots).map((candidate) => ({
+      name: candidate.name.slice(0, MAX_PROJECT_SCRIPT_NAME_CHARS),
+      command: candidate.command.slice(0, MAX_PROJECT_SCRIPT_COMMAND_CHARS),
+      icon: candidate.suggestedIcon,
+    }))
+    const result = await controller.importScripts(batch)
+    if (!aliveRef.current) return
+    if (!result.ok) {
+      const importedNames = new Set(result.imported.map((item) => item.name.trim().toLowerCase()))
+      setSelectedPkgNames((prev) => {
+        const next = new Set(prev)
+        for (const candidate of effectiveSelectedPkg) {
+          if (importedNames.has(candidate.name.trim().toLowerCase())) {
+            next.delete(candidate.name)
+          }
+        }
+        return next
+      })
+      setPkgError(result.message)
+      return
+    }
+    setSelectedPkgNames(new Set())
     setPkgOpen(false)
-    window.requestAnimationFrame(() => nameInputRef.current?.focus())
   }
 
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>): Promise<void> => {
@@ -1032,57 +1172,133 @@ function ProjectScriptsModalBody({
                     {t('scripts.modal.cancel_edit')}
                   </button>
                 ) : null}
-                <button
-                  type="button"
-                  data-project-scripts-pkg-btn
-                  disabled={saving || atLimit}
-                  onClick={() => void handleTogglePkgPreview()}
-                  className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-control border border-border bg-surface px-2 text-caption font-medium text-secondary transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-45"
-                >
-                  <FileJson2 aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.75} />
-                  <span>{pkgOpen ? t('scripts.pkg.hide') : t('scripts.prefill_pkg')}</span>
-                </button>
+                {!editingId ? (
+                  <button
+                    type="button"
+                    data-project-scripts-pkg-btn
+                    disabled={saving || atLimit}
+                    onClick={() => void handleTogglePkgPreview()}
+                    className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-control border border-border bg-surface px-2 text-caption font-medium text-secondary transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <FileJson2
+                      aria-hidden="true"
+                      className="size-3.5 shrink-0"
+                      strokeWidth={1.75}
+                    />
+                    <span>{pkgOpen ? t('scripts.pkg.hide') : t('scripts.prefill_pkg')}</span>
+                  </button>
+                ) : null}
               </div>
             </div>
 
-            {pkgOpen ? (
+            {pkgOpen && !editingId ? (
               <div
                 data-project-scripts-pkg-panel
-                className="flex flex-col gap-1.5 rounded-control border border-border bg-surface-muted/70 p-2.5"
+                className="flex flex-col gap-2 rounded-control border border-border bg-surface-muted/70 p-2.5"
               >
-                <p className="text-[11px] text-secondary">{t('scripts.pkg.hint')}</p>
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-[11px] text-secondary">{t('scripts.pkg.hint')}</p>
+                  {!pkgLoading && maxSelectablePkg > 0 ? (
+                    <button
+                      type="button"
+                      data-project-scripts-pkg-select-all
+                      disabled={saving}
+                      onClick={handleToggleSelectAllPkg}
+                      className="shrink-0 cursor-pointer text-[11px] font-medium text-focus hover:underline focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-45"
+                    >
+                      {allSelectablePicked
+                        ? t('scripts.pkg.clear_all')
+                        : t('scripts.pkg.select_all')}
+                    </button>
+                  ) : null}
+                </div>
                 {pkgLoading ? (
                   <div className="flex items-center gap-1.5 py-1 text-caption text-secondary">
                     <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" />
                     <span>{t('scripts.pkg.loading')}</span>
                   </div>
-                ) : pkgError ? (
+                ) : pkgError && pkgScripts.length === 0 ? (
                   <p className="text-caption text-danger">{pkgError}</p>
                 ) : pkgScripts.length === 0 ? (
                   <p className="text-caption text-tertiary">{t('scripts.pkg.not_found')}</p>
                 ) : (
-                  <div className="flex max-h-36 flex-col gap-0.5 overflow-y-auto">
-                    {pkgScripts.map((item) => (
+                  <>
+                    <div className="flex max-h-40 flex-col gap-0.5 overflow-y-auto">
+                      {pkgScripts.map((item) => {
+                        const added = isPkgScriptAdded(item)
+                        const checked = !added && selectedPkgNames.has(item.name)
+                        const cappedOut =
+                          !checked && !added && effectiveSelectedPkg.length >= remainingSlots
+                        const disabled = saving || added || cappedOut
+                        return (
+                          <label
+                            key={item.name}
+                            data-pkg-script-item={item.name}
+                            className={`flex w-full items-center justify-between gap-2 rounded-control px-2 py-1.5 text-left transition-colors ${
+                              disabled
+                                ? 'cursor-default opacity-55'
+                                : 'cursor-pointer hover:bg-row-hover'
+                            }`}
+                          >
+                            <span className="inline-flex min-w-0 items-center gap-2 text-caption font-medium text-primary">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                disabled={disabled}
+                                onChange={() => handleTogglePkgSelection(item.name)}
+                                className="size-3.5 shrink-0 accent-focus"
+                              />
+                              <ScriptIconGlyph
+                                icon={item.suggestedIcon}
+                                className="size-3.5 shrink-0 text-secondary"
+                              />
+                              <span className="truncate">{item.name}</span>
+                            </span>
+                            <span className="flex min-w-0 max-w-[58%] items-center gap-1.5">
+                              <span className="truncate font-mono text-[11px] text-tertiary">
+                                {item.command}
+                              </span>
+                              {added ? (
+                                <span className="shrink-0 rounded-[4px] bg-surface-raised px-1.5 py-0.5 text-[10px] font-medium text-tertiary">
+                                  {t('scripts.pkg.added')}
+                                </span>
+                              ) : null}
+                            </span>
+                          </label>
+                        )
+                      })}
+                    </div>
+                    {pkgError ? (
+                      <p className="text-caption text-danger" role="alert">
+                        {pkgError}
+                      </p>
+                    ) : null}
+                    <div className="flex items-center justify-between gap-2 border-t border-border/70 pt-2">
+                      <span className="text-[11px] text-tertiary">
+                        {importablePkgScripts.length === 0
+                          ? t('scripts.pkg.all_added')
+                          : effectiveSelectedPkg.length >= remainingSlots &&
+                              remainingSlots < importablePkgScripts.length
+                            ? t('scripts.pkg.limit_hint', { count: remainingSlots })
+                            : t('scripts.pkg.selected_count', {
+                                count: effectiveSelectedPkg.length,
+                              })}
+                      </span>
                       <button
-                        key={item.name}
                         type="button"
-                        data-pkg-script-item={item.name}
-                        onClick={() => handlePickPkgScript(item)}
-                        className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-control px-2 py-1.5 text-left transition-colors hover:bg-row-hover focus-visible:outline-2 focus-visible:outline-focus"
+                        data-project-scripts-pkg-import-btn
+                        disabled={saving || effectiveSelectedPkg.length === 0}
+                        onClick={() => void handleImportSelectedPkg()}
+                        className="pact-pressable inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-control bg-surface-inverse px-2.5 text-caption font-medium text-inverse transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-45"
                       >
-                        <span className="inline-flex min-w-0 items-center gap-1.5 text-caption font-medium text-primary">
-                          <ScriptIconGlyph
-                            icon={item.suggestedIcon}
-                            className="size-3.5 shrink-0 text-secondary"
-                          />
-                          <span className="truncate">{item.name}</span>
-                        </span>
-                        <span className="max-w-[60%] truncate font-mono text-[11px] text-tertiary">
-                          {item.command}
-                        </span>
+                        {saving
+                          ? t('scripts.pkg.importing')
+                          : t('scripts.pkg.import_selected', {
+                              count: effectiveSelectedPkg.length,
+                            })}
                       </button>
-                    ))}
-                  </div>
+                    </div>
+                  </>
                 )}
               </div>
             ) : null}
@@ -1188,7 +1404,7 @@ function ProjectScriptsModalBody({
                   type="submit"
                   data-project-scripts-save-btn
                   disabled={saving || atLimit || !name.trim() || !command.trim()}
-                  className="pact-pressable inline-flex h-8 cursor-pointer items-center justify-center rounded-control bg-action px-3.5 text-caption font-medium text-action-foreground transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-45"
+                  className="pact-pressable inline-flex h-8 cursor-pointer items-center justify-center rounded-control bg-surface-inverse px-3.5 text-caption font-medium text-inverse transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   {saving
                     ? t('scripts.modal.saving')
