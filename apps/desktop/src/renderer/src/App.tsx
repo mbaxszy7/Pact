@@ -326,6 +326,7 @@ function App(): React.JSX.Element {
       void sessionSettings.startSessionCreation(
         sessionSettings.creatingProjectId,
         sessionSettings.creatingGroupId,
+        { forceForm: true },
       )
     }
   }
@@ -352,6 +353,7 @@ function App(): React.JSX.Element {
       void sessionSettings.startSessionCreation(
         returnToCreateProjectId,
         sessionSettings.creatingGroupId,
+        { forceForm: true },
       )
     }
   }
@@ -884,6 +886,7 @@ function App(): React.JSX.Element {
           selectedSessionId={selectedSessionId}
           selectedProjectId={selectedProjectId}
           creatingProjectId={sessionSettings.creatingProjectId}
+          quickCreatingProjectId={sessionSettings.quickCreatingProjectId}
           creatingGroupId={sessionSettings.creatingGroupId}
           creationEditorState={sessionSettings.creationEditorState}
           creationLoading={sessionSettings.creationLoading}
@@ -1030,8 +1033,8 @@ function App(): React.JSX.Element {
               sessionSettings.setSessionSettingsOpen(true)
             }
           }}
-          onStartSession={(projectId, groupId) =>
-            void sessionSettings.startSessionCreation(projectId, groupId)
+          onStartSession={(projectId, groupId, options) =>
+            void sessionSettings.startSessionCreation(projectId, groupId, options)
           }
           onCancelSessionCreation={sessionSettings.cancelSessionCreation}
           onCreateSession={(projectId, nextSettings, worktree, options) =>

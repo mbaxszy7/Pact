@@ -156,6 +156,7 @@ interface WorkspaceViewProps {
   selectedSessionId?: string | undefined
   selectedProjectId?: string | undefined
   creatingProjectId?: string | undefined
+  quickCreatingProjectId?: string | undefined
   creatingGroupId?: string | undefined
   creationEditorState?: DefaultSessionSettingsEditorState | undefined
   creationLoading: boolean
@@ -228,7 +229,11 @@ interface WorkspaceViewProps {
     | ((projectId: string, options?: { returnToCreate?: boolean }) => void)
     | undefined
   onBackToApp: () => void
-  onStartSession: (projectId: string, groupId?: string) => void
+  onStartSession: (
+    projectId: string,
+    groupId?: string,
+    options?: { forceForm?: boolean | undefined },
+  ) => void
   onCancelSessionCreation: () => void
   onCreateSession: (
     projectId: string,
@@ -1406,6 +1411,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
               adding={props.adding}
               archivingProjectId={props.archivingProjectId}
               renamingProjectId={props.renamingProjectId}
+              quickCreatingProjectId={props.quickCreatingProjectId}
               archivingSessionId={props.archivingSessionId}
               selectedSessionId={props.selectedSessionId}
               platform={props.platform}
@@ -1991,7 +1997,9 @@ function WorkspaceContent({
         creating={props.creatingSession}
         error={props.sessionError}
         onCancel={props.onCancelSessionCreation}
-        onRetry={() => props.onStartSession(creatingProject.id, props.creatingGroupId)}
+        onRetry={() =>
+          props.onStartSession(creatingProject.id, props.creatingGroupId, { forceForm: true })
+        }
         onCreate={(settings, worktree, options) =>
           props.onCreateSession(creatingProject.id, settings, worktree, options)
         }

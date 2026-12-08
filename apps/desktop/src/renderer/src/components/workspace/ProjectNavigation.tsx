@@ -91,6 +91,7 @@ interface ProjectNavigationProps {
   adding: boolean
   archivingProjectId?: string | undefined
   renamingProjectId?: string | undefined
+  quickCreatingProjectId?: string | undefined
   archivingSessionId?: string | undefined
   selectedSessionId?: string | undefined
   updateAvailable?: boolean
@@ -106,7 +107,11 @@ interface ProjectNavigationProps {
   onOpenProjectDefaults?: ((projectId: string) => void) | undefined
   onPinNotice?: ((message: string) => void) | undefined
   onRetrySessions: () => void
-  onStartSession: (projectId: string, groupId?: string) => void
+  onStartSession: (
+    projectId: string,
+    groupId?: string,
+    options?: { forceForm?: boolean | undefined },
+  ) => void
   onSelectSession: (sessionId: string) => void
   onArchiveSession: (sessionId: string) => void
 }
@@ -210,6 +215,7 @@ export function ProjectNavigation({
   adding,
   archivingProjectId,
   renamingProjectId,
+  quickCreatingProjectId,
   archivingSessionId,
   selectedSessionId,
   platform,
@@ -1017,6 +1023,16 @@ export function ProjectNavigation({
     if (target.kind === 'project') {
       content = (
         <>
+          {target.project.hasCustomSessionDefaults
+            ? item(
+                t('nav.menu.new_session_custom'),
+                () => {
+                  closeMenu(false)
+                  onStartSession(target.project.id, undefined, { forceForm: true })
+                },
+                busy || Boolean(quickCreatingProjectId),
+              )
+            : null}
           {item(t('nav.menu.new_session_group'), () => {
             closeMenu(false)
             setEditor({ anchor, projectId: target.project.id, name: '', color: 'gray' })
@@ -1438,7 +1454,10 @@ export function ProjectNavigation({
                     collapsed={collapsed}
                     saving={renamingProjectId === project.id}
                     archiving={archivingProjectId === project.id}
-                    actionsPending={Boolean(renamingProjectId || archivingProjectId)}
+                    creatingSession={quickCreatingProjectId === project.id}
+                    actionsPending={Boolean(
+                      renamingProjectId || archivingProjectId || quickCreatingProjectId,
+                    )}
                     onToggle={() => {
                       if (collapsed) expandProject(project.id)
                       else setCollapsedProjects((current) => new Set([...current, project.id]))
@@ -1824,6 +1843,7 @@ interface ProjectNavigationHeaderProps {
   collapsed: boolean
   saving: boolean
   archiving: boolean
+  creatingSession: boolean
   actionsPending: boolean
   onToggle: () => void
   onRename: (name: string) => Promise<RpcResult<ProjectNameChange>>
@@ -1837,6 +1857,7 @@ function ProjectNavigationHeader({
   collapsed,
   saving,
   archiving,
+  creatingSession,
   actionsPending,
   onToggle,
   onRename,
@@ -2028,13 +2049,22 @@ function ProjectNavigationHeader({
           </button>
           <div className="pointer-events-none absolute right-1 top-1 flex items-center opacity-0 transition-opacity duration-150 ease-out group-hover/project-header:pointer-events-auto group-hover/project-header:opacity-100 group-focus-within/project-header:pointer-events-auto group-focus-within/project-header:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
             <button
-              className="grid size-7 place-items-center rounded-lg text-tertiary transition-colors duration-150 hover:bg-row-hover hover:text-primary"
+              className="grid size-7 place-items-center rounded-lg text-tertiary transition-colors duration-150 hover:bg-row-hover hover:text-primary disabled:cursor-wait disabled:opacity-55"
               type="button"
               aria-label={t('nav.project.new_session_aria', { name: project.name })}
               title={t('nav.project.new_session_title')}
+              disabled={actionsPending}
               onClick={onStartSession}
             >
-              <Plus aria-hidden="true" className="size-4" strokeWidth={1.75} />
+              {creatingSession ? (
+                <LoaderCircle
+                  aria-hidden="true"
+                  className="size-4 animate-spin"
+                  strokeWidth={1.75}
+                />
+              ) : (
+                <Plus aria-hidden="true" className="size-4" strokeWidth={1.75} />
+              )}
             </button>
             <button
               className="grid size-7 place-items-center rounded-lg text-tertiary transition-colors duration-150 hover:bg-row-hover hover:text-primary disabled:cursor-wait disabled:opacity-55"

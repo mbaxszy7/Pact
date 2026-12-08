@@ -95,6 +95,7 @@ export const zhHansWorkspaceCatalog: LocaleCatalog<WorkspaceCatalog> = {
   'nav.group_actions_aria': '分组 {name} 操作',
   'nav.session_actions_aria': '会话 {title} 操作',
   'nav.menu.new_session_group': '新建会话分组',
+  'nav.menu.new_session_custom': '自定义新建会话…',
   'nav.menu.project_defaults': '项目默认会话…',
   'nav.menu.project_defaults_customized': '已自定义',
   'nav.menu.pin_session': '置顶',

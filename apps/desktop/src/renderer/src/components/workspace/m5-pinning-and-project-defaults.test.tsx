@@ -1,8 +1,16 @@
 // @vitest-environment jsdom
 
-import { QueryClient } from '@tanstack/react-query'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { createRef } from 'react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from '@testing-library/react'
+import { createRef, type ReactNode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
@@ -19,9 +27,11 @@ import {
   type SessionGroupMutation,
 } from '@pact/contracts'
 
+import type { SettingsPage } from './SettingsNavigation'
 import type { SessionWorkspaceFlow } from './useSessionWorkspace'
 
-import { sessionWorkspaceQueryKeys } from '../../query-client'
+import { useSessionSettingsFlow } from '../../app/useSessionSettingsFlow'
+import { projectCatalogQueryKeys, sessionWorkspaceQueryKeys } from '../../query-client'
 import { ProjectDefaultsView } from './ProjectDefaultsView'
 import { ProjectNavigation } from './ProjectNavigation'
 import {
@@ -714,5 +724,133 @@ describe('M5-2: ProjectDefaultsView & SessionCreationView', () => {
     expect(screen.getByText('Ask')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'Create Session' }))
     expect(onCreate).toHaveBeenCalledWith(appDefaultsSettings)
+  })
+
+  it('quick-creates directly when project has custom defaults, falls back to form on failure, and honors forceForm', async () => {
+    const customProject: Project = { ...project, hasCustomSessionDefaults: true }
+    const createdSession = makeSession(1, { groupId })
+    const queryClient = new QueryClient()
+    queryClient.setQueryData(projectCatalogQueryKeys.catalog, {
+      projects: [customProject],
+    })
+
+    const prepareCreation = vi.fn<SessionWorkspaceFlow['prepareCreation']>(async () => ({
+      current: { settings: projectOverrideSettings, updatedAt: '2026-12-08T01:00:00.000Z' },
+      defaultsSource: 'project',
+      modelCatalogs,
+    }))
+    const create = vi.fn<SessionWorkspaceFlow['create']>(async () => createdSession)
+    const retainSelected = vi.fn<SessionWorkspaceFlow['retainSelected']>()
+    const workspaceStub: SessionWorkspaceFlow = {
+      catalog: undefined,
+      loading: false,
+      creating: false,
+      writingOrganization: false,
+      checkingWrite: false,
+      savingSettings: false,
+      renamingSessionId: undefined,
+      archivingSessionId: undefined,
+      restoringSessionId: undefined,
+      pinningSessionId: undefined,
+      error: undefined,
+      retry: vi.fn<() => void>(),
+      setVisibleWindows: vi.fn<SessionWorkspaceFlow['setVisibleWindows']>(),
+      retainSelected,
+      loadPage: vi.fn<SessionWorkspaceFlow['loadPage']>(async () => true),
+      loadGroups: vi.fn<SessionWorkspaceFlow['loadGroups']>(async () => true),
+      browseGroups: vi.fn<SessionWorkspaceFlow['browseGroups']>(async () => ({
+        kind: 'groups',
+        projectId,
+        revision: 0,
+        groups: [],
+      })),
+      locate: vi.fn<SessionWorkspaceFlow['locate']>(async () => true),
+      createGroup: vi.fn<SessionWorkspaceFlow['createGroup']>(async () => undefined),
+      updateGroup: vi.fn<SessionWorkspaceFlow['updateGroup']>(async () => undefined),
+      moveGroup: vi.fn<SessionWorkspaceFlow['moveGroup']>(async () => undefined),
+      dissolveGroup: vi.fn<SessionWorkspaceFlow['dissolveGroup']>(async () => undefined),
+      setGroup: vi.fn<SessionWorkspaceFlow['setGroup']>(async () => undefined),
+      prepareCreation,
+      create,
+      setPinned: vi.fn<SessionWorkspaceFlow['setPinned']>(async () => undefined),
+      rename: vi.fn<SessionWorkspaceFlow['rename']>(async () => true),
+      archive: vi.fn<SessionWorkspaceFlow['archive']>(async () => true),
+      restore: vi.fn<SessionWorkspaceFlow['restore']>(async () => undefined),
+      bindWorktree: vi.fn<SessionWorkspaceFlow['bindWorktree']>(async () => undefined),
+      recreateWorktree: vi.fn<SessionWorkspaceFlow['recreateWorktree']>(async () => undefined),
+      setSidebarHidden: vi.fn<SessionWorkspaceFlow['setSidebarHidden']>(async () => createdSession),
+      loadSettings: vi.fn<SessionWorkspaceFlow['loadSettings']>(async () => undefined),
+      saveSettings: vi.fn<SessionWorkspaceFlow['saveSettings']>(async () => undefined),
+      savePermission: vi.fn<SessionWorkspaceFlow['savePermission']>(async () => true),
+      saveSpeed: vi.fn<SessionWorkspaceFlow['saveSpeed']>(async () => true),
+    }
+
+    let epoch = 0
+    const epochRef = { current: 0 }
+    const beginUserSelection = (): number => {
+      epoch += 1
+      epochRef.current = epoch
+      return epoch
+    }
+    const setSelectedProjectId = vi.fn<(value: React.SetStateAction<string | undefined>) => void>()
+    const setSelectedSessionId = vi.fn<(value: React.SetStateAction<string | undefined>) => void>()
+    const setSettingsPage = vi.fn<(value: React.SetStateAction<SettingsPage>) => void>()
+    const setNativeAttentionOpen = vi.fn<(value: React.SetStateAction<boolean>) => void>()
+    const requestSessionLocation = vi.fn<(projectId: string, sessionId: string) => void>()
+    const recordSessionOpened = vi.fn<(sessionId: string, openingId: string) => void>()
+    const onPrepareCreation = vi.fn<() => void>()
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    )
+
+    const { result } = renderHook(
+      () =>
+        useSessionSettingsFlow({
+          sessionWorkspace: workspaceStub,
+          userSelectionEpochRef: epochRef,
+          beginUserSelection,
+          requestSessionLocation,
+          recordSessionOpened,
+          setSelectedProjectId,
+          setSelectedSessionId,
+          setSettingsPage,
+          setNativeAttentionOpen,
+          onPrepareCreation,
+          onPrepareSessionSettings: vi.fn<() => void>(),
+        }),
+      { wrapper },
+    )
+
+    // 1. Direct one-click create skips SessionCreationView and passes groupId through
+    await act(async () => {
+      await result.current.startSessionCreation(projectId, groupId)
+    })
+    expect(result.current.creatingProjectId).toBeUndefined()
+    expect(create).toHaveBeenCalledWith(
+      projectId,
+      projectOverrideSettings,
+      groupId,
+      undefined,
+      undefined,
+      undefined,
+    )
+    expect(setSelectedSessionId).toHaveBeenCalledWith(createdSession.id)
+
+    // 2. If direct create fails (e.g. CLI unavailable), falls back cleanly to SessionCreationView form
+    create.mockResolvedValueOnce(undefined)
+    await act(async () => {
+      await result.current.startSessionCreation(projectId, groupId)
+    })
+    expect(result.current.creatingProjectId).toBe(projectId)
+    expect(result.current.creatingGroupId).toBe(groupId)
+    expect(result.current.creationEditorState?.defaultsSource).toBe('project')
+
+    // 3. forceForm: true opens SessionCreationView without auto-creating
+    create.mockClear()
+    await act(async () => {
+      await result.current.startSessionCreation(projectId, undefined, { forceForm: true })
+    })
+    expect(create).not.toHaveBeenCalled()
+    expect(result.current.creatingProjectId).toBe(projectId)
   })
 })
