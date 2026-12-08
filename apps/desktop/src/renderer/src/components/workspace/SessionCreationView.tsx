@@ -17,7 +17,14 @@ import {
   type SessionCreateWorktreeInput,
 } from '@pact/contracts'
 
+import type { SessionCreateOptions } from './useSessionWorkspace'
+
 import { useI18n } from '../../i18n/LocaleProvider'
+import {
+  DefaultPermissionCard,
+  formatDefaultPermissionLabel,
+  settingsHaveWritableRole,
+} from '../settings/session/DefaultPermissionCard'
 import {
   deriveAgentAvailability,
   preferredReadyLeadAndAdvisor,
@@ -48,9 +55,14 @@ interface SessionCreationViewProps {
   error?: string | undefined
   onCancel: () => void
   onRetry: () => void
-  onCreate: (settings: DefaultSessionSettings, worktree?: SessionCreateWorktreeInput) => void
+  onCreate: (
+    settings: DefaultSessionSettings,
+    worktree?: SessionCreateWorktreeInput,
+    options?: SessionCreateOptions,
+  ) => void
   onJumpToSession?: (sessionId: string) => void
   onOpenAppDefaults: () => void
+  onOpenProjectDefaults?: (() => void) | undefined
 }
 
 export function SessionCreationView({
@@ -65,12 +77,13 @@ export function SessionCreationView({
   onCreate,
   onJumpToSession,
   onOpenAppDefaults,
+  onOpenProjectDefaults,
 }: SessionCreationViewProps): React.JSX.Element {
   const { t } = useI18n()
   const [scope, setScope] = useState<'defaults' | 'custom'>('defaults')
-  const [settings, setSettings] = useState<DefaultSessionSettings | undefined>(
-    editorState?.current?.settings,
-  )
+  const [settings, setSettings] = useState<DefaultSessionSettings | undefined>(undefined)
+  const [saveAsProjectDefaults, setSaveAsProjectDefaults] = useState(false)
+  const [fullAccessConfirmed, setFullAccessConfirmed] = useState<boolean | undefined>(undefined)
   const [editingRole, setEditingRole] = useState<EditingRoleTarget>(null)
   const [probeAgent, setProbeAgent] = useState<RuntimeAgentId | undefined>()
   const [worktreeOverview, setWorktreeOverview] = useState<ProjectWorktreeOverview>()
@@ -114,7 +127,10 @@ export function SessionCreationView({
     project.kind === 'git' && worktreeOverview?.projectId === project.id
       ? worktreeOverview
       : undefined
-  const effectiveSettings = settings ?? editorState?.current?.settings
+  const effectiveSettings =
+    scope === 'custom'
+      ? (settings ?? editorState?.current?.settings)
+      : editorState?.current?.settings
   const resolvedWorktreeInput = resolveSessionCreateWorktreeInput(
     activeWorktreeOverview,
     worktreeDraft,
@@ -124,7 +140,7 @@ export function SessionCreationView({
     worktreeDraft.mode === 'main' ||
     worktreeDraft.subMode === 'new' ||
     Boolean(resolvedWorktreeInput)
-  const agentAvailability = deriveAgentAvailability(runtimePreparation)
+  const agentAvailability = deriveAgentAvailability(runtimePreparation, t)
   const configuredAgents = effectiveSettings
     ? resolveConfiguredAgents(effectiveSettings)
     : undefined
@@ -163,6 +179,16 @@ export function SessionCreationView({
     ),
   )
   const settingsAvailable = leadCliReady && leadModelAvailable
+  const isProjectDefaults = editorState?.defaultsSource === 'project'
+  const baselinePermissionMode = editorState?.current?.settings.permissionMode
+  const customHasWritableRole = effectiveSettings
+    ? settingsHaveWritableRole(effectiveSettings)
+    : false
+  const customPermissionIsFull =
+    scope === 'custom' && customHasWritableRole && effectiveSettings?.permissionMode === 'full'
+  const isFullAccessConfirmed =
+    fullAccessConfirmed ?? (!saveAsProjectDefaults && baselinePermissionMode === 'full')
+  const needsFullAccessConfirmation = customPermissionIsFull && !isFullAccessConfirmed
 
   return (
     <main className="min-h-full bg-surface">
@@ -230,14 +256,24 @@ export function SessionCreationView({
                 <div className="mt-group grid overflow-hidden rounded-card border border-border sm:grid-cols-2">
                   <ScopeChoice
                     icon={<Sparkles aria-hidden="true" className="size-4" strokeWidth={1.75} />}
-                    title={t('session_create.use_defaults_title')}
-                    description={t('session_create.use_defaults_desc')}
+                    title={
+                      isProjectDefaults
+                        ? t('session_create.use_project_defaults_title')
+                        : t('session_create.use_defaults_title')
+                    }
+                    description={
+                      isProjectDefaults
+                        ? t('session_create.use_project_defaults_desc', { project: project.name })
+                        : t('session_create.use_defaults_desc')
+                    }
                     selected={scope === 'defaults'}
                     onSelect={() => {
                       setScope('defaults')
+                      setSaveAsProjectDefaults(false)
+                      setFullAccessConfirmed(undefined)
                       setEditingRole(null)
                       setProbeAgent(undefined)
-                      setSettings(editorState.current?.settings)
+                      setSettings(undefined)
                     }}
                   />
                   <ScopeChoice
@@ -277,26 +313,59 @@ export function SessionCreationView({
 
               {scope === 'defaults' ? (
                 <DefaultSettingsSummary
+                  projectName={project.name}
+                  isProjectDefaults={isProjectDefaults}
                   settings={effectiveSettings}
                   modelCatalogs={mergedCatalogs}
                   onOpenAppDefaults={onOpenAppDefaults}
+                  onOpenProjectDefaults={onOpenProjectDefaults}
                 />
               ) : (
-                <SessionSettingsFields
-                  idPrefix="new-session"
-                  scope="app"
-                  settings={effectiveSettings}
-                  modelCatalogs={mergedCatalogs}
-                  agentAvailability={agentAvailability}
-                  disabled={creating}
-                  refreshing={loading || pairCatalogLoading}
-                  showRefresh
-                  editingRole={editingRole}
-                  onEditingRoleChange={setEditingRole}
-                  onProbeAgent={setProbeAgent}
-                  onChange={setSettings}
-                  onRefresh={refreshCatalogs}
-                />
+                <>
+                  <SessionSettingsFields
+                    idPrefix="new-session"
+                    scope="app"
+                    settings={effectiveSettings}
+                    modelCatalogs={mergedCatalogs}
+                    agentAvailability={agentAvailability}
+                    disabled={creating}
+                    refreshing={loading || pairCatalogLoading}
+                    showRefresh
+                    editingRole={editingRole}
+                    onEditingRoleChange={setEditingRole}
+                    onProbeAgent={setProbeAgent}
+                    onChange={setSettings}
+                    onRefresh={refreshCatalogs}
+                  />
+                  <DefaultPermissionCard
+                    idPrefix="new-session"
+                    settings={effectiveSettings}
+                    disabled={creating}
+                    fullAccessConfirmed={isFullAccessConfirmed}
+                    onFullAccessConfirmedChange={setFullAccessConfirmed}
+                    onPermissionModeChange={(permissionMode) => {
+                      setFullAccessConfirmed(false)
+                      setSettings({ ...effectiveSettings, permissionMode })
+                    }}
+                  />
+                  <label className="mb-section flex cursor-pointer items-center gap-2.5 rounded-card border border-border bg-surface-raised px-panel py-group text-caption text-secondary transition-colors duration-150 hover:text-primary">
+                    <input
+                      type="checkbox"
+                      checked={saveAsProjectDefaults}
+                      disabled={creating}
+                      onChange={(event) => {
+                        setSaveAsProjectDefaults(event.target.checked)
+                        if (event.target.checked && effectiveSettings.permissionMode === 'full') {
+                          setFullAccessConfirmed(false)
+                        }
+                      }}
+                      className="size-3.5 shrink-0 accent-focus"
+                    />
+                    <span>
+                      {t('session_create.save_as_project_defaults', { project: project.name })}
+                    </span>
+                  </label>
+                </>
               )}
               {!settingsAvailable && (!pairCatalogLoading || !leadCliReady) ? (
                 <output className="mb-section rounded-control bg-status-warning-muted px-group py-2 text-caption text-status-warning-foreground">
@@ -334,17 +403,41 @@ export function SessionCreationView({
                 editingRole !== null ||
                 loading ||
                 pairCatalogLoading ||
-                creating
+                creating ||
+                needsFullAccessConfirmation
               }
               data-busy={creating}
               aria-busy={creating}
               onClick={() => {
-                if (effectiveSettings && settingsAvailable && worktreeSelectionValid) {
-                  if (resolvedWorktreeInput) {
-                    onCreate(effectiveSettings, resolvedWorktreeInput)
-                  } else {
-                    onCreate(effectiveSettings)
-                  }
+                if (
+                  !effectiveSettings ||
+                  !settingsAvailable ||
+                  !worktreeSelectionValid ||
+                  needsFullAccessConfirmation
+                ) {
+                  return
+                }
+                const payload: DefaultSessionSettings =
+                  scope === 'custom' && !customHasWritableRole
+                    ? { lead: effectiveSettings.lead, roles: effectiveSettings.roles }
+                    : effectiveSettings
+                const createOptions: SessionCreateOptions = {
+                  ...(scope === 'custom' && saveAsProjectDefaults
+                    ? { saveAsProjectDefaults: true }
+                    : {}),
+                  ...(customPermissionIsFull && isFullAccessConfirmed
+                    ? { confirmedFullAccess: true }
+                    : {}),
+                }
+                const hasOptions =
+                  createOptions.saveAsProjectDefaults !== undefined ||
+                  createOptions.confirmedFullAccess !== undefined
+                if (hasOptions) {
+                  onCreate(payload, resolvedWorktreeInput, createOptions)
+                } else if (resolvedWorktreeInput) {
+                  onCreate(payload, resolvedWorktreeInput)
+                } else {
+                  onCreate(payload)
                 }
               }}
             >
@@ -396,35 +489,77 @@ function ScopeChoice({
 }
 
 function DefaultSettingsSummary({
+  projectName,
+  isProjectDefaults,
   settings,
   modelCatalogs,
   onOpenAppDefaults,
+  onOpenProjectDefaults,
 }: {
+  projectName: string
+  isProjectDefaults: boolean
   settings: DefaultSessionSettings
   modelCatalogs: DefaultSessionSettingsEditorState['modelCatalogs']
   onOpenAppDefaults: () => void
+  onOpenProjectDefaults?: (() => void) | undefined
 }): React.JSX.Element {
   const { t } = useI18n()
   const cliDefaultLabel = t('session_settings.cli_default')
   const activeRoles = settings.roles.filter((role) => !('retiredAt' in role && role.retiredAt))
   const roleSlugsSummary = activeRoles.map((role) => `@${role.slug}`).join(', ')
+  const permissionSummary = formatDefaultPermissionLabel(
+    settings.permissionMode,
+    settings.lead.agentId,
+    t,
+  )
   return (
     <section className="border-t border-border py-section" aria-labelledby="defaults-summary-title">
-      <div className="flex flex-wrap items-start justify-between gap-group">
-        <h2 id="defaults-summary-title" className="text-subtitle font-medium tracking-[-0.015em]">
-          {t('session_create.defaults.title')}
-        </h2>
-        <button
-          className="h-8 rounded-control px-3 text-caption font-medium text-secondary hover:bg-surface-muted hover:text-primary"
-          type="button"
-          onClick={onOpenAppDefaults}
-        >
-          {t('session_create.defaults.edit')}
-        </button>
+      <div className="flex flex-wrap items-center justify-between gap-group">
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 id="defaults-summary-title" className="text-subtitle font-medium tracking-[-0.015em]">
+            {isProjectDefaults
+              ? t('session_create.defaults.project_title', { project: projectName })
+              : t('session_create.defaults.title')}
+          </h2>
+          <span
+            className="rounded-full bg-status-info-muted px-2 py-0.5 text-caption font-medium text-status-info-foreground"
+            data-defaults-source={isProjectDefaults ? 'project' : 'app'}
+          >
+            {isProjectDefaults
+              ? t('session_create.source_badge_project')
+              : t('session_create.source_badge_app')}
+          </span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          {onOpenProjectDefaults ? (
+            <button
+              className="h-8 rounded-control border border-border px-3 text-caption font-medium text-secondary transition-colors duration-150 hover:bg-surface-muted hover:text-primary"
+              type="button"
+              onClick={onOpenProjectDefaults}
+            >
+              {isProjectDefaults
+                ? t('session_create.defaults.edit_project')
+                : t('session_create.defaults.set_project')}
+            </button>
+          ) : null}
+          {!isProjectDefaults ? (
+            <button
+              className="h-8 rounded-control px-3 text-caption font-medium text-secondary hover:bg-surface-muted hover:text-primary"
+              type="button"
+              onClick={onOpenAppDefaults}
+            >
+              {t('session_create.defaults.edit')}
+            </button>
+          ) : null}
+        </div>
       </div>
       <div
         className="mt-group overflow-hidden rounded-card bg-surface-muted text-caption"
-        aria-label={t('session_create.defaults.summary_aria')}
+        aria-label={
+          isProjectDefaults
+            ? t('session_create.defaults.project_summary_aria', { project: projectName })
+            : t('session_create.defaults.summary_aria')
+        }
       >
         <div className="border-b border-border px-panel py-group">
           <p className="text-tertiary">{t('session_settings.lead_title')}</p>
@@ -437,11 +572,18 @@ function DefaultSettingsSummary({
             />
           </div>
         </div>
-        <SummaryItem
-          className="px-panel py-group"
-          label={t('session_create.defaults.custom_roles', { count: activeRoles.length })}
-          value={roleSlugsSummary}
-        />
+        <div className="grid divide-y divide-border sm:grid-cols-2 sm:divide-x sm:divide-y-0">
+          <SummaryItem
+            className="px-panel py-group"
+            label={t('session_create.defaults.custom_roles', { count: activeRoles.length })}
+            value={roleSlugsSummary}
+          />
+          <SummaryItem
+            className="px-panel py-group"
+            label={t('session_settings.default_permission')}
+            value={permissionSummary}
+          />
+        </div>
       </div>
     </section>
   )

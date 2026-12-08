@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import type {
+  AppError,
   CollaborationSession,
   DefaultSessionSettings,
   DefaultSessionSettingsEditorState,
@@ -32,9 +33,14 @@ import type {
   SessionGroupMutation,
 } from '@pact/contracts'
 
-import { SESSION_CATALOG_PAGE_ITEMS } from '@pact/contracts'
+import { MAX_PINNED_SESSIONS_PER_PROJECT, SESSION_CATALOG_PAGE_ITEMS } from '@pact/contracts'
 
-import { RpcError, sessionWorkspaceQueryKeys, unwrapRpcResult } from '../../query-client'
+import {
+  projectCatalogQueryKeys,
+  RpcError,
+  sessionWorkspaceQueryKeys,
+  unwrapRpcResult,
+} from '../../query-client'
 import {
   acceptSessionCatalogChange,
   applyGroupReceipt,
@@ -42,6 +48,7 @@ import {
   emptyNavigationCatalog,
   installNavigationPages,
   patchCatalogSession,
+  PINNED,
   scopeKey,
   UNGROUPED,
   type SessionCatalogCache,
@@ -54,6 +61,7 @@ const INITIAL_CATALOG_BATCH_MS = 100
 const INITIAL_CATALOG_DEADLINE_MS = 30_000
 const LOAD_MORE_DEADLINE_MS = 10_000
 const MAX_LOAD_MORE_PAGES = Math.ceil(20_000 / SESSION_CATALOG_PAGE_ITEMS) + 1
+const MAX_PINNED_PAGES = Math.ceil(MAX_PINNED_SESSIONS_PER_PROJECT / SESSION_CATALOG_PAGE_ITEMS) + 1
 
 type ReadPriority = 'startup' | 'visible' | 'explicit'
 type QueuedRead = { run: () => void; cancel: () => void }
@@ -99,6 +107,22 @@ const membership = async ({
 const groupDetail = async (input: SessionGroupDetailInput): Promise<SessionGroupDetail> =>
   unwrapRpcResult(await window.pact.getSessionGroup(input))
 
+export type SessionPinOutcome =
+  | { ok: true; session: CollaborationSession }
+  | {
+      ok: false
+      error: {
+        message: string
+        messageKey?: AppError['messageKey']
+        messageParams?: AppError['messageParams']
+      }
+    }
+
+export interface SessionCreateOptions {
+  saveAsProjectDefaults?: boolean | undefined
+  confirmedFullAccess?: boolean | undefined
+}
+
 export interface SessionWorkspaceFlow {
   savePermission(input: SessionPermissionSaveInput): Promise<boolean>
   saveSpeed(input: SessionSpeedSaveInput): Promise<boolean>
@@ -111,6 +135,7 @@ export interface SessionWorkspaceFlow {
   renamingSessionId: string | undefined
   archivingSessionId: string | undefined
   restoringSessionId: string | undefined
+  pinningSessionId: string | undefined
   error: string | undefined
   retry(): void
   setVisibleWindows(keys: ReadonlySet<string>): void
@@ -141,7 +166,9 @@ export interface SessionWorkspaceFlow {
     groupId?: string,
     worktree?: SessionCreateWorktreeInput,
     onWorktreeNotice?: (message: string) => void,
+    options?: SessionCreateOptions,
   ): Promise<CollaborationSession | undefined>
+  setPinned(sessionId: string, pinned: boolean): Promise<SessionPinOutcome | undefined>
   rename(sessionId: string, title: string): Promise<boolean>
   archive(
     sessionId: string,
@@ -178,6 +205,7 @@ export function useSessionWorkspace(
   const [renamingSessionId, setRenamingSessionId] = useState<string | undefined>()
   const [archivingSessionId, setArchivingSessionId] = useState<string | undefined>()
   const [restoringSessionId, setRestoringSessionId] = useState<string | undefined>()
+  const [pinningSessionId, setPinningSessionId] = useState<string | undefined>()
   const [actionError, setActionError] = useState<string | undefined>()
   const [writingOrganization, setWritingOrganization] = useState(false)
   const [checkingWrite, setCheckingWrite] = useState(false)
@@ -217,38 +245,66 @@ export function useSessionWorkspace(
         ...cache,
         navigation: { ...cache.navigation!, projects: known },
       })
-      const pending: { page: SessionPage }[] = []
+      const pending: { page: SessionPage; direction?: 'newer' | 'older' | undefined }[] = []
       let publishedAt = start
       const flush = (): void => {
         if (!pending.length) return
         snapshot = publish(installNavigationPages(getCache(), pending.splice(0)))
         publishedAt = performance.now()
       }
+      const startupReadPage = async (
+        input: SessionPageInput,
+      ): Promise<RpcResult<SessionPage> | undefined> => {
+        let result: RpcResult<SessionPage> | undefined
+        while (!signal.aborted && !result) {
+          if (performance.now() - start >= INITIAL_CATALOG_DEADLINE_MS) {
+            throw new Error('Session navigation loading timed out. Retry to continue.')
+          }
+          // The physical slot is shared with explicit requests during startup.
+          // oxlint-disable-next-line eslint/no-await-in-loop
+          result = await reader.read(JSON.stringify(input), 'startup', () =>
+            window.pact.getSessionPage(input),
+          )
+          if (!result && !signal.aborted) {
+            // One queued explicit read may briefly own admission.
+            // oxlint-disable-next-line eslint/no-await-in-loop
+            await new Promise<void>((resolve) => window.setTimeout(resolve, 16))
+          }
+        }
+        if (signal.aborted || !result) return undefined
+        if (performance.now() - start >= INITIAL_CATALOG_DEADLINE_MS)
+          throw new Error('Session navigation loading timed out. Retry to continue.')
+        return result
+      }
       try {
         for (const project of projects ?? []) {
           if (signal.aborted) break
           if (known[project.id]?.windows.ungrouped) continue
-          const input = { projectId: project.id, scope: UNGROUPED }
-          let result: RpcResult<SessionPage> | undefined
-          while (!signal.aborted && !result) {
-            if (performance.now() - start >= INITIAL_CATALOG_DEADLINE_MS) {
-              throw new Error('Session navigation loading timed out. Retry to continue.')
-            }
-            // The physical slot is shared with explicit requests during startup.
-            // oxlint-disable-next-line eslint/no-await-in-loop
-            result = await reader.read(JSON.stringify(input), 'startup', () =>
-              window.pact.getSessionPage(input),
-            )
-            if (!result && !signal.aborted) {
-              // One queued explicit read may briefly own admission.
+          // oxlint-disable-next-line eslint/no-await-in-loop
+          const result = await startupReadPage({ projectId: project.id, scope: UNGROUPED })
+          if (!result) break
+          const ungroupedPage = unwrapRpcResult(result)
+          pending.push({ page: ungroupedPage })
+          if (ungroupedPage.hasPinned && !known[project.id]?.windows.pinned) {
+            let cursor: SessionPageInput['cursor']
+            let pinnedRevision: number | undefined
+            for (let pageIdx = 0; pageIdx < MAX_PINNED_PAGES; pageIdx++) {
+              if (signal.aborted) break
               // oxlint-disable-next-line eslint/no-await-in-loop
-              await new Promise<void>((resolve) => window.setTimeout(resolve, 16))
+              const pinnedResult = await startupReadPage({
+                projectId: project.id,
+                scope: PINNED,
+                ...(cursor ? { cursor } : {}),
+              })
+              if (!pinnedResult) break
+              const pinnedPage = unwrapRpcResult(pinnedResult)
+              if (pinnedRevision !== undefined && pinnedPage.revision !== pinnedRevision) break
+              pinnedRevision = pinnedPage.revision
+              pending.push({ page: pinnedPage, direction: pageIdx > 0 ? 'older' : undefined })
+              if (!pinnedPage.nextCursor) break
+              cursor = pinnedPage.nextCursor
             }
           }
-          if (signal.aborted || !result) break
-          if (performance.now() - start >= INITIAL_CATALOG_DEADLINE_MS)
-            throw new Error('Session navigation loading timed out. Retry to continue.')
-          pending.push({ page: unwrapRpcResult(result) })
           if (
             pending.length >= INITIAL_CATALOG_BATCH_ITEMS ||
             performance.now() - publishedAt >= INITIAL_CATALOG_BATCH_MS
@@ -400,6 +456,33 @@ export function useSessionWorkspace(
     return false
   }
 
+  const loadAllPinned = async (projectId: string, deadline?: number): Promise<boolean> => {
+    const pages: { page: SessionPage; direction?: 'newer' | 'older' | undefined }[] = []
+    let cursor: SessionPageInput['cursor']
+    let revision: number | undefined
+    for (let pageIdx = 0; pageIdx < MAX_PINNED_PAGES; pageIdx++) {
+      if (deadline !== undefined && performance.now() >= deadline) return false
+      const request: SessionPageInput = {
+        projectId,
+        scope: PINNED,
+        ...(cursor ? { cursor } : {}),
+      }
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      const page = await readPage(request, 'explicit', JSON.stringify(request), () =>
+        window.pact.getSessionPage(request),
+      )
+      if (!page) return false
+      if (revision !== undefined && page.revision !== revision) return false
+      revision = page.revision
+      pages.push({ page, direction: pageIdx > 0 ? 'older' : undefined })
+      if (!page.nextCursor) break
+      cursor = page.nextCursor
+    }
+    if (pages.length === 0) return false
+    publish(installNavigationPages(getCache(), pages), projectId)
+    return true
+  }
+
   const locate = async (
     input: LocateSessionNavigationInput,
     current = () => true,
@@ -421,13 +504,29 @@ export function useSessionWorkspace(
       if (performance.now() >= deadline) throw new Error('Locating the Session timed out.')
       const cache = getCache()
       const project = cache?.navigation?.projects[input.projectId]
-      const { groupId, revision } = located.membership
-      const scope = groupId ? ({ kind: 'group', groupId } as const) : UNGROUPED
+      const { groupId, revision, pinnedAt } = located.membership
+      const isPinned = Boolean(pinnedAt)
+      const scope = isPinned ? PINNED : groupId ? ({ kind: 'group', groupId } as const) : UNGROUPED
       if (
         (project && project.revision > revision) ||
         (project?.windows[scopeKey(scope)]?.revision ?? -1) > located.catalogRevision
       )
         continue
+      if (isPinned && (located.previousCursor || located.nextCursor)) {
+        // Pinned sessions are capped at MAX_PINNED_SESSIONS_PER_PROJECT (12); load the full pinned
+        // list instead of replacing it with a truncated 3-row window that hides newer pinned rows.
+        // oxlint-disable-next-line eslint/no-await-in-loop
+        const loadedAll = await loadAllPinned(input.projectId, deadline)
+        if (!current()) return false
+        if (
+          loadedAll &&
+          getCache()?.navigation?.projects[input.projectId]?.windows.pinned?.ids.includes(
+            input.sessionId,
+          )
+        ) {
+          return true
+        }
+      }
       publish(
         installNavigationPages(
           cache,
@@ -441,12 +540,13 @@ export function useSessionWorkspace(
                 revision: located.catalogRevision,
                 sessions: located.sessions,
                 hasGroups: located.hasGroups,
+                ...(located.hasPinned !== undefined ? { hasPinned: located.hasPinned } : {}),
                 nextCursor: located.nextCursor,
                 previousCursor: located.previousCursor,
               },
             },
           ],
-          groupId
+          !isPinned && groupId
             ? {
                 kind: 'groups',
                 projectId: input.projectId,
@@ -545,6 +645,7 @@ export function useSessionWorkspace(
     groupId?: string,
     worktree?: SessionCreateWorktreeInput,
     onWorktreeNotice?: (message: string) => void,
+    options?: SessionCreateOptions,
   ): Promise<CollaborationSession | undefined> => {
     if (writePending.current) return undefined
     writePending.current = true
@@ -563,6 +664,8 @@ export function useSessionWorkspace(
         settings,
         groupId,
         expectedGroupRevision,
+        ...(options?.confirmedFullAccess ? { confirmedFullAccess: true } : {}),
+        ...(options?.saveAsProjectDefaults ? { saveAsProjectDefaults: true } : {}),
         ...(worktree ? { worktree } : {}),
       })
       let change: SessionCatalogChange
@@ -591,6 +694,12 @@ export function useSessionWorkspace(
         }
       }
       acceptSessionCatalogChange(queryClient, change)
+      if (options?.saveAsProjectDefaults) {
+        void queryClient.invalidateQueries({ queryKey: projectCatalogQueryKeys.catalog })
+        void queryClient.invalidateQueries({
+          queryKey: sessionWorkspaceQueryKeys.creation(projectId),
+        })
+      }
       if (change.session.worktree && worktree?.mode === 'new' && onWorktreeNotice) {
         const notice = formatWorktreeEnvSkipNotice(change.skippedEnvSymlinks)
         if (notice) onWorktreeNotice(notice)
@@ -808,6 +917,61 @@ export function useSessionWorkspace(
         error instanceof Error ? error.message : 'Session settings could not be loaded.',
       )
       return undefined
+    }
+  }
+
+  const setPinned = async (
+    sessionId: string,
+    pinned: boolean,
+  ): Promise<SessionPinOutcome | undefined> => {
+    if (writePending.current || pinningSessionId) return undefined
+    if (typeof window.pact?.setSessionPinned !== 'function') return undefined
+    writePending.current = true
+    setPinningSessionId(sessionId)
+    try {
+      const result = await window.pact.setSessionPinned({ sessionId, pinned })
+      if (!result.ok) {
+        return {
+          ok: false,
+          error: {
+            message: result.error.message,
+            messageKey: result.error.messageKey,
+            messageParams: result.error.messageParams,
+          },
+        }
+      }
+      const change = result.value
+      const projectId = change.session.projectId
+      const previousScope = change.session.groupId
+        ? ({ kind: 'group', groupId: change.session.groupId } as const)
+        : UNGROUPED
+      const previousWindow =
+        getCache()?.navigation?.projects[projectId]?.windows[scopeKey(previousScope)]
+      acceptSessionCatalogChange(queryClient, change)
+      if (pinned) {
+        await loadAllPinned(projectId).catch(() => undefined)
+        if (previousWindow?.nextCursor || previousWindow?.previousCursor) {
+          await loadPage({ projectId, scope: previousScope }).catch(() => undefined)
+        }
+      } else {
+        await loadPage({ projectId, scope: previousScope }).catch(() => undefined)
+        const navProject = getCache()?.navigation?.projects[projectId]
+        if (navProject?.hasPinned) {
+          await loadAllPinned(projectId).catch(() => undefined)
+        }
+      }
+      return { ok: true, session: change.session }
+    } catch (error) {
+      return {
+        ok: false,
+        error: {
+          message:
+            error instanceof Error ? error.message : 'Couldn’t update pinned status. Try again.',
+        },
+      }
+    } finally {
+      writePending.current = false
+      setPinningSessionId(undefined)
     }
   }
 
@@ -1104,6 +1268,7 @@ export function useSessionWorkspace(
     renamingSessionId,
     archivingSessionId,
     restoringSessionId,
+    pinningSessionId,
     error: actionError ?? catalogQuery.error?.message,
     retry: () => {
       if (checkWrite.current) checkWrite.current()
@@ -1150,6 +1315,7 @@ export function useSessionWorkspace(
     setGroup,
     prepareCreation,
     create,
+    setPinned,
     rename,
     archive,
     restore,

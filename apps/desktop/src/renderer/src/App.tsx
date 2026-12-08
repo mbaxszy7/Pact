@@ -19,6 +19,7 @@ import { useAppearanceSettings } from './app/useAppearanceSettings'
 import { useAppNotifications, useAutoDismissSessionReminder } from './app/useAppNotifications'
 import { useArchiveFlow } from './app/useArchiveFlow'
 import { useNativeNavigation, useWindowPresence } from './app/useNativePresenceFlow'
+import { useProjectDefaultsFlow } from './app/useProjectDefaultsFlow'
 import { useRuntimePreparationFlow, useSessionSettingsFlow } from './app/useSessionSettingsFlow'
 import { useSideChatFlow } from './app/useSideChatFlow'
 import { useWorkspacePanels } from './app/useWorkspacePanels'
@@ -40,6 +41,7 @@ import { useAppUpdates } from './components/settings/updates/useAppUpdates'
 import { AppToast } from './components/workspace/AppToast'
 import { ArchiveConfirmation } from './components/workspace/ArchiveConfirmation'
 import { ArchiveNotice } from './components/workspace/ArchiveNotice'
+import { ProjectDefaultsView } from './components/workspace/ProjectDefaultsView'
 import {
   acceptSessionCatalogChange,
   sessionScope,
@@ -138,6 +140,8 @@ function App(): React.JSX.Element {
     () => undefined,
   )
 
+  const projectDefaults = useProjectDefaultsFlow({ onNotice: notifications.showToast })
+
   const sessionSettings = useSessionSettingsFlow({
     sessionWorkspace,
     userSelectionEpochRef: presence.userSelectionEpochRef,
@@ -156,6 +160,7 @@ function App(): React.JSX.Element {
   const conversationVisible =
     presence.documentVisible &&
     !settingsPage &&
+    !projectDefaults.editingProjectId &&
     !sessionSettings.creatingProjectId &&
     !presence.nativeAttentionOpen &&
     !presence.nativeQuitState &&
@@ -312,9 +317,43 @@ function App(): React.JSX.Element {
   )
 
   const showWorkspace = (): void => {
+    const returningFromSettings = settingsPage !== null
     presence.beginUserSelection()
     presence.setNativeAttentionOpen(false)
+    projectDefaults.clear()
     setSettingsPage(null)
+    if (returningFromSettings && sessionSettings.creatingProjectId) {
+      void sessionSettings.startSessionCreation(
+        sessionSettings.creatingProjectId,
+        sessionSettings.creatingGroupId,
+      )
+    }
+  }
+
+  const openProjectDefaults = (projectId: string, options?: { returnToCreate?: boolean }): void => {
+    presence.beginUserSelection()
+    bumpInspectorNavigationEpoch()
+    presence.setNativeAttentionOpen(false)
+    panels.clearContextPanels()
+    sessionSettings.setSessionSettingsOpen(false)
+    setSideChatsOpen(false)
+    setPreviewBackToSideChatId(undefined)
+    setSettingsPage(null)
+    if (!options?.returnToCreate) {
+      sessionSettings.clearCreationState()
+    }
+    setSelectedProjectId(projectId)
+    projectDefaults.open(projectId, options)
+  }
+
+  const closeProjectDefaults = (): void => {
+    const { returnToCreateProjectId } = projectDefaults.close()
+    if (returnToCreateProjectId) {
+      void sessionSettings.startSessionCreation(
+        returnToCreateProjectId,
+        sessionSettings.creatingGroupId,
+      )
+    }
   }
 
   const backToWorkspace = (): void => {
@@ -349,6 +388,7 @@ function App(): React.JSX.Element {
     presence.setNativeAttentionOpen(false)
     panels.clearContextPanels({ clearMessageNavigation: true })
     setSettingsPage(null)
+    projectDefaults.clear()
     sessionSettings.clearCreationState()
     sessionSettings.clearSessionSettingsState()
     if (activeSideChatId && !previewBackToSideChatId) {
@@ -402,6 +442,7 @@ function App(): React.JSX.Element {
   useLayoutEffect(() => {
     prepareCreationRef.current = () => {
       bumpInspectorNavigationEpoch()
+      projectDefaults.clear()
       panels.clearContextPanels()
       if (activeSideChatId) {
         sideChatFlow.maybeDiscardEmptySideChat(activeSideChatId)
@@ -481,10 +522,15 @@ function App(): React.JSX.Element {
       if (sessionSettings.creatingProjectId === projectId) {
         sessionSettings.cancelSessionCreation()
       }
+      if (projectDefaults.editingProjectId === projectId) {
+        projectDefaults.clear()
+      }
       if (selectedProjectId === projectId) setSelectedProjectId(undefined)
     },
     onProjectRestored: (projectId) => {
       panels.clearContextPanels()
+      projectDefaults.clear()
+      sessionSettings.clearCreationState()
       sessionSettings.setSessionSettingsOpen(false)
       setSettingsPage(null)
       setSelectedProjectId(projectId)
@@ -756,6 +802,12 @@ function App(): React.JSX.Element {
       : readyAgentSet.size < 1),
   )
 
+  const editingProjectDefaults = projectDefaults.editingProjectId
+    ? projectCatalog.catalog?.projects.find(
+        (project) => project.id === projectDefaults.editingProjectId,
+      )
+    : undefined
+
   return (
     <div className="relative h-full min-h-0">
       <div
@@ -814,11 +866,13 @@ function App(): React.JSX.Element {
             bumpInspectorNavigationEpoch()
             presence.setNativeAttentionOpen(false)
             panels.clearContextPanels()
+            projectDefaults.clear()
             sessionSettings.setSessionSettingsOpen(false)
             setSideChatsOpen(false)
             setPreviewBackToSideChatId(undefined)
             setSettingsPage(page)
           }}
+          onOpenProjectDefaults={openProjectDefaults}
           onBackToApp={backToWorkspace}
           onAddProject={() => void projectCatalog.chooseAndAdd()}
           onArchiveProject={(projectId) =>
@@ -978,8 +1032,8 @@ function App(): React.JSX.Element {
             void sessionSettings.startSessionCreation(projectId, groupId)
           }
           onCancelSessionCreation={sessionSettings.cancelSessionCreation}
-          onCreateSession={(projectId, nextSettings, worktree) =>
-            void sessionSettings.createSession(projectId, nextSettings, worktree)
+          onCreateSession={(projectId, nextSettings, worktree, options) =>
+            void sessionSettings.createSession(projectId, nextSettings, worktree, options)
           }
           onBindSessionWorktree={async (sessionId, target) => {
             const bound = await sessionWorkspace.bindWorktree(
@@ -1121,6 +1175,38 @@ function App(): React.JSX.Element {
                 onRetry={() => void runtime.refetchRuntimePreparation()}
               />
             )
+          }
+          projectDefaultsView={
+            editingProjectDefaults ? (
+              <ProjectDefaultsView
+                key={`${editingProjectDefaults.id}:${projectDefaults.editorState?.mode ?? 'loading'}:${projectDefaults.editorState?.projectOverride?.updatedAt ?? ''}`}
+                project={editingProjectDefaults}
+                editorState={projectDefaults.editorState}
+                runtimePreparation={preparation}
+                loading={projectDefaults.loading}
+                saving={projectDefaults.saving}
+                resetting={projectDefaults.resetting}
+                loadError={projectDefaults.loadError}
+                saveError={projectDefaults.saveError}
+                onBack={closeProjectDefaults}
+                onRetry={projectDefaults.retry}
+                onOpenAppDefaults={() => {
+                  projectDefaults.clear()
+                  setSettingsPage('session-defaults')
+                }}
+                onSave={(nextSettings, options) =>
+                  void projectDefaults.save(
+                    editingProjectDefaults.id,
+                    editingProjectDefaults.name,
+                    nextSettings,
+                    options,
+                  )
+                }
+                onReset={() =>
+                  void projectDefaults.reset(editingProjectDefaults.id, editingProjectDefaults.name)
+                }
+              />
+            ) : undefined
           }
           settingsView={
             settingsPage === 'updates' ? (
