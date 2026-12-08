@@ -13,6 +13,9 @@ import {
   projectContextInputSchema,
   projectNameChangeSchema,
   projectFileReadInputSchema,
+  projectSessionDefaultsGetInputSchema,
+  projectSessionDefaultsResetInputSchema,
+  projectSessionDefaultsSaveInputSchema,
   projectWorktreeListInputSchema,
   sessionWorktreeBindInputSchema,
   sessionWorktreeRecreateInputSchema,
@@ -21,6 +24,7 @@ import {
   worktreeSquashMergeInputSchema,
   worktreeUndoMergeInputSchema,
   sessionArchiveInputSchema,
+  sessionPinInputSchema,
   sessionSidebarHiddenInputSchema,
   sessionCatalogPageInputSchema,
   sessionPageInputSchema,
@@ -442,6 +446,53 @@ export function registerWorkspaceIpcHandlers(
       : { ok: false, error: { code: 'VALIDATION', message: 'Choose a valid Session.' } }
   })
 
+  ipcMain.handle(IPC_CHANNELS.sessionPinSet, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionPinInputSchema.safeParse(rawInput)
+    return input.success
+      ? utilityClient.setSessionPinned(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Session.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.projectSessionDefaultsGet, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = projectSessionDefaultsGetInputSchema.safeParse(rawInput)
+    return input.success
+      ? utilityClient.getProjectSessionDefaultsEditorState(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Project.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.projectSessionDefaultsSave, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = projectSessionDefaultsSaveInputSchema.safeParse(rawInput)
+    return input.success
+      ? utilityClient.saveProjectSessionDefaults(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: {
+            code: 'VALIDATION' as const,
+            message: 'Project default Session settings are invalid.',
+          },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.projectSessionDefaultsReset, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = projectSessionDefaultsResetInputSchema.safeParse(rawInput)
+    return input.success
+      ? utilityClient.resetProjectSessionDefaults(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Project.' },
+        })
+  })
+
   ipcMain.handle(
     IPC_CHANNELS.sessionSettingsGet,
     (event, sessionIdInput: unknown, requestedAgentsInput?: unknown) => {
@@ -819,6 +870,10 @@ export function registerWorkspaceIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.sessionArchive)
     ipcMain.removeHandler(IPC_CHANNELS.sessionRestore)
     ipcMain.removeHandler(IPC_CHANNELS.sessionSidebarHiddenSet)
+    ipcMain.removeHandler(IPC_CHANNELS.sessionPinSet)
+    ipcMain.removeHandler(IPC_CHANNELS.projectSessionDefaultsGet)
+    ipcMain.removeHandler(IPC_CHANNELS.projectSessionDefaultsSave)
+    ipcMain.removeHandler(IPC_CHANNELS.projectSessionDefaultsReset)
     ipcMain.removeHandler(IPC_CHANNELS.sessionSettingsGet)
     ipcMain.removeHandler(IPC_CHANNELS.sessionSettingsSave)
     ipcMain.removeHandler(IPC_CHANNELS.sessionPermissionSave)

@@ -841,6 +841,13 @@
       "when": 1796653312050,
       "tag": "0119_observability_scripts_default_permission",
       "breakpoints": true
+    },
+    {
+      "idx": 120,
+      "version": "6",
+      "when": 1796694138524,
+      "tag": "0120_session_pinning_and_project_defaults",
+      "breakpoints": true
     }
   ]
 }

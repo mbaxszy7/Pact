@@ -27,6 +27,7 @@ import type {
   SessionCatalogChange,
   SessionCatalogCursor,
   SessionCatalogPage,
+  SessionPinInput,
   SessionSidebarHiddenInput,
   NativeSessionRow,
   NativeSessionOpenInput,
@@ -77,6 +78,11 @@ import {
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
 import {
+  readEffectiveDefaultPermissionModeTx,
+  saveProjectOverrideTx,
+  SessionPermissionConfirmationError,
+} from './default-session-settings-repository.js'
+import {
   liveProjects,
   liveRootSessions,
   liveSessions,
@@ -93,7 +99,6 @@ import {
   collaborationTasks,
   conversationInputBatches,
   conversationMessages,
-  defaultSessionSettings,
   nativeForkIntents,
   nativeRebuildOperations,
   roleDelegations,
@@ -144,6 +149,12 @@ import {
   updateSessionGroup as updateSessionGroupQuery,
 } from './session-repository/session-group-queries.js'
 import {
+  hasPinnedSessionsTx,
+  pinnedRootSessionsPredicate,
+  SessionPinLimitError,
+  setSessionPinned as setSessionPinnedQuery,
+} from './session-repository/session-pin-queries.js'
+import {
   applySessionRoleReconciliationTx,
   parseWriteApprovalGrants,
   planSessionRoleReconciliation,
@@ -157,7 +168,12 @@ import {
 } from './session-worktree-repository.js'
 import { trimToSurrogateSafePrefix } from './side-chat-persistence.js'
 
-export { StaleSessionGroupError, toSessionRole }
+export {
+  SessionPermissionConfirmationError,
+  SessionPinLimitError,
+  StaleSessionGroupError,
+  toSessionRole,
+}
 import {
   assertArchiveCommit,
   assertProjectAvailable,
@@ -173,6 +189,7 @@ type NavigationAnchor = {
   id: string
   createdAt: string
   groupPosition?: number | undefined
+  pinnedAt?: string | undefined
 }
 type NavigationEntry = { session: CollaborationSession; groupPosition: number | null }
 
@@ -205,13 +222,6 @@ export class OversizedCatalogSessionError extends Error {
       ? `Session “${session.title.slice(0, 60)}” (${session.id.slice(0, 8)})`
       : 'A Session'
     super(`${identity} exceeds the 1 MiB Catalog limit. Its saved data was not truncated.`)
-  }
-}
-
-export class SessionPermissionConfirmationError extends Error {
-  constructor(message = 'Full access requires explicit confirmation.') {
-    super(message)
-    this.name = 'SessionPermissionConfirmationError'
   }
 }
 
@@ -903,6 +913,7 @@ export class SessionRepository {
           .limit(1)
           .get(),
       )
+      const hasPinned = hasPinnedSessionsTx(transaction, input.projectId)
       return {
         kind: 'page',
         projectId: input.projectId,
@@ -911,6 +922,7 @@ export class SessionRepository {
         groupRevision,
         sessions: page.map((entry) => entry.session),
         hasGroups,
+        hasPinned,
         ...(nextCursor ? { nextCursor } : {}),
         ...(previousCursor ? { previousCursor } : {}),
       }
@@ -934,21 +946,39 @@ export class SessionRepository {
     const groupPosition = anchor?.groupPosition
     if (scope.kind === 'group' && anchor && groupPosition === undefined)
       throw new StaleCatalogCursorError()
-    const timestampBoundary = anchor
-      ? or(
-          forward
-            ? lt(sessions.createdAt, anchor.createdAt)
-            : gt(sessions.createdAt, anchor.createdAt),
-          and(
-            eq(sessions.createdAt, anchor.createdAt),
+    if (scope.kind === 'pinned' && anchor && !anchor.pinnedAt) throw new StaleCatalogCursorError()
+    const timestampBoundary =
+      scope.kind === 'ungrouped' && anchor
+        ? or(
             forward
-              ? inclusive
-                ? lte(sessions.id, anchor.id)
-                : lt(sessions.id, anchor.id)
-              : gt(sessions.id, anchor.id),
-          ),
-        )
-      : undefined
+              ? lt(sessions.createdAt, anchor.createdAt)
+              : gt(sessions.createdAt, anchor.createdAt),
+            and(
+              eq(sessions.createdAt, anchor.createdAt),
+              forward
+                ? inclusive
+                  ? lte(sessions.id, anchor.id)
+                  : lt(sessions.id, anchor.id)
+                : gt(sessions.id, anchor.id),
+            ),
+          )
+        : undefined
+    const pinnedBoundary =
+      scope.kind === 'pinned' && anchor?.pinnedAt
+        ? or(
+            forward
+              ? lt(sessions.pinnedAt, anchor.pinnedAt)
+              : gt(sessions.pinnedAt, anchor.pinnedAt),
+            and(
+              eq(sessions.pinnedAt, anchor.pinnedAt),
+              forward
+                ? inclusive
+                  ? lte(sessions.id, anchor.id)
+                  : lt(sessions.id, anchor.id)
+                : gt(sessions.id, anchor.id),
+            ),
+          )
+        : undefined
     // Limit the indexed membership range before deriving activity for any Session.
     const candidates =
       scope.kind === 'group'
@@ -965,6 +995,7 @@ export class SessionRepository {
                 eq(sessionGroupMembers.groupId, scope.groupId),
                 eq(sessionGroupMembers.projectId, projectId),
                 sidebarVisibleSessions(),
+                isNull(sessions.pinnedAt),
                 groupPosition === undefined
                   ? undefined
                   : forward
@@ -994,6 +1025,11 @@ export class SessionRepository {
         settings: sessionSettingsRevisions,
         worktree: sessionWorktrees,
         forkError: sessionForkErrorExpr,
+        groupId: sql<
+          string | null
+        >`(SELECT group_id FROM session_group_members m WHERE m.session_id = ${sessions.id})`.as(
+          'nav_session_group_id',
+        ),
         latestRun: {
           agentId: agentRuns.agentId,
           status: agentRuns.status,
@@ -1018,21 +1054,33 @@ export class SessionRepository {
             ),
           )
           .all()
-      : projection
-          .where(
-            and(
-              eq(sessions.projectId, projectId),
-              sidebarVisibleSessions(),
-              sql`NOT EXISTS (SELECT 1 FROM session_group_members m WHERE m.session_id = ${sessions.id})`,
-              timestampBoundary,
-            ),
-          )
-          .orderBy(
-            forward ? desc(sessions.createdAt) : asc(sessions.createdAt),
-            forward ? desc(sessions.id) : asc(sessions.id),
-          )
-          .limit(limit)
-          .all()
+      : scope.kind === 'pinned'
+        ? projection
+            .where(
+              and(eq(sessions.projectId, projectId), pinnedRootSessionsPredicate(), pinnedBoundary),
+            )
+            .orderBy(
+              forward ? desc(sessions.pinnedAt) : asc(sessions.pinnedAt),
+              forward ? desc(sessions.id) : asc(sessions.id),
+            )
+            .limit(limit)
+            .all()
+        : projection
+            .where(
+              and(
+                eq(sessions.projectId, projectId),
+                sidebarVisibleSessions(),
+                isNull(sessions.pinnedAt),
+                sql`NOT EXISTS (SELECT 1 FROM session_group_members m WHERE m.session_id = ${sessions.id})`,
+                timestampBoundary,
+              ),
+            )
+            .orderBy(
+              forward ? desc(sessions.createdAt) : asc(sessions.createdAt),
+              forward ? desc(sessions.id) : asc(sessions.id),
+            )
+            .limit(limit)
+            .all()
     const rolesBySession = readActiveSessionRolesMapTx(
       transaction,
       rows.map((row) => row.session.id),
@@ -1044,7 +1092,7 @@ export class SessionRepository {
         rolesBySession.get(row.session.id),
         row.latestRun ?? undefined,
         row.latestCompletedMessageSequence ?? undefined,
-        scope.kind === 'group' ? scope.groupId : null,
+        scope.kind === 'group' ? scope.groupId : scope.kind === 'pinned' ? row.groupId : null,
         undefined,
         row.worktree
           ? row.worktree.status === 'removed'
@@ -1070,6 +1118,7 @@ export class SessionRepository {
     return {
       database: this.database,
       find: (sessionId) => this.find(sessionId),
+      hasPinnedSessions: (transaction, projectId) => hasPinnedSessionsTx(transaction, projectId),
       readNavigationWindow: (...args) => SessionRepository.readNavigationWindow(...args),
     }
   }
@@ -1323,6 +1372,7 @@ export class SessionRepository {
     },
     options?: {
       readonly confirmedFullAccess?: boolean | undefined
+      readonly saveAsProjectDefaults?: boolean | undefined
     },
   ): SessionCatalogChange {
     const groupRevision = this.database.transaction((transaction) => {
@@ -1402,21 +1452,27 @@ export class SessionRepository {
           : undefined
       const { permissionMode: _ignoredTopPermission, ...sessionPayload } = settings
       const parsedSettings = sessionSettingsSavePayloadSchema.parse(sessionPayload)
-      const savedDefaultPermission =
-        transaction
-          .select({ permissionMode: defaultSessionSettings.permissionMode })
-          .from(defaultSessionSettings)
-          .where(eq(defaultSessionSettings.id, 1))
-          .get()?.permissionMode ?? undefined
+      if (options?.saveAsProjectDefaults) {
+        // Persist the project override before resolving effective defaults so the new session
+        // strictly follows the newly saved two-state override (never inheriting a prior App/project 'full').
+        saveProjectOverrideTx(transaction, record.projectId, settings, {
+          confirmedFullAccess: options.confirmedFullAccess,
+          now: record.createdAt,
+        })
+      }
+      const effectiveDefaultPermission = readEffectiveDefaultPermissionModeTx(
+        transaction,
+        record.projectId,
+      ).permissionMode
       const inheritedPermissionMode =
         rawTopPermission ??
         parsedSettings.lead.permissionMode ??
-        savedDefaultPermission ??
+        effectiveDefaultPermission ??
         defaultLeadPermissionMode(parsedSettings.lead.agentId)
       if (
         inheritedPermissionMode === 'full' &&
         options?.confirmedFullAccess !== true &&
-        savedDefaultPermission !== 'full'
+        effectiveDefaultPermission !== 'full'
       ) {
         throw new SessionPermissionConfirmationError()
       }
@@ -2035,7 +2091,7 @@ export class SessionRepository {
         : or(eq(sessions.id, sessionId), eq(sessions.parentSessionId, sessionId))
       const updated = transaction
         .update(sessions)
-        .set({ status: 'archived', archivedAt, updatedAt: archivedAt })
+        .set({ status: 'archived', archivedAt, pinnedAt: null, updatedAt: archivedAt })
         .where(and(cascadeScope, ne(sessions.status, 'archived')))
         .returning({ id: sessions.id })
         .all()
@@ -2218,8 +2274,16 @@ export class SessionRepository {
       let { revision } = readGroupRevision(transaction, row.projectId)
       const updated = transaction
         .update(sessions)
-        .set({ sidebarHidden: input.hidden })
-        .where(and(eq(sessions.id, input.sessionId), ne(sessions.sidebarHidden, input.hidden)))
+        .set(input.hidden ? { sidebarHidden: true, pinnedAt: null } : { sidebarHidden: false })
+        .where(
+          and(
+            eq(sessions.id, input.sessionId),
+            or(
+              ne(sessions.sidebarHidden, input.hidden),
+              input.hidden ? sql`${sessions.pinnedAt} IS NOT NULL` : sql`0`,
+            ),
+          ),
+        )
         .run()
       const dissolvedGroupId =
         updated.changes && input.hidden && row.groupId
@@ -2240,6 +2304,17 @@ export class SessionRepository {
         ...(dissolvedGroupId ? { dissolvedGroupId } : {}),
       }
     })
+  }
+
+  setPinned(input: SessionPinInput): SessionCatalogChange {
+    return setSessionPinnedQuery(
+      {
+        database: this.database,
+        change: (sessionId) => this.change(sessionId),
+        conflictError: (message) => new SessionSettingsConflictError(message),
+      },
+      input,
+    )
   }
 
   change(sessionId: string): SessionCatalogChange {
@@ -2343,6 +2418,7 @@ export class SessionRepository {
     }
     if (groupId) result.groupId = groupId
     if (session.archivedAt) result.archivedAt = session.archivedAt
+    if (session.pinnedAt) result.pinnedAt = session.pinnedAt
     if (session.sidebarHidden) result.sidebarHidden = true
     if (worktree) result.worktree = worktree
     if (session.parentSessionId) {

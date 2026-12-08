@@ -151,6 +151,10 @@ export const diagnosticRequestTypeSchema = z.enum([
   'project-scripts.reorder.request',
   'project-scripts.preview-package-json.request',
   'project-scripts.run.request',
+  'session-pin.set.request',
+  'project-session-defaults.get.request',
+  'project-session-defaults.save.request',
+  'project-session-defaults.reset.request',
   'workspace-search.query.request',
   'workspace-search.files.request',
 ])

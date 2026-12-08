@@ -89,6 +89,11 @@ import {
   type ProjectScriptSaveInput,
   type ProjectScriptsListInput,
   type ProjectScriptsListResult,
+  type ProjectSessionDefaultsEditorState,
+  type ProjectSessionDefaultsGetInput,
+  type ProjectSessionDefaultsResetInput,
+  type ProjectSessionDefaultsSaveInput,
+  type ProjectSessionDefaultsState,
   type ProjectWorktreeListInput,
   type ProjectWorktreeOverview,
   type ProviderUsageCancelResult,
@@ -137,6 +142,7 @@ import {
   type SessionPage,
   type SessionPageInput,
   type SessionPermissionSaveInput,
+  type SessionPinInput,
   type SessionRenameInput,
   type SessionSettingsEditorState,
   type SessionSettingsInput,
@@ -389,6 +395,16 @@ export interface UtilityProcessClient {
   setSessionSidebarHidden(
     input: SessionSidebarHiddenInput,
   ): Promise<RpcResult<SessionCatalogChange>>
+  setSessionPinned(input: SessionPinInput): Promise<RpcResult<SessionCatalogChange>>
+  getProjectSessionDefaultsEditorState(
+    input: ProjectSessionDefaultsGetInput,
+  ): Promise<RpcResult<ProjectSessionDefaultsEditorState>>
+  saveProjectSessionDefaults(
+    input: ProjectSessionDefaultsSaveInput,
+  ): Promise<RpcResult<ProjectSessionDefaultsState>>
+  resetProjectSessionDefaults(
+    input: ProjectSessionDefaultsResetInput,
+  ): Promise<RpcResult<ProjectSessionDefaultsState>>
   getSessionSettings(input: SessionSettingsInput): Promise<RpcResult<SessionSettingsEditorState>>
   saveSessionSettings(
     input: SessionSettingsSaveInput,
@@ -1036,6 +1052,47 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
       return { ok: false, error: { code: 'UNCERTAIN', message: result.error.message } }
     }
     return ElectronUtilityProcessClient.toSessionCatalogChangeResult(result)
+  }
+  async setSessionPinned(input: SessionPinInput): Promise<RpcResult<SessionCatalogChange>> {
+    const result = await this.transport.request(
+      { type: 'session-pin.set.request', input },
+      'session-catalog.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+    )
+    if (result.kind === 'unknown-delivery') {
+      return { ok: false, error: { code: 'UNCERTAIN', message: result.error.message } }
+    }
+    return ElectronUtilityProcessClient.toSessionCatalogChangeResult(result)
+  }
+  getProjectSessionDefaultsEditorState(
+    input: ProjectSessionDefaultsGetInput,
+  ): Promise<RpcResult<ProjectSessionDefaultsEditorState>> {
+    return this.transport.callResult(
+      { type: 'project-session-defaults.get.request', input },
+      'project-session-defaults.get.response',
+      DEFAULT_SESSION_SETTINGS_TIMEOUT_MS,
+      'Unexpected project defaults response.',
+    )
+  }
+  saveProjectSessionDefaults(
+    input: ProjectSessionDefaultsSaveInput,
+  ): Promise<RpcResult<ProjectSessionDefaultsState>> {
+    return this.transport.callResult(
+      { type: 'project-session-defaults.save.request', input },
+      'project-session-defaults.state.response',
+      DEFAULT_SESSION_SETTINGS_TIMEOUT_MS,
+      'Unexpected project defaults save response.',
+    )
+  }
+  resetProjectSessionDefaults(
+    input: ProjectSessionDefaultsResetInput,
+  ): Promise<RpcResult<ProjectSessionDefaultsState>> {
+    return this.transport.callResult(
+      { type: 'project-session-defaults.reset.request', input },
+      'project-session-defaults.state.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected project defaults reset response.',
+    )
   }
   getSessionSettings(input: SessionSettingsInput): Promise<RpcResult<SessionSettingsEditorState>> {
     return this.transport.callResult(

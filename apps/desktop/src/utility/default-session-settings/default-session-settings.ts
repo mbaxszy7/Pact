@@ -11,14 +11,22 @@ import {
   type DefaultSessionSettingsEditorState,
   type DefaultSessionSettingsSaveInput,
   type DefaultSessionSettingsState,
+  type ProjectSessionDefaultsEditorState,
+  type ProjectSessionDefaultsSaveInput,
+  type ProjectSessionDefaultsState,
   type RequestedAgentsInput,
   type RpcResult,
   type RuntimeAgentId,
   type RuntimeAgentReadiness,
   type RuntimePreparation as RuntimePreparationSnapshot,
+  type SessionPermissionMode,
   type SessionSettingsSavePayload,
 } from '@pact/contracts'
-import { DefaultSessionSettingsRepository } from '@pact/persistence'
+import {
+  DefaultSessionSettingsRepository,
+  SessionPermissionConfirmationError,
+  WorkspaceArchiveConflictError,
+} from '@pact/persistence'
 
 import { recordDiagnostic } from '../../diagnostics/utility-log'
 import {
@@ -189,6 +197,56 @@ export class DefaultSessionSettings {
     return this.loadScopedEditorState(workingDirectory, workingDirectory, requestedAgents)
   }
 
+  async loadProjectCreationEditorState(
+    projectId: string,
+    workingDirectory: string,
+    requestedAgents?: RequestedAgentsInput,
+  ): Promise<RpcResult<DefaultSessionSettingsEditorState>> {
+    return this.loadScopedEditorState(
+      `create:${projectId}`,
+      workingDirectory,
+      requestedAgents,
+      projectId,
+    )
+  }
+
+  async loadProjectDefaultsEditorState(
+    projectId: string,
+    workingDirectory: string,
+    requestedAgents?: RequestedAgentsInput,
+  ): Promise<RpcResult<ProjectSessionDefaultsEditorState>> {
+    try {
+      const { editorState } = await this.collectEditorState(workingDirectory, requestedAgents, {
+        scopeKey: `project-defaults:${projectId}`,
+        allowCache: true,
+        projectId,
+      })
+      const state = this.repository.readProjectDefaultsState(projectId)
+      return {
+        ok: true,
+        value: {
+          projectId,
+          mode: state.mode,
+          modelCatalogs: editorState.modelCatalogs,
+          ...(editorState.recommendedLeadAgentId
+            ? { recommendedLeadAgentId: editorState.recommendedLeadAgentId }
+            : {}),
+          ...(state.projectOverride ? { projectOverride: state.projectOverride } : {}),
+          ...(state.appDefaults ? { appDefaults: state.appDefaults } : {}),
+          ...(state.effective ? { effective: state.effective } : {}),
+        },
+      }
+    } catch {
+      return {
+        ok: false,
+        error: {
+          code: 'INTERNAL',
+          message: 'Project default session settings could not be loaded.',
+        },
+      }
+    }
+  }
+
   async loadSessionEditorState(
     sessionId: string,
     workingDirectory: string,
@@ -201,11 +259,13 @@ export class DefaultSessionSettings {
     scopeKey: string,
     workingDirectory: string,
     requestedAgents?: RequestedAgentsInput,
+    projectId?: string,
   ): Promise<RpcResult<DefaultSessionSettingsEditorState>> {
     try {
       const { editorState } = await this.collectEditorState(workingDirectory, requestedAgents, {
         scopeKey,
         allowCache: true,
+        ...(projectId ? { projectId } : {}),
       })
       return { ok: true, value: editorState }
     } catch {
@@ -216,64 +276,145 @@ export class DefaultSessionSettings {
     }
   }
 
-  currentDefaultPermissionMode(): 'native' | 'ask' | 'auto' | 'full' | undefined {
+  currentDefaultPermissionMode(): SessionPermissionMode | undefined {
     return this.repository.read()?.settings.permissionMode
+  }
+
+  effectiveDefaultPermissionMode(projectId: string): SessionPermissionMode | undefined {
+    return this.repository.readEffectivePermissionMode(projectId).permissionMode
+  }
+
+  invalidateAutoCatalogCache(): void {
+    for (const [cacheKey, entry] of this.completedCatalogs) {
+      if (entry.isAuto) {
+        this.completedCatalogs.delete(cacheKey)
+      }
+    }
+  }
+
+  private async validateBeforeSave(
+    settings: DefaultSessionSettingsValue,
+    workingDirectory: string,
+    deadlineAt: number,
+    options?: { scopeKey?: string; projectId?: string; confirmedFullAccess?: boolean | undefined },
+  ): Promise<RpcResult<{ validated: true }>> {
+    if (settings.permissionMode === 'full' && options?.confirmedFullAccess !== true) {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Full access requires explicit confirmation.' },
+      }
+    }
+    const configuredAgents = resolveConfiguredAgents(settings)
+    const { editorState, preparation } = await this.collectEditorState(
+      workingDirectory,
+      configuredAgents,
+      {
+        allowCache: false,
+        deadlineAt,
+        ...(options?.scopeKey ? { scopeKey: options.scopeKey } : {}),
+        ...(options?.projectId ? { projectId: options.projectId } : {}),
+      },
+    )
+    const readinessCheck = RuntimePreparation.validateLeadReadiness(
+      preparation,
+      settings.lead.agentId,
+    )
+    if (!readinessCheck.ok) {
+      return {
+        ok: false,
+        error: { code: readinessCheck.code, message: readinessCheck.message },
+      }
+    }
+    const validationError = DefaultSessionSettings.validateSettingsSelections(
+      settings,
+      editorState.modelCatalogs,
+    )
+    if (validationError) {
+      return { ok: false, error: { code: 'VALIDATION', message: validationError } }
+    }
+    if (this.disposed) throw new Error('Settings are shutting down.')
+    if (Date.now() >= deadlineAt) {
+      throw new Error('Default session settings save deadline was reached.')
+    }
+    return { ok: true, value: { validated: true } }
+  }
+
+  async saveProjectDefaults(
+    input: ProjectSessionDefaultsSaveInput,
+    workingDirectory: string,
+  ): Promise<RpcResult<ProjectSessionDefaultsState>> {
+    try {
+      const saveDeadlineAt = Date.now() + OPERATION_TIMEOUT_MS
+      const validated = await this.validateBeforeSave(
+        input.settings,
+        workingDirectory,
+        saveDeadlineAt,
+        {
+          scopeKey: `project-defaults:${input.projectId}`,
+          projectId: input.projectId,
+          confirmedFullAccess: input.confirmedFullAccess,
+        },
+      )
+      if (!validated.ok) return validated
+
+      const savedState = this.repository.saveProjectOverride(input.projectId, input.settings, {
+        confirmedFullAccess: input.confirmedFullAccess,
+      })
+      this.invalidateAutoCatalogCache()
+      return { ok: true, value: savedState }
+    } catch (error) {
+      if (error instanceof SessionPermissionConfirmationError) {
+        return { ok: false, error: { code: 'VALIDATION', message: error.message } }
+      }
+      if (error instanceof WorkspaceArchiveConflictError) {
+        return { ok: false, error: { code: 'CONFLICT', message: error.message } }
+      }
+      return {
+        ok: false,
+        error: {
+          code: 'INTERNAL',
+          message: 'Project default session settings could not be saved.',
+        },
+      }
+    }
+  }
+
+  resetProjectDefaults(projectId: string): RpcResult<ProjectSessionDefaultsState> {
+    try {
+      const state = this.repository.resetProjectOverride(projectId)
+      this.invalidateAutoCatalogCache()
+      return { ok: true, value: state }
+    } catch (error) {
+      if (error instanceof WorkspaceArchiveConflictError) {
+        return { ok: false, error: { code: 'CONFLICT', message: error.message } }
+      }
+      return {
+        ok: false,
+        error: {
+          code: 'INTERNAL',
+          message: 'Project default session settings could not be reset.',
+        },
+      }
+    }
   }
 
   async saveDefaults(
     input: DefaultSessionSettingsSaveInput,
   ): Promise<RpcResult<DefaultSessionSettingsState>> {
     try {
-      if (input.settings.permissionMode === 'full' && input.confirmedFullAccess !== true) {
-        return {
-          ok: false,
-          error: { code: 'VALIDATION', message: 'Full access requires explicit confirmation.' },
-        }
-      }
       const saveDeadlineAt = Date.now() + OPERATION_TIMEOUT_MS
-      const configuredAgents = resolveConfiguredAgents(input.settings)
-      const { editorState, preparation } = await this.collectEditorState(
-        process.cwd(),
-        configuredAgents,
-        {
-          allowCache: false,
-          deadlineAt: saveDeadlineAt,
-        },
-      )
-      const readinessCheck = RuntimePreparation.validateLeadReadiness(
-        preparation,
-        input.settings.lead.agentId,
-      )
-      if (!readinessCheck.ok) {
-        return {
-          ok: false,
-          error: {
-            code: readinessCheck.code,
-            message: readinessCheck.message,
-          },
-        }
-      }
-
-      const validationError = DefaultSessionSettings.validateSettingsSelections(
+      const validated = await this.validateBeforeSave(
         input.settings,
-        editorState.modelCatalogs,
+        process.cwd(),
+        saveDeadlineAt,
+        { confirmedFullAccess: input.confirmedFullAccess },
       )
-      if (validationError) {
-        return { ok: false, error: { code: 'VALIDATION', message: validationError } }
-      }
-      if (this.disposed) throw new Error('Settings are shutting down.')
-      if (Date.now() >= saveDeadlineAt) {
-        throw new Error('Default session settings save deadline was reached.')
-      }
+      if (!validated.ok) return validated
 
       const savedState = this.repository.save(input.settings, {
         confirmedFullAccess: input.confirmedFullAccess,
       })
-      for (const [cacheKey, entry] of this.completedCatalogs) {
-        if (entry.isAuto) {
-          this.completedCatalogs.delete(cacheKey)
-        }
-      }
+      this.invalidateAutoCatalogCache()
       return { ok: true, value: savedState }
     } catch {
       return {
@@ -327,13 +468,29 @@ export class DefaultSessionSettings {
       .editorState.modelCatalogs
   }
 
-  private resolveEffectiveAgentsKey(requestedAgents?: RequestedAgentsInput): {
+  private resolveEffectiveAgentsKey(
+    requestedAgents?: RequestedAgentsInput,
+    projectId?: string,
+  ): {
     agentsKey: string
     effectiveAgents: RuntimeAgentId[] | undefined
   } {
     if (requestedAgents && requestedAgents.length > 0) {
       const normalized = normalizeRequestedAgents(requestedAgents)
       return { agentsKey: normalizeAgentsKey(normalized), effectiveAgents: normalized }
+    }
+    if (projectId) {
+      const resolved = this.repository.readProjectDefaultsState(projectId)
+      if (resolved.effective) {
+        const configured = normalizeRequestedAgents(
+          resolveConfiguredAgents(resolved.effective.settings),
+        )
+        return {
+          agentsKey: `auto:${resolved.mode}:${normalizeAgentsKey(configured)}:at:${resolved.effective.updatedAt}`,
+          effectiveAgents: configured,
+        }
+      }
+      return { agentsKey: 'auto:first-use', effectiveAgents: undefined }
     }
     const saved = this.repository.read()
     if (saved) {
@@ -364,7 +521,12 @@ export class DefaultSessionSettings {
   private async collectEditorState(
     workingDirectory: string,
     requestedAgents?: RequestedAgentsInput,
-    options?: { scopeKey?: string; allowCache?: boolean; deadlineAt?: number },
+    options?: {
+      scopeKey?: string
+      allowCache?: boolean
+      deadlineAt?: number
+      projectId?: string
+    },
   ): Promise<CollectedEditorState> {
     const deadline =
       options?.deadlineAt !== undefined
@@ -372,8 +534,12 @@ export class DefaultSessionSettings {
         : Date.now() + OPERATION_TIMEOUT_MS
     if (this.disposed) throw new Error('Settings are shutting down.')
 
+    const projectId = options?.projectId
     const scopeKey = options?.scopeKey ?? workingDirectory
-    const { agentsKey, effectiveAgents } = this.resolveEffectiveAgentsKey(requestedAgents)
+    const { agentsKey, effectiveAgents } = this.resolveEffectiveAgentsKey(
+      requestedAgents,
+      projectId,
+    )
     let scopeState = this.activeScopeStates.get(scopeKey)
     let expectedGeneration: number
 
@@ -447,7 +613,7 @@ export class DefaultSessionSettings {
 
     const key = this.runtimePreparation.catalogIdentity(workingDirectory, agentsKey)
     if (options?.allowCache) {
-      const cached = this.readCompletedCatalogCache(key)
+      const cached = this.readCompletedCatalogCache(key, projectId)
       if (cached) {
         this.pruneScopeState(scopeKey, scopeState)
         return cached
@@ -487,6 +653,7 @@ export class DefaultSessionSettings {
         operation,
         resolveDone,
         effectiveAgents,
+        projectId,
       ).then((result) => {
         if (this.runtimePreparation.catalogIdentity(workingDirectory, agentsKey) !== key) {
           throw new Error('The native model catalog configuration changed during discovery.')
@@ -548,7 +715,7 @@ export class DefaultSessionSettings {
         aborted.name = 'AbortError'
         throw aborted
       }
-      return this.rebindCollectedState(shared)
+      return this.rebindCollectedState(shared, projectId)
     } finally {
       clearTimeout(deadlineTimer)
       if (onGenAbort) generationSignal.removeEventListener('abort', onGenAbort)
@@ -565,9 +732,29 @@ export class DefaultSessionSettings {
     }
   }
 
-  private rebindCollectedState(source: CollectedEditorState): CollectedEditorState {
+  private rebindCollectedState(
+    source: CollectedEditorState,
+    projectId?: string,
+  ): CollectedEditorState {
+    const {
+      current: _previousCurrent,
+      defaultsSource: _previousSource,
+      ...restEditorState
+    } = source.editorState
+    if (projectId) {
+      const resolved = this.repository.readProjectDefaultsState(projectId)
+      const current = resolved.effective
+      const defaultsSource: 'app' | 'project' = resolved.mode === 'custom' ? 'project' : 'app'
+      return {
+        ...source,
+        editorState: {
+          ...restEditorState,
+          recommendedLeadAgentId: current?.settings.lead.agentId ?? source.recommendedLeadAgentId,
+          ...(current ? { current, defaultsSource } : {}),
+        },
+      }
+    }
     const current = this.repository.read()
-    const { current: _previousCurrent, ...restEditorState } = source.editorState
     return {
       ...source,
       editorState: {
@@ -578,7 +765,10 @@ export class DefaultSessionSettings {
     }
   }
 
-  private readCompletedCatalogCache(key: string): CollectedEditorState | undefined {
+  private readCompletedCatalogCache(
+    key: string,
+    projectId?: string,
+  ): CollectedEditorState | undefined {
     const nowMs = Date.now()
     for (const [entryKey, entry] of this.completedCatalogs) {
       if (entry.expiresAtMs <= nowMs) this.completedCatalogs.delete(entryKey)
@@ -588,7 +778,7 @@ export class DefaultSessionSettings {
     // Refresh LRU order.
     this.completedCatalogs.delete(key)
     this.completedCatalogs.set(key, hit)
-    return this.rebindCollectedState(hit.state)
+    return this.rebindCollectedState(hit.state, projectId)
   }
 
   private writeCompletedCatalogCache(
@@ -631,6 +821,7 @@ export class DefaultSessionSettings {
     operation: CatalogOperation,
     resolveDone: () => void,
     requestedAgents?: readonly RuntimeAgentId[],
+    projectId?: string,
   ): Promise<CollectedEditorState> {
     if (this.disposed) {
       this.operations.delete(operation)
@@ -643,7 +834,9 @@ export class DefaultSessionSettings {
     const timeout = setTimeout(() => controller.abort(), Math.max(0, deadline - Date.now()))
     let phase: DiagnosticEvent['settingsCatalogPhase'] = 'readiness'
     try {
-      const savedBefore = this.repository.read()
+      const savedBefore = projectId
+        ? this.repository.readProjectDefaultsState(projectId).effective
+        : this.repository.read()
       const knownAgents: RuntimeAgentId[] | undefined =
         requestedAgents && requestedAgents.length > 0
           ? normalizeRequestedAgents(requestedAgents)
@@ -722,9 +915,9 @@ export class DefaultSessionSettings {
         throw new Error(preparation.error.message)
       }
 
-      const recommendedLeadAgentId =
-        savedBefore?.settings.lead.agentId ??
-        DefaultSessionSettings.selectInitialLeadAgent(preparation.value.agents)
+      const initialLeadAgentId = DefaultSessionSettings.selectInitialLeadAgent(
+        preparation.value.agents,
+      )
       const effectiveAgents =
         knownAgents ??
         normalizeRequestedAgents(
@@ -827,7 +1020,16 @@ export class DefaultSessionSettings {
       controller.signal.throwIfAborted()
       if (this.disposed) throw new Error('Settings are shutting down.')
       phase = 'repository_read'
-      const current = this.repository.read()
+      const resolvedProject = projectId
+        ? this.repository.readProjectDefaultsState(projectId)
+        : undefined
+      const current = resolvedProject ? resolvedProject.effective : this.repository.read()
+      const recommendedLeadAgentId = current?.settings.lead.agentId ?? initialLeadAgentId
+      const defaultsSource: 'app' | 'project' | undefined = resolvedProject
+        ? resolvedProject.mode === 'custom'
+          ? 'project'
+          : 'app'
+        : undefined
       return {
         editorState: {
           modelCatalogs: {
@@ -837,10 +1039,11 @@ export class DefaultSessionSettings {
           },
           recommendedLeadAgentId,
           ...(current ? { current } : {}),
+          ...(current && defaultsSource ? { defaultsSource } : {}),
         },
         preparation: preparation.value,
         requestedAgents: effectiveAgents,
-        recommendedLeadAgentId,
+        recommendedLeadAgentId: initialLeadAgentId,
       }
     } catch (error) {
       DefaultSessionSettings.recordFailure(phase, error)

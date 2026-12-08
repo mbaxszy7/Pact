@@ -20,7 +20,11 @@ export { type PreferredEditorRepository } from './preferred-editor-repository.js
 
 export { projectSessionTitle, type ProjectedSessionTitle } from './session-projection.js'
 
-export { DefaultSessionSettingsRepository } from './default-session-settings-repository.js'
+export {
+  DefaultSessionSettingsRepository,
+  readEffectiveDefaultPermissionModeTx,
+  saveProjectOverrideTx,
+} from './default-session-settings-repository.js'
 export {
   ConversationRepository,
   CommentLimitError,
@@ -78,6 +82,7 @@ export {
 export {
   OversizedCatalogSessionError,
   SessionPermissionConfirmationError,
+  SessionPinLimitError,
   SessionRepository,
   SessionSettingsConflictError,
   StaleCatalogCursorError,

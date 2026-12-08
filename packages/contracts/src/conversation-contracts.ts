@@ -156,11 +156,19 @@ export const sessionCreateInputSchema = z
     expectedGroupRevision: z.number().int().nonnegative().optional(),
     settings: defaultSessionSettingsSchema,
     confirmedFullAccess: z.boolean().optional(),
+    saveAsProjectDefaults: z.boolean().optional(),
     worktree: sessionCreateWorktreeInputSchema.optional(),
   })
   .refine(
     (input) => Boolean(input.groupId) === (input.expectedGroupRevision !== undefined),
     'Group creation requires the current organization revision.',
+  )
+  .refine(
+    (input) =>
+      !input.saveAsProjectDefaults ||
+      input.settings.permissionMode !== 'full' ||
+      input.confirmedFullAccess === true,
+    'Full access requires explicit confirmation.',
   )
 export type SessionCreateInput = z.infer<typeof sessionCreateInputSchema>
 
@@ -189,6 +197,12 @@ export const sessionSidebarHiddenInputSchema = z.strictObject({
   hidden: z.boolean(),
 })
 export type SessionSidebarHiddenInput = z.infer<typeof sessionSidebarHiddenInputSchema>
+
+export const sessionPinInputSchema = z.strictObject({
+  sessionId: z.string().uuid(),
+  pinned: z.boolean(),
+})
+export type SessionPinInput = z.infer<typeof sessionPinInputSchema>
 
 export const sessionRenameInputSchema = z.strictObject({
   sessionId: z.string().uuid(),
