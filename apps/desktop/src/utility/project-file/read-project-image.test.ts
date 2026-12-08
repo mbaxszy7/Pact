@@ -59,6 +59,9 @@ beforeEach(async () => {
   externalDir = join(directory, 'outside')
   await fs.mkdir(join(project, 'assets'), { recursive: true })
   await fs.mkdir(externalDir, { recursive: true })
+  // Match SessionWorkspaceRootResolver contract: registered roots are canonicalized realpaths.
+  project = await fs.realpath(project)
+  externalDir = await fs.realpath(externalDir)
 
   database = await PactDatabase.open({
     filePath: ':memory:',
@@ -219,6 +222,99 @@ describe('ProjectImageReader containment, decode budget, and worker isolation', 
     const bombHeader = parseRasterImageHeader(makePixelBombPng(10_000, 10_000))!
     expect(bombHeader).toMatchObject({ mimeType: 'image/png', width: 10_000, height: 10_000 })
     expect(withinRasterDecodeBudget(TINY_PNG.length, bombHeader)).toBe(false)
+
+    // Reject conflicting duplicate WebP primary chunks (e.g. huge first chunk + tiny second chunk)
+    const dupWebpBody = Buffer.concat([TINY_WEBP.subarray(12), TINY_WEBP.subarray(12)])
+    const dupWebp = Buffer.alloc(12 + dupWebpBody.length)
+    dupWebp.write('RIFF', 0, 'ascii')
+    dupWebp.writeUInt32LE(4 + dupWebpBody.length, 4)
+    dupWebp.write('WEBP', 8, 'ascii')
+    dupWebpBody.copy(dupWebp, 12)
+    expect(parseRasterImageHeader(dupWebp)).toBeUndefined()
+
+    // Reject animated VP8X WebP with bitstream-less ANMF chunk
+    const emptyAnmf = Buffer.alloc(46)
+    emptyAnmf.write('RIFF', 0, 'ascii')
+    emptyAnmf.writeUInt32LE(38, 4)
+    emptyAnmf.write('WEBP', 8, 'ascii')
+    emptyAnmf.write('VP8X', 12, 'ascii')
+    emptyAnmf.writeUInt32LE(10, 16)
+    emptyAnmf[20] = 0x02 // animation flag
+    emptyAnmf.write('ANMF', 30, 'ascii')
+    emptyAnmf.writeUInt32LE(16, 34)
+    expect(parseRasterImageHeader(emptyAnmf)).toBeUndefined()
+
+    // Reject GIF whose frame rectangle exceeds its logical screen canvas
+    const oobGif = Buffer.from(TINY_GIF)
+    const imgDescOffset = oobGif.indexOf(0x2c)
+    oobGif.writeUInt16LE(50, imgDescOffset + 5) // frameW=50 > canvasW=1
+    expect(parseRasterImageHeader(oobGif)).toBeUndefined()
+
+    // Reject JPEG with conflicting SOF dimensions
+    const badJpeg = Buffer.concat([
+      Buffer.from([0xff, 0xd8]),
+      Buffer.from([0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x10, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00]),
+      Buffer.from([0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00]),
+      Buffer.from([0xff, 0xda, 0x00, 0x02, 0xff, 0xd9]),
+    ])
+    expect(parseRasterImageHeader(badJpeg)).toBeUndefined()
+  })
+
+  it('fails closed when registered workspace root is swapped to a symlink, resolves symlinked .. dynamically, and blocks late success after cancellation', async () => {
+    // 1. Dynamic `..` after symlinked directory follows the real traversed directory stack
+    await fs.mkdir(join(project, 'assets', 'real', 'nested'), { recursive: true })
+    await fs.writeFile(join(project, 'assets', 'real', 'target.png'), TINY_PNG)
+    await fs.symlink('./real/nested', join(project, 'assets', 'dir-link'), 'dir')
+    await fs.symlink('dir-link/../target.png', join(project, 'assets', 'go.png'), 'file')
+    expect(await reader.read({ sessionId, path: 'assets/go.png' })).toMatchObject({
+      ok: true,
+      value: { relativePath: 'assets/real/target.png', mimeType: 'image/png' },
+    })
+
+    // 2. Late success after cancellation must never publish image bytes
+    const cancelReader = new ProjectImageReader(
+      database.sessionRepository,
+      database.projectCatalogRepository,
+      (_input, signal) =>
+        new Promise((resolveOp) => {
+          signal.addEventListener(
+            'abort',
+            () =>
+              resolveOp({
+                ok: true,
+                existed: true,
+                hash: 'a'.repeat(64),
+                bytes: TINY_PNG.length,
+                mode: 0o644,
+                imagePreview: {
+                  relativePath: 'assets/real/target.png',
+                  mimeType: 'image/png',
+                  width: 1,
+                  height: 1,
+                  dataBase64: TINY_PNG.toString('base64'),
+                },
+              }),
+            { once: true },
+          )
+        }),
+    )
+    const lateReadPromise = cancelReader.read({ sessionId, path: 'assets/real/target.png' })
+    await new Promise((r) => setTimeout(r, 15))
+    await cancelReader.dispose()
+    expect(await lateReadPromise).toMatchObject({
+      ok: false,
+      error: { code: 'RUNTIME_UNAVAILABLE' },
+    })
+
+    // 3. Replacing the registered workspace root directory with a symlink fails closed
+    await fs.mkdir(join(externalDir, 'assets'), { recursive: true })
+    await fs.writeFile(join(externalDir, 'assets', 'shot.png'), TINY_PNG)
+    await fs.rm(project, { recursive: true, force: true })
+    await fs.symlink(externalDir, project, 'dir')
+    expect(await reader.read({ sessionId, path: 'assets/shot.png' })).toMatchObject({
+      ok: false,
+      error: { code: 'VALIDATION' },
+    })
   })
 
   it('rejects UNC shares and remote file:// hosts before worker dispatch and decodes Markdown URI paths', async () => {

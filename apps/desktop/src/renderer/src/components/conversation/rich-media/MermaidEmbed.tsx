@@ -36,6 +36,15 @@ export function MermaidEmbed({ code, title, onShowCode }: MermaidEmbedProps): Re
 
   useEffect(() => {
     let active = true
+    const diagramId = `pact-mermaid-${baseId}-${++renderSequence}`
+    let scratchContainer: HTMLDivElement | undefined
+
+    const cleanupScratch = (): void => {
+      scratchContainer?.remove()
+      scratchContainer = undefined
+      document.getElementById(diagramId)?.remove()
+      document.getElementById(`d${diagramId}`)?.remove()
+    }
 
     void (async () => {
       try {
@@ -45,13 +54,18 @@ export function MermaidEmbed({ code, title, onShowCode }: MermaidEmbedProps): Re
         mermaid.initialize({
           startOnLoad: false,
           securityLevel: 'strict',
+          suppressErrorRendering: true,
           theme: theme === 'dark' ? 'dark' : 'default',
           htmlLabels: false,
           flowchart: { htmlLabels: false },
           fontFamily: 'Inter, -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif',
         })
-        const diagramId = `pact-mermaid-${baseId}-${++renderSequence}`
-        const { svg } = await mermaid.render(diagramId, code)
+        scratchContainer = document.createElement('div')
+        scratchContainer.setAttribute('aria-hidden', 'true')
+        scratchContainer.style.cssText =
+          'position:fixed;left:-99999px;top:-99999px;visibility:hidden;pointer-events:none;'
+        document.body.append(scratchContainer)
+        const { svg } = await mermaid.render(diagramId, code, scratchContainer)
         if (!active) return
         const sanitized = sanitizeSvgDocument(svg, { allowScopedStyleForId: diagramId, theme })
         if (!sanitized) {
@@ -66,11 +80,14 @@ export function MermaidEmbed({ code, title, onShowCode }: MermaidEmbedProps): Re
         })
       } catch {
         if (active) setResult({ key: renderKey, status: 'error' })
+      } finally {
+        cleanupScratch()
       }
     })()
 
     return () => {
       active = false
+      cleanupScratch()
     }
   }, [baseId, code, renderKey, theme])
 

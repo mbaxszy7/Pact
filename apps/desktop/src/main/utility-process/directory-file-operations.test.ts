@@ -199,4 +199,35 @@ describe('DirectoryFileOperations', () => {
     const owner = new DirectoryFileOperations('/worker.js')
     await expect(owner.settlement()).resolves.toBeUndefined()
   })
+
+  it('caps physical imagePreview workers at four while preserving the fifth slot for text preview', async () => {
+    vi.useFakeTimers()
+    const owner = new DirectoryFileOperations('/worker.js')
+    const imageRuns = []
+    for (let index = 0; index < 4; index += 1) {
+      imageRuns.push(
+        owner.execute(operation({ operation: 'imagePreview', name: `shot-${index}.png` })),
+      )
+      spawn(harness.children.at(-1)!)
+    }
+    await expect(
+      owner.execute(operation({ operation: 'imagePreview', name: 'shot-5.png' })),
+    ).resolves.toMatchObject({
+      ok: false,
+      code: 'IO',
+      message: 'All four protected image preview workers are busy.',
+    })
+    // Text preview can still use the 5th shared slot.
+    const textRun = owner.execute(operation({ operation: 'preview', name: 'readme.md' }))
+    const textChild = harness.children.at(-1)!
+    spawn(textChild)
+    textChild.emit('message', success)
+    textChild.emit('exit', 0)
+    await expect(textRun).resolves.toEqual(success)
+
+    const disposal = owner.dispose()
+    await vi.advanceTimersByTimeAsync(5_000)
+    await disposal
+    await Promise.all(imageRuns)
+  })
 })

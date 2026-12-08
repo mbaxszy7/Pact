@@ -158,11 +158,20 @@ export class ProjectImageReader {
       }
 
       const effectiveCwd = this.resolveSessionWorkspaceRoot(session, project).effectiveCwd
-      const projectRoot = await realpath(effectiveCwd)
-      signal.throwIfAborted()
-      const rootStat = await lstat(projectRoot, { bigint: true })
+      const registeredRoot = resolve(effectiveCwd)
+      const rootStat = await lstat(registeredRoot, { bigint: true })
       signal.throwIfAborted()
       if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+        return {
+          ok: false,
+          error: { code: 'VALIDATION', message: 'The workspace root is unavailable.' },
+        }
+      }
+      // Registered effectiveCwd is canonical by SessionWorkspaceRootResolver contract:
+      // fail closed if the workspace root or an ancestor drifted through a new symlink.
+      const canonicalRoot = await realpath(registeredRoot)
+      signal.throwIfAborted()
+      if (canonicalRoot !== registeredRoot) {
         return {
           ok: false,
           error: { code: 'VALIDATION', message: 'The workspace root is unavailable.' },
@@ -173,14 +182,8 @@ export class ProjectImageReader {
       // untrusted paths never trigger `realpath()` or filesystem/SMB probes in Utility.
       const resolvedLocal = isAbsolute(localPath)
         ? resolve(localPath)
-        : resolve(projectRoot, localPath)
-      let lexicalRel = relative(projectRoot, resolvedLocal)
-      if (!isContainedRelativePath(lexicalRel) && isAbsolute(localPath)) {
-        const resolvedEffective = resolve(effectiveCwd)
-        if (resolvedEffective !== projectRoot) {
-          lexicalRel = relative(resolvedEffective, resolvedLocal)
-        }
-      }
+        : resolve(registeredRoot, localPath)
+      const lexicalRel = relative(registeredRoot, resolvedLocal)
       if (!isContainedRelativePath(lexicalRel)) {
         return {
           ok: false,
@@ -206,7 +209,7 @@ export class ProjectImageReader {
       const read = await this.directoryOperation(
         {
           operation: 'imagePreview',
-          rootPath: projectRoot,
+          rootPath: registeredRoot,
           rootDevice: rootStat.dev.toString(),
           rootInode: rootStat.ino.toString(),
           directories: parts,
@@ -215,8 +218,17 @@ export class ProjectImageReader {
         },
         signal,
       )
+      if (signal.aborted || this.disposed || Date.now() >= deadlineAt) {
+        return {
+          ok: false,
+          error: {
+            code: this.disposed ? 'RUNTIME_UNAVAILABLE' : 'TIMEOUT',
+            message: this.disposed ? 'Image preview is closing.' : 'Image preview timed out.',
+          },
+        }
+      }
       if (!read.ok) {
-        if (read.code === 'CANCELLED' || signal.aborted) {
+        if (read.code === 'CANCELLED') {
           return {
             ok: false,
             error: {

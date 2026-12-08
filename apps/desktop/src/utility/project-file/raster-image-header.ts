@@ -52,6 +52,8 @@ function parsePng(bytes: Buffer): ParsedRasterImageHeader | undefined {
       ) {
         return undefined
       }
+    } else if (chunkType === 'IHDR') {
+      return undefined
     } else if (chunkType === 'IDAT') {
       hasIdat = true
     } else if (chunkType === 'IEND') {
@@ -117,8 +119,12 @@ function parseJpeg(bytes: Buffer): ParsedRasterImageHeader | undefined {
     if (segLen < 2 || offset + segLen > bytes.length) return undefined
     if (isJpegSofMarker(marker)) {
       if (segLen < 7) return undefined
-      height = bytes.readUInt16BE(offset + 3)
-      width = bytes.readUInt16BE(offset + 5)
+      const sofHeight = bytes.readUInt16BE(offset + 3)
+      const sofWidth = bytes.readUInt16BE(offset + 5)
+      if (!sofWidth || !sofHeight) return undefined
+      if (width !== 0 && (sofWidth !== width || sofHeight !== height)) return undefined
+      width = sofWidth
+      height = sofHeight
     }
     if (marker === 0xda) {
       hasSos = true
@@ -175,6 +181,11 @@ function parseGif(bytes: Buffer): ParsedRasterImageHeader | undefined {
     }
     if (introducer === 0x2c) {
       if (offset + 9 > bytes.length) return undefined
+      const left = bytes.readUInt16LE(offset)
+      const top = bytes.readUInt16LE(offset + 2)
+      const frameW = bytes.readUInt16LE(offset + 4)
+      const frameH = bytes.readUInt16LE(offset + 6)
+      if (!frameW || !frameH || left + frameW > width || top + frameH > height) return undefined
       const imgPacked = bytes[offset + 8]!
       offset += 9
       if ((imgPacked & 0x80) !== 0) {
@@ -194,6 +205,79 @@ function parseGif(bytes: Buffer): ParsedRasterImageHeader | undefined {
   return { mimeType: 'image/gif', width, height, bytesPerPixel: 4 }
 }
 
+function readUInt24LE(bytes: Buffer, offset: number): number {
+  return bytes[offset]! | (bytes[offset + 1]! << 8) | (bytes[offset + 2]! << 16)
+}
+
+function parseVp8Bitstream(
+  bytes: Buffer,
+  dataStart: number,
+  chunkSize: number,
+): { width: number; height: number } | undefined {
+  if (
+    chunkSize < 10 ||
+    (bytes[dataStart]! & 0x01) !== 0 ||
+    bytes[dataStart + 3] !== 0x9d ||
+    bytes[dataStart + 4] !== 0x01 ||
+    bytes[dataStart + 5] !== 0x2a
+  ) {
+    return undefined
+  }
+  const width = bytes.readUInt16LE(dataStart + 6) & 0x3fff
+  const height = bytes.readUInt16LE(dataStart + 8) & 0x3fff
+  return width > 0 && height > 0 ? { width, height } : undefined
+}
+
+function parseVp8lBitstream(
+  bytes: Buffer,
+  dataStart: number,
+  chunkSize: number,
+): { width: number; height: number } | undefined {
+  if (chunkSize < 5 || bytes[dataStart] !== 0x2f) return undefined
+  const bits = bytes.readUInt32LE(dataStart + 1)
+  const width = (bits & 0x3fff) + 1
+  const height = ((bits >>> 14) & 0x3fff) + 1
+  return width > 0 && height > 0 ? { width, height } : undefined
+}
+
+function parseAnmfChunk(
+  bytes: Buffer,
+  dataStart: number,
+  chunkSize: number,
+  canvasWidth: number,
+  canvasHeight: number,
+): boolean {
+  if (chunkSize < 16) return false
+  const frameX = readUInt24LE(bytes, dataStart) * 2
+  const frameY = readUInt24LE(bytes, dataStart + 3) * 2
+  const frameW = readUInt24LE(bytes, dataStart + 6) + 1
+  const frameH = readUInt24LE(bytes, dataStart + 9) + 1
+  if (frameX + frameW > canvasWidth || frameY + frameH > canvasHeight) return false
+
+  const frameEnd = dataStart + chunkSize
+  let subOffset = dataStart + 16
+  let hasFrameBitstream = false
+  while (subOffset + 8 <= frameEnd) {
+    const subFourCC = bytes.subarray(subOffset, subOffset + 4).toString('ascii')
+    const subSize = bytes.readUInt32LE(subOffset + 4)
+    const subData = subOffset + 8
+    if (subData + subSize > frameEnd) return false
+    if (subFourCC === 'VP8 ' || subFourCC === 'VP8L') {
+      if (hasFrameBitstream) return false
+      const dims =
+        subFourCC === 'VP8 '
+          ? parseVp8Bitstream(bytes, subData, subSize)
+          : parseVp8lBitstream(bytes, subData, subSize)
+      if (!dims || dims.width !== frameW || dims.height !== frameH) return false
+      hasFrameBitstream = true
+    } else if (subFourCC === 'VP8X' || subFourCC === 'ANMF') {
+      return false
+    }
+    subOffset = subData + subSize + (subSize & 1)
+  }
+  return hasFrameBitstream
+}
+
 function parseWebp(bytes: Buffer): ParsedRasterImageHeader | undefined {
   if (
     bytes.length < 20 ||
@@ -205,51 +289,74 @@ function parseWebp(bytes: Buffer): ParsedRasterImageHeader | undefined {
   const riffSize = bytes.readUInt32LE(4)
   if (riffSize < 12 || 8 + riffSize > bytes.length) return undefined
   const riffEnd = 8 + riffSize
-  let width = 0
-  let height = 0
-  let hasImageChunk = false
-  let offset = 12
+
+  const firstFourCC = bytes.subarray(12, 16).toString('ascii')
+  const firstSize = bytes.readUInt32LE(16)
+  const firstData = 20
+  if (firstData + firstSize > riffEnd) return undefined
+  let offset = firstData + firstSize + (firstSize & 1)
+
+  // Simple WebP: single VP8/VP8L chunk at offset 12, rejecting duplicate/conflicting primary chunks.
+  if (firstFourCC === 'VP8 ' || firstFourCC === 'VP8L') {
+    const dims =
+      firstFourCC === 'VP8 '
+        ? parseVp8Bitstream(bytes, firstData, firstSize)
+        : parseVp8lBitstream(bytes, firstData, firstSize)
+    if (!dims) return undefined
+    while (offset + 8 <= riffEnd) {
+      const fourCC = bytes.subarray(offset, offset + 4).toString('ascii')
+      const chunkSize = bytes.readUInt32LE(offset + 4)
+      const dataStart = offset + 8
+      if (dataStart + chunkSize > riffEnd) return undefined
+      if (fourCC === 'VP8 ' || fourCC === 'VP8L' || fourCC === 'VP8X' || fourCC === 'ANMF') {
+        return undefined
+      }
+      offset = dataStart + chunkSize + (chunkSize & 1)
+    }
+    return { mimeType: 'image/webp', width: dims.width, height: dims.height, bytesPerPixel: 4 }
+  }
+
+  // Extended WebP: VP8X must come first and establish authoritative canvas dimensions.
+  if (firstFourCC !== 'VP8X' || firstSize !== 10) return undefined
+  const flags = bytes[firstData]!
+  const isAnimated = (flags & 0x02) !== 0
+  const canvasW = readUInt24LE(bytes, firstData + 4) + 1
+  const canvasH = readUInt24LE(bytes, firstData + 7) + 1
+  if (!canvasW || !canvasH) return undefined
+
+  let hasStaticImage = false
+  let frameCount = 0
   while (offset + 8 <= riffEnd) {
     const fourCC = bytes.subarray(offset, offset + 4).toString('ascii')
     const chunkSize = bytes.readUInt32LE(offset + 4)
     const dataStart = offset + 8
     if (dataStart + chunkSize > riffEnd) return undefined
-    if (fourCC === 'VP8 ') {
-      if (
-        chunkSize < 10 ||
-        (bytes[dataStart]! & 0x01) !== 0 ||
-        bytes[dataStart + 3] !== 0x9d ||
-        bytes[dataStart + 4] !== 0x01 ||
-        bytes[dataStart + 5] !== 0x2a
-      ) {
-        return undefined
+    if (fourCC === 'VP8X') return undefined
+    if (isAnimated) {
+      if (fourCC === 'VP8 ' || fourCC === 'VP8L') return undefined
+      if (fourCC === 'ANMF') {
+        if (!parseAnmfChunk(bytes, dataStart, chunkSize, canvasW, canvasH)) return undefined
+        frameCount += 1
       }
-      width = bytes.readUInt16LE(dataStart + 6) & 0x3fff
-      height = bytes.readUInt16LE(dataStart + 8) & 0x3fff
-      hasImageChunk = true
-    } else if (fourCC === 'VP8L') {
-      if (chunkSize < 5 || bytes[dataStart] !== 0x2f) return undefined
-      const bits = bytes.readUInt32LE(dataStart + 1)
-      width = (bits & 0x3fff) + 1
-      height = ((bits >>> 14) & 0x3fff) + 1
-      hasImageChunk = true
-    } else if (fourCC === 'VP8X') {
-      if (chunkSize < 10) return undefined
-      width =
-        1 + (bytes[dataStart + 4]! | (bytes[dataStart + 5]! << 8) | (bytes[dataStart + 6]! << 16))
-      height =
-        1 + (bytes[dataStart + 7]! | (bytes[dataStart + 8]! << 8) | (bytes[dataStart + 9]! << 16))
-    } else if (fourCC === 'ANMF') {
-      if (chunkSize < 16) return undefined
-      hasImageChunk = true
+    } else {
+      if (fourCC === 'ANMF') return undefined
+      if (fourCC === 'VP8 ' || fourCC === 'VP8L') {
+        if (hasStaticImage) return undefined
+        const dims =
+          fourCC === 'VP8 '
+            ? parseVp8Bitstream(bytes, dataStart, chunkSize)
+            : parseVp8lBitstream(bytes, dataStart, chunkSize)
+        if (!dims || dims.width !== canvasW || dims.height !== canvasH) return undefined
+        hasStaticImage = true
+      }
     }
     offset = dataStart + chunkSize + (chunkSize & 1)
   }
-  if (!width || !height || !hasImageChunk) return undefined
-  return { mimeType: 'image/webp', width, height, bytesPerPixel: 4 }
+  if (isAnimated ? frameCount === 0 : !hasStaticImage) return undefined
+  return { mimeType: 'image/webp', width: canvasW, height: canvasH, bytesPerPixel: 4 }
 }
 
-/** Parses raster image format, structural integrity, and pixel dimensions from bounded bytes. */
+/** Parses raster image format, structural integrity, and consistent pixel dimensions from bounded bytes. */
 export function parseRasterImageHeader(bytes: Buffer): ParsedRasterImageHeader | undefined {
   return parsePng(bytes) ?? parseJpeg(bytes) ?? parseGif(bytes) ?? parseWebp(bytes)
 }

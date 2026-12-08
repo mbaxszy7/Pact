@@ -12,40 +12,42 @@ const XLINK_NAMESPACE = 'http://www.w3.org/1999/xlink'
 const MAX_SVG_NODES = 2500
 const MAX_SVG_USE_NODES = 64
 
-const CANONICAL_TAGS: Readonly<Record<string, string>> = {
-  svg: 'svg',
-  g: 'g',
-  defs: 'defs',
-  symbol: 'symbol',
-  clippath: 'clipPath',
-  mask: 'mask',
-  lineargradient: 'linearGradient',
-  radialgradient: 'radialGradient',
-  stop: 'stop',
-  pattern: 'pattern',
-  title: 'title',
-  desc: 'desc',
-  path: 'path',
-  rect: 'rect',
-  circle: 'circle',
-  ellipse: 'ellipse',
-  line: 'line',
-  polyline: 'polyline',
-  polygon: 'polygon',
-  text: 'text',
-  tspan: 'tspan',
-  textpath: 'textPath',
-  marker: 'marker',
-  filter: 'filter',
-  fegaussianblur: 'feGaussianBlur',
-  fedropshadow: 'feDropShadow',
-  feoffset: 'feOffset',
-  feblend: 'feBlend',
-  fecolormatrix: 'feColorMatrix',
-  femerge: 'feMerge',
-  femergenode: 'feMergeNode',
-  use: 'use',
-}
+const CANONICAL_TAGS = new Map<string, string>(
+  Object.entries({
+    svg: 'svg',
+    g: 'g',
+    defs: 'defs',
+    symbol: 'symbol',
+    clippath: 'clipPath',
+    mask: 'mask',
+    lineargradient: 'linearGradient',
+    radialgradient: 'radialGradient',
+    stop: 'stop',
+    pattern: 'pattern',
+    title: 'title',
+    desc: 'desc',
+    path: 'path',
+    rect: 'rect',
+    circle: 'circle',
+    ellipse: 'ellipse',
+    line: 'line',
+    polyline: 'polyline',
+    polygon: 'polygon',
+    text: 'text',
+    tspan: 'tspan',
+    textpath: 'textPath',
+    marker: 'marker',
+    filter: 'filter',
+    fegaussianblur: 'feGaussianBlur',
+    fedropshadow: 'feDropShadow',
+    feoffset: 'feOffset',
+    feblend: 'feBlend',
+    fecolormatrix: 'feColorMatrix',
+    femerge: 'feMerge',
+    femergenode: 'feMergeNode',
+    use: 'use',
+  }),
+)
 
 const TEXT_ONLY_TAGS = new Set(['title', 'desc'])
 
@@ -57,92 +59,94 @@ const ALLOWED_HREF_TAGS = new Set([
   'pattern',
 ])
 
-/** Maps lowercase attribute name -> canonical SVG XML attribute name. */
-const CANONICAL_ATTRS: Readonly<Record<string, string>> = {
-  id: 'id',
-  class: 'class',
-  viewbox: 'viewBox',
-  width: 'width',
-  height: 'height',
-  x: 'x',
-  y: 'y',
-  x1: 'x1',
-  y1: 'y1',
-  x2: 'x2',
-  y2: 'y2',
-  cx: 'cx',
-  cy: 'cy',
-  r: 'r',
-  rx: 'rx',
-  ry: 'ry',
-  dx: 'dx',
-  dy: 'dy',
-  d: 'd',
-  points: 'points',
-  transform: 'transform',
-  fill: 'fill',
-  'fill-opacity': 'fill-opacity',
-  'fill-rule': 'fill-rule',
-  stroke: 'stroke',
-  'stroke-width': 'stroke-width',
-  'stroke-opacity': 'stroke-opacity',
-  'stroke-linecap': 'stroke-linecap',
-  'stroke-linejoin': 'stroke-linejoin',
-  'stroke-dasharray': 'stroke-dasharray',
-  'stroke-dashoffset': 'stroke-dashoffset',
-  'stroke-miterlimit': 'stroke-miterlimit',
-  opacity: 'opacity',
-  color: 'color',
-  'font-family': 'font-family',
-  'font-size': 'font-size',
-  'font-weight': 'font-weight',
-  'font-style': 'font-style',
-  'text-anchor': 'text-anchor',
-  'dominant-baseline': 'dominant-baseline',
-  'alignment-baseline': 'alignment-baseline',
-  'letter-spacing': 'letter-spacing',
-  'word-spacing': 'word-spacing',
-  offset: 'offset',
-  'stop-color': 'stop-color',
-  'stop-opacity': 'stop-opacity',
-  gradientunits: 'gradientUnits',
-  gradienttransform: 'gradientTransform',
-  spreadmethod: 'spreadMethod',
-  patternunits: 'patternUnits',
-  patterntransform: 'patternTransform',
-  'clip-path': 'clip-path',
-  'clip-rule': 'clip-rule',
-  mask: 'mask',
-  filter: 'filter',
-  'marker-start': 'marker-start',
-  'marker-mid': 'marker-mid',
-  'marker-end': 'marker-end',
-  markerwidth: 'markerWidth',
-  markerheight: 'markerHeight',
-  refx: 'refX',
-  refy: 'refY',
-  orient: 'orient',
-  markerunits: 'markerUnits',
-  preserveaspectratio: 'preserveAspectRatio',
-  xmlns: 'xmlns',
-  'xmlns:xlink': 'xmlns:xlink',
-  role: 'role',
-  'aria-label': 'aria-label',
-  'aria-hidden': 'aria-hidden',
-  stddeviation: 'stdDeviation',
-  in: 'in',
-  in2: 'in2',
-  mode: 'mode',
-  result: 'result',
-  values: 'values',
-  type: 'type',
-  'flood-color': 'flood-color',
-  'flood-opacity': 'flood-opacity',
-  style: 'style',
-  href: 'href',
-  'xlink:href': 'xlink:href',
-  startoffset: 'startOffset',
-}
+/** Maps lowercase attribute name -> canonical SVG XML attribute name (Map avoids prototype collisions). */
+const CANONICAL_ATTRS = new Map<string, string>(
+  Object.entries({
+    id: 'id',
+    class: 'class',
+    viewbox: 'viewBox',
+    width: 'width',
+    height: 'height',
+    x: 'x',
+    y: 'y',
+    x1: 'x1',
+    y1: 'y1',
+    x2: 'x2',
+    y2: 'y2',
+    cx: 'cx',
+    cy: 'cy',
+    r: 'r',
+    rx: 'rx',
+    ry: 'ry',
+    dx: 'dx',
+    dy: 'dy',
+    d: 'd',
+    points: 'points',
+    transform: 'transform',
+    fill: 'fill',
+    'fill-opacity': 'fill-opacity',
+    'fill-rule': 'fill-rule',
+    stroke: 'stroke',
+    'stroke-width': 'stroke-width',
+    'stroke-opacity': 'stroke-opacity',
+    'stroke-linecap': 'stroke-linecap',
+    'stroke-linejoin': 'stroke-linejoin',
+    'stroke-dasharray': 'stroke-dasharray',
+    'stroke-dashoffset': 'stroke-dashoffset',
+    'stroke-miterlimit': 'stroke-miterlimit',
+    opacity: 'opacity',
+    color: 'color',
+    'font-family': 'font-family',
+    'font-size': 'font-size',
+    'font-weight': 'font-weight',
+    'font-style': 'font-style',
+    'text-anchor': 'text-anchor',
+    'dominant-baseline': 'dominant-baseline',
+    'alignment-baseline': 'alignment-baseline',
+    'letter-spacing': 'letter-spacing',
+    'word-spacing': 'word-spacing',
+    offset: 'offset',
+    'stop-color': 'stop-color',
+    'stop-opacity': 'stop-opacity',
+    gradientunits: 'gradientUnits',
+    gradienttransform: 'gradientTransform',
+    spreadmethod: 'spreadMethod',
+    patternunits: 'patternUnits',
+    patterntransform: 'patternTransform',
+    'clip-path': 'clip-path',
+    'clip-rule': 'clip-rule',
+    mask: 'mask',
+    filter: 'filter',
+    'marker-start': 'marker-start',
+    'marker-mid': 'marker-mid',
+    'marker-end': 'marker-end',
+    markerwidth: 'markerWidth',
+    markerheight: 'markerHeight',
+    refx: 'refX',
+    refy: 'refY',
+    orient: 'orient',
+    markerunits: 'markerUnits',
+    preserveaspectratio: 'preserveAspectRatio',
+    xmlns: 'xmlns',
+    'xmlns:xlink': 'xmlns:xlink',
+    role: 'role',
+    'aria-label': 'aria-label',
+    'aria-hidden': 'aria-hidden',
+    stddeviation: 'stdDeviation',
+    in: 'in',
+    in2: 'in2',
+    mode: 'mode',
+    result: 'result',
+    values: 'values',
+    type: 'type',
+    'flood-color': 'flood-color',
+    'flood-opacity': 'flood-opacity',
+    style: 'style',
+    href: 'href',
+    'xlink:href': 'xlink:href',
+    startoffset: 'startOffset',
+  }),
+)
 
 const ALLOWED_STYLE_PROPS = new Set([
   'fill',
@@ -303,7 +307,7 @@ function sanitizeElement(element: Element, counters: SanitizeCounters): void {
     return
   }
 
-  const canonicalTag = CANONICAL_TAGS[tag]
+  const canonicalTag = CANONICAL_TAGS.get(tag)
   if (!canonicalTag || element.localName !== canonicalTag) {
     element.remove()
     return
@@ -326,7 +330,7 @@ function sanitizeElement(element: Element, counters: SanitizeCounters): void {
     const lower = attr.name.toLowerCase()
     const value = attr.value.trim()
     if (lower.startsWith('on')) continue
-    const canonical = CANONICAL_ATTRS[lower]
+    const canonical = CANONICAL_ATTRS.get(lower)
     if (!canonical) continue
 
     if (lower === 'xmlns') {
@@ -440,7 +444,7 @@ function passesHtml5RoundTripCheck(serialized: string, allowStyle: boolean): boo
       if (!allowStyle) return false
       continue
     }
-    if (!(tag in CANONICAL_TAGS)) return false
+    if (!CANONICAL_TAGS.has(tag)) return false
   }
   return true
 }
@@ -509,51 +513,55 @@ export function sanitizeSvgDocument(
   if (typeof DOMParser === 'undefined' || typeof XMLSerializer === 'undefined') return null
   const trimmed = rawSvg.trim()
   if (!trimmed) return null
-  const parser = new DOMParser()
-  const doc = parser.parseFromString(trimmed, 'image/svg+xml')
-  if (doc.querySelector('parsererror')) return null
-  const root = doc.documentElement
-  if (!root || root.localName !== 'svg') return null
+  try {
+    const parser = new DOMParser()
+    const doc = parser.parseFromString(trimmed, 'image/svg+xml')
+    if (doc.querySelector('parsererror')) return null
+    const root = doc.documentElement
+    if (!root || root.localName !== 'svg') return null
 
-  const counters: SanitizeCounters = {
-    doc,
-    nodes: 0,
-    uses: 0,
-    overflow: false,
-    usesXlink: false,
-    allowScopedStyleForId: options?.allowScopedStyleForId,
-  }
-  sanitizeElement(root, counters)
-  if (counters.overflow) return null
-  pruneUnsafeUseReferences(root)
+    const counters: SanitizeCounters = {
+      doc,
+      nodes: 0,
+      uses: 0,
+      overflow: false,
+      usesXlink: false,
+      allowScopedStyleForId: options?.allowScopedStyleForId,
+    }
+    sanitizeElement(root, counters)
+    if (counters.overflow) return null
+    pruneUnsafeUseReferences(root)
 
-  if (!root.getAttribute('xmlns')) {
-    root.setAttributeNS('http://www.w3.org/2000/xmlns/', 'xmlns', SVG_NAMESPACE)
-  }
-  if (counters.usesXlink && !root.getAttribute('xmlns:xlink')) {
-    root.setAttributeNS('http://www.w3.org/2000/xmlns/', 'xmlns:xlink', XLINK_NAMESPACE)
-  }
-  applyStandaloneDimensions(root)
+    if (!root.getAttribute('xmlns')) {
+      root.setAttributeNS('http://www.w3.org/2000/xmlns/', 'xmlns', SVG_NAMESPACE)
+    }
+    if (counters.usesXlink && !root.getAttribute('xmlns:xlink')) {
+      root.setAttributeNS('http://www.w3.org/2000/xmlns/', 'xmlns:xlink', XLINK_NAMESPACE)
+    }
+    applyStandaloneDimensions(root)
 
-  const themeColor =
-    options?.theme === 'light' ? '#0a0d12' : options?.theme === 'dark' ? '#f2f7fb' : undefined
-  const existingStyle = root.getAttribute('style')
-  const styleParts = [
-    ...(themeColor ? [`color: ${themeColor}`] : []),
-    ...(existingStyle ? [existingStyle] : []),
-    'max-width: 100%; height: auto; display: block;',
-  ]
-  root.setAttribute('style', styleParts.join('; '))
+    const themeColor =
+      options?.theme === 'light' ? '#0a0d12' : options?.theme === 'dark' ? '#f2f7fb' : undefined
+    const existingStyle = root.getAttribute('style')
+    const styleParts = [
+      ...(themeColor ? [`color: ${themeColor}`] : []),
+      ...(existingStyle ? [existingStyle] : []),
+      'max-width: 100%; height: auto; display: block;',
+    ]
+    root.setAttribute('style', styleParts.join('; '))
 
-  const title = extractRootAccessibleTitle(root)
-  const serialized = new XMLSerializer().serializeToString(root)
-  if (!passesHtml5RoundTripCheck(serialized, Boolean(options?.allowScopedStyleForId))) {
+    const title = extractRootAccessibleTitle(root)
+    const serialized = new XMLSerializer().serializeToString(root)
+    if (!passesHtml5RoundTripCheck(serialized, Boolean(options?.allowScopedStyleForId))) {
+      return null
+    }
+    return {
+      markup: serialized,
+      dataUrl: svgMarkupToDataUrl(serialized),
+      ...(title ? { title } : {}),
+    }
+  } catch {
     return null
-  }
-  return {
-    markup: serialized,
-    dataUrl: svgMarkupToDataUrl(serialized),
-    ...(title ? { title } : {}),
   }
 }
 

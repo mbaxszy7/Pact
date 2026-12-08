@@ -741,4 +741,41 @@ describe('M5-1 persistence: 5B session pinning & 5C project session defaults', (
       WorkspaceArchiveConflictError,
     )
   })
+
+  it('5B: rolls back pinnedAt, sessionGroupRevision, and catalogRevision atomically when pin response exceeds 1 MiB', async () => {
+    db = await PactDatabase.open({ filePath: ':memory:', migrationsFolder })
+    const project = seedProject(db, 'Oversized Pin Project')
+    const created = seedSession(db, project.id, {
+      title: 'Normal Title',
+      createdAt: '2026-12-08T01:00:00.000Z',
+    })
+    const beforeChange = db.sessionRepository.change(created.session.id)
+    const beforeGroupRev = db.sessionRepository.readSessionGroups({
+      projectId: project.id,
+    }).revision
+
+    // Pad title in SQLite directly so adding pinnedAt + groupRevision pushes the SessionCatalogChange over 1 MiB.
+    const rawSize = Buffer.byteLength(JSON.stringify(beforeChange), 'utf8')
+    const padLength = Math.max(1024, 1024 * 1024 - rawSize + 2048)
+    db.drizzle.run(
+      sql`UPDATE sessions SET title = ${'x'.repeat(padLength)} WHERE id = ${created.session.id}`,
+    )
+
+    expect(() =>
+      db!.sessionRepository.setPinned({ sessionId: created.session.id, pinned: true }),
+    ).toThrow(/1 MiB Catalog limit/u)
+
+    // Verify all three persistent fields rolled back cleanly inside the transaction.
+    const [row] = db.drizzle.all<{ pinned_at: string | null }>(
+      sql`SELECT pinned_at FROM sessions WHERE id = ${created.session.id}`,
+    )
+    expect(row?.pinned_at).toBeNull()
+    expect(db.sessionRepository.readSessionGroups({ projectId: project.id }).revision).toBe(
+      beforeGroupRev,
+    )
+    const [catRow] = db.drizzle.all<{ revision: number }>(
+      sql`SELECT revision FROM session_catalog_revisions WHERE id = 1`,
+    )
+    expect(catRow?.revision).toBe(beforeChange.revision)
+  })
 })

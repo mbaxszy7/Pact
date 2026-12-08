@@ -13,10 +13,12 @@ import {
 import type { LogicalIpcTrafficCollector } from '../../shared/logical-ipc-traffic'
 
 const MAX_DIRECTORY_WORKERS = 5
+const MAX_IMAGE_PREVIEW_WORKERS = 4
 const KILL_GRACE_MS = 2_000
 const FORCE_EXIT_CONFIRM_MS = 1_000
 interface DirectoryWorker {
   child: UtilityProcess
+  operation: DirectoryFileOperationInput['operation']
   rootIdentity: string
   result?: DirectoryFileOperationResult | undefined
   resolve: (result: DirectoryFileOperationResult) => void
@@ -87,6 +89,16 @@ export class DirectoryFileOperations {
         code: 'IO',
         message: 'A previous file worker has not confirmed exit. This Project remains blocked.',
       })
+    if (
+      parsed.data.operation === 'imagePreview' &&
+      [...this.workers.values()].filter((worker) => worker.operation === 'imagePreview').length >=
+        MAX_IMAGE_PREVIEW_WORKERS
+    )
+      return Promise.resolve({
+        ok: false,
+        code: 'IO',
+        message: 'All four protected image preview workers are busy.',
+      })
     if (this.workers.size >= MAX_DIRECTORY_WORKERS)
       return Promise.resolve({
         ok: false,
@@ -117,6 +129,7 @@ export class DirectoryFileOperations {
     const physical = Promise.withResolvers<void>()
     const worker: DirectoryWorker = {
       child,
+      operation: parsed.data.operation,
       rootIdentity,
       resolve: pending.resolve,
       promise: pending.promise,
