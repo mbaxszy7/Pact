@@ -72,6 +72,7 @@ import { CurrentPlanPanel } from './CurrentPlanPanel'
 import { DelegationProposalBar } from './DelegationProposalBar'
 import { EditorialMessageItem } from './EditorialMessageItem'
 import { ImageGallery } from './ImageGallery'
+import { LeadHandoffBar } from './LeadHandoffBar'
 import { useLoopBreakerControl } from './LoopBreakerBar'
 import { NativePermissionCard } from './NativePermissionCard'
 import { ActiveReviewDock } from './ReviewFindingsCard'
@@ -144,6 +145,7 @@ export interface ConversationViewProps {
   onOpenBtwSideChat?: ((draft: ComposerDocument) => Promise<boolean>) | undefined
   onAskInSideChat?: ((selection: MessageTextSelection) => void) | undefined
   onOpenSideChat?: ((sideChatId: string) => void) | undefined
+  onOpenSession?: ((sessionId: string, projectId?: string) => void) | undefined
   resolveSideChatTitle?: ((sideChatId: string, fallbackTitle: string) => string) | undefined
   onSyncToMain?: ConversationFlow['syncToMain'] | undefined
   onViewMainMessage?: ((receipt: SideChatSyncMainReceipt) => void) | undefined
@@ -261,6 +263,7 @@ export function ConversationView({
   onOpenBtwSideChat,
   onAskInSideChat,
   onOpenSideChat,
+  onOpenSession,
   resolveSideChatTitle,
   onSyncToMain,
   onViewMainMessage,
@@ -1136,6 +1139,47 @@ export function ConversationView({
     ? resolveRoleById(session.settings.roles, awaitingDelegation.targetRoleId)
     : undefined
 
+  const pendingLeadHandoffRun = useMemo(() => {
+    if (isSideChat || session.status === 'archived') return undefined
+    const runs = snapshot?.runs ?? []
+    for (let index = runs.length - 1; index >= 0; index -= 1) {
+      const candidate = runs[index]
+      if (candidate?.leadHandoffState === 'pending' && candidate.leadHandoffProposal) {
+        return candidate
+      }
+    }
+    return undefined
+  }, [isSideChat, session.status, snapshot?.runs])
+
+  const handleDismissLeadHandoff = useCallback(
+    async (runId: string): Promise<boolean> => {
+      if (typeof window.pact?.resolveLeadHandoffProposal !== 'function') return false
+      const result = await window.pact.resolveLeadHandoffProposal({
+        sessionId: session.id,
+        runId,
+        state: 'dismissed',
+      })
+      if (!result.ok) {
+        onNotice(result.error.message)
+        return false
+      }
+      history.cachePatch?.(result.value)
+      return true
+    },
+    [history, onNotice, session.id],
+  )
+
+  const handleAcceptLeadHandoff = useCallback(
+    async (runId: string, visibleMessage: string): Promise<boolean> => {
+      if (sending || history.restoringInput) return false
+      return onSend(visibleMessage, [], { type: 'primary' }, undefined, undefined, undefined, {
+        standalone: true,
+        leadHandoffRunId: runId,
+      })
+    },
+    [history.restoringInput, onSend, sending],
+  )
+
   return (
     <RichPreviewProvider
       session={session}
@@ -1376,6 +1420,7 @@ export function ConversationView({
                           onCreatePlanComment={handleCreatePlanComment}
                           onAskInSideChat={onAskInSideChat}
                           onOpenSideChat={onOpenSideChat}
+                          onOpenSession={onOpenSession}
                           resolveSideChatTitle={resolveSideChatTitle}
                           onOpenComment={onOpenComment}
                           onOpenGallery={openMessageGallery}
@@ -1680,6 +1725,26 @@ export function ConversationView({
                 onOpenSessionSettings={onOpenSessionSettings}
                 onPatch={history.cachePatch}
                 onRefresh={refreshTaskPlan}
+              />
+            ) : undefined
+          }
+          leadHandoffBar={
+            !unfinishedTask && pendingLeadHandoffRun?.leadHandoffProposal ? (
+              <LeadHandoffBar
+                runId={pendingLeadHandoffRun.id}
+                proposal={pendingLeadHandoffRun.leadHandoffProposal}
+                disabled={
+                  disabled ||
+                  responseInProgress ||
+                  sending ||
+                  stopping ||
+                  recoveryLocked ||
+                  inputTakeover ||
+                  Boolean(history.restoringInput) ||
+                  Boolean(queuedInput)
+                }
+                onHandOff={handleAcceptLeadHandoff}
+                onDismiss={handleDismissLeadHandoff}
               />
             ) : undefined
           }

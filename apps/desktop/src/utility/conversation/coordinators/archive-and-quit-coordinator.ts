@@ -13,6 +13,10 @@ import type {
   NativeQuitSessionRow,
   NativeSessionRow,
   RpcResult,
+  SessionDeleteConfirmInput,
+  SessionDeletePrepareInput,
+  SessionDeletePreview,
+  SessionDeleteReceipt,
   SessionWorktreeArchiveDisposition,
   WorkspaceArchivePrepareInput,
   WorkspaceArchivePreview,
@@ -23,12 +27,17 @@ import type {
 } from '@pact/contracts'
 
 import {
+  classifyWorkspaceArchiveMessage,
   NATIVE_QUIT_PREPARATION_MS,
+  sessionDeletePreviewSchema,
   WORKSPACE_ARCHIVE_PREVIEW_MS,
   WORKSPACE_ARCHIVE_STOP_MS,
   WORKSPACE_ARCHIVE_TASK_LIMIT,
 } from '@pact/contracts'
-import { WorkspaceArchiveConflictError } from '@pact/persistence'
+import {
+  WorkspaceArchiveConflictError,
+  type DeleteSessionPermanentlyResult,
+} from '@pact/persistence'
 
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 import type { NativeObservation } from '../conversation-types'
@@ -36,7 +45,30 @@ import type { NativeObservation } from '../conversation-types'
 import { AgyAgentAdapter } from '../agy-agent-adapter'
 import { disposeDefaultAgySkillProbes } from '../native-skill-catalog'
 
+const COMPLETED_DELETE_RECEIPT_MAX_ITEMS = 16
+const COMPLETED_DELETE_RECEIPT_TTL_MS = 5 * 60_000
+const PENDING_DELETE_SCOPE_MAX_ITEMS = 16
+
+const ARCHIVE_TO_DELETE_BLOCKED_KEY: Readonly<Record<string, string>> = {
+  'archive.blocked.too_many_active_tasks': 'delete_session.blocked.too_many_active_tasks',
+  'archive.blocked.unsupported_active_work': 'delete_session.blocked.unsupported_active_work',
+  'archive.blocked.worktree_busy': 'delete_session.blocked.worktree_busy',
+}
+
+interface PendingDeleteScope {
+  readonly sessionId: string
+  readonly worktreeId: string | null
+  readonly sideChatIds: readonly string[]
+  readonly expiresAt: number
+}
+
 export class ArchiveAndQuitCoordinator {
+  private readonly completedDeleteReceipts = new Map<
+    string,
+    { receipt: SessionDeleteReceipt; expiresAt: number }
+  >()
+  private readonly pendingDeleteScopes = new Map<string, PendingDeleteScope>()
+
   constructor(private readonly core: ConversationRuntimeCore) {}
 
   sessionTitleChanged(sessionId: string): void {
@@ -436,6 +468,354 @@ export class ArchiveAndQuitCoordinator {
     }
   }
 
+  async prepareDeleteSession(
+    input: SessionDeletePrepareInput,
+  ): Promise<RpcResult<SessionDeletePreview>> {
+    if (this.core.disposed) return this.core.shuttingDown()
+    const target = this.core.sessions.find(input.sessionId)
+    if (target?.parentSessionId) {
+      return {
+        ok: false,
+        error: {
+          code: 'VALIDATION',
+          message: 'Side chats cannot be permanently deleted directly.',
+        },
+      }
+    }
+    const prepared = await this.prepareWorkspaceArchiveWithWorktreeStatus({
+      operationId: input.operationId,
+      scope: { kind: 'session', sessionId: input.sessionId },
+    })
+    if (!prepared.ok) return prepared
+    const activeFork =
+      this.core.sessions.hasActiveForkOperation(input.sessionId) ||
+      this.core.forkPreparations.has(input.sessionId)
+    const activeRecovery = this.core.sessions.hasActiveWorkspaceRecovery(input.sessionId)
+    const baseArchiveKey =
+      prepared.value.blockedReasonKey ??
+      classifyWorkspaceArchiveMessage(prepared.value.blockedReason)?.messageKey
+    let blockedReason = prepared.value.blockedReason
+    let blockedReasonKey =
+      baseArchiveKey !== undefined
+        ? (ARCHIVE_TO_DELETE_BLOCKED_KEY[baseArchiveKey] ?? baseArchiveKey)
+        : undefined
+    if (!blockedReason && activeFork) {
+      blockedReason =
+        'Wait for active agent work (recovery, fork, rebuild, background tasks, or unconfirmed endings) to finish before permanently deleting this Session. Nothing was stopped.'
+      blockedReasonKey = 'delete_session.blocked.unsupported_active_work'
+    } else if (!blockedReason && activeRecovery) {
+      blockedReason =
+        'Finish resolving the incomplete workspace restore before permanently deleting this Session. Nothing was stopped.'
+      blockedReasonKey = 'delete_session.blocked.recovery_required'
+    }
+    const sideChatIds = this.core.sessions.listAllChildSideChatIds(input.sessionId)
+    const liveWorktreeId =
+      prepared.value.worktree?.id ?? this.core.sessions.find(input.sessionId)?.worktree?.id ?? null
+    if (!blockedReason) {
+      this.rememberPendingDeleteScope(prepared.value.operationId, {
+        sessionId: input.sessionId,
+        worktreeId: liveWorktreeId,
+        sideChatIds,
+        expiresAt: Date.parse(prepared.value.expiresAt),
+      })
+    } else {
+      this.pendingDeleteScopes.delete(prepared.value.operationId)
+    }
+    return {
+      ok: true,
+      value: sessionDeletePreviewSchema.parse({
+        operationId: prepared.value.operationId,
+        sessionId: input.sessionId,
+        projectId: prepared.value.projectId,
+        title: prepared.value.title,
+        ...(prepared.value.titlePlaceholderKind
+          ? { titlePlaceholderKind: prepared.value.titlePlaceholderKind }
+          : {}),
+        sideChatCount: sideChatIds.length,
+        tasks: prepared.value.tasks,
+        ...(prepared.value.terminals ? { terminals: prepared.value.terminals } : {}),
+        ...(prepared.value.worktree ? { worktree: prepared.value.worktree } : {}),
+        ...(blockedReason ? { blockedReason } : {}),
+        ...(blockedReasonKey ? { blockedReasonKey } : {}),
+        ...(prepared.value.blockedReasonParams
+          ? { blockedReasonParams: prepared.value.blockedReasonParams }
+          : {}),
+        expiresAt: prepared.value.expiresAt,
+      }),
+    }
+  }
+
+  async confirmDeleteSession(
+    input: SessionDeleteConfirmInput,
+  ): Promise<RpcResult<SessionDeleteReceipt>> {
+    if (this.core.disposed) return this.core.shuttingDown()
+    const cached = this.readCompletedDeleteReceipt(input.operationId)
+    if (cached) {
+      if (cached.sessionId !== input.sessionId) {
+        return {
+          ok: false,
+          error: {
+            code: 'CONFLICT',
+            message: 'This confirmation belongs to another item.',
+          },
+        }
+      }
+      return { ok: true, value: cached }
+    }
+    const target = this.core.sessions.find(input.sessionId)
+    if (target?.parentSessionId) {
+      return {
+        ok: false,
+        error: {
+          code: 'VALIDATION',
+          message: 'Side chats cannot be permanently deleted directly.',
+        },
+      }
+    }
+    const pendingScope = this.readPendingDeleteScope(input.operationId)
+    if (!pendingScope || pendingScope.sessionId !== input.sessionId) {
+      return {
+        ok: false,
+        error: {
+          code: 'CONFLICT',
+          message: 'Review the permanent deletion confirmation again before deleting this Session.',
+          messageKey: 'delete_session.error.scope_changed',
+        },
+      }
+    }
+    const currentWorktreeId = target?.worktree?.id ?? null
+    const currentSideChatIds = this.core.sessions.listAllChildSideChatIds(input.sessionId)
+    const sideChatsUnchanged =
+      currentSideChatIds.length === pendingScope.sideChatIds.length &&
+      currentSideChatIds.every((id, index) => id === pendingScope.sideChatIds[index])
+    if (currentWorktreeId !== pendingScope.worktreeId || !sideChatsUnchanged) {
+      this.pendingDeleteScopes.delete(input.operationId)
+      return {
+        ok: false,
+        error: {
+          code: 'CONFLICT',
+          message:
+            'This Session’s side chats or worktree changed since the preview. Review the confirmation again.',
+          messageKey: 'delete_session.error.scope_changed',
+        },
+      }
+    }
+    if (
+      this.core.sessions.hasActiveForkOperation(input.sessionId) ||
+      this.core.forkPreparations.has(input.sessionId)
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: 'CONFLICT',
+          message:
+            'Wait for the active Session Fork to finish before permanently deleting this Session.',
+          messageKey: 'delete_session.error.active_fork',
+        },
+      }
+    }
+    if (this.core.sessions.hasActiveWorkspaceRecovery(input.sessionId)) {
+      return {
+        ok: false,
+        error: {
+          code: 'CONFLICT',
+          message:
+            'Finish resolving the incomplete workspace restore before permanently deleting this Session.',
+          messageKey: 'delete_session.blocked.recovery_required',
+        },
+      }
+    }
+
+    let deletedPayload: DeleteSessionPermanentlyResult | undefined
+    let publishedCommitted = false
+    const removeWorktree = (input.worktreeDisposition ?? 'keep') === 'remove'
+    const publishCommittedDelete = (receipt: SessionDeleteReceipt): void => {
+      if (publishedCommitted) return
+      publishedCommitted = true
+      this.pendingDeleteScopes.delete(input.operationId)
+      this.rememberCompletedDeleteReceipt(receipt)
+      try {
+        this.core.publishSessionCatalogPush({
+          kind: 'session-deleted',
+          sessionId: receipt.sessionId,
+          projectId: receipt.projectId,
+          ...(receipt.groupId !== undefined ? { groupId: receipt.groupId } : {}),
+          ...(receipt.dissolvedGroupId !== undefined
+            ? { dissolvedGroupId: receipt.dissolvedGroupId }
+            : {}),
+          ...(receipt.groupRevision !== undefined ? { groupRevision: receipt.groupRevision } : {}),
+          revision: receipt.revision,
+        })
+      } catch {
+        /* best-effort */
+      }
+    }
+    const outcome = await this.archiveWorkspace<SessionDeleteReceipt>(
+      { kind: 'session', sessionId: input.sessionId },
+      input.operationId,
+      (opId) => {
+        deletedPayload = this.core.sessions.deletePermanently({
+          sessionId: input.sessionId,
+          operationId: opId,
+          removeWorktree,
+          heldImageIds: this.core.images?.heldImageIds(),
+        })
+        return { ok: true, value: deletedPayload.receipt }
+      },
+      () => {
+        const replay = this.readCompletedDeleteReceipt(input.operationId)
+        if (replay && replay.sessionId === input.sessionId) {
+          return { ok: true, value: replay }
+        }
+        return {
+          ok: false,
+          error: { code: 'CONFLICT', message: 'This Session was already deleted.' },
+        }
+      },
+      {
+        worktreeDisposition: input.worktreeDisposition,
+        onCommitted: publishCommittedDelete,
+      },
+    )
+    if (!outcome.ok) return outcome
+
+    publishCommittedDelete(outcome.value)
+
+    // Phase 4: Best-effort post-commit cleanup; never reverts or fails the committed delete.
+    if (deletedPayload) {
+      await this.runPostDeleteCleanup(deletedPayload).catch(() => undefined)
+    }
+    return outcome
+  }
+
+  private readPendingDeleteScope(operationId: string): PendingDeleteScope | undefined {
+    const now = Date.now()
+    for (const [key, entry] of this.pendingDeleteScopes) {
+      if (entry.expiresAt <= now) this.pendingDeleteScopes.delete(key)
+    }
+    return this.pendingDeleteScopes.get(operationId)
+  }
+
+  private rememberPendingDeleteScope(operationId: string, scope: PendingDeleteScope): void {
+    const now = Date.now()
+    for (const [key, entry] of this.pendingDeleteScopes) {
+      if (entry.expiresAt <= now) this.pendingDeleteScopes.delete(key)
+    }
+    this.pendingDeleteScopes.delete(operationId)
+    this.pendingDeleteScopes.set(operationId, scope)
+    while (this.pendingDeleteScopes.size > PENDING_DELETE_SCOPE_MAX_ITEMS) {
+      const oldest = this.pendingDeleteScopes.keys().next().value
+      if (oldest === undefined) break
+      this.pendingDeleteScopes.delete(oldest)
+    }
+  }
+
+  private readCompletedDeleteReceipt(operationId: string): SessionDeleteReceipt | undefined {
+    const now = Date.now()
+    for (const [key, entry] of this.completedDeleteReceipts) {
+      if (entry.expiresAt <= now) this.completedDeleteReceipts.delete(key)
+    }
+    return this.completedDeleteReceipts.get(operationId)?.receipt
+  }
+
+  private rememberCompletedDeleteReceipt(receipt: SessionDeleteReceipt): void {
+    const now = Date.now()
+    for (const [key, entry] of this.completedDeleteReceipts) {
+      if (entry.expiresAt <= now) this.completedDeleteReceipts.delete(key)
+    }
+    this.completedDeleteReceipts.delete(receipt.operationId)
+    this.completedDeleteReceipts.set(receipt.operationId, {
+      receipt,
+      expiresAt: now + COMPLETED_DELETE_RECEIPT_TTL_MS,
+    })
+    while (this.completedDeleteReceipts.size > COMPLETED_DELETE_RECEIPT_MAX_ITEMS) {
+      const oldest = this.completedDeleteReceipts.keys().next().value
+      if (oldest === undefined) break
+      this.completedDeleteReceipts.delete(oldest)
+    }
+  }
+
+  private async runPostDeleteCleanup(payload: DeleteSessionPermanentlyResult): Promise<void> {
+    const deletedSet = new Set(payload.deletedSessionIds)
+    try {
+      this.nativeMetadataChanged()
+    } catch {
+      /* best-effort */
+    }
+    for (const sid of payload.deletedSessionIds) {
+      this.core.interestedSessionIds.delete(sid)
+      this.core.clearSessionBreaker(sid)
+      this.core.recentCompactions.delete(sid)
+      const prefix = `${sid}:`
+      for (const key of this.core.skillCatalogs.keys()) {
+        if (key === sid || key.startsWith(prefix)) this.core.skillCatalogs.delete(key)
+      }
+      for (const [key, discovery] of this.core.skillDiscoveries.entries()) {
+        if (discovery.sessionId === sid || key.startsWith(prefix)) {
+          // Mark invalidated and abort; SkillsCoordinator's own finally removes the slot once settled.
+          discovery.invalidated = true
+          discovery.controller.abort()
+        }
+      }
+      for (const [permKey, pending] of this.core.permissions.entries()) {
+        if (pending.sessionId === sid) {
+          pending.withdraw('aborted')
+          this.core.permissions.delete(permKey)
+        }
+      }
+      const enrichment = this.core.titleEnrichments.get(sid)
+      if (enrichment) {
+        enrichment.abortController.abort()
+        this.core.titleEnrichments.delete(sid)
+      }
+      const revokes = this.core.notificationProjector.forgetSession(sid)
+      for (const event of revokes) {
+        for (const listener of this.core.notificationListeners) {
+          try {
+            listener(event)
+          } catch {
+            /* best-effort */
+          }
+        }
+      }
+    }
+    const cleanupTasks: Promise<unknown>[] = [
+      this.core.evictIdleAdaptersForSessions(deletedSet),
+      ...payload.deletedSessionIds.map((sid) =>
+        this.core.interactions.cancelNativeTitleSync(sid).catch(() => undefined),
+      ),
+      ...payload.deletedSessionIds.flatMap((sid) =>
+        [...new Set([...this.core.agyConnectionPools.values(), ...this.core.retiringAgyPools])].map(
+          (pool) => pool.retireFullAccess({ sessionId: sid }).catch(() => undefined),
+        ),
+      ),
+    ]
+    if (payload.prunedStorageObjectIds.length > 0 && this.core.images) {
+      cleanupTasks.push(
+        this.core.images
+          .unlinkUnreferencedStorageObjects(payload.prunedStorageObjectIds)
+          .catch(() => undefined),
+      )
+    }
+    if (payload.checkpointRefs.length > 0 && this.core.workspaceChanges) {
+      cleanupTasks.push(
+        this.core.workspaceChanges
+          .deleteSessionCheckpointRefs(payload.projectDirectory, payload.checkpointRefs)
+          .catch(() => undefined),
+      )
+    }
+    await Promise.allSettled(cleanupTasks)
+    for (const sourceId of payload.affectedForkSourceSessionIds) {
+      try {
+        if (!this.core.disposed && this.core.sessions.find(sourceId)) {
+          this.core.publish(this.core.conversations.metadataPatch(sourceId))
+        }
+      } catch {
+        /* best-effort */
+      }
+    }
+  }
+
   readWorkspaceArchive(operationId: string): RpcResult<WorkspaceArchiveReceipt> {
     try {
       const receipt = this.core.conversations.archives.read(operationId)
@@ -457,6 +837,7 @@ export class ArchiveAndQuitCoordinator {
   }
 
   cancelWorkspaceArchive(operationId: string): RpcResult<WorkspaceArchiveReceipt> {
+    this.pendingDeleteScopes.delete(operationId)
     try {
       return { ok: true, value: this.core.conversations.archives.cancel(operationId) }
     } catch (error) {
@@ -580,6 +961,7 @@ export class ArchiveAndQuitCoordinator {
     const tasks = exceedsTaskLimit ? allTasks.slice(0, WORKSPACE_ARCHIVE_TASK_LIMIT) : allTasks
     const unsupported =
       [...this.core.nativeRebuilds.keys()].some(belongs) ||
+      [...this.core.forkPreparations.keys()].some(belongs) ||
       [...this.core.nativeForks.values()].some(
         (entry) =>
           belongs(entry.sourceSessionId) || Boolean(entry.sessionId && belongs(entry.sessionId)),
@@ -619,7 +1001,10 @@ export class ArchiveAndQuitCoordinator {
     operationId: string | undefined,
     commit: (operationId: string) => RpcResult<T>,
     readCommitted: () => RpcResult<T>,
-    options?: { worktreeDisposition?: SessionWorktreeArchiveDisposition | undefined },
+    options?: {
+      worktreeDisposition?: SessionWorktreeArchiveDisposition | undefined
+      onCommitted?: ((value: T) => void) | undefined
+    },
   ): Promise<RpcResult<T>> {
     if (this.core.disposed) return this.core.shuttingDown()
     const id = operationId ?? randomUUID()
@@ -882,6 +1267,9 @@ export class ArchiveAndQuitCoordinator {
         }
         throw finishError
       }
+      if (archivedResult.ok) {
+        options?.onCommitted?.(archivedResult.value)
+      }
       releaseTerminalLock?.()
       releaseTerminalLock = undefined
       const archivedSessionIds = new Set<string>(scopeSessionIds)
@@ -1021,6 +1409,8 @@ export class ArchiveAndQuitCoordinator {
   }
 
   dispose(shutdown?: { flushDeadlineAt?: number }): Promise<void> {
+    this.completedDeleteReceipts.clear()
+    this.core.sessionControlTools.dispose()
     clearTimeout(this.core.nativeQuitPreparation?.timer)
     this.core.nativeQuitPreparation = undefined
     this.core.nativeListeners.clear()
@@ -1085,6 +1475,7 @@ export class ArchiveAndQuitCoordinator {
   }
 
   private async close(shutdown?: { flushDeadlineAt?: number }): Promise<void> {
+    this.core.sessionControlTools.dispose()
     this.core.disposed = true
     this.core.drainingForClose = true
     if (this.core.pendingContinuationImmediate)

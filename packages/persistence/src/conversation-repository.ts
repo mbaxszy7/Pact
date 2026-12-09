@@ -39,12 +39,15 @@ import type {
   NativeRebuildOperation,
   NativeRecoveredOutput,
   NormalizedAgentEvent,
+  OriginCrossSession,
   OriginSideChat,
   RebuildInputRecovery,
   RoleDelegationSummary,
   RolePersistence,
   RunFailureKind,
   RuntimeAgentId,
+  SessionControlActionKind,
+  SessionControlActionSummary,
   SessionUsageSnapshot,
   SideChatSyncMainInput,
   SideChatSyncMainReceipt,
@@ -98,6 +101,20 @@ import * as roleDelegationResumeQueries from './conversation-repository/role-del
 import * as runLifecycleQueries from './conversation-repository/run-lifecycle-queries.js'
 import * as usageQueries from './conversation-repository/usage-queries.js'
 import * as workflowPlanQueries from './conversation-repository/workflow-plan-queries.js'
+import {
+  countRecentCrossSessionSends,
+  countSessionControlActionsForRun,
+  findActiveRunIdForSession,
+  findSessionControlActionByCall,
+  listSessionControlActionsForRuns,
+  querySanitizedRunFailures,
+  readRunTriggerOriginHopDepth,
+  recordSessionControlAction,
+  resolveLeadHandoffProposalRow,
+  saveLeadHandoffProposal,
+  type RecordSessionControlActionInput,
+  type SaveLeadHandoffProposalResult,
+} from './session-control-queries.js'
 import { WorkspaceArchiveRepository } from './workspace-archive-repository.js'
 
 export {
@@ -834,10 +851,14 @@ export class ConversationRepository {
     inputId: string,
     actor: RuntimeAgentId,
     ownerKey: string,
-    anchorRunId: string,
+    anchorRunId?: string,
     waitingForWork = true,
     options?: {
       originSideChat?: OriginSideChat
+      originCrossSession?: OriginCrossSession
+      initialQueueState?: 'queued' | 'paused'
+      initialQueueReason?: string
+      initialQueueReasonCode?: 'cross_session_permission'
       syncMainOperationId?: string
       targetRoleId?: string
       targetRoleSlug?: string
@@ -863,8 +884,12 @@ export class ConversationRepository {
     return queueAndSteerQueries.resumeConversationQueue(this.host, input)
   }
 
-  pauseConversationQueue(sessionId: string, reason: string): ConversationPatch {
-    return queueAndSteerQueries.pauseConversationQueue(this.host, sessionId, reason)
+  pauseConversationQueue(
+    sessionId: string,
+    reason: string,
+    reasonCode?: 'cross_session_permission',
+  ): ConversationPatch {
+    return queueAndSteerQueries.pauseConversationQueue(this.host, sessionId, reason, reasonCode)
   }
 
   removeQueuedConversationMessage(input: ConversationQueueActionInput): ConversationPatch {
@@ -1992,5 +2017,105 @@ export class ConversationRepository {
 
   readSessionUsageSnapshot(sessionId: string): SessionUsageSnapshot {
     return usageQueries.readSessionUsageSnapshot(this.host, sessionId)
+  }
+
+  listSanitizedRunFailures(
+    input: Pick<
+      import('@pact/contracts').ReadPactLogsToolInput,
+      'sessionId' | 'runId' | 'agentId' | 'since'
+    >,
+    maxItems?: number,
+  ) {
+    return querySanitizedRunFailures(this.host.database, input, maxItems)
+  }
+
+  findActiveRunId(sessionId: string): string | undefined {
+    return findActiveRunIdForSession(this.host.database, sessionId)
+  }
+
+  findSessionControlActionByCall(
+    sourceRunId: string,
+    nativeCallId: string,
+  ): SessionControlActionSummary | undefined {
+    return findSessionControlActionByCall(this.host.database, sourceRunId, nativeCallId)
+  }
+
+  recordSessionControlAction(input: RecordSessionControlActionInput): SessionControlActionSummary {
+    return recordSessionControlAction(this.host.database, input)
+  }
+
+  countSessionControlActionsForRun(sourceRunId: string, kind: SessionControlActionKind): number {
+    return countSessionControlActionsForRun(this.host.database, sourceRunId, kind)
+  }
+
+  countRecentCrossSessionSends(
+    sourceSessionId: string,
+    targetSessionId: string,
+    sinceIso: string,
+  ): number {
+    return countRecentCrossSessionSends(
+      this.host.database,
+      sourceSessionId,
+      targetSessionId,
+      sinceIso,
+    )
+  }
+
+  readRunTriggerOriginHopDepth(sourceRunId: string): number {
+    return readRunTriggerOriginHopDepth(this.host.database, sourceRunId)
+  }
+
+  listSessionControlActionsForRuns(
+    sourceSessionId: string,
+    runIds: readonly string[],
+    limit?: number,
+  ): SessionControlActionSummary[] {
+    return listSessionControlActionsForRuns(this.host.database, sourceSessionId, runIds, limit)
+  }
+
+  createSessionControlPatch(
+    sessionId: string,
+    actions: SessionControlActionSummary[],
+  ): ConversationPatch {
+    return this.host.createPatch(sessionId, { sessionControlActions: actions })
+  }
+
+  saveLeadHandoffProposal(input: {
+    readonly sessionId: string
+    readonly runId: string
+    readonly nativeCallId: string
+    readonly proposal: import('@pact/contracts').LeadHandoffProposal
+  }): {
+    readonly result: SaveLeadHandoffProposalResult
+    readonly patch?: ConversationPatch | undefined
+  } {
+    const result = saveLeadHandoffProposal(this.host.database, input)
+    if (!result.ok || result.deduplicated) {
+      return { result }
+    }
+    const runs = [
+      ...result.supersededRunIds
+        .filter((id) => id !== input.runId)
+        .map((id) => this.findRun(id))
+        .filter((entry): entry is AgentRun => Boolean(entry)),
+      this.findRun(input.runId),
+    ].filter((entry): entry is AgentRun => Boolean(entry))
+    return {
+      result,
+      patch: this.host.createPatch(input.sessionId, { runs }),
+    }
+  }
+
+  resolveLeadHandoffProposal(
+    input: import('@pact/contracts').ResolveLeadHandoffProposalInput,
+  ): ConversationPatch {
+    resolveLeadHandoffProposalRow(this.host.database, input)
+    const run = this.findRun(input.runId)
+    return this.host.createPatch(input.sessionId, run ? { runs: [run] } : {})
+  }
+
+  /** Runs a synchronous SQLite transaction across repositories sharing this database connection. */
+  runAtomic<T>(fn: () => T): T {
+    return this.host.database.transaction(() => fn())
   }
 }

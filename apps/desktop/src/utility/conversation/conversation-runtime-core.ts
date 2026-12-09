@@ -21,6 +21,7 @@ import type {
   RolePersistence,
   RpcResult,
   RuntimeAgentId,
+  SessionCatalogPushEvent,
   SessionCheckpointForkEligibility,
   SessionCheckpointRestoreInput,
   SessionCheckpointRestorePreview,
@@ -52,6 +53,7 @@ import type {
 } from '@pact/contracts/images'
 import type {
   ConversationRepository,
+  DefaultSessionSettingsRepository,
   ProjectCatalogRepository,
   SessionRepository,
 } from '@pact/persistence'
@@ -156,8 +158,10 @@ import {
   PREPARATION_TIMEOUT_MS,
 } from './conversation-types'
 import { CrossAgentContextBroker, type CollectedHandoff } from './cross-agent-context-broker'
+import { type DiagnosticLogReaderFn } from './diagnostic-log-client'
 import { NativeForkFiles } from './native-fork-files'
 import { NativeWorkingMemory } from './native-working-memory'
+import { SessionControlToolBroker } from './session-control-tools'
 import { SessionNotificationProjector } from './session-notification-projector'
 
 export interface ConversationCoordinatorRegistry {
@@ -244,6 +248,8 @@ export class ConversationRuntimeCore {
   readonly retiringAgyPools = new Set<AgyAcpConnectionPool>()
   agyForkFiles: NativeForkFiles | undefined
   readonly contextBroker: CrossAgentContextBroker
+  readonly sessionControlTools: SessionControlToolBroker
+  private readonly sessionCatalogPushListeners = new Set<(event: SessionCatalogPushEvent) => void>()
   readonly loopBreakers = new Map<string, LoopCircuitBreaker>()
   readonly recentCompactions = new Map<string, number>()
   readonly settledDelegationBreakerIds = new Set<string>()
@@ -275,11 +281,28 @@ export class ConversationRuntimeCore {
     readonly terminalCoordinator?: ConversationTerminalCoordinator,
     readonly resolveSessionWorkspaceRoot: SessionWorkspaceRootResolver = defaultResolveSessionWorkspaceRoot,
     readonly sessionWorktrees?: SessionWorktreeManager,
+    readDiagnosticLogs?: DiagnosticLogReaderFn,
+    readonly defaultSettings?: DefaultSessionSettingsRepository,
   ) {
     this.contextBroker = new CrossAgentContextBroker({
       conversations,
       workspaceChanges,
       images,
+    })
+    this.sessionControlTools = new SessionControlToolBroker({
+      sessions,
+      conversations,
+      projects,
+      defaultSettings,
+      sessionWorktrees,
+      readDiagnosticLogs,
+      publishPatch: (patch) => this.publish(patch),
+      publishCatalogPush: (event) => this.publishSessionCatalogPush(event),
+      scheduleTargetContinuations: () => this.collaboration?.schedulePendingRoutedContinuations(),
+      hasActiveSessionWork: (sessionId) =>
+        this.activeExecutions.has(sessionId) || this.gate.hasSessionOperation(sessionId, true),
+      onTitleChanged: (sessionId) => this.archiveAndQuit?.sessionTitleChanged(sessionId),
+      onNativeMetadataChanged: () => this.archiveAndQuit?.nativeMetadataChanged(),
     })
     workspaceChanges?.setArchiveBlockChecker((sessionId) =>
       this.conversations.archives.blocksSession(sessionId),
@@ -309,6 +332,20 @@ export class ConversationRuntimeCore {
     this.delegations = registry.delegations
     this.sideChats = registry.sideChats
     this.stopSession = registry.stopSession
+  }
+
+  subscribeSessionCatalogPush(listener: (event: SessionCatalogPushEvent) => void): () => void {
+    this.sessionCatalogPushListeners.add(listener)
+    return () => {
+      this.sessionCatalogPushListeners.delete(listener)
+    }
+  }
+
+  publishSessionCatalogPush(event: SessionCatalogPushEvent): void {
+    if (this.disposed) return
+    for (const listener of this.sessionCatalogPushListeners) {
+      listener(event)
+    }
   }
 
   adapterOwnsExecutor(adapter: AgentAdapter, expectedExecutorId: string): boolean {
@@ -728,6 +765,26 @@ export class ConversationRuntimeCore {
         return false
       })
     )
+  }
+
+  async evictIdleAdaptersForSessions(sessionIds: ReadonlySet<string>): Promise<void> {
+    if (sessionIds.size === 0) return
+    const previous = this.adapterSlotTail
+    const gate = Promise.withResolvers<void>()
+    this.adapterSlotTail = gate.promise
+    await previous
+    try {
+      const entries = [...this.adapters.entries()].filter(
+        ([, candidate]) =>
+          sessionIds.has(candidate.sessionId) && this.isCachedAdapterIdleEligible(candidate),
+      )
+      for (const [key, candidate] of entries) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Dispose each idle adapter cleanly under the adapter slot gate.
+        await this.disposeIdleCachedAdapter(key, candidate, true).catch(() => undefined)
+      }
+    } finally {
+      gate.resolve()
+    }
   }
 
   /**
@@ -1328,7 +1385,7 @@ export class ConversationRuntimeCore {
       if (this.markdownPreparations.get(source.id) === preparation) {
         this.markdownPreparations.delete(source.id)
       }
-      if (!this.disposed) {
+      if (!this.disposed && this.sessions.find(sessionId)) {
         const metadata = this.conversations.metadataPatch(sessionId)
         const patch = conversationPatchSchema.parse({
           version: metadata.version,

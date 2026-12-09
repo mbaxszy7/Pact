@@ -589,6 +589,7 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     this.runtime.initialized = false
     this.runtime.turnSpeedOverrideSupported = false
     this.runtime.nativeSourceContextSupported = false
+    this.runtime.peerToolServer.setCodexNativeTurnRootSupported(false)
     this.runtime.retiredNativeTurns.clear()
     this.runtime.retiredNativeChildren.clear()
     this.runtime.loadedThreadIds.clear()
@@ -742,6 +743,9 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
           (version[2] === '167' && version[3] === '0') ||
           (version[2] === '171' && version[3] === '0')),
       )
+      this.runtime.peerToolServer.setCodexNativeTurnRootSupported(
+        this.runtime.nativeSourceContextSupported,
+      )
       this.runtime.initialized = true
     } catch (error) {
       // A cancelled acknowledgement cannot leave a half-initialized actor reusable.
@@ -763,6 +767,7 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     this.runtime.initialized = false
     this.runtime.turnSpeedOverrideSupported = false
     this.runtime.nativeSourceContextSupported = false
+    this.runtime.peerToolServer.setCodexNativeTurnRootSupported(false)
     this.runtime.loadedThreadIds.clear()
     this.runtime.loadedThreadConfigurations.clear()
     this.runtime.loadedThreadOwners.clear()

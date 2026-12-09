@@ -59,6 +59,11 @@
   --pact-speaker-agy-fg: #155e75;
   --pact-speaker-agy-line: rgb(14 116 144 / 30%);
 
+  /* Cross-session incoming bubble (Glacier Blue) */
+  --pact-xmsg-bg: #e5f2ff;
+  --pact-xmsg-border: rgb(0 105 224 / 24%);
+  --pact-xmsg-chip-fg: #0a4b94;
+
   --pact-diff-added: #e5f8ed;
   --pact-diff-added-gutter: #dcf3e5;
   --pact-diff-added-foreground: #156d3b;
@@ -90,4 +95,5 @@
   --pact-code-surface: rgb(231 240 248 / var(--pact-material-code-alpha));
   --pact-code-block-surface: var(--pact-material-code);
   --pact-code-border: rgb(15 23 42 / 15%);
+  --pact-xmsg-bg: rgb(229 242 255 / var(--pact-material-message-alpha));
 }

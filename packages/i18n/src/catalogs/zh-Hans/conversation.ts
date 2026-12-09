@@ -443,6 +443,8 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.queue.then_replace': '随后将启动此任务，不再继续 /{kind}。',
   'conversation.queue.rebuilt_unconfirmed':
     ' · 原执行会话已重建。你可以从 Pact 队列中移除此项，其送达状态仍未确认。',
+  'conversation.queue.paused_cross_session_permission':
+    '来自低权限会话的消息，确认后点击恢复即可执行。',
   'conversation.queue.resume': '恢复队列',
   'conversation.queue.check_status': '检查状态',
   'conversation.queue.edit_message': '编辑消息',
@@ -1029,4 +1031,42 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'message.preview.image_loading': '正在加载图片…',
   'message.preview.image_unavailable': '无法预览该图片',
   'message.preview.image_open_aria': '放大查看图片 {name}',
+
+  // Cross-session provenance & Lead session control receipts
+  'conversation.cross_session.from': '来自 {source}',
+  'conversation.cross_session.deleted_title': '原会话已删除',
+  'conversation.cross_session.open_source_title': '打开 {title}',
+  'conversation.session_control.verb.send': '已发送给',
+  'conversation.session_control.verb.create': '已创建会话',
+  'conversation.session_control.verb.organize': '已整理',
+  'conversation.session_control.status.paused': '等待确认',
+  'conversation.session_control.worktree_branch': 'Worktree · {branch}',
+  'conversation.session_control.worktree_attached': 'Worktree',
+  'conversation.session_control.change.renamed': '重命名',
+  'conversation.session_control.change.pinned': '已置顶',
+  'conversation.session_control.change.unpinned': '已取消置顶',
+  'conversation.session_control.change.moved_group': '移至 {group}',
+  'conversation.session_control.change.moved_group_generic': '移入分组',
+  'conversation.session_control.change.removed_from_group': '移出分组',
+  'conversation.session_control.detail.starter_prompt': '首条消息',
+  'conversation.session_control.detail.renamed_from_to': '名称由“{from}”改为“{to}”',
+  'conversation.session_control.detail.paused_notice':
+    '已在目标会话中暂停排队，等待用户确认后执行。',
+  'conversation.session_control.open_session': '打开会话',
+  'conversation.session_control.receipts_aria': '会话操作记录',
+
+  // Non-Lead handoff proposal bar (Module C)
+  'conversation.lead_handoff.aria': '交由主 Agent 处理会话操作',
+  'conversation.lead_handoff.title.send': '发给「{target}」',
+  'conversation.lead_handoff.title.create': '新建会话「{target}」',
+  'conversation.lead_handoff.title.organize': '整理「{target}」',
+  'conversation.lead_handoff.action': '交由主 Agent',
+  'conversation.lead_handoff.sending': '正在交由主 Agent…',
+  'conversation.lead_handoff.show_full': '展开完整草稿',
+  'conversation.lead_handoff.hide_full': '收起草稿',
+  'conversation.lead_handoff.dismiss_aria': '关闭建议',
+  'conversation.lead_handoff.message.send': '请代为向「{target}」发送以下消息：\n\n{draft}',
+  'conversation.lead_handoff.message.create':
+    '请代为新建会话「{target}」，并按以下说明处理：\n\n{draft}',
+  'conversation.lead_handoff.message.organize': '请代为整理「{target}」：\n\n{draft}',
 }

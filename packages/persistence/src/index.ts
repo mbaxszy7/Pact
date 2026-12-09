@@ -80,6 +80,33 @@ export {
   type WorkspaceRestoreOpRecord,
 } from './workspace-changes-repository.js'
 export {
+  canonicalizeSessionControlCallId,
+  countRecentCrossSessionSends,
+  countSessionControlActionsForRun,
+  findSessionControlActionByCall,
+  listSessionControlActionsForRuns,
+  querySanitizedRunFailures,
+  querySessionControlList,
+  querySessionControlRead,
+  readRunTriggerOriginHopDepth,
+  recordSessionControlAction,
+  resolveLeadHandoffProposalRow,
+  saveLeadHandoffProposal,
+  supersedePendingLeadHandoffProposalsTx,
+  type RecordSessionControlActionInput,
+  type SaveLeadHandoffProposalResult,
+} from './session-control-queries.js'
+export {
+  countAllChildSideChats,
+  deleteSessionPermanently,
+  hasActiveForkOperation,
+  hasActiveWorkspaceRecovery,
+  listAllChildSideChatIds,
+  type DeleteSessionPermanentlyInput,
+  type DeleteSessionPermanentlyResult,
+  type SessionCheckpointRefTarget,
+} from './session-delete-queries.js'
+export {
   OversizedCatalogSessionError,
   SessionPermissionConfirmationError,
   SessionPinLimitError,

@@ -87,6 +87,8 @@ export const zhHansWorkspaceCatalog: LocaleCatalog<WorkspaceCatalog> = {
   'nav.group_created': '会话分组已创建',
   'nav.session_pinned': '会话已置顶',
   'nav.session_unpinned': '已取消置顶',
+  'nav.session_id_copied': '已复制会话 ID',
+  'nav.session_id_copy_failed': '无法复制会话 ID。',
   'nav.pin_limit_reached': '每个项目最多可置顶 {max} 个会话。',
   'nav.load_pinned_sessions': '加载已置顶会话',
   'nav.load_more_pinned_sessions': '加载更多已置顶会话',
@@ -108,6 +110,8 @@ export const zhHansWorkspaceCatalog: LocaleCatalog<WorkspaceCatalog> = {
   'nav.menu.move_out_of_group': '移出分组',
   'nav.menu.new_group_with_session': '将此会话放入新分组',
   'nav.menu.move_to_group': '移至分组',
+  'nav.menu.copy_session_id': '复制会话 ID',
+  'nav.menu.delete_permanently': '永久删除…',
   'nav.group_editor.edit_aria': '编辑会话分组',
   'nav.group_editor.new_aria': '新建会话分组',
   'nav.group_editor.name_aria': '会话分组名称',
@@ -716,4 +720,43 @@ export const zhHansWorkspaceCatalog: LocaleCatalog<WorkspaceCatalog> = {
   'scripts.draft.terminal_only': '终端 `{title}`',
   'scripts.draft.truncated_note': '（仅显示末尾输出）',
   'scripts.draft.empty_output': '（无终端输出）',
+
+  // Permanent session deletion (Module D)
+  'delete_session.toast.deleted': '已永久删除会话',
+  'delete_session.error.prepare': '无法准备永久删除，请重试。',
+  'delete_session.error.confirm': '无法永久删除此会话，请重试。',
+  'delete_session.error.scope_changed':
+    '自预览以来该会话的侧边对话或 Worktree 已发生变化，请重新确认后再删除。',
+  'delete_session.error.active_fork': '请等待当前进行中的会话分叉完成后，再永久删除此会话。',
+  'delete_session.blocked.too_many_active_tasks':
+    '该会话及其侧边对话当前有超过 5 个进行中的任务，请等待任务完成后再永久删除。尚未停止任何任务。',
+  'delete_session.blocked.unsupported_active_work':
+    '请等待当前进行中的代理操作（恢复、分叉、重建、后台任务或未确认结束）完成后再永久删除。尚未停止任何任务。',
+  'delete_session.blocked.worktree_busy':
+    '请等待当前 Worktree 的 Git 操作完成后再永久删除。尚未停止任何任务。',
+  'delete_session.blocked.recovery_required':
+    '请先处理该工作区未完成的恢复记录，再永久删除此会话。尚未停止任何任务。',
+  'delete_session.confirm.title': '永久删除此会话？',
+  'delete_session.confirm.title_blocked': '暂时无法删除',
+  'delete_session.confirm.title_deleting': '正在永久删除会话…',
+  'delete_session.confirm.title_deleting_wt': '正在永久删除会话并移除 Worktree…',
+  'delete_session.confirm.close_aria': '关闭删除确认',
+  'delete_session.confirm.warn_no_side_chats':
+    '此操作不可撤销，无法通过归档恢复。将永久清除该会话在 Pact 内的全部对话、方案、评论与审查记录；外部 CLI 本地文件不受影响。',
+  'delete_session.confirm.warn_with_side_chats': {
+    other:
+      '此操作不可撤销，无法通过归档恢复。将永久清除该会话（含 {count} 个侧边对话）在 Pact 内的全部对话、方案、评论与审查记录；外部 CLI 本地文件不受影响。',
+  },
+  'delete_session.confirm.desc_deleting': '正在停止进行中的任务并永久清除 Pact 内保存的会话数据…',
+  'delete_session.confirm.desc_deleting_wt':
+    '正在停止进行中的任务、移除磁盘上的 Worktree 并永久清除会话数据…',
+  'delete_session.confirm.active_tasks_notice': '以下进行中的任务将在永久删除前被停止。',
+  'delete_session.confirm.wt_keep_desc': '仅删除 Pact 会话记录，本地分支与目录原样保留。',
+  'delete_session.confirm.wt_remove_title': '同时移除磁盘上的 Worktree',
+  'delete_session.confirm.wt_remove_desc': '从磁盘删除此独立检出目录，移除后不可恢复。',
+  'delete_session.confirm.cta_delete': '永久删除会话',
+  'delete_session.confirm.cta_stop_delete': '停止并永久删除',
+  'delete_session.confirm.cta_delete_wt': '永久删除并移除 Worktree',
+  'delete_session.confirm.cta_stop_delete_wt': '停止、删除并移除 Worktree',
+  'delete_session.confirm.cta_deleting': '正在删除…',
 }

@@ -8,7 +8,9 @@ import {
   frozenSkillInvocationSchema,
   NATIVE_PERMISSION_REQUESTS,
   nativePermissionRequestSchema,
+  originCrossSessionSchema,
   originSideChatSchema,
+  type OriginCrossSession,
   skillSelectionsSchema,
   storedCommentAnchor,
   workspaceRestoreMessageMetaSchema,
@@ -350,6 +352,41 @@ export function toOriginSideChat(
       : {}),
   }
   return { originSideChat: next }
+}
+
+export function toOriginCrossSession(
+  row: {
+    originCrossSessionJson?: string | null
+  },
+  liveCrossSessionSources?: ReadonlyMap<string, { readonly title: string }>,
+): Pick<ConversationMessage, 'originCrossSession'> {
+  if (!row.originCrossSessionJson) return {}
+  let parsedJson: unknown
+  try {
+    parsedJson = JSON.parse(row.originCrossSessionJson)
+  } catch {
+    return {}
+  }
+  const parsed = originCrossSessionSchema.safeParse(parsedJson)
+  if (!parsed.success) return {}
+  if (!liveCrossSessionSources) {
+    return { originCrossSession: parsed.data }
+  }
+  const live = liveCrossSessionSources.get(parsed.data.sourceSessionId)
+  if (!live) {
+    return {
+      originCrossSession: {
+        ...parsed.data,
+        sourceDeleted: true,
+      },
+    }
+  }
+  const next: OriginCrossSession = {
+    ...parsed.data,
+    sourceSessionTitle: live.title,
+  }
+  delete next.sourceDeleted
+  return { originCrossSession: next }
 }
 
 export function toWorkspaceRestore(

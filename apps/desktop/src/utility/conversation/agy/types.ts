@@ -19,9 +19,10 @@ import type {
   NativeInitializationWitness,
   NativeProbeResult,
   NormalizedAgentEvent,
-  PactMcpServerName,
   SessionPermissionMode,
 } from '@pact/contracts'
+
+import { PACT_MCP_SERVER_NAMES, type PactMcpServerName } from '@pact/contracts'
 
 import type { LogicalIpcWorkerTraffic } from '../../../shared/logical-ipc-traffic'
 import type {
@@ -126,7 +127,10 @@ export function buildAgyTieredMcpServerName(serverTier: PactMcpServerName, runId
   const digest = createHash('sha256')
     .update(`pact-agy-mcp-server-v2:${serverTier}:${runId}`)
     .digest('hex')
-  return `${serverTier}_${digest.slice(0, 10)}`
+  // Keep every registered `mcp_<server>_<tool>` strictly <= 64 chars (e.g.
+  // `mcp_pact_specialist_direct_<8hex>_propose_lead_session_action` = 63 chars).
+  const suffixLength = serverTier === PACT_MCP_SERVER_NAMES.specialistDirect ? 8 : 10
+  return `${serverTier}_${digest.slice(0, suffixLength)}`
 }
 
 export interface AgyCompletedPactPublishPlanCall {

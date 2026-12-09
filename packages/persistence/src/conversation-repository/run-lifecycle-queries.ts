@@ -15,12 +15,14 @@ import {
   isCollaborationOpenMode,
   LEAD_ROLE_ID,
   MAX_COMMENTS_PER_MESSAGE,
+  originCrossSessionSchema,
   originSideChatSchema,
   pactCommandRouteAllowed,
   parseComposerCommandPrefix,
   workspaceChangeSetSchema,
   workspaceRestoreMessageMetaSchema,
   type AgentRun,
+  type ComposerCommandPrefix,
   type ConversationMessageRoute,
   type ConversationPatch,
   type RuntimeAgentId,
@@ -54,6 +56,10 @@ import {
   workspaceChangeSets,
 } from '../schema/index.js'
 import { syncMessageSearchDocTx, syncSessionSearchDocTx } from '../search-index-mutations.js'
+import {
+  handOffLeadHandoffProposalTx,
+  supersedePendingLeadHandoffProposalsTx,
+} from '../session-control-queries.js'
 import {
   allocateSessionMessageSequence,
   finalizeMainSyncBackReceipt,
@@ -95,7 +101,29 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
     throw new RunOperationConflictError('Declared information belongs to a new ordinary Send only.')
   const existing = repo.submittedRunReceipt(input)
   if (existing) return existing
-  const commandPrefix = parseComposerCommandPrefix(input.content, input.skills)
+  const receivedMeta = input.receivedInputId
+    ? storedReceivedMetadata(
+        repo.database
+          .select({ json: collaborationInputs.metadataJson })
+          .from(collaborationInputs)
+          .where(eq(collaborationInputs.id, input.receivedInputId))
+          .get()!.json,
+      )
+    : undefined
+  const effectiveOriginSideChat = input.originSideChat
+    ? originSideChatSchema.parse(input.originSideChat)
+    : receivedMeta?.originSideChat
+  const effectiveOriginCrossSession = input.originCrossSession
+    ? originCrossSessionSchema.parse(input.originCrossSession)
+    : receivedMeta?.originCrossSession
+  if (effectiveOriginSideChat && effectiveOriginCrossSession) {
+    throw new RunOperationConflictError(
+      'A message cannot carry both side-chat and cross-session origin metadata.',
+    )
+  }
+  const commandPrefix: ComposerCommandPrefix = effectiveOriginCrossSession
+    ? { skills: [], argumentsStart: 0 }
+    : parseComposerCommandPrefix(input.content, input.skills)
   if (commandPrefix.error && !input.collaboration && !input.sourceMessageId) {
     throw new RunOperationConflictError(commandPrefix.error)
   }
@@ -119,18 +147,8 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
   const unfrozenRun =
     !input.sourceMessageId && !input.receivedInputId && !input.collaborationActionReceiptId
   let replacedTaskRunId: string | undefined
-  const receivedMeta = input.receivedInputId
-    ? storedReceivedMetadata(
-        repo.database
-          .select({ json: collaborationInputs.metadataJson })
-          .from(collaborationInputs)
-          .where(eq(collaborationInputs.id, input.receivedInputId))
-          .get()!.json,
-      )
-    : undefined
-  const effectiveOriginSideChat = input.originSideChat
-    ? originSideChatSchema.parse(input.originSideChat)
-    : receivedMeta?.originSideChat
+  let supersededHandoffRunIds: string[] = []
+  const isExternalOrigin = Boolean(input.originSideChat || effectiveOriginCrossSession)
   const freezeDrafts = receivedMeta
     ? (receivedMeta.freezeDrafts ?? true)
     : (input.freezeDrafts ?? !input.preserveDraftComments)
@@ -286,7 +304,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
       if (
         freezeDrafts &&
         !input.receivedInputId &&
-        !input.originSideChat &&
+        !isExternalOrigin &&
         session.commentsRevision !== input.expectedCommentsRevision
       ) {
         throw new RunOperationConflictError('Comment drafts changed. Refresh and try again.')
@@ -309,7 +327,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         freezeDrafts ? undefined : sql`0`,
         input.receivedInputId
           ? eq(anchoredComments.pendingReceiptId, input.receivedInputId)
-          : input.originSideChat
+          : isExternalOrigin
             ? eq(anchoredComments.pendingReceiptId, input.clientMessageId)
             : and(
                 isNull(anchoredComments.sentWithMessageId),
@@ -346,9 +364,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         repo.consumeQueuedReturn(input.sessionId, input.queueReturnOperationId)
       const returnId =
         input.returnedInputOperationId ??
-        (!input.preserveDraftComments
-          ? repo.rebuildInputRecovery(input.sessionId)?.operationId
-          : undefined)
+        (freezeDrafts ? repo.rebuildInputRecovery(input.sessionId)?.operationId : undefined)
       if (returnId) {
         const returned = repo.verifyReturnedInput(returnId, input.sessionId)
         if (input.returnedInputOperationId && returned.record.state !== 'installed')
@@ -375,7 +391,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           received.id !== input.receivedInputId ||
           received.state !== 'accepted' ||
           received.queueState !== 'queued' ||
-          (!session.queueEnabled && !input.collaboration) ||
+          (!session.queueEnabled && !input.collaboration && !effectiveOriginCrossSession) ||
           session.queuePauseReason
         )
           throw new RunOperationConflictError('This received input is no longer eligible.')
@@ -537,6 +553,9 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           originSideChatJson: effectiveOriginSideChat
             ? JSON.stringify(effectiveOriginSideChat)
             : null,
+          originCrossSessionJson: effectiveOriginCrossSession
+            ? JSON.stringify(effectiveOriginCrossSession)
+            : null,
           content: input.content,
           state: 'complete',
           sequence: messageSequence,
@@ -662,6 +681,9 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
               return { model: revRow.leadModel, effort: revRow.leadEffort }
             })()
           : undefined
+      supersededHandoffRunIds = input.leadHandoffRunId
+        ? handOffLeadHandoffProposalTx(transaction, input.sessionId, input.leadHandoffRunId)
+        : supersedePendingLeadHandoffProposalsTx(transaction, input.sessionId)
       transaction
         .insert(agentRuns)
         .values({
@@ -746,7 +768,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         messageId: userMessageId,
         ...(input.receivedInputId
           ? { pendingReceiptId: input.receivedInputId }
-          : input.originSideChat
+          : isExternalOrigin
             ? { pendingReceiptId: input.clientMessageId }
             : {}),
         preserveDraftComments: !freezeDrafts,
@@ -853,7 +875,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         .set({
           status: 'discussing',
           commentsRevision:
-            freezeDrafts && !input.originSideChat
+            freezeDrafts && !isExternalOrigin
               ? session.commentsRevision + 1
               : session.commentsRevision,
           ...(input.suggestedTitle
@@ -905,7 +927,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         }),
         createdAt,
       })
-      return freezeDrafts && !input.originSideChat
+      return freezeDrafts && !isExternalOrigin
         ? session.commentsRevision + 1
         : session.commentsRevision
     },
@@ -915,11 +937,17 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
   if (!run) throw new Error('Agent Run was not created.')
   // The mounted footer of the replaced task re-reads its ended state from this related Run.
   const endedRun = replacedTaskRunId ? findRun(repo, replacedTaskRunId) : undefined
-  const relatedRuns = endedRun ? [endedRun] : []
+  const relatedRuns = [
+    ...(endedRun ? [endedRun] : []),
+    ...supersededHandoffRunIds
+      .filter((id) => id !== run.id && id !== endedRun?.id)
+      .map((id) => findRun(repo, id))
+      .filter((entry): entry is AgentRun => Boolean(entry)),
+  ]
   return {
     run,
     patch: repo.createPatch(input.sessionId, {
-      resync: { messages: false, drafts: !input.originSideChat, activityRunIds: [] },
+      resync: { messages: false, drafts: !isExternalOrigin, activityRunIds: [] },
       messages: [repo.messageChange(userMessageId, 'replace', input.content)],
       runs: [run, ...relatedRuns],
       comments: {
@@ -927,7 +955,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         upserts: [],
         removedIds: [],
         ...(freezeDrafts &&
-        !input.originSideChat &&
+        !isExternalOrigin &&
         input.commentIds.length > 0 &&
         input.commentIds.length <= MAX_COMMENTS_PER_MESSAGE
           ? { sent: { messageId: userMessageId, commentIds: input.commentIds } }
@@ -1173,8 +1201,17 @@ export function cancelPendingRoutedContinuation(
   sessionId: string,
   reason = 'user_cancelled',
 ): ConversationPatch {
-  const id = repo.database.transaction(() => retirePendingRoute(repo, sessionId, reason))
-  return repo.createPatch(sessionId, { messages: id ? [repo.messageChange(id, 'metadata')] : [] })
+  const { id, supersededHandoffRunIds } = repo.database.transaction((transaction) => ({
+    id: retirePendingRoute(repo, sessionId, reason),
+    supersededHandoffRunIds: supersedePendingLeadHandoffProposalsTx(transaction, sessionId),
+  }))
+  const runs = supersededHandoffRunIds
+    .map((runId) => repo.findRun(runId))
+    .filter((entry): entry is AgentRun => Boolean(entry))
+  return repo.createPatch(sessionId, {
+    messages: id ? [repo.messageChange(id, 'metadata')] : [],
+    ...(runs.length > 0 ? { runs } : {}),
+  })
 }
 
 /** Called inside the fact transaction: recovery must never leave queued User input behind. */

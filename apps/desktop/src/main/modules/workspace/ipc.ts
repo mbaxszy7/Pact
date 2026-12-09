@@ -25,6 +25,8 @@ import {
   worktreeSquashMergeInputSchema,
   worktreeUndoMergeInputSchema,
   sessionArchiveInputSchema,
+  sessionDeleteConfirmInputSchema,
+  sessionDeletePrepareInputSchema,
   sessionPinInputSchema,
   sessionSidebarHiddenInputSchema,
   sessionCatalogPageInputSchema,
@@ -436,6 +438,28 @@ export function registerWorkspaceIpcHandlers(
       : Promise.resolve({
           ok: false as const,
           error: { code: 'VALIDATION' as const, message: 'Choose a valid Session.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionDeletePrepare, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionDeletePrepareInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.prepareDeleteSession
+      ? utilityClient.prepareDeleteSession(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Session to delete.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionDeleteConfirm, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionDeleteConfirmInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.confirmDeleteSession
+      ? utilityClient.confirmDeleteSession(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Session to delete.' },
         })
   })
 
@@ -881,6 +905,8 @@ export function registerWorkspaceIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.sessionMarkRead)
     ipcMain.removeHandler(IPC_CHANNELS.sessionArchive)
     ipcMain.removeHandler(IPC_CHANNELS.sessionRestore)
+    ipcMain.removeHandler(IPC_CHANNELS.sessionDeletePrepare)
+    ipcMain.removeHandler(IPC_CHANNELS.sessionDeleteConfirm)
     ipcMain.removeHandler(IPC_CHANNELS.sessionSidebarHiddenSet)
     ipcMain.removeHandler(IPC_CHANNELS.sessionPinSet)
     ipcMain.removeHandler(IPC_CHANNELS.projectSessionDefaultsGet)

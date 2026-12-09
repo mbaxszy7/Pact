@@ -182,6 +182,7 @@ export function liveWorkflowHandoffs(
     role: string
     runId?: string | null
     originSideChatJson?: string | null
+    originCrossSessionJson?: string | null
     skillInvocationJson?: string | null
     skillsJson?: string | null
   }>,
@@ -193,6 +194,7 @@ export function liveWorkflowHandoffs(
       row.role !== 'user' ||
       !row.runId ||
       row.originSideChatJson ||
+      row.originCrossSessionJson ||
       row.skillInvocationJson ||
       row.skillsJson
     ) {

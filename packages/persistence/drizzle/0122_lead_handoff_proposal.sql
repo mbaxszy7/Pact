@@ -1,0 +1,3 @@
+ALTER TABLE `agent_runs` ADD `lead_handoff_proposal_json` text CHECK (`lead_handoff_proposal_json` IS NULL OR length(CAST(`lead_handoff_proposal_json` AS BLOB)) <= 4096);--> statement-breakpoint
+ALTER TABLE `agent_runs` ADD `lead_handoff_state` text CHECK (`lead_handoff_state` IS NULL OR `lead_handoff_state` IN ('pending', 'handed_off', 'dismissed', 'superseded'));--> statement-breakpoint
+CREATE INDEX `agent_runs_session_pending_handoff_idx` ON `agent_runs` (`session_id`) WHERE "agent_runs"."lead_handoff_state" = 'pending';

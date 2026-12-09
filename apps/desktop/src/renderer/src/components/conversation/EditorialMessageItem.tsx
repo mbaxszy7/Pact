@@ -1,4 +1,5 @@
 import {
+  ArrowUpRight,
   Check,
   ChevronDown,
   ChevronRight,
@@ -64,6 +65,7 @@ import { ConversationImages } from './ConversationImages'
 import { LargeMessagePreview } from './LargeBodyPreview'
 import { MessageMarkdown, type ProjectFileTarget } from './MessageMarkdown'
 import { SentComments } from './SentComments'
+import { SessionControlReceiptList } from './SessionControlReceiptRow'
 import { formatCompactDuration, formatCompactTokens } from './SessionUsageControl'
 
 export interface ConversationTranscriptRow {
@@ -111,6 +113,7 @@ export interface EditorialMessageItemProps {
   onCreatePlanComment: (selection: PlanTextSelection | ReportTextSelection) => void
   onAskInSideChat?: ((selection: MessageTextSelection) => void) | undefined
   onOpenSideChat?: ((sideChatId: string) => void) | undefined
+  onOpenSession?: ((sessionId: string, projectId?: string) => void) | undefined
   resolveSideChatTitle?: ((sideChatId: string, fallbackTitle: string) => string) | undefined
   onOpenComment: (comment: AnchoredComment) => void
   onOpenGallery: (images: ConversationImage[], initialId: string) => void
@@ -305,6 +308,7 @@ export function EditorialMessageItem({
   onCreatePlanComment,
   onAskInSideChat,
   onOpenSideChat,
+  onOpenSession,
   resolveSideChatTitle,
   onOpenComment,
   onOpenGallery,
@@ -494,6 +498,12 @@ export function EditorialMessageItem({
               available={Boolean(activitiesByRun.get(placeholderRun.id)?.length)}
               history={history}
               onRead={onBeginDetailRead}
+            />
+            <SessionControlReceiptList
+              actions={(snapshot?.sessionControlActions ?? []).filter(
+                (action) => action.sourceRunId === placeholderRun.id,
+              )}
+              onOpenSession={onOpenSession}
             />
           </div>
           {runActive ? (
@@ -700,6 +710,13 @@ export function EditorialMessageItem({
   const showUserSideChatBadge = Boolean(
     !isSideChat && isUser && message.originSideChat && onOpenSideChat,
   )
+  const crossSessionOrigin = !isSideChat && isUser ? message.originCrossSession : undefined
+  const runSessionControlActions =
+    !isUser && ownsRunActivity && activityRunId
+      ? (snapshot?.sessionControlActions ?? []).filter(
+          (action) => action.sourceRunId === activityRunId || action.sourceMessageId === message.id,
+        )
+      : []
   const workflowHandoff =
     isUser &&
     !messageMeta?.oversized &&
@@ -851,17 +868,66 @@ export function EditorialMessageItem({
         <div className="group/message flex min-w-0 flex-col">
           <div
             data-pact-message-bubble
+            data-pact-cross-session-origin={crossSessionOrigin?.kind}
             className={
               isUser
-                ? 'rounded-2xl bg-speaker-user px-4 py-2.5 text-primary'
+                ? crossSessionOrigin
+                  ? 'rounded-2xl border border-xmsg-border bg-xmsg-bg px-4 py-2.5 text-primary'
+                  : 'rounded-2xl bg-speaker-user px-4 py-2.5 text-primary'
                 : 'rounded-message px-0.5 py-0.5 text-primary'
             }
           >
             {isUser ? (
               <>
                 <span className="sr-only">{t('conversation.role.you')}</span>
-                {replyRecipientBadge || showUserSideChatBadge ? (
+                {crossSessionOrigin || replyRecipientBadge || showUserSideChatBadge ? (
                   <div className="mb-1.5 flex min-w-0 flex-wrap items-center gap-1.5 text-caption">
+                    {crossSessionOrigin
+                      ? (() => {
+                          const sourceDisplay =
+                            crossSessionOrigin.crossProject && crossSessionOrigin.sourceProjectName
+                              ? `${crossSessionOrigin.sourceProjectName} / ${crossSessionOrigin.sourceSessionTitle}`
+                              : crossSessionOrigin.sourceSessionTitle
+                          const label = t('conversation.cross_session.from', {
+                            source: sourceDisplay,
+                          })
+                          return !crossSessionOrigin.sourceDeleted && onOpenSession ? (
+                            <button
+                              type="button"
+                              data-pact-cross-session-chip
+                              className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded py-0.5 text-caption font-medium text-xmsg-chip-fg transition-colors hover:underline focus-visible:outline-2 focus-visible:outline-focus"
+                              title={t('conversation.cross_session.open_source_title', {
+                                title: sourceDisplay,
+                              })}
+                              onClick={() =>
+                                onOpenSession(
+                                  crossSessionOrigin.sourceSessionId,
+                                  crossSessionOrigin.sourceProjectId,
+                                )
+                              }
+                            >
+                              <ArrowUpRight
+                                aria-hidden="true"
+                                className="size-3 shrink-0"
+                                strokeWidth={2}
+                              />
+                              <span className="truncate">{label}</span>
+                            </button>
+                          ) : (
+                            <span
+                              data-pact-cross-session-chip
+                              title={
+                                crossSessionOrigin.sourceDeleted
+                                  ? t('conversation.cross_session.deleted_title')
+                                  : undefined
+                              }
+                              className="inline-flex max-w-full items-center py-0.5 text-caption font-medium text-tertiary"
+                            >
+                              <span className="truncate">{label}</span>
+                            </span>
+                          )
+                        })()
+                      : null}
                     {replyRecipientBadge ? (
                       <span
                         className="rounded-md bg-accent-soft px-1.5 py-0.5 font-mono text-[11px] font-medium text-focus"
@@ -988,6 +1054,12 @@ export function EditorialMessageItem({
                   }
                   onNext={() => history.loadCommentPage?.(message.id)}
                   onFirst={() => history.loadCommentPage?.(message.id, true)}
+                />
+              ) : null}
+              {runSessionControlActions.length > 0 ? (
+                <SessionControlReceiptList
+                  actions={runSessionControlActions}
+                  onOpenSession={onOpenSession}
                 />
               ) : null}
             </div>

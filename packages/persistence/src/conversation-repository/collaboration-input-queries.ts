@@ -14,6 +14,7 @@ import {
   collaborationWorkflowInputBasis,
   LEAD_ROLE_ID,
   MAX_COMMENTS_PER_MESSAGE,
+  originCrossSessionSchema,
   originSideChatSchema,
   pactCommandRouteAllowed,
   parseComposerCommandPrefix,
@@ -22,7 +23,9 @@ import {
   type CollaborationAskRef,
   type CollaborationReplyIntentBasis,
   type CollaborationTask,
+  type ComposerCommandPrefix,
   type ConversationPatch,
+  type OriginCrossSession,
   type OriginSideChat,
   type RuntimeAgentId,
 } from '@pact/contracts'
@@ -45,6 +48,7 @@ import {
   sessionSettingsRevisions,
   workflowTurns,
 } from '../schema/index.js'
+import { handOffLeadHandoffProposalTx } from '../session-control-queries.js'
 import {
   finalizeMainSyncBackReceipt,
   recoverIncompleteSyncMainOperations,
@@ -370,6 +374,10 @@ export function receiveCollaborationInput(
   anchorRunId?: string,
   options?: {
     originSideChat?: OriginSideChat
+    originCrossSession?: OriginCrossSession
+    initialQueueState?: 'queued' | 'paused'
+    initialQueueReason?: string
+    initialQueueReasonCode?: 'cross_session_permission'
     syncMainOperationId?: string
     targetRoleId?: string
     targetRoleSlug?: string
@@ -380,6 +388,20 @@ export function receiveCollaborationInput(
     const originSideChat = options?.originSideChat
       ? originSideChatSchema.parse(options.originSideChat)
       : undefined
+    const originCrossSession = options?.originCrossSession
+      ? originCrossSessionSchema.parse(options.originCrossSession)
+      : undefined
+    if (originSideChat && originCrossSession) {
+      throw new RunOperationConflictError(
+        'A message cannot carry both side-chat and cross-session origin metadata.',
+      )
+    }
+    const isExternalOrigin = Boolean(originSideChat || originCrossSession)
+    const initialQueueState = options?.initialQueueState ?? 'queued'
+    const initialQueueReason =
+      initialQueueState === 'paused' ? (options?.initialQueueReason?.slice(0, 512) ?? null) : null
+    const initialQueueReasonCode =
+      initialQueueState === 'paused' ? options?.initialQueueReasonCode : undefined
     const priorReceipt = receivedInputReceipt(
       repo,
       input.sessionId,
@@ -409,11 +431,12 @@ export function receiveCollaborationInput(
       .get()
     if (
       !session ||
-      (!originSideChat && session.commentsRevision !== input.expectedCommentsRevision)
+      (!isExternalOrigin && session.commentsRevision !== input.expectedCommentsRevision)
     )
       throw new RunOperationConflictError('Comment drafts changed before receipt.')
     if (
       !session.queueEnabled &&
+      !originCrossSession &&
       (!collaboration(repo, input.sessionId) ||
         collaboration(repo, input.sessionId)?.status === 'complete')
     )
@@ -429,7 +452,7 @@ export function receiveCollaborationInput(
       .where(
         and(
           eq(anchoredComments.sessionId, input.sessionId),
-          originSideChat
+          isExternalOrigin
             ? eq(anchoredComments.pendingReceiptId, input.clientMessageId)
             : and(
                 isNull(anchoredComments.sentWithMessageId),
@@ -455,7 +478,10 @@ export function receiveCollaborationInput(
     if (source.hash !== body.hash)
       throw new RunOperationConflictError('The received body changed after sealing.')
     assertDecisionInput(repo, { ...input, content: source.text })
-    const prefix = parseComposerCommandPrefix(source.text, input.skills)
+    // Cross-session prose is untrusted generated text and must stay literal Lead input.
+    const prefix: ComposerCommandPrefix = originCrossSession
+      ? { skills: [], argumentsStart: 0 }
+      : parseComposerCommandPrefix(source.text, input.skills)
     if (prefix.error) throw new RunOperationConflictError(prefix.error)
     if (
       input.askOnly &&
@@ -580,7 +606,9 @@ export function receiveCollaborationInput(
           })()
         : undefined)
     const task =
-      !workflowCommand && (!anchor || anchorTaskId === candidate?.id) ? candidate : undefined
+      !originCrossSession && !workflowCommand && (!anchor || anchorTaskId === candidate?.id)
+        ? candidate
+        : undefined
     assertTaskReplacement(repo, input, workflowCommand)
     if (
       (task && input.route && prefix.route && !isDeepStrictEqual(input.route, prefix.route)) ||
@@ -687,6 +715,8 @@ export function receiveCollaborationInput(
       replyToDecision: input.replyToDecision,
       replaceTask: input.replaceTask,
       ...(originSideChat ? { originSideChat } : {}),
+      ...(originCrossSession ? { originCrossSession } : {}),
+      ...(initialQueueReasonCode ? { pauseReasonCode: initialQueueReasonCode } : {}),
     })
     if (Buffer.byteLength(metadata) > 64 * 1024)
       throw new RunOperationConflictError('Received metadata exceeds 64 KiB.')
@@ -698,7 +728,7 @@ export function receiveCollaborationInput(
       actor,
       ...(task && !askOnly ? { taskId: task.id } : {}),
       inputId,
-      ...(originSideChat ? { pendingReceiptId: input.clientMessageId } : {}),
+      ...(isExternalOrigin ? { pendingReceiptId: input.clientMessageId } : {}),
       preserveDraftComments: !freezeDrafts,
       ...(input.batchId ? { batchId: input.batchId } : {}),
     })
@@ -709,6 +739,7 @@ export function receiveCollaborationInput(
         sessionId: input.sessionId,
         taskId: task?.id ?? null,
         anchorRunId:
+          anchorRunId ??
           task?.runId ??
           repo.database
             .select({ id: agentRuns.id })
@@ -723,8 +754,8 @@ export function receiveCollaborationInput(
           input.clientMessageId,
         preview: repo.receivedBodyPreview(body.id),
         queueRevision: session.queueRevision + 1,
-        queueState: 'queued',
-        queueReason: null,
+        queueState: initialQueueState,
+        queueReason: initialQueueReason,
         inputId,
         digest: body.hash,
         actor,
@@ -740,7 +771,7 @@ export function receiveCollaborationInput(
       .set({ pendingReceiptId: input.clientMessageId })
       .where(eq(conversationBodyInputs.id, inputId))
       .run()
-    if (commentCount && !originSideChat)
+    if (commentCount && !isExternalOrigin)
       repo.database
         .update(anchoredComments)
         .set({ pendingReceiptId: input.clientMessageId })
@@ -766,9 +797,11 @@ export function receiveCollaborationInput(
     repo.database
       .update(sessions)
       .set({
-        commentsRevision: originSideChat ? session.commentsRevision : session.commentsRevision + 1,
+        commentsRevision: isExternalOrigin
+          ? session.commentsRevision
+          : session.commentsRevision + 1,
         queueRevision: session.queueRevision + 1,
-        queuePauseReason: null,
+        queuePauseReason: initialQueueReason,
       })
       .where(eq(sessions.id, input.sessionId))
       .run()
@@ -816,16 +849,23 @@ export function receiveCollaborationInput(
       }
       repo.registerWorkflowInput(input.sessionId, input.clientMessageId, askOnly)
     }
+    const handoffUpdatedRunIds = input.leadHandoffRunId
+      ? handOffLeadHandoffProposalTx(repo.database, input.sessionId, input.leadHandoffRunId)
+      : []
+    const patchRuns = [
+      ...(task ? [repo.findRun(task.runId)] : []),
+      ...handoffUpdatedRunIds.filter((id) => id !== task?.runId).map((id) => repo.findRun(id)),
+    ].filter((entry): entry is NonNullable<typeof entry> => Boolean(entry))
     return repo.createPatch(input.sessionId, {
       receivedInputIds: [input.clientMessageId],
       ...(waitingForWork ? { queuedInputIds: [input.clientMessageId] } : {}),
-      resync: { messages: false, drafts: !originSideChat, activityRunIds: [] },
-      runs: task ? [repo.findRun(task.runId)!] : [],
+      resync: { messages: false, drafts: !isExternalOrigin, activityRunIds: [] },
+      runs: patchRuns,
       comments: {
-        revision: originSideChat ? session.commentsRevision : session.commentsRevision + 1,
+        revision: isExternalOrigin ? session.commentsRevision : session.commentsRevision + 1,
         upserts: [],
         removedIds:
-          !originSideChat && input.commentIds.length <= MAX_COMMENTS_PER_MESSAGE
+          !isExternalOrigin && input.commentIds.length <= MAX_COMMENTS_PER_MESSAGE
             ? input.commentIds
             : [],
       },

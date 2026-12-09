@@ -75,6 +75,7 @@ export interface CodexLoadedThreadOwner {
   readonly externalMcpDisabled: boolean
   readonly loadedWithExternalMcpServers: boolean
   readonly sideChat: boolean
+  readonly sessionControlMask?: string | undefined
 }
 
 export interface CodexSettingsBarrier {

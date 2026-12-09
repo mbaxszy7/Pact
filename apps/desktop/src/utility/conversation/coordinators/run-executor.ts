@@ -10,6 +10,7 @@ import type { AgentRun, RuntimeAgentId, SessionSettings } from '@pact/contracts'
 
 import {
   isCollaborationOpenMode,
+  isLeadSessionControlWriteStageAllowed,
   LEAD_ROLE_ID,
   deriveRolePersistence,
   nativeBackgroundReportIdentitySchema,
@@ -32,7 +33,11 @@ import {
   NativeThreadOccupiedError,
   PermissionModeRejectedError,
 } from '../agent-execution-error'
-import { collaborationReadOnly, collaborationReviewMode } from '../collaboration-prompt'
+import {
+  collaborationInputResultAllowed,
+  collaborationReadOnly,
+  collaborationReviewMode,
+} from '../collaboration-prompt'
 import {
   resolveSessionRoleConfig,
   type ActiveExecution,
@@ -1527,6 +1532,54 @@ export class RunExecutor {
           requestUserInput: (request, ioSignal) =>
             this.core.interactions.requestNativeUserInput(interactionOwner(), request, ioSignal),
         },
+        sessionControl: this.core.sessionControlTools.createPortForRun({
+          sessionId: run.sessionId,
+          runId: run.id,
+          roleId: effectiveRoleId,
+          subagentDepth: effectiveSubagentDepth,
+          isSideChat,
+          delegationId: run.delegationId,
+          hasReviewTool:
+            collaborationReviewMode(
+              promptEnvelope.collaboration,
+              promptEnvelope.collaborationAuthorization,
+            ) ||
+            collaborationInputResultAllowed(
+              promptEnvelope.collaboration,
+              promptEnvelope.collaborationAuthorization,
+            ),
+          canOrganize:
+            effectiveRoleId === LEAD_ROLE_ID &&
+            !isSideChat &&
+            effectiveSubagentDepth === 0 &&
+            !run.delegationId,
+          canCreateOrMessage:
+            effectiveRoleId === LEAD_ROLE_ID &&
+            !isSideChat &&
+            effectiveSubagentDepth === 0 &&
+            !run.delegationId &&
+            isLeadSessionControlWriteStageAllowed({
+              stage: promptEnvelope.collaboration?.stage,
+              openMode: promptEnvelope.collaboration
+                ? isCollaborationOpenMode(promptEnvelope.collaboration)
+                : undefined,
+              replyIntentKind: promptEnvelope.collaborationAuthorization?.replyIntentBasis?.kind,
+              isReviewCommand:
+                collaborationReviewMode(
+                  promptEnvelope.collaboration,
+                  promptEnvelope.collaborationAuthorization,
+                ) ||
+                collaborationInputResultAllowed(
+                  promptEnvelope.collaboration,
+                  promptEnvelope.collaborationAuthorization,
+                ),
+            }),
+          sourcePermissionMode: run.permissionMode,
+          sourceReadOnly:
+            effectiveTurnWriteAccess === 'read_only' || effectiveRoleCapability === 'read_only',
+          runSignal: signal,
+          isTurnActive: () => stillOwned() && !signal.aborted,
+        }),
       }
 
       const runInput: AgentRunInput = {

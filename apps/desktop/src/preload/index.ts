@@ -51,6 +51,9 @@ import {
   sessionReminderActionResultSchema,
   sessionReminderStateSchema,
   sessionCatalogChangeSchema,
+  sessionCatalogPushEventSchema,
+  sessionDeletePreviewSchema,
+  sessionDeleteReceiptSchema,
   providerUsageCancelInputSchema,
   providerUsageCancelResultSchema,
   providerUsageReadInputSchema,
@@ -269,6 +272,12 @@ const onSessionReminderChanged = eventSubscription(
   'business',
 )
 
+const onSessionCatalogChanged = eventSubscription(
+  IPC_CHANNELS.sessionCatalogChanged,
+  sessionCatalogPushEventSchema,
+  'business',
+)
+
 const onTerminalOutputFallback = eventSubscription(
   IPC_CHANNELS.terminalOutput,
   terminalOutputEventSchema,
@@ -344,6 +353,7 @@ const bridge: DesktopBridge = {
     ),
   onNativeQuitStateChanged,
   onSessionReminderChanged,
+  onSessionCatalogChanged,
   viewSessionReminder: async (input) =>
     rpcResultSchema(sessionReminderActionResultSchema).parse(
       await invoke(IPC_CHANNELS.sessionReminderView, sessionReminderActionSchema.parse(input)),
@@ -505,6 +515,22 @@ const bridge: DesktopBridge = {
       ? invoke(IPC_CHANNELS.sessionArchive, sessionId, operationId, worktreeDisposition)
       : invoke(IPC_CHANNELS.sessionArchive, sessionId, operationId),
   restoreSession: (sessionId) => invoke(IPC_CHANNELS.sessionRestore, sessionId),
+  prepareDeleteSession: async (input) => {
+    const result = rpcResultSchema(sessionDeletePreviewSchema).safeParse(
+      await invoke(IPC_CHANNELS.sessionDeletePrepare, input),
+    )
+    return result.success
+      ? result.data
+      : { ok: false, error: { code: 'INTERNAL', message: 'Invalid delete session preview.' } }
+  },
+  confirmDeleteSession: async (input) => {
+    const result = rpcResultSchema(sessionDeleteReceiptSchema).safeParse(
+      await invoke(IPC_CHANNELS.sessionDeleteConfirm, input),
+    )
+    return result.success
+      ? result.data
+      : { ok: false, error: { code: 'INTERNAL', message: 'Invalid delete session receipt.' } }
+  },
   listProjectWorktrees: async (input) => {
     const result = rpcResultSchema(projectWorktreeOverviewSchema).safeParse(
       await invoke(IPC_CHANNELS.projectWorktreesList, input),
@@ -614,6 +640,7 @@ const bridge: DesktopBridge = {
   actOnCollaboration: (input) => invoke(IPC_CHANNELS.collaborationAction, input),
   respondRoleDelegation: (input) => invoke(IPC_CHANNELS.delegationRespond, input),
   revokeDelegationPolicy: (input) => invoke(IPC_CHANNELS.delegationPolicyRevoke, input),
+  resolveLeadHandoffProposal: (input) => invoke(IPC_CHANNELS.conversationResolveLeadHandoff, input),
   getConversation: (input) => invoke(IPC_CHANNELS.conversationGet, input),
   setConversationInterest: (sessionId, generation) =>
     invoke(

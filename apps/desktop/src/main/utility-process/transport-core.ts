@@ -25,6 +25,7 @@ import {
   type RpcResult,
   type RuntimeHealth,
   type RuntimeStartupFailure,
+  type SessionCatalogPushEvent,
   type SessionNotificationEvent,
   type TerminalOutputEvent,
   type TerminalPortRevokedEvent,
@@ -64,7 +65,8 @@ export interface UtilityProcessStartOptions {
   workspaceStorageRoot?: string
   simulateAppearanceWriteFailure?: boolean
   onExit?: () => void
-  diagnostics?: Pick<DiagnosticLogs, 'identity' | 'record' | 'attachUtility' | 'acceptUtility'>
+  diagnostics?: Pick<DiagnosticLogs, 'identity' | 'record' | 'attachUtility' | 'acceptUtility'> &
+    Partial<Pick<DiagnosticLogs, 'directory'>>
   onStartupFailed?: (failure: RuntimeStartupFailure) => void
 }
 
@@ -163,6 +165,7 @@ export class UtilityTransportCore {
   private readonly sessionNotificationListeners = new Set<
     (event: SessionNotificationEvent) => void
   >()
+  private readonly sessionCatalogPushListeners = new Set<(event: SessionCatalogPushEvent) => void>()
   private readonly nativePresenceListeners = new Set<(version: NativePresenceVersion) => void>()
   private readonly nativeQuitRecentListeners = new Set<
     (version: NativePresenceVersion, sessions: NativeSessionRow[]) => void
@@ -270,6 +273,7 @@ export class UtilityTransportCore {
 
     this.restartOptions = options
     this.diagnostics = options.diagnostics
+    this.reverseChannels.configureDiagnosticsDirectory(options.diagnostics?.directory)
     this.shutdownTask = undefined
     this.terminalMirror.clear()
     this.terminatingChild = undefined
@@ -665,6 +669,11 @@ export class UtilityTransportCore {
     return () => this.sessionNotificationListeners.delete(listener)
   }
 
+  subscribeSessionCatalogPush(listener: (event: SessionCatalogPushEvent) => void): () => void {
+    this.sessionCatalogPushListeners.add(listener)
+    return () => this.sessionCatalogPushListeners.delete(listener)
+  }
+
   subscribeTerminalOutput(listener: (event: TerminalOutputEvent) => void): () => void {
     this.terminalOutputListeners.add(listener)
     return () => this.terminalOutputListeners.delete(listener)
@@ -850,6 +859,7 @@ export class UtilityTransportCore {
     // counters survive late deliveries/restarts; disposing this client must not reset them.
     this.conversationListeners.clear()
     this.sessionNotificationListeners.clear()
+    this.sessionCatalogPushListeners.clear()
     this.nativePresenceListeners.clear()
     this.nativeQuitRecentListeners.clear()
     this.terminalOutputListeners.clear()
@@ -1004,6 +1014,15 @@ export class UtilityTransportCore {
       )
     )
       return
+    if (
+      this.reverseChannels.receiveDiagnosticLogRead(
+        source,
+        message,
+        () => source === this.child,
+        this.traffic,
+      )
+    )
+      return
 
     const event = utilityEventSchema.safeParse(message)
     if (event.success) {
@@ -1072,6 +1091,9 @@ export class UtilityTransportCore {
       }
       if (event.data.type === 'session.notification.event') {
         for (const listener of this.sessionNotificationListeners) listener(event.data.event)
+      }
+      if (event.data.type === 'session-catalog.push.event') {
+        for (const listener of this.sessionCatalogPushListeners) listener(event.data.event)
       }
       if (event.data.type === 'terminal.output.event') {
         for (const listener of this.terminalOutputListeners) listener(event.data.event)

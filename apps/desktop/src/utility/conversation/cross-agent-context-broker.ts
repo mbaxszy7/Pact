@@ -102,6 +102,7 @@ function toSpineEntry(bundle: HandoffBundle): HandoffSpineEntry {
     messageId: bundle.messageId,
     sequence: bundle.sequence,
     speaker: bundle.speaker,
+    ...(bundle.originCrossSession ? { originCrossSession: bundle.originCrossSession } : {}),
     chars: bundle.content.length,
     preview: normalizePreview(previewSource, CONTEXT_BROKER_SPINE_PREVIEW_CHARS),
   }
@@ -221,7 +222,7 @@ export class CrossAgentContextBroker {
       if (seenMessageIds.has(bundle.messageId)) return
       seenMessageIds.add(bundle.messageId)
       sourceRefs.push(toHandoffSourceRef(bundle))
-      if (bundle.speaker !== 'user') {
+      if (bundle.speaker !== 'user' && bundle.speaker !== 'cross_session_peer') {
         peerTurnCandidates.push({
           messageId: bundle.messageId,
           sequence: bundle.sequence,
@@ -465,12 +466,13 @@ export class CrossAgentContextBroker {
       ...(inlineBundles.length > 0
         ? {
             handoffContext: inlineBundles.map(
-              ({ messageId, speaker, content, comments: sent, images }) => {
+              ({ messageId, speaker, originCrossSession, content, comments: sent, images }) => {
                 const entry: NonNullable<AgentPromptEnvelope['handoffContext']>[number] = {
                   messageId,
                   inputBatchRef:
                     this.deps.conversations.inputBatchForMessage(sessionId, messageId) ?? undefined,
                   speaker,
+                  ...(originCrossSession ? { originCrossSession } : {}),
                   content,
                   comments: sent,
                 }
@@ -663,6 +665,7 @@ export class CrossAgentContextBroker {
         messageId: folded.messageId,
         sequence: inlineSequences?.get(folded.messageId) ?? 0,
         speaker: folded.speaker,
+        ...(folded.originCrossSession ? { originCrossSession: folded.originCrossSession } : {}),
         chars: folded.content.length,
         preview: normalizePreview(previewSource, CONTEXT_BROKER_SPINE_PREVIEW_CHARS),
       }

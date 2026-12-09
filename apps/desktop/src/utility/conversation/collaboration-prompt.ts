@@ -10,6 +10,7 @@ import {
   collaborationActor,
   collaborationPlanRetentionAllowed,
   isCollaborationOpenMode,
+  SESSION_CONTROL_READ_TOOL_NAMES,
   type CollaborationTask,
   type CollaborationTurnAuthorization,
 } from '@pact/contracts'
@@ -484,6 +485,10 @@ export function collaborationToolAllowed(
   options: {
     readonly allowDelegateRole?: boolean | undefined
     readonly allowWorkflowInteraction?: boolean | undefined
+    readonly allowSessionControlRead?: boolean | undefined
+    readonly allowSessionControlCreateOrMessage?: boolean | undefined
+    readonly allowSessionControlOrganize?: boolean | undefined
+    readonly allowSessionControlProposeLeadHandoff?: boolean | undefined
   } = {},
 ): boolean {
   const builtInAllowed: readonly string[] =
@@ -498,6 +503,16 @@ export function collaborationToolAllowed(
     'submit_input_result',
     'retain_current_plan',
     ...(options.allowDelegateRole ? ['delegate_role'] : []),
+    ...(options.allowSessionControlRead ? SESSION_CONTROL_READ_TOOL_NAMES : []),
+    ...(options.allowSessionControlCreateOrMessage && ownServer === 'pact_lead'
+      ? ['create_session', 'send_session_message']
+      : []),
+    ...(options.allowSessionControlOrganize && ownServer === 'pact_lead'
+      ? ['organize_session']
+      : []),
+    ...(options.allowSessionControlProposeLeadHandoff && ownServer === 'pact_specialist_direct'
+      ? ['propose_lead_session_action']
+      : []),
   ]
   return (
     builtInAllowed.includes(name) ||

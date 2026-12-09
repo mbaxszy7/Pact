@@ -2,10 +2,15 @@ import type { UtilityProcess } from 'electron'
 
 import { dirname, join } from 'node:path'
 
-import { directoryFileOperationMessageSchema } from '@pact/contracts'
+import {
+  DIAGNOSTIC_LOG_READ_CONCURRENCY,
+  diagnosticLogReadMessageSchema,
+  directoryFileOperationMessageSchema,
+} from '@pact/contracts'
 
 import type { LogicalIpcTrafficCollector } from '../../shared/logical-ipc-traffic'
 
+import { readRecentDiagnosticLogs } from '../modules/diagnostic-log-reader'
 import { AgyStorageOperations } from './agy-storage-operations'
 import { DirectoryFileOperations } from './directory-file-operations'
 
@@ -14,14 +19,20 @@ const DIRECTORY_REQUEST_LIMIT = 20
 /**
  * Owns Utility→Main reverse host channels:
  * - Bounded 20-slot directory file operations with per-child cancellation
+ * - Bounded 4-slot diagnostic log tail reads over Main's 10-slot JSONL directory
  * - Antigravity local SQLite storage helper child bridge
  */
 export class HostReverseChannels {
   private readonly directoryOperations: DirectoryFileOperations
   private readonly agyStorageOperations: AgyStorageOperations
+  private diagnosticsDirectory: string | undefined
   private readonly directoryRequests = new Map<
     string,
     { child: UtilityProcess; controller: AbortController }
+  >()
+  private readonly diagnosticLogRequests = new Map<
+    string,
+    { child: UtilityProcess; controller: AbortController; task: Promise<void> }
   >()
 
   constructor(utilityScriptPath: string, isPackaged: boolean) {
@@ -40,6 +51,98 @@ export class HostReverseChannels {
 
   configureAgyTraffic(collector: LogicalIpcTrafficCollector | undefined): void {
     this.agyStorageOperations.configureTraffic(collector)
+  }
+
+  configureDiagnosticsDirectory(directory: string | undefined): void {
+    this.diagnosticsDirectory = directory
+  }
+
+  receiveDiagnosticLogRead(
+    source: UtilityProcess,
+    message: unknown,
+    isCurrentChild: () => boolean,
+    traffic: LogicalIpcTrafficCollector | undefined,
+  ): boolean {
+    const parsed = diagnosticLogReadMessageSchema.safeParse(message)
+    if (!parsed.success) return false
+    traffic?.record('utility-main.control', 'business', message)
+    if (!isCurrentChild()) return true
+
+    if (parsed.data.type === 'diagnostics.readRecentLogs.cancel') {
+      const pending = this.diagnosticLogRequests.get(parsed.data.requestId)
+      if (pending?.child === source) pending.controller.abort()
+      return true
+    }
+
+    if (parsed.data.type === 'diagnostics.readRecentLogs.request') {
+      const { requestId, input } = parsed.data
+      if (this.diagnosticLogRequests.has(requestId)) return true
+      if (this.diagnosticLogRequests.size >= DIAGNOSTIC_LOG_READ_CONCURRENCY) {
+        try {
+          const packet = diagnosticLogReadMessageSchema.parse({
+            type: 'diagnostics.readRecentLogs.response',
+            requestId,
+            result: {
+              ok: false,
+              code: 'BUSY',
+              message: 'Diagnostic log reader capacity is full.',
+            },
+          })
+          source.postMessage(packet)
+          traffic?.record('main-utility.control', 'business', packet)
+        } catch {
+          traffic?.invalidate('transport_error')
+        }
+        return true
+      }
+
+      const controller = new AbortController()
+      let pending!: { child: UtilityProcess; controller: AbortController; task: Promise<void> }
+      const task = readRecentDiagnosticLogs(this.diagnosticsDirectory, input, controller.signal)
+        .then((result) => {
+          if (isCurrentChild()) {
+            try {
+              const packet = diagnosticLogReadMessageSchema.parse({
+                type: 'diagnostics.readRecentLogs.response',
+                requestId,
+                result,
+              })
+              source.postMessage(packet)
+              traffic?.record('main-utility.control', 'business', packet)
+            } catch {
+              traffic?.invalidate('transport_error')
+            }
+          }
+          return undefined
+        })
+        .catch(() => {
+          if (isCurrentChild()) {
+            try {
+              const packet = diagnosticLogReadMessageSchema.parse({
+                type: 'diagnostics.readRecentLogs.response',
+                requestId,
+                result: {
+                  ok: false,
+                  code: 'IO',
+                  message: 'Diagnostic log read failed unexpectedly.',
+                },
+              })
+              source.postMessage(packet)
+              traffic?.record('main-utility.control', 'business', packet)
+            } catch {
+              traffic?.invalidate('transport_error')
+            }
+          }
+        })
+        .finally(() => {
+          if (this.diagnosticLogRequests.get(requestId) === pending) {
+            this.diagnosticLogRequests.delete(requestId)
+          }
+        })
+      pending = { child: source, controller, task }
+      this.diagnosticLogRequests.set(requestId, pending)
+    }
+    return true
   }
 
   receivePreDiagnostic(
@@ -126,6 +229,9 @@ export class HostReverseChannels {
     for (const request of this.directoryRequests.values()) {
       if (request.child === source) request.controller.abort()
     }
+    for (const request of this.diagnosticLogRequests.values()) {
+      if (request.child === source) request.controller.abort()
+    }
     this.agyStorageOperations.cancelSource(source)
   }
 
@@ -154,14 +260,17 @@ export class HostReverseChannels {
 
   disposeAll(): void {
     for (const request of this.directoryRequests.values()) request.controller.abort()
+    for (const request of this.diagnosticLogRequests.values()) request.controller.abort()
     void this.directoryOperations.dispose().catch(() => undefined)
     void this.agyStorageOperations.dispose().catch(() => undefined)
   }
 
   async settlement(): Promise<void> {
+    const logTasks = Array.from(this.diagnosticLogRequests.values(), (entry) => entry.task)
     await Promise.all([
       this.directoryOperations.settlement(),
       this.agyStorageOperations.settlement().then(() => undefined),
+      Promise.allSettled(logTasks).then(() => undefined),
     ])
   }
 }

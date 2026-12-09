@@ -272,6 +272,8 @@ export class AgyTurnSession {
       ...(input.isSideChat ? { isSideChat: true } : {}),
       roleId: input.roleId,
       subagentDepth: input.subagentDepth,
+      delegationId: input.delegationId,
+      sessionControl: input.host?.sessionControl,
       getNativeSessionId: () => resolvedSessionId,
       getExecutorId: () => activeExecutorId,
       getExecutionId: () => activeRun?.providerExecutionId,

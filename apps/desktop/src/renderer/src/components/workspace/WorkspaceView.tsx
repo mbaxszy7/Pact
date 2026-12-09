@@ -244,6 +244,7 @@ interface WorkspaceViewProps {
   onBindSessionWorktree?: (sessionId: string, target: SessionCreateWorktreeInput) => Promise<void>
   onRecreateSessionWorktree?: (sessionId: string) => Promise<void>
   onSelectSession: (sessionId: string) => void
+  onOpenSession?: ((sessionId: string, projectId?: string) => void) | undefined
   onOpenSessionSettings: (sessionId: string) => void
   onSessionSettingsOpenChange: (open: boolean) => void
   onRetrySessionSettings: (sessionId: string) => void
@@ -254,6 +255,8 @@ interface WorkspaceViewProps {
       defaultWorktreeDisposition?: import('@pact/contracts').SessionWorktreeArchiveDisposition
     },
   ) => void
+  onDeleteSession?: ((sessionId: string) => void) | undefined
+  onCopyNotice?: ((message: string) => void) | undefined
   onRenameSession: (sessionId: string, title: string) => Promise<boolean>
   onSendMessage: ConversationFlow['send']
   onSaveCommentDraft: ConversationFlow['saveCommentDraft']
@@ -1428,10 +1431,12 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
                   : undefined
               }
               onPinNotice={props.onNotice}
+              onCopyNotice={props.onCopyNotice}
               onRetrySessions={props.onRetrySessions}
               onStartSession={props.onStartSession}
               onSelectSession={props.onSelectSession}
               onArchiveSession={props.onArchiveSession}
+              onDeleteSession={props.onDeleteSession}
             />
           )
         }
@@ -2082,6 +2087,7 @@ function WorkspaceContent({
               onOpenBtwSideChat={props.onOpenBtwSideChat}
               onAskInSideChat={props.onAskInSideChat}
               onOpenSideChat={props.onOpenSideChat}
+              onOpenSession={props.onOpenSession}
               resolveSideChatTitle={props.resolveSideChatTitle}
               onComposerMentionChange={props.onConversationComposerMentionChange}
               loading={props.conversationLoading}

@@ -486,6 +486,10 @@ export interface ConversationFlow {
     skills?: SkillSelection[],
     decision?: DecisionReplyContext,
     replaceTask?: ConversationSendInput['replaceTask'],
+    options?: {
+      readonly standalone?: boolean | undefined
+      readonly leadHandoffRunId?: string | undefined
+    },
   ): Promise<boolean>
   saveCommentDraft(input: CommentDraftInputWithoutRevision): Promise<CommentDraftSaveOutcome>
   removeCommentDraft(commentId: string): Promise<boolean>
@@ -581,6 +585,8 @@ export const commentDraftSaveSucceeded = (value: CommentDraftSaveOutcome): value
 
 export interface PendingSubmission {
   kind: 'message' | 'decision'
+  standalone?: boolean | undefined
+  leadHandoffRunId?: string | undefined
   askOnly?: ConversationSendInput['askOnly']
   replyToDecision?: ConversationSendInput['replyToDecision'] | undefined
   replaceTask?: ConversationSendInput['replaceTask'] | undefined

@@ -5,6 +5,7 @@ import type { RpcResult, SupportedUiLocale } from '@pact/contracts'
 
 import {
   collaborationActionInputSchema,
+  resolveLeadHandoffProposalInputSchema,
   revokeDelegationPolicyInputSchema,
   roleDelegationRespondInputSchema,
 } from '@pact/contracts'
@@ -23,6 +24,7 @@ import {
   conversationInterestSchema,
   CONVERSATION_INTEREST_ITEMS,
   conversationPatchSchema,
+  sessionCatalogPushEventSchema,
   conversationRetryInputSchema,
   conversationSendInputSchema,
   conversationInputWriteSchema,
@@ -186,6 +188,19 @@ export function registerConversationIpcHandlers(
           ok: false,
           error: { code: 'VALIDATION', message: 'Choose a valid delegation policy to revoke.' },
         }
+  })
+  ipcMain.handle(IPC_CHANNELS.conversationResolveLeadHandoff, (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const parsed = resolveLeadHandoffProposalInputSchema.safeParse(raw)
+    return parsed.success
+      ? utilityClient.resolveLeadHandoffProposal(parsed.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: {
+            code: 'VALIDATION' as const,
+            message: 'Choose a valid Lead handoff action.',
+          },
+        })
   })
   ipcMain.handle(IPC_CHANNELS.conversationUsageGet, (event, raw: unknown) => {
     trust.assertTrustedMainFrame(event)
@@ -600,6 +615,19 @@ export function registerConversationIpcHandlers(
       const entry = interests.get(window.webContents)
       const interested = Boolean(entry?.sessionIds.includes(patch.sessionId) && entry.visible())
       if (progress && !interested) continue
+      const strippedProjection =
+        Boolean(payload.sessionControlActions?.length) ||
+        payload.queue !== undefined ||
+        payload.runs.some(
+          (run) => run.leadHandoffProposal !== undefined || run.leadHandoffState !== undefined,
+        )
+      const filteredResync = strippedProjection
+        ? {
+            messages: true,
+            drafts: payload.resync?.drafts ?? false,
+            activityRunIds: payload.resync?.activityRunIds ?? [],
+          }
+        : payload.resync
       const routed = interested
         ? payload
         : {
@@ -637,10 +665,19 @@ export function registerConversationIpcHandlers(
               : {}),
             ...(payload.latestRunId ? { latestRunId: payload.latestRunId } : {}),
             ...(payload.loopBreaker ? { loopBreaker: payload.loopBreaker } : {}),
+            ...(filteredResync ? { resync: filteredResync } : {}),
           }
       window.webContents.send(IPC_CHANNELS.conversationChanged, routed)
     }
   })
+
+  const unsubscribeCatalogPush =
+    utilityClient.subscribeSessionCatalogPush?.((event) => {
+      const payload = sessionCatalogPushEventSchema.parse(event)
+      for (const window of trust.trustedWindows()) {
+        window.webContents.send(IPC_CHANNELS.sessionCatalogChanged, payload)
+      }
+    }) ?? (() => undefined)
 
   const dispose = (): void => {
     disposed = true
@@ -663,6 +700,7 @@ export function registerConversationIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.collaborationAction)
     ipcMain.removeHandler(IPC_CHANNELS.delegationRespond)
     ipcMain.removeHandler(IPC_CHANNELS.delegationPolicyRevoke)
+    ipcMain.removeHandler(IPC_CHANNELS.conversationResolveLeadHandoff)
     ipcMain.removeHandler(IPC_CHANNELS.conversationUsageGet)
     ipcMain.removeHandler(IPC_CHANNELS.conversationBreakerRespond)
     ipcMain.removeHandler(IPC_CHANNELS.conversationGet)
@@ -685,6 +723,7 @@ export function registerConversationIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.sideChatSyncMain)
     ipcMain.removeHandler(IPC_CHANNELS.sideChatSyncMainReceipt)
     unsubscribe()
+    unsubscribeCatalogPush()
     visibilityListeners.clear()
   }
   const isSessionVisible = (sessionId: string): boolean =>

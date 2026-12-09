@@ -35,6 +35,7 @@ import {
   type ConversationQueueReturnInput,
   type ConversationQueueState,
   type FrozenSkillInvocation,
+  type OriginCrossSession,
   type OriginSideChat,
   type RuntimeAgentId,
 } from '@pact/contracts'
@@ -260,6 +261,12 @@ export function queueState(
           ...(row.queueReason || session.reason
             ? { reason: row.queueReason ?? session.reason! }
             : {}),
+          ...(state === 'paused' && metadata?.pauseReasonCode
+            ? { pauseReasonCode: metadata.pauseReasonCode }
+            : {}),
+          ...(metadata?.originCrossSession
+            ? { originCrossSession: metadata.originCrossSession }
+            : {}),
           ...(replacedTask
             ? { replacesTask: { kind: replacedTask.kind, actor: replacedTask.actor } }
             : {}),
@@ -289,18 +296,26 @@ export function receiveQueuedInput(
   inputId: string,
   actor: RuntimeAgentId,
   ownerKey: string,
-  anchorRunId: string,
+  anchorRunId?: string,
   waitingForWork = true,
   options?: {
     originSideChat?: OriginSideChat
+    originCrossSession?: OriginCrossSession
+    initialQueueState?: 'queued' | 'paused'
+    initialQueueReason?: string
+    initialQueueReasonCode?: 'cross_session_permission'
     syncMainOperationId?: string
     targetRoleId?: string
     targetRoleSlug?: string
   },
 ): ConversationPatch {
-  const run = repo.findRun(anchorRunId)
-  if (!run || run.sessionId !== input.sessionId)
+  if (anchorRunId !== undefined) {
+    const run = repo.findRun(anchorRunId)
+    if (!run || run.sessionId !== input.sessionId)
+      throw new RunOperationConflictError('The queue anchor Run is unavailable.')
+  } else if (!options?.originCrossSession) {
     throw new RunOperationConflictError('The queue anchor Run is unavailable.')
+  }
   return repo.database.transaction(() => {
     const patch = repo.receiveCollaborationInput(
       input,
@@ -312,11 +327,13 @@ export function receiveQueuedInput(
       anchorRunId,
       options,
     )
-    repo.database
-      .update(collaborationInputs)
-      .set({ anchorRunId })
-      .where(eq(collaborationInputs.id, input.clientMessageId))
-      .run()
+    if (anchorRunId !== undefined) {
+      repo.database
+        .update(collaborationInputs)
+        .set({ anchorRunId })
+        .where(eq(collaborationInputs.id, input.clientMessageId))
+        .run()
+    }
     return patch
   })
 }
@@ -424,23 +441,52 @@ export function resumeConversationQueue(
   return repo.database.transaction(() => {
     const check = queueOperation(repo, input, 'resume')
     if (check.old) return repo.createPatch(input.sessionId)
-    const anchor = check.row && repo.findRun(check.row.anchorRunId)
-    if (
-      !anchor ||
-      ['starting', 'running', 'recovering'].includes(anchor.status) ||
-      !['ended', 'not_sent', 'rejected'].includes(anchor.dispatchPhase ?? 'not_sent') ||
-      !['settled', 'not_dispatched'].includes(anchor.nativeEffectsState ?? '')
-    )
-      throw new RunOperationConflictError(
-        'The original work has not settled. Check it, or use Edit message or Remove for this queued input.',
+    const isSelfAnchoredIdleQueue = Boolean(check.row && check.row.anchorRunId === check.row.id)
+    if (isSelfAnchoredIdleQueue) {
+      const unsettled = repo.database
+        .select({ id: agentRuns.id })
+        .from(agentRuns)
+        .where(
+          and(
+            eq(agentRuns.sessionId, input.sessionId),
+            sql`((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned') OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown'))`,
+          ),
+        )
+        .limit(1)
+        .get()
+      if (unsettled) {
+        throw new RunOperationConflictError(
+          'The original work has not settled. Check it, or use Edit message or Remove for this queued input.',
+        )
+      }
+    } else {
+      const anchor = check.row && repo.findRun(check.row.anchorRunId)
+      if (
+        !anchor ||
+        ['starting', 'running', 'recovering'].includes(anchor.status) ||
+        !['ended', 'not_sent', 'rejected'].includes(anchor.dispatchPhase ?? 'not_sent') ||
+        !['settled', 'not_dispatched'].includes(anchor.nativeEffectsState ?? '')
       )
+        throw new RunOperationConflictError(
+          'The original work has not settled. Check it, or use Edit message or Remove for this queued input.',
+        )
+    }
     saveQueueOperation(repo, input, 'resume')
+    let clearedMetadataJson: string | undefined
+    if (check.row) {
+      const existingMeta = storedReceivedMetadata(check.row.metadataJson)
+      if (existingMeta.pauseReasonCode) {
+        const { pauseReasonCode: _cleared, ...rest } = existingMeta
+        clearedMetadataJson = JSON.stringify(rest)
+      }
+    }
     repo.database
       .update(collaborationInputs)
       .set({
         state: 'accepted',
         queueState: 'queued',
         queueReason: null,
+        ...(clearedMetadataJson !== undefined ? { metadataJson: clearedMetadataJson } : {}),
         deadline: new Date(Date.now() + 10 * 60_000).toISOString(),
       })
       .where(eq(collaborationInputs.id, input.inputId))
@@ -454,16 +500,32 @@ export function pauseConversationQueue(
   repo: ConversationRepositoryHost,
   sessionId: string,
   reason: string,
+  reasonCode?: 'cross_session_permission',
 ): ConversationPatch {
   return repo.database.transaction(() => {
     const row = repo.receivedCollaborationInput(sessionId)
     if (!row) return repo.createPatch(sessionId)
-    if (!['dispatching', 'unknown'].includes(row.queueState))
+    if (!['dispatching', 'unknown'].includes(row.queueState)) {
+      const existingMeta = storedReceivedMetadata(row.metadataJson)
+      let updatedMetadataJson: string | undefined
+      if (reasonCode) {
+        if (existingMeta.pauseReasonCode !== reasonCode) {
+          updatedMetadataJson = JSON.stringify({ ...existingMeta, pauseReasonCode: reasonCode })
+        }
+      } else if (existingMeta.pauseReasonCode) {
+        const { pauseReasonCode: _cleared, ...rest } = existingMeta
+        updatedMetadataJson = JSON.stringify(rest)
+      }
       repo.database
         .update(collaborationInputs)
-        .set({ queueState: 'paused', queueReason: reason.slice(0, 512) })
+        .set({
+          queueState: 'paused',
+          queueReason: reason.slice(0, 512),
+          ...(updatedMetadataJson !== undefined ? { metadataJson: updatedMetadataJson } : {}),
+        })
         .where(eq(collaborationInputs.id, row.id))
         .run()
+    }
     advanceQueue(repo, sessionId, reason.slice(0, 512))
     return repo.createPatch(sessionId)
   })
@@ -1191,6 +1253,7 @@ export function markQueuedSteerAccepted(
       throw new RunOperationConflictError('The accepted input source changed.')
     if (
       !skillInvocation &&
+      !received.metadata.originCrossSession &&
       (received.metadata.steerSkillInvocation ||
         received.metadata.skills.length ||
         parseComposerCommandPrefix(received.content, received.metadata.skills).skills.length)
@@ -1222,6 +1285,9 @@ export function markQueuedSteerAccepted(
         routeAgentsJson: JSON.stringify([run.agentId]),
         originSideChatJson: received.metadata.originSideChat
           ? JSON.stringify(received.metadata.originSideChat)
+          : null,
+        originCrossSessionJson: received.metadata.originCrossSession
+          ? JSON.stringify(received.metadata.originCrossSession)
           : null,
         content: received.content,
         state: 'complete',

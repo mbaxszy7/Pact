@@ -68,6 +68,9 @@
   --color-speaker-agy: var(--pact-speaker-agy);
   --color-speaker-agy-foreground: var(--pact-speaker-agy-fg);
   --color-speaker-agy-line: var(--pact-speaker-agy-line);
+  --color-xmsg-bg: var(--pact-xmsg-bg);
+  --color-xmsg-border: var(--pact-xmsg-border);
+  --color-xmsg-chip-fg: var(--pact-xmsg-chip-fg);
   --color-diff-added: var(--pact-diff-added);
   --color-diff-added-gutter: var(--pact-diff-added-gutter);
   --color-diff-added-foreground: var(--pact-diff-added-foreground);

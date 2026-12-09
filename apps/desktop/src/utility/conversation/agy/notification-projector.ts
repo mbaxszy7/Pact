@@ -210,7 +210,7 @@ export class AgyNotificationProjector {
       // `mcp_pact_lead_<prevRunHex>_delegate_role` repeated from earlier session history) so
       // Pact never surfaces a dead approval card or stalls the turn waiting for user approval.
       if (
-        /^(?:mcp_|mcp__)?(?:pact_lead|pact_specialist_review|pact_specialist_source|pact_peer)(?:_[a-f0-9]{8,32})?(?:_|__|\/)/u.test(
+        /^(?:mcp_|mcp__)?(?:pact_lead|pact_specialist_review|pact_specialist_direct|pact_specialist_source|pact_peer)(?:_[a-f0-9]{8,32})?(?:_|__|\/)/u.test(
           exactToolName,
         )
       ) {

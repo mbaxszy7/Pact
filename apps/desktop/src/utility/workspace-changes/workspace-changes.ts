@@ -2088,6 +2088,30 @@ export class WorkspaceChanges {
     )
   }
 
+  async deleteSessionCheckpointRefs(
+    projectDirectory: string,
+    targets: ReadonlyArray<{ readonly refName: string; readonly expectedCommitOid: string }>,
+  ): Promise<void> {
+    if (this.disposed || targets.length === 0) return
+    const deadline = createDeadlineController(5_000)
+    try {
+      const verifiedRoot = await this.resolveCanonicalGitRoot(projectDirectory, deadline.signal)
+      await this.withSharedGitCommonDirLock(
+        verifiedRoot.gitCommonDir,
+        async () => {
+          await deleteCheckpointRefsBatch(verifiedRoot.topLevel, targets, deadline.signal, {
+            priority: 'background',
+          })
+        },
+        deadline.signal,
+      )
+    } catch {
+      // Best-effort post-commit cleanup; never fails a committed session deletion.
+    } finally {
+      deadline.dispose()
+    }
+  }
+
   private withCheckoutLock<T>(
     canonicalRoot: string,
     task: () => Promise<T>,

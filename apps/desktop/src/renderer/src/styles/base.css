@@ -749,6 +749,9 @@
     --pact-code-block-surface: Canvas;
     --pact-code-foreground: CanvasText;
     --pact-code-border: ButtonBorder;
+    --pact-xmsg-bg: Canvas;
+    --pact-xmsg-border: ButtonBorder;
+    --pact-xmsg-chip-fg: CanvasText;
   }
 
   code:not(pre > code) {
