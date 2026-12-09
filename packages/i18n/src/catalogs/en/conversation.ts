@@ -497,6 +497,8 @@ export const enConversationCatalog = {
   'conversation.queue.then_replace': 'Then start this task instead of continuing /{kind}.',
   'conversation.queue.rebuilt_unconfirmed':
     ' · The original execution was rebuilt. You can remove this item from the Pact queue; its delivery remains unconfirmed.',
+  'conversation.queue.paused_cross_session_permission':
+    'Received from a lower-permission session. Resume when ready.',
   'conversation.queue.resume': 'Resume queue',
   'conversation.queue.check_status': 'Check status',
   'conversation.queue.edit_message': 'Edit message',
@@ -1147,6 +1149,45 @@ export const enConversationCatalog = {
   'message.preview.image_loading': 'Loading image…',
   'message.preview.image_unavailable': 'Image preview unavailable',
   'message.preview.image_open_aria': 'Inspect image {name}',
+
+  // Cross-session provenance & Lead session control receipts
+  'conversation.cross_session.from': 'From {source}',
+  'conversation.cross_session.deleted_title': 'Original session was deleted',
+  'conversation.cross_session.open_source_title': 'Open {title}',
+  'conversation.session_control.verb.send': 'Sent to',
+  'conversation.session_control.verb.create': 'Created session',
+  'conversation.session_control.verb.organize': 'Organized',
+  'conversation.session_control.status.paused': 'Waiting for review',
+  'conversation.session_control.worktree_branch': 'Worktree · {branch}',
+  'conversation.session_control.worktree_attached': 'Worktree',
+  'conversation.session_control.change.renamed': 'Renamed',
+  'conversation.session_control.change.pinned': 'Pinned',
+  'conversation.session_control.change.unpinned': 'Unpinned',
+  'conversation.session_control.change.moved_group': 'Moved to {group}',
+  'conversation.session_control.change.moved_group_generic': 'Moved to group',
+  'conversation.session_control.change.removed_from_group': 'Removed from group',
+  'conversation.session_control.detail.starter_prompt': 'Starter message',
+  'conversation.session_control.detail.renamed_from_to': 'Renamed from “{from}” to “{to}”',
+  'conversation.session_control.detail.paused_notice':
+    'Queued in the target session for user review before running.',
+  'conversation.session_control.open_session': 'Open session',
+  'conversation.session_control.receipts_aria': 'Session actions',
+
+  // Non-Lead handoff proposal bar (Module C)
+  'conversation.lead_handoff.aria': 'Ask Lead to handle session action',
+  'conversation.lead_handoff.title.send': 'Send to “{target}”',
+  'conversation.lead_handoff.title.create': 'New session “{target}”',
+  'conversation.lead_handoff.title.organize': 'Organize “{target}”',
+  'conversation.lead_handoff.action': 'Ask Lead',
+  'conversation.lead_handoff.sending': 'Sending to Lead…',
+  'conversation.lead_handoff.show_full': 'Show full draft',
+  'conversation.lead_handoff.hide_full': 'Collapse draft',
+  'conversation.lead_handoff.dismiss_aria': 'Dismiss suggestion',
+  'conversation.lead_handoff.message.send':
+    'Please send the following message to “{target}”:\n\n{draft}',
+  'conversation.lead_handoff.message.create':
+    'Please create a new session for “{target}” with the following instructions:\n\n{draft}',
+  'conversation.lead_handoff.message.organize': 'Please organize “{target}” as follows:\n\n{draft}',
 } as const
 
 export type ConversationCatalog = typeof enConversationCatalog

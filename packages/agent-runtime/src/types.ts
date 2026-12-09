@@ -7,7 +7,9 @@ import type {
   CollaborationRetainedPlan,
   CollaborationReviewObservation,
   ConfirmedUnsentBoundary,
+  CreateSessionToolResult,
   DelegateRoleResult,
+  ListSessionsToolResult,
   NativeBackgroundReport,
   NativeBackgroundReportIdentity,
   NativeContextRebuildChunk,
@@ -21,9 +23,15 @@ import type {
   NativeUserInputResult,
   NormalizedAgentEvent,
   NativeCheckPhysicalOwner,
+  OrganizeSessionToolResult,
+  ProposeLeadSessionActionToolResult,
+  ReadPactLogsToolResult,
+  ReadSessionToolResult,
   RoleCapability,
   RolePersistence,
   RunEffectiveExecutionSettings,
+  SendSessionMessageToolResult,
+  SessionControlToolError,
   SessionPermissionMode,
   SkillBinding,
   TurnWriteAccess,
@@ -418,6 +426,52 @@ export interface RunInteractionPort {
   requestUserInput?: NativeUserInputRequester
 }
 
+export interface RunSessionControlPort {
+  readonly canCreateOrMessage?: boolean | undefined
+  readonly canOrganize?: boolean | undefined
+  readonly canProposeLeadHandoff?: boolean | undefined
+  readonly listSessions: (
+    input: unknown,
+    signal?: AbortSignal,
+  ) => Promise<ListSessionsToolResult | SessionControlToolError>
+  readonly readSession: (
+    input: unknown,
+    signal?: AbortSignal,
+  ) => Promise<ReadSessionToolResult | SessionControlToolError>
+  readonly readPactLogs: (
+    input: unknown,
+    signal?: AbortSignal,
+  ) => Promise<ReadPactLogsToolResult | SessionControlToolError>
+  readonly createSession?: (
+    input: unknown,
+    options: {
+      readonly nativeCallId: string
+      readonly signal?: AbortSignal | undefined
+    },
+  ) => Promise<CreateSessionToolResult | SessionControlToolError>
+  readonly sendSessionMessage?: (
+    input: unknown,
+    options: {
+      readonly nativeCallId: string
+      readonly signal?: AbortSignal | undefined
+    },
+  ) => Promise<SendSessionMessageToolResult | SessionControlToolError>
+  readonly organizeSession?: (
+    input: unknown,
+    options: {
+      readonly nativeCallId: string
+      readonly signal?: AbortSignal | undefined
+    },
+  ) => Promise<OrganizeSessionToolResult | SessionControlToolError>
+  readonly proposeLeadSessionAction?: (
+    input: unknown,
+    options: {
+      readonly nativeCallId: string
+      readonly signal?: AbortSignal | undefined
+    },
+  ) => Promise<ProposeLeadSessionActionToolResult | SessionControlToolError>
+}
+
 /**
  * Grouped host ports replacing the former flat 30+ callback bag on `AgentRunInput`.
  * Zero legacy flat callback properties remain on `AgentRunInput`.
@@ -428,6 +482,7 @@ export interface RunExecutionHost {
   readonly workflow?: RunWorkflowSink | undefined
   readonly interactions?: RunInteractionPort | undefined
   readonly recovery?: RunRecoveryPort | undefined
+  readonly sessionControl?: RunSessionControlPort | undefined
 }
 
 export interface AgentRunInput {

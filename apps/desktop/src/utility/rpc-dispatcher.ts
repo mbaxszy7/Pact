@@ -506,6 +506,16 @@ export function dispatchUtilityRpcRequest(
         sessionWorkspace.restore(request.input),
       )
       return
+    case 'session.delete.prepare.request':
+      replyAsync('session.delete.prepare.response', request.requestId, () =>
+        conversation.prepareDeleteSession(request.input),
+      )
+      return
+    case 'session.delete.confirm.request':
+      replyAsync('session.delete.confirm.response', request.requestId, () =>
+        conversation.confirmDeleteSession(request.input),
+      )
+      return
     case 'session-sidebar-hidden.set.request':
       replySync('session-catalog.response', request.requestId, () =>
         sessionWorkspace.setSidebarHidden(request.input),
@@ -686,6 +696,11 @@ export function dispatchUtilityRpcRequest(
     case 'delegation.policy.revoke.request':
       replySync('conversation.patch.response', request.requestId, () =>
         conversation.revokeDelegationPolicy(request.input),
+      )
+      return
+    case 'conversation.resolve-lead-handoff.request':
+      replySync('conversation.patch.response', request.requestId, () =>
+        conversation.resolveLeadHandoffProposal(request.input),
       )
       return
     case 'native-input.read.request':

@@ -6,6 +6,7 @@ import type {
   AgentRun,
   AnchoredComment,
   CollaborationTask,
+  ComposerCommandPrefix,
   ConversationMessageRoute,
   ConversationPatch,
   ConversationQueueActionInput,
@@ -38,6 +39,7 @@ import {
   LEAD_ROLE_ID,
   pactCommandRouteAllowed,
   parseComposerCommandPrefix,
+  permissionModePrivilegeRank,
   RETIRED_ALL_MENTION_ERROR,
   resolveActiveRoles,
   resolveAdvisorRole,
@@ -586,7 +588,10 @@ export class SendAndSteerCoordinator {
         const queued = this.core.conversations.readReceivedInput(sessionId)
         if (!queued || queued.id !== input.inputId)
           throw new RunOperationConflictError('This queued message is no longer current.')
-        const prefix = parseComposerCommandPrefix(queued.content, queued.metadata.skills)
+        const isCrossSession = Boolean(queued.metadata.originCrossSession)
+        const prefix: ComposerCommandPrefix = isCrossSession
+          ? { skills: [], argumentsStart: 0 }
+          : parseComposerCommandPrefix(queued.content, queued.metadata.skills)
         if (
           prefix.pact ||
           prefix.roleSlug ||
@@ -599,11 +604,40 @@ export class SendAndSteerCoordinator {
           throw new RunOperationConflictError(
             'This message must stay queued for its selected task and recipient.',
           )
-        invocation = await this.core.skills.prepareSkillInvocation(
-          { sessionId, content: queued.content, skills: queued.metadata.skills },
-          [run.agentId],
-          signal,
-        )
+        if (
+          isCrossSession &&
+          !queued.manuallyResumed &&
+          queued.metadata.originCrossSession?.sourcePermissionMode
+        ) {
+          const targetSession = this.core.sessions.find(sessionId)
+          const sourceRank = permissionModePrivilegeRank(
+            queued.metadata.originCrossSession.sourcePermissionMode,
+            queued.metadata.originCrossSession.sourceReadOnly === true,
+          )
+          const targetRank = permissionModePrivilegeRank(
+            targetSession?.settings.lead.permissionMode ?? 'ask',
+            targetSession?.settings.lead.capability === 'read_only',
+          )
+          if (targetRank > sourceRank) {
+            this.core.publish(
+              this.core.conversations.pauseConversationQueue(
+                sessionId,
+                'Received from a lower-permission session. Resume in this session when ready.',
+                'cross_session_permission',
+              ),
+            )
+            throw new RunOperationConflictError(
+              'Received from a lower-permission session. Resume in this session when ready.',
+            )
+          }
+        }
+        invocation = isCrossSession
+          ? undefined
+          : await this.core.skills.prepareSkillInvocation(
+              { sessionId, content: queued.content, skills: queued.metadata.skills },
+              [run.agentId],
+              signal,
+            )
         if (execution.steering?.operationId === input.operationId)
           execution.steering.invocation = invocation
         if (!current())
@@ -632,6 +666,9 @@ export class SendAndSteerCoordinator {
           undefined,
           images,
         )
+        if (queued.metadata.originCrossSession) {
+          envelope.originCrossSession = queued.metadata.originCrossSession
+        }
         if (queued.inputBatchRef)
           envelope.inputBatchRef = {
             id: queued.inputBatchRef.id,
@@ -1044,7 +1081,10 @@ export class SendAndSteerCoordinator {
     }
     controller.signal.addEventListener('abort', onAbort, { once: true })
     if (controller.signal.aborted) onAbort()
-    const prePrefix = parseComposerCommandPrefix(input.content, input.skills)
+    const isCrossSession = Boolean(options.originCrossSession)
+    const prePrefix: ComposerCommandPrefix = isCrossSession
+      ? { skills: [], argumentsStart: 0 }
+      : parseComposerCommandPrefix(input.content, input.skills)
     if (prePrefix.error) {
       return this.core.sendFailure(new RunOperationConflictError(prePrefix.error))
     }
@@ -1098,7 +1138,9 @@ export class SendAndSteerCoordinator {
           error: { code: 'TIMEOUT', message: 'Agent preparation took too long. Try again.' },
         }
       if (!context.ok) return context
-      const commandPrefix = parseComposerCommandPrefix(input.content, input.skills)
+      const commandPrefix: ComposerCommandPrefix = isCrossSession
+        ? { skills: [], argumentsStart: 0 }
+        : parseComposerCommandPrefix(input.content, input.skills)
       if (commandPrefix.error) throw new RunOperationConflictError(commandPrefix.error)
       if (commandPrefix.btw)
         throw new RunOperationConflictError(
@@ -1125,7 +1167,9 @@ export class SendAndSteerCoordinator {
       )
       const activeRoles = resolveActiveRoles(context.value.session.settings.roles)
       const advisorRole = resolveAdvisorRole(activeRoles)
-      const explicitRole = resolveComposerRoleOrThrow(context.value.session.settings, commandPrefix)
+      const explicitRole = isCrossSession
+        ? undefined
+        : resolveComposerRoleOrThrow(context.value.session.settings, commandPrefix)
       const configuredAgents = new Set<RuntimeAgentId>(
         resolveConfiguredAgents(context.value.session.settings),
       )
@@ -1295,35 +1339,36 @@ export class SendAndSteerCoordinator {
       const replyDecisionRun = replyDecisionRunId
         ? this.core.conversations.findRun(replyDecisionRunId)
         : undefined
-      const resolvedRoleId =
-        legacyPendingRoleId ??
-        (replyDecisionRun?.roleId && replyDecisionRun.agentId === agentId
-          ? replyDecisionRun.roleId
-          : options.retryOriginalRoleId
-            ? options.retryOriginalRoleId
-            : options.queuedRoleId
-              ? options.queuedRoleId
-              : commandPrefix.pact === 'review'
-                ? (explicitRole?.id ??
-                  options.collaboration?.reviewerRoleId ??
-                  reviewTargetRole?.id ??
-                  BUILTIN_ADVISOR_ROLE_ID)
-                : !options.collaboration && commandPrefix.pact === 'plan'
-                  ? LEAD_ROLE_ID
-                  : explicitRole && commandPrefix.pact !== 'plan'
-                    ? explicitRole.id
-                    : isReviewStage
-                      ? (options.collaboration?.reviewerRoleId ?? BUILTIN_ADVISOR_ROLE_ID)
-                      : isOpenFixOrImplement
-                        ? LEAD_ROLE_ID
-                        : options.collaboration?.stage === 'reply' &&
-                            options.collaboration.reviewerRoleId &&
-                            options.collaboration.reviewer === agentId &&
-                            options.collaboration.owner !== agentId
-                          ? options.collaboration.reviewerRoleId
-                          : agentId === primaryAgentId
-                            ? LEAD_ROLE_ID
-                            : undefined)
+      const resolvedRoleId = isCrossSession
+        ? LEAD_ROLE_ID
+        : (legacyPendingRoleId ??
+          (replyDecisionRun?.roleId && replyDecisionRun.agentId === agentId
+            ? replyDecisionRun.roleId
+            : options.retryOriginalRoleId
+              ? options.retryOriginalRoleId
+              : options.queuedRoleId
+                ? options.queuedRoleId
+                : commandPrefix.pact === 'review'
+                  ? (explicitRole?.id ??
+                    options.collaboration?.reviewerRoleId ??
+                    reviewTargetRole?.id ??
+                    BUILTIN_ADVISOR_ROLE_ID)
+                  : !options.collaboration && commandPrefix.pact === 'plan'
+                    ? LEAD_ROLE_ID
+                    : explicitRole && commandPrefix.pact !== 'plan'
+                      ? explicitRole.id
+                      : isReviewStage
+                        ? (options.collaboration?.reviewerRoleId ?? BUILTIN_ADVISOR_ROLE_ID)
+                        : isOpenFixOrImplement
+                          ? LEAD_ROLE_ID
+                          : options.collaboration?.stage === 'reply' &&
+                              options.collaboration.reviewerRoleId &&
+                              options.collaboration.reviewer === agentId &&
+                              options.collaboration.owner !== agentId
+                            ? options.collaboration.reviewerRoleId
+                            : agentId === primaryAgentId
+                              ? LEAD_ROLE_ID
+                              : undefined))
       const baseRoleConfig = resolveSessionRoleConfig(
         context.value.session.settings,
         agentId,
@@ -1374,11 +1419,9 @@ export class SendAndSteerCoordinator {
           planReviewReply: isPlanReviewReply(roleConfig.roleId),
         },
       )
-      const skillInvocation = await this.core.skills.prepareSkillInvocation(
-        input,
-        targets,
-        controller.signal,
-      )
+      const skillInvocation = isCrossSession
+        ? undefined
+        : await this.core.skills.prepareSkillInvocation(input, targets, controller.signal)
       // A saved, evidence-backed ready binding does not need a new startup probe.
       if (rolePersistence === 'persistent') {
         const binding = this.core.conversations.nativeContext(
@@ -1433,6 +1476,9 @@ export class SendAndSteerCoordinator {
         ),
         options.imageOwnerKey,
       )
+      if (options.originCrossSession) {
+        prompt.originCrossSession = options.originCrossSession
+      }
       let collaboration = options.collaboration
       if (!collaboration && commandPrefix.pact) {
         const kind = commandPrefix.pact
@@ -1591,7 +1637,9 @@ export class SendAndSteerCoordinator {
           throw new RunOperationConflictError('Session is unavailable.')
         }
         const liveActiveRoles = resolveActiveRoles(liveSession.settings.roles)
-        const liveExplicitRole = resolveComposerRoleOrThrow(liveSession.settings, commandPrefix)
+        const liveExplicitRole = isCrossSession
+          ? undefined
+          : resolveComposerRoleOrThrow(liveSession.settings, commandPrefix)
         const liveAllowedAgents = new Set<RuntimeAgentId>(
           options.collaboration
             ? [
@@ -1712,6 +1760,7 @@ export class SendAndSteerCoordinator {
         ...(input.queueReturnOperationId
           ? { queueReturnOperationId: input.queueReturnOperationId }
           : {}),
+        ...(input.leadHandoffRunId ? { leadHandoffRunId: input.leadHandoffRunId } : {}),
         expectedCommentsRevision: input.expectedCommentsRevision,
         commentIds: input.commentIds,
         freezeDrafts: input.freezeDrafts ?? !options.preserveDraftComments,
@@ -1730,6 +1779,7 @@ export class SendAndSteerCoordinator {
         ...(options.sourceMessageId ? { sourceMessageId: options.sourceMessageId } : {}),
         ...(options.preserveDraftComments ? { preserveDraftComments: true } : {}),
         ...(options.originSideChat ? { originSideChat: options.originSideChat } : {}),
+        ...(options.originCrossSession ? { originCrossSession: options.originCrossSession } : {}),
         ...(options.syncMainOperationId
           ? { syncMainOperationId: options.syncMainOperationId }
           : {}),

@@ -8,6 +8,7 @@ import {
   type AgentCollaborationSourceCapability,
   type AgentCollaborationSourceReader,
   type AgentOpenPlanFinalIntent,
+  type RunSessionControlPort,
   type RunWorkflowSink,
 } from '@pact/agent-runtime'
 import {
@@ -17,6 +18,13 @@ import {
   LEAD_ROLE_ID,
   PACT_MCP_SERVER_NAMES,
   type PactMcpServerName,
+  createSessionToolInputSchema,
+  listSessionsToolInputSchema,
+  organizeSessionToolInputSchema,
+  proposeLeadSessionActionToolInputSchema,
+  readPactLogsToolInputSchema,
+  readSessionToolInputSchema,
+  sendSessionMessageToolInputSchema,
   buildBoundedNativePlanId,
   codexCollaborationSourceWireReadSchema,
   collaborationInputOutcomeAllowed,
@@ -83,6 +91,8 @@ export interface AgyMcpServerConfig {
   isSideChat?: boolean | undefined
   roleId?: string | undefined
   subagentDepth?: number | undefined
+  delegationId?: string | undefined
+  sessionControl?: RunSessionControlPort | undefined
   getNativeSessionId: () => string | undefined
   getExecutorId: () => string
   getExecutionId?: () => string | undefined
@@ -123,6 +133,7 @@ export class AgyRunMcpServer {
   private readonly token = randomUUID().replaceAll('-', '')
   private http: HttpServer | undefined
   private readonly activeSockets = new Set<NetSocket>()
+  private readonly activeHttpRequests = new Map<string, AbortController>()
   private httpClosed = false
   private activeRequests = 0
   private activeSourceReads = 0
@@ -139,12 +150,22 @@ export class AgyRunMcpServer {
       roleId,
       subagentDepth,
       hasReviewTool: isReviewMode || isInputResultMode,
+      isSideChat: config.isSideChat,
+      delegationId: config.delegationId,
     })
     this.serverName = buildAgyTieredMcpServerName(this.serverTier, config.runId)
     this.isLeadRoot =
       this.serverTier === PACT_MCP_SERVER_NAMES.lead &&
       roleId === LEAD_ROLE_ID &&
-      subagentDepth === 0
+      subagentDepth === 0 &&
+      !config.delegationId
+    const isMainLeadRoot = this.isLeadRoot && !config.isSideChat
+    const isDirectSpecialist =
+      this.serverTier === PACT_MCP_SERVER_NAMES.specialistDirect &&
+      roleId !== LEAD_ROLE_ID &&
+      subagentDepth === 0 &&
+      !config.delegationId &&
+      !config.isSideChat
     this.correlator = new McpCallCorrelator(
       config.reserveCorrelationBytes,
       () => config.getRootStepIdx() ?? (config.hasZeroTurnStepBoundary() ? 0 : undefined),
@@ -184,12 +205,30 @@ export class AgyRunMcpServer {
       this.allowedToolNames.add('publish_plan')
     }
     if (
-      this.isLeadRoot &&
-      !config.isSideChat &&
+      isMainLeadRoot &&
       typeof config.validateDelegation === 'function' &&
       typeof config.enqueueDelegation === 'function'
     ) {
       this.allowedToolNames.add('delegate_role')
+    }
+    if ((isMainLeadRoot || isDirectSpecialist) && config.sessionControl != null) {
+      this.allowedToolNames.add('list_sessions')
+      this.allowedToolNames.add('read_session')
+      this.allowedToolNames.add('read_pact_logs')
+    }
+    if (isMainLeadRoot && config.sessionControl?.canCreateOrMessage === true) {
+      this.allowedToolNames.add('create_session')
+      this.allowedToolNames.add('send_session_message')
+    }
+    if (isMainLeadRoot && config.sessionControl?.canOrganize === true) {
+      this.allowedToolNames.add('organize_session')
+    }
+    if (
+      isDirectSpecialist &&
+      config.sessionControl?.canProposeLeadHandoff === true &&
+      typeof config.sessionControl.proposeLeadSessionAction === 'function'
+    ) {
+      this.allowedToolNames.add('propose_lead_session_action')
     }
   }
 
@@ -418,6 +457,41 @@ export class AgyRunMcpServer {
         `${prefix}delegate_role({ roleSlug: string, goal: string, doneCriteria: string, contextRefs?: string[], suggestedPaths?: string[] })`,
       )
     }
+    if (this.allowedToolNames.has('list_sessions')) {
+      contracts.push(
+        `${prefix}list_sessions({ projectId?: uuid, includeArchived?: boolean, search?: string, limit?: integer(1..20) })`,
+      )
+    }
+    if (this.allowedToolNames.has('read_session')) {
+      contracts.push(
+        `${prefix}read_session({ sessionId: uuid, limit?: integer(1..30), includePlan?: boolean })`,
+      )
+    }
+    if (this.allowedToolNames.has('read_pact_logs')) {
+      contracts.push(
+        `${prefix}read_pact_logs({ sessionId?: uuid, runId?: uuid, agentId?: "claude"|"codex"|"agy", level?: "debug"|"info"|"warn"|"error", operation?: string, since?: iso8601, limit?: integer(1..100), includeRunFailures?: boolean })`,
+      )
+    }
+    if (this.allowedToolNames.has('create_session')) {
+      contracts.push(
+        `${prefix}create_session({ projectId?: uuid, title: string(1..160), initialPrompt?: string, useWorktree?: boolean, branchName?: string, baseRef?: string, groupId?: uuid })`,
+      )
+    }
+    if (this.allowedToolNames.has('send_session_message')) {
+      contracts.push(
+        `${prefix}send_session_message({ targetSessionId: uuid, message: string(1..8000) })`,
+      )
+    }
+    if (this.allowedToolNames.has('organize_session')) {
+      contracts.push(
+        `${prefix}organize_session({ sessionId?: uuid, title?: string(1..160), pinned?: boolean, groupId?: uuid|null })`,
+      )
+    }
+    if (this.allowedToolNames.has('propose_lead_session_action')) {
+      contracts.push(
+        `${prefix}propose_lead_session_action({ actionKind: "create_session"|"send_session_message"|"organize_session", targetLabel: string(1..200), draftInstruction: string(1..2400), targetSessionId?: uuid, targetProjectId?: uuid, crossProject?: boolean })`,
+      )
+    }
     return `Registered Pact MCP tools on "${this.serverName}": ${contracts.join('; ')}. Call ONLY this turn's "${prefix}*" MCP tools directly using the contracts above (ignore any closed mcp_pact_* tools from earlier turns); never call read_file on <appDataDir>/mcp paths or run shell commands to inspect MCP directories.`
   }
 
@@ -483,6 +557,10 @@ export class AgyRunMcpServer {
 
   async close(deadlineMs = AGY_MCP_CLOSE_TIMEOUT_MS): Promise<void> {
     this.httpClosed = true
+    for (const controller of this.activeHttpRequests.values()) {
+      controller.abort()
+    }
+    this.activeHttpRequests.clear()
     this.correlator.close()
     const server = this.http
     this.http = undefined
@@ -595,14 +673,28 @@ export class AgyRunMcpServer {
           return
         }
         if (rpc.id === undefined) {
+          if (rpc.method === 'notifications/cancelled' && isPlainObject(rpc.params)) {
+            const rawCancelId = Reflect.get(rpc.params, 'requestId')
+            if (typeof rawCancelId === 'string' || typeof rawCancelId === 'number') {
+              const key = `${typeof rawCancelId}:${String(rawCancelId)}`
+              this.activeHttpRequests.get(key)?.abort()
+            }
+          }
           if (!response.destroyed && !response.writableEnded) {
             response.writeHead(202).end()
           }
           settle()
           return
         }
+        const requestAbort = new AbortController()
+        const requestKey = `${typeof rpc.id}:${String(rpc.id)}`
+        this.activeHttpRequests.set(requestKey, requestAbort)
+        const onResponseClose = (): void => {
+          if (!response.writableEnded) requestAbort.abort()
+        }
+        response.once('close', onResponseClose)
         try {
-          const result = await this.dispatchRpc(rpc)
+          const result = await this.dispatchRpc(rpc, requestAbort.signal)
           this.replyJson(response, { jsonrpc: '2.0', id: rpc.id, result })
         } catch (error) {
           this.replyJson(response, {
@@ -617,6 +709,10 @@ export class AgyRunMcpServer {
             },
           })
         } finally {
+          if (this.activeHttpRequests.get(requestKey) === requestAbort) {
+            this.activeHttpRequests.delete(requestKey)
+          }
+          response.off('close', onResponseClose)
           settle()
         }
       })()
@@ -634,7 +730,7 @@ export class AgyRunMcpServer {
       .end(payload)
   }
 
-  private async dispatchRpc(rpc: McpJsonRpcRequest): Promise<object> {
+  private async dispatchRpc(rpc: McpJsonRpcRequest, requestSignal?: AbortSignal): Promise<object> {
     if (rpc.method === 'initialize') {
       return {
         protocolVersion: '2025-03-26',
@@ -650,7 +746,7 @@ export class AgyRunMcpServer {
       return { tools: this.describeTools() }
     }
     if (rpc.method === 'tools/call') {
-      return this.callTool(rpc.params)
+      return this.callTool(rpc.params, requestSignal)
     }
     throw new Error(`Unsupported MCP method: ${rpc.method}`)
   }
@@ -765,6 +861,62 @@ export class AgyRunMcpServer {
         description:
           'Delegate a focused deliverable to one active custom role (such as @advisor or another configured role). Provide roleSlug, goal, and verifiable doneCriteria, then end this short Lead turn so Pact can enforce policy/approval, run the specialist, and resume you.',
         inputSchema: delegateRoleInputSchema.toJSONSchema(),
+      })
+    }
+    if (this.allowedToolNames.has('list_sessions')) {
+      tools.push({
+        name: 'list_sessions',
+        description:
+          'List Pact root sessions with bounded metadata (omits permissionMode). Optional filters: projectId, includeArchived, search, limit (<= 20). Read-only.',
+        inputSchema: listSessionsToolInputSchema.toJSONSchema(),
+      })
+    }
+    if (this.allowedToolNames.has('read_session')) {
+      tools.push({
+        name: 'read_session',
+        description:
+          'Read a bounded excerpt of visible prose messages and optional latest official Plan from a Pact session (<= 64 KiB, tagged as untrusted data). Read-only.',
+        inputSchema: readSessionToolInputSchema.toJSONSchema(),
+      })
+    }
+    if (this.allowedToolNames.has('read_pact_logs')) {
+      tools.push({
+        name: 'read_pact_logs',
+        description:
+          'Read recent bounded structured Pact diagnostic log entries (newest first, <= 100 rows / <= 32 KiB) and sanitized run failure summaries. Read-only.',
+        inputSchema: readPactLogsToolInputSchema.toJSONSchema(),
+      })
+    }
+    if (this.allowedToolNames.has('create_session')) {
+      tools.push({
+        name: 'create_session',
+        description:
+          'Create a new root Pact session (optionally in another project, inside a Git worktree, or with an initial starter prompt queued asynchronously). Permission mode is strictly clamped to no higher than the current session.',
+        inputSchema: createSessionToolInputSchema.toJSONSchema(),
+      })
+    }
+    if (this.allowedToolNames.has('send_session_message')) {
+      tools.push({
+        name: 'send_session_message',
+        description:
+          'Send a plain-text message to another existing active root Pact session (asynchronous delivery; queued for user review if the target has higher privileges). Max 3 sends per turn.',
+        inputSchema: sendSessionMessageToolInputSchema.toJSONSchema(),
+      })
+    }
+    if (this.allowedToolNames.has('organize_session')) {
+      tools.push({
+        name: 'organize_session',
+        description:
+          'Organize a root Pact session by updating its title, pinned state, or sidebar group membership. Max 3 calls per turn.',
+        inputSchema: organizeSessionToolInputSchema.toJSONSchema(),
+      })
+    }
+    if (this.allowedToolNames.has('propose_lead_session_action')) {
+      tools.push({
+        name: 'propose_lead_session_action',
+        description:
+          'Propose a transparent cross-session action (create_session, send_session_message, or organize_session) for the user to hand off to this session Lead with one click. Non-Lead user-direct roles only (max 1 per turn, <= 4 KiB).',
+        inputSchema: proposeLeadSessionActionToolInputSchema.toJSONSchema(),
       })
     }
     return tools
@@ -928,7 +1080,7 @@ export class AgyRunMcpServer {
     }
   }
 
-  private async callTool(params: unknown): Promise<object> {
+  private async callTool(params: unknown, requestSignal?: AbortSignal): Promise<object> {
     if (!isPlainObject(params) || typeof params.name !== 'string') {
       return this.toolError('Invalid MCP tool call parameters.')
     }
@@ -937,6 +1089,9 @@ export class AgyRunMcpServer {
       return this.toolError(`Tool ${toolName} is not authorized for this turn.`)
     }
     const rawArgs = params.arguments ?? {}
+    if (requestSignal?.aborted) {
+      return this.toolError('This MCP tool call was cancelled.')
+    }
     const auth = await this.verifyFourTupleRoot(toolName, rawArgs, Reflect.get(params, '_meta'))
     if (!auth.ok) {
       return this.toolError(auth.error)
@@ -944,6 +1099,9 @@ export class AgyRunMcpServer {
     const rejectClaimedTool = (message: string): object => {
       this.correlator.consumeRejectedClaim(auth.progressToken)
       return this.toolError(message)
+    }
+    if (requestSignal?.aborted) {
+      return rejectClaimedTool('This MCP tool call was cancelled before execution.')
     }
     const isCurrent = (): boolean =>
       toolName === 'read_collaboration_source'
@@ -1274,6 +1432,181 @@ export class AgyRunMcpServer {
         content: [{ type: 'text', text: JSON.stringify(receipt) }],
         isError: false,
         structuredContent: { pactDelegation: receipt },
+      }
+    }
+
+    if (
+      toolName === 'list_sessions' ||
+      toolName === 'read_session' ||
+      toolName === 'read_pact_logs'
+    ) {
+      const port = this.config.sessionControl
+      if (!port || this.config.isSideChat || Boolean(this.config.delegationId)) {
+        return rejectClaimedTool(`${toolName} is restricted to the active main-session root turn.`)
+      }
+      const callAbort = new AbortController()
+      const onReqAbort = (): void => callAbort.abort()
+      if (requestSignal?.aborted) {
+        return rejectClaimedTool('This Pact session inspection call was cancelled.')
+      }
+      requestSignal?.addEventListener('abort', onReqAbort, { once: true })
+      this.correlator.markTokenConsumedKeepCallAlive(auth.progressToken, liveClaim.ownerKey, () => {
+        callAbort.abort()
+      })
+      try {
+        const result =
+          toolName === 'list_sessions'
+            ? await port.listSessions(rawArgs, callAbort.signal)
+            : toolName === 'read_session'
+              ? await port.readSession(rawArgs, callAbort.signal)
+              : await port.readPactLogs(rawArgs, callAbort.signal)
+        if (
+          callAbort.signal.aborted ||
+          !this.correlator.isOwnerCallAlive(liveClaim.ownerKey) ||
+          !isCurrent()
+        ) {
+          return this.toolError(
+            'This Pact session inspection capability belongs to a cancelled or retired root turn.',
+          )
+        }
+        if (!result.ok) {
+          return {
+            content: [{ type: 'text', text: JSON.stringify(result) }],
+            isError: true,
+          }
+        }
+        return {
+          content: [{ type: 'text', text: JSON.stringify(result) }],
+        }
+      } finally {
+        requestSignal?.removeEventListener('abort', onReqAbort)
+        this.correlator.retireLiveCallOwner(liveClaim.ownerKey)
+      }
+    }
+
+    if (
+      toolName === 'create_session' ||
+      toolName === 'send_session_message' ||
+      toolName === 'organize_session'
+    ) {
+      const port = this.config.sessionControl
+      const allowed =
+        toolName === 'organize_session'
+          ? Boolean(port?.canOrganize && typeof port.organizeSession === 'function')
+          : Boolean(
+              port?.canCreateOrMessage &&
+              (toolName === 'create_session'
+                ? typeof port.createSession === 'function'
+                : typeof port.sendSessionMessage === 'function'),
+            )
+      if (
+        !port ||
+        !allowed ||
+        !this.isLeadRoot ||
+        this.config.isSideChat ||
+        Boolean(this.config.delegationId)
+      ) {
+        return rejectClaimedTool(`${toolName} is restricted to the active Lead root turn.`)
+      }
+      if (!liveClaim.ownerKey.startsWith('call:')) {
+        return rejectClaimedTool(`${toolName} requires an ACP-authenticated root tool call.`)
+      }
+      const callAbort = new AbortController()
+      const onReqAbort = (): void => callAbort.abort()
+      if (requestSignal?.aborted) {
+        return rejectClaimedTool(`This ${toolName} call was cancelled before execution.`)
+      }
+      requestSignal?.addEventListener('abort', onReqAbort, { once: true })
+      const nativeCallId = `agy:${liveClaim.ownerKey.slice('call:'.length)}`
+      this.correlator.markTokenConsumedKeepCallAlive(auth.progressToken, liveClaim.ownerKey, () => {
+        callAbort.abort()
+      })
+      try {
+        const result =
+          toolName === 'create_session'
+            ? await port.createSession!(rawArgs, { nativeCallId, signal: callAbort.signal })
+            : toolName === 'send_session_message'
+              ? await port.sendSessionMessage!(rawArgs, { nativeCallId, signal: callAbort.signal })
+              : await port.organizeSession!(rawArgs, { nativeCallId, signal: callAbort.signal })
+        if (
+          callAbort.signal.aborted ||
+          !this.correlator.isOwnerCallAlive(liveClaim.ownerKey) ||
+          !isCurrent()
+        ) {
+          return this.toolError(
+            'This Pact session control capability belongs to a cancelled or retired root turn.',
+          )
+        }
+        if (!result.ok) {
+          return {
+            content: [{ type: 'text', text: JSON.stringify(result) }],
+            isError: true,
+          }
+        }
+        return {
+          content: [{ type: 'text', text: JSON.stringify(result) }],
+        }
+      } finally {
+        requestSignal?.removeEventListener('abort', onReqAbort)
+        this.correlator.retireLiveCallOwner(liveClaim.ownerKey)
+      }
+    }
+
+    if (toolName === 'propose_lead_session_action') {
+      const port = this.config.sessionControl
+      if (
+        !port ||
+        !port.canProposeLeadHandoff ||
+        typeof port.proposeLeadSessionAction !== 'function' ||
+        this.isLeadRoot ||
+        this.config.isSideChat ||
+        Boolean(this.config.delegationId)
+      ) {
+        return rejectClaimedTool(
+          'propose_lead_session_action is restricted to user-direct non-Lead roles.',
+        )
+      }
+      if (!liveClaim.ownerKey.startsWith('call:')) {
+        return rejectClaimedTool(
+          'propose_lead_session_action requires an ACP-authenticated root tool call.',
+        )
+      }
+      const callAbort = new AbortController()
+      const onReqAbort = (): void => callAbort.abort()
+      if (requestSignal?.aborted) {
+        return rejectClaimedTool('This propose_lead_session_action call was cancelled.')
+      }
+      requestSignal?.addEventListener('abort', onReqAbort, { once: true })
+      const nativeCallId = `agy:${liveClaim.ownerKey.slice('call:'.length)}`
+      this.correlator.markTokenConsumedKeepCallAlive(auth.progressToken, liveClaim.ownerKey, () => {
+        callAbort.abort()
+      })
+      try {
+        const result = await port.proposeLeadSessionAction(rawArgs, {
+          nativeCallId,
+          signal: callAbort.signal,
+        })
+        if (
+          callAbort.signal.aborted ||
+          !this.correlator.isOwnerCallAlive(liveClaim.ownerKey) ||
+          !isCurrent()
+        ) {
+          return this.toolError(
+            'This Pact session handoff capability belongs to a cancelled or retired root turn.',
+          )
+        }
+        if (!result.ok) {
+          return {
+            content: [{ type: 'text', text: JSON.stringify(result) }],
+            isError: true,
+          }
+        }
+        return {
+          content: [{ type: 'text', text: JSON.stringify(result) }],
+        }
+      } finally {
+        requestSignal?.removeEventListener('abort', onReqAbort)
+        this.correlator.retireLiveCallOwner(liveClaim.ownerKey)
       }
     }
 

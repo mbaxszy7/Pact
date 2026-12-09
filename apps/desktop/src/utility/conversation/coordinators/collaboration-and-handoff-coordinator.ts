@@ -4,6 +4,7 @@ import type { AgentPromptEnvelope } from '@pact/agent-runtime'
 import type {
   CollaborationActionInput,
   CollaborationTask,
+  ComposerCommandPrefix,
   ConversationPatch,
   RpcResult,
 } from '@pact/contracts'
@@ -20,6 +21,7 @@ import {
   isCollaborationOpenMode,
   LEAD_ROLE_ID,
   parseComposerCommandPrefix,
+  permissionModePrivilegeRank,
   resolveActiveRoles,
   resolveAdvisorRole,
   resolveRoleById,
@@ -503,16 +505,19 @@ export class CollaborationAndHandoffCoordinator {
     const input = this.core.conversations.readReceivedInput(sessionId)
     const task = this.core.conversations.collaboration(sessionId)
     const session = this.core.sessions.find(sessionId)
+    const isCrossSessionInput = Boolean(input?.metadata.originCrossSession)
     if (
       !input ||
-      (!queue.enabled && !input.taskId) ||
+      (!queue.enabled && !input.taskId && !isCrossSessionInput) ||
       input.state !== 'accepted' ||
       !session ||
       session.status === 'archived'
     ) {
       return
     }
-    const prefix = parseComposerCommandPrefix(input.content, input.metadata.skills)
+    const prefix: ComposerCommandPrefix = isCrossSessionInput
+      ? { skills: [], argumentsStart: 0 }
+      : parseComposerCommandPrefix(input.content, input.metadata.skills)
     const expectedInTaskReview = Boolean(input.metadata.inTaskReview)
     const actualInTaskReview = Boolean(
       input.taskId && task && this.core.conversations.isInTaskReviewCommand(task, prefix.pact),
@@ -538,82 +543,121 @@ export class CollaborationAndHandoffCoordinator {
       )
       return
     }
-    const anchor = this.core.conversations.findRun(input.anchorRunId)
-    if (!anchor || (input.taskId && input.taskId !== task?.id)) {
+    if (
+      isCrossSessionInput &&
+      !input.manuallyResumed &&
+      input.metadata.originCrossSession?.sourcePermissionMode
+    ) {
+      const sourceRank = permissionModePrivilegeRank(
+        input.metadata.originCrossSession.sourcePermissionMode,
+        input.metadata.originCrossSession.sourceReadOnly === true,
+      )
+      const targetRank = permissionModePrivilegeRank(
+        session.settings.lead.permissionMode ?? 'ask',
+        session.settings.lead.capability === 'read_only',
+      )
+      if (targetRank > sourceRank) {
+        this.core.publish(
+          this.core.conversations.pauseConversationQueue(
+            sessionId,
+            'Received from a lower-permission session. Resume in this session when ready.',
+            'cross_session_permission',
+          ),
+        )
+        return
+      }
+    }
+    if (isCrossSessionInput && task && task.status !== 'complete' && !task.ending) {
+      // Never allow cross-session inputs to bypass an unfinished /plan or /review workflow lockout
+      // by launching a free write-capable Lead turn before the workflow completes or is cancelled.
+      if (task.status === 'running') return
       this.core.publish(
         this.core.conversations.pauseConversationQueue(
           sessionId,
-          'The queued message needs its original execution to be checked.',
+          'This session has an active planning or review workflow. Finish or cancel it before resuming this cross-session message.',
         ),
       )
       return
     }
-    if (['starting', 'running', 'recovering'].includes(anchor.status)) return
-    let effectiveAnchor = anchor
-    if (
-      !input.manuallyResumed &&
-      !input.taskId &&
-      anchor.status === 'completed' &&
-      anchor.nativeOutcome === 'completed' &&
-      !this.core.conversations.hasCompleteResponse(anchor.id)
-    ) {
-      // G3b-6: Follow delegation chain (parentRunId -> resumeLeadRunId) when Lead delegated
-      // without preamble text so M2 checks the final Lead response instead of falsely pausing.
-      let cursorRunId = anchor.id
-      for (let hop = 0; hop < 32; hop += 1) {
-        const delegation = this.core.conversations.listDelegationsForParentRun(cursorRunId)[0]
-        if (!delegation) break
-        if (
-          delegation.status === 'queued_on_turn' ||
-          delegation.status === 'awaiting_approval' ||
-          delegation.status === 'approved' ||
-          delegation.status === 'running'
-        ) {
-          return
-        }
-        if (!delegation.resumeLeadRunId) {
+    const isSelfAnchoredCrossSession = isCrossSessionInput && input.anchorRunId === input.id
+    if (!isSelfAnchoredCrossSession) {
+      const anchor = this.core.conversations.findRun(input.anchorRunId)
+      if (!anchor || (input.taskId && input.taskId !== task?.id)) {
+        this.core.publish(
+          this.core.conversations.pauseConversationQueue(
+            sessionId,
+            'The queued message needs its original execution to be checked.',
+          ),
+        )
+        return
+      }
+      if (['starting', 'running', 'recovering'].includes(anchor.status)) return
+      let effectiveAnchor = anchor
+      if (
+        !input.manuallyResumed &&
+        !input.taskId &&
+        anchor.status === 'completed' &&
+        anchor.nativeOutcome === 'completed' &&
+        !this.core.conversations.hasCompleteResponse(anchor.id)
+      ) {
+        // G3b-6: Follow delegation chain (parentRunId -> resumeLeadRunId) when Lead delegated
+        // without preamble text so M2 checks the final Lead response instead of falsely pausing.
+        let cursorRunId = anchor.id
+        for (let hop = 0; hop < 32; hop += 1) {
+          const delegation = this.core.conversations.listDelegationsForParentRun(cursorRunId)[0]
+          if (!delegation) break
           if (
-            delegation.status === 'completed' ||
-            delegation.status === 'declined' ||
-            delegation.status === 'failed'
+            delegation.status === 'queued_on_turn' ||
+            delegation.status === 'awaiting_approval' ||
+            delegation.status === 'approved' ||
+            delegation.status === 'running'
           ) {
             return
           }
-          break
+          if (!delegation.resumeLeadRunId) {
+            if (
+              delegation.status === 'completed' ||
+              delegation.status === 'declined' ||
+              delegation.status === 'failed'
+            ) {
+              return
+            }
+            break
+          }
+          const nextLead = this.core.conversations.findRun(delegation.resumeLeadRunId)
+          if (!nextLead) break
+          if (['starting', 'running', 'recovering'].includes(nextLead.status)) return
+          effectiveAnchor = nextLead
+          cursorRunId = nextLead.id
         }
-        const nextLead = this.core.conversations.findRun(delegation.resumeLeadRunId)
-        if (!nextLead) break
-        if (['starting', 'running', 'recovering'].includes(nextLead.status)) return
-        effectiveAnchor = nextLead
-        cursorRunId = nextLead.id
       }
-    }
-    if (
-      !input.manuallyResumed &&
-      !input.taskId &&
-      (effectiveAnchor.status !== 'completed' ||
-        effectiveAnchor.nativeOutcome !== 'completed' ||
-        !this.core.conversations.hasCompleteResponse(effectiveAnchor.id))
-    ) {
-      this.core.publish(
-        this.core.conversations.pauseConversationQueue(
-          sessionId,
-          'The execution did not complete normally. Resume the queued message when ready.',
-        ),
-      )
-      return
-    }
-    if (
-      (effectiveAnchor.dispatchPhase !== 'ended' &&
-        !(
-          (input.manuallyResumed &&
-            ['not_sent', 'rejected'].includes(effectiveAnchor.dispatchPhase ?? 'not_sent')) ||
-          (input.taskId && this.core.conversations.workflowInputWasNotSent(effectiveAnchor))
-        )) ||
-      (effectiveAnchor.nativeEffectsState !== 'settled' &&
-        effectiveAnchor.nativeEffectsState !== 'not_dispatched')
-    ) {
-      return
+      if (
+        !input.manuallyResumed &&
+        !input.taskId &&
+        (effectiveAnchor.status !== 'completed' ||
+          effectiveAnchor.nativeOutcome !== 'completed' ||
+          !this.core.conversations.hasCompleteResponse(effectiveAnchor.id))
+      ) {
+        this.core.publish(
+          this.core.conversations.pauseConversationQueue(
+            sessionId,
+            'The execution did not complete normally. Resume the queued message when ready.',
+          ),
+        )
+        return
+      }
+      if (
+        (effectiveAnchor.dispatchPhase !== 'ended' &&
+          !(
+            (input.manuallyResumed &&
+              ['not_sent', 'rejected'].includes(effectiveAnchor.dispatchPhase ?? 'not_sent')) ||
+            (input.taskId && this.core.conversations.workflowInputWasNotSent(effectiveAnchor))
+          )) ||
+        (effectiveAnchor.nativeEffectsState !== 'settled' &&
+          effectiveAnchor.nativeEffectsState !== 'not_dispatched')
+      ) {
+        return
+      }
     }
     if (input.taskId && task?.status === 'running') return
     const intent = input.metadata.replyIntentBasis
@@ -843,6 +887,10 @@ export class CollaborationAndHandoffCoordinator {
         preserveDraftComments: true,
         receivedInputId: input.id,
         receivedComments: input.comments,
+        ...(input.metadata.originSideChat ? { originSideChat: input.metadata.originSideChat } : {}),
+        ...(input.metadata.originCrossSession
+          ? { originCrossSession: input.metadata.originCrossSession }
+          : {}),
       },
     )
     if (

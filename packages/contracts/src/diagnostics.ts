@@ -34,6 +34,7 @@ export const diagnosticRequestTypeSchema = z.enum([
   'delegation.policy.revoke.request',
   'session.fork.request',
   'conversation.interests.request',
+  'conversation.resolve-lead-handoff.request',
   'runtime.shutdown.request',
   'runtime.health.request',
   'comment-draft.save.request',
@@ -75,6 +76,8 @@ export const diagnosticRequestTypeSchema = z.enum([
   'session.mark-read.request',
   'session.archive.request',
   'session.restore.request',
+  'session.delete.prepare.request',
+  'session.delete.confirm.request',
   'session-sidebar-hidden.set.request',
   'session-settings.get.request',
   'session-settings.save.request',
@@ -525,3 +528,62 @@ export const diagnosticPacketSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('diagnostic.state'), state: z.enum(['ready', 'unavailable']) }),
 ])
 export type DiagnosticPacket = z.infer<typeof diagnosticPacketSchema>
+
+const DIAGNOSTIC_HEADER_LINE_SECRET_PATTERNS: readonly RegExp[] = [
+  /(?:^|[\r\n])\s*["']?(?:set-cookie|cookie|(?:proxy-)?authorization|(?:www|proxy)-authenticate|x-api-key|x-auth-token)["']?\s*[:=]\s*[^\r\n]+/giu,
+  /["']?(?:set-cookie|cookie|(?:proxy-)?authorization|(?:www|proxy)-authenticate|x-api-key|x-auth-token)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:[^\r\n"'}\]{[]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\{[^}\r\n]*\}|\[[^\]\r\n]*\])+)/giu,
+]
+
+const DIAGNOSTIC_REDACT_SECRET_PATTERNS: readonly RegExp[] = [
+  /\b(?:Bearer|Basic|Digest|ApiKey)\s+(?:[A-Za-z0-9._-]+=(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}\]]+)|[A-Za-z0-9._~+/=-]{4,})(?:\s*,\s*[A-Za-z0-9._-]+=(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}\]]+))*/giu,
+  /\bToken\s+(?=[A-Za-z0-9._~+/=-]*[0-9._+/=-])[A-Za-z0-9._~+/=-]{8,}/gu,
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9._-]{8,}\b/gu,
+  /\b(?:github_pat_[A-Za-z0-9_]{12,}|glpat-[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16})\b/gu,
+  /\b(?:sk|pk|ghp|gho|ghu|ghs|xoxb|xoxp)-[A-Za-z0-9_-]{12,}\b/gu,
+  /\b(?:sk|pk|ghp|gho|ghu|ghs|xoxb|xoxp|AIza)[A-Za-z0-9_-]{12,}\b/gu,
+  /["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|session[_-]?token|session[_-]?id|x-api-key|x-auth-token|password|passwd|pwd|secret|token|cookie)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;}\]]+)/giu,
+]
+
+/**
+ * Single authoritative sanitizer for provider terminal failures and diagnostic failure summaries:
+ * redacts full sensitive header lines before collapsing newlines, redacts scheme/structured/
+ * standalone/URL credentials, and caps output length safely.
+ */
+export function sanitizeDiagnosticFailureText(
+  source: string,
+  maxChars: number,
+  replacement = '[redacted]',
+): string {
+  let linePreserving = ''
+  for (const ch of source) {
+    const code = ch.charCodeAt(0)
+    if (ch === '\n' || ch === '\r') {
+      linePreserving += ch
+    } else {
+      linePreserving += code < 32 || code === 127 ? ' ' : ch
+    }
+  }
+  for (const pattern of DIAGNOSTIC_HEADER_LINE_SECRET_PATTERNS) {
+    linePreserving = linePreserving.replace(pattern, (match) =>
+      match.startsWith('\n') || match.startsWith('\r') ? `${match[0]}${replacement}` : replacement,
+    )
+  }
+  let cleaned = linePreserving.replaceAll(/\s+/gu, ' ').trim()
+  cleaned = cleaned
+    .replaceAll(/(https?:\/\/)[^\s/@:]+:[^\s/@]+@/giu, `$1${replacement}@`)
+    .replaceAll(
+      /([?&](?:token|key|secret|apikey|api_key|sig|signature|auth)=)[^&\s]+/giu,
+      `$1${replacement}`,
+    )
+  for (const pattern of DIAGNOSTIC_REDACT_SECRET_PATTERNS) {
+    cleaned = cleaned.replace(pattern, replacement)
+  }
+  const bound = Math.max(1, maxChars)
+  const chars = Array.from(cleaned)
+  if (chars.length <= bound) return cleaned
+  if (bound <= 1) return chars.slice(0, bound).join('')
+  return `${chars
+    .slice(0, bound - 1)
+    .join('')
+    .trimEnd()}…`
+}

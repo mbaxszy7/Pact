@@ -1105,6 +1105,7 @@ export class ComposerResidencyStore {
     const settleDraft = (
       draft: ConversationComposerDraft | undefined,
     ): ConversationComposerDraft | undefined => {
+      if (pending.standalone) return draft
       if (pending.askOnly) {
         return draft &&
           (draft.revision ?? 0) === (pending.composerRevision ?? 0) &&

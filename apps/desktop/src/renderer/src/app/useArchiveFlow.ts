@@ -1,6 +1,9 @@
+import type { QueryClient } from '@tanstack/react-query'
+
 import { useRef, useState } from 'react'
 
 import type {
+  SessionDeletePreview,
   SessionWorktreeArchiveDisposition,
   WorkspaceArchivePreview,
   WorkspaceArchiveReceipt,
@@ -16,7 +19,9 @@ import {
   type ArchivedItem,
   type ArchiveResult,
 } from '../components/workspace/ArchiveNotice'
-import { unwrapRpcResult } from '../query-client'
+import { removeDeletedSession } from '../components/workspace/session-catalog-cache'
+import { useI18n } from '../i18n/LocaleProvider'
+import { conversationQueryKeys, sessionWorkspaceQueryKeys, unwrapRpcResult } from '../query-client'
 
 function archiveItem(item: WorkspaceArchivePreview): ArchivedItem {
   return item.scope.kind === 'session'
@@ -33,6 +38,9 @@ export interface ArchiveFlow {
   archiveReceipt: WorkspaceArchiveReceipt | undefined
   archiveError: string | undefined
   archiveStopping: boolean
+  deletePreview: SessionDeletePreview | undefined
+  deleteError: string | undefined
+  deleteBusy: boolean
   requestArchive: (
     scope: WorkspaceArchiveScope,
     resultId?: string,
@@ -46,15 +54,20 @@ export interface ArchiveFlow {
   removeFromSidebar: () => Promise<void>
   dismissArchiveResults: (id?: string) => void
   restoreArchived: (result: ArchiveResult) => Promise<void>
+  requestDeleteSession: (sessionId: string) => Promise<void>
+  confirmDeleteSession: (worktreeDisposition?: SessionWorktreeArchiveDisposition) => Promise<void>
+  closeDeleteSession: () => void
 }
 
 export function useArchiveFlow({
+  queryClient,
   projectCatalog,
   sessionWorkspace,
   userSelectionEpochRef,
   beginUserSelection,
   requestSessionLocation,
   settingsButtonRef,
+  showToast,
   showWarning,
   showError,
   purgeSideChatCaches,
@@ -62,12 +75,14 @@ export function useArchiveFlow({
   onProjectArchived,
   onProjectRestored,
 }: {
+  queryClient: QueryClient
   projectCatalog: ReturnType<typeof useProjectCatalog>
   sessionWorkspace: SessionWorkspaceFlow
   userSelectionEpochRef: React.RefObject<number>
   beginUserSelection: () => number
   requestSessionLocation: (projectId: string, sessionId: string) => void
   settingsButtonRef: React.RefObject<HTMLButtonElement | null>
+  showToast: (message: string) => void
   showWarning: (message: string) => void
   showError: (message: string) => void
   purgeSideChatCaches: (scope: { sessionId?: string; projectId?: string }) => void
@@ -75,6 +90,7 @@ export function useArchiveFlow({
   onProjectArchived: (projectId: string) => void
   onProjectRestored: (projectId: string) => void
 }): ArchiveFlow {
+  const { t, tKey } = useI18n()
   const [archiveResults, setArchiveResults] = useState<ArchiveResult[]>([])
   const archiveResultsRef = useRef<ArchiveResult[]>([])
   const [archiveAction, setArchiveAction] = useState<ArchiveAction>()
@@ -85,6 +101,9 @@ export function useArchiveFlow({
   const [archiveReceipt, setArchiveReceipt] = useState<WorkspaceArchiveReceipt>()
   const [archiveError, setArchiveError] = useState<string>()
   const [archiveStopping, setArchiveStopping] = useState(false)
+  const [deletePreview, setDeletePreview] = useState<SessionDeletePreview>()
+  const [deleteError, setDeleteError] = useState<string>()
+  const [deleteBusy, setDeleteBusy] = useState(false)
   const archiveBusyRef = useRef(false)
   const archiveStoppingRef = useRef(false)
 
@@ -542,6 +561,105 @@ export function useArchiveFlow({
     }
   }
 
+  const requestDeleteSession = async (sessionId: string): Promise<void> => {
+    if (archiveBusyRef.current || typeof window.pact?.prepareDeleteSession !== 'function') return
+    archiveBusyRef.current = true
+    setDeleteError(undefined)
+    try {
+      const result = await window.pact.prepareDeleteSession({
+        operationId: crypto.randomUUID(),
+        sessionId,
+      })
+      if (!result.ok) {
+        const localized = result.error.messageKey
+          ? tKey(result.error.messageKey, result.error.messageParams)
+          : undefined
+        showError(localized || result.error.message || t('delete_session.error.prepare'))
+        archiveBusyRef.current = false
+        return
+      }
+      setDeletePreview(result.value)
+    } catch {
+      showError(t('delete_session.error.prepare'))
+      archiveBusyRef.current = false
+    }
+  }
+
+  const closeDeleteSession = (): void => {
+    if (archiveStoppingRef.current) return
+    if (deletePreview) {
+      void window.pact
+        .cancelWorkspaceArchive({ operationId: deletePreview.operationId })
+        .catch(() => undefined)
+    }
+    setDeletePreview(undefined)
+    setDeleteError(undefined)
+    archiveBusyRef.current = false
+  }
+
+  const confirmDeleteSession = async (
+    worktreeDisposition?: SessionWorktreeArchiveDisposition,
+  ): Promise<void> => {
+    if (
+      !deletePreview ||
+      archiveStoppingRef.current ||
+      typeof window.pact?.confirmDeleteSession !== 'function'
+    )
+      return
+    const preview = deletePreview
+    const selectionEpoch = userSelectionEpochRef.current
+    archiveStoppingRef.current = true
+    setDeleteBusy(true)
+    setDeleteError(undefined)
+    try {
+      const result = await window.pact.confirmDeleteSession({
+        operationId: preview.operationId,
+        sessionId: preview.sessionId,
+        ...(worktreeDisposition ? { worktreeDisposition } : {}),
+      })
+      if (!result.ok) {
+        const localized = result.error.messageKey
+          ? tKey(result.error.messageKey, result.error.messageParams)
+          : undefined
+        setDeleteError(localized || result.error.message || t('delete_session.error.confirm'))
+        if (result.error.code === 'UNCERTAIN') {
+          sessionWorkspace.retry()
+        }
+        return
+      }
+      const receipt = result.value
+      removeDeletedSession(queryClient, {
+        sessionId: receipt.sessionId,
+        projectId: receipt.projectId,
+        groupId: receipt.groupId,
+        dissolvedGroupId: receipt.dissolvedGroupId,
+        groupRevision: receipt.groupRevision,
+        revision: receipt.revision,
+      })
+      queryClient.removeQueries({ queryKey: conversationQueryKeys.session(receipt.sessionId) })
+      queryClient.removeQueries({ queryKey: sessionWorkspaceQueryKeys.settings(receipt.sessionId) })
+      purgeSideChatCaches({ sessionId: receipt.sessionId })
+      // Permanent deletion never enters ArchiveNotice undo history; drop any stale notice for this session.
+      updateArchiveResults((current) =>
+        current.filter(
+          (entry) => !(entry.item.kind === 'session' && entry.item.id === receipt.sessionId),
+        ),
+      )
+      setDeletePreview(undefined)
+      setDeleteError(undefined)
+      archiveBusyRef.current = false
+      if (selectionEpoch === userSelectionEpochRef.current) {
+        onSessionArchived(receipt.sessionId, receipt.projectId)
+      }
+      showToast(t('delete_session.toast.deleted'))
+    } catch {
+      setDeleteError(t('delete_session.error.confirm'))
+    } finally {
+      archiveStoppingRef.current = false
+      setDeleteBusy(false)
+    }
+  }
+
   return {
     archiveResults,
     archiveAction,
@@ -551,6 +669,9 @@ export function useArchiveFlow({
     archiveReceipt,
     archiveError,
     archiveStopping,
+    deletePreview,
+    deleteError,
+    deleteBusy,
     requestArchive,
     confirmArchive,
     closeArchive,
@@ -560,5 +681,8 @@ export function useArchiveFlow({
     removeFromSidebar,
     dismissArchiveResults,
     restoreArchived,
+    requestDeleteSession,
+    confirmDeleteSession,
+    closeDeleteSession,
   }
 }

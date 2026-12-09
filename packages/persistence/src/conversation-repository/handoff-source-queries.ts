@@ -28,6 +28,7 @@ import {
   isConversationBackgroundReport,
   LEAD_ROLE_ID,
   MAX_COMMENTS_PER_MESSAGE,
+  originCrossSessionSchema,
   storedCommentAnchor,
   userInformationDeclarationSchema,
   type CollaborationDocument,
@@ -35,6 +36,7 @@ import {
   type CollaborationTask,
   type CollaborationTurnAuthorization,
   type ConversationPage,
+  type HandoffCrossSessionOrigin,
   type RolePersistence,
   type RuntimeAgentId,
   type UserInformationDeclaration,
@@ -2084,6 +2086,7 @@ function hydrateHandoffRows(
             string | null
           >`CASE WHEN length(CAST(${conversationMessages.content} AS BLOB)) <= ${HANDOFF_PAGE_BYTES} THEN ${conversationMessages.content} ELSE NULL END`,
       contentRevision: conversationMessages.contentRevision,
+      originCrossSessionJson: conversationMessages.originCrossSessionJson,
     })
     .from(conversationMessages)
     .where(
@@ -2136,6 +2139,27 @@ function hydrateHandoffRows(
         .get()!.id,
       row.id,
     )
+    let originCrossSession: HandoffCrossSessionOrigin | undefined
+    if (row.role === 'user' && body.originCrossSessionJson) {
+      try {
+        const parsed = originCrossSessionSchema.safeParse(JSON.parse(body.originCrossSessionJson))
+        if (parsed.success) {
+          originCrossSession = {
+            kind: parsed.data.kind,
+            sourceSessionId: parsed.data.sourceSessionId,
+            hopDepth: parsed.data.hopDepth,
+          }
+        }
+      } catch {
+        /* Ignore malformed historical origin payload. */
+      }
+    }
+    const speaker =
+      row.role === 'user'
+        ? originCrossSession
+          ? ('cross_session_peer' as const)
+          : ('user' as const)
+        : row.handledBy
     const source = {
       ...(batch
         ? {
@@ -2150,7 +2174,8 @@ function hydrateHandoffRows(
       messageId: row.id,
       sequence: row.sequence,
       contentRevision: row.contentRevision,
-      speaker: row.role === 'user' ? ('user' as const) : row.handledBy,
+      speaker,
+      ...(originCrossSession ? { originCrossSession } : {}),
       handledBy: row.handledBy,
       content: content + report,
       comments: commentsByMessage.get(row.id) ?? [],

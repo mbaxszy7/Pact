@@ -167,7 +167,7 @@ export function QueueMessageBar({
         ? t('conversation.queue.state.unconfirmed')
         : entry.state === 'paused'
           ? t('conversation.queue.state.paused')
-          : !queue.enabled
+          : !queue.enabled && !entry.originCrossSession
             ? t('conversation.queue.disabled')
             : backgroundStatus === 'waiting_incomplete'
               ? t('conversation.queue.state.waiting_incomplete')
@@ -292,7 +292,8 @@ export function QueueMessageBar({
       </div>
       {backgroundStatus ||
       entry.state !== 'queued' ||
-      !queue.enabled ||
+      (!queue.enabled && !entry.originCrossSession) ||
+      entry.pauseReasonCode ||
       entry.reason ||
       replacementWait ||
       attachments ? (
@@ -322,16 +323,18 @@ export function QueueMessageBar({
                   ? ''
                   : removableDelivery
                     ? t('conversation.queue.rebuilt_unconfirmed')
-                    : entry.reason
-                      ? ` · ${entry.reason}`
-                      : ''}
+                    : entry.pauseReasonCode === 'cross_session_permission'
+                      ? ` · ${t('conversation.queue.paused_cross_session_permission')}`
+                      : entry.reason
+                        ? ` · ${entry.reason}`
+                        : ''}
               </>
             )}
           </span>
           {entry.state === 'paused' && !stoppingBackground && canResume ? (
             <button
               type="button"
-              disabled={busy || !queue.enabled}
+              disabled={busy || (!queue.enabled && !entry.originCrossSession)}
               className="inline-flex min-h-7 items-center gap-1.5 rounded-control px-2 font-medium text-primary hover:bg-surface-raised disabled:opacity-40"
               onClick={() => void onResume()}
             >

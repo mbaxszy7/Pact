@@ -66,6 +66,7 @@ import {
   type NativeRebuildReceipt,
 } from './codex/types'
 import {
+  collaborationInputResultAllowed,
   collaborationInstructions,
   collaborationPlanMode,
   collaborationReviewMode,
@@ -330,7 +331,11 @@ export class CodexAgentAdapter implements AgentAdapter {
     const mcpServerName = resolvePactMcpServerName({
       roleId: input.roleId,
       subagentDepth: input.subagentDepth,
-      hasReviewTool: collaborationReviewMode(workflow, authorization),
+      hasReviewTool:
+        collaborationReviewMode(workflow, authorization) ||
+        collaborationInputResultAllowed(workflow, authorization),
+      isSideChat: input.isSideChat,
+      delegationId: input.delegationId,
     })
     const roleInstructions = input.roleInstructions?.trim()
     const request = {
@@ -461,10 +466,14 @@ export class CodexAgentAdapter implements AgentAdapter {
       const ownerMcpServerName = resolvePactMcpServerName({
         roleId: owner.input.roleId,
         subagentDepth: owner.input.subagentDepth,
-        hasReviewTool: collaborationReviewMode(
-          workflow,
-          input.promptEnvelope.collaborationAuthorization,
-        ),
+        hasReviewTool:
+          collaborationReviewMode(workflow, input.promptEnvelope.collaborationAuthorization) ||
+          collaborationInputResultAllowed(
+            workflow,
+            input.promptEnvelope.collaborationAuthorization,
+          ),
+        isSideChat: owner.input.isSideChat,
+        delegationId: owner.input.delegationId,
       })
       const response = await owner.connection!.request(
         'turn/steer',

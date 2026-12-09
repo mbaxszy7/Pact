@@ -623,8 +623,24 @@ export function acceptSessionCatalogChange(
           nextWindows[nextKey] = { ...targetWindow, refresh: true }
           windowsChanged = true
         }
-      } else if (!existing && nextKey === 'pinned') {
-        nextHasPinned = true
+      } else if (!existing) {
+        if (nextKey === 'pinned') nextHasPinned = true
+        const targetWindow = nextWindows[nextKey]
+        if (targetWindow) {
+          if (!targetWindow.previousCursor) {
+            const mergedIds = targetWindow.ids.includes(session.id)
+              ? targetWindow.ids
+              : [session.id, ...targetWindow.ids]
+            nextWindows[nextKey] = {
+              ...targetWindow,
+              ids: mergedIds,
+              revision: Math.max(targetWindow.revision, change.revision),
+            }
+          } else {
+            nextWindows[nextKey] = { ...targetWindow, refresh: true }
+          }
+          windowsChanged = true
+        }
       }
 
       if (windowsChanged || nextHasPinned !== nextProject.hasPinned) {
@@ -730,4 +746,93 @@ export function acceptSessionCatalogChange(
   if (!projectPage) {
     void queryClient.invalidateQueries({ queryKey: sessionWorkspaceQueryKeys.catalog })
   }
+}
+
+export function removeDeletedSession(
+  queryClient: QueryClient,
+  event: {
+    readonly sessionId: string
+    readonly projectId: string
+    readonly groupId?: string | null | undefined
+    readonly dissolvedGroupId?: string | null | undefined
+    readonly groupRevision?: number | undefined
+    readonly revision: number
+  },
+): void {
+  const cached = queryClient.getQueryData<SessionCatalogCache>(sessionWorkspaceQueryKeys.catalog)
+  if (!cached) return
+  const current =
+    cached.navigation && event.dissolvedGroupId && event.groupRevision !== undefined
+      ? applyGroupReceipt(
+          { ...cached, navigation: cached.navigation },
+          event.projectId,
+          {
+            kind: 'group-change',
+            revision: event.groupRevision,
+            dissolvedGroupId: event.dissolvedGroupId,
+          },
+          false,
+        )
+      : cached
+  const sessions = current.sessions.filter((session) => session.id !== event.sessionId)
+  if (current.navigation) {
+    const navigation = {
+      ...current.navigation,
+      projects: { ...current.navigation.projects },
+      ...(current.navigation.selectedId === event.sessionId ? { selectedId: undefined } : {}),
+      ...(current.navigation.recentId === event.sessionId ? { recentId: undefined } : {}),
+    }
+    const project = navigation.projects[event.projectId]
+    if (project) {
+      const nextWindows = { ...project.windows }
+      let windowsChanged = false
+      let nextHasPinned = project.hasPinned
+      for (const [key, win] of Object.entries(nextWindows)) {
+        if (!win.ids.includes(event.sessionId)) continue
+        const remainingIds = win.ids.filter((id) => id !== event.sessionId)
+        nextWindows[key] = {
+          ...win,
+          ids: remainingIds,
+          ...(win.revision < event.revision && (win.nextCursor || win.previousCursor)
+            ? { refresh: true }
+            : {}),
+        }
+        windowsChanged = true
+        if (
+          key === 'pinned' &&
+          remainingIds.length === 0 &&
+          !win.nextCursor &&
+          !win.previousCursor
+        ) {
+          nextHasPinned = false
+        }
+      }
+      const nextRevision =
+        event.groupRevision !== undefined && event.groupRevision > project.revision
+          ? event.groupRevision
+          : project.revision
+      if (
+        windowsChanged ||
+        nextHasPinned !== project.hasPinned ||
+        nextRevision !== project.revision
+      ) {
+        navigation.projects[event.projectId] = {
+          ...project,
+          revision: nextRevision,
+          ...(nextHasPinned !== undefined ? { hasPinned: nextHasPinned } : {}),
+          windows: nextWindows,
+        }
+      }
+    }
+    queryClient.setQueryData<SessionCatalogCache>(sessionWorkspaceQueryKeys.catalog, {
+      ...current,
+      sessions,
+      navigation,
+    })
+    return
+  }
+  queryClient.setQueryData<SessionCatalogCache>(sessionWorkspaceQueryKeys.catalog, {
+    ...current,
+    sessions,
+  })
 }

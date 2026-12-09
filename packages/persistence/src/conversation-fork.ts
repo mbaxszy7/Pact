@@ -32,6 +32,7 @@ import {
   commentAnchorSchema,
   cutoffMessageCommentAnchorSchema,
   storedCommentAnchor,
+  unavailableCommentAnchorSchema,
   sessionForkOperationSchema,
   type AgentNativeForkBoundary,
   type AgentNativeForkWitness,
@@ -1004,6 +1005,18 @@ export function commitFork(
         throw new Error('A required Fork cutoff Comment anchor is invalid.')
       }
       const anchor = parsed.data
+      const sourceSession = database
+        .select({ id: sessions.id })
+        .from(sessions)
+        .where(eq(sessions.id, anchor.sourceSessionId))
+        .get()
+      if (!sourceSession) {
+        return unavailableCommentAnchorSchema.parse({
+          type: 'unavailable',
+          quote: anchor.quote,
+          reason: 'The source side chat was permanently deleted.',
+        })
+      }
       const cutoff = database
         .select({
           id: conversationCutoffs.id,
@@ -1363,6 +1376,7 @@ export function commitFork(
             ? forkId(sessionId, 'proposal', row.peerProposalId)
             : null,
           peerProposalState: row.peerProposalState ? 'superseded' : null,
+          leadHandoffState: row.leadHandoffState ? 'superseded' : null,
           peerProposalAcceptedMessageId:
             row.peerProposalAcceptedMessageId && messageSet.has(row.peerProposalAcceptedMessageId)
               ? forkId(sessionId, 'message', row.peerProposalAcceptedMessageId)

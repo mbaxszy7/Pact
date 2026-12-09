@@ -14,6 +14,7 @@ import type {
   NativePermissionRequest,
   NativeQuitPreparation,
   NativeUserInputResult,
+  OriginCrossSession,
   OriginSideChat,
   RoleCapability,
   RolePersistence,
@@ -156,6 +157,7 @@ export interface SendOptions {
   retryOriginalRoleId?: string | undefined
   retryOriginalTurnWriteAccess?: 'read_only' | 'write' | undefined
   originSideChat?: OriginSideChat | undefined
+  originCrossSession?: OriginCrossSession | undefined
   syncMainOperationId?: string | undefined
 }
 

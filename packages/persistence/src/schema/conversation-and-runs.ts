@@ -36,6 +36,7 @@ export const conversationMessages = sqliteTable(
     routePendingAgentId: text('route_pending_agent_id', { enum: ['claude', 'codex', 'agy'] }),
     sourceMessageId: text('source_message_id'),
     originSideChatJson: text('origin_side_chat_json'),
+    originCrossSessionJson: text('origin_cross_session_json'),
     workspaceRestoreJson: text('workspace_restore_json'),
     content: text('content').notNull(),
     contentRevision: integer('content_revision').notNull().default(0),
@@ -196,6 +197,10 @@ export const agentRuns = sqliteTable(
       enum: ['pending', 'accepted', 'dismissed', 'superseded'],
     }),
     peerProposalAcceptedMessageId: text('peer_proposal_accepted_message_id'),
+    leadHandoffProposalJson: text('lead_handoff_proposal_json'),
+    leadHandoffState: text('lead_handoff_state', {
+      enum: ['pending', 'handed_off', 'dismissed', 'superseded'],
+    }),
     workspaceChangesJson: text('workspace_changes_json'),
     inputTokens: integer('input_tokens'),
     outputTokens: integer('output_tokens'),
@@ -247,6 +252,9 @@ export const agentRuns = sqliteTable(
       .where(
         sql`${table.workspaceChangesJson} IS NOT NULL OR ${table.controlDisposition} = 'abandoned'`,
       ),
+    index('agent_runs_session_pending_handoff_idx')
+      .on(table.sessionId)
+      .where(sql`${table.leadHandoffState} = 'pending'`),
     uniqueIndex('agent_runs_reexecution_operation_idx')
       .on(table.reexecutionOperationId)
       .where(sql`${table.reexecutionOperationId} IS NOT NULL`),
@@ -929,5 +937,59 @@ export const conversationCutoffRevisions = sqliteTable(
         '(content_inline IS NOT NULL AND body_input_id IS NULL) OR (content_inline IS NULL AND body_input_id IS NOT NULL)',
       ),
     ),
+  ],
+)
+
+export const sessionControlActions = sqliteTable(
+  'session_control_actions',
+  {
+    id: text('id').primaryKey(),
+    sourceSessionId: text('source_session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    sourceRunId: text('source_run_id').references(() => agentRuns.id, { onDelete: 'set null' }),
+    sourceMessageId: text('source_message_id').references(() => conversationMessages.id, {
+      onDelete: 'set null',
+    }),
+    nativeCallId: text('native_call_id').notNull(),
+    kind: text('kind', {
+      enum: ['create_session', 'send_session_message', 'organize_session'],
+    }).notNull(),
+    status: text('status', { enum: ['completed', 'queued_paused', 'failed'] }).notNull(),
+    targetProjectId: text('target_project_id').notNull(),
+    targetSessionId: text('target_session_id'),
+    targetSessionTitle: text('target_session_title').notNull(),
+    crossProject: integer('cross_project', { mode: 'boolean' }).notNull().default(false),
+    summaryJson: text('summary_json').notNull(),
+    hopDepth: integer('hop_depth').notNull().default(0),
+    deliveredMessageId: text('delivered_message_id'),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('session_control_actions_run_call_unique')
+      .on(table.sourceRunId, table.nativeCallId)
+      .where(sql`${table.sourceRunId} IS NOT NULL`),
+    index('session_control_actions_source_target_created_idx').on(
+      table.sourceSessionId,
+      table.targetSessionId,
+      table.createdAt,
+    ),
+    index('session_control_actions_source_session_created_idx').on(
+      table.sourceSessionId,
+      table.createdAt,
+    ),
+    check(
+      'session_control_actions_kind_check',
+      sql.raw("kind IN ('create_session', 'send_session_message', 'organize_session')"),
+    ),
+    check(
+      'session_control_actions_status_check',
+      sql.raw("status IN ('completed', 'queued_paused', 'failed')"),
+    ),
+    check(
+      'session_control_actions_summary_bytes_check',
+      sql.raw('length(CAST(summary_json AS BLOB)) <= 16384'),
+    ),
+    check('session_control_actions_hop_depth_check', sql.raw('hop_depth >= 0 AND hop_depth <= 2')),
   ],
 )

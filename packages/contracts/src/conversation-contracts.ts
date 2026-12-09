@@ -71,6 +71,14 @@ import {
   sessionPageScopeSchema,
 } from './runtime-and-sessions.js'
 import {
+  SESSION_CONTROL_PAGE_ACTIONS_MAX_ITEMS,
+  SESSION_CONTROL_PATCH_ACTIONS_MAX_ITEMS,
+  leadHandoffProposalSchema,
+  leadHandoffStateSchema,
+  originCrossSessionSchema,
+  sessionControlActionSummarySchema,
+} from './session-control.js'
+import {
   SESSION_WORKTREE_ENV_MAX_FILES,
   sessionCreateWorktreeInputSchema,
   sessionWorktreeArchiveDispositionSchema,
@@ -426,6 +434,7 @@ const conversationMessageBaseSchema = z.strictObject({
   pendingAgentId: runtimeAgentIdSchema.optional(),
   sourceMessageId: z.string().uuid().optional(),
   originSideChat: originSideChatSchema.optional(),
+  originCrossSession: originCrossSessionSchema.optional(),
   workspaceRestore: workspaceRestoreMessageMetaSchema.optional(),
   workflowHandoff: workflowHandoffMessageMetaSchema.optional(),
   content: z.string(),
@@ -443,13 +452,26 @@ const hasValidWorkflowHandoffRole = (message: {
   role: 'user' | 'assistant' | 'system'
   workflowHandoff?: unknown
 }): boolean => !message.workflowHandoff || message.role === 'user'
+const hasValidCrossSessionOrigin = (message: {
+  role: 'user' | 'assistant' | 'system'
+  originSideChat?: unknown
+  originCrossSession?: unknown
+}): boolean => !message.originCrossSession || (message.role === 'user' && !message.originSideChat)
 export const conversationMessageSchema = conversationMessageBaseSchema
   .refine(hasValidWorkspaceRestoreRole, 'Only system messages can carry workspaceRestore metadata.')
   .refine(hasValidWorkflowHandoffRole, 'Only user messages can carry workflowHandoff metadata.')
+  .refine(
+    hasValidCrossSessionOrigin,
+    'Only user messages without originSideChat can carry originCrossSession metadata.',
+  )
 const conversationMessageMetadataSchema = conversationMessageBaseSchema
   .omit({ content: true })
   .refine(hasValidWorkspaceRestoreRole, 'Only system messages can carry workspaceRestore metadata.')
   .refine(hasValidWorkflowHandoffRole, 'Only user messages can carry workflowHandoff metadata.')
+  .refine(
+    hasValidCrossSessionOrigin,
+    'Only user messages without originSideChat can carry originCrossSession metadata.',
+  )
 export type ConversationMessage = z.infer<typeof conversationMessageSchema>
 
 /** An Assistant update with an origin Message and no canonical reply or Turn slot. */
@@ -720,6 +742,8 @@ export const agentRunSchema = z.strictObject({
   handoffMessageCount: z.number().int().positive().optional(),
   handoffSourceAgents: z.array(runtimeAgentIdSchema).min(1).max(3).optional(),
   workspaceChanges: workspaceChangeSetSchema.optional(),
+  leadHandoffProposal: leadHandoffProposalSchema.optional(),
+  leadHandoffState: leadHandoffStateSchema.optional(),
   usage: runUsageMetricsSchema.optional(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
@@ -873,6 +897,8 @@ export const conversationQueuedInputSchema = z.strictObject({
   state: z.enum(['queued', 'paused', 'dispatching', 'unknown']),
   delivery: z.strictObject({ runId: z.string().uuid(), canRemove: z.boolean() }).optional(),
   reason: z.string().max(512).optional(),
+  pauseReasonCode: z.enum(['cross_session_permission']).optional(),
+  originCrossSession: originCrossSessionSchema.optional(),
   /** Display-only projection of the task this queued command confirmed it replaces. */
   replacesTask: z
     .strictObject({
@@ -1350,6 +1376,10 @@ export const conversationPageSchema = z
       snapshotView: conversationSnapshotViewSchema.optional(),
       preserveRunId: z.string().uuid().optional(),
       runs: z.array(agentRunSchema).max(CONVERSATION_PAGE_ITEMS),
+      sessionControlActions: z
+        .array(sessionControlActionSummarySchema)
+        .max(SESSION_CONTROL_PAGE_ACTIONS_MAX_ITEMS)
+        .optional(),
       runArtifacts: z
         .array(
           z.strictObject({
@@ -1540,6 +1570,10 @@ export const conversationPatchSchema = z
       .max(MAX_NATIVE_CONTEXT_PATCH_ITEMS)
       .optional(),
     delegations: z.array(roleDelegationSummarySchema).max(MAX_DELEGATION_PATCH_ITEMS).optional(),
+    sessionControlActions: z
+      .array(sessionControlActionSummarySchema)
+      .max(SESSION_CONTROL_PATCH_ACTIONS_MAX_ITEMS)
+      .optional(),
     rebuildInputRecovery: rebuildInputRecoverySchema.nullable().optional(),
     forkOperation: sessionForkOperationSchema.optional(),
     forkBlocked: z.boolean().optional(),
@@ -1633,6 +1667,7 @@ export const conversationSendInputSchema = z
     clientMessageId: z.string().uuid(),
     returnedInputOperationId: z.string().uuid().optional(),
     queueReturnOperationId: z.string().uuid().optional(),
+    leadHandoffRunId: z.string().uuid().optional(),
     /** The Composer preserves whether the user chose a recipient explicitly. */
     routeIntent: z.enum(['implicit', 'explicit']).optional(),
     askOnly: collaborationAskRefSchema.optional(),
@@ -1751,6 +1786,8 @@ export const collaborationReceivedMetadataSchema = z.strictObject({
   batchId: conversationSendInputSchema.shape.batchId,
   freezeDrafts: conversationSendInputSchema.shape.freezeDrafts,
   originSideChat: originSideChatSchema.optional(),
+  originCrossSession: originCrossSessionSchema.optional(),
+  pauseReasonCode: z.enum(['cross_session_permission']).optional(),
 })
 
 export const conversationRetryInputSchema = z.strictObject({

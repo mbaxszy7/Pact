@@ -616,6 +616,7 @@ export function deriveRolePersistence(
 export const PACT_MCP_SERVER_NAMES = {
   lead: 'pact_lead',
   specialistReview: 'pact_specialist_review',
+  specialistDirect: 'pact_specialist_direct',
   specialistSource: 'pact_specialist_source',
 } as const
 
@@ -623,21 +624,31 @@ export type PactMcpServerName = (typeof PACT_MCP_SERVER_NAMES)[keyof typeof PACT
 
 /**
  * Capability-scoped physical Pact MCP server tier (Invariant I5).
- * Only Lead root turns (`roleId === 'lead' && subagentDepth === 0`) ever receive `pact_lead`.
- * Specialist runs physically attach to `pact_specialist_review` or `pact_specialist_source`,
- * which never advertise or execute `delegate_role`.
+ * Only Lead root turns (`roleId === 'lead' && subagentDepth === 0 && !delegationId`) ever receive
+ * `pact_lead`. Non-Lead `user_direct` root turns attach to `pact_specialist_direct` (separate
+ * endpoint/token from `pact_specialist_source` so loaded Codex threads never reuse a stale cached
+ * `tools/list` when switching between `user_direct` and `delegate_role`). Delegated and side-chat
+ * specialists attach to `pact_specialist_review` or `pact_specialist_source`.
  */
 export function resolvePactMcpServerName(params: {
   readonly roleId?: string | undefined
   readonly subagentDepth?: number | undefined
   readonly hasReviewTool?: boolean | undefined
+  readonly isSideChat?: boolean | undefined
+  readonly delegationId?: string | undefined
 }): PactMcpServerName {
-  if ((params.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID && (params.subagentDepth ?? 0) === 0) {
+  const roleId = params.roleId ?? LEAD_ROLE_ID
+  const subagentDepth = params.subagentDepth ?? 0
+  if (roleId === LEAD_ROLE_ID && subagentDepth === 0 && !params.delegationId) {
     return PACT_MCP_SERVER_NAMES.lead
   }
-  return params.hasReviewTool
-    ? PACT_MCP_SERVER_NAMES.specialistReview
-    : PACT_MCP_SERVER_NAMES.specialistSource
+  if (params.hasReviewTool) {
+    return PACT_MCP_SERVER_NAMES.specialistReview
+  }
+  if (subagentDepth === 0 && !params.delegationId && !params.isSideChat) {
+    return PACT_MCP_SERVER_NAMES.specialistDirect
+  }
+  return PACT_MCP_SERVER_NAMES.specialistSource
 }
 
 export const MAX_DELEGATION_GOAL_CHARS = 240

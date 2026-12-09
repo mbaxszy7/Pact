@@ -211,8 +211,23 @@ export class ForkCoordinator {
       if (!operation || operation.id !== input.operationId)
         throw new Error('The fork operation is unavailable.')
       if (input.action === 'continue') {
+        const origin = this.core.sessions.find(operation.sourceSessionId)
+        if (!origin || origin.status === 'archived') {
+          throw new Error('The source session is archived or unavailable.')
+        }
+        if (this.core.conversations.archives.blocksSession(operation.sourceSessionId, false)) {
+          throw new Error('The source session is being archived or deleted.')
+        }
+        if (
+          this.core.gate.hasSessionOperation(operation.sourceSessionId, true, owner) ||
+          this.core.conversations.sessionHasNativeWork(operation.sourceSessionId)
+        ) {
+          throw new Error(
+            'The source session is running. Wait for it to finish before continuing native fork creation.',
+          )
+        }
         owner.sourceSessionId = operation.sourceSessionId
-        this.core.publish(this.core.conversations.metadataPatch(operation.sourceSessionId))
+        this.publishMetadataIfExists(operation.sourceSessionId)
       }
       if (input.action === 'check') {
         await this.checkForkSide(owner, input.agentId)
@@ -221,10 +236,9 @@ export class ForkCoordinator {
         owner.completion = this.runForkSide(owner, input.agentId, input.action).finally(() => {
           if (this.core.nativeForks.get(sourceSessionId) === owner)
             this.core.nativeForks.delete(sourceSessionId)
-          if (!this.core.disposed) {
-            this.core.publish(this.core.conversations.metadataPatch(input.sessionId))
-            if (owner.sourceSessionId !== input.sessionId)
-              this.core.publish(this.core.conversations.metadataPatch(owner.sourceSessionId))
+          this.publishMetadataIfExists(input.sessionId)
+          if (owner.sourceSessionId !== input.sessionId) {
+            this.publishMetadataIfExists(owner.sourceSessionId)
           }
         })
       }
@@ -248,8 +262,7 @@ export class ForkCoordinator {
     } finally {
       if (!continued && this.core.nativeForks.get(sourceSessionId) === owner) {
         this.core.nativeForks.delete(sourceSessionId)
-        if (!this.core.disposed)
-          this.core.publish(this.core.conversations.metadataPatch(sourceSessionId))
+        this.publishMetadataIfExists(sourceSessionId)
       }
     }
   }
@@ -602,9 +615,7 @@ export class ForkCoordinator {
     } finally {
       if (!continued && this.core.nativeForks.get(input.sessionId) === owner) {
         this.core.nativeForks.delete(input.sessionId)
-        if (!this.core.disposed) {
-          this.core.publish(this.core.conversations.metadataPatch(input.sessionId))
-        }
+        this.publishMetadataIfExists(input.sessionId)
       }
     }
   }
@@ -675,9 +686,14 @@ export class ForkCoordinator {
       .finally(() => {
         if (this.core.nativeForks.get(sourceSessionId) === owner)
           this.core.nativeForks.delete(sourceSessionId)
-        if (!this.core.disposed)
-          this.core.publish(this.core.conversations.metadataPatch(sourceSessionId))
+        this.publishMetadataIfExists(sourceSessionId)
       })
+  }
+
+  private publishMetadataIfExists(sessionId: string): void {
+    if (!this.core.disposed && this.core.sessions.find(sessionId)) {
+      this.core.publish(this.core.conversations.metadataPatch(sessionId))
+    }
   }
 
   private async forkAdapter(

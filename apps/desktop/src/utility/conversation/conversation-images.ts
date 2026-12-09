@@ -31,6 +31,7 @@ export class ConversationImages {
   private disposed = false
   private readonly controllers = new Set<AbortController>()
   private readonly busy = new Set<string>()
+  private readonly busyStorageIds = new Map<string, string>()
   private readonly held = new Map<string, number>()
   private readonly releasedOwners = new Set<string>()
   private folder: string
@@ -99,6 +100,7 @@ export class ConversationImages {
           if (row.ready)
             return { imageId: id, offset: row.bytes, ready: true, image: this.meta(row) }
           const storageId = row.storageObjectId ?? id
+          this.busyStorageIds.set(id, storageId)
           const path = this.path(storageId, 'part')
           let fd
           try {
@@ -114,6 +116,7 @@ export class ConversationImages {
           throw new Error('This image belongs to another input.')
         if (row.ready) return { imageId: id, offset: row.bytes, ready: true, image: this.meta(row) }
         const storageId = row.storageObjectId ?? id
+        this.busyStorageIds.set(id, storageId)
         if (input.type === 'append') {
           if (!/^[A-Za-z0-9+/]*={0,2}$/u.test(input.data)) throw new Error('Invalid image segment.')
           const data = Buffer.from(input.data, 'base64')
@@ -237,6 +240,16 @@ export class ConversationImages {
       throw error
     } finally {
       this.busy.delete(id)
+      const busyStorage = this.busyStorageIds.get(id)
+      this.busyStorageIds.delete(id)
+      if (
+        busyStorage &&
+        !this.held.has(busyStorage) &&
+        !this.repository.imageRecord(id) &&
+        !this.repository.imageStorageObjectReferenced(busyStorage)
+      ) {
+        await this.unlinkUnreferencedStorageObjects([busyStorage]).catch(() => undefined)
+      }
     }
   }
   private meta(
@@ -401,6 +414,22 @@ export class ConversationImages {
       throw new Error('This image source is unavailable.')
     const storageObjectId = this.repository.imageStorageObjectId(image.id) ?? image.id
     return { ...image, path: this.path(storageObjectId, suffix(image.mediaType)) }
+  }
+  heldImageIds(): ReadonlySet<string> {
+    return new Set([...this.held.keys(), ...this.busy, ...this.busyStorageIds.values()])
+  }
+  async unlinkUnreferencedStorageObjects(storageObjectIds: readonly string[]): Promise<void> {
+    const busyValues = new Set(this.busyStorageIds.values())
+    for (const storageObjectId of storageObjectIds) {
+      if (!uuid.test(storageObjectId)) continue
+      if (this.held.has(storageObjectId) || busyValues.has(storageObjectId)) continue
+      if (this.repository.imageStorageObjectReferenced(storageObjectId)) continue
+      await Promise.all(
+        ['part', 'png', 'jpg', 'webp', 'thumb.webp'].map((ext) =>
+          rm(this.path(storageObjectId, ext), { force: true }).catch(() => undefined),
+        ),
+      )
+    }
   }
   hold(ids: string[]): () => void {
     if (this.held.size + new Set(ids.filter((id) => !this.held.has(id))).size > 512)

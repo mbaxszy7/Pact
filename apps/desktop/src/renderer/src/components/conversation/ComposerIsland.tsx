@@ -463,6 +463,7 @@ export interface ComposerIslandProps {
   activeReviewDock?: ReactNode
   delegationProposalBar?: ReactNode
   collaborationActionBar?: ReactNode
+  leadHandoffBar?: ReactNode
   planRecoveryCard?: ReactNode
   reviewRepairSelection?: ReviewRepairSelection | undefined
   onClearReviewRepairSelection?: (() => void) | undefined
@@ -606,6 +607,7 @@ export function ComposerIsland({
   activeReviewDock,
   delegationProposalBar,
   collaborationActionBar,
+  leadHandoffBar,
   planRecoveryCard,
   reviewRepairSelection,
   onClearReviewRepairSelection,
@@ -1047,6 +1049,10 @@ export function ComposerIsland({
               {!planPanelExpanded ? delegationProposalBar : null}
 
               {!planPanelExpanded && !delegationProposalBar ? collaborationActionBar : null}
+
+              {!planPanelExpanded && !delegationProposalBar && !collaborationActionBar
+                ? leadHandoffBar
+                : null}
 
               {skillComposer.warning ? (
                 <div

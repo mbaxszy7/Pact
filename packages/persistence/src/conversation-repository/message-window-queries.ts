@@ -98,6 +98,11 @@ import {
   workflowTurns,
 } from '../schema/index.js'
 import {
+  attachFittedSessionControlActions,
+  liveOriginCrossSessionSources,
+  parseStoredLeadHandoffProposal,
+} from '../session-control-queries.js'
+import {
   deriveSessionActivity,
   hasUnreadSessionMessage,
   projectSessionTitle,
@@ -112,6 +117,7 @@ import {
   toMessageRoute,
   toMessageSkills,
   toNativeContext,
+  toOriginCrossSession,
   toOriginSideChat,
   toWorkspaceRestore,
 } from './helpers.js'
@@ -996,6 +1002,7 @@ export function readPage(
           routePendingAgentId: conversationMessages.routePendingAgentId,
           sourceMessageId: conversationMessages.sourceMessageId,
           originSideChatJson: conversationMessages.originSideChatJson,
+          originCrossSessionJson: conversationMessages.originCrossSessionJson,
           workspaceRestoreJson: conversationMessages.workspaceRestoreJson,
           skillsJson: sql<
             string | null
@@ -1144,6 +1151,7 @@ export function readPage(
     )
     const candidateImages = repo.imagesForMessages(candidates.map((row) => row.id))
     const liveSideChatTitles = liveOriginSideChatTitles(repo, candidates)
+    const liveCrossSessionSources = liveOriginCrossSessionSources(repo.database, candidates)
     const liveProtectiveIds = liveProtectiveCheckpointIds(repo, candidates)
     const liveHandoffs = liveWorkflowHandoffs(repo, candidates)
     const runIds = new Set<string>()
@@ -1196,6 +1204,7 @@ export function readPage(
         ...toMessageRoute(row),
         ...toMessageSkills(row),
         ...toOriginSideChat(row, liveSideChatTitles),
+        ...toOriginCrossSession(row, liveCrossSessionSources),
         ...toWorkspaceRestore(row, liveProtectiveIds),
         ...(liveHandoffs.get(row.id) ? { workflowHandoff: liveHandoffs.get(row.id)! } : {}),
       }
@@ -1275,6 +1284,7 @@ export function readPage(
         ),
       )
     if (!fitsPage(page)) throw new OversizedConversationEntityError()
+    attachFittedSessionControlActions(repo.database, input.sessionId, page, fitsPage)
     if (target && input.includeHistoricalSource && !target.visible) page.hasNewer = true
     return page
   }
@@ -1454,6 +1464,7 @@ export function message(
       routePendingAgentId: conversationMessages.routePendingAgentId,
       sourceMessageId: conversationMessages.sourceMessageId,
       originSideChatJson: conversationMessages.originSideChatJson,
+      originCrossSessionJson: conversationMessages.originCrossSessionJson,
       workspaceRestoreJson: conversationMessages.workspaceRestoreJson,
       skillsJson: sql<
         string | null
@@ -1624,6 +1635,7 @@ export function messageChange(
       routePendingAgentId: conversationMessages.routePendingAgentId,
       sourceMessageId: conversationMessages.sourceMessageId,
       originSideChatJson: conversationMessages.originSideChatJson,
+      originCrossSessionJson: conversationMessages.originCrossSessionJson,
       workspaceRestoreJson: conversationMessages.workspaceRestoreJson,
       skillsJson: sql<
         string | null
@@ -1654,6 +1666,7 @@ export function messageChange(
         : 'invalidate'
       : requestedMode
   const liveSideChatTitles = liveOriginSideChatTitles(repo, [row])
+  const liveCrossSessionSources = liveOriginCrossSessionSources(repo.database, [row])
   const liveProtectiveIds = liveProtectiveCheckpointIds(repo, [row])
   const liveHandoffs = liveWorkflowHandoffs(repo, [row])
   return {
@@ -1685,6 +1698,7 @@ export function messageChange(
       ...toMessageRoute(row),
       ...toMessageSkills(row),
       ...toOriginSideChat(row, liveSideChatTitles),
+      ...toOriginCrossSession(row, liveCrossSessionSources),
       ...toWorkspaceRestore(row, liveProtectiveIds),
       ...(liveHandoffs.get(row.id) ? { workflowHandoff: liveHandoffs.get(row.id)! } : {}),
     },
@@ -1773,6 +1787,9 @@ export function createPatch(
     nativeContexts: boundedHeaderNativeContexts(repo, sessionId),
     rebuildOperations: repo.rebuildOperations(sessionId),
     delegations: activeDelegationSummaries(repo, sessionId),
+    ...(input.sessionControlActions?.length
+      ? { sessionControlActions: input.sessionControlActions }
+      : {}),
     rebuildInputRecovery: repo.rebuildInputRecovery(sessionId),
     forkOperation: repo.forkOperation(sessionId),
     ...(input.comments ? { comments: input.comments } : {}),
@@ -1814,6 +1831,7 @@ export function createPatch(
     nativeContexts: patch.nativeContexts,
     rebuildOperations: patch.rebuildOperations,
     ...(patch.delegations ? { delegations: patch.delegations } : {}),
+    ...(patch.sessionControlActions ? { sessionControlActions: patch.sessionControlActions } : {}),
     rebuildInputRecovery: patch.rebuildInputRecovery,
     forkOperation: patch.forkOperation,
     ...(patch.commentDraftReceipt ? { commentDraftReceipt: patch.commentDraftReceipt } : {}),
@@ -1866,6 +1884,7 @@ export function createPatch(
     'runContexts',
     'comments',
     'queue',
+    'sessionControlActions',
     'delegations',
     'rebuildInputRecovery',
     'forkOperation',
@@ -2145,11 +2164,16 @@ function toMessage(
   repo: ConversationRepositoryHost,
   row: Omit<
     typeof conversationMessages.$inferSelect,
-    'isVisible' | 'skillInvocationJson' | 'originSideChatJson' | 'workspaceRestoreJson'
+    | 'isVisible'
+    | 'skillInvocationJson'
+    | 'originSideChatJson'
+    | 'originCrossSessionJson'
+    | 'workspaceRestoreJson'
   > & {
     isVisible?: boolean
     skillInvocationJson?: string | null
     originSideChatJson?: string | null
+    originCrossSessionJson?: string | null
     workspaceRestoreJson?: string | null
     skillsJson?: string | null
   },
@@ -2158,6 +2182,7 @@ function toMessage(
   liveHandoffs?: ReadonlyMap<string, WorkflowHandoffMessageMeta>,
 ): ConversationMessage {
   const resolvedTitles = liveSideChatTitles ?? liveOriginSideChatTitles(repo, [row])
+  const resolvedCrossSessionSources = liveOriginCrossSessionSources(repo.database, [row])
   const resolvedProtectiveIds = liveProtectiveIds ?? liveProtectiveCheckpointIds(repo, [row])
   const resolvedHandoffs = liveHandoffs ?? liveWorkflowHandoffs(repo, [row])
   return {
@@ -2189,6 +2214,7 @@ function toMessage(
     ...toMessageRoute(row),
     ...toMessageSkills(row),
     ...toOriginSideChat(row, resolvedTitles),
+    ...toOriginCrossSession(row, resolvedCrossSessionSources),
     ...toWorkspaceRestore(row, resolvedProtectiveIds),
     ...(resolvedHandoffs.get(row.id) ? { workflowHandoff: resolvedHandoffs.get(row.id)! } : {}),
   }
@@ -2429,6 +2455,14 @@ export function toRun(
     ...(row.workspaceChangesJson
       ? { workspaceChanges: workspaceChangeSetSchema.parse(JSON.parse(row.workspaceChangesJson)) }
       : {}),
+    ...(() => {
+      const proposal = parseStoredLeadHandoffProposal(row.leadHandoffProposalJson)
+      if (!proposal || !row.leadHandoffState) return {}
+      return {
+        leadHandoffProposal: proposal,
+        leadHandoffState: row.leadHandoffState,
+      }
+    })(),
     ...(row.inputTokens !== null ||
     row.outputTokens !== null ||
     row.cacheReadTokens !== null ||

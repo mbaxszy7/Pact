@@ -1,12 +1,23 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { createServer, type Server as HttpServer, type ServerResponse } from 'node:http'
 
-import type { AgentCollaborationSourceReader, RunWorkflowSink } from '@pact/agent-runtime'
+import type {
+  AgentCollaborationSourceReader,
+  RunSessionControlPort,
+  RunWorkflowSink,
+} from '@pact/agent-runtime'
 
 import {
   LEAD_ROLE_ID,
   PACT_MCP_SERVER_NAMES,
   type PactMcpServerName,
+  listSessionsToolInputSchema,
+  createSessionToolInputSchema,
+  sendSessionMessageToolInputSchema,
+  organizeSessionToolInputSchema,
+  proposeLeadSessionActionToolInputSchema,
+  readPactLogsToolInputSchema,
+  readSessionToolInputSchema,
   collaborationSourceWireReadSchema,
   collaborationSourceAnyReadSchema,
   codexCollaborationSourceWireReadSchema,
@@ -37,6 +48,7 @@ import {
   sourceReadCallIdentity,
   type SourceReadDiagnostic,
 } from '@pact/contracts'
+import { canonicalizeSessionControlCallId } from '@pact/persistence'
 
 import { recordDiagnostic } from '../../diagnostics/utility-log'
 import {
@@ -83,8 +95,10 @@ export interface PactTurnMcpOptions {
   readonly sideChat?: boolean | undefined
   readonly roleId?: string | undefined
   readonly subagentDepth?: number | undefined
+  readonly delegationId?: string | undefined
   readonly validateDelegation?: RunWorkflowSink['validateDelegation'] | undefined
   readonly enqueueDelegation?: RunWorkflowSink['enqueueDelegation'] | undefined
+  readonly sessionControl?: RunSessionControlPort | undefined
   readonly requireNativeTurnRoot?: boolean | undefined
 }
 
@@ -94,8 +108,10 @@ interface PactTurnState {
   readonly sideChat: boolean
   readonly roleId: string
   readonly subagentDepth: number
+  readonly delegationId?: string | undefined
   readonly validateDelegation?: RunWorkflowSink['validateDelegation'] | undefined
   readonly enqueueDelegation?: RunWorkflowSink['enqueueDelegation'] | undefined
+  readonly sessionControl?: RunSessionControlPort | undefined
   readonly requireNativeTurnRoot: boolean
   delegationCommitted: boolean
   stagedDelegation?:
@@ -125,6 +141,8 @@ export class PactPeerToolServer {
     leadSideChat: randomUUID().replaceAll('-', ''),
     specialistReview: randomUUID().replaceAll('-', ''),
     specialistReviewSideChat: randomUUID().replaceAll('-', ''),
+    specialistDirect: randomUUID().replaceAll('-', ''),
+    specialistDirectSideChat: randomUUID().replaceAll('-', ''),
     specialistSource: randomUUID().replaceAll('-', ''),
     specialistSourceSideChat: randomUUID().replaceAll('-', ''),
   } as const
@@ -132,6 +150,7 @@ export class PactPeerToolServer {
   private http: HttpServer | undefined
   private activeRequests = 0
   private activeSourceRequests = 0
+  private readonly activeHttpRequests = new Map<string, AbortController>()
   private origin: string | undefined
   private turn: PactTurnState | undefined
   private agyRoot:
@@ -166,6 +185,7 @@ export class PactPeerToolServer {
     | undefined
   private titleAllowed = false
   private titleAccepted = false
+  private codexNativeTurnRootSupported = false
   private planRetentionAllowed = false
   private planRetentionCurrent: (() => boolean) | undefined
   private planPublishState:
@@ -185,6 +205,16 @@ export class PactPeerToolServer {
 
   setExpectedTarget(_target: RuntimeAgentId): void {
     // Retained as a no-op until Slice 3 removes legacy peer target plumbing.
+  }
+
+  /**
+   * Mirrors the active Codex app-server connection's `nativeSourceContextSupported`
+   * capability so Fork / Context Rebuild `tools/list` probes (which run while `this.turn`
+   * is `undefined`) still advertise session-control read tools on verified modern Codex CLIs
+   * while remaining fail-closed on legacy CLIs.
+   */
+  setCodexNativeTurnRootSupported(supported: boolean): void {
+    this.codexNativeTurnRootSupported = supported
   }
 
   /**
@@ -352,9 +382,19 @@ export class PactPeerToolServer {
     const subagentDepth = turnOptions?.subagentDepth ?? 0
     const serverTier = turnOptions?.serverTier ?? PACT_MCP_SERVER_NAMES.lead
     const sideChat = turnOptions?.sideChat === true
+    const delegationId = turnOptions?.delegationId
     const isLeadRoot =
-      serverTier === PACT_MCP_SERVER_NAMES.lead && roleId === LEAD_ROLE_ID && subagentDepth === 0
+      serverTier === PACT_MCP_SERVER_NAMES.lead &&
+      roleId === LEAD_ROLE_ID &&
+      subagentDepth === 0 &&
+      !delegationId
     const isMainLeadRoot = isLeadRoot && !sideChat
+    const isDirectSpecialist =
+      serverTier === PACT_MCP_SERVER_NAMES.specialistDirect &&
+      roleId !== LEAD_ROLE_ID &&
+      subagentDepth === 0 &&
+      !delegationId &&
+      !sideChat
     this.agyRoot = undefined
     this.sourceGrant =
       (sourceReader || frozenReader) && sourceGrant
@@ -391,8 +431,11 @@ export class PactPeerToolServer {
       sideChat,
       roleId,
       subagentDepth,
+      delegationId,
       validateDelegation: isMainLeadRoot ? turnOptions?.validateDelegation : undefined,
       enqueueDelegation: isMainLeadRoot ? turnOptions?.enqueueDelegation : undefined,
+      sessionControl:
+        isMainLeadRoot || isDirectSpecialist ? turnOptions?.sessionControl : undefined,
       requireNativeTurnRoot: Boolean(turnOptions?.requireNativeTurnRoot),
       delegationCommitted: false,
     }
@@ -519,6 +562,10 @@ export class PactPeerToolServer {
 
   endTurn(receipt: string): void {
     if (this.turn?.receipt !== receipt) return
+    for (const controller of this.activeHttpRequests.values()) {
+      controller.abort()
+    }
+    this.activeHttpRequests.clear()
     const wasAgyRoot = this.agyRoot !== undefined
     this.turn = undefined
     this.agyRoot = undefined
@@ -686,6 +733,9 @@ export class PactPeerToolServer {
     if (serverTier === PACT_MCP_SERVER_NAMES.specialistReview) {
       return `${origin}/${sideChat ? this.tokens.specialistReviewSideChat : this.tokens.specialistReview}/${serverTier}`
     }
+    if (serverTier === PACT_MCP_SERVER_NAMES.specialistDirect) {
+      return `${origin}/${sideChat ? this.tokens.specialistDirectSideChat : this.tokens.specialistDirect}/${serverTier}`
+    }
     return `${origin}/${sideChat ? this.tokens.specialistSourceSideChat : this.tokens.specialistSource}/${serverTier}`
   }
 
@@ -707,6 +757,14 @@ export class PactPeerToolServer {
       url === `/${this.tokens.specialistReviewSideChat}/${PACT_MCP_SERVER_NAMES.specialistReview}`
     ) {
       return { tier: PACT_MCP_SERVER_NAMES.specialistReview, sideChat: true }
+    }
+    if (url === `/${this.tokens.specialistDirect}/${PACT_MCP_SERVER_NAMES.specialistDirect}`) {
+      return { tier: PACT_MCP_SERVER_NAMES.specialistDirect, sideChat: false }
+    }
+    if (
+      url === `/${this.tokens.specialistDirectSideChat}/${PACT_MCP_SERVER_NAMES.specialistDirect}`
+    ) {
+      return { tier: PACT_MCP_SERVER_NAMES.specialistDirect, sideChat: true }
     }
     if (url === `/${this.tokens.specialistSource}/${PACT_MCP_SERVER_NAMES.specialistSource}`) {
       return { tier: PACT_MCP_SERVER_NAMES.specialistSource, sideChat: false }
@@ -827,6 +885,17 @@ export class PactPeerToolServer {
           return
         }
         if (rpc.id === undefined) {
+          if (
+            rpc.method === 'notifications/cancelled' &&
+            rpc.params &&
+            typeof rpc.params === 'object'
+          ) {
+            const rawCancelId = Reflect.get(rpc.params, 'requestId')
+            if (typeof rawCancelId === 'string' || typeof rawCancelId === 'number') {
+              const cancelKey = `${endpoint.tier}:${endpoint.sideChat ? '1' : '0'}:${typeof rawCancelId}:${String(rawCancelId)}`
+              this.activeHttpRequests.get(cancelKey)?.abort()
+            }
+          }
           response.writeHead(202).end()
           settle()
           return
@@ -920,9 +989,23 @@ export class PactPeerToolServer {
           settle()
           return
         }
+        const requestAbort = new AbortController()
+        const requestKey = `${endpoint.tier}:${endpoint.sideChat ? '1' : '0'}:${typeof rpc.id}:${String(rpc.id)}`
+        this.activeHttpRequests.set(requestKey, requestAbort)
+        const onResponseClose = (): void => {
+          if (!response.writableEnded) requestAbort.abort()
+        }
+        response.once('close', onResponseClose)
         void (async () => {
           try {
-            const result = await this.handle(rpc, endpoint, entryTurn, entrySource, sourceFailure)
+            const result = await this.handle(
+              rpc,
+              endpoint,
+              entryTurn,
+              entrySource,
+              sourceFailure,
+              requestAbort.signal,
+            )
             const body = Reflect.get(result, 'result')
             if (
               sourceFailure &&
@@ -947,6 +1030,10 @@ export class PactPeerToolServer {
                 error: { code: -32_603, message: 'The peer Tool request failed.' },
               })
           } finally {
+            if (this.activeHttpRequests.get(requestKey) === requestAbort) {
+              this.activeHttpRequests.delete(requestKey)
+            }
+            response.off('close', onResponseClose)
             settle()
           }
         })()
@@ -975,6 +1062,11 @@ export class PactPeerToolServer {
 
   async dispose(): Promise<void> {
     this.origin = undefined
+    this.codexNativeTurnRootSupported = false
+    for (const controller of this.activeHttpRequests.values()) {
+      controller.abort()
+    }
+    this.activeHttpRequests.clear()
     if (this.turn) this.endTurn(this.turn.receipt)
     this.planPublishState = undefined
     this.sourceGrant?.sourceReader?.retire()
@@ -991,10 +1083,14 @@ export class PactPeerToolServer {
     turn = this.turn,
     sourceGrant = this.sourceGrant,
     sourceFailure?: SourceReadDiagnostic,
+    requestSignal?: AbortSignal,
   ): Promise<object> {
     const endpointTier = endpoint.tier
     const isLeadEndpoint = endpointTier === PACT_MCP_SERVER_NAMES.lead
     const isMainLeadEndpoint = isLeadEndpoint && !endpoint.sideChat
+    const isDirectSpecialistEndpoint =
+      endpointTier === PACT_MCP_SERVER_NAMES.specialistDirect && !endpoint.sideChat
+    const isSessionControlReadEndpoint = isMainLeadEndpoint || isDirectSpecialistEndpoint
     const isReviewEndpoint = endpointTier === PACT_MCP_SERVER_NAMES.specialistReview
     switch (request.method) {
       case 'initialize':
@@ -1022,6 +1118,55 @@ export class PactPeerToolServer {
           turn.subagentDepth === 0 &&
           typeof turn.validateDelegation === 'function' &&
           typeof turn.enqueueDelegation === 'function',
+        )
+        const allowSessionControlReadListing = Boolean(
+          isSessionControlReadEndpoint &&
+          turn &&
+          turn.serverTier === endpointTier &&
+          !turn.sideChat &&
+          turn.subagentDepth === 0 &&
+          !turn.delegationId &&
+          turn.requireNativeTurnRoot &&
+          turn.sessionControl != null,
+        )
+        const nativeRootSupported = turn
+          ? turn.requireNativeTurnRoot
+          : this.codexNativeTurnRootSupported
+        const allowSessionControlReadCatalog = isSessionControlReadEndpoint && nativeRootSupported
+        const allowSessionControlWriteCatalog = isMainLeadEndpoint && nativeRootSupported
+        const allowProposeLeadHandoffCatalog = isDirectSpecialistEndpoint && nativeRootSupported
+        const allowProposeLeadHandoffListing = Boolean(
+          isDirectSpecialistEndpoint &&
+          turn &&
+          turn.serverTier === PACT_MCP_SERVER_NAMES.specialistDirect &&
+          !turn.sideChat &&
+          turn.roleId !== LEAD_ROLE_ID &&
+          turn.subagentDepth === 0 &&
+          !turn.delegationId &&
+          turn.requireNativeTurnRoot &&
+          turn.sessionControl?.canProposeLeadHandoff === true,
+        )
+        const allowCreateOrMessageListing = Boolean(
+          isMainLeadEndpoint &&
+          turn &&
+          turn.serverTier === PACT_MCP_SERVER_NAMES.lead &&
+          !turn.sideChat &&
+          turn.roleId === LEAD_ROLE_ID &&
+          turn.subagentDepth === 0 &&
+          !turn.delegationId &&
+          turn.requireNativeTurnRoot &&
+          turn.sessionControl?.canCreateOrMessage === true,
+        )
+        const allowOrganizeListing = Boolean(
+          isMainLeadEndpoint &&
+          turn &&
+          turn.serverTier === PACT_MCP_SERVER_NAMES.lead &&
+          !turn.sideChat &&
+          turn.roleId === LEAD_ROLE_ID &&
+          turn.subagentDepth === 0 &&
+          !turn.delegationId &&
+          turn.requireNativeTurnRoot &&
+          turn.sessionControl?.canOrganize === true,
         )
         const allowInputResultListing = Boolean(
           (isMainLeadEndpoint || isReviewEndpoint) &&
@@ -1134,10 +1279,128 @@ export class PactPeerToolServer {
                 },
               ]
             : []),
+          ...(allowSessionControlReadCatalog
+            ? [
+                {
+                  name: 'list_sessions',
+                  agyEnabled: allowSessionControlReadListing,
+                  description:
+                    'List Pact root sessions with bounded metadata (omits permissionMode). Optional filters: projectId, includeArchived, search, limit (<= 20). Read-only.',
+                  inputSchema: listSessionsToolInputSchema.toJSONSchema(),
+                  annotations: {
+                    readOnlyHint: true,
+                    destructiveHint: false,
+                    idempotentHint: true,
+                    openWorldHint: false,
+                  },
+                },
+                {
+                  name: 'read_session',
+                  agyEnabled: allowSessionControlReadListing,
+                  description:
+                    'Read a bounded excerpt of visible prose messages and optional latest official Plan from a Pact session (<= 64 KiB, tagged as untrusted data). Read-only.',
+                  inputSchema: readSessionToolInputSchema.toJSONSchema(),
+                  annotations: {
+                    readOnlyHint: true,
+                    destructiveHint: false,
+                    idempotentHint: true,
+                    openWorldHint: false,
+                  },
+                },
+                {
+                  name: 'read_pact_logs',
+                  agyEnabled: allowSessionControlReadListing,
+                  description:
+                    'Read recent bounded structured Pact diagnostic log entries (newest first, <= 100 rows / <= 32 KiB) and sanitized run failure summaries. Read-only.',
+                  inputSchema: readPactLogsToolInputSchema.toJSONSchema(),
+                  annotations: {
+                    readOnlyHint: true,
+                    destructiveHint: false,
+                    idempotentHint: true,
+                    openWorldHint: false,
+                  },
+                },
+              ]
+            : []),
+          ...(allowSessionControlWriteCatalog
+            ? [
+                {
+                  name: 'create_session',
+                  agyEnabled: allowCreateOrMessageListing,
+                  description:
+                    'Create a new Pact root session in the background (create-only, does not steal focus). Optionally specify projectId, initialPrompt, useWorktree/branchName/baseRef, or groupId. Main Lead only (<= 1/turn).',
+                  inputSchema: createSessionToolInputSchema.toJSONSchema(),
+                  annotations: {
+                    readOnlyHint: false,
+                    destructiveHint: false,
+                    idempotentHint: true,
+                    openWorldHint: false,
+                  },
+                },
+                {
+                  name: 'send_session_message',
+                  agyEnabled: allowCreateOrMessageListing,
+                  description:
+                    'Deliver a direct cross-session message to another Pact root session Lead. Main Lead only (<= 3/turn, max hop depth 2). Higher-permission targets enqueue paused until the user resumes.',
+                  inputSchema: sendSessionMessageToolInputSchema.toJSONSchema(),
+                  annotations: {
+                    readOnlyHint: false,
+                    destructiveHint: false,
+                    idempotentHint: false,
+                    openWorldHint: false,
+                  },
+                },
+                {
+                  name: 'organize_session',
+                  agyEnabled: allowOrganizeListing,
+                  description:
+                    'Organize a Pact root session by renaming it, pinning/unpinning it, or moving it to/from an existing project group (defaults to current session when sessionId is omitted). Main Lead only (<= 3/turn).',
+                  inputSchema: organizeSessionToolInputSchema.toJSONSchema(),
+                  annotations: {
+                    readOnlyHint: false,
+                    destructiveHint: false,
+                    idempotentHint: true,
+                    openWorldHint: false,
+                  },
+                },
+              ]
+            : []),
+          ...(allowProposeLeadHandoffCatalog
+            ? [
+                {
+                  name: 'propose_lead_session_action',
+                  agyEnabled: allowProposeLeadHandoffListing,
+                  description:
+                    'Propose a transparent cross-session action (create_session, send_session_message, or organize_session) for the user to hand off to this session Lead with one click. User-direct non-Lead roles only (max 1/turn, <= 4 KiB).',
+                  inputSchema: proposeLeadSessionActionToolInputSchema.toJSONSchema(),
+                  annotations: {
+                    readOnlyHint: true,
+                    destructiveHint: false,
+                    idempotentHint: true,
+                    openWorldHint: false,
+                  },
+                },
+              ]
+            : []),
         ]
-        const visibleTools = (this.agyRoot ? allTools.filter((t) => t.agyEnabled) : allTools).map(
-          ({ agyEnabled: _agyEnabled, ...tool }) => tool,
-        )
+        const sessionControlToolSet = new Set([
+          'list_sessions',
+          'read_session',
+          'read_pact_logs',
+          'create_session',
+          'send_session_message',
+          'organize_session',
+          'propose_lead_session_action',
+        ])
+        const visibleTools = allTools
+          .filter((t) => {
+            if (this.agyRoot) return t.agyEnabled
+            // When an active turn is bound on Codex, advertise ONLY session-control tools actually
+            // authorized by the turn's capability port (avoiding stale over-broad tool catalogs).
+            if (turn && sessionControlToolSet.has(t.name)) return t.agyEnabled
+            return true
+          })
+          .map(({ agyEnabled: _agyEnabled, ...tool }) => tool)
         return {
           jsonrpc: '2.0',
           id: request.id,
@@ -1690,6 +1953,267 @@ export class PactPeerToolServer {
               structuredContent: {
                 pactDelegation: { ...stagedReceipt, receipt: this.capabilityReceipt },
               },
+            },
+          }
+        }
+        if (name === 'list_sessions' || name === 'read_session' || name === 'read_pact_logs') {
+          const makeSessionControlError = (
+            code: 'unauthorized_caller' | 'unavailable',
+            message: string,
+          ) => {
+            const payload = { ok: false as const, code, message }
+            return {
+              jsonrpc: '2.0',
+              id: request.id,
+              result: {
+                content: [{ type: 'text', text: JSON.stringify(payload) }],
+                isError: true,
+              },
+            }
+          }
+          if (
+            !isSessionControlReadEndpoint ||
+            !turn ||
+            turn !== this.turn ||
+            turn.serverTier !== endpointTier ||
+            turn.sideChat ||
+            turn.subagentDepth !== 0 ||
+            Boolean(turn.delegationId) ||
+            !turn.sessionControl
+          ) {
+            return makeSessionControlError(
+              'unauthorized_caller',
+              `${name} is restricted to the active main-session root turn.`,
+            )
+          }
+          if (!turn.requireNativeTurnRoot) {
+            return makeSessionControlError(
+              'unauthorized_caller',
+              `${name} requires verified Codex native turn metadata.`,
+            )
+          }
+          if (!this.codexNativeRootMatches(request, turn)) {
+            return makeSessionControlError(
+              'unauthorized_caller',
+              `This ${name} request does not match the authenticated Codex root turn.`,
+            )
+          }
+          const result =
+            name === 'list_sessions'
+              ? await turn.sessionControl.listSessions(args, requestSignal)
+              : name === 'read_session'
+                ? await turn.sessionControl.readSession(args, requestSignal)
+                : await turn.sessionControl.readPactLogs(args, requestSignal)
+          if (turn !== this.turn) {
+            return makeSessionControlError(
+              'unauthorized_caller',
+              `This ${name} capability belongs to a retired root turn.`,
+            )
+          }
+          return {
+            jsonrpc: '2.0',
+            id: request.id,
+            result: {
+              content: [{ type: 'text', text: JSON.stringify(result) }],
+              isError: !result.ok,
+            },
+          }
+        }
+        if (
+          name === 'create_session' ||
+          name === 'send_session_message' ||
+          name === 'organize_session'
+        ) {
+          const makeWriteError = (code: 'unauthorized_caller' | 'unavailable', message: string) => {
+            const payload = { ok: false as const, code, message }
+            return {
+              jsonrpc: '2.0',
+              id: request.id,
+              result: {
+                content: [{ type: 'text', text: JSON.stringify(payload) }],
+                isError: true,
+              },
+            }
+          }
+          if (
+            !isMainLeadEndpoint ||
+            !turn ||
+            turn !== this.turn ||
+            turn.serverTier !== PACT_MCP_SERVER_NAMES.lead ||
+            turn.sideChat ||
+            turn.roleId !== LEAD_ROLE_ID ||
+            turn.subagentDepth !== 0 ||
+            Boolean(turn.delegationId) ||
+            !turn.sessionControl
+          ) {
+            return makeWriteError(
+              'unauthorized_caller',
+              `${name} is restricted to the active main session Lead root turn.`,
+            )
+          }
+          if (!turn.requireNativeTurnRoot) {
+            return makeWriteError(
+              'unauthorized_caller',
+              `${name} requires verified Codex native turn metadata.`,
+            )
+          }
+          if (!this.codexNativeRootMatches(request, turn)) {
+            return makeWriteError(
+              'unauthorized_caller',
+              `This ${name} request does not match the authenticated Codex root turn.`,
+            )
+          }
+          const meta =
+            request.params && typeof request.params === 'object'
+              ? Reflect.get(request.params, '_meta')
+              : undefined
+          const rawMetaCallId =
+            meta && typeof meta === 'object'
+              ? (Reflect.get(meta, 'toolCallId') ?? Reflect.get(meta, 'callId'))
+              : undefined
+          if (typeof rawMetaCallId !== 'string' || rawMetaCallId.trim().length === 0) {
+            return makeWriteError(
+              'unauthorized_caller',
+              `This ${name} request is missing a verified Codex native call ID.`,
+            )
+          }
+          if (requestSignal?.aborted) {
+            return makeWriteError('unavailable', `This ${name} request was cancelled.`)
+          }
+          const nativeCallId = canonicalizeSessionControlCallId(
+            `codex:${turn.nativeRoot?.turnId ?? turn.receipt}:${rawMetaCallId.trim()}`,
+          )
+          const result =
+            name === 'create_session'
+              ? turn.sessionControl.createSession
+                ? await turn.sessionControl.createSession(args, {
+                    nativeCallId,
+                    signal: requestSignal,
+                  })
+                : {
+                    ok: false as const,
+                    code: 'unauthorized_caller' as const,
+                    message: 'create_session is not enabled for this turn.',
+                  }
+              : name === 'send_session_message'
+                ? turn.sessionControl.sendSessionMessage
+                  ? await turn.sessionControl.sendSessionMessage(args, {
+                      nativeCallId,
+                      signal: requestSignal,
+                    })
+                  : {
+                      ok: false as const,
+                      code: 'unauthorized_caller' as const,
+                      message: 'send_session_message is not enabled for this turn.',
+                    }
+                : turn.sessionControl.organizeSession
+                  ? await turn.sessionControl.organizeSession(args, {
+                      nativeCallId,
+                      signal: requestSignal,
+                    })
+                  : {
+                      ok: false as const,
+                      code: 'unauthorized_caller' as const,
+                      message: 'organize_session is not enabled for this turn.',
+                    }
+          if (turn !== this.turn || requestSignal?.aborted) {
+            return makeWriteError(
+              'unauthorized_caller',
+              `This ${name} capability belongs to a cancelled or retired root turn.`,
+            )
+          }
+          return {
+            jsonrpc: '2.0',
+            id: request.id,
+            result: {
+              content: [{ type: 'text', text: JSON.stringify(result) }],
+              isError: !result.ok,
+            },
+          }
+        }
+        if (name === 'propose_lead_session_action') {
+          const makeHandoffError = (
+            code: 'unauthorized_caller' | 'unavailable',
+            message: string,
+          ) => {
+            const payload = { ok: false as const, code, message }
+            return {
+              jsonrpc: '2.0',
+              id: request.id,
+              result: {
+                content: [{ type: 'text', text: JSON.stringify(payload) }],
+                isError: true,
+              },
+            }
+          }
+          if (
+            !isDirectSpecialistEndpoint ||
+            !turn ||
+            turn !== this.turn ||
+            turn.serverTier !== PACT_MCP_SERVER_NAMES.specialistDirect ||
+            turn.sideChat ||
+            turn.roleId === LEAD_ROLE_ID ||
+            turn.subagentDepth !== 0 ||
+            Boolean(turn.delegationId) ||
+            !turn.sessionControl?.canProposeLeadHandoff ||
+            typeof turn.sessionControl.proposeLeadSessionAction !== 'function'
+          ) {
+            return makeHandoffError(
+              'unauthorized_caller',
+              'propose_lead_session_action is restricted to user-direct non-Lead roles.',
+            )
+          }
+          if (!turn.requireNativeTurnRoot) {
+            return makeHandoffError(
+              'unauthorized_caller',
+              'propose_lead_session_action requires verified Codex native turn metadata.',
+            )
+          }
+          if (!this.codexNativeRootMatches(request, turn)) {
+            return makeHandoffError(
+              'unauthorized_caller',
+              'This propose_lead_session_action request does not match the authenticated Codex root turn.',
+            )
+          }
+          const meta =
+            request.params && typeof request.params === 'object'
+              ? Reflect.get(request.params, '_meta')
+              : undefined
+          const rawMetaCallId =
+            meta && typeof meta === 'object'
+              ? (Reflect.get(meta, 'toolCallId') ?? Reflect.get(meta, 'callId'))
+              : undefined
+          if (typeof rawMetaCallId !== 'string' || rawMetaCallId.trim().length === 0) {
+            return makeHandoffError(
+              'unauthorized_caller',
+              'This propose_lead_session_action request is missing a verified Codex native call ID.',
+            )
+          }
+          if (requestSignal?.aborted) {
+            return makeHandoffError(
+              'unavailable',
+              'This propose_lead_session_action request was cancelled.',
+            )
+          }
+          const nativeCallId = canonicalizeSessionControlCallId(
+            `codex:${turn.nativeRoot?.turnId ?? turn.receipt}:${rawMetaCallId.trim()}`,
+          )
+          const result = await turn.sessionControl.proposeLeadSessionAction(args, {
+            nativeCallId,
+            signal: requestSignal,
+          })
+          if (turn !== this.turn || requestSignal?.aborted) {
+            return makeHandoffError(
+              'unauthorized_caller',
+              'This propose_lead_session_action capability belongs to a cancelled or retired root turn.',
+            )
+          }
+          return {
+            jsonrpc: '2.0',
+            id: request.id,
+            result: {
+              content: [{ type: 'text', text: JSON.stringify(result) }],
+              isError: !result.ok,
             },
           }
         }

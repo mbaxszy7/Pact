@@ -9,6 +9,7 @@ import type {
   Project,
   RpcResult,
   SessionCatalogChange,
+  SessionCatalogPushEvent,
   SessionCreateWorktreeInput,
   SessionSettingsEditorState,
   SessionPermissionSaveInput,
@@ -36,6 +37,7 @@ import type {
 import { MAX_PINNED_SESSIONS_PER_PROJECT, SESSION_CATALOG_PAGE_ITEMS } from '@pact/contracts'
 
 import {
+  conversationQueryKeys,
   projectCatalogQueryKeys,
   RpcError,
   sessionWorkspaceQueryKeys,
@@ -49,6 +51,7 @@ import {
   installNavigationPages,
   patchCatalogSession,
   PINNED,
+  removeDeletedSession,
   scopeKey,
   UNGROUPED,
   type SessionCatalogCache,
@@ -197,8 +200,13 @@ export function useSessionWorkspace(
   enabled: boolean,
   projects: Project[] | undefined,
   onUtilityRecovered: () => void,
+  onSessionDeleted?: (event: Extract<SessionCatalogPushEvent, { kind: 'session-deleted' }>) => void,
 ): SessionWorkspaceFlow {
   const queryClient = useQueryClient()
+  const onSessionDeletedRef = useRef(onSessionDeleted)
+  useLayoutEffect(() => {
+    onSessionDeletedRef.current = onSessionDeleted
+  }, [onSessionDeleted])
   const [creating, setCreating] = useState(false)
   const [savingSettings, setSavingSettings] = useState(false)
   const settingsMutationPending = useRef(false)
@@ -1255,6 +1263,112 @@ export function useSessionWorkspace(
       setSavingSettings(false)
     }
   }
+
+  const catalogPushHandlerRef = useRef<(event: SessionCatalogPushEvent) => void>(() => undefined)
+  useLayoutEffect(() => {
+    catalogPushHandlerRef.current = (event: SessionCatalogPushEvent): void => {
+      if (event.kind === 'session-change') {
+        acceptSessionCatalogChange(queryClient, event.change)
+        if (writePending.current) return
+        const projectId = event.change.session.projectId
+        if (!activeProjects.current.has(projectId)) return
+        const navProject = getCache()?.navigation?.projects[projectId]
+        if (!navProject) return
+        if (event.change.session.pinnedAt && !navProject.windows.pinned) {
+          void loadAllPinned(projectId).catch(() => undefined)
+        }
+        if (
+          event.change.groupRevision !== undefined &&
+          navProject.hasGroups &&
+          (!navProject.groups || navProject.groups.revision < navProject.revision)
+        ) {
+          void loadGroups({ projectId }, true).catch(() => undefined)
+        }
+        for (const [key, win] of Object.entries(navProject.windows)) {
+          if (!win.refresh) continue
+          const scope =
+            key === 'pinned'
+              ? PINNED
+              : key === 'ungrouped'
+                ? UNGROUPED
+                : ({ kind: 'group', groupId: key } as const)
+          void loadPage({ projectId, scope }, true).catch(() => undefined)
+        }
+        return
+      }
+      if (event.kind === 'group-mutation') {
+        const cache = getCache()
+        if (!cache?.navigation || !activeProjects.current.has(event.projectId)) return
+        const existingGroup = cache.navigation.projects[event.projectId]?.groups?.groups.find(
+          (group) => group.id === event.mutation.group?.id,
+        )
+        const reloadGroups = Boolean(
+          event.mutation.group &&
+          (!existingGroup || existingGroup.position !== event.mutation.group.position),
+        )
+        const next = applyGroupReceipt(
+          { ...cache, navigation: cache.navigation },
+          event.projectId,
+          event.mutation,
+          reloadGroups,
+        )
+        publish(next, event.projectId)
+        if (writePending.current) return
+        const navProject = next.navigation.projects[event.projectId]
+        if (!navProject) return
+        if (
+          navProject.hasGroups &&
+          (!navProject.groups || navProject.groups.revision < navProject.revision)
+        ) {
+          void loadGroups({ projectId: event.projectId }, true).catch(() => undefined)
+        }
+        for (const [key, win] of Object.entries(navProject.windows)) {
+          if (!win.refresh) continue
+          const scope =
+            key === 'pinned'
+              ? PINNED
+              : key === 'ungrouped'
+                ? UNGROUPED
+                : ({ kind: 'group', groupId: key } as const)
+          void loadPage({ projectId: event.projectId, scope }, true).catch(() => undefined)
+        }
+        return
+      }
+      if (event.kind === 'session-deleted') {
+        removeDeletedSession(queryClient, event)
+        queryClient.removeQueries({ queryKey: conversationQueryKeys.session(event.sessionId) })
+        queryClient.removeQueries({ queryKey: sessionWorkspaceQueryKeys.settings(event.sessionId) })
+        onSessionDeletedRef.current?.(event)
+        if (writePending.current || !activeProjects.current.has(event.projectId)) return
+        const navProject = getCache()?.navigation?.projects[event.projectId]
+        if (!navProject) return
+        if (
+          event.groupRevision !== undefined &&
+          navProject.hasGroups &&
+          (!navProject.groups || navProject.groups.revision < navProject.revision)
+        ) {
+          void loadGroups({ projectId: event.projectId }, true).catch(() => undefined)
+        }
+        for (const [key, win] of Object.entries(navProject.windows)) {
+          if (!win.refresh) continue
+          const scope =
+            key === 'pinned'
+              ? PINNED
+              : key === 'ungrouped'
+                ? UNGROUPED
+                : ({ kind: 'group', groupId: key } as const)
+          void loadPage({ projectId: event.projectId, scope }, true).catch(() => undefined)
+        }
+      }
+    }
+  })
+
+  useEffect(() => {
+    if (!enabled || typeof window.pact?.onSessionCatalogChanged !== 'function') return undefined
+    return window.pact.onSessionCatalogChanged((event) => {
+      catalogPushHandlerRef.current(event)
+    })
+  }, [enabled])
 
   return {
     catalog: catalogQuery.data,

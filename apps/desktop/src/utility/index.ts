@@ -24,6 +24,7 @@ import {
 } from './conversation/agy-storage-runner'
 import { Conversation } from './conversation/conversation'
 import { ConversationImages } from './conversation/conversation-images'
+import { UtilityDiagnosticLogClient } from './conversation/diagnostic-log-client'
 import {
   nativeWorkingMemoryCapacities,
   nativeWorkingMemoryDiagnostics,
@@ -75,6 +76,7 @@ let database: PactDatabase | undefined
 let conversation: Conversation | undefined
 let workspaceChanges: WorkspaceChanges | undefined
 let directoryFiles: UtilityDirectoryFileClient | undefined
+let diagnosticLogsClient: UtilityDiagnosticLogClient | undefined
 let agyStorageTransportOwner: ElectronParentPortAgyStorageTransport | undefined
 let runtimePreparationOwner: RuntimePreparation | undefined
 let providerUsageOwner: ProviderUsage | undefined
@@ -176,6 +178,8 @@ async function bootstrap(
   }
   const directoryOwner = new UtilityDirectoryFileClient(parentPort)
   directoryFiles = directoryOwner
+  const diagnosticLogOwner = new UtilityDiagnosticLogClient(parentPort)
+  diagnosticLogsClient = diagnosticLogOwner
 
   const gitLockPool = new GitLockPool(
     (message) => new WorkspaceChangeError('WORKSPACE_BUSY', message),
@@ -381,9 +385,14 @@ async function bootstrap(
     terminalManager,
     resolveSessionWorkspaceRoot,
     sessionWorktrees,
+    (input, signal) => diagnosticLogOwner.readRecentLogs(input, signal),
+    openedDatabase.defaultSessionSettingsRepository,
   )
   const unsubscribeNotifications = conversation.subscribeNotifications((event) => {
     parentPort.postMessage(utilityEventSchema.parse({ type: 'session.notification.event', event }))
+  })
+  const unsubscribeCatalogPush = conversation.subscribeSessionCatalogPush((event) => {
+    parentPort.postMessage(utilityEventSchema.parse({ type: 'session-catalog.push.event', event }))
   })
   conversation.subscribe((patch, progress) => {
     parentPort.postMessage(
@@ -440,9 +449,11 @@ async function bootstrap(
   const finalizeShutdownTeardown = async (): Promise<void> => {
     if (databaseClosed) return
     databaseClosed = true
+    unsubscribeCatalogPush()
     agyStorageTransport.dispose()
     configureDefaultAgyStorageTransport(undefined)
     directoryOwner.dispose()
+    diagnosticLogOwner.dispose()
     openedDatabase.close()
     database = undefined
     if (runtimeDatabaseFile === ':memory:')
@@ -805,6 +816,7 @@ process.once('exit', () => {
   void runtimePreparationOwner?.dispose().catch(() => undefined)
   database?.close()
   directoryFiles?.dispose()
+  diagnosticLogsClient?.dispose()
   agyStorageTransportOwner?.dispose()
   configureDefaultAgyStorageTransport(undefined)
 })
@@ -813,6 +825,7 @@ void bootstrap(databaseFile, migrationsFolder, workspaceStorageRoot).catch(
   async (cause: unknown) => {
     eventLoopProbe?.disable()
     directoryFiles?.dispose()
+    diagnosticLogsClient?.dispose()
     agyStorageTransportOwner?.dispose()
     configureDefaultAgyStorageTransport(undefined)
     const failure = runtimeStartupFailureSchema.parse({

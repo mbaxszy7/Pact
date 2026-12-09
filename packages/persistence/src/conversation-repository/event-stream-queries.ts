@@ -60,6 +60,7 @@ import {
   syncMessageSearchDocTx,
   syncSessionSearchDocTx,
 } from '../search-index-mutations.js'
+import { supersedePendingLeadHandoffProposalsTx } from '../session-control-queries.js'
 import {
   allocateSessionMessageSequence,
   preserveMessagesBeforeCutoffMutation,
@@ -706,13 +707,20 @@ export function commitEvents(
       )
         refreshNativeSessionMetadata(transaction, sessionId)
       const run = repo.findRun(runId)
+      const supersededHandoffRuns = [
+        ...new Set(changes.flatMap((change) => change.supersededHandoffRunIds ?? [])),
+      ]
+        .filter((id) => id !== run?.id)
+        .map((id) => repo.findRun(id))
+        .filter((entry): entry is AgentRun => Boolean(entry))
+      const patchRuns = [...(run ? [run] : []), ...supersededHandoffRuns]
       const runContext = outputRunContext(repo.database, runId)
       return repo.createPatch(sessionId, {
         ...(runContext ? { runContexts: [runContext] } : {}),
         messages,
         removedMessageIds: changes.flatMap((change) => change.removedMessageIds ?? []),
         activities,
-        ...(run ? { runs: [run] } : {}),
+        ...(patchRuns.length > 0 ? { runs: patchRuns } : {}),
         activityStates: changes.flatMap((change) => change.activityStates),
         ...(activityChanges.length > activities.length
           ? { resync: { messages: false, drafts: false, activityRunIds: [runId] } }
@@ -742,6 +750,7 @@ function applyEventWithinTransaction(
 ): EventChanges {
   const now = new Date().toISOString()
   const removedMessageIds: string[] = []
+  let supersededHandoffRunIds: string[] = []
   let messageChange:
     | {
         id: string
@@ -1436,6 +1445,7 @@ function applyEventWithinTransaction(
       .where(eq(agentRuns.id, runId))
       .run()
     if (effectiveOutcome !== 'completed' && !archive) {
+      supersededHandoffRunIds = supersedePendingLeadHandoffProposalsTx(transaction, sessionId)
       const failedRun = transaction
         .select({ userMessageId: agentRuns.userMessageId })
         .from(agentRuns)
@@ -1641,6 +1651,7 @@ function applyEventWithinTransaction(
     activity: activityChange,
     activityStates,
     removedMessageIds,
+    ...(supersededHandoffRunIds.length > 0 ? { supersededHandoffRunIds } : {}),
   }
 }
 
@@ -1680,6 +1691,7 @@ export function failRun(
       ? (run.failureMessage ?? failureMessage)
       : failureMessage
   const cleanStop = interrupted && effectiveFailureKind === 'user_stopped'
+  let supersededHandoffRunIds: string[] = []
   const nextActivityStatus: 'failed' | 'interrupted' = cleanStop ? 'interrupted' : 'failed'
   repo.nativeMetadataTransaction(run.sessionId, (transaction) => {
     const partialMessage = transaction
@@ -1750,6 +1762,7 @@ export function failRun(
           ),
         )
         .run()
+    supersededHandoffRunIds = supersedePendingLeadHandoffProposalsTx(transaction, run.sessionId)
     transaction
       .update(sessions)
       .set({ status: 'paused', updatedAt })
@@ -1758,6 +1771,10 @@ export function failRun(
   })
   const updated = repo.findRun(runId)
   if (!updated) throw new Error('Agent Run does not exist.')
+  const supersededHandoffRuns = supersededHandoffRunIds
+    .filter((id) => id !== updated.id)
+    .map((id) => repo.findRun(id))
+    .filter((entry): entry is AgentRun => Boolean(entry))
   const assistantMessage = repo.database
     .select({ id: conversationMessages.id, visible: conversationMessages.isVisible })
     .from(conversationMessages)
@@ -1768,7 +1785,7 @@ export function failRun(
   const messages = [repo.messageChange(run.userMessageId, 'metadata')]
   if (assistantMessage?.visible) messages.push(repo.messageChange(assistantMessage.id, 'metadata'))
   return repo.createPatch(run.sessionId, {
-    runs: [updated],
+    runs: [updated, ...supersededHandoffRuns],
     messages,
     activityStates: [{ runId, status: nextActivityStatus }],
   })
@@ -1849,6 +1866,7 @@ export function settleKnownNativeEnding(
         ? 'failed'
         : (run.nativeOutcome ?? 'interrupted')
   const ok = !userStopped && status === 'completed' && complete
+  let supersededHandoffRunIds: string[] = []
   repo.nativeMetadataTransaction(run.sessionId, () => {
     repo.database
       .update(agentRuns)
@@ -1869,6 +1887,9 @@ export function settleKnownNativeEnding(
       })
       .where(eq(agentRuns.id, runId))
       .run()
+    if (status !== 'completed') {
+      supersededHandoffRunIds = supersedePendingLeadHandoffProposalsTx(repo.database, run.sessionId)
+    }
     if (cleanUserStopped)
       repo.database
         .update(agentRunActivities)
@@ -1897,12 +1918,20 @@ export function settleKnownNativeEnding(
     status === 'completed' && (complete || !hasFail),
     outputFailure?.message ?? run.failureMessage,
   )
+  const settledRun = repo.findRun(runId)!
+  const supersededHandoffRuns = supersededHandoffRunIds
+    .filter((id) => id !== settledRun.id)
+    .map((id) => repo.findRun(id))
+    .filter((entry): entry is AgentRun => Boolean(entry))
+  const settledRuns = [settledRun, ...supersededHandoffRuns]
   return cleanUserStopped
     ? repo.createPatch(run.sessionId, {
-        runs: [repo.findRun(runId)!],
+        runs: settledRuns,
         activityStates: [{ runId, status: 'interrupted' }],
       })
-    : repo.runPatch(runId)
+    : supersededHandoffRuns.length > 0
+      ? repo.createPatch(run.sessionId, { runs: settledRuns })
+      : repo.runPatch(runId)
 }
 
 /**
@@ -2178,6 +2207,8 @@ export function recoverInterruptedRuns(repo: ConversationRepositoryHost): string
       ),
     )
     .run()
+  // Supersede any pending non-Lead handoff proposals across cold restarts.
+  supersedePendingLeadHandoffProposalsTx(repo.database)
   return [...recovered]
 }
 

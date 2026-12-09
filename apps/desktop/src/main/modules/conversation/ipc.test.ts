@@ -665,4 +665,184 @@ describe('Conversation interest IPC owner', () => {
       expect(harness.handlers.has(entry.channel), `handler ${entry.channel} removed`).toBe(false)
     }
   })
+
+  it('marks resync.messages when stripping sessionControlActions or queue for hidden/uninterested windows', async () => {
+    const f = fixture(),
+      sender = f.viewer(),
+      sessionId = randomUUID()
+    await f.select(sender, sessionId, 1)
+    sender.visible = false
+    sender.send.mockClear()
+
+    const receiptPatch = {
+      ...patch(sessionId),
+      messages: [],
+      runs: [],
+      activities: [],
+      activityStates: [],
+      sessionControlActions: [
+        {
+          id: randomUUID(),
+          sourceSessionId: sessionId,
+          sourceRunId: randomUUID(),
+          sourceMessageId: null,
+          kind: 'create_session' as const,
+          status: 'completed' as const,
+          targetProjectId: randomUUID(),
+          targetProjectName: 'Project',
+          targetSessionId: randomUUID(),
+          targetSessionTitle: 'Child Session',
+          crossProject: false,
+          summary: {},
+          hopDepth: 0,
+          deliveredMessageId: null,
+          createdAt: '2026-12-08T12:00:00.000Z',
+        },
+      ],
+    }
+    f.publish(receiptPatch, false)
+    expect(sender.send).toHaveBeenCalledTimes(1)
+    const sentReceipt = sender.send.mock.calls[0]![1]
+    expect(sentReceipt).toBeTypeOf('object')
+    expect(
+      sentReceipt && typeof sentReceipt === 'object'
+        ? Reflect.get(sentReceipt, 'sessionControlActions')
+        : null,
+    ).toBeUndefined()
+    expect(
+      sentReceipt && typeof sentReceipt === 'object' ? Reflect.get(sentReceipt, 'resync') : null,
+    ).toEqual({
+      messages: true,
+      drafts: false,
+      activityRunIds: [],
+    })
+
+    sender.send.mockClear()
+    const queuePatch = {
+      ...patch(sessionId),
+      messages: [],
+      runs: [],
+      activities: [],
+      activityStates: [],
+      queue: {
+        enabled: false,
+        revision: 2,
+        input: {
+          id: randomUUID(),
+          revision: 2,
+          recipient: 'claude' as const,
+          preview: 'Incoming cross-session prompt',
+          workflowCommand: false,
+          state: 'paused' as const,
+          pauseReasonCode: 'cross_session_permission' as const,
+          imageCount: 0,
+          commentCount: 0,
+          skillCount: 0,
+        },
+      },
+    }
+    f.publish(queuePatch, false)
+    expect(sender.send).toHaveBeenCalledTimes(1)
+    const sentQueue = sender.send.mock.calls[0]![1]
+    expect(sentQueue).toBeTypeOf('object')
+    expect(
+      sentQueue && typeof sentQueue === 'object' ? Reflect.get(sentQueue, 'queue') : null,
+    ).toBeUndefined()
+    expect(
+      sentQueue && typeof sentQueue === 'object' ? Reflect.get(sentQueue, 'resync') : null,
+    ).toEqual({
+      messages: true,
+      drafts: false,
+      activityRunIds: [],
+    })
+
+    // Module C: hidden window stripping runs with leadHandoffProposal/leadHandoffState must also set resync.messages=true
+    sender.send.mockClear()
+    const handoffPatch = {
+      ...patch(sessionId),
+      messages: [],
+      runs: [
+        {
+          id: randomUUID(),
+          sessionId,
+          userMessageId: randomUUID(),
+          agentId: 'codex' as const,
+          status: 'completed' as const,
+          attemptCount: 1,
+          settingsRevision: 1,
+          model: null,
+          effort: null,
+          createdAt: '2026-12-08T12:00:00.000Z',
+          updatedAt: '2026-12-08T12:00:00.000Z',
+          leadHandoffState: 'pending' as const,
+          leadHandoffProposal: {
+            id: randomUUID(),
+            actionKind: 'create_session' as const,
+            targetLabel: 'New Audit',
+            draftInstruction: 'Check logs.',
+            crossProject: false,
+            createdAt: '2026-12-08T12:00:00.000Z',
+          },
+        },
+      ],
+      activities: [],
+      activityStates: [],
+    }
+    f.publish(handoffPatch, false)
+    expect(sender.send).toHaveBeenCalledTimes(1)
+    const sentHandoff = sender.send.mock.calls[0]![1]
+    expect(
+      sentHandoff && typeof sentHandoff === 'object' ? Reflect.get(sentHandoff, 'resync') : null,
+    ).toEqual({
+      messages: true,
+      drafts: false,
+      activityRunIds: [],
+    })
+  })
+
+  it('validates conversationResolveLeadHandoff behind trusted main-frame access and releases it on dispose', async () => {
+    const f = fixture(),
+      sender = f.viewer(),
+      unregistered = new Contents(),
+      sessionId = randomUUID(),
+      runId = randomUUID()
+    const resolvedPatch = patch(sessionId)
+    const resolveSpy = vi
+      .spyOn(f.client, 'resolveLeadHandoffProposal')
+      .mockResolvedValue({ ok: true, value: resolvedPatch })
+    const handler = harness.handlers.get(IPC_CHANNELS.conversationResolveLeadHandoff)
+    if (!handler) throw new Error('Missing IPC handler for conversationResolveLeadHandoff')
+
+    await expect(
+      handler({ sender, senderFrame: sender.mainFrame }, { sessionId, runId, state: 'dismissed' }),
+    ).resolves.toEqual({ ok: true, value: resolvedPatch })
+    expect(resolveSpy).toHaveBeenCalledTimes(1)
+
+    for (const invalid of [
+      { sessionId: 'bad', runId, state: 'dismissed' },
+      { sessionId, runId, state: 'pending' },
+      { sessionId, runId, state: 'handed_off' },
+      { sessionId, runId, state: 'dismissed', extra: true },
+    ]) {
+      // oxlint-disable-next-line no-await-in-loop -- Validate each invalid payload independently.
+      await expect(
+        handler({ sender, senderFrame: sender.mainFrame }, invalid),
+      ).resolves.toMatchObject({ ok: false, error: { code: 'VALIDATION' } })
+    }
+    expect(() =>
+      handler(
+        { sender, senderFrame: { url: sender.mainFrame.url } },
+        { sessionId, runId, state: 'dismissed' },
+      ),
+    ).toThrow('Rejected IPC request from a non-main frame.')
+    expect(() =>
+      handler(
+        { sender: unregistered, senderFrame: unregistered.mainFrame },
+        { sessionId, runId, state: 'dismissed' },
+      ),
+    ).toThrow('Rejected IPC request from an unregistered or inactive window.')
+
+    f.dispose()
+    expect(harness.handlers.has(IPC_CHANNELS.conversationResolveLeadHandoff)).toBe(false)
+  })
 })

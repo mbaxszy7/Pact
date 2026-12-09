@@ -123,7 +123,13 @@ export function useConversationActions(host: ConversationActionsHost) {
     skills?: SkillSelection[],
     decision?: DecisionReplyContext,
     replaceTask?: ConversationSendInput['replaceTask'],
+    options?: {
+      readonly standalone?: boolean | undefined
+      readonly leadHandoffRunId?: string | undefined
+    },
   ): Promise<boolean> => {
+    const standalone = Boolean(options?.standalone)
+    const leadHandoffRunId = options?.leadHandoffRunId
     if (!sessionId || sending || composerStore.getReturnOperation()?.sessionId === sessionId)
       return false
     const original = composerSnapshot.trim()
@@ -144,9 +150,10 @@ export function useConversationActions(host: ConversationActionsHost) {
     const content = decision ? `**Replies to your questions**\n\n${answers}` : original
     const submissionSkills = decision ? undefined : skills
     const selectedRoute = decision ? undefined : route
-    const userInformation = decision
-      ? undefined
-      : composerStore.getDraftsBySession()[sessionId]?.userInformation
+    const userInformation =
+      decision || standalone
+        ? undefined
+        : composerStore.getDraftsBySession()[sessionId]?.userInformation
     if (userInformation) {
       const validation = userInformationDeclarationSchema.safeParse(userInformation)
       const prefix = parseComposerCommandPrefix(content, submissionSkills)
@@ -167,7 +174,8 @@ export function useConversationActions(host: ConversationActionsHost) {
         return false
       }
     }
-    const images = decision ? [] : (composerStore.getDraftsBySession()[sessionId]?.images ?? [])
+    const images =
+      decision || standalone ? [] : (composerStore.getDraftsBySession()[sessionId]?.images ?? [])
     if (images.some((image) => image.status !== 'ready' || !image.image)) {
       onNotice(t('conversation.actions.wait_images'))
       return false
@@ -175,7 +183,7 @@ export function useConversationActions(host: ConversationActionsHost) {
     const imageIds = images.map((entry) => entry.image!.id)
     const currentRevision = projection.getWindow()?.view.commentsRevision
     if (currentRevision === undefined) return false
-    if (!decision && draftsReadyRevision !== currentRevision) {
+    if (!decision && !standalone && draftsReadyRevision !== currentRevision) {
       composerStore.updateSessionOperations(sessionId, (current) => ({
         ...current,
         error: t('conversation.review_fix.drafts_loading'),
@@ -192,6 +200,8 @@ export function useConversationActions(host: ConversationActionsHost) {
         JSON.stringify(pending.skills ?? []) !== JSON.stringify(submissionSkills ?? []) ||
         !sameDecision(pending.replyToDecision, decision?.reference) ||
         pending.askOnly !== undefined ||
+        Boolean(pending.standalone) !== standalone ||
+        pending.leadHandoffRunId !== leadHandoffRunId ||
         JSON.stringify(pending.replaceTask) !== JSON.stringify(replaceTask))
     ) {
       pending.acknowledgementError = t('conversation.actions.confirm_previous')
@@ -207,19 +217,22 @@ export function useConversationActions(host: ConversationActionsHost) {
     const submissionRoute = preserved ? preserved.route : selectedRoute
     const clientMessageId = preserved?.clientMessageId ?? crypto.randomUUID()
     const operationId = crypto.randomUUID()
-    const currentDocument = composerStore.getLatestDraft(sessionId)
-    const sourceDocument = preserved?.sourceDocument ??
-      currentDocument ?? { text: composerSnapshot }
-    const returnedInputOperationId = decision
-      ? undefined
-      : preserved
-        ? preserved.returnedInputOperationId
-        : sourceDocument.returnedInputOperationId
-    const queueReturnOperationId = decision
-      ? undefined
-      : preserved
-        ? preserved.queueReturnOperationId
-        : sourceDocument.queueReturnOperationId
+    const currentDocument = standalone ? undefined : composerStore.getLatestDraft(sessionId)
+    const sourceDocument = standalone
+      ? { text: composerSnapshot }
+      : (preserved?.sourceDocument ?? currentDocument ?? { text: composerSnapshot })
+    const returnedInputOperationId =
+      decision || standalone
+        ? undefined
+        : preserved
+          ? preserved.returnedInputOperationId
+          : sourceDocument.returnedInputOperationId
+    const queueReturnOperationId =
+      decision || standalone
+        ? undefined
+        : preserved
+          ? preserved.queueReturnOperationId
+          : sourceDocument.queueReturnOperationId
     const routeIntent = preserved
       ? (preserved.routeIntent ?? 'explicit')
       : decision ||
@@ -233,6 +246,8 @@ export function useConversationActions(host: ConversationActionsHost) {
         : composerRouteIntent({ ...sourceDocument, skills: sourceDocument.skills ?? [] })
     const frozen: PendingSubmission = {
       kind: decision ? 'decision' : 'message',
+      ...(standalone ? { standalone: true } : {}),
+      ...(leadHandoffRunId ? { leadHandoffRunId } : {}),
       userInformation: decision
         ? undefined
         : (preserved?.userInformation ?? sourceDocument.userInformation),
@@ -279,6 +294,7 @@ export function useConversationActions(host: ConversationActionsHost) {
       ...(frozen.queueReturnOperationId
         ? { queueReturnOperationId: frozen.queueReturnOperationId }
         : {}),
+      ...(frozen.leadHandoffRunId ? { leadHandoffRunId: frozen.leadHandoffRunId } : {}),
       expectedCommentsRevision,
       routeIntent: frozen.routeIntent,
       composerRevision: frozen.composerRevision,
@@ -286,7 +302,7 @@ export function useConversationActions(host: ConversationActionsHost) {
       ...(frozen.replyToDecision ? { replyToDecision: frozen.replyToDecision } : {}),
       ...(frozen.replaceTask ? { replaceTask: frozen.replaceTask } : {}),
       commentIds: [],
-      freezeDrafts: frozen.kind !== 'decision' && !frozen.askOnly,
+      freezeDrafts: frozen.kind !== 'decision' && !frozen.askOnly && !standalone,
       ...(frozen.askOnly ? { askOnly: frozen.askOnly } : {}),
       batchId: clientMessageId,
       ...(submissionRoute ? { route: submissionRoute } : {}),
@@ -374,7 +390,11 @@ export function useConversationActions(host: ConversationActionsHost) {
       )
         onInfoNotice(t('conversation.actions.message_queued'))
       if (result.value.sessionId === sessionId) {
-        composerStore.settleSubmission(sessionId, clientMessageId)
+        if (standalone) {
+          composerStore.deletePendingSubmission(sessionId)
+        } else {
+          composerStore.settleSubmission(sessionId, clientMessageId)
+        }
       }
       projection.cachePatch(result.value)
       return true

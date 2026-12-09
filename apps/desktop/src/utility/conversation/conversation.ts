@@ -34,6 +34,7 @@ import type {
   NativeQuitOperationInput,
   NativeQuitPreparation,
   ReadSideChatReceiptInput,
+  ResolveLeadHandoffProposalInput,
   RevokeDelegationPolicyInput,
   RoleDelegationRespondInput,
   RpcResult,
@@ -45,11 +46,16 @@ import type {
   SessionCheckpointRestoreResult,
   SessionCheckpointsList,
   SessionCheckpointsListInput,
+  SessionDeleteConfirmInput,
+  SessionDeletePrepareInput,
+  SessionDeletePreview,
+  SessionDeleteReceipt,
   SessionDiffFileReadInput,
   SessionDiffPage,
   SessionDiffReadInput,
   SessionForkInput,
   SessionForkResult,
+  SessionCatalogPushEvent,
   SessionNotificationEvent,
   SessionUsageGetInput,
   SessionUsageSnapshot,
@@ -82,6 +88,7 @@ import type {
 } from '@pact/contracts/images'
 import type {
   ConversationRepository,
+  DefaultSessionSettingsRepository,
   ProjectCatalogRepository,
   SessionRepository,
 } from '@pact/persistence'
@@ -94,6 +101,7 @@ import type { SessionWorktreeManager } from '../session-worktree/session-worktre
 import type { WorkspaceChanges } from '../workspace-changes/workspace-changes'
 import type { ConversationImages } from './conversation-images'
 import type { ConversationTerminalCoordinator } from './conversation-types'
+import type { DiagnosticLogReaderFn } from './diagnostic-log-client'
 
 import { ConversationAdmissionGate } from './conversation-admission-gate'
 import { ConversationRuntimeCore } from './conversation-runtime-core'
@@ -142,6 +150,8 @@ export class Conversation {
     terminalCoordinator?: ConversationTerminalCoordinator,
     resolveSessionWorkspaceRoot?: SessionWorkspaceRootResolver,
     sessionWorktrees?: SessionWorktreeManager,
+    readDiagnosticLogs?: DiagnosticLogReaderFn,
+    defaultSettings?: DefaultSessionSettingsRepository,
   ) {
     this.core = new ConversationRuntimeCore(
       conversations,
@@ -155,6 +165,8 @@ export class Conversation {
       terminalCoordinator,
       resolveSessionWorkspaceRoot,
       sessionWorktrees,
+      readDiagnosticLogs,
+      defaultSettings,
     )
     this.gate = new ConversationAdmissionGate(this.core)
     this.archiveAndQuit = new ArchiveAndQuitCoordinator(this.core)
@@ -215,6 +227,10 @@ export class Conversation {
 
   subscribeNativePresence(listener: (version: NativePresenceVersion) => void): () => void {
     return this.archiveAndQuit.subscribeNativePresence(listener)
+  }
+
+  subscribeSessionCatalogPush(listener: (event: SessionCatalogPushEvent) => void): () => void {
+    return this.core.subscribeSessionCatalogPush(listener)
   }
 
   nativeMetadataChanged(): void {
@@ -278,6 +294,14 @@ export class Conversation {
 
   cancelWorkspaceArchive(operationId: string): RpcResult<WorkspaceArchiveReceipt> {
     return this.archiveAndQuit.cancelWorkspaceArchive(operationId)
+  }
+
+  prepareDeleteSession(input: SessionDeletePrepareInput): Promise<RpcResult<SessionDeletePreview>> {
+    return this.archiveAndQuit.prepareDeleteSession(input)
+  }
+
+  confirmDeleteSession(input: SessionDeleteConfirmInput): Promise<RpcResult<SessionDeleteReceipt>> {
+    return this.archiveAndQuit.confirmDeleteSession(input)
   }
 
   archiveWorkspace<T>(
@@ -459,6 +483,16 @@ export class Conversation {
 
   revokeDelegationPolicy(input: RevokeDelegationPolicyInput): RpcResult<ConversationPatch> {
     return this.delegations.revokePolicy(input)
+  }
+
+  resolveLeadHandoffProposal(input: ResolveLeadHandoffProposalInput): RpcResult<ConversationPatch> {
+    try {
+      const patch = this.core.conversations.resolveLeadHandoffProposal(input)
+      this.core.publish(patch)
+      return { ok: true, value: patch }
+    } catch (error) {
+      return this.core.sendFailure(error)
+    }
   }
 
   cancelSkillCatalog(sessionId: string): void {

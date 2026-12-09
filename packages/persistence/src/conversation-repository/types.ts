@@ -17,8 +17,10 @@ import {
   type ConversationMessageRoute,
   type ConversationPatch,
   type FrozenSkillInvocation,
+  type HandoffCrossSessionOrigin,
   type NativeBackgroundReport,
   type NormalizedAgentEvent,
+  type OriginCrossSession,
   type OriginSideChat,
   type RoleCapability,
   type RolePersistence,
@@ -114,6 +116,8 @@ export const publicRunColumns = {
   failureKind: agentRuns.failureKind,
   failureMessage: agentRuns.failureMessage,
   handoffMessageCount: agentRuns.handoffMessageCount,
+  leadHandoffProposalJson: agentRuns.leadHandoffProposalJson,
+  leadHandoffState: agentRuns.leadHandoffState,
   workspaceChangesJson: agentRuns.workspaceChangesJson,
   inputTokens: agentRuns.inputTokens,
   outputTokens: agentRuns.outputTokens,
@@ -166,7 +170,8 @@ export interface HandoffBundle {
   contentRevision: number
   digest: string
   contextVersion?: 'native_workflow_v1'
-  speaker: 'user' | RuntimeAgentId
+  speaker: 'user' | 'cross_session_peer' | RuntimeAgentId
+  originCrossSession?: HandoffCrossSessionOrigin
   handledBy: RuntimeAgentId
   content: string
   comments: Array<Pick<AnchoredComment, 'id' | 'body' | 'anchor'>>
@@ -326,6 +331,7 @@ export interface BeginRunInput {
   skillInvocation?: FrozenSkillInvocation | undefined
   returnedInputOperationId?: string | undefined
   queueReturnOperationId?: string | undefined
+  leadHandoffRunId?: string | undefined
   content: string
   imageIds?: string[] | undefined
   imageOwnerKey?: string | undefined
@@ -348,6 +354,7 @@ export interface BeginRunInput {
   suggestedTitle?: string
   handoffSourceRefs?: HandoffSourceRef[]
   originSideChat?: OriginSideChat | undefined
+  originCrossSession?: OriginCrossSession | undefined
   syncMainOperationId?: string | undefined
 }
 
@@ -385,12 +392,14 @@ export interface PatchInput {
   activities?: ConversationActivityChange[]
   activityStates?: ConversationPatch['activityStates']
   comments?: ConversationPatch['comments']
+  sessionControlActions?: ConversationPatch['sessionControlActions']
   resync?: ConversationPatch['resync']
 }
 
 export interface EventChanges {
   snapshotMessageId?: string | undefined
   removedMessageIds?: string[]
+  supersededHandoffRunIds?: string[] | undefined
   message?:
     | {
         id: string

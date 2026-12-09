@@ -539,6 +539,8 @@ export class CodexTurnSession {
       hasReviewTool:
         collaborationReviewMode(workflow, input.promptEnvelope.collaborationAuthorization) ||
         collaborationInputResultAllowed(workflow, input.promptEnvelope.collaborationAuthorization),
+      isSideChat,
+      delegationId: input.delegationId,
     })
     const observer = new CodexTurnNativeObserver({
       runtime: this.runtime,
@@ -607,6 +609,13 @@ export class CodexTurnSession {
       const peerToolUrl = await this.runtime.peerToolServer.start(mcpServerName, {
         sideChat: isSideChat,
       })
+      const scPort = input.host?.sessionControl
+      const sessionControlMask = [
+        scPort && !isSideChat && !input.delegationId && subagentDepth === 0 ? '1' : '0',
+        scPort?.canCreateOrMessage && roleId === LEAD_ROLE_ID && !isSideChat ? '1' : '0',
+        scPort?.canOrganize && roleId === LEAD_ROLE_ID && !isSideChat ? '1' : '0',
+        scPort?.canProposeLeadHandoff && roleId !== LEAD_ROLE_ID && !isSideChat ? '1' : '0',
+      ].join('')
       let toolConfig:
         | {
             config: object
@@ -616,12 +625,15 @@ export class CodexTurnSession {
           }
         | undefined
       // Loaded Threads ignore resume config: each capability tier owns a stable physical endpoint,
-      // and switching external MCP isolation on an already-loaded Thread requires a clean cold
-      // reconnect BEFORE binding the final executor and initializing the fresh connection.
+      // and switching external MCP isolation or session-control capabilities on an already-loaded
+      // Thread requires a clean cold reconnect BEFORE binding the final executor.
       let needsColdMcpReconnect = false
       if (loadedOwner) {
         needsColdMcpReconnect =
-          loadedOwner.mcpServerName !== mcpServerName || loadedOwner.sideChat !== isSideChat
+          loadedOwner.mcpServerName !== mcpServerName ||
+          loadedOwner.sideChat !== isSideChat ||
+          (loadedOwner.sessionControlMask !== undefined &&
+            loadedOwner.sessionControlMask !== sessionControlMask)
         if (!needsColdMcpReconnect && loadedOwner.externalMcpDisabled !== effectiveReadOnly) {
           if (effectiveReadOnly && loadedOwner.loadedWithExternalMcpServers) {
             needsColdMcpReconnect = true
@@ -712,6 +724,7 @@ export class CodexTurnSession {
           sideChat: isSideChat,
           roleId,
           subagentDepth,
+          delegationId: input.delegationId,
           validateDelegation:
             this.runtime.nativeSourceContextSupported &&
             mcpServerName === PACT_MCP_SERVER_NAMES.lead &&
@@ -725,6 +738,15 @@ export class CodexTurnSession {
             isLeadRoot &&
             !isSideChat
               ? input.host?.workflow?.enqueueDelegation
+              : undefined,
+          sessionControl:
+            this.runtime.nativeSourceContextSupported &&
+            !isSideChat &&
+            !input.delegationId &&
+            subagentDepth === 0 &&
+            (mcpServerName === PACT_MCP_SERVER_NAMES.lead ||
+              mcpServerName === PACT_MCP_SERVER_NAMES.specialistDirect)
+              ? input.host?.sessionControl
               : undefined,
           requireNativeTurnRoot: this.runtime.nativeSourceContextSupported,
         },
@@ -811,6 +833,7 @@ export class CodexTurnSession {
                   loadedWithExternalMcpServers:
                     !effectiveReadOnly && toolConfig.hasExternalMcpServers,
                   sideChat: isSideChat,
+                  sessionControlMask,
                 },
               )
               observer.drainPendingOwnedFacts(false)
@@ -882,6 +905,7 @@ export class CodexTurnSession {
             externalMcpDisabled: effectiveReadOnly,
             loadedWithExternalMcpServers: !effectiveReadOnly && toolConfig.hasExternalMcpServers,
             sideChat: isSideChat,
+            sessionControlMask,
           },
         )
         observer.replayEarly()

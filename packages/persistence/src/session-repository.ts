@@ -4,9 +4,14 @@ import { randomUUID } from 'node:crypto'
 import type {
   CollaborationSession,
   DefaultSessionSettings,
+  ListSessionsToolInput,
+  ListSessionsToolResult,
+  ReadSessionToolInput,
+  ReadSessionToolResult,
   SessionRole,
   SessionSettings,
   SessionSettingsSavePayload,
+  SessionTitleSource,
   SessionPermissionSaveInput,
   SessionSpeedSaveInput,
   SessionCatalogChange,
@@ -90,6 +95,20 @@ import {
   syncSessionSearchDocTx,
   syncWorktreeSearchDocTx,
 } from './search-index-mutations.js'
+import {
+  querySessionControlList,
+  querySessionControlRead,
+  supersedePendingLeadHandoffProposalsTx,
+} from './session-control-queries.js'
+import {
+  countAllChildSideChats,
+  deleteSessionPermanently,
+  hasActiveForkOperation,
+  hasActiveWorkspaceRecovery,
+  listAllChildSideChatIds,
+  type DeleteSessionPermanentlyInput,
+  type DeleteSessionPermanentlyResult,
+} from './session-delete-queries.js'
 import {
   deriveSessionActivity,
   hasUnreadSessionMessage,
@@ -1131,6 +1150,7 @@ export class SessionRepository {
     options?: {
       readonly confirmedFullAccess?: boolean | undefined
       readonly saveAsProjectDefaults?: boolean | undefined
+      readonly titleSource?: SessionTitleSource | undefined
     },
   ): SessionCatalogChange {
     const groupRevision = this.database.transaction((transaction) => {
@@ -1239,7 +1259,7 @@ export class SessionRepository {
         .values({
           ...record,
           ...(worktree ? { worktreeId: worktree.worktreeId } : {}),
-          titleSource: 'placeholder',
+          titleSource: options?.titleSource ?? 'placeholder',
           status: 'draft',
           settingsRevision: 1,
           lastSeenMessageSequence: -1,
@@ -1452,6 +1472,7 @@ export class SessionRepository {
         }
       }
       const archivedSessionIds = updated.map((row) => row.id)
+      supersedePendingLeadHandoffProposalsTx(transaction, archivedSessionIds)
       transaction
         .update(roleDelegations)
         .set({ resumeClaimedAt: archivedAt, updatedAt: archivedAt })
@@ -1770,6 +1791,34 @@ export class SessionRepository {
       })
     }
     return result
+  }
+
+  listForSessionControl(input: ListSessionsToolInput): ListSessionsToolResult {
+    return querySessionControlList(this.database, input)
+  }
+
+  readForSessionControl(input: ReadSessionToolInput): ReadSessionToolResult | undefined {
+    return querySessionControlRead(this.database, input)
+  }
+
+  countAllChildSideChats(sessionId: string): number {
+    return countAllChildSideChats(this.database, sessionId)
+  }
+
+  listAllChildSideChatIds(sessionId: string): string[] {
+    return listAllChildSideChatIds(this.database, sessionId)
+  }
+
+  hasActiveForkOperation(sessionId: string): boolean {
+    return hasActiveForkOperation(this.database, sessionId)
+  }
+
+  hasActiveWorkspaceRecovery(sessionId: string): boolean {
+    return hasActiveWorkspaceRecovery(this.database, sessionId)
+  }
+
+  deletePermanently(input: DeleteSessionPermanentlyInput): DeleteSessionPermanentlyResult {
+    return deleteSessionPermanently(this.database, input)
   }
 
   private static toSettings(

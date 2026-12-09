@@ -90,6 +90,8 @@ export const enWorkspaceCatalog = {
   'nav.group_created': 'Session group created',
   'nav.session_pinned': 'Session pinned',
   'nav.session_unpinned': 'Session unpinned',
+  'nav.session_id_copied': 'Session ID copied',
+  'nav.session_id_copy_failed': 'Couldn’t copy session ID.',
   'nav.pin_limit_reached': 'Up to {max} sessions can be pinned per project.',
   'nav.load_pinned_sessions': 'Load pinned Sessions',
   'nav.load_more_pinned_sessions': 'Load more pinned Sessions',
@@ -111,6 +113,8 @@ export const enWorkspaceCatalog = {
   'nav.menu.move_out_of_group': 'Move out of group',
   'nav.menu.new_group_with_session': 'New group with this Session',
   'nav.menu.move_to_group': 'Move to group',
+  'nav.menu.copy_session_id': 'Copy session ID',
+  'nav.menu.delete_permanently': 'Delete permanently…',
   'nav.group_editor.edit_aria': 'Edit Session group',
   'nav.group_editor.new_aria': 'New Session group',
   'nav.group_editor.name_aria': 'Session group name',
@@ -745,6 +749,51 @@ export const enWorkspaceCatalog = {
   'scripts.draft.terminal_only': 'Terminal `{title}`',
   'scripts.draft.truncated_note': '(showing last output)',
   'scripts.draft.empty_output': '(no terminal output)',
+
+  // Permanent session deletion (Module D)
+  'delete_session.toast.deleted': 'Session permanently deleted',
+  'delete_session.error.prepare': 'Couldn’t prepare permanent deletion. Try again.',
+  'delete_session.error.confirm': 'Couldn’t delete this Session permanently. Try again.',
+  'delete_session.error.scope_changed':
+    'This Session’s side chats or worktree changed since the preview. Review the confirmation again.',
+  'delete_session.error.active_fork':
+    'Wait for the active Session Fork to finish before permanently deleting this Session.',
+  'delete_session.blocked.too_many_active_tasks':
+    'More than 5 tasks are active across this Session and its side chats. Wait for tasks to finish before permanently deleting. Nothing was stopped.',
+  'delete_session.blocked.unsupported_active_work':
+    'Wait for active agent work (recovery, fork, rebuild, background tasks, or unconfirmed endings) to finish before permanently deleting. Nothing was stopped.',
+  'delete_session.blocked.worktree_busy':
+    'Wait for active worktree Git operations to finish before permanently deleting. Nothing was stopped.',
+  'delete_session.blocked.recovery_required':
+    'Finish resolving the incomplete workspace restore before permanently deleting this Session. Nothing was stopped.',
+  'delete_session.confirm.title': 'Delete session permanently?',
+  'delete_session.confirm.title_blocked': 'Can’t delete right now',
+  'delete_session.confirm.title_deleting': 'Deleting session…',
+  'delete_session.confirm.title_deleting_wt': 'Deleting session and worktree…',
+  'delete_session.confirm.close_aria': 'Close delete confirmation',
+  'delete_session.confirm.warn_no_side_chats':
+    'Cannot be undone and cannot be restored from archive. Permanently erases all messages, plans, comments, and review records inside Pact. External CLI files on disk are not modified.',
+  'delete_session.confirm.warn_with_side_chats': {
+    one: 'Cannot be undone and cannot be restored from archive. Permanently erases all messages, {count} side chat, plans, comments, and review records inside Pact. External CLI files on disk are not modified.',
+    other:
+      'Cannot be undone and cannot be restored from archive. Permanently erases all messages, {count} side chats, plans, comments, and review records inside Pact. External CLI files on disk are not modified.',
+  },
+  'delete_session.confirm.desc_deleting':
+    'Stopping active work and permanently erasing saved session data inside Pact…',
+  'delete_session.confirm.desc_deleting_wt':
+    'Stopping active work, removing the worktree from disk, and permanently erasing saved session data…',
+  'delete_session.confirm.active_tasks_notice':
+    'Active tasks below will be stopped before permanent deletion.',
+  'delete_session.confirm.wt_keep_desc':
+    'Removes only Pact session history; local branch and files stay intact.',
+  'delete_session.confirm.wt_remove_title': 'Also remove worktree from disk',
+  'delete_session.confirm.wt_remove_desc':
+    'Deletes the isolated checkout directory from disk. This cannot be undone.',
+  'delete_session.confirm.cta_delete': 'Delete permanently',
+  'delete_session.confirm.cta_stop_delete': 'Stop & delete permanently',
+  'delete_session.confirm.cta_delete_wt': 'Delete & remove worktree',
+  'delete_session.confirm.cta_stop_delete_wt': 'Stop, delete & remove worktree',
+  'delete_session.confirm.cta_deleting': 'Deleting…',
 } as const
 
 export type WorkspaceCatalog = typeof enWorkspaceCatalog

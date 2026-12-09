@@ -10,7 +10,7 @@ import { join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
-import type { AgentDelegationEnqueueInput } from '@pact/agent-runtime'
+import type { AgentDelegationEnqueueInput, RunSessionControlPort } from '@pact/agent-runtime'
 import type { NormalizedAgentEvent } from '@pact/contracts'
 
 import {
@@ -33,14 +33,34 @@ import {
   buildAgyTieredMcpServerName,
 } from './agy-agent-adapter.js'
 import { configureAgyStorageChildScriptForTesting } from './agy-storage-runner.js'
-import { buildCompactArgsFingerprint } from './agy/frame-validator.js'
+import { buildCompactArgsFingerprint, compareArgsFingerprints } from './agy/frame-validator.js'
 import { McpCallCorrelator } from './agy/mcp-correlator.js'
+import { AgyRunMcpServer } from './agy/peer-mcp-server.js'
 import { ClaudeAgentAdapter } from './claude-agent-adapter.js'
+import { ClaudePlanCaptureCoordinator } from './claude/plan-capture-coordinator.js'
+import { createClaudeTurnMcpServer } from './claude/turn-mcp-server.js'
 import { CodexAgentAdapter } from './codex-agent-adapter.js'
 import { applyCodexWorkflowMcpToolCall } from './codex/types.js'
+import { collaborationToolAllowed } from './collaboration-prompt.js'
 import { ConversationRuntimeCore } from './conversation-runtime-core.js'
+import { NativePermissionWait } from './native-permission-wait.js'
 import { nativeWorkerFixture } from './native-workers-fixture.test-support.js'
+import { NativeWorkingMemory } from './native-working-memory.js'
 import { PactPeerToolServer } from './pact-peer-tool-server.js'
+
+const postMcpJson = async (
+  url: string,
+  body: object,
+  headers?: Record<string, string>,
+): Promise<unknown> => {
+  const response = await fetch(url, {
+    method: 'POST',
+    ...(headers ? { headers } : {}),
+    body: JSON.stringify(body),
+  })
+  const json: unknown = await response.json()
+  return json
+}
 
 const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle')
 const tempDirs: string[] = []
@@ -184,6 +204,49 @@ async function collectEvents(stream: AsyncIterable<NormalizedAgentEvent>) {
     events.push(event)
   }
   return events
+}
+
+async function postSessionControlMcpJson(
+  url: string,
+  bearerToken: string | undefined,
+  body: Record<string, unknown>,
+): Promise<unknown> {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      ...(bearerToken ? { Authorization: `Bearer ${bearerToken}` } : {}),
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(body),
+  })
+  return response.json()
+}
+
+function readToolNames(rpcResponse: unknown): string[] {
+  const result =
+    rpcResponse && typeof rpcResponse === 'object' ? Reflect.get(rpcResponse, 'result') : undefined
+  const tools = result && typeof result === 'object' ? Reflect.get(result, 'tools') : undefined
+  if (!Array.isArray(tools)) return []
+  return tools
+    .map((tool) => (tool && typeof tool === 'object' ? Reflect.get(tool, 'name') : undefined))
+    .filter((name): name is string => typeof name === 'string')
+}
+
+function readResultIsError(rpcResponse: unknown): boolean {
+  const result =
+    rpcResponse && typeof rpcResponse === 'object' ? Reflect.get(rpcResponse, 'result') : undefined
+  return Boolean(result && typeof result === 'object' && Reflect.get(result, 'isError') === true)
+}
+
+function readResultText(rpcResponse: unknown): string {
+  const result =
+    rpcResponse && typeof rpcResponse === 'object' ? Reflect.get(rpcResponse, 'result') : undefined
+  const content = result && typeof result === 'object' ? Reflect.get(result, 'content') : undefined
+  if (!Array.isArray(content) || content.length === 0) return ''
+  const first = content[0]
+  return first && typeof first === 'object' && typeof Reflect.get(first, 'text') === 'string'
+    ? String(Reflect.get(first, 'text'))
+    : ''
 }
 
 describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & delegation enqueueing', () => {
@@ -3754,5 +3817,1955 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       20,
     )
     expect(claimedNoArgs.ok).toBe(false)
+  })
+
+  it('Module A: enforces 3-CLI isolation for pact_specialist_direct and read-only session control tools (Main Lead & user_direct allowed; Side Chat, delegated roles, subagents denied; Codex switches tier with cold reconnect)', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'pact-mod-a-3cli-'))
+    tempDirs.push(cwd)
+    const sessionId = randomUUID()
+    const listSessionsSpy = vi.fn<RunSessionControlPort['listSessions']>(async () => ({
+      ok: true as const,
+      sessions: [],
+      truncated: false,
+    }))
+    const readSessionSpy = vi.fn<RunSessionControlPort['readSession']>(async () => ({
+      ok: false as const,
+      code: 'not_found' as const,
+      message: 'Session not found.',
+    }))
+    const readPactLogsSpy = vi.fn<RunSessionControlPort['readPactLogs']>(async () => ({
+      ok: true as const,
+      order: 'newest_first' as const,
+      logDirectoryAvailable: true,
+      entries: [],
+      runFailures: [],
+      truncated: false,
+    }))
+    const sessionControlPort: RunSessionControlPort = {
+      listSessions: listSessionsSpy,
+      readSession: readSessionSpy,
+      readPactLogs: readPactLogsSpy,
+    }
+    const extractToolNames = (reply: unknown): string[] => {
+      const tools = getField(getField(reply, 'result'), 'tools')
+      if (!Array.isArray(tools)) return []
+      return tools.flatMap((entry) => {
+        const name = getStringField(entry, 'name')
+        return name ? [name] : []
+      })
+    }
+
+    // 1. Claude Code: user_direct read-only @advisor gets pact_specialist_direct + 3 read-only tools;
+    //    root PreToolUse allows them, Claude subagent (hook.agent_id) is hard-denied;
+    //    Side Chat Lead & delegated @advisor do NOT register or allow them.
+    const claudeCaptured: Array<{
+      readonly options?: Parameters<typeof claudeQueryFn>[0]['options']
+      readonly rootAllowed?: unknown
+      readonly subagentDenied?: unknown
+      readonly crossTierDenied?: unknown
+    }> = []
+    const claudeAdapter = new ClaudeAgentAdapter('/usr/bin/claude', {
+      query: ({ prompt, options }) => {
+        const record: {
+          options?: Parameters<typeof claudeQueryFn>[0]['options']
+          rootAllowed?: unknown
+          subagentDenied?: unknown
+          crossTierDenied?: unknown
+        } = { options }
+        claudeCaptured.push(record)
+        const preHook = options?.hooks?.PreToolUse?.[0]?.hooks?.[0]
+        const sid = typeof options?.sessionId === 'string' ? options.sessionId : randomUUID()
+        async function* stream(): AsyncGenerator<SDKMessage, void, void> {
+          if (typeof prompt === 'string') return
+          for await (const raw of prompt) {
+            const userMsgUuid = isObjectRecord(raw) ? getStringField(raw, 'uuid') : undefined
+            if (preHook) {
+              const liveSig = new AbortController().signal
+              record.rootAllowed = await preHook(
+                {
+                  hook_event_name: 'PreToolUse',
+                  session_id: sid,
+                  transcript_path: '',
+                  cwd,
+                  tool_name: 'mcp__pact_specialist_direct__list_sessions',
+                  tool_input: {},
+                  tool_use_id: 'tu-list-root',
+                },
+                'tu-list-root',
+                { signal: liveSig },
+              )
+              record.subagentDenied = await preHook(
+                {
+                  hook_event_name: 'PreToolUse',
+                  session_id: sid,
+                  transcript_path: '',
+                  cwd,
+                  agent_id: 'subagent-1',
+                  tool_name: 'mcp__pact_specialist_direct__list_sessions',
+                  tool_input: {},
+                  tool_use_id: 'tu-list-sub',
+                },
+                'tu-list-sub',
+                { signal: liveSig },
+              )
+              record.crossTierDenied = await preHook(
+                {
+                  hook_event_name: 'PreToolUse',
+                  session_id: sid,
+                  transcript_path: '',
+                  cwd,
+                  tool_name: 'mcp__pact_lead__list_sessions',
+                  tool_input: {},
+                  tool_use_id: 'tu-list-cross',
+                },
+                'tu-list-cross',
+                { signal: liveSig },
+              )
+            }
+            // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic Claude SDK stream fixture.
+            yield { type: 'system', subtype: 'init', session_id: sid } as unknown as SDKMessage
+            // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic Claude SDK stream fixture.
+            yield {
+              type: 'assistant',
+              session_id: sid,
+              uuid: randomUUID(),
+              message: {
+                id: randomUUID(),
+                role: 'assistant',
+                model: 'claude-sonnet-5-5',
+                content: [{ type: 'text', text: 'ok' }],
+              },
+            } as unknown as SDKMessage
+            // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic Claude SDK stream fixture.
+            yield {
+              type: 'result',
+              subtype: 'success',
+              session_id: sid,
+              uuid: randomUUID(),
+              user_message_uuid: userMsgUuid,
+              result: 'ok',
+              is_error: false,
+            } as unknown as SDKMessage
+            break
+          }
+        }
+        const gen = stream()
+        const queryHandle = Object.assign(gen, {
+          close: () => undefined,
+          interrupt: async () => undefined,
+          initializationResult: async () => ({
+            current_permission_mode: options?.permissionMode ?? 'default',
+            models: [],
+          }),
+          setPermissionMode: async () => undefined,
+          supportedModels: async () => [],
+          supportedCommands: async () => [],
+          accountInfo: async () => ({}),
+        })
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic Claude Query handle.
+        return queryHandle as unknown as ReturnType<typeof claudeQueryFn>
+      },
+      getSessionInfo: async () => undefined,
+      getSessionMessages: async () => [],
+    })
+
+    // 1a. user_direct non-Lead (@advisor, subagentDepth=0, no delegationId, not side chat)
+    await collectEvents(
+      claudeAdapter.run(
+        {
+          runId: randomUUID(),
+          sessionId,
+          roleId: BUILTIN_ADVISOR_ROLE_ID,
+          roleSlug: 'advisor',
+          roleCapability: 'read_only',
+          rolePersistence: 'ephemeral_cold',
+          turnWriteAccess: 'read_only',
+          subagentDepth: 0,
+          permissionMode: 'full',
+          cwd,
+          model: null,
+          effort: null,
+          promptEnvelope: {
+            version: 'pact-agent-prompt-v1',
+            sessionId,
+            message: { id: randomUUID(), content: 'Check sessions' },
+            comments: [],
+          },
+          host: { sessionControl: sessionControlPort },
+        },
+        new AbortController().signal,
+      ),
+    )
+
+    // 1b. Side Chat Lead (must NOT register sessionControl tools even if port were supplied)
+    await collectEvents(
+      claudeAdapter.run(
+        {
+          runId: randomUUID(),
+          sessionId,
+          isSideChat: true,
+          roleId: LEAD_ROLE_ID,
+          subagentDepth: 0,
+          permissionMode: 'full',
+          cwd,
+          model: null,
+          effort: null,
+          promptEnvelope: {
+            version: 'pact-agent-prompt-v1',
+            sessionId,
+            message: { id: randomUUID(), content: 'Side chat question' },
+            comments: [],
+          },
+          host: { sessionControl: sessionControlPort },
+        },
+        new AbortController().signal,
+      ),
+    )
+
+    const directClaude = claudeCaptured[0]!
+    expect(Object.keys(directClaude.options?.mcpServers ?? {})).toEqual([
+      PACT_MCP_SERVER_NAMES.specialistDirect,
+    ])
+    expect(directClaude.options?.allowedTools).toEqual(
+      expect.arrayContaining([
+        'mcp__pact_specialist_direct__list_sessions',
+        'mcp__pact_specialist_direct__read_session',
+        'mcp__pact_specialist_direct__read_pact_logs',
+      ]),
+    )
+    expect(directClaude.rootAllowed).toEqual({})
+    expect(directClaude.subagentDenied).toMatchObject({
+      hookSpecificOutput: { permissionDecision: 'deny' },
+    })
+    expect(directClaude.crossTierDenied).toMatchObject({
+      hookSpecificOutput: { permissionDecision: 'deny' },
+    })
+
+    const sideChatClaude = claudeCaptured[1]!
+    expect(sideChatClaude.options?.mcpServers).toBeUndefined()
+    expect(sideChatClaude.options?.allowedTools).toBeUndefined()
+    await claudeAdapter.dispose()
+
+    // 2. Codex: PactPeerToolServer isolates pact_specialist_direct vs pact_specialist_source & Side Chat,
+    //    enforces codexNativeRootMatches, and CodexAgentAdapter cold-reconnects when a persistent
+    //    role switches from user_direct (pact_specialist_direct) to delegate_role (pact_specialist_source).
+    const peerServer = new PactPeerToolServer()
+    const directUrl = await peerServer.start(PACT_MCP_SERVER_NAMES.specialistDirect, {
+      sideChat: false,
+    })
+    const sourceUrl = await peerServer.start(PACT_MCP_SERVER_NAMES.specialistSource, {
+      sideChat: false,
+    })
+    expect(directUrl).not.toBe(sourceUrl)
+    const directReceipt = peerServer.beginTurn(
+      'claude',
+      false,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        serverTier: PACT_MCP_SERVER_NAMES.specialistDirect,
+        sideChat: false,
+        roleId: 'role-coder',
+        subagentDepth: 0,
+        sessionControl: sessionControlPort,
+        requireNativeTurnRoot: true,
+      },
+    )
+    peerServer.bindNativeTurnRoot(
+      directReceipt,
+      { executorId: 'exec-1', threadId: 'th-coder', turnId: 'turn-direct-1' },
+      () => true,
+    )
+    const directListJson = await postMcpJson(directUrl, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/list',
+    })
+    const directToolNames = extractToolNames(directListJson)
+    expect(directToolNames).toEqual([
+      'read_collaboration_source',
+      'list_sessions',
+      'read_session',
+      'read_pact_logs',
+    ])
+    expect(directToolNames).not.toContain('delegate_role')
+    expect(directToolNames).not.toContain('propose_lead_session_action')
+
+    // Valid Codex root metadata succeeds; mismatched/missing metadata (subagent) is denied!
+    const okCall = await postMcpJson(directUrl, {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'list_sessions',
+        arguments: {},
+        _meta: {
+          threadId: 'th-coder',
+          'x-codex-turn-metadata': { thread_id: 'th-coder', turn_id: 'turn-direct-1' },
+        },
+      },
+    })
+    expect(getBooleanField(getField(okCall, 'result'), 'isError')).toBe(false)
+    expect(listSessionsSpy).toHaveBeenCalledTimes(1)
+
+    const subagentCall = await postMcpJson(directUrl, {
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'list_sessions',
+        arguments: {},
+        _meta: {
+          threadId: 'th-subagent',
+          'x-codex-turn-metadata': { thread_id: 'th-subagent', turn_id: 'turn-sub-1' },
+        },
+      },
+    })
+    expect(getBooleanField(getField(subagentCall, 'result'), 'isError')).toBe(true)
+
+    // Source endpoint never exposes or executes list_sessions
+    const sourceListJson = await postMcpJson(sourceUrl, {
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/list',
+    })
+    expect(extractToolNames(sourceListJson)).toEqual(['read_collaboration_source'])
+    peerServer.endTurn(directReceipt)
+    await peerServer.dispose()
+
+    // Codex persistent role tier switch (user_direct -> delegate_role) forces cold reconnect (2 spawns)
+    let codexSpawns = 0
+    const codexMcpServersSeen: string[][] = []
+    const codexAdapter = new CodexAgentAdapter('/usr/bin/codex', () => {
+      codexSpawns += 1
+      const harness = createFakeProcessHarness()
+      harness.onFrame((frame) => {
+        const id = Reflect.get(frame, 'id')
+        const method = getStringField(frame, 'method')
+        if (method === 'initialize') {
+          harness.send({ jsonrpc: '2.0', id, result: { userAgent: 'pact/0.171.0' } })
+          return
+        }
+        if (method === 'config/read') {
+          harness.send({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              config: {
+                approval_policy: 'on-request',
+                sandbox_mode: 'workspace-write',
+                approvals_reviewer: 'user',
+                mcp_servers: {},
+              },
+            },
+          })
+          return
+        }
+        if (method === 'thread/start' || method === 'thread/resume') {
+          const cfg = getField(getField(frame, 'params'), 'config')
+          const pactServerKeys = isObjectRecord(cfg)
+            ? Object.keys(cfg)
+                .filter((k) => k.startsWith('mcp_servers.pact_'))
+                .map((k) => k.slice('mcp_servers.'.length))
+            : []
+          codexMcpServersSeen.push(pactServerKeys)
+          harness.send({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              thread: { id: 'th-persistent-coder' },
+              approvalPolicy: 'on-request',
+              approvalsReviewer: 'user',
+              sandbox: {
+                type: 'workspaceWrite',
+                writableRoots: [],
+                networkAccess: false,
+                excludeTmpdirEnvVar: false,
+                excludeSlashTmp: false,
+              },
+            },
+          })
+          return
+        }
+        if (method === 'thread/settings/update') {
+          const params = getField(frame, 'params')
+          const tid = getStringField(params, 'threadId') ?? 'th-persistent-coder'
+          harness.send({ jsonrpc: '2.0', id, result: {} })
+          harness.send({
+            jsonrpc: '2.0',
+            method: 'thread/settings/updated',
+            params: {
+              threadId: tid,
+              threadSettings: {
+                approvalPolicy: getField(params, 'approvalPolicy'),
+                approvalsReviewer: getField(params, 'approvalsReviewer'),
+                sandboxPolicy: getField(params, 'sandboxPolicy'),
+              },
+            },
+          })
+          return
+        }
+        if (method === 'turn/start') {
+          const tid = getStringField(getField(frame, 'params'), 'threadId') ?? 'th-persistent-coder'
+          const turnId = `t-${codexSpawns}`
+          harness.send({ jsonrpc: '2.0', id, result: { turn: { id: turnId } } })
+          harness.send({
+            jsonrpc: '2.0',
+            method: 'turn/started',
+            params: { threadId: tid, turn: { id: turnId } },
+          })
+          harness.send({
+            jsonrpc: '2.0',
+            method: 'item/completed',
+            params: {
+              threadId: tid,
+              turnId,
+              item: { type: 'agentMessage', id: `m-${turnId}`, text: 'ok' },
+            },
+          })
+          harness.send({
+            jsonrpc: '2.0',
+            method: 'turn/completed',
+            params: { threadId: tid, turn: { id: turnId, status: 'completed' } },
+          })
+        }
+      })
+      return {
+        child: harness.child,
+        close: async () => {
+          harness.child.kill()
+        },
+      }
+    })
+    try {
+      // Turn 1: user_direct @coder -> pact_specialist_direct
+      await collectEvents(
+        codexAdapter.run(
+          {
+            runId: randomUUID(),
+            sessionId,
+            roleId: 'role-coder',
+            roleSlug: 'coder',
+            roleCapability: 'write',
+            rolePersistence: 'persistent',
+            turnWriteAccess: 'write',
+            subagentDepth: 0,
+            permissionMode: 'native',
+            cwd,
+            model: 'gpt-5.4',
+            effort: 'high',
+            promptEnvelope: {
+              version: 'pact-agent-prompt-v1',
+              sessionId,
+              message: { id: randomUUID(), content: 'User direct turn' },
+              comments: [],
+            },
+            host: { sessionControl: sessionControlPort },
+          },
+          new AbortController().signal,
+        ),
+      )
+      // Turn 2: delegated @coder resuming same thread -> MUST cold reconnect onto pact_specialist_source!
+      await collectEvents(
+        codexAdapter.run(
+          {
+            runId: randomUUID(),
+            sessionId,
+            nativeSessionId: 'th-persistent-coder',
+            roleId: 'role-coder',
+            roleSlug: 'coder',
+            roleCapability: 'write',
+            rolePersistence: 'persistent',
+            turnWriteAccess: 'write',
+            subagentDepth: 1,
+            delegationId: randomUUID(),
+            permissionMode: 'native',
+            cwd,
+            model: 'gpt-5.4',
+            effort: 'high',
+            promptEnvelope: {
+              version: 'pact-agent-prompt-v1',
+              sessionId,
+              message: { id: randomUUID(), content: 'Delegated turn' },
+              comments: [],
+            },
+          },
+          new AbortController().signal,
+        ),
+      )
+      expect(codexSpawns).toBe(2)
+      expect(codexMcpServersSeen).toEqual([
+        [PACT_MCP_SERVER_NAMES.specialistDirect],
+        [PACT_MCP_SERVER_NAMES.specialistSource],
+      ])
+    } finally {
+      await codexAdapter.dispose()
+    }
+
+    // 3. Antigravity: AgyRunMcpServer exposes pact_specialist_direct + 3 read tools for user_direct
+    //    and enforces 4-tuple root authentication (subagent conversation_id mismatch denied);
+    //    Side Chat & delegated runs have zero session control tools.
+    const agyRunId = randomUUID()
+    const agyDirectServer = new AgyRunMcpServer({
+      runId: agyRunId,
+      roleId: BUILTIN_ADVISOR_ROLE_ID,
+      subagentDepth: 0,
+      getNativeSessionId: () => 'agy-root-conv',
+      getExecutorId: () => 'agy-exec-1',
+      getRootStepIdx: () => 0,
+      hasZeroTurnStepBoundary: () => true,
+      bindingGeneration: 1,
+      isRootCurrent: () => true,
+      isSourceCurrent: () => true,
+      workflow: undefined,
+      authorization: undefined,
+      requestSessionTitle: false,
+      sourceGrant: undefined,
+      sourceReader: undefined,
+      isPlanRetentionCurrent: () => false,
+      sessionControl: sessionControlPort,
+    })
+    expect(agyDirectServer.serverTier).toBe(PACT_MCP_SERVER_NAMES.specialistDirect)
+    expect(Array.from(agyDirectServer.allowedToolNames).toSorted()).toEqual([
+      'list_sessions',
+      'read_pact_logs',
+      'read_session',
+    ])
+    const agyDescriptor = await agyDirectServer.start()
+    try {
+      agyDirectServer.pinRootTrajectoryId('traj-mod-a')
+      agyDirectServer.observeAcpToolCall({
+        toolCallId: 'tc-list-1',
+        rawToolName: `mcp_${agyDirectServer.serverName}_list_sessions`,
+        status: 'in_progress',
+        progressToken: 'traj-mod-a:1',
+        args: {},
+      })
+      const agySubagentRes = await postMcpJson(
+        agyDescriptor.url,
+        {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'list_sessions',
+            arguments: {},
+            _meta: {
+              'antigravity.google/root_conversation_id': 'agy-root-conv',
+              'antigravity.google/conversation_id': 'agy-subagent-conv',
+              progressToken: 'traj-mod-a:1',
+            },
+          },
+        },
+        { 'Content-Type': 'application/json' },
+      )
+      expect(getBooleanField(getField(agySubagentRes, 'result'), 'isError')).toBe(true)
+
+      const agyRootRes = await postMcpJson(
+        agyDescriptor.url,
+        {
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: {
+            name: 'list_sessions',
+            arguments: {},
+            _meta: {
+              'antigravity.google/root_conversation_id': 'agy-root-conv',
+              'antigravity.google/conversation_id': 'agy-root-conv',
+              progressToken: 'traj-mod-a:1',
+            },
+          },
+        },
+        { 'Content-Type': 'application/json' },
+      )
+      expect(getBooleanField(getField(agyRootRes, 'result'), 'isError')).toBeUndefined()
+      expect(listSessionsSpy).toHaveBeenCalledTimes(2)
+    } finally {
+      await agyDirectServer.close()
+    }
+
+    const agySideChatServer = new AgyRunMcpServer({
+      runId: randomUUID(),
+      isSideChat: true,
+      roleId: LEAD_ROLE_ID,
+      subagentDepth: 0,
+      getNativeSessionId: () => 'agy-side-conv',
+      getExecutorId: () => 'agy-exec-1',
+      getRootStepIdx: () => 0,
+      hasZeroTurnStepBoundary: () => true,
+      bindingGeneration: 1,
+      isRootCurrent: () => true,
+      isSourceCurrent: () => true,
+      workflow: undefined,
+      authorization: undefined,
+      requestSessionTitle: false,
+      sourceGrant: undefined,
+      sourceReader: undefined,
+      isPlanRetentionCurrent: () => false,
+      sessionControl: sessionControlPort,
+    })
+    expect(agySideChatServer.hasTools).toBe(false)
+
+    // 4. Carbon B1/B2/B3 regression checks:
+    // 4a. B1: Codex PactPeerToolServer fails CLOSED when requireNativeTurnRoot is false
+    const legacyCodexServer = new PactPeerToolServer()
+    const legacyDirectUrl = await legacyCodexServer.start(PACT_MCP_SERVER_NAMES.specialistDirect, {
+      sideChat: false,
+    })
+    const legacyReceipt = legacyCodexServer.beginTurn(
+      'claude',
+      false,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        serverTier: PACT_MCP_SERVER_NAMES.specialistDirect,
+        sideChat: false,
+        roleId: 'role-coder',
+        subagentDepth: 0,
+        sessionControl: sessionControlPort,
+        requireNativeTurnRoot: false,
+      },
+    )
+    const legacyList = await postMcpJson(legacyDirectUrl, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/list',
+    })
+    expect(extractToolNames(legacyList)).toEqual(['read_collaboration_source'])
+    const legacyCall = await postMcpJson(legacyDirectUrl, {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'list_sessions', arguments: {} },
+    })
+    expect(getBooleanField(getField(legacyCall, 'result'), 'isError')).toBe(true)
+    legacyCodexServer.endTurn(legacyReceipt)
+
+    // 4a-2. R2-B1: Fork/Rebuild probe with turn === undefined respects connection-level
+    //       codexNativeTurnRootSupported while tools/call remains strictly fail-closed!
+    const forkProbeLeadUrl = await legacyCodexServer.start(PACT_MCP_SERVER_NAMES.lead, {
+      sideChat: false,
+    })
+    legacyCodexServer.setCodexNativeTurnRootSupported(false)
+    const forkProbeLegacyList = await postMcpJson(forkProbeLeadUrl, {
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/list',
+    })
+    expect(extractToolNames(forkProbeLegacyList)).not.toContain('list_sessions')
+    legacyCodexServer.setCodexNativeTurnRootSupported(true)
+    const forkProbeModernList = await postMcpJson(forkProbeLeadUrl, {
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/list',
+    })
+    expect(extractToolNames(forkProbeModernList)).toEqual(
+      expect.arrayContaining(['list_sessions', 'read_session', 'read_pact_logs']),
+    )
+    const forkProbeNoTurnCall = await postMcpJson(forkProbeLeadUrl, {
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: { name: 'list_sessions', arguments: {} },
+    })
+    expect(getBooleanField(getField(forkProbeNoTurnCall, 'result'), 'isError')).toBe(true)
+    await legacyCodexServer.dispose()
+
+    // 4b. B2: Antigravity immediate-read session tools MUST NOT claim provisional `token:<pt>`
+    //     without an ACP `tool_call` (even when trajectoryIdSource === 'acp') or with missing_acp_args!
+    const agyCorrelator = new McpCallCorrelator()
+    agyCorrelator.pinRootTrajectoryId('traj-b2')
+    const emptyArgsFp = buildCompactArgsFingerprint({}, false)!
+    expect(agyCorrelator.beginInFlightToken('traj-b2:1', emptyArgsFp)).toEqual({ ok: true })
+    const noAcpClaim = await agyCorrelator.claimOrWaitForHttp(
+      'list_sessions',
+      emptyArgsFp,
+      'traj-b2:1',
+      () => true,
+      () => 'ok',
+      25,
+    )
+    expect(noAcpClaim.ok).toBe(false)
+    agyCorrelator.releaseInFlightToken('traj-b2:1')
+
+    // Missing ACP args on read_session MUST NOT be admitted either!
+    const readArgsFp = buildCompactArgsFingerprint({ sessionId: randomUUID() }, false)!
+    agyCorrelator.observeAcpToolCall({
+      toolCallId: 'tc-read-missing-args',
+      toolName: 'read_session',
+      status: 'in_progress',
+      progressToken: 'traj-b2:2',
+    })
+    expect(agyCorrelator.beginInFlightToken('traj-b2:2', readArgsFp)).toEqual({ ok: true })
+    const missingArgsClaim = await agyCorrelator.claimOrWaitForHttp(
+      'read_session',
+      readArgsFp,
+      'traj-b2:2',
+      () => true,
+      () => 'ok',
+      25,
+    )
+    expect(missingArgsClaim.ok).toBe(false)
+    agyCorrelator.releaseInFlightToken('traj-b2:2')
+
+    // 4b-2. R2-B2: Antigravity PACT_SEMANTIC_ARG_KEYS rejects HTTP arg stripping (no 'subset' bypass!)
+    const targetSessionId = randomUUID()
+    const targetProjectId = randomUUID()
+    expect(
+      compareArgsFingerprints(
+        buildCompactArgsFingerprint(
+          { sessionId: targetSessionId, includePlan: false, limit: 1 },
+          true,
+        ),
+        buildCompactArgsFingerprint({ sessionId: targetSessionId }, false)!,
+      ),
+    ).toBe('mismatch')
+    expect(
+      compareArgsFingerprints(
+        buildCompactArgsFingerprint({ projectId: targetProjectId, search: 'x', limit: 1 }, true),
+        buildCompactArgsFingerprint({}, false)!,
+      ),
+    ).toBe('mismatch')
+    expect(
+      compareArgsFingerprints(
+        buildCompactArgsFingerprint(
+          { sessionId: targetSessionId, level: 'error', includeRunFailures: false, limit: 5 },
+          true,
+        ),
+        buildCompactArgsFingerprint({}, false)!,
+      ),
+    ).toBe('mismatch')
+
+    // 4c. B3: Claude full-mode Lead turn configures PreToolUse onFailure:'block' AND MCP handler
+    //     rejects un-admitted toolUseId calls while allowing PreToolUse-admitted root calls!
+    const fullModeCaptured: Array<{
+      readonly onFailure?: string | undefined
+      readonly unAdmittedRejected?: boolean
+      readonly admittedAccepted?: boolean
+      readonly noMetaUnadmittedRejected?: boolean
+      readonly noMetaSubagentRejected?: boolean
+      readonly noMetaAdmittedAccepted?: boolean
+      readonly noMetaReplayRejected?: boolean
+    }> = []
+    const claudeFullAdapter = new ClaudeAgentAdapter('/usr/bin/claude', {
+      query: ({ prompt, options }) => {
+        const entry: {
+          onFailure?: string | undefined
+          unAdmittedRejected?: boolean
+          admittedAccepted?: boolean
+          noMetaUnadmittedRejected?: boolean
+          noMetaSubagentRejected?: boolean
+          noMetaAdmittedAccepted?: boolean
+          noMetaReplayRejected?: boolean
+        } = {
+          onFailure: options?.hooks?.PreToolUse?.[0]?.onFailure,
+        }
+        fullModeCaptured.push(entry)
+        const preHook = options?.hooks?.PreToolUse?.[0]?.hooks?.[0]
+        const sid = typeof options?.sessionId === 'string' ? options.sessionId : randomUUID()
+        const leadServer = getField(options?.mcpServers, PACT_MCP_SERVER_NAMES.lead)
+        const registeredTools = getRegisteredToolMap(leadServer)
+        const listTool = registeredTools.list_sessions
+        async function* stream(): AsyncGenerator<SDKMessage, void, void> {
+          if (typeof prompt === 'string') return
+          for await (const raw of prompt) {
+            const userMsgUuid = isObjectRecord(raw) ? getStringField(raw, 'uuid') : undefined
+            if (isObjectRecord(listTool) && typeof listTool.handler === 'function') {
+              // Call handler WITHOUT prior PreToolUse admission -> MUST be denied!
+              const unAdmitted: unknown = await listTool.handler(
+                {},
+                { _meta: { 'claudecode/toolUseId': 'tu-unadmitted' } },
+              )
+              entry.unAdmittedRejected = getBooleanField(unAdmitted, 'isError') === true
+
+              // Admit via root PreToolUse hook, then invoke handler -> MUST succeed!
+              if (preHook) {
+                await preHook(
+                  {
+                    hook_event_name: 'PreToolUse',
+                    session_id: sid,
+                    transcript_path: '',
+                    cwd,
+                    tool_name: 'mcp__pact_lead__list_sessions',
+                    tool_input: {},
+                    tool_use_id: 'tu-admitted-root',
+                  },
+                  'tu-admitted-root',
+                  { signal: new AbortController().signal },
+                )
+              }
+              const admitted: unknown = await listTool.handler(
+                {},
+                { _meta: { 'claudecode/toolUseId': 'tu-admitted-root' } },
+              )
+              entry.admittedAccepted = getBooleanField(admitted, 'isError') !== true
+
+              // R2-B3: Without `_meta['claudecode/toolUseId']` (real CLI sdkmcp compatibility):
+              // 1. Un-admitted no-meta call -> rejected
+              const noMetaUnadmitted: unknown = await listTool.handler({ limit: 5 }, {})
+              entry.noMetaUnadmittedRejected = getBooleanField(noMetaUnadmitted, 'isError') === true
+
+              // 2. Subagent PreToolUse is denied and MUST NOT admit no-meta call
+              if (preHook) {
+                await preHook(
+                  {
+                    hook_event_name: 'PreToolUse',
+                    session_id: sid,
+                    agent_id: 'sub-1',
+                    transcript_path: '',
+                    cwd,
+                    tool_name: 'mcp__pact_lead__list_sessions',
+                    tool_input: { limit: 5 },
+                    tool_use_id: 'tu-subagent-denied',
+                  },
+                  'tu-subagent-denied',
+                  { signal: new AbortController().signal },
+                )
+              }
+              const noMetaSubagent: unknown = await listTool.handler({ limit: 5 }, {})
+              entry.noMetaSubagentRejected = getBooleanField(noMetaSubagent, 'isError') === true
+
+              // 3. Root PreToolUse admits ONE matching no-meta call; immediate replay is rejected
+              if (preHook) {
+                await preHook(
+                  {
+                    hook_event_name: 'PreToolUse',
+                    session_id: sid,
+                    transcript_path: '',
+                    cwd,
+                    tool_name: 'mcp__pact_lead__list_sessions',
+                    tool_input: { limit: 5 },
+                    tool_use_id: 'tu-admitted-nometa',
+                  },
+                  'tu-admitted-nometa',
+                  { signal: new AbortController().signal },
+                )
+              }
+              const noMetaAdmitted: unknown = await listTool.handler({ limit: 5 }, {})
+              entry.noMetaAdmittedAccepted = getBooleanField(noMetaAdmitted, 'isError') !== true
+              const noMetaReplay: unknown = await listTool.handler({ limit: 5 }, {})
+              entry.noMetaReplayRejected = getBooleanField(noMetaReplay, 'isError') === true
+            }
+            // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic Claude SDK stream fixture.
+            yield { type: 'system', subtype: 'init', session_id: sid } as unknown as SDKMessage
+            // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic Claude SDK stream fixture.
+            yield {
+              type: 'assistant',
+              session_id: sid,
+              uuid: randomUUID(),
+              message: {
+                id: randomUUID(),
+                role: 'assistant',
+                model: 'claude-sonnet-5-5',
+                content: [{ type: 'text', text: 'ok' }],
+              },
+            } as unknown as SDKMessage
+            // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic Claude SDK stream fixture.
+            yield {
+              type: 'result',
+              subtype: 'success',
+              session_id: sid,
+              uuid: randomUUID(),
+              user_message_uuid: userMsgUuid,
+              result: 'ok',
+              is_error: false,
+            } as unknown as SDKMessage
+            break
+          }
+        }
+        const gen = stream()
+        const queryHandle = Object.assign(gen, {
+          close: () => undefined,
+          interrupt: async () => undefined,
+          initializationResult: async () => ({
+            current_permission_mode: options?.permissionMode ?? 'bypassPermissions',
+            models: [],
+          }),
+          setPermissionMode: async () => undefined,
+          supportedModels: async () => [],
+          supportedCommands: async () => [],
+          accountInfo: async () => ({}),
+        })
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic Claude Query handle.
+        return queryHandle as unknown as ReturnType<typeof claudeQueryFn>
+      },
+      getSessionInfo: async () => undefined,
+      getSessionMessages: async () => [],
+    })
+    await collectEvents(
+      claudeFullAdapter.run(
+        {
+          runId: randomUUID(),
+          sessionId,
+          roleId: LEAD_ROLE_ID,
+          subagentDepth: 0,
+          permissionMode: 'full',
+          cwd,
+          model: null,
+          effort: null,
+          promptEnvelope: {
+            version: 'pact-agent-prompt-v1',
+            sessionId,
+            message: { id: randomUUID(), content: 'Lead full check' },
+            comments: [],
+          },
+          host: { sessionControl: sessionControlPort },
+        },
+        new AbortController().signal,
+      ),
+    )
+    expect(fullModeCaptured[0]).toEqual({
+      onFailure: 'block',
+      unAdmittedRejected: true,
+      admittedAccepted: true,
+      noMetaUnadmittedRejected: true,
+      noMetaSubagentRejected: true,
+      noMetaAdmittedAccepted: true,
+      noMetaReplayRejected: true,
+    })
+    await claudeFullAdapter.dispose()
+  })
+
+  it('Module B write tools (create_session, send_session_message, organize_session) are strictly gated across Codex and Antigravity with Agy stage-before-commit and arg-stripping protection', async () => {
+    const createSessionSpy = vi.fn<NonNullable<RunSessionControlPort['createSession']>>(
+      async () => ({
+        ok: true,
+        actionId: randomUUID(),
+        sessionId: randomUUID(),
+        projectId: randomUUID(),
+        projectName: 'Pact',
+        title: 'Created Session',
+        crossProject: false,
+        worktreeAttached: false,
+        permissionMode: 'ask',
+        starterDeliveryStatus: 'none',
+        deliveredMessageId: null,
+      }),
+    )
+    const sendSessionSpy = vi.fn<NonNullable<RunSessionControlPort['sendSessionMessage']>>(
+      async () => ({
+        ok: true,
+        actionId: randomUUID(),
+        targetSessionId: randomUUID(),
+        targetProjectId: randomUUID(),
+        targetSessionTitle: 'Target',
+        crossProject: false,
+        deliveryStatus: 'dispatched',
+        deliveredMessageId: randomUUID(),
+        hopDepth: 1,
+      }),
+    )
+    const organizeSessionSpy = vi.fn<NonNullable<RunSessionControlPort['organizeSession']>>(
+      async () => ({
+        ok: true,
+        actionId: randomUUID(),
+        sessionId: randomUUID(),
+        projectId: randomUUID(),
+        title: 'Organized',
+        pinned: true,
+        groupId: null,
+        groupName: null,
+        changes: ['pinned'],
+      }),
+    )
+    const writePort: RunSessionControlPort = {
+      canCreateOrMessage: true,
+      canOrganize: true,
+      listSessions: async () => ({ ok: true, sessions: [], truncated: false }),
+      readSession: async () => ({ ok: false, code: 'not_found', message: 'missing' }),
+      readPactLogs: async () => ({
+        ok: true,
+        order: 'newest_first',
+        logDirectoryAvailable: true,
+        entries: [],
+        runFailures: [],
+        truncated: false,
+      }),
+      createSession: createSessionSpy,
+      sendSessionMessage: sendSessionSpy,
+      organizeSession: organizeSessionSpy,
+    }
+
+    // 1. Codex: write tools listed ONLY on pact_lead (never pact_specialist_direct or side chat), and tools/call enforces native root metadata.
+    const codexPeerServer = new PactPeerToolServer()
+    codexPeerServer.setCodexNativeTurnRootSupported(true)
+    const codexLeadUrl = await codexPeerServer.start(PACT_MCP_SERVER_NAMES.lead, {
+      sideChat: false,
+    })
+    const codexSpecUrl = await codexPeerServer.start(PACT_MCP_SERVER_NAMES.specialistDirect, {
+      sideChat: false,
+    })
+    try {
+      const specList = await postMcpJson(codexSpecUrl, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/list',
+      })
+      const specTools = readToolNames(specList)
+      expect(specTools).not.toContain('create_session')
+      expect(specTools).not.toContain('send_session_message')
+      expect(specTools).not.toContain('organize_session')
+
+      const leadList = await postMcpJson(codexLeadUrl, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/list',
+      })
+      const leadTools = readToolNames(leadList)
+      expect(leadTools).toContain('create_session')
+      expect(leadTools).toContain('send_session_message')
+      expect(leadTools).toContain('organize_session')
+
+      // Register active Codex Lead turn & verify forged thread/turn rejected while verified root succeeds
+      const receipt = codexPeerServer.beginTurn(
+        'codex',
+        false,
+        undefined,
+        false,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          serverTier: PACT_MCP_SERVER_NAMES.lead,
+          sideChat: false,
+          roleId: LEAD_ROLE_ID,
+          subagentDepth: 0,
+          sessionControl: writePort,
+          requireNativeTurnRoot: true,
+        },
+      )
+      codexPeerServer.bindNativeTurnRoot(
+        receipt,
+        { executorId: 'exec-lead-b', threadId: 'thread-lead-b', turnId: 'turn-lead-b' },
+        () => true,
+      )
+      const forged = await postMcpJson(codexLeadUrl, {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'create_session',
+          arguments: { title: 'Spoofed' },
+          _meta: {
+            threadId: 'thread-subagent',
+            'x-codex-turn-metadata': { thread_id: 'thread-lead-b', turn_id: 'turn-lead-b' },
+          },
+        },
+      })
+      expect(readResultIsError(forged)).toBe(true)
+      expect(createSessionSpy).not.toHaveBeenCalled()
+
+      const missingCallId = await postMcpJson(codexLeadUrl, {
+        jsonrpc: '2.0',
+        id: 30,
+        method: 'tools/call',
+        params: {
+          name: 'create_session',
+          arguments: { title: 'Missing CallId Codex Session' },
+          _meta: {
+            threadId: 'thread-lead-b',
+            'x-codex-turn-metadata': { thread_id: 'thread-lead-b', turn_id: 'turn-lead-b' },
+          },
+        },
+      })
+      expect(readResultIsError(missingCallId)).toBe(true)
+      expect(createSessionSpy).not.toHaveBeenCalled()
+
+      const verified = await postMcpJson(codexLeadUrl, {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'create_session',
+          arguments: { title: 'Verified Codex Session' },
+          _meta: {
+            callId: 'codex-create-verified-1',
+            threadId: 'thread-lead-b',
+            'x-codex-turn-metadata': { thread_id: 'thread-lead-b', turn_id: 'turn-lead-b' },
+          },
+        },
+      })
+      expect(readResultIsError(verified)).toBe(false)
+      expect(createSessionSpy).toHaveBeenCalledTimes(1)
+      codexPeerServer.endTurn(receipt)
+    } finally {
+      await codexPeerServer.dispose()
+    }
+
+    // 2. Antigravity: specialist direct & side chat NEVER expose write tools; Lead executes
+    // atomically inside tools/call ONLY after verified 4-tuple ACP tool_call + semantic args match
+    // (never provisional token-only claims), returns contract results for same-turn chaining, and
+    // surfaces real execution errors directly to the model.
+    createSessionSpy.mockClear()
+    sendSessionSpy.mockClear()
+    const nativeSessionId = randomUUID()
+    const trajectoryId = randomUUID()
+    const agySpecServer = new AgyRunMcpServer({
+      runId: randomUUID(),
+      roleId: 'role-advisor',
+      subagentDepth: 0,
+      isSideChat: false,
+      sessionControl: writePort,
+      getNativeSessionId: () => nativeSessionId,
+      getExecutorId: () => 'exec-1',
+      getRootStepIdx: () => 0,
+      hasZeroTurnStepBoundary: () => true,
+      bindingGeneration: 1,
+      isRootCurrent: () => true,
+      isSourceCurrent: () => true,
+      workflow: undefined,
+      authorization: undefined,
+      requestSessionTitle: false,
+      sourceGrant: undefined,
+      sourceReader: undefined,
+      isPlanRetentionCurrent: () => false,
+    })
+    expect(agySpecServer.allowedToolNames.has('create_session')).toBe(false)
+    expect(agySpecServer.allowedToolNames.has('send_session_message')).toBe(false)
+    expect(agySpecServer.allowedToolNames.has('organize_session')).toBe(false)
+    await agySpecServer.close()
+
+    const agyLeadServer = new AgyRunMcpServer({
+      runId: randomUUID(),
+      roleId: LEAD_ROLE_ID,
+      subagentDepth: 0,
+      isSideChat: false,
+      sessionControl: writePort,
+      getNativeSessionId: () => nativeSessionId,
+      getExecutorId: () => 'exec-1',
+      getRootStepIdx: () => 0,
+      hasZeroTurnStepBoundary: () => true,
+      bindingGeneration: 1,
+      isRootCurrent: () => true,
+      isSourceCurrent: () => true,
+      workflow: undefined,
+      authorization: undefined,
+      requestSessionTitle: false,
+      sourceGrant: undefined,
+      sourceReader: undefined,
+      isPlanRetentionCurrent: () => false,
+    })
+    expect(agyLeadServer.allowedToolNames.has('create_session')).toBe(true)
+    expect(agyLeadServer.allowedToolNames.has('send_session_message')).toBe(true)
+    expect(agyLeadServer.allowedToolNames.has('organize_session')).toBe(true)
+    const agyEndpoint = await agyLeadServer.start()
+    try {
+      agyLeadServer.pinRootTrajectoryId(trajectoryId)
+      const createArgs = { title: 'Agy Immediate Session', initialPrompt: 'Check logs.' }
+      const rawCreateName = `mcp_${agyLeadServer.serverName}_create_session`
+      const rawSendName = `mcp_${agyLeadServer.serverName}_send_session_message`
+
+      // 2a. Provisional token-only HTTP call (no root ACP tool_call frame) MUST be rejected with zero commits!
+      const provisionalHttp = await postSessionControlMcpJson(agyEndpoint.url, undefined, {
+        jsonrpc: '2.0',
+        id: 9,
+        method: 'tools/call',
+        params: {
+          name: 'create_session',
+          arguments: createArgs,
+          _meta: {
+            'antigravity.google/root_conversation_id': nativeSessionId,
+            'antigravity.google/conversation_id': nativeSessionId,
+            progressToken: `${trajectoryId}:1`,
+          },
+        },
+      })
+      expect(readResultIsError(provisionalHttp)).toBe(true)
+      expect(createSessionSpy).not.toHaveBeenCalled()
+
+      // 2b. Stripped semantic key (`initialPrompt` omitted from ACP args) MUST be rejected at HTTP via PACT_SEMANTIC_ARG_KEYS!
+      const ptStripped = `${trajectoryId}:2`
+      expect(
+        agyLeadServer.observeAcpToolCall({
+          toolCallId: 'tc-create-stripped',
+          rawToolName: rawCreateName,
+          status: 'in_progress',
+          args: { title: 'Agy Immediate Session' },
+          progressToken: ptStripped,
+          trajectoryId,
+          stepIdx: 2,
+        }),
+      ).toBe('admitted')
+      const strippedHttp = await postSessionControlMcpJson(agyEndpoint.url, undefined, {
+        jsonrpc: '2.0',
+        id: 10,
+        method: 'tools/call',
+        params: {
+          name: 'create_session',
+          arguments: createArgs,
+          _meta: {
+            'antigravity.google/root_conversation_id': nativeSessionId,
+            'antigravity.google/conversation_id': nativeSessionId,
+            progressToken: ptStripped,
+          },
+        },
+      })
+      expect(readResultIsError(strippedHttp)).toBe(true)
+      expect(createSessionSpy).not.toHaveBeenCalled()
+
+      // 2c. Verified root ACP tool_call commits immediately during tools/call and returns real contract result for chaining!
+      const ptCreate = `${trajectoryId}:3`
+      expect(
+        agyLeadServer.observeAcpToolCall({
+          toolCallId: 'tc-create-immediate',
+          rawToolName: rawCreateName,
+          status: 'in_progress',
+          args: createArgs,
+          progressToken: ptCreate,
+          trajectoryId,
+          stepIdx: 3,
+        }),
+      ).toBe('admitted')
+      const createdHttp = await postSessionControlMcpJson(agyEndpoint.url, undefined, {
+        jsonrpc: '2.0',
+        id: 11,
+        method: 'tools/call',
+        params: {
+          name: 'create_session',
+          arguments: createArgs,
+          _meta: {
+            'antigravity.google/root_conversation_id': nativeSessionId,
+            'antigravity.google/conversation_id': nativeSessionId,
+            progressToken: ptCreate,
+          },
+        },
+      })
+      expect(readResultIsError(createdHttp)).toBe(false)
+      expect(createSessionSpy).toHaveBeenCalledTimes(1)
+      expect(createSessionSpy.mock.calls[0]?.[1]).toMatchObject({
+        nativeCallId: 'agy:tc-create-immediate',
+      })
+      const createdParsed: unknown = JSON.parse(readResultText(createdHttp))
+      if (!createdParsed || typeof createdParsed !== 'object') {
+        throw new Error('Expected JSON object result from create_session')
+      }
+      expect(Reflect.get(createdParsed, 'ok')).toBe(true)
+      expect(Reflect.get(createdParsed, 'status')).toBeUndefined()
+      const createdSessionId = String(Reflect.get(createdParsed, 'sessionId'))
+
+      // Same-turn chaining: immediately send_session_message to the created sessionId
+      const sendArgs = { targetSessionId: createdSessionId, message: 'Follow up now.' }
+      const ptSend = `${trajectoryId}:4`
+      expect(
+        agyLeadServer.observeAcpToolCall({
+          toolCallId: 'tc-send-chain',
+          rawToolName: rawSendName,
+          status: 'in_progress',
+          args: sendArgs,
+          progressToken: ptSend,
+          trajectoryId,
+          stepIdx: 4,
+        }),
+      ).toBe('admitted')
+      const sentHttp = await postSessionControlMcpJson(agyEndpoint.url, undefined, {
+        jsonrpc: '2.0',
+        id: 12,
+        method: 'tools/call',
+        params: {
+          name: 'send_session_message',
+          arguments: sendArgs,
+          _meta: {
+            'antigravity.google/root_conversation_id': nativeSessionId,
+            'antigravity.google/conversation_id': nativeSessionId,
+            progressToken: ptSend,
+          },
+        },
+      })
+      expect(readResultIsError(sentHttp)).toBe(false)
+      expect(sendSessionSpy).toHaveBeenCalledTimes(1)
+      expect(sendSessionSpy.mock.calls[0]?.[1]).toMatchObject({
+        nativeCallId: 'agy:tc-send-chain',
+      })
+
+      // 2d. Real backend failure (e.g. worktree creation conflict) MUST surface as isError: true rather than a ghost session!
+      createSessionSpy.mockResolvedValueOnce({
+        ok: false,
+        code: 'conflict',
+        message: 'Git worktree branch already exists.',
+      })
+      const failArgs = { title: 'Failing Worktree Session', useWorktree: true }
+      const ptFail = `${trajectoryId}:5`
+      expect(
+        agyLeadServer.observeAcpToolCall({
+          toolCallId: 'tc-create-fail',
+          rawToolName: rawCreateName,
+          status: 'in_progress',
+          args: failArgs,
+          progressToken: ptFail,
+          trajectoryId,
+          stepIdx: 5,
+        }),
+      ).toBe('admitted')
+      const failedHttp = await postSessionControlMcpJson(agyEndpoint.url, undefined, {
+        jsonrpc: '2.0',
+        id: 13,
+        method: 'tools/call',
+        params: {
+          name: 'create_session',
+          arguments: failArgs,
+          _meta: {
+            'antigravity.google/root_conversation_id': nativeSessionId,
+            'antigravity.google/conversation_id': nativeSessionId,
+            progressToken: ptFail,
+          },
+        },
+      })
+      expect(readResultIsError(failedHttp)).toBe(true)
+      expect(readResultText(failedHttp)).toContain('Git worktree branch already exists.')
+    } finally {
+      await agyLeadServer.close()
+    }
+  })
+
+  it('enforces Module C propose_lead_session_action isolation exclusively on pact_specialist_direct across Claude, Codex, and Antigravity', async () => {
+    const proposalResult = {
+      ok: true as const,
+      proposalId: randomUUID(),
+      status: 'pending' as const,
+    }
+    const proposeSpy = vi.fn<NonNullable<RunSessionControlPort['proposeLeadSessionAction']>>(
+      async () => proposalResult,
+    )
+    const directSpecialistPort: RunSessionControlPort = {
+      canCreateOrMessage: false,
+      canOrganize: false,
+      canProposeLeadHandoff: true,
+      listSessions: async () => ({ ok: true, sessions: [], truncated: false }),
+      readSession: async () => ({
+        ok: false,
+        code: 'not_found',
+        message: 'stub',
+      }),
+      readPactLogs: async () => ({
+        ok: true,
+        order: 'newest_first',
+        entries: [],
+        runFailures: [],
+        logDirectoryAvailable: true,
+        truncated: false,
+      }),
+      proposeLeadSessionAction: proposeSpy,
+    }
+    const leadOnlyPort: RunSessionControlPort = {
+      canCreateOrMessage: true,
+      canOrganize: true,
+      canProposeLeadHandoff: false,
+      listSessions: directSpecialistPort.listSessions,
+      readSession: directSpecialistPort.readSession,
+      readPactLogs: directSpecialistPort.readPactLogs,
+    }
+
+    // 1. Codex: pact_specialist_direct exposes propose_lead_session_action & requires verified native root; pact_lead & pact_specialist_source NEVER expose it
+    const codexServer = new PactPeerToolServer()
+    codexServer.setCodexNativeTurnRootSupported(true)
+    const codexLeadUrl = await codexServer.start(PACT_MCP_SERVER_NAMES.lead, { sideChat: false })
+    const codexDelegatedUrl = await codexServer.start(PACT_MCP_SERVER_NAMES.specialistSource, {
+      sideChat: false,
+    })
+    const codexDirectUrl = await codexServer.start(PACT_MCP_SERVER_NAMES.specialistDirect, {
+      sideChat: false,
+    })
+    try {
+      const leadList = await postMcpJson(codexLeadUrl, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/list',
+      })
+      expect(readToolNames(leadList)).not.toContain('propose_lead_session_action')
+
+      const delList = await postMcpJson(codexDelegatedUrl, {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/list',
+      })
+      expect(readToolNames(delList)).not.toContain('propose_lead_session_action')
+
+      const directList = await postMcpJson(codexDirectUrl, {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/list',
+      })
+      expect(readToolNames(directList)).toContain('propose_lead_session_action')
+      expect(readToolNames(directList)).not.toContain('create_session')
+      expect(readToolNames(directList)).not.toContain('send_session_message')
+
+      const directReceipt = codexServer.beginTurn(
+        'codex',
+        false,
+        undefined,
+        false,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          serverTier: PACT_MCP_SERVER_NAMES.specialistDirect,
+          sideChat: false,
+          roleId: BUILTIN_ADVISOR_ROLE_ID,
+          subagentDepth: 0,
+          sessionControl: directSpecialistPort,
+          requireNativeTurnRoot: true,
+        },
+      )
+      codexServer.bindNativeTurnRoot(
+        directReceipt,
+        { executorId: 'exec-direct', threadId: 'thr-direct', turnId: 'turn-direct' },
+        () => true,
+      )
+
+      // Forged Codex _meta MUST be rejected
+      const forgedCodex = await postMcpJson(codexDirectUrl, {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: {
+          name: 'propose_lead_session_action',
+          arguments: {
+            actionKind: 'create_session',
+            targetLabel: 'Forged Session',
+            draftInstruction: 'Should fail.',
+          },
+          _meta: {
+            threadId: 'thr-wrong',
+            'x-codex-turn-metadata': { thread_id: 'thr-direct', turn_id: 'turn-direct' },
+          },
+        },
+      })
+      expect(readResultIsError(forgedCodex)).toBe(true)
+      expect(proposeSpy).not.toHaveBeenCalled()
+
+      // Missing verified Codex native callId MUST be rejected
+      const missingCallIdCodex = await postMcpJson(codexDirectUrl, {
+        jsonrpc: '2.0',
+        id: 41,
+        method: 'tools/call',
+        params: {
+          name: 'propose_lead_session_action',
+          arguments: {
+            actionKind: 'create_session',
+            targetLabel: 'Missing CallId Audit',
+            draftInstruction: 'Should fail without native callId.',
+          },
+          _meta: {
+            threadId: 'thr-direct',
+            'x-codex-turn-metadata': { thread_id: 'thr-direct', turn_id: 'turn-direct' },
+          },
+        },
+      })
+      expect(readResultIsError(missingCallIdCodex)).toBe(true)
+      expect(proposeSpy).not.toHaveBeenCalled()
+
+      // Valid Codex root _meta with verified callId succeeds
+      const okCodex = await postMcpJson(codexDirectUrl, {
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'tools/call',
+        params: {
+          name: 'propose_lead_session_action',
+          arguments: {
+            actionKind: 'create_session',
+            targetLabel: 'New Audit',
+            draftInstruction: 'Verify OAuth callbacks.',
+          },
+          _meta: {
+            callId: 'codex-propose-verified-1',
+            threadId: 'thr-direct',
+            'x-codex-turn-metadata': { thread_id: 'thr-direct', turn_id: 'turn-direct' },
+          },
+        },
+      })
+      expect(readResultIsError(okCodex)).toBe(false)
+      expect(proposeSpy).toHaveBeenCalledTimes(1)
+      codexServer.endTurn(directReceipt)
+    } finally {
+      await codexServer.dispose()
+    }
+
+    // 2. Claude: pact_specialist_direct exposes propose_lead_session_action; pact_lead NEVER exposes it; collaborationToolAllowed admits ONLY on pact_specialist_direct
+    const claudeSessionId = randomUUID()
+    const dummyInput = {
+      sessionId: claudeSessionId,
+      runId: randomUUID(),
+      agentId: 'claude' as const,
+      cwd: '/tmp/claude-direct-test',
+      promptEnvelope: {
+        version: 'pact-agent-prompt-v1' as const,
+        sessionId: claudeSessionId,
+        message: { id: randomUUID(), content: 'test' },
+        comments: [],
+      },
+      model: null,
+      effort: null,
+      permissionMode: 'ask' as const,
+      roleId: BUILTIN_ADVISOR_ROLE_ID,
+      host: { sessionControl: directSpecialistPort },
+    }
+    const claudeDirectServer = createClaudeTurnMcpServer({
+      serverName: PACT_MCP_SERVER_NAMES.specialistDirect,
+      input: dummyInput,
+      workflow: undefined,
+      authorization: undefined,
+      hasSourceReader: false,
+      sourceReader: undefined,
+      sourceGrant: undefined,
+      nativeInputResult: false,
+      nativeReview: false,
+      nativeOpenPlanPublish: false,
+      nativeRetention: false,
+      delegateRoleAllowed: false,
+      sessionControlReadAllowed: true,
+      sessionControlProposeLeadHandoffAllowed: true,
+      consumeAdmittedSessionControlCall: () => 'claude:admitted-1',
+      openPlanPublish: { chunks: [], byteLength: 0 },
+      permissionWait: new NativePermissionWait(),
+      isRetired: () => false,
+      canRetainPlan: () => false,
+    })
+    const claudeDirectTools = getRegisteredToolMap(claudeDirectServer)
+    expect(Object.keys(claudeDirectTools)).toContain('propose_lead_session_action')
+    expect(Object.keys(claudeDirectTools)).not.toContain('create_session')
+
+    const claudeLeadServer = createClaudeTurnMcpServer({
+      serverName: PACT_MCP_SERVER_NAMES.lead,
+      input: { ...dummyInput, roleId: LEAD_ROLE_ID, host: { sessionControl: leadOnlyPort } },
+      workflow: undefined,
+      authorization: undefined,
+      hasSourceReader: false,
+      sourceReader: undefined,
+      sourceGrant: undefined,
+      nativeInputResult: false,
+      nativeReview: false,
+      nativeOpenPlanPublish: false,
+      nativeRetention: false,
+      delegateRoleAllowed: false,
+      sessionControlReadAllowed: true,
+      sessionControlCreateOrMessageAllowed: true,
+      sessionControlProposeLeadHandoffAllowed: true,
+      consumeAdmittedSessionControlCall: () => 'claude:admitted-2',
+      openPlanPublish: { chunks: [], byteLength: 0 },
+      permissionWait: new NativePermissionWait(),
+      isRetired: () => false,
+      canRetainPlan: () => false,
+    })
+    expect(Object.keys(getRegisteredToolMap(claudeLeadServer))).not.toContain(
+      'propose_lead_session_action',
+    )
+
+    expect(
+      collaborationToolAllowed(
+        `mcp__${PACT_MCP_SERVER_NAMES.specialistDirect}__propose_lead_session_action`,
+        PACT_MCP_SERVER_NAMES.specialistDirect,
+        {
+          allowSessionControlProposeLeadHandoff: true,
+        },
+      ),
+    ).toBe(true)
+    expect(
+      collaborationToolAllowed(
+        `mcp__${PACT_MCP_SERVER_NAMES.lead}__propose_lead_session_action`,
+        PACT_MCP_SERVER_NAMES.lead,
+        {
+          allowSessionControlProposeLeadHandoff: true,
+        },
+      ),
+    ).toBe(false)
+
+    // 3. Antigravity: pact_specialist_direct requires verified root ACP 4-tuple + semantic args match; rejects provisional token & stripped draftInstruction
+    proposeSpy.mockClear()
+    const agyNativeSession = 'agy-direct-session-1'
+    const agyTrajectory = 'traj-direct-1'
+    const agyDirectServer = new AgyRunMcpServer({
+      runId: randomUUID(),
+      roleId: BUILTIN_ADVISOR_ROLE_ID,
+      subagentDepth: 0,
+      isSideChat: false,
+      sessionControl: directSpecialistPort,
+      getNativeSessionId: () => agyNativeSession,
+      getExecutorId: () => 'exec-direct',
+      getRootStepIdx: () => 0,
+      hasZeroTurnStepBoundary: () => true,
+      bindingGeneration: 1,
+      isRootCurrent: () => true,
+      isSourceCurrent: () => true,
+      workflow: undefined,
+      authorization: undefined,
+      requestSessionTitle: false,
+      sourceGrant: undefined,
+      sourceReader: undefined,
+      isPlanRetentionCurrent: () => false,
+    })
+    expect(agyDirectServer.allowedToolNames.has('propose_lead_session_action')).toBe(true)
+    expect(agyDirectServer.allowedToolNames.has('create_session')).toBe(false)
+    const agyDirectEndpoint = await agyDirectServer.start()
+    try {
+      agyDirectServer.pinRootTrajectoryId(agyTrajectory)
+      const proposeArgs = {
+        actionKind: 'send_session_message',
+        targetLabel: 'API Refactor',
+        draftInstruction: 'Check pagination cursor contract.',
+      }
+      const rawName = `mcp_${agyDirectServer.serverName}_propose_lead_session_action`
+
+      // Provisional token-only HTTP call MUST be rejected
+      const agyProvisional = await postSessionControlMcpJson(agyDirectEndpoint.url, undefined, {
+        jsonrpc: '2.0',
+        id: 21,
+        method: 'tools/call',
+        params: {
+          name: 'propose_lead_session_action',
+          arguments: proposeArgs,
+          _meta: {
+            'antigravity.google/root_conversation_id': agyNativeSession,
+            'antigravity.google/conversation_id': agyNativeSession,
+            progressToken: `${agyTrajectory}:1`,
+          },
+        },
+      })
+      expect(readResultIsError(agyProvisional)).toBe(true)
+      expect(proposeSpy).not.toHaveBeenCalled()
+
+      // Mismatched semantic key (draftInstruction altered) MUST be rejected
+      const ptMismatch = `${agyTrajectory}:2`
+      expect(
+        agyDirectServer.observeAcpToolCall({
+          toolCallId: 'tc-propose-mismatch',
+          rawToolName: rawName,
+          status: 'in_progress',
+          args: { ...proposeArgs, draftInstruction: 'Different draft.' },
+          progressToken: ptMismatch,
+          trajectoryId: agyTrajectory,
+          stepIdx: 2,
+        }),
+      ).toBe('admitted')
+      const agyMismatch = await postSessionControlMcpJson(agyDirectEndpoint.url, undefined, {
+        jsonrpc: '2.0',
+        id: 22,
+        method: 'tools/call',
+        params: {
+          name: 'propose_lead_session_action',
+          arguments: proposeArgs,
+          _meta: {
+            'antigravity.google/root_conversation_id': agyNativeSession,
+            'antigravity.google/conversation_id': agyNativeSession,
+            progressToken: ptMismatch,
+          },
+        },
+      })
+      expect(readResultIsError(agyMismatch)).toBe(true)
+      expect(proposeSpy).not.toHaveBeenCalled()
+
+      // Verified root ACP call succeeds cleanly
+      const ptOk = `${agyTrajectory}:3`
+      expect(
+        agyDirectServer.observeAcpToolCall({
+          toolCallId: 'tc-propose-ok',
+          rawToolName: rawName,
+          status: 'in_progress',
+          args: proposeArgs,
+          progressToken: ptOk,
+          trajectoryId: agyTrajectory,
+          stepIdx: 3,
+        }),
+      ).toBe('admitted')
+      const agyOk = await postSessionControlMcpJson(agyDirectEndpoint.url, undefined, {
+        jsonrpc: '2.0',
+        id: 23,
+        method: 'tools/call',
+        params: {
+          name: 'propose_lead_session_action',
+          arguments: proposeArgs,
+          _meta: {
+            'antigravity.google/root_conversation_id': agyNativeSession,
+            'antigravity.google/conversation_id': agyNativeSession,
+            progressToken: ptOk,
+          },
+        },
+      })
+      expect(readResultIsError(agyOk)).toBe(false)
+      expect(proposeSpy).toHaveBeenCalledTimes(1)
+      expect(proposeSpy.mock.calls[0]?.[1]).toMatchObject({ nativeCallId: 'agy:tc-propose-ok' })
+    } finally {
+      await agyDirectServer.close()
+    }
+  })
+
+  it('enforces <=64-char Antigravity MCP tool names, Claude argument-bound admission & PostToolUseFailure revocation, and MCP notifications/cancelled request abortion', async () => {
+    // 1. Every Antigravity tiered server + tool combination MUST stay <= 64 chars (provider function-name limit).
+    const runId = randomUUID()
+    const leadName = buildAgyTieredMcpServerName(PACT_MCP_SERVER_NAMES.lead, runId)
+    const directName = buildAgyTieredMcpServerName(PACT_MCP_SERVER_NAMES.specialistDirect, runId)
+    const sourceName = buildAgyTieredMcpServerName(PACT_MCP_SERVER_NAMES.specialistSource, runId)
+    for (const tool of [
+      'delegate_role',
+      'list_sessions',
+      'read_session',
+      'read_pact_logs',
+      'create_session',
+      'send_session_message',
+      'organize_session',
+      'submit_plan_chunk',
+      'retain_frozen_plan',
+      'submit_input_result',
+      'set_session_title',
+    ]) {
+      expect(`mcp_${leadName}_${tool}`.length).toBeLessThanOrEqual(64)
+    }
+    for (const tool of [
+      'list_sessions',
+      'read_session',
+      'read_pact_logs',
+      'propose_lead_session_action',
+    ]) {
+      expect(`mcp_${directName}_${tool}`.length).toBeLessThanOrEqual(64)
+    }
+    expect(`mcp_${directName}_propose_lead_session_action`.length).toBe(63)
+    expect(`mcp_${sourceName}_read_collaboration_source`.length).toBeLessThanOrEqual(64)
+
+    // 2. Claude PlanCaptureCoordinator: rejects tampered args on matching toolUseId, rejects ambiguous unkeyed matches, and revokes on PostToolUseFailure.
+    const resolvedSessionId = randomUUID()
+    const claudeAbort = new AbortController()
+    const memory = new NativeWorkingMemory()
+    const coordinator = new ClaudePlanCaptureCoordinator({
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal runtime double for PreToolUse/PostToolUseFailure unit test.
+      runtime: {
+        nativeEvidence: new Map(),
+        recordEvidence: () => undefined,
+        nativeForkFiles: {},
+      } as unknown as ConstructorParameters<typeof ClaudePlanCaptureCoordinator>[0]['runtime'],
+      input: {
+        sessionId: resolvedSessionId,
+        runId,
+        cwd: '/tmp/claude-admission-test',
+        promptEnvelope: {
+          version: 'pact-agent-prompt-v1',
+          sessionId: resolvedSessionId,
+          message: { id: randomUUID(), content: 'test' },
+          comments: [],
+        },
+        model: null,
+        effort: null,
+        permissionMode: 'ask',
+        roleId: LEAD_ROLE_ID,
+      },
+      resolvedSessionId,
+      workflow: undefined,
+      authorization: undefined,
+      nativePlanning: false,
+      nativeRetention: false,
+      nativeOpenPlanPublish: false,
+      nativeReview: false,
+      nativeInputResult: false,
+      readOnlyStage: false,
+      effectiveReadOnly: false,
+      allowLeadInteractiveQuestions: false,
+      allowReadOnlySubagents: false,
+      delegateRoleAllowed: false,
+      sessionControlReadAllowed: true,
+      sessionControlCreateOrMessageAllowed: true,
+      sessionControlOrganizeAllowed: true,
+      sessionControlProposeLeadHandoffAllowed: false,
+      peerServerName: PACT_MCP_SERVER_NAMES.lead,
+      titleToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__set_session_title`,
+      reviewToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__submit_review`,
+      inputResultToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__submit_input_result`,
+      retentionToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__retain_frozen_plan`,
+      publishPlanToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__submit_plan_chunk`,
+      delegateRoleToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__delegate_role`,
+      signal: claudeAbort.signal,
+      observationSignal: claudeAbort.signal,
+      permissionWait: new NativePermissionWait(),
+      queryMemory: memory,
+      isTerminalOrReleased: () => false,
+      getProjectionFailure: () => undefined,
+      setProjectionFailure: () => undefined,
+      failProjection: () => undefined,
+    })
+    try {
+      const hooks = coordinator.buildSdkHooks()
+      const preHook = hooks.PreToolUse?.[0]?.hooks[0]
+      const failHook = hooks.PostToolUseFailure?.[0]?.hooks[0]
+      expect(preHook).toBeDefined()
+      expect(failHook).toBeDefined()
+
+      const createToolName = `mcp__${PACT_MCP_SERVER_NAMES.lead}__create_session`
+      const hookOpts = { signal: claudeAbort.signal }
+
+      // Admit toolUseId 'tu-1' with title 'Original'
+      await preHook!(
+        {
+          hook_event_name: 'PreToolUse',
+          session_id: resolvedSessionId,
+          transcript_path: '/tmp/t.jsonl',
+          cwd: '/tmp/claude-admission-test',
+          tool_name: createToolName,
+          tool_input: { title: 'Original' },
+          tool_use_id: 'tu-1',
+        },
+        'tu-1',
+        hookOpts,
+      )
+      // Tampered arguments on the same toolUseId MUST be rejected!
+      expect(
+        coordinator.consumeAdmittedSessionControlCall('tu-1', 'create_session', {
+          title: 'Tampered',
+        }),
+      ).toBeUndefined()
+      // Exact arguments succeed and consume the slot once.
+      expect(
+        coordinator.consumeAdmittedSessionControlCall('tu-1', 'create_session', {
+          title: 'Original',
+        }),
+      ).toBe('tu-1')
+      expect(
+        coordinator.consumeAdmittedSessionControlCall('tu-1', 'create_session', {
+          title: 'Original',
+        }),
+      ).toBeUndefined()
+
+      // Ambiguous unkeyed match (2 identical admitted calls) MUST return undefined!
+      for (const id of ['tu-dup-1', 'tu-dup-2']) {
+        // oxlint-disable-next-line no-await-in-loop -- Admit sequentially.
+        await preHook!(
+          {
+            hook_event_name: 'PreToolUse',
+            session_id: resolvedSessionId,
+            transcript_path: '/tmp/t.jsonl',
+            cwd: '/tmp/claude-admission-test',
+            tool_name: createToolName,
+            tool_input: { title: 'Duplicate' },
+            tool_use_id: id,
+          },
+          id,
+          hookOpts,
+        )
+      }
+      expect(
+        coordinator.consumeAdmittedSessionControlCall(undefined, 'create_session', {
+          title: 'Duplicate',
+        }),
+      ).toBeUndefined()
+
+      // PostToolUseFailure revokes an admitted call so it cannot be consumed later.
+      await failHook!(
+        {
+          hook_event_name: 'PostToolUseFailure',
+          session_id: resolvedSessionId,
+          transcript_path: '/tmp/t.jsonl',
+          cwd: '/tmp/claude-admission-test',
+          tool_name: createToolName,
+          tool_input: { title: 'Duplicate' },
+          tool_use_id: 'tu-dup-1',
+          error: 'aborted',
+        },
+        'tu-dup-1',
+        hookOpts,
+      )
+      // Now only 'tu-dup-2' remains uniquely admitted.
+      expect(
+        coordinator.consumeAdmittedSessionControlCall(undefined, 'create_session', {
+          title: 'Duplicate',
+        }),
+      ).toBe('tu-dup-2')
+    } finally {
+      coordinator.dispose()
+    }
+
+    // 3. Codex PactPeerToolServer aborts an in-flight tools/call when notifications/cancelled arrives.
+    const cancelPeerServer = new PactPeerToolServer()
+    cancelPeerServer.setCodexNativeTurnRootSupported(true)
+    const cancelUrl = await cancelPeerServer.start(PACT_MCP_SERVER_NAMES.lead, { sideChat: false })
+    let observedAbort = false
+    let signalReadyResolve: (() => void) | undefined
+    const signalReady = new Promise<void>((res) => {
+      signalReadyResolve = res
+    })
+    try {
+      const cancelReceipt = cancelPeerServer.beginTurn(
+        'codex',
+        false,
+        undefined,
+        false,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          serverTier: PACT_MCP_SERVER_NAMES.lead,
+          sideChat: false,
+          roleId: LEAD_ROLE_ID,
+          subagentDepth: 0,
+          requireNativeTurnRoot: true,
+          sessionControl: {
+            listSessions: async () => ({ ok: true, sessions: [], truncated: false }),
+            readSession: async () => ({ ok: false, code: 'not_found', message: 'stub' }),
+            readPactLogs: async (_input, signal) =>
+              new Promise((resolveResult) => {
+                signalReadyResolve?.()
+                const finish = () => {
+                  observedAbort = true
+                  resolveResult({
+                    ok: false,
+                    code: 'unavailable',
+                    message: 'cancelled',
+                  })
+                }
+                if (signal?.aborted) {
+                  finish()
+                  return
+                }
+                signal?.addEventListener('abort', finish, { once: true })
+              }),
+          },
+        },
+      )
+      cancelPeerServer.bindNativeTurnRoot(
+        cancelReceipt,
+        { executorId: 'exec-cancel', threadId: 'thr-cancel', turnId: 'turn-cancel' },
+        () => true,
+      )
+      const pendingCall = postMcpJson(cancelUrl, {
+        jsonrpc: '2.0',
+        id: 'req-cancel-1',
+        method: 'tools/call',
+        params: {
+          name: 'read_pact_logs',
+          arguments: {},
+          _meta: {
+            threadId: 'thr-cancel',
+            'x-codex-turn-metadata': { thread_id: 'thr-cancel', turn_id: 'turn-cancel' },
+          },
+        },
+      })
+      await signalReady
+      await fetch(cancelUrl, {
+        method: 'POST',
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'notifications/cancelled',
+          params: { requestId: 'req-cancel-1' },
+        }),
+      })
+      const cancelledResult = await pendingCall
+      expect(observedAbort).toBe(true)
+      expect(getBooleanField(getField(cancelledResult, 'result'), 'isError')).toBe(true)
+      cancelPeerServer.endTurn(cancelReceipt)
+    } finally {
+      await cancelPeerServer.dispose()
+    }
   })
 })

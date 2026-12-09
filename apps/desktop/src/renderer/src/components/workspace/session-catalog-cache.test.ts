@@ -8,9 +8,12 @@ import { defaultBuiltInSessionAdvisorRole } from '@pact/contracts'
 import { sessionWorkspaceQueryKeys } from '../../query-client'
 import {
   acceptSessionCatalogChange,
+  applyGroupReceipt,
+  installNavigationPages,
   mergeSessionCatalogPage,
   mergeSessionCatalogPages,
   patchCatalogSession,
+  UNGROUPED,
   type SessionCatalogCache,
 } from './session-catalog-cache'
 
@@ -210,5 +213,170 @@ describe('Session Catalog cache', () => {
       queryClient.getQueryData<SessionCatalogCache>(sessionWorkspaceQueryKeys.catalog)?.sessions[0]
         ?.activity,
     ).toEqual({ state: 'recovering', agentId: 'codex', attemptCount: 2 })
+  })
+
+  it('prepends brand-new create-only sessions into head-loaded navigation windows and marks scrolled windows for refresh', () => {
+    const queryClient = new QueryClient()
+    const existing = session(1)
+    const brandNew = session(2)
+    const headNav = installNavigationPages(undefined, [
+      {
+        page: {
+          kind: 'page',
+          projectId,
+          scope: UNGROUPED,
+          revision: 1,
+          groupRevision: 0,
+          hasGroups: false,
+          hasPinned: false,
+          sessions: [existing],
+        },
+      },
+    ])
+    queryClient.setQueryData(sessionWorkspaceQueryKeys.catalog, headNav)
+
+    acceptSessionCatalogChange(queryClient, {
+      kind: 'change',
+      revision: 2,
+      groupRevision: 0,
+      session: brandNew,
+    })
+    const afterHead = queryClient.getQueryData<SessionCatalogCache>(
+      sessionWorkspaceQueryKeys.catalog,
+    )
+    expect(afterHead?.navigation?.projects[projectId]?.windows.ungrouped?.ids).toEqual([
+      brandNew.id,
+      existing.id,
+    ])
+    expect(afterHead?.navigation?.projects[projectId]?.windows.ungrouped?.refresh).toBeUndefined()
+
+    // When scrolled away from head (previousCursor set), mark the window for refresh instead of splicing out of order
+    const scrolled = installNavigationPages(undefined, [
+      {
+        page: {
+          kind: 'page',
+          projectId,
+          scope: UNGROUPED,
+          revision: 1,
+          groupRevision: 0,
+          hasGroups: false,
+          hasPinned: false,
+          sessions: [existing],
+          previousCursor: {
+            projectId,
+            scope: UNGROUPED,
+            direction: 'newer',
+            revision: 1,
+            createdAt: existing.createdAt,
+            id: existing.id,
+          },
+        },
+      },
+    ])
+    queryClient.setQueryData(sessionWorkspaceQueryKeys.catalog, scrolled)
+    acceptSessionCatalogChange(queryClient, {
+      kind: 'change',
+      revision: 2,
+      groupRevision: 0,
+      session: brandNew,
+    })
+    const afterScrolled = queryClient.getQueryData<SessionCatalogCache>(
+      sessionWorkspaceQueryKeys.catalog,
+    )
+    expect(afterScrolled?.navigation?.projects[projectId]?.windows.ungrouped?.ids).toEqual([
+      existing.id,
+    ])
+    expect(afterScrolled?.navigation?.projects[projectId]?.windows.ungrouped?.refresh).toBe(true)
+  })
+
+  it('tracks groupRevision on create-session pushes and leaves groups stale when reloadGroups is requested for created/reordered groups', () => {
+    const queryClient = new QueryClient()
+    const existingGroupId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1'
+    const newGroupId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2'
+    const existing = session(1)
+    const groupedNew = { ...session(2), groupId: existingGroupId }
+    const baseNav = installNavigationPages(undefined, [
+      {
+        page: {
+          kind: 'page',
+          projectId,
+          scope: UNGROUPED,
+          revision: 1,
+          groupRevision: 2,
+          hasGroups: true,
+          hasPinned: false,
+          sessions: [existing],
+        },
+      },
+    ])
+    const withLoadedGroups: SessionCatalogCache = {
+      ...baseNav,
+      navigation: {
+        ...baseNav.navigation,
+        projects: {
+          ...baseNav.navigation.projects,
+          [projectId]: {
+            ...baseNav.navigation.projects[projectId]!,
+            groups: {
+              kind: 'groups',
+              projectId,
+              revision: 2,
+              touched: 1,
+              groups: [
+                {
+                  id: existingGroupId,
+                  projectId,
+                  name: 'Group 1',
+                  color: 'blue',
+                  creationOrdinal: 1,
+                  position: 0,
+                  collapsed: false,
+                  createdAt: '2026-12-08T10:00:00.000Z',
+                  updatedAt: '2026-12-08T10:00:00.000Z',
+                },
+              ],
+            },
+          },
+        },
+      },
+    }
+    queryClient.setQueryData(sessionWorkspaceQueryKeys.catalog, withLoadedGroups)
+
+    // 1. create_session with groupRevision increments navProject.revision so group metadata stays monotonic
+    acceptSessionCatalogChange(queryClient, {
+      kind: 'change',
+      revision: 2,
+      groupRevision: 3,
+      session: groupedNew,
+    })
+    const afterGroupedCreate = queryClient.getQueryData<SessionCatalogCache>(
+      sessionWorkspaceQueryKeys.catalog,
+    )!
+    expect(afterGroupedCreate.navigation?.projects[projectId]?.revision).toBe(3)
+    expect(afterGroupedCreate.navigation?.projects[projectId]?.groups?.revision).toBe(2)
+
+    // 2. applyGroupReceipt with reloadGroups=true for a brand-new group keeps groups.revision < project.revision
+    const afterNewGroup = applyGroupReceipt(
+      { ...afterGroupedCreate, navigation: afterGroupedCreate.navigation! },
+      projectId,
+      {
+        kind: 'group-change',
+        revision: 4,
+        group: {
+          id: newGroupId,
+          projectId,
+          name: 'Group 2',
+          color: 'green',
+          creationOrdinal: 2,
+          position: 1,
+          collapsed: false,
+          createdAt: '2026-12-08T10:05:00.000Z',
+          updatedAt: '2026-12-08T10:05:00.000Z',
+        },
+      },
+      true,
+    )
+    expect(afterNewGroup.navigation.projects[projectId]?.revision).toBe(4)
+    expect(afterNewGroup.navigation.projects[projectId]?.groups?.revision).toBe(2)
   })
 })

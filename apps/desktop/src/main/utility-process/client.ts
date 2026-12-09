@@ -13,6 +13,10 @@ import {
   SESSION_WORKTREE_OPERATION_TIMEOUT_MS,
   WORKSPACE_OPERATION_TIMEOUT_MS as WORKSPACE_UNDO_TIMEOUT_MS,
   type RequestedAgentsInput,
+  type SessionDeleteConfirmInput,
+  type SessionDeletePrepareInput,
+  type SessionDeletePreview,
+  type SessionDeleteReceipt,
   type CollaborationAction,
   type CollaborationActionInput,
   type RevokeDelegationPolicyInput,
@@ -104,6 +108,7 @@ import {
   type ProviderUsageUtilityCancelInput,
   type ProviderUsageUtilityRefreshInput,
   type ReadSideChatReceiptInput,
+  type ResolveLeadHandoffProposalInput,
   type RpcResult,
   type RuntimeExecutablePathUpdate,
   type RuntimeHealth,
@@ -138,6 +143,7 @@ import {
   type SessionMarkReadInput,
   type SessionMembership,
   type SessionMembershipInput,
+  type SessionCatalogPushEvent,
   type SessionNotificationEvent,
   type SessionUsageGetInput,
   type SessionUsageSnapshot,
@@ -389,6 +395,8 @@ export interface UtilityProcessClient {
   markSessionRead(input: SessionMarkReadInput): Promise<RpcResult<SessionCatalogChange>>
   archiveSession(input: SessionArchiveInput): Promise<RpcResult<SessionCatalogChange>>
   restoreSession(input: SessionArchiveInput): Promise<RpcResult<SessionCatalogChange>>
+  prepareDeleteSession?(input: SessionDeletePrepareInput): Promise<RpcResult<SessionDeletePreview>>
+  confirmDeleteSession?(input: SessionDeleteConfirmInput): Promise<RpcResult<SessionDeleteReceipt>>
   setSessionSidebarHidden(
     input: SessionSidebarHiddenInput,
   ): Promise<RpcResult<SessionCatalogChange>>
@@ -413,6 +421,9 @@ export interface UtilityProcessClient {
   actOnCollaboration(input: CollaborationActionInput): Promise<RpcResult<ConversationPatch>>
   respondRoleDelegation(input: RoleDelegationRespondInput): Promise<RpcResult<ConversationPatch>>
   revokeDelegationPolicy(input: RevokeDelegationPolicyInput): Promise<RpcResult<ConversationPatch>>
+  resolveLeadHandoffProposal(
+    input: ResolveLeadHandoffProposalInput,
+  ): Promise<RpcResult<ConversationPatch>>
   getConversation(input: ConversationGetInput): Promise<RpcResult<ConversationPage>>
   getSessionUsage?(input: SessionUsageGetInput): Promise<RpcResult<SessionUsageSnapshot>>
   respondLoopBreaker?(input: LoopBreakerActionInput): Promise<RpcResult<LoopBreakerActionResult>>
@@ -480,6 +491,7 @@ export interface UtilityProcessClient {
   ): Promise<RpcResult<SideChatSyncMainReceipt | null>>
   subscribeConversation(listener: (patch: ConversationPatch, progress: boolean) => void): () => void
   subscribeSessionNotifications?(listener: (event: SessionNotificationEvent) => void): () => void
+  subscribeSessionCatalogPush?(listener: (event: SessionCatalogPushEvent) => void): () => void
   readProjectFile(input: ProjectFileReadInput): Promise<RpcResult<ProjectFile>>
   readProjectImage(input: ProjectImageReadInput): Promise<RpcResult<ProjectImage>>
   listTerminals(input: TerminalListInput): Promise<RpcResult<TerminalListResult>>
@@ -666,6 +678,9 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
   }
   subscribeSessionNotifications(listener: (event: SessionNotificationEvent) => void): () => void {
     return this.transport.subscribeSessionNotifications(listener)
+  }
+  subscribeSessionCatalogPush(listener: (event: SessionCatalogPushEvent) => void): () => void {
+    return this.transport.subscribeSessionCatalogPush(listener)
   }
   subscribeTerminalOutput(listener: (event: TerminalOutputEvent) => void): () => void {
     return this.transport.subscribeTerminalOutput(listener)
@@ -1046,6 +1061,41 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
       ),
     )
   }
+  prepareDeleteSession(input: SessionDeletePrepareInput): Promise<RpcResult<SessionDeletePreview>> {
+    return this.transport.callResult(
+      { type: 'session.delete.prepare.request', input },
+      'session.delete.prepare.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Invalid delete session preview response.',
+    )
+  }
+  async confirmDeleteSession(
+    input: SessionDeleteConfirmInput,
+  ): Promise<RpcResult<SessionDeleteReceipt>> {
+    const result = await this.transport.request(
+      { type: 'session.delete.confirm.request', input },
+      'session.delete.confirm.response',
+      input.worktreeDisposition === 'remove' ? 45_000 : 20_000,
+    )
+    if (result.kind === 'unknown-delivery') {
+      return {
+        ok: false,
+        error: {
+          code: 'UNCERTAIN',
+          message:
+            'The deletion result could not be confirmed. Reload or check the sidebar before trying again.',
+        },
+      }
+    }
+    if (result.kind !== 'response') return { ok: false, error: result.error }
+    if (result.response.type !== 'session.delete.confirm.response') {
+      return {
+        ok: false,
+        error: { code: 'INTERNAL', message: 'Invalid delete session receipt.' },
+      }
+    }
+    return result.response.result
+  }
   async setSessionSidebarHidden(
     input: SessionSidebarHiddenInput,
   ): Promise<RpcResult<SessionCatalogChange>> {
@@ -1197,6 +1247,14 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
   ): Promise<RpcResult<ConversationPatch>> {
     return this.transport.callPatch(
       { type: 'delegation.policy.revoke.request', input },
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+    )
+  }
+  resolveLeadHandoffProposal(
+    input: ResolveLeadHandoffProposalInput,
+  ): Promise<RpcResult<ConversationPatch>> {
+    return this.transport.callPatch(
+      { type: 'conversation.resolve-lead-handoff.request', input },
       WORKSPACE_OPERATION_TIMEOUT_MS,
     )
   }

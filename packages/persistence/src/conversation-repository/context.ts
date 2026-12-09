@@ -25,6 +25,7 @@ import type {
   NativeAgentContext,
   NativeRebuildOperation,
   NormalizedAgentEvent,
+  OriginCrossSession,
   OriginSideChat,
   PendingNativeRebuild,
   RebuildInputRecovery,
@@ -300,6 +301,10 @@ export interface ConversationRepositoryHost {
     anchorRunId?: string,
     options?: {
       originSideChat?: OriginSideChat
+      originCrossSession?: OriginCrossSession
+      initialQueueState?: 'queued' | 'paused'
+      initialQueueReason?: string
+      initialQueueReasonCode?: 'cross_session_permission'
       syncMainOperationId?: string
       targetRoleId?: string
       targetRoleSlug?: string

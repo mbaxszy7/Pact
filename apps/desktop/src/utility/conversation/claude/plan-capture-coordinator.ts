@@ -16,11 +16,19 @@ import type { DiagnosticEvent } from '@pact/contracts/diagnostics'
 import {
   COLLABORATION_PLAN_CHUNK_BYTES,
   COLLABORATION_PUBLISHED_PLAN_MAX_BYTES,
+  PACT_MCP_SERVER_NAMES,
   collaborationInputOutcomeAllowed,
   collaborationPlanRetentionInputSchema,
   collaborationPublishPlanInputSchema,
   collaborationReviewObservationSchema,
+  createSessionToolInputSchema,
   delegateRoleInputSchema,
+  listSessionsToolInputSchema,
+  organizeSessionToolInputSchema,
+  proposeLeadSessionActionToolInputSchema,
+  readPactLogsToolInputSchema,
+  readSessionToolInputSchema,
+  sendSessionMessageToolInputSchema,
 } from '@pact/contracts'
 
 import type { NativePermissionWait } from '../native-permission-wait'
@@ -69,6 +77,10 @@ export interface ClaudePlanCaptureHost {
   readonly allowLeadInteractiveQuestions: boolean
   readonly allowReadOnlySubagents: boolean
   readonly delegateRoleAllowed: boolean
+  readonly sessionControlReadAllowed?: boolean | undefined
+  readonly sessionControlCreateOrMessageAllowed?: boolean | undefined
+  readonly sessionControlOrganizeAllowed?: boolean | undefined
+  readonly sessionControlProposeLeadHandoffAllowed?: boolean | undefined
   readonly peerServerName: string
   readonly titleToolName: string
   readonly reviewToolName: string
@@ -107,6 +119,39 @@ function workflowCallEntryBytes(key: string, value: ClaudeWorkflowCallEntry): nu
   }
   const encoded = JSON.stringify(value)
   return Buffer.byteLength(encoded) + encoded.length * 2 + keyBytes
+}
+
+function normalizeSessionControlArgs(toolName: string, raw: unknown): unknown {
+  const candidate = raw ?? {}
+  if (toolName === 'list_sessions') {
+    const parsed = listSessionsToolInputSchema.safeParse(candidate)
+    return parsed.success ? parsed.data : candidate
+  }
+  if (toolName === 'read_session') {
+    const parsed = readSessionToolInputSchema.safeParse(candidate)
+    return parsed.success ? parsed.data : candidate
+  }
+  if (toolName === 'read_pact_logs') {
+    const parsed = readPactLogsToolInputSchema.safeParse(candidate)
+    return parsed.success ? parsed.data : candidate
+  }
+  if (toolName === 'create_session') {
+    const parsed = createSessionToolInputSchema.safeParse(candidate)
+    return parsed.success ? parsed.data : candidate
+  }
+  if (toolName === 'send_session_message') {
+    const parsed = sendSessionMessageToolInputSchema.safeParse(candidate)
+    return parsed.success ? parsed.data : candidate
+  }
+  if (toolName === 'organize_session') {
+    const parsed = organizeSessionToolInputSchema.safeParse(candidate)
+    return parsed.success ? parsed.data : candidate
+  }
+  if (toolName === 'propose_lead_session_action') {
+    const parsed = proposeLeadSessionActionToolInputSchema.safeParse(candidate)
+    return parsed.success ? parsed.data : candidate
+  }
+  return candidate
 }
 
 /**
@@ -156,6 +201,10 @@ export class ClaudePlanCaptureCoordinator {
   private delegationCommitted = false
   private readonly pendingDelegationCommits: Promise<void>[] = []
   private readonly validatedInputResults = new Map<string, CollaborationInputObservation>()
+  private readonly admittedSessionControlCalls = new Map<
+    string,
+    { readonly toolName: string; readonly normalizedInput: unknown }
+  >()
   private readonly stagedOpenPlanChunks: Array<{
     readonly toolUseId?: string | undefined
     readonly offset: number
@@ -220,6 +269,61 @@ export class ClaudePlanCaptureCoordinator {
       return keyed
     }
     return undefined
+  }
+
+  private recordAdmittedSessionControlCall(
+    toolUseId: string,
+    toolName: string,
+    rawInput: unknown,
+  ): boolean {
+    if (
+      this.admittedSessionControlCalls.size >= 64 &&
+      !this.admittedSessionControlCalls.has(toolUseId)
+    ) {
+      // Refuse new admission at capacity rather than evicting a still-active call.
+      return false
+    }
+    this.admittedSessionControlCalls.set(toolUseId, {
+      toolName,
+      normalizedInput: normalizeSessionControlArgs(toolName, rawInput),
+    })
+    return true
+  }
+
+  clearAdmittedSessionControlCalls(): void {
+    this.admittedSessionControlCalls.clear()
+  }
+
+  consumeAdmittedSessionControlCall(
+    toolUseId: string | undefined,
+    toolName: string,
+    rawInput: unknown,
+  ): string | undefined {
+    const normalized = normalizeSessionControlArgs(toolName, rawInput)
+    if (toolUseId !== undefined) {
+      const admitted = this.admittedSessionControlCalls.get(toolUseId)
+      if (
+        !admitted ||
+        admitted.toolName !== toolName ||
+        !isDeepStrictEqual(admitted.normalizedInput, normalized)
+      ) {
+        return undefined
+      }
+      this.admittedSessionControlCalls.delete(toolUseId)
+      return toolUseId
+    }
+    // Without toolUseId, require a strictly unique active match to avoid cross-call attribution.
+    let matchedId: string | undefined
+    for (const [id, entry] of this.admittedSessionControlCalls) {
+      if (entry.toolName === toolName && isDeepStrictEqual(entry.normalizedInput, normalized)) {
+        if (matchedId !== undefined) return undefined
+        matchedId = id
+      }
+    }
+    if (matchedId !== undefined) {
+      this.admittedSessionControlCalls.delete(matchedId)
+    }
+    return matchedId
   }
 
   discardValidatedInputResult(toolUseId: string): void {
@@ -1109,6 +1213,10 @@ export class ClaudePlanCaptureCoordinator {
       allowLeadInteractiveQuestions,
       allowReadOnlySubagents,
       delegateRoleAllowed,
+      sessionControlReadAllowed,
+      sessionControlCreateOrMessageAllowed,
+      sessionControlOrganizeAllowed,
+      sessionControlProposeLeadHandoffAllowed,
       peerServerName,
       retentionToolName,
       resolvedSessionId,
@@ -1117,7 +1225,14 @@ export class ClaudePlanCaptureCoordinator {
     return {
       PreToolUse: [
         {
-          ...(effectiveReadOnly ? { onFailure: 'block' as const } : {}),
+          ...(effectiveReadOnly ||
+          delegateRoleAllowed ||
+          sessionControlReadAllowed ||
+          sessionControlCreateOrMessageAllowed ||
+          sessionControlOrganizeAllowed ||
+          sessionControlProposeLeadHandoffAllowed
+            ? { onFailure: 'block' as const }
+            : {}),
           hooks: [
             async (hook, _toolUseId, hookOptions) => {
               if (hook.hook_event_name !== 'PreToolUse') return {}
@@ -1134,6 +1249,72 @@ export class ClaudePlanCaptureCoordinator {
                       ? 'Subagents are not permitted to invoke delegate_role.'
                       : 'delegate_role is not enabled for this turn.',
                   },
+                }
+              }
+              const sessionControlMatch =
+                /^mcp__(pact_[a-z0-9_]+)__(list_sessions|read_session|read_pact_logs|create_session|send_session_message|organize_session|propose_lead_session_action)$/u.exec(
+                  hook.tool_name,
+                )
+              if (sessionControlMatch) {
+                const matchedServer = sessionControlMatch[1]!
+                const matchedTool = sessionControlMatch[2]!
+                const isWriteTool =
+                  matchedTool === 'create_session' ||
+                  matchedTool === 'send_session_message' ||
+                  matchedTool === 'organize_session'
+                const isProposeLeadHandoff = matchedTool === 'propose_lead_session_action'
+                const toolEnabled =
+                  matchedTool === 'list_sessions' ||
+                  matchedTool === 'read_session' ||
+                  matchedTool === 'read_pact_logs'
+                    ? Boolean(sessionControlReadAllowed)
+                    : isProposeLeadHandoff
+                      ? Boolean(sessionControlProposeLeadHandoffAllowed)
+                      : matchedTool === 'organize_session'
+                        ? Boolean(sessionControlOrganizeAllowed)
+                        : Boolean(sessionControlCreateOrMessageAllowed)
+                const tierMatches = isWriteTool
+                  ? peerServerName === PACT_MCP_SERVER_NAMES.lead &&
+                    matchedServer === PACT_MCP_SERVER_NAMES.lead
+                  : isProposeLeadHandoff
+                    ? peerServerName === PACT_MCP_SERVER_NAMES.specialistDirect &&
+                      matchedServer === PACT_MCP_SERVER_NAMES.specialistDirect
+                    : matchedServer === peerServerName
+                const toolUseId =
+                  typeof hook.tool_use_id === 'string' && hook.tool_use_id.trim().length > 0
+                    ? hook.tool_use_id.trim().slice(0, 200)
+                    : undefined
+                if (
+                  Boolean(hook.agent_id) ||
+                  !toolEnabled ||
+                  !tierMatches ||
+                  hook.session_id !== resolvedSessionId ||
+                  this.host.signal.aborted ||
+                  hookOptions.signal.aborted ||
+                  this.host.isTerminalOrReleased() ||
+                  !toolUseId
+                ) {
+                  return {
+                    hookSpecificOutput: {
+                      hookEventName: 'PreToolUse' as const,
+                      permissionDecision: 'deny' as const,
+                      permissionDecisionReason: hook.agent_id
+                        ? 'Subagents are not permitted to invoke Pact session control tools.'
+                        : 'This Pact session control tool is not enabled for this turn.',
+                    },
+                  }
+                }
+                if (
+                  !this.recordAdmittedSessionControlCall(toolUseId, matchedTool, hook.tool_input)
+                ) {
+                  return {
+                    hookSpecificOutput: {
+                      hookEventName: 'PreToolUse' as const,
+                      permissionDecision: 'deny' as const,
+                      permissionDecisionReason:
+                        'Too many concurrent Pact session control calls are active in this turn.',
+                    },
+                  }
                 }
               }
               if (!workflow) {
@@ -1188,6 +1369,13 @@ export class ClaudePlanCaptureCoordinator {
                   collaborationToolAllowed(hook.tool_name, peerServerName, {
                     allowDelegateRole: delegateRoleAllowed,
                     allowWorkflowInteraction: allowLeadInteractiveQuestions,
+                    allowSessionControlRead: Boolean(sessionControlReadAllowed) && !hook.agent_id,
+                    allowSessionControlCreateOrMessage:
+                      Boolean(sessionControlCreateOrMessageAllowed) && !hook.agent_id,
+                    allowSessionControlOrganize:
+                      Boolean(sessionControlOrganizeAllowed) && !hook.agent_id,
+                    allowSessionControlProposeLeadHandoff:
+                      Boolean(sessionControlProposeLeadHandoffAllowed) && !hook.agent_id,
                   })
                 if (allowed) return {}
                 return {
@@ -1290,6 +1478,13 @@ export class ClaudePlanCaptureCoordinator {
                   collaborationToolAllowed(hook.tool_name, peerServerName, {
                     allowDelegateRole: delegateRoleAllowed,
                     allowWorkflowInteraction: allowLeadInteractiveQuestions,
+                    allowSessionControlRead: Boolean(sessionControlReadAllowed) && !hook.agent_id,
+                    allowSessionControlCreateOrMessage:
+                      Boolean(sessionControlCreateOrMessageAllowed) && !hook.agent_id,
+                    allowSessionControlOrganize:
+                      Boolean(sessionControlOrganizeAllowed) && !hook.agent_id,
+                    allowSessionControlProposeLeadHandoff:
+                      Boolean(sessionControlProposeLeadHandoffAllowed) && !hook.agent_id,
                   }))
               if (allowed) return {}
               return {
@@ -1344,6 +1539,16 @@ export class ClaudePlanCaptureCoordinator {
         {
           hooks: [
             async (hook) => {
+              if (
+                hook.hook_event_name === 'PostToolUseFailure' &&
+                !hook.agent_id &&
+                hook.session_id === resolvedSessionId &&
+                typeof hook.tool_use_id === 'string' &&
+                this.admittedSessionControlCalls.has(hook.tool_use_id)
+              ) {
+                this.admittedSessionControlCalls.delete(hook.tool_use_id)
+                return {}
+              }
               if (
                 hook.hook_event_name === 'PostToolUseFailure' &&
                 hook.tool_name === this.host.reviewToolName &&
@@ -1569,6 +1774,7 @@ export class ClaudePlanCaptureCoordinator {
     this.delegationCommitted = false
     this.pendingDelegationCommits.length = 0
     this.validatedInputResults.clear()
+    this.admittedSessionControlCalls.clear()
     this.stagedOpenPlanChunks.length = 0
   }
 }

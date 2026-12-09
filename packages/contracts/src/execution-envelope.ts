@@ -8,6 +8,7 @@ import {
 import { collaborationTaskSchema, collaborationTurnAuthorizationSchema } from './collaboration.js'
 import { conversationImagesSchema } from './images.js'
 import { userClarificationSchema } from './prepared-input.js'
+import { originCrossSessionSchema, SESSION_CONTROL_MAX_HOP_DEPTH } from './session-control.js'
 import { frozenSkillInvocationSchema, nativeSkillSchema } from './skills.js'
 import {
   WORKSPACE_STATE_SYNC_MAX_EVENTS,
@@ -26,6 +27,12 @@ const textMessage = z.strictObject({
   content: z.string(),
   images: conversationImagesSchema.optional(),
 })
+export const handoffCrossSessionOriginSchema = z.strictObject({
+  kind: z.enum(['sent', 'created_starter']),
+  sourceSessionId: id,
+  hopDepth: z.number().int().min(1).max(SESSION_CONTROL_MAX_HOP_DEPTH),
+})
+export type HandoffCrossSessionOrigin = z.infer<typeof handoffCrossSessionOriginSchema>
 const basisMessage = textMessage.extend({
   document: collaborationDocumentSchema.optional(),
   inputBatchRef: collaborationInputBatchReferenceSchema.optional(),
@@ -56,13 +63,15 @@ export const frozenExecutionEnvelopeSchema = z
       .optional(),
     message: textMessage,
     comments,
+    originCrossSession: originCrossSessionSchema.optional(),
     handoffContext: z
       .array(
         z.strictObject({
           inputBatchRef: collaborationInputBatchReferenceSchema.optional(),
           document: collaborationDocumentSchema.optional(),
           messageId: id,
-          speaker: z.enum(['user', 'codex', 'claude', 'agy']),
+          speaker: z.enum(['user', 'cross_session_peer', 'codex', 'claude', 'agy']),
+          originCrossSession: handoffCrossSessionOriginSchema.optional(),
           content: z.string(),
           images: conversationImagesSchema.optional(),
           comments,
@@ -85,6 +94,7 @@ export const frozenExecutionEnvelopeSchema = z
           messageId: id,
           sequence: z.number().int().nonnegative(),
           speaker: z.string().min(1).max(64),
+          originCrossSession: handoffCrossSessionOriginSchema.optional(),
           chars: z.number().int().nonnegative(),
           preview: z.string().max(1024),
         }),
@@ -134,7 +144,10 @@ export const frozenExecutionEnvelopeSchema = z
         z.strictObject({
           inputBatchRef: collaborationInputBatchReferenceSchema.optional(),
           document: collaborationDocumentSchema.optional(),
-          message: textMessage.extend({ role: z.enum(['user', 'assistant', 'system']) }),
+          message: textMessage.extend({
+            role: z.enum(['user', 'assistant', 'system']),
+            originCrossSession: handoffCrossSessionOriginSchema.optional(),
+          }),
           comments,
         }),
       )

@@ -517,6 +517,28 @@ export class SessionNotificationProjector {
     }
   }
 
+  forgetSession(sessionId: string): SessionNotificationEvent[] {
+    const state = this.sessions.get(sessionId)
+    if (!state) return []
+    this.sessions.delete(sessionId)
+    const revokedIds = new Set<string>()
+    for (const id of state.pendingInteractionIds) {
+      revokedIds.add(`native:${sessionId}:${id}`)
+    }
+    if (state.collaborationNeedsId) revokedIds.add(state.collaborationNeedsId)
+    if (state.needsId) revokedIds.add(state.needsId)
+    if (state.collaborationFailureId) revokedIds.add(state.collaborationFailureId)
+    if (state.collaborationCompletedId) revokedIds.add(state.collaborationCompletedId)
+    for (const [runId, status] of state.runStates) {
+      if (status === 'failed' || status === 'interrupted') {
+        revokedIds.add(`failure:${sessionId}:${runId}`)
+      } else if (status === 'completed') {
+        revokedIds.add(`completed:${sessionId}:${runId}`)
+      }
+    }
+    return [...revokedIds].map((id) => ({ kind: 'revoke', id, sessionId }))
+  }
+
   dispose(): void {
     this.sessions.clear()
   }

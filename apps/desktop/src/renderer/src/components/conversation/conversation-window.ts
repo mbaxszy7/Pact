@@ -12,6 +12,7 @@ import type {
   AgentRun,
   RoleDelegationSummary,
   RuntimeAgentId,
+  SessionControlActionSummary,
   SessionIssues,
   ConversationQueueState,
   ConversationRunContext,
@@ -64,6 +65,7 @@ export interface ConversationViewProjection {
   forkBlocked?: boolean | undefined
   rebuildOperations?: ConversationSnapshot['rebuildOperations']
   delegations?: RoleDelegationSummary[] | undefined
+  sessionControlActions?: SessionControlActionSummary[] | undefined
   rebuildInputRecovery?: ConversationSnapshot['rebuildInputRecovery']
   sessionIssues?: SessionIssues | undefined
   queue?: ConversationQueueState | undefined
@@ -132,6 +134,26 @@ const textEncoder = new TextEncoder()
 const MAX_ARTIFACT_RUNS = 25
 const MAX_ARTIFACT_GROUPS = 50
 const MAX_ARTIFACT_BYTES = 1024 * 1024
+const MAX_SESSION_CONTROL_ACTIONS = 128
+
+function mergeSessionControlActions(
+  current: readonly SessionControlActionSummary[] | undefined,
+  incoming: readonly SessionControlActionSummary[] | undefined,
+): SessionControlActionSummary[] | undefined {
+  if (!incoming || incoming.length === 0) {
+    return current ? [...current] : undefined
+  }
+  const byId = new Map<string, SessionControlActionSummary>()
+  for (const item of current ?? []) byId.set(item.id, item)
+  for (const item of incoming) byId.set(item.id, item)
+  const merged = [...byId.values()].toSorted(
+    (left, right) =>
+      left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id),
+  )
+  return merged.length > MAX_SESSION_CONTROL_ACTIONS
+    ? merged.slice(-MAX_SESSION_CONTROL_ACTIONS)
+    : merged
+}
 
 // Context hosts share the transcript's existing row budget with source bodies.
 function boundTranscriptRows(
@@ -296,6 +318,7 @@ function boundRunArtifacts(
       ...groups.map((group) => group.latestRunId),
       ...(opened?.runIds ?? []),
       ...(window.latestRun ? [window.latestRun.id] : []),
+      ...allRuns.filter((run) => run.leadHandoffState === 'pending').map((run) => run.id),
     ])
     runs = allRuns.filter((run) => retainedIds.has(run.id))
     const artifacts = runs.filter(artifactRun)
@@ -586,6 +609,9 @@ export function windowFromPage(page: MessagePage): ConversationWindow {
         pendingNativeInteractions: page.header.pendingNativeInteractions,
         rebuildOperations: page.header.rebuildOperations ?? [],
         delegations: page.header.delegations,
+        sessionControlActions: page.sessionControlActions
+          ? mergeSessionControlActions(undefined, page.sessionControlActions)
+          : undefined,
         forkOperation: page.header.forkOperation,
         forkBlocked: page.header.forkBlocked,
         rebuildInputRecovery: page.header.rebuildInputRecovery,
@@ -821,6 +847,10 @@ export function mergeMessagePage(
         delegations: keepCurrentValues
           ? current.view.delegations
           : (page.header.delegations ?? current.view.delegations),
+        sessionControlActions: mergeSessionControlActions(
+          sameIncarnation ? current.view.sessionControlActions : undefined,
+          page.sessionControlActions,
+        ),
         rebuildInputRecovery:
           keepCurrentValues || page.header.rebuildInputRecovery === undefined
             ? current.view.rebuildInputRecovery
@@ -1538,6 +1568,9 @@ export function mergeConversationPatch(
   for (const group of artifactGroups.values()) retainedRunIds.add(group.latestRunId)
   for (const id of current.artifactHistory?.runIds ?? []) retainedRunIds.add(id)
   if (latestRun) retainedRunIds.add(latestRun.id)
+  for (const run of runs.values()) {
+    if (run.leadHandoffState === 'pending') retainedRunIds.add(run.id)
+  }
   const next: ConversationWindow = {
     ...current,
     runContexts: bounded.contexts,
@@ -1556,6 +1589,10 @@ export function mergeConversationPatch(
         patch.pendingNativeInteractions ?? current.view.pendingNativeInteractions,
       rebuildOperations: patch.rebuildOperations ?? current.view.rebuildOperations,
       delegations: patch.delegations ?? current.view.delegations,
+      sessionControlActions: mergeSessionControlActions(
+        current.view.sessionControlActions,
+        patch.sessionControlActions,
+      ),
       forkOperation: patch.forkOperation ?? current.view.forkOperation,
       forkBlocked: patch.forkBlocked ?? current.view.forkBlocked,
       rebuildInputRecovery:

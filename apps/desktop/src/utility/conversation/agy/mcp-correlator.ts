@@ -36,6 +36,32 @@ import {
   type CompactArgsFingerprint,
 } from './types'
 
+const IMMEDIATE_READ_MCP_TOOLS = new Set<string>([
+  'read_collaboration_source',
+  'list_sessions',
+  'read_session',
+  'read_pact_logs',
+])
+
+const SESSION_CONTROL_WRITE_MCP_TOOLS = new Set<string>([
+  'create_session',
+  'send_session_message',
+  'organize_session',
+  'propose_lead_session_action',
+])
+
+function isImmediateReadMcpTool(toolName: string): boolean {
+  return IMMEDIATE_READ_MCP_TOOLS.has(toolName)
+}
+
+function isSessionControlWriteMcpTool(toolName: string): boolean {
+  return SESSION_CONTROL_WRITE_MCP_TOOLS.has(toolName)
+}
+
+function isStrictArgsRequiredMcpTool(toolName: string): boolean {
+  return toolName === 'delegate_role' || SESSION_CONTROL_WRITE_MCP_TOOLS.has(toolName)
+}
+
 /**
  * Cohesive per-Run MCP call correlation state machine.
  * Owns canonical `tokenLedger`, irreversible `ActiveAcpMcpCall` lifecycles with bounded retired
@@ -60,6 +86,7 @@ export class McpCallCorrelator {
   private readonly provisionalTokenOwners = new Map<string, ProvisionalTokenOwner>()
   private readonly stagedOutcomes = new Map<string, StagedMcpOutcomeRecord>()
   private readonly activeCallWaiters = new Set<() => void>()
+  private readonly activeCallRetirementCallbacks = new Map<string, () => void>()
   private wakeBatchDepth = 0
   private wakePending = false
   private recomputingProvisionalDepth = 0
@@ -437,6 +464,15 @@ export class McpCallCorrelator {
       const retiredToolName = existing.toolName
       this.cancelStagedOwner(`call:${toolCallId}`)
       this.activeAcpToolCalls.delete(toolCallId)
+      const onRetired = this.activeCallRetirementCallbacks.get(toolCallId)
+      if (onRetired) {
+        this.activeCallRetirementCallbacks.delete(toolCallId)
+        try {
+          onRetired()
+        } catch {
+          /* best-effort */
+        }
+      }
       if (!this.retiredCallIdDigests.has(digest)) {
         if (this.retiredCallIdDigests.size >= AGY_MCP_MAX_RETIRED_CALL_TOMBSTONES) {
           this.correlatorCapacityExhausted = true
@@ -1324,8 +1360,8 @@ export class McpCallCorrelator {
       if (verdict === 'missing_acp_args') {
         if (
           !allowExplicitMissingArgs ||
-          toolName === 'read_collaboration_source' ||
-          toolName === 'delegate_role'
+          isImmediateReadMcpTool(toolName) ||
+          isStrictArgsRequiredMcpTool(toolName)
         ) {
           return { kind: 'wait' }
         }
@@ -1475,7 +1511,7 @@ export class McpCallCorrelator {
             toolName,
             httpFingerprint,
             canonicalPt,
-            toolName !== 'read_collaboration_source' && toolName !== 'delegate_role',
+            !isImmediateReadMcpTool(toolName) && !isStrictArgsRequiredMcpTool(toolName),
             checkRootProof,
           )
           finish(finalCheck, timer)
@@ -1550,7 +1586,8 @@ export class McpCallCorrelator {
     // as `token:<canonicalPt>`, and they atomically migrate to `call:<id>` if a late `in_progress` arrives.
     if (
       this.trajectoryIdSource === 'acp' &&
-      toolName !== 'read_collaboration_source' &&
+      !isImmediateReadMcpTool(toolName) &&
+      !isSessionControlWriteMcpTool(toolName) &&
       !this.tokenlessCorrelationCompromised &&
       !this.hasBlockingPreTerminalCall(toolName)
     ) {
@@ -1642,7 +1679,8 @@ export class McpCallCorrelator {
         prov.httpFingerprint.fullDigest !== httpFingerprint.fullDigest ||
         this.trajectoryIdSource !== 'acp' ||
         this.tokenlessCorrelationCompromised ||
-        toolName === 'read_collaboration_source'
+        isImmediateReadMcpTool(toolName) ||
+        isSessionControlWriteMcpTool(toolName)
       ) {
         return {
           ok: false,
@@ -1654,6 +1692,49 @@ export class McpCallCorrelator {
     return {
       ok: false,
       error: 'Antigravity MCP claim owner is invalid.',
+    }
+  }
+
+  consumeImmediateReadClaim(canonicalToken: string): void {
+    this.consumeRejectedClaim(canonicalToken)
+  }
+
+  /**
+   * Marks the one-shot progressToken as consumed (preventing replay) while keeping the owning
+   * ACP `toolCallId` live until the caller finishes or ACP cancels/retires the call.
+   */
+  markTokenConsumedKeepCallAlive(
+    canonicalToken: string,
+    ownerKey: string,
+    onCallRetired: () => void,
+  ): void {
+    const ledger = this.tokenLedger.get(canonicalToken)
+    if (ledger?.kind === 'claimed') {
+      this.tokenLedger.set(canonicalToken, { kind: 'consumed' })
+    }
+    if (ownerKey.startsWith('call:')) {
+      const tcId = ownerKey.slice('call:'.length)
+      if (this.activeAcpToolCalls.has(tcId)) {
+        this.activeCallRetirementCallbacks.set(tcId, onCallRetired)
+      } else {
+        onCallRetired()
+      }
+    }
+    this.wakeAllWaiters()
+  }
+
+  isOwnerCallAlive(ownerKey: string): boolean {
+    if (this.closed || this.revoked) return false
+    if (!ownerKey.startsWith('call:')) return true
+    return this.activeAcpToolCalls.has(ownerKey.slice('call:'.length))
+  }
+
+  retireLiveCallOwner(ownerKey: string): void {
+    if (!ownerKey.startsWith('call:')) return
+    const tcId = ownerKey.slice('call:'.length)
+    this.activeCallRetirementCallbacks.delete(tcId)
+    if (this.activeAcpToolCalls.has(tcId)) {
+      this.retireCallId(tcId)
     }
   }
 
@@ -2127,6 +2208,14 @@ export class McpCallCorrelator {
 
   revokeRun(): void {
     this.revoked = true
+    for (const onRetired of this.activeCallRetirementCallbacks.values()) {
+      try {
+        onRetired()
+      } catch {
+        /* best-effort */
+      }
+    }
+    this.activeCallRetirementCallbacks.clear()
     this.pendingTitleOwner = undefined
     this.pendingDelegationOwner = undefined
     this.provisionalTokenOwners.clear()
@@ -2142,6 +2231,14 @@ export class McpCallCorrelator {
   close(): void {
     this.closed = true
     this.revoked = true
+    for (const onRetired of this.activeCallRetirementCallbacks.values()) {
+      try {
+        onRetired()
+      } catch {
+        /* best-effort */
+      }
+    }
+    this.activeCallRetirementCallbacks.clear()
     this.wakeAllWaiters()
     this.activeCallWaiters.clear()
     this.activeAcpToolCalls.clear()

@@ -7,6 +7,7 @@ import {
   CircleCheck,
   CirclePause,
   Check,
+  Copy,
   FolderClosed,
   FolderOpen,
   FolderPlus,
@@ -22,6 +23,7 @@ import {
   Reply,
   Search,
   Settings,
+  Trash2,
   X,
 } from 'lucide-react'
 import {
@@ -106,6 +108,7 @@ interface ProjectNavigationProps {
   onOpenSettings: (page: Exclude<SettingsPage, null>) => void
   onOpenProjectDefaults?: ((projectId: string) => void) | undefined
   onPinNotice?: ((message: string) => void) | undefined
+  onCopyNotice?: ((message: string) => void) | undefined
   onRetrySessions: () => void
   onStartSession: (
     projectId: string,
@@ -114,6 +117,7 @@ interface ProjectNavigationProps {
   ) => void
   onSelectSession: (sessionId: string) => void
   onArchiveSession: (sessionId: string) => void
+  onDeleteSession?: ((sessionId: string) => void) | undefined
 }
 
 type ReadRow =
@@ -182,6 +186,8 @@ const ACTION =
   'grid size-7 shrink-0 place-items-center rounded-lg text-tertiary transition-colors duration-150 hover:bg-row-hover hover:text-primary disabled:opacity-55'
 const MENU_ITEM =
   'flex min-h-8 w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-caption text-primary transition-colors duration-150 hover:bg-surface-muted focus:bg-surface-muted disabled:opacity-50'
+const MENU_ITEM_DANGER =
+  'flex min-h-8 w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-caption text-danger transition-colors duration-150 hover:bg-danger-muted focus:bg-danger-muted disabled:opacity-50'
 
 function anchoredOverlayStyle(
   anchor: HTMLButtonElement,
@@ -230,10 +236,12 @@ export function ProjectNavigation({
   onOpenSettings,
   onOpenProjectDefaults,
   onPinNotice,
+  onCopyNotice,
   onRetrySessions,
   onStartSession,
   onSelectSession,
   onArchiveSession,
+  onDeleteSession,
 }: ProjectNavigationProps): React.JSX.Element {
   const { t, tKey } = useI18n()
   const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(() => new Set())
@@ -294,6 +302,19 @@ export function ProjectNavigation({
     workspace.creating ||
     Boolean(workspace.pinningSessionId) ||
     dissolve?.phase === 'refreshing'
+
+  const copySessionId = async (session: CollaborationSession): Promise<void> => {
+    try {
+      await navigator.clipboard.writeText(session.id)
+      const message = t('nav.session_id_copied')
+      setNotice({ message, visible: !onCopyNotice })
+      onCopyNotice?.(message)
+    } catch {
+      const message = t('nav.session_id_copy_failed')
+      setNotice({ message, visible: !onPinNotice })
+      onPinNotice?.(message)
+    }
+  }
 
   const togglePinSession = async (session: CollaborationSession): Promise<void> => {
     if (busy) return
@@ -1163,15 +1184,82 @@ export function ProjectNavigation({
         </>
       ) : (
         <>
-          {item(
-            session.pinnedAt ? t('nav.menu.unpin_session') : t('nav.menu.pin_session'),
-            () => {
+          <button
+            type="button"
+            role="menuitem"
+            className={MENU_ITEM}
+            disabled={busy}
+            onClick={() => {
               closeMenu(false)
               void togglePinSession(session)
-            },
-            busy,
-          )}
-          {item(t('nav.menu.move_to_group'), openPicker)}
+            }}
+          >
+            {session.pinnedAt ? (
+              <PinOff
+                aria-hidden="true"
+                className="size-3.5 shrink-0 text-tertiary"
+                strokeWidth={1.75}
+              />
+            ) : (
+              <Pin
+                aria-hidden="true"
+                className="size-3.5 shrink-0 text-tertiary"
+                strokeWidth={1.75}
+              />
+            )}
+            <span className="min-w-0 flex-1 truncate">
+              {session.pinnedAt ? t('nav.menu.unpin_session') : t('nav.menu.pin_session')}
+            </span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className={MENU_ITEM}
+            disabled={busy}
+            onClick={openPicker}
+          >
+            <FolderClosed
+              aria-hidden="true"
+              className="size-3.5 shrink-0 text-tertiary"
+              strokeWidth={1.75}
+            />
+            <span className="min-w-0 flex-1 truncate">{t('nav.menu.move_to_group')}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className={MENU_ITEM}
+            disabled={busy}
+            onClick={() => {
+              closeMenu(false)
+              void copySessionId(session)
+            }}
+          >
+            <Copy
+              aria-hidden="true"
+              className="size-3.5 shrink-0 text-tertiary"
+              strokeWidth={1.75}
+            />
+            <span className="min-w-0 flex-1 truncate">{t('nav.menu.copy_session_id')}</span>
+          </button>
+          {onDeleteSession ? (
+            <>
+              <hr className="my-1 border-0 border-t border-border" />
+              <button
+                type="button"
+                role="menuitem"
+                className={MENU_ITEM_DANGER}
+                disabled={busy}
+                onClick={() => {
+                  closeMenu(false)
+                  onDeleteSession(session.id)
+                }}
+              >
+                <Trash2 aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.75} />
+                <span className="min-w-0 flex-1 truncate">{t('nav.menu.delete_permanently')}</span>
+              </button>
+            </>
+          ) : null}
         </>
       )
     }

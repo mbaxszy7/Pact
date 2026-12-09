@@ -22,8 +22,15 @@ import {
   collaborationPublishPlanInputShape,
   collaborationReviewClaudeInputSchema,
   collaborationSourceAnyReadSchema,
+  createSessionToolInputShape,
   delegateRoleInputSchema,
   delegateRoleInputShape,
+  listSessionsToolInputShape,
+  organizeSessionToolInputShape,
+  proposeLeadSessionActionToolInputShape,
+  readPactLogsToolInputShape,
+  readSessionToolInputShape,
+  sendSessionMessageToolInputShape,
   sessionTitleInputSchema,
   sessionTitleInputShape,
 } from '@pact/contracts'
@@ -60,6 +67,14 @@ export interface ClaudeTurnMcpServerParams {
   readonly nativeRetention: boolean
   readonly leadReadOnly?: boolean | undefined
   readonly delegateRoleAllowed: boolean
+  readonly sessionControlReadAllowed?: boolean | undefined
+  readonly sessionControlCreateOrMessageAllowed?: boolean | undefined
+  readonly sessionControlOrganizeAllowed?: boolean | undefined
+  readonly sessionControlProposeLeadHandoffAllowed?: boolean | undefined
+  readonly consumeAdmittedSessionControlCall?:
+    | ((toolUseId: string | undefined, toolName: string, rawInput: unknown) => string | undefined)
+    | undefined
+  readonly sessionControlSignal?: AbortSignal | undefined
   readonly openPlanPublish: ClaudeOpenPlanPublishState
   readonly permissionWait: NativePermissionWait
   readonly isRetired: () => boolean
@@ -100,6 +115,12 @@ function extractClaudeToolUseId(extra: unknown): string | undefined {
   return undefined
 }
 
+function extractClaudeToolSignal(extra: unknown): AbortSignal | undefined {
+  if (!extra || typeof extra !== 'object') return undefined
+  const rawSignal = Reflect.get(extra, 'signal')
+  return rawSignal instanceof AbortSignal ? rawSignal : undefined
+}
+
 /**
  * Builds the capability-scoped per-run in-process Claude SDK MCP server (`pact_lead` vs
  * `pact_specialist_review` / `pact_specialist_source`).
@@ -120,6 +141,12 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
     nativeRetention,
     leadReadOnly,
     delegateRoleAllowed,
+    sessionControlReadAllowed,
+    sessionControlCreateOrMessageAllowed,
+    sessionControlOrganizeAllowed,
+    sessionControlProposeLeadHandoffAllowed,
+    consumeAdmittedSessionControlCall,
+    sessionControlSignal,
     openPlanPublish,
     permissionWait,
     isRetired,
@@ -129,17 +156,60 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
     recordValidatedInputResult,
     stageOpenPlanChunk,
   } = params
+  const mergeSessionControlSignal = (extra: unknown): AbortSignal | undefined => {
+    const toolSignal = extractClaudeToolSignal(extra)
+    if (toolSignal && sessionControlSignal) {
+      return AbortSignal.any([toolSignal, sessionControlSignal])
+    }
+    return toolSignal ?? sessionControlSignal
+  }
 
   const isLeadRoot =
     serverName === PACT_MCP_SERVER_NAMES.lead &&
     (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
-    (input.subagentDepth ?? 0) === 0
+    (input.subagentDepth ?? 0) === 0 &&
+    !input.delegationId
+  const isMainLeadRoot = isLeadRoot && !input.isSideChat
+  const isDirectSpecialist =
+    serverName === PACT_MCP_SERVER_NAMES.specialistDirect &&
+    (input.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID &&
+    (input.subagentDepth ?? 0) === 0 &&
+    !input.delegationId &&
+    !input.isSideChat
   const allowDelegateRole =
-    isLeadRoot &&
+    isMainLeadRoot &&
     delegateRoleAllowed &&
     typeof input.host?.workflow?.validateDelegation === 'function' &&
     typeof input.host?.workflow?.enqueueDelegation === 'function' &&
     typeof recordValidatedDelegation === 'function'
+  const allowSessionControlRead = Boolean(
+    sessionControlReadAllowed &&
+    (isMainLeadRoot || isDirectSpecialist) &&
+    input.host?.sessionControl &&
+    typeof consumeAdmittedSessionControlCall === 'function',
+  )
+  const allowSessionControlCreateOrMessage = Boolean(
+    sessionControlCreateOrMessageAllowed &&
+    isMainLeadRoot &&
+    input.host?.sessionControl?.canCreateOrMessage === true &&
+    typeof input.host?.sessionControl?.createSession === 'function' &&
+    typeof input.host?.sessionControl?.sendSessionMessage === 'function' &&
+    typeof consumeAdmittedSessionControlCall === 'function',
+  )
+  const allowSessionControlOrganize = Boolean(
+    sessionControlOrganizeAllowed &&
+    isMainLeadRoot &&
+    input.host?.sessionControl?.canOrganize === true &&
+    typeof input.host?.sessionControl?.organizeSession === 'function' &&
+    typeof consumeAdmittedSessionControlCall === 'function',
+  )
+  const allowSessionControlProposeLeadHandoff = Boolean(
+    sessionControlProposeLeadHandoffAllowed &&
+    isDirectSpecialist &&
+    input.host?.sessionControl?.canProposeLeadHandoff === true &&
+    typeof input.host?.sessionControl?.proposeLeadSessionAction === 'function' &&
+    typeof consumeAdmittedSessionControlCall === 'function',
+  )
   const allowReviewTool =
     nativeReview &&
     (serverName === PACT_MCP_SERVER_NAMES.lead ||
@@ -455,6 +525,384 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                   content: [{ type: 'text' as const, text: JSON.stringify(receipt) }],
                   isError: false,
                   structuredContent: { pactDelegation: { ...receipt, args: parsed.data } },
+                }
+              },
+              {
+                alwaysLoad: true,
+                annotations: {
+                  readOnlyHint: true,
+                  destructiveHint: false,
+                  idempotentHint: true,
+                  openWorldHint: false,
+                },
+              },
+            ),
+          ]
+        : []),
+      ...(allowSessionControlRead
+        ? [
+            tool(
+              'list_sessions',
+              'List Pact root sessions with bounded metadata (omits permissionMode). Optional filters: projectId, includeArchived, search, limit (<= 20). Read-only.',
+              listSessionsToolInputShape,
+              async (raw, extra) => {
+                const port = input.host?.sessionControl
+                const toolUseId = extractClaudeToolUseId(extra)
+                if (
+                  isRetired() ||
+                  !port ||
+                  !consumeAdmittedSessionControlCall?.(toolUseId, 'list_sessions', raw)
+                ) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message:
+                            'This session listing call was not admitted by the active root turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                const result = await port.listSessions(raw, mergeSessionControlSignal(extra))
+                if (isRetired()) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message: 'This session listing capability belongs to a retired turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                return {
+                  content: [{ type: 'text' as const, text: JSON.stringify(result) }],
+                  ...(result.ok ? {} : { isError: true }),
+                }
+              },
+              {
+                alwaysLoad: true,
+                annotations: {
+                  readOnlyHint: true,
+                  destructiveHint: false,
+                  idempotentHint: true,
+                  openWorldHint: false,
+                },
+              },
+            ),
+            tool(
+              'read_session',
+              'Read a bounded excerpt of visible prose messages and optional latest official Plan from a Pact session (<= 64 KiB, tagged as untrusted data). Read-only.',
+              readSessionToolInputShape,
+              async (raw, extra) => {
+                const port = input.host?.sessionControl
+                const toolUseId = extractClaudeToolUseId(extra)
+                if (
+                  isRetired() ||
+                  !port ||
+                  !consumeAdmittedSessionControlCall?.(toolUseId, 'read_session', raw)
+                ) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message:
+                            'This session read call was not admitted by the active root turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                const result = await port.readSession(raw, mergeSessionControlSignal(extra))
+                if (isRetired()) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message: 'This session read capability belongs to a retired turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                return {
+                  content: [{ type: 'text' as const, text: JSON.stringify(result) }],
+                  ...(result.ok ? {} : { isError: true }),
+                }
+              },
+              {
+                alwaysLoad: true,
+                annotations: {
+                  readOnlyHint: true,
+                  destructiveHint: false,
+                  idempotentHint: true,
+                  openWorldHint: false,
+                },
+              },
+            ),
+            tool(
+              'read_pact_logs',
+              'Read recent bounded structured Pact diagnostic log entries (newest first, <= 100 rows / <= 32 KiB) and sanitized run failure summaries. Read-only.',
+              readPactLogsToolInputShape,
+              async (raw, extra) => {
+                const port = input.host?.sessionControl
+                const toolUseId = extractClaudeToolUseId(extra)
+                if (
+                  isRetired() ||
+                  !port ||
+                  !consumeAdmittedSessionControlCall?.(toolUseId, 'read_pact_logs', raw)
+                ) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message:
+                            'This diagnostic log read call was not admitted by the active root turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                const result = await port.readPactLogs(raw, mergeSessionControlSignal(extra))
+                if (isRetired()) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message: 'This diagnostic log read capability belongs to a retired turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                return {
+                  content: [{ type: 'text' as const, text: JSON.stringify(result) }],
+                  ...(result.ok ? {} : { isError: true }),
+                }
+              },
+              {
+                alwaysLoad: true,
+                annotations: {
+                  readOnlyHint: true,
+                  destructiveHint: false,
+                  idempotentHint: true,
+                  openWorldHint: false,
+                },
+              },
+            ),
+          ]
+        : []),
+      ...(allowSessionControlCreateOrMessage
+        ? [
+            tool(
+              'create_session',
+              'Create a new Pact root session in the background (create-only, does not steal focus). Optionally specify projectId, initialPrompt, useWorktree/branchName/baseRef, or groupId. Main Lead only (<= 1/turn).',
+              createSessionToolInputShape,
+              async (raw, extra) => {
+                const port = input.host?.sessionControl
+                const toolUseId = extractClaudeToolUseId(extra)
+                const admittedCallId = consumeAdmittedSessionControlCall?.(
+                  toolUseId,
+                  'create_session',
+                  raw,
+                )
+                if (isRetired() || !port?.createSession || !admittedCallId) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message:
+                            'This create_session call was not admitted by the active main Lead root turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                const result = await port.createSession(raw, {
+                  nativeCallId: `claude:${admittedCallId}`,
+                  signal: mergeSessionControlSignal(extra),
+                })
+                return {
+                  content: [{ type: 'text' as const, text: JSON.stringify(result) }],
+                  ...(result.ok ? {} : { isError: true }),
+                }
+              },
+              {
+                alwaysLoad: true,
+                annotations: {
+                  readOnlyHint: false,
+                  destructiveHint: false,
+                  idempotentHint: true,
+                  openWorldHint: false,
+                },
+              },
+            ),
+            tool(
+              'send_session_message',
+              'Deliver a direct cross-session message to another Pact root session Lead. Main Lead only (<= 3/turn, max hop depth 2). Higher-permission targets enqueue paused until the user resumes.',
+              sendSessionMessageToolInputShape,
+              async (raw, extra) => {
+                const port = input.host?.sessionControl
+                const toolUseId = extractClaudeToolUseId(extra)
+                const admittedCallId = consumeAdmittedSessionControlCall?.(
+                  toolUseId,
+                  'send_session_message',
+                  raw,
+                )
+                if (isRetired() || !port?.sendSessionMessage || !admittedCallId) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message:
+                            'This send_session_message call was not admitted by the active main Lead root turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                const result = await port.sendSessionMessage(raw, {
+                  nativeCallId: `claude:${admittedCallId}`,
+                  signal: mergeSessionControlSignal(extra),
+                })
+                return {
+                  content: [{ type: 'text' as const, text: JSON.stringify(result) }],
+                  ...(result.ok ? {} : { isError: true }),
+                }
+              },
+              {
+                alwaysLoad: true,
+                annotations: {
+                  readOnlyHint: false,
+                  destructiveHint: false,
+                  idempotentHint: false,
+                  openWorldHint: false,
+                },
+              },
+            ),
+          ]
+        : []),
+      ...(allowSessionControlOrganize
+        ? [
+            tool(
+              'organize_session',
+              'Organize a Pact root session by renaming it, pinning/unpinning it, or moving it to/from an existing project group (defaults to current session when sessionId is omitted). Main Lead only (<= 3/turn).',
+              organizeSessionToolInputShape,
+              async (raw, extra) => {
+                const port = input.host?.sessionControl
+                const toolUseId = extractClaudeToolUseId(extra)
+                const admittedCallId = consumeAdmittedSessionControlCall?.(
+                  toolUseId,
+                  'organize_session',
+                  raw,
+                )
+                if (isRetired() || !port?.organizeSession || !admittedCallId) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message:
+                            'This organize_session call was not admitted by the active main Lead root turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                const result = await port.organizeSession(raw, {
+                  nativeCallId: `claude:${admittedCallId}`,
+                  signal: mergeSessionControlSignal(extra),
+                })
+                return {
+                  content: [{ type: 'text' as const, text: JSON.stringify(result) }],
+                  ...(result.ok ? {} : { isError: true }),
+                }
+              },
+              {
+                alwaysLoad: true,
+                annotations: {
+                  readOnlyHint: false,
+                  destructiveHint: false,
+                  idempotentHint: true,
+                  openWorldHint: false,
+                },
+              },
+            ),
+          ]
+        : []),
+      ...(allowSessionControlProposeLeadHandoff
+        ? [
+            tool(
+              'propose_lead_session_action',
+              'Propose a transparent cross-session action (create_session, send_session_message, or organize_session) for the user to hand off to this session Lead with one click. User-direct non-Lead roles only (max 1/turn, <= 4 KiB).',
+              proposeLeadSessionActionToolInputShape,
+              async (raw, extra) => {
+                const port = input.host?.sessionControl
+                const toolUseId = extractClaudeToolUseId(extra)
+                const admittedCallId = consumeAdmittedSessionControlCall?.(
+                  toolUseId,
+                  'propose_lead_session_action',
+                  raw,
+                )
+                if (isRetired() || !port?.proposeLeadSessionAction || !admittedCallId) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message:
+                            'This propose_lead_session_action call was not admitted by the active user-direct specialist turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                const result = await port.proposeLeadSessionAction(raw, {
+                  nativeCallId: `claude:${admittedCallId}`,
+                  signal: mergeSessionControlSignal(extra),
+                })
+                return {
+                  content: [{ type: 'text' as const, text: JSON.stringify(result) }],
+                  ...(result.ok ? {} : { isError: true }),
                 }
               },
               {

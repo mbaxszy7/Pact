@@ -41,6 +41,7 @@ import { useAppUpdates } from './components/settings/updates/useAppUpdates'
 import { AppToast } from './components/workspace/AppToast'
 import { ArchiveConfirmation } from './components/workspace/ArchiveConfirmation'
 import { ArchiveNotice } from './components/workspace/ArchiveNotice'
+import { DeleteSessionConfirmation } from './components/workspace/DeleteSessionConfirmation'
 import { ProjectDefaultsView } from './components/workspace/ProjectDefaultsView'
 import {
   acceptSessionCatalogChange,
@@ -116,10 +117,14 @@ function App(): React.JSX.Element {
     settingsPage,
   })
   const projectCatalog = useProjectCatalog(runtime.preparation?.firstUse === false)
+  const handleSessionDeletedPushRef = useRef<(sessionId: string, projectId: string) => void>(
+    () => undefined,
+  )
   const sessionWorkspace = useSessionWorkspace(
     runtime.preparation?.firstUse === false,
     projectCatalog.catalog?.projects,
     () => setUtilityRecovery((current) => current + 1),
+    (event) => handleSessionDeletedPushRef.current(event.sessionId, event.projectId),
   )
 
   const retainSelectedNavigation = useEffectEvent((id: string | undefined) => {
@@ -475,6 +480,17 @@ function App(): React.JSX.Element {
     onBackToWorkspace: backToWorkspace,
   })
 
+  const openCrossSession = (sessionId: string): void => {
+    const existing = sessionWorkspace.catalog?.sessions.find(
+      (session) => session.id === sessionId && session.status !== 'archived',
+    )
+    if (existing) {
+      selectSession(existing.id, { projectId: existing.projectId })
+      return
+    }
+    void openAttentionSession(sessionId)
+  }
+
   const clearSelectedSessionState = (): void => {
     bumpInspectorNavigationEpoch()
     panels.clearContextPanels()
@@ -487,26 +503,37 @@ function App(): React.JSX.Element {
     sideChatFlow.setSideChatHandoffKey(undefined)
   }
 
+  const handleSessionRemovedFromWorkspace = (sessionId: string, projectId: string): void => {
+    if (selectedSessionIdRef.current === sessionId) {
+      clearSelectedSessionState()
+    } else if (activeSideChatId === sessionId || previewBackToSideChatId === sessionId) {
+      if (activeSideChatId === sessionId) setActiveSideChatId(undefined)
+      if (previewBackToSideChatId === sessionId) setPreviewBackToSideChatId(undefined)
+      sideChatFlow.setSideChatHandoffKey(undefined)
+    }
+    setSelectedProjectId(projectId)
+  }
+
+  useLayoutEffect(() => {
+    handleSessionDeletedPushRef.current = (sessionId, projectId) => {
+      sideChatFlow.purgeSideChatCaches({ sessionId })
+      handleSessionRemovedFromWorkspace(sessionId, projectId)
+    }
+  })
+
   const archive = useArchiveFlow({
+    queryClient,
     projectCatalog,
     sessionWorkspace,
     userSelectionEpochRef: presence.userSelectionEpochRef,
     beginUserSelection: presence.beginUserSelection,
     requestSessionLocation: presence.requestSessionLocation,
     settingsButtonRef,
+    showToast: notifications.showToast,
     showWarning: notifications.showWarning,
     showError: notifications.showError,
     purgeSideChatCaches: sideChatFlow.purgeSideChatCaches,
-    onSessionArchived: (sessionId, projectId) => {
-      if (selectedSessionIdRef.current === sessionId) {
-        clearSelectedSessionState()
-      } else if (activeSideChatId === sessionId || previewBackToSideChatId === sessionId) {
-        if (activeSideChatId === sessionId) setActiveSideChatId(undefined)
-        if (previewBackToSideChatId === sessionId) setPreviewBackToSideChatId(undefined)
-        sideChatFlow.setSideChatHandoffKey(undefined)
-      }
-      setSelectedProjectId(projectId)
-    },
+    onSessionArchived: handleSessionRemovedFromWorkspace,
     onProjectArchived: (projectId) => {
       void import('./components/terminal/terminal-view-cache')
         .then((module) => module.disposeProjectTerminalViews(projectId))
@@ -1047,6 +1074,7 @@ function App(): React.JSX.Element {
           }}
           onRecreateSessionWorktree={handleRecreateSessionWorktree}
           onSelectSession={selectSession}
+          onOpenSession={openCrossSession}
           onOpenSessionSettings={(sessionId) => void sessionSettings.openSessionSettings(sessionId)}
           onRetrySessionSettings={(sessionId) =>
             void sessionSettings.openSessionSettings(sessionId)
@@ -1061,6 +1089,8 @@ function App(): React.JSX.Element {
               options?.defaultWorktreeDisposition,
             )
           }
+          onDeleteSession={(sessionId) => void archive.requestDeleteSession(sessionId)}
+          onCopyNotice={notifications.showToast}
           onRenameSession={(sessionId, title) => sessionWorkspace.rename(sessionId, title)}
           onSendMessage={(...args) => conversation.send(...args)}
           onSaveCommentDraft={(input) => conversation.saveCommentDraft(input)}
@@ -1155,6 +1185,19 @@ function App(): React.JSX.Element {
                     ? { onRemove: () => void archive.removeFromSidebar() }
                     : {})}
                   removing={archive.archiveAction?.kind === 'removing'}
+                />
+              ) : null}
+              {archive.deletePreview &&
+              !presence.nativeQuitState &&
+              !presence.nativeAttentionOpen ? (
+                <DeleteSessionConfirmation
+                  preview={archive.deletePreview}
+                  busy={archive.deleteBusy}
+                  error={archive.deleteError}
+                  onCancel={archive.closeDeleteSession}
+                  onConfirm={(worktreeDisposition) =>
+                    void archive.confirmDeleteSession(worktreeDisposition)
+                  }
                 />
               ) : null}
             </>

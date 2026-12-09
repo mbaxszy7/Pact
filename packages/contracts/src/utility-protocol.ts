@@ -314,6 +314,18 @@ import {
   type WorkspaceSearchResult,
 } from './search.js'
 import {
+  resolveLeadHandoffProposalInputSchema,
+  sessionDeleteConfirmInputSchema,
+  sessionDeletePrepareInputSchema,
+  sessionDeletePreviewSchema,
+  sessionDeleteReceiptSchema,
+  type ResolveLeadHandoffProposalInput,
+  type SessionDeleteConfirmInput,
+  type SessionDeletePrepareInput,
+  type SessionDeletePreview,
+  type SessionDeleteReceipt,
+} from './session-control.js'
+import {
   projectWorktreeListInputSchema,
   projectWorktreeOverviewSchema,
   sessionWorktreeBindInputSchema,
@@ -739,6 +751,16 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     requestId: z.string().uuid(),
     input: sessionArchiveInputSchema,
   }),
+  z.strictObject({
+    type: z.literal('session.delete.prepare.request'),
+    requestId: z.string().uuid(),
+    input: sessionDeletePrepareInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('session.delete.confirm.request'),
+    requestId: z.string().uuid(),
+    input: sessionDeleteConfirmInputSchema,
+  }),
   z.object({
     type: z.literal('session-sidebar-hidden.set.request'),
     requestId: z.string().uuid(),
@@ -874,6 +896,11 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     type: z.literal('delegation.policy.revoke.request'),
     requestId: z.string().uuid(),
     input: revokeDelegationPolicyInputSchema,
+  }),
+  z.object({
+    type: z.literal('conversation.resolve-lead-handoff.request'),
+    requestId: z.string().uuid(),
+    input: resolveLeadHandoffProposalInputSchema,
   }),
   z.object({
     type: z.literal('conversation.retry.request'),
@@ -1169,6 +1196,16 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
     type: z.literal('workspace-archive.receipt.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(workspaceArchiveReceiptSchema),
+  }),
+  z.strictObject({
+    type: z.literal('session.delete.prepare.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(sessionDeletePreviewSchema),
+  }),
+  z.strictObject({
+    type: z.literal('session.delete.confirm.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(sessionDeleteReceiptSchema),
   }),
   z.object({
     type: z.literal('skill-document.read.response'),
@@ -1656,6 +1693,29 @@ export const runtimeStartupFailureAckSchema = z.strictObject({
   failureId: z.string().uuid(),
 })
 
+export const sessionCatalogPushEventSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('session-change'),
+    change: sessionCatalogChangeSchema,
+    created: z.boolean().optional(),
+  }),
+  z.strictObject({
+    kind: z.literal('group-mutation'),
+    projectId: z.string().uuid(),
+    mutation: sessionGroupMutationSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('session-deleted'),
+    sessionId: z.string().uuid(),
+    projectId: z.string().uuid(),
+    groupId: z.string().uuid().nullable().optional(),
+    dissolvedGroupId: z.string().uuid().nullable().optional(),
+    groupRevision: z.number().int().nonnegative().optional(),
+    revision: z.number().int().nonnegative(),
+  }),
+])
+export type SessionCatalogPushEvent = z.infer<typeof sessionCatalogPushEventSchema>
+
 export const utilityEventSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('runtime.ready.event') }),
   z.strictObject({
@@ -1676,6 +1736,10 @@ export const utilityEventSchema = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('session.notification.event'),
     event: sessionNotificationEventSchema,
+  }),
+  z.strictObject({
+    type: z.literal('session-catalog.push.event'),
+    event: sessionCatalogPushEventSchema,
   }),
   z.strictObject({
     type: z.literal('terminal.output.event'),
@@ -1789,6 +1853,8 @@ export interface DesktopBridge {
     worktreeDisposition?: SessionWorktreeArchiveDisposition,
   ): Promise<RpcResult<SessionCatalogChange>>
   restoreSession(sessionId: string): Promise<RpcResult<SessionCatalogChange>>
+  prepareDeleteSession?(input: SessionDeletePrepareInput): Promise<RpcResult<SessionDeletePreview>>
+  confirmDeleteSession?(input: SessionDeleteConfirmInput): Promise<RpcResult<SessionDeleteReceipt>>
   listProjectWorktrees?(
     input: ProjectWorktreeListInput,
   ): Promise<RpcResult<ProjectWorktreeOverview>>
@@ -1810,6 +1876,7 @@ export interface DesktopBridge {
     input: SessionSidebarHiddenInput,
   ): Promise<RpcResult<SessionCatalogChange>>
   setSessionPinned?(input: SessionPinInput): Promise<RpcResult<SessionCatalogChange>>
+  onSessionCatalogChanged?(listener: (event: SessionCatalogPushEvent) => void): () => void
   getProjectSessionDefaultsEditorState?(
     input: ProjectSessionDefaultsGetInput,
   ): Promise<RpcResult<ProjectSessionDefaultsEditorState>>
@@ -1848,6 +1915,9 @@ export interface DesktopBridge {
   ): Promise<RpcResult<ConversationPatch>>
   respondRoleDelegation(input: RoleDelegationRespondInput): Promise<RpcResult<ConversationPatch>>
   revokeDelegationPolicy(input: RevokeDelegationPolicyInput): Promise<RpcResult<ConversationPatch>>
+  resolveLeadHandoffProposal(
+    input: ResolveLeadHandoffProposalInput,
+  ): Promise<RpcResult<ConversationPatch>>
   getConversation(input: ConversationGetInput): Promise<RpcResult<ConversationPage>>
   setConversationInterest(
     sessionId: string | readonly string[] | null,

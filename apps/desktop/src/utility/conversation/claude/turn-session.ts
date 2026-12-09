@@ -24,6 +24,7 @@ import {
 import {
   LEAD_ROLE_ID,
   PACT_MCP_SERVER_NAMES,
+  SESSION_CONTROL_READ_TOOL_NAMES,
   collaborationAskMode,
   collaborationOpenPlanPublishAllowed,
   collaborationPlanRetentionAllowed,
@@ -131,6 +132,10 @@ export class ClaudeTurnSession {
   private readonly effectivePermissionMode: SessionPermissionMode | undefined
   private readonly mcpServerName: PactMcpServerName
   private readonly delegateRoleAllowed: boolean
+  private readonly sessionControlReadAllowed: boolean
+  private readonly sessionControlCreateOrMessageAllowed: boolean
+  private readonly sessionControlOrganizeAllowed: boolean
+  private readonly sessionControlProposeLeadHandoffAllowed: boolean
   private readonly showReasoningSummaries: boolean
 
   private readonly sessionScope = new TurnResourceScope()
@@ -149,6 +154,10 @@ export class ClaudeTurnSession {
   private readonly retentionToolName: string
   private readonly publishPlanToolName: string
   private readonly delegateRoleToolName: string
+  private readonly sessionControlReadToolNames: readonly string[]
+  private readonly sessionControlCreateOrMessageToolNames: readonly string[]
+  private readonly sessionControlOrganizeToolName: string
+  private readonly sessionControlProposeLeadHandoffToolName: string
 
   private readonly actorExitWaiters = new Set<() => void>()
   private actorExitCode: number | null = null
@@ -166,6 +175,7 @@ export class ClaudeTurnSession {
   private terminalOutcome: 'completed' | 'failed' | 'interrupted' | undefined
   private currentRequestMatched = false
   private foregroundReleased = false
+  private readonly sessionControlAbort = new AbortController()
   private nativeNotStarted = false
   private inputWithheldError: NativeInputWithheldError | undefined
   private observedBackgroundActivity = false
@@ -298,13 +308,45 @@ export class ClaudeTurnSession {
       roleId: input.roleId,
       subagentDepth: input.subagentDepth,
       hasReviewTool: this.nativeReview || this.nativeInputResult,
+      isSideChat: input.isSideChat,
+      delegationId: input.delegationId,
     })
     this.delegateRoleAllowed =
       this.mcpServerName === PACT_MCP_SERVER_NAMES.lead &&
+      !input.isSideChat &&
+      !input.delegationId &&
       (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
       (input.subagentDepth ?? 0) === 0 &&
       typeof input.host?.workflow?.validateDelegation === 'function' &&
       typeof input.host?.workflow?.enqueueDelegation === 'function'
+    this.sessionControlReadAllowed =
+      !input.isSideChat &&
+      !input.delegationId &&
+      (input.subagentDepth ?? 0) === 0 &&
+      (this.mcpServerName === PACT_MCP_SERVER_NAMES.lead ||
+        this.mcpServerName === PACT_MCP_SERVER_NAMES.specialistDirect) &&
+      Boolean(input.host?.sessionControl)
+    this.sessionControlCreateOrMessageAllowed =
+      this.mcpServerName === PACT_MCP_SERVER_NAMES.lead &&
+      !input.isSideChat &&
+      !input.delegationId &&
+      (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
+      (input.subagentDepth ?? 0) === 0 &&
+      input.host?.sessionControl?.canCreateOrMessage === true
+    this.sessionControlOrganizeAllowed =
+      this.mcpServerName === PACT_MCP_SERVER_NAMES.lead &&
+      !input.isSideChat &&
+      !input.delegationId &&
+      (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
+      (input.subagentDepth ?? 0) === 0 &&
+      input.host?.sessionControl?.canOrganize === true
+    this.sessionControlProposeLeadHandoffAllowed =
+      this.mcpServerName === PACT_MCP_SERVER_NAMES.specialistDirect &&
+      !input.isSideChat &&
+      !input.delegationId &&
+      (input.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID &&
+      (input.subagentDepth ?? 0) === 0 &&
+      input.host?.sessionControl?.canProposeLeadHandoff === true
 
     this.titleToolName = `mcp__${this.mcpServerName}__publish_session_title`
     this.reviewToolName = `mcp__${this.mcpServerName}__submit_review`
@@ -312,6 +354,15 @@ export class ClaudeTurnSession {
     this.retentionToolName = `mcp__${this.mcpServerName}__retain_current_plan`
     this.publishPlanToolName = `mcp__${this.mcpServerName}__publish_plan`
     this.delegateRoleToolName = `mcp__${this.mcpServerName}__delegate_role`
+    this.sessionControlReadToolNames = SESSION_CONTROL_READ_TOOL_NAMES.map(
+      (name) => `mcp__${this.mcpServerName}__${name}`,
+    )
+    this.sessionControlCreateOrMessageToolNames = [
+      `mcp__${this.mcpServerName}__create_session`,
+      `mcp__${this.mcpServerName}__send_session_message`,
+    ]
+    this.sessionControlOrganizeToolName = `mcp__${this.mcpServerName}__organize_session`
+    this.sessionControlProposeLeadHandoffToolName = `mcp__${this.mcpServerName}__propose_lead_session_action`
 
     // Register base teardowns bottom-to-top in LIFO order so controller cleanup always runs last.
     runtime.activeControllers.add(this.abortController)
@@ -371,6 +422,10 @@ export class ClaudeTurnSession {
       allowLeadInteractiveQuestions: this.allowLeadInteractiveQuestions,
       allowReadOnlySubagents: this.allowReadOnlySubagents,
       delegateRoleAllowed: this.delegateRoleAllowed,
+      sessionControlReadAllowed: this.sessionControlReadAllowed,
+      sessionControlCreateOrMessageAllowed: this.sessionControlCreateOrMessageAllowed,
+      sessionControlOrganizeAllowed: this.sessionControlOrganizeAllowed,
+      sessionControlProposeLeadHandoffAllowed: this.sessionControlProposeLeadHandoffAllowed,
       peerServerName: this.mcpServerName,
       titleToolName: this.titleToolName,
       reviewToolName: this.reviewToolName,
@@ -382,7 +437,8 @@ export class ClaudeTurnSession {
       permissionWait: this.permissionWait,
       signal,
       observationSignal: this.observation.signal,
-      isTerminalOrReleased: () => this.terminalKnown || this.transportReleased,
+      isTerminalOrReleased: () =>
+        this.terminalKnown || this.transportReleased || this.foregroundReleased,
       getProjectionFailure: () => this.projectionFailure,
       setProjectionFailure: (failure) => {
         this.projectionFailure = failure
@@ -1152,12 +1208,20 @@ export class ClaudeTurnSession {
       nativeRetention: this.nativeRetention,
       leadReadOnly: this.effectiveReadOnly && this.isLeadRoot,
       delegateRoleAllowed: this.delegateRoleAllowed,
+      sessionControlReadAllowed: this.sessionControlReadAllowed,
+      sessionControlCreateOrMessageAllowed: this.sessionControlCreateOrMessageAllowed,
+      sessionControlOrganizeAllowed: this.sessionControlOrganizeAllowed,
+      sessionControlProposeLeadHandoffAllowed: this.sessionControlProposeLeadHandoffAllowed,
+      consumeAdmittedSessionControlCall: (toolUseId, toolName, rawInput) =>
+        this.planCapture.consumeAdmittedSessionControlCall(toolUseId, toolName, rawInput),
+      sessionControlSignal: this.sessionControlAbort.signal,
       openPlanPublish: this.planCapture.openPlanPublish,
       permissionWait: this.permissionWait,
       isRetired: () =>
         this.runtime.disposed ||
         this.transportReleased ||
         this.terminalKnown ||
+        this.foregroundReleased ||
         this.signal.aborted,
       canRetainPlan: () =>
         !this.runtime.disposed &&
@@ -1239,7 +1303,11 @@ export class ClaudeTurnSession {
           ...(this.input.promptEnvelope.requestSessionTitle ||
           this.workflow ||
           this.hasSourceReader ||
-          this.delegateRoleAllowed
+          this.delegateRoleAllowed ||
+          this.sessionControlReadAllowed ||
+          this.sessionControlCreateOrMessageAllowed ||
+          this.sessionControlOrganizeAllowed ||
+          this.sessionControlProposeLeadHandoffAllowed
             ? {
                 allowedTools: [
                   ...(this.input.promptEnvelope.requestSessionTitle &&
@@ -1260,6 +1328,16 @@ export class ClaudeTurnSession {
                     ? [this.publishPlanToolName]
                     : []),
                   ...(this.delegateRoleAllowed ? [this.delegateRoleToolName] : []),
+                  ...(this.sessionControlReadAllowed ? this.sessionControlReadToolNames : []),
+                  ...(this.sessionControlCreateOrMessageAllowed
+                    ? this.sessionControlCreateOrMessageToolNames
+                    : []),
+                  ...(this.sessionControlOrganizeAllowed
+                    ? [this.sessionControlOrganizeToolName]
+                    : []),
+                  ...(this.sessionControlProposeLeadHandoffAllowed
+                    ? [this.sessionControlProposeLeadHandoffToolName]
+                    : []),
                   ...(this.hasSourceReader
                     ? [`mcp__${this.mcpServerName}__read_collaboration_source`]
                     : []),
@@ -1326,7 +1404,11 @@ export class ClaudeTurnSession {
           ...(this.workflow ||
           this.input.promptEnvelope.requestSessionTitle ||
           this.hasSourceReader ||
-          this.delegateRoleAllowed
+          this.delegateRoleAllowed ||
+          this.sessionControlReadAllowed ||
+          this.sessionControlCreateOrMessageAllowed ||
+          this.sessionControlOrganizeAllowed ||
+          this.sessionControlProposeLeadHandoffAllowed
             ? { mcpServers: { [this.mcpServerName]: peerServer } }
             : {}),
           persistSession: true,
@@ -1642,6 +1724,8 @@ export class ClaudeTurnSession {
       this.confirmPermissionInput?.(false)
       if (!this.terminalKnown || !this.nativeWork.active || this.iteratorDone) this.closeInput()
       this.foregroundReleased = true
+      this.sessionControlAbort.abort()
+      this.planCapture.clearAdmittedSessionControlCalls()
       const emptyRejectedOwner =
         this.nativeNotStarted &&
         !this.inputWithheldError &&
