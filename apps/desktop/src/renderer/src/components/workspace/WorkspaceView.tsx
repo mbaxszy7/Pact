@@ -33,7 +33,11 @@ import type {
   WorkspaceSearchHit,
 } from '@pact/contracts'
 
-import { MAX_PROJECT_SCRIPT_TAIL_BYTES, type SkillSelection } from '@pact/contracts'
+import {
+  MAX_TERMINAL_ATTACHMENTS_PER_MESSAGE,
+  MAX_TERMINAL_ATTACHMENT_TAIL_BYTES,
+  type SkillSelection,
+} from '@pact/contracts'
 
 import type {
   CreateFileCommentOptions,
@@ -81,11 +85,11 @@ import {
 import { WorkspaceSearchModal } from '../search/WorkspaceSearchModal'
 import { SessionSettingsPanel } from '../settings/session/SessionSettingsPanel'
 import {
-  formatTerminalFailureDraft,
   ProjectScriptsModal,
   useProjectScripts,
   type ProjectScriptsController,
 } from '../terminal/ProjectScriptsControl'
+import { focusTerminalView } from '../terminal/terminal-view-cache'
 import { TerminalPanel } from '../terminal/TerminalPanel'
 import {
   useWorkspaceTerminals,
@@ -206,6 +210,16 @@ interface WorkspaceViewProps {
   onAddConversationImages?: ConversationFlow['addComposerImages'] | undefined
   onChooseConversationImages?: ConversationFlow['chooseComposerImages'] | undefined
   onRemoveConversationImage?: ConversationFlow['removeComposerImage'] | undefined
+  conversationComposerTerminals?: ConversationFlow['composerTerminals'] | undefined
+  onAddConversationTerminalAttachment?:
+    | ConversationFlow['addComposerTerminalAttachment']
+    | undefined
+  onUpdateConversationTerminalAttachment?:
+    | ConversationFlow['updateComposerTerminalAttachment']
+    | undefined
+  onRemoveConversationTerminalAttachment?:
+    | ConversationFlow['removeComposerTerminalAttachment']
+    | undefined
   conversationComposer: string
   conversationComposerMention?: ConversationComposerMention | undefined
   conversationComposerRoute?: import('../conversation/composer-document').ComposerDocument['route']
@@ -456,19 +470,10 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   const registerShowCurrentPlan = useCallback((fn: (() => void) | undefined): void => {
     showCurrentPlanHandlerRef.current = fn
   }, [])
-  const appendTerminalDraftHandlerRef = useRef<
-    import('../conversation/conversation-view-helpers').AppendTerminalDraftHandler | undefined
-  >(undefined)
-  const registerAppendTerminalDraft = useCallback(
-    (
-      fn:
-        | import('../conversation/conversation-view-helpers').AppendTerminalDraftHandler
-        | undefined,
-    ): void => {
-      appendTerminalDraftHandlerRef.current = fn
-    },
-    [],
-  )
+  const canAttachTerminalRef = useRef<(() => boolean) | undefined>(undefined)
+  const registerCanAttachTerminal = useCallback((fn: (() => boolean) | undefined): void => {
+    canAttachTerminalRef.current = fn
+  }, [])
   const [uncommittedChangesSessionId, setUncommittedChangesSessionId] = useState<
     string | undefined
   >()
@@ -738,6 +743,10 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     activeProject?.id,
     restoreFocusAfterTerminalCollapse,
   )
+  const terminalsByProjectRef = useRef(workspaceTerminals.terminalsByProject)
+  useLayoutEffect(() => {
+    terminalsByProjectRef.current = workspaceTerminals.terminalsByProject
+  }, [workspaceTerminals.terminalsByProject])
   const projectScripts = useProjectScripts(activeProject?.id)
   const runningScriptRef = useRef(false)
   const fixingErrorRef = useRef(false)
@@ -746,7 +755,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     selectedSessionIdRef.current = selectedSession?.id
   }, [selectedSession?.id])
 
-  const { onNotice } = props
+  const { onNotice, onAddConversationTerminalAttachment } = props
   const canEditConversationComposer = Boolean(
     selectedSession &&
     props.agentActionsEnabled &&
@@ -779,8 +788,13 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
       if (
         !targetSessionId ||
         fixingErrorRef.current ||
+        !onAddConversationTerminalAttachment ||
         typeof window.pact?.readTerminalTail !== 'function'
       ) {
+        return
+      }
+      if (!canAttachTerminalRef.current?.()) {
+        onNotice(t('scripts.error.draft_locked'))
         return
       }
       const startNavEpoch = workspaceTerminals.getProjectNavEpoch(terminal.projectId)
@@ -789,40 +803,63 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
       try {
         const result = await window.pact.readTerminalTail({
           terminalId: terminal.id,
-          maxBytes: MAX_PROJECT_SCRIPT_TAIL_BYTES,
+          maxBytes: MAX_TERMINAL_ATTACHMENT_TAIL_BYTES,
         })
         if (!result.ok) {
           onNotice(result.error.message || t('scripts.error.read_tail_failed'))
           return
         }
         if (selectedSessionIdRef.current !== targetSessionId) return
-        const terminalTitle = terminal.defaultTitleIndex
-          ? t('placeholder.terminal', { index: String(terminal.defaultTitleIndex) })
-          : terminal.title
-        const block = formatTerminalFailureDraft(
-          {
-            command: scriptRun?.command,
-            terminalTitle,
-            exitCode: result.value.exitCode,
-            text: result.value.text,
-            truncated: result.value.truncated,
-          },
-          t,
-        )
-        const navEpochMatches =
-          workspaceTerminals.getProjectNavEpoch(terminal.projectId) === startNavEpoch
-        const outcome =
-          appendTerminalDraftHandlerRef.current?.(block, {
-            preserveExternalFocus: !navEpochMatches,
-          }) ?? 'locked'
-        if (outcome === 'too_large') {
-          onNotice(t('scripts.error.draft_too_large'))
-          return
-        }
-        if (outcome !== 'applied') {
+        if (!canAttachTerminalRef.current?.()) {
           onNotice(t('scripts.error.draft_locked'))
           return
         }
+        const latestTerminal =
+          terminalsByProjectRef.current[terminal.projectId]?.find(
+            (item) => item.id === terminal.id,
+          ) ?? terminal
+        const terminalTitle = latestTerminal.defaultTitleIndex
+          ? t('placeholder.terminal', { index: String(latestTerminal.defaultTitleIndex) })
+          : latestTerminal.title
+        const command =
+          scriptRun?.command ||
+          latestTerminal.foregroundCommand ||
+          latestTerminal.lastCommand ||
+          undefined
+        const outcome = onAddConversationTerminalAttachment(
+          {
+            terminalId: latestTerminal.id,
+            title: terminalTitle,
+            ...(latestTerminal.defaultTitleIndex
+              ? { defaultTitleIndex: latestTerminal.defaultTitleIndex }
+              : {}),
+            cwd: latestTerminal.cwd,
+            ...(latestTerminal.worktreeBranch !== undefined
+              ? { worktreeBranch: latestTerminal.worktreeBranch }
+              : {}),
+            ...(command ? { command } : {}),
+            state: latestTerminal.state,
+            exitCode: result.value.exitCode ?? latestTerminal.exitCode ?? null,
+            inputEpoch: latestTerminal.inputEpoch,
+            capturedText: result.value.text,
+            capturedTruncated: result.value.truncated,
+            capturedAt: new Date().toISOString(),
+            tailStatus: 'ready',
+          },
+          targetSessionId,
+        )
+        if (outcome === 'limit') {
+          onNotice(
+            t('conversation.terminal.max_attached', { max: MAX_TERMINAL_ATTACHMENTS_PER_MESSAGE }),
+          )
+          return
+        }
+        if (outcome === 'locked') {
+          onNotice(t('scripts.error.draft_locked'))
+          return
+        }
+        const navEpochMatches =
+          workspaceTerminals.getProjectNavEpoch(terminal.projectId) === startNavEpoch
         if (navEpochMatches) {
           workspaceTerminals.unmaximizeIfCurrent(terminal.projectId, startNavEpoch)
           window.requestAnimationFrame(() => {
@@ -850,7 +887,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
         setFixingErrorTerminalId((curr) => (curr === terminal.id ? undefined : curr))
       }
     },
-    [onNotice, selectedSession?.id, t, workspaceTerminals],
+    [onAddConversationTerminalAttachment, onNotice, selectedSession?.id, t, workspaceTerminals],
   )
 
   const manageScriptsOpen = Boolean(
@@ -1640,7 +1677,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
             activeProject={activeProject}
             isChangesActive={isInspectorOpen && effectiveActiveTab === 'changes'}
             onRegisterShowCurrentPlan={registerShowCurrentPlan}
-            onRegisterAppendTerminalDraft={registerAppendTerminalDraft}
+            onRegisterCanAttachTerminal={registerCanAttachTerminal}
             onRequestRestoreCheckpoint={handleRequestRestoreCheckpoint}
             onUndoWorkspaceChanges={handleUndoWorkspaceChangesWithRefresh}
             onUndoWorkspaceFile={handleUndoWorkspaceFileWithRefresh}
@@ -1734,7 +1771,7 @@ function WorkspaceContentWithTerminals({
   activeProject,
   isChangesActive,
   onRegisterShowCurrentPlan,
-  onRegisterAppendTerminalDraft,
+  onRegisterCanAttachTerminal,
   onRequestRestoreCheckpoint,
   onUndoWorkspaceChanges,
   onUndoWorkspaceFile,
@@ -1756,9 +1793,7 @@ function WorkspaceContentWithTerminals({
   activeProject: Project | undefined
   isChangesActive: boolean
   onRegisterShowCurrentPlan: (fn: (() => void) | undefined) => void
-  onRegisterAppendTerminalDraft: (
-    fn: import('../conversation/conversation-view-helpers').AppendTerminalDraftHandler | undefined,
-  ) => void
+  onRegisterCanAttachTerminal: (fn: (() => boolean) | undefined) => void
   onRequestRestoreCheckpoint: (
     checkpointId: string,
     options?: { fromForkedDivider?: boolean },
@@ -1813,6 +1848,29 @@ function WorkspaceContentWithTerminals({
     return [...ids]
   }, [props.projects, workspaceTerminals.uiByProject, workspaceTerminals.terminalsByProject])
 
+  const activeTerminalOpenRef = useRef(activeTerminalVisible)
+  useLayoutEffect(() => {
+    activeTerminalOpenRef.current = activeTerminalVisible
+  }, [activeTerminalVisible])
+  const handleFocusTerminal = useCallback(
+    (terminalId: string) => {
+      if (!activeProjectId) return
+      workspaceTerminals.selectTerminalTab(activeProjectId, terminalId)
+      if (!activeTerminalOpenRef.current) {
+        void workspaceTerminals.openProjectTerminal(activeProjectId)
+      } else {
+        window.requestAnimationFrame(() => {
+          focusTerminalView(terminalId)
+        })
+      }
+    },
+    [activeProjectId, workspaceTerminals],
+  )
+  const activeProjectTerminals =
+    selectedSession && activeProjectId && selectedSession.projectId === activeProjectId
+      ? workspaceTerminals.terminalsByProject[activeProjectId]
+      : undefined
+
   return (
     <div ref={terminalHostContainerRef} className="flex h-full min-h-0 flex-col overflow-hidden">
       <div
@@ -1830,7 +1888,9 @@ function WorkspaceContentWithTerminals({
               isChangesActive={isChangesActive}
               terminalMaximized={activeTerminalMaximized}
               onRegisterShowCurrentPlan={onRegisterShowCurrentPlan}
-              onRegisterAppendTerminalDraft={onRegisterAppendTerminalDraft}
+              onRegisterCanAttachTerminal={onRegisterCanAttachTerminal}
+              projectTerminals={activeProjectTerminals}
+              onFocusTerminal={activeProjectId ? handleFocusTerminal : undefined}
               onRequestRestoreCheckpoint={onRequestRestoreCheckpoint}
               onUndoWorkspaceChanges={onUndoWorkspaceChanges}
               onUndoWorkspaceFile={onUndoWorkspaceFile}
@@ -1931,6 +1991,11 @@ function WorkspaceContentWithTerminals({
                 ? onFixTerminalError
                 : undefined
             }
+            onAttachContext={
+              isCurrentProject && onFixTerminalError && selectedSession?.projectId === projectId
+                ? (terminal) => onFixTerminalError(terminal)
+                : undefined
+            }
             fixingError={Boolean(fixingErrorTerminalId)}
           />
         )
@@ -1949,7 +2014,9 @@ function WorkspaceContent({
   isChangesActive,
   terminalMaximized,
   onRegisterShowCurrentPlan,
-  onRegisterAppendTerminalDraft,
+  onRegisterCanAttachTerminal,
+  projectTerminals,
+  onFocusTerminal,
   onRequestRestoreCheckpoint,
   onUndoWorkspaceChanges,
   onUndoWorkspaceFile,
@@ -1964,9 +2031,9 @@ function WorkspaceContent({
   isChangesActive: boolean
   terminalMaximized: boolean
   onRegisterShowCurrentPlan: (fn: (() => void) | undefined) => void
-  onRegisterAppendTerminalDraft: (
-    fn: import('../conversation/conversation-view-helpers').AppendTerminalDraftHandler | undefined,
-  ) => void
+  onRegisterCanAttachTerminal: (fn: (() => boolean) | undefined) => void
+  projectTerminals?: readonly TerminalSummary[] | undefined
+  onFocusTerminal?: ((terminalId: string) => void) | undefined
   onRequestRestoreCheckpoint: (
     checkpointId: string,
     options?: { fromForkedDivider?: boolean },
@@ -2051,7 +2118,7 @@ function WorkspaceContent({
               planRestoreFocusRef={planPane.restoreFocusRef}
               showPlanHeaderButton={false}
               onRegisterShowCurrentPlan={onRegisterShowCurrentPlan}
-              onRegisterAppendTerminalDraft={onRegisterAppendTerminalDraft}
+              onRegisterCanAttachTerminal={onRegisterCanAttachTerminal}
               onPlanAvailable={planPane.onAvailable}
               onOpenPlan={planPane.onOpen}
               onClosePlan={planPane.onClose}
@@ -2073,6 +2140,12 @@ function WorkspaceContent({
               onAddComposerImages={props.onAddConversationImages}
               onChooseComposerImages={props.onChooseConversationImages}
               onRemoveComposerImage={props.onRemoveConversationImage}
+              composerTerminals={props.conversationComposerTerminals}
+              onAddComposerTerminalAttachment={props.onAddConversationTerminalAttachment}
+              onUpdateComposerTerminalAttachment={props.onUpdateConversationTerminalAttachment}
+              onRemoveComposerTerminalAttachment={props.onRemoveConversationTerminalAttachment}
+              projectTerminals={projectTerminals}
+              onFocusTerminal={onFocusTerminal}
               onComposerChange={props.onConversationComposerChange}
               onComposerDocumentChange={props.onConversationComposerDocumentChange}
               onOpenSkillDocument={props.onOpenSkillDocument}

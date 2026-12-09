@@ -318,6 +318,8 @@ const PACT_SEMANTIC_ARG_KEYS = new Set([
   'draftInstruction',
   'targetProjectId',
   'crossProject',
+  'terminalId',
+  'maxBytes',
 ])
 
 const AGY_CANONICAL_HASH_MAX_DEPTH = 12

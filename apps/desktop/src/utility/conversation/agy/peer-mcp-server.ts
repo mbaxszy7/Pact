@@ -20,10 +20,12 @@ import {
   type PactMcpServerName,
   createSessionToolInputSchema,
   listSessionsToolInputSchema,
+  listTerminalsToolInputSchema,
   organizeSessionToolInputSchema,
   proposeLeadSessionActionToolInputSchema,
   readPactLogsToolInputSchema,
   readSessionToolInputSchema,
+  readTerminalToolInputSchema,
   sendSessionMessageToolInputSchema,
   buildBoundedNativePlanId,
   codexCollaborationSourceWireReadSchema,
@@ -215,6 +217,8 @@ export class AgyRunMcpServer {
       this.allowedToolNames.add('list_sessions')
       this.allowedToolNames.add('read_session')
       this.allowedToolNames.add('read_pact_logs')
+      this.allowedToolNames.add('list_terminals')
+      this.allowedToolNames.add('read_terminal')
     }
     if (isMainLeadRoot && config.sessionControl?.canCreateOrMessage === true) {
       this.allowedToolNames.add('create_session')
@@ -471,6 +475,12 @@ export class AgyRunMcpServer {
       contracts.push(
         `${prefix}read_pact_logs({ sessionId?: uuid, runId?: uuid, agentId?: "claude"|"codex"|"agy", level?: "debug"|"info"|"warn"|"error", operation?: string, since?: iso8601, limit?: integer(1..100), includeRunFailures?: boolean })`,
       )
+    }
+    if (this.allowedToolNames.has('list_terminals')) {
+      contracts.push(`${prefix}list_terminals({})`)
+    }
+    if (this.allowedToolNames.has('read_terminal')) {
+      contracts.push(`${prefix}read_terminal({ terminalId: uuid, maxBytes?: integer(256..24576) })`)
     }
     if (this.allowedToolNames.has('create_session')) {
       contracts.push(
@@ -885,6 +895,22 @@ export class AgyRunMcpServer {
         description:
           'Read recent bounded structured Pact diagnostic log entries (newest first, <= 100 rows / <= 32 KiB) and sanitized run failure summaries. Read-only.',
         inputSchema: readPactLogsToolInputSchema.toJSONSchema(),
+      })
+    }
+    if (this.allowedToolNames.has('list_terminals')) {
+      tools.push({
+        name: 'list_terminals',
+        description:
+          'List open terminals in the current Pact project (<= 8) with id, title, cwd, worktreeBranch, state, foregroundCommand, and exitCode. Read-only.',
+        inputSchema: listTerminalsToolInputSchema.toJSONSchema(),
+      })
+    }
+    if (this.allowedToolNames.has('read_terminal')) {
+      tools.push({
+        name: 'read_terminal',
+        description:
+          'Read the latest bounded ANSI-stripped tail output (<= 24 KiB, tagged as untrusted terminal data) of an open terminal in the current Pact project by terminalId. Use when an attached snapshot is truncated or a live terminal has newer output. Strictly read-only.',
+        inputSchema: readTerminalToolInputSchema.toJSONSchema(),
       })
     }
     if (this.allowedToolNames.has('create_session')) {
@@ -1438,7 +1464,9 @@ export class AgyRunMcpServer {
     if (
       toolName === 'list_sessions' ||
       toolName === 'read_session' ||
-      toolName === 'read_pact_logs'
+      toolName === 'read_pact_logs' ||
+      toolName === 'list_terminals' ||
+      toolName === 'read_terminal'
     ) {
       const port = this.config.sessionControl
       if (!port || this.config.isSideChat || Boolean(this.config.delegationId)) {
@@ -1459,7 +1487,11 @@ export class AgyRunMcpServer {
             ? await port.listSessions(rawArgs, callAbort.signal)
             : toolName === 'read_session'
               ? await port.readSession(rawArgs, callAbort.signal)
-              : await port.readPactLogs(rawArgs, callAbort.signal)
+              : toolName === 'read_pact_logs'
+                ? await port.readPactLogs(rawArgs, callAbort.signal)
+                : toolName === 'list_terminals'
+                  ? await port.listTerminals(rawArgs, callAbort.signal)
+                  : await port.readTerminal(rawArgs, callAbort.signal)
         if (
           callAbort.signal.aborted ||
           !this.correlator.isOwnerCallAlive(liveClaim.ownerKey) ||

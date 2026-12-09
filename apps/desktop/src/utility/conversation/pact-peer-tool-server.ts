@@ -12,12 +12,14 @@ import {
   PACT_MCP_SERVER_NAMES,
   type PactMcpServerName,
   listSessionsToolInputSchema,
+  listTerminalsToolInputSchema,
   createSessionToolInputSchema,
   sendSessionMessageToolInputSchema,
   organizeSessionToolInputSchema,
   proposeLeadSessionActionToolInputSchema,
   readPactLogsToolInputSchema,
   readSessionToolInputSchema,
+  readTerminalToolInputSchema,
   collaborationSourceWireReadSchema,
   collaborationSourceAnyReadSchema,
   codexCollaborationSourceWireReadSchema,
@@ -1320,6 +1322,32 @@ export class PactPeerToolServer {
                     openWorldHint: false,
                   },
                 },
+                {
+                  name: 'list_terminals',
+                  agyEnabled: allowSessionControlReadListing,
+                  description:
+                    'List open terminals in the current Pact project (<= 8) with id, title, cwd, worktreeBranch, state, foregroundCommand, and exitCode. Read-only.',
+                  inputSchema: listTerminalsToolInputSchema.toJSONSchema(),
+                  annotations: {
+                    readOnlyHint: true,
+                    destructiveHint: false,
+                    idempotentHint: true,
+                    openWorldHint: false,
+                  },
+                },
+                {
+                  name: 'read_terminal',
+                  agyEnabled: allowSessionControlReadListing,
+                  description:
+                    'Read the latest bounded ANSI-stripped tail output (<= 24 KiB, tagged as untrusted terminal data) of an open terminal in the current Pact project by terminalId. Use when an attached snapshot is truncated or a live terminal has newer output. Strictly read-only.',
+                  inputSchema: readTerminalToolInputSchema.toJSONSchema(),
+                  annotations: {
+                    readOnlyHint: true,
+                    destructiveHint: false,
+                    idempotentHint: true,
+                    openWorldHint: false,
+                  },
+                },
               ]
             : []),
           ...(allowSessionControlWriteCatalog
@@ -1387,6 +1415,8 @@ export class PactPeerToolServer {
           'list_sessions',
           'read_session',
           'read_pact_logs',
+          'list_terminals',
+          'read_terminal',
           'create_session',
           'send_session_message',
           'organize_session',
@@ -1956,7 +1986,13 @@ export class PactPeerToolServer {
             },
           }
         }
-        if (name === 'list_sessions' || name === 'read_session' || name === 'read_pact_logs') {
+        if (
+          name === 'list_sessions' ||
+          name === 'read_session' ||
+          name === 'read_pact_logs' ||
+          name === 'list_terminals' ||
+          name === 'read_terminal'
+        ) {
           const makeSessionControlError = (
             code: 'unauthorized_caller' | 'unavailable',
             message: string,
@@ -2003,7 +2039,11 @@ export class PactPeerToolServer {
               ? await turn.sessionControl.listSessions(args, requestSignal)
               : name === 'read_session'
                 ? await turn.sessionControl.readSession(args, requestSignal)
-                : await turn.sessionControl.readPactLogs(args, requestSignal)
+                : name === 'read_pact_logs'
+                  ? await turn.sessionControl.readPactLogs(args, requestSignal)
+                  : name === 'list_terminals'
+                    ? await turn.sessionControl.listTerminals(args, requestSignal)
+                    : await turn.sessionControl.readTerminal(args, requestSignal)
           if (turn !== this.turn) {
             return makeSessionControlError(
               'unauthorized_caller',

@@ -12,6 +12,8 @@ import {
   DIAGNOSTIC_LOG_READ_TIMEOUT_MS,
   LEAD_HANDOFF_PROPOSAL_MAX_BYTES,
   LEAD_ROLE_ID,
+  MAX_MCP_TERMINAL_TAIL_BYTES,
+  MAX_TERMINALS_PER_PROJECT,
   SESSION_CONTROL_CREATE_MAX_PER_TURN,
   SESSION_CONTROL_LOGS_MAX_BYTES,
   SESSION_CONTROL_LOGS_MAX_ROWS,
@@ -21,29 +23,35 @@ import {
   SESSION_CONTROL_PAIR_WINDOW_MS,
   SESSION_CONTROL_RUN_FAILURES_MAX_ITEMS,
   SESSION_CONTROL_SEND_MAX_PER_TURN,
+  SESSION_CONTROL_UNTRUSTED_TERMINAL_NOTICE,
   clampCreatedSessionPermissionMode,
   createSessionToolInputSchema,
   defaultLeadPermissionMode,
   listSessionsToolInputSchema,
+  listTerminalsToolInputSchema,
   organizeSessionToolInputSchema,
   permissionModePrivilegeRank,
   proposeLeadSessionActionToolInputSchema,
   readPactLogsToolInputSchema,
   readSessionToolInputSchema,
+  readTerminalToolInputSchema,
   sendSessionMessageToolInputSchema,
   type ConversationPatch,
   type CreateSessionToolResult,
   type DefaultSessionSettings,
   type ListSessionsToolResult,
+  type ListTerminalsToolResult,
   type OrganizeSessionToolResult,
   type OriginCrossSession,
   type ProposeLeadSessionActionToolResult,
   type ReadPactLogsToolResult,
   type ReadSessionToolResult,
+  type ReadTerminalToolResult,
   type SendSessionMessageToolResult,
   type SessionCatalogPushEvent,
   type SessionControlActionSummary,
   type SessionControlOrganizeChange,
+  type SessionControlTerminalSummary,
   type SessionControlToolError,
   type SessionPermissionMode,
 } from '@pact/contracts'
@@ -52,9 +60,13 @@ import type {
   PreparedNewWorktree,
   SessionWorktreeManager,
 } from '../session-worktree/session-worktree-manager'
+import type { ConversationTerminalCoordinator } from './conversation-types'
 import type { DiagnosticLogReaderFn } from './diagnostic-log-client'
 
+import { sliceTerminalTailUtf8, stripTerminalAnsiAndControl } from './conversation-types'
+
 const CREATE_WORKTREE_MCP_TIMEOUT_MS = 6_000
+const TERMINAL_MCP_READ_TIMEOUT_MS = 6_000
 const CROSS_SESSION_BODY_OWNER = 'pact:session-control'
 const PAUSED_PRIVILEGE_REASON =
   'Received from a lower-permission session. Resume in this session when ready.'
@@ -83,6 +95,7 @@ export interface SessionControlToolBrokerDeps {
   readonly projects?: ProjectCatalogRepository | undefined
   readonly defaultSettings?: DefaultSessionSettingsRepository | undefined
   readonly sessionWorktrees?: SessionWorktreeManager | undefined
+  readonly terminals?: ConversationTerminalCoordinator | undefined
   readonly readDiagnosticLogs?: DiagnosticLogReaderFn | undefined
   readonly publishPatch?: ((patch: ConversationPatch) => void) | undefined
   readonly publishCatalogPush?: ((event: SessionCatalogPushEvent) => void) | undefined
@@ -97,6 +110,15 @@ function makeToolError(
   message: string,
 ): SessionControlToolError {
   return { ok: false, code, message: message.slice(0, 512) }
+}
+
+function normalizeNullableBoundedText(
+  value: string | null | undefined,
+  maxLength: number,
+): string | null {
+  if (!value) return null
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed.slice(0, maxLength) : null
 }
 
 function summarizeMessagePreview(text: string): string {
@@ -868,6 +890,182 @@ export class SessionControlToolBroker {
         }
 
         return finalResult
+      },
+
+      listTerminals: async (
+        rawInput: unknown,
+        signal?: AbortSignal,
+      ): Promise<ListTerminalsToolResult | SessionControlToolError> => {
+        const denied = assertActive()
+        if (denied) return denied
+        if (signal?.aborted || context.runSignal?.aborted) {
+          return makeToolError('unavailable', 'Terminal listing was cancelled.')
+        }
+        const parsed = listTerminalsToolInputSchema.safeParse(rawInput ?? {})
+        if (!parsed.success) {
+          return makeToolError(
+            'invalid_arguments',
+            parsed.error.issues[0]?.message ?? 'Invalid list_terminals arguments.',
+          )
+        }
+        const callerSession = this.deps.sessions.find(context.sessionId)
+        if (!callerSession || callerSession.status === 'archived') {
+          return makeToolError('not_found', 'Current session does not exist or is archived.')
+        }
+        const terminalCoordinator = this.deps.terminals
+        if (!terminalCoordinator?.listProjectTerminalSummaries) {
+          return makeToolError('unavailable', 'Terminal inspection is unavailable in this runtime.')
+        }
+        try {
+          const projectSummaries = terminalCoordinator
+            .listProjectTerminalSummaries(callerSession.projectId)
+            .filter((entry) => entry.projectId === callerSession.projectId)
+            .slice(0, MAX_TERMINALS_PER_PROJECT)
+          const terminals: SessionControlTerminalSummary[] = projectSummaries.map((entry) => ({
+            terminalId: entry.id,
+            index: entry.index,
+            title: entry.title,
+            cwd: entry.cwd,
+            worktreeBranch: normalizeNullableBoundedText(entry.worktreeBranch, 255),
+            state: entry.state,
+            hasActiveChild: entry.hasActiveChild,
+            foregroundCommand: normalizeNullableBoundedText(entry.foregroundCommand, 128),
+            exitCode: entry.exitCode ?? null,
+            exitSignal: normalizeNullableBoundedText(entry.exitSignal, 32),
+            cols: entry.cols,
+            rows: entry.rows,
+          }))
+          return {
+            ok: true,
+            projectId: callerSession.projectId,
+            terminals,
+            total: terminals.length,
+          }
+        } catch {
+          return makeToolError('internal_error', 'Failed to list project terminals.')
+        }
+      },
+
+      readTerminal: async (
+        rawInput: unknown,
+        signal?: AbortSignal,
+      ): Promise<ReadTerminalToolResult | SessionControlToolError> => {
+        const denied = assertActive()
+        if (denied) return denied
+        const parsed = readTerminalToolInputSchema.safeParse(rawInput ?? {})
+        if (!parsed.success) {
+          return makeToolError(
+            'invalid_arguments',
+            parsed.error.issues[0]?.message ?? 'Invalid read_terminal arguments.',
+          )
+        }
+        const callerSession = this.deps.sessions.find(context.sessionId)
+        if (!callerSession || callerSession.status === 'archived') {
+          return makeToolError('not_found', 'Current session does not exist or is archived.')
+        }
+        const terminalCoordinator = this.deps.terminals
+        if (
+          !terminalCoordinator?.findTerminalSummary ||
+          !terminalCoordinator.readPlainTailForContext
+        ) {
+          return makeToolError('unavailable', 'Terminal inspection is unavailable in this runtime.')
+        }
+        const preSummary = terminalCoordinator.findTerminalSummary(parsed.data.terminalId)
+        if (!preSummary || preSummary.projectId !== callerSession.projectId) {
+          return makeToolError('not_found', 'Terminal not found in this project.')
+        }
+
+        const clampedMaxBytes = Math.min(
+          MAX_MCP_TERMINAL_TAIL_BYTES,
+          Math.max(256, parsed.data.maxBytes ?? MAX_MCP_TERMINAL_TAIL_BYTES),
+        )
+        const localController = new AbortController()
+        this.activeControllers.add(localController)
+        const timeout = setTimeout(() => localController.abort(), TERMINAL_MCP_READ_TIMEOUT_MS)
+        const signals = [
+          localController.signal,
+          ...(context.runSignal ? [context.runSignal] : []),
+          ...(signal ? [signal] : []),
+        ]
+        const mergedSignal =
+          signals.length === 1 ? localController.signal : AbortSignal.any(signals)
+
+        let tailResult:
+          | Awaited<
+              ReturnType<NonNullable<ConversationTerminalCoordinator['readPlainTailForContext']>>
+            >
+          | undefined
+        try {
+          if (mergedSignal.aborted) {
+            return assertActive() ?? makeToolError('unavailable', 'Terminal read was cancelled.')
+          }
+          const readPromise = terminalCoordinator.readPlainTailForContext(
+            parsed.data.terminalId,
+            clampedMaxBytes,
+          )
+          // Suppress unhandled rejection if abort wins the race.
+          void readPromise.catch(() => undefined)
+          let onAbort: (() => void) | undefined
+          const abortPromise = new Promise<undefined>((resolve) => {
+            onAbort = () => resolve(undefined)
+            mergedSignal.addEventListener('abort', onAbort, { once: true })
+          })
+          try {
+            tailResult = await Promise.race([readPromise, abortPromise])
+          } finally {
+            if (onAbort) mergedSignal.removeEventListener('abort', onAbort)
+          }
+        } catch {
+          return makeToolError('internal_error', 'Failed to read terminal output.')
+        } finally {
+          clearTimeout(timeout)
+          this.activeControllers.delete(localController)
+        }
+
+        const postDenied = assertActive()
+        if (postDenied) return postDenied
+        if (mergedSignal.aborted || !tailResult) {
+          return makeToolError('unavailable', 'Terminal read timed out or was cancelled.')
+        }
+        const postCallerSession = this.deps.sessions.find(context.sessionId)
+        if (
+          !postCallerSession ||
+          postCallerSession.status === 'archived' ||
+          postCallerSession.projectId !== callerSession.projectId
+        ) {
+          return makeToolError('not_found', 'Current session does not exist or is archived.')
+        }
+        const postSummary = terminalCoordinator.findTerminalSummary(parsed.data.terminalId)
+        if (!postSummary || postSummary.projectId !== callerSession.projectId) {
+          return makeToolError('not_found', 'Terminal not found in this project.')
+        }
+        if (!tailResult.ok) {
+          return makeToolError(
+            tailResult.error.code === 'INTERNAL' ? 'internal_error' : 'unavailable',
+            tailResult.error.message,
+          )
+        }
+
+        const cleaned = stripTerminalAnsiAndControl(tailResult.value.text)
+        const sliced = sliceTerminalTailUtf8(cleaned, clampedMaxBytes)
+        const bytes = Buffer.byteLength(sliced.text, 'utf8')
+        return {
+          ok: true,
+          untrustedTerminalOutput: true,
+          untrustedDataNotice: SESSION_CONTROL_UNTRUSTED_TERMINAL_NOTICE,
+          terminalId: postSummary.id,
+          projectId: postSummary.projectId,
+          title: postSummary.title,
+          cwd: postSummary.cwd,
+          worktreeBranch: normalizeNullableBoundedText(postSummary.worktreeBranch, 255),
+          state: postSummary.state,
+          hasActiveChild: postSummary.hasActiveChild,
+          foregroundCommand: normalizeNullableBoundedText(postSummary.foregroundCommand, 128),
+          exitCode: tailResult.value.exitCode ?? postSummary.exitCode ?? null,
+          truncated: tailResult.value.truncated || sliced.clamped,
+          bytes,
+          text: sliced.text,
+        }
       },
 
       createSession: (

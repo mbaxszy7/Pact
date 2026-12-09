@@ -11,6 +11,7 @@ import type {
   RoleDelegationDecision,
   RuntimeAgentId,
   SkillSelection,
+  TerminalAttachmentDraft,
 } from '@pact/contracts'
 
 import {
@@ -149,9 +150,22 @@ export interface ConversationHistoryControls {
   loadMoreActivityBody: LoadMoreActivityBody
 }
 
+export interface ComposerTerminalAttachmentDraft extends TerminalAttachmentDraft {
+  attachmentId?: string | undefined
+  tailStatus?: 'loading' | 'ready' | 'unavailable' | undefined
+}
+
+export function toWireTerminalAttachmentDraft(
+  draft: ComposerTerminalAttachmentDraft,
+): TerminalAttachmentDraft {
+  const { tailStatus: _tailStatus, attachmentId: _attachmentId, ...wire } = draft
+  return wire
+}
+
 export const EMPTY_ACTIVITY_META: ConversationWindow['activityMeta'] = {}
 export const EMPTY_COMPOSER_IMAGES: readonly DraftImage[] = []
 export const EMPTY_COMPOSER_SKILLS: SkillSelection[] = []
+export const EMPTY_COMPOSER_TERMINALS: readonly ComposerTerminalAttachmentDraft[] = []
 export const bodyTextEncoder = new TextEncoder()
 const MAX_SENT_COMMENTS = CONVERSATION_PAGE_ITEMS * 3
 const MAX_SENT_COMMENT_PAGES = Math.ceil(MAX_SENT_COMMENTS / CONVERSATION_PAGE_ITEMS)
@@ -451,6 +465,20 @@ export interface ConversationFlow {
   addComposerImages(this: void, files: readonly File[]): Promise<void>
   chooseComposerImages(this: void): Promise<void>
   removeComposerImage(this: void, id: string): void
+  composerTerminals: readonly ComposerTerminalAttachmentDraft[]
+  addComposerTerminalAttachment(
+    this: void,
+    attachment: ComposerTerminalAttachmentDraft,
+    targetSessionId?: string,
+  ): 'added' | 'updated' | 'limit' | 'locked'
+  updateComposerTerminalAttachment(
+    this: void,
+    terminalId: string,
+    updater: (current: ComposerTerminalAttachmentDraft) => ComposerTerminalAttachmentDraft,
+    targetSessionId?: string,
+    expectedAttachmentId?: string,
+  ): void
+  removeComposerTerminalAttachment(this: void, terminalId: string, targetSessionId?: string): void
   setComposer(value: string): void
   setComposerDocument(value: import('./composer-document').ComposerDocument): boolean
   composerRoute: import('./composer-document').ComposerDocument['route']
@@ -554,6 +582,7 @@ export interface ConversationComposerDraft {
   decisionAnswers?: DecisionAnswerDraft | undefined
   text: string
   images?: DraftImage[] | undefined
+  terminalAttachments?: ComposerTerminalAttachmentDraft[] | undefined
   revision?: number | undefined
   returnedInputOperationId?: string | undefined
   queueReturnOperationId?: string | undefined
@@ -593,6 +622,7 @@ export interface PendingSubmission {
   userInformation?: import('@pact/contracts').UserInformationDeclaration | undefined
   sourceDocument: ConversationComposerDraft
   imageIds: string[]
+  terminalAttachments?: TerminalAttachmentDraft[] | undefined
   inputId?: string | undefined
   inputPreparation?: AbortController | undefined
   composerRevision?: number
@@ -622,6 +652,7 @@ export function emptyComposerDraft(value: ConversationComposerDraft): boolean {
     !value.userInformation &&
     !hasDecisionAnswers(value.decisionAnswers) &&
     !value.images?.length &&
+    !value.terminalAttachments?.length &&
     !value.text &&
     !value.skills?.length &&
     !value.mention &&

@@ -14,6 +14,7 @@ import type {
   SessionSpeedSaveInput,
   SideChatSyncMainReceipt,
   SkillSelection,
+  TerminalSummary,
   UserInformationDeclaration,
 } from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
@@ -32,6 +33,7 @@ import type { DraftImage } from './image-client'
 import type { ProjectFileTarget } from './MessageMarkdown'
 import type { MessageTextSelection } from './MessageSelectionSurface'
 import type {
+  ComposerTerminalAttachmentDraft,
   ConversationComposerMention,
   ConversationFlow,
   ConversationHistoryControls,
@@ -53,9 +55,7 @@ import {
   EMPTY_COMMENTS,
   EMPTY_IMAGES,
   EMPTY_SKILLS,
-  appendTextToComposerEditor,
   findLatestForkableMessageId,
-  type AppendTerminalDraftHandler,
   ignoreSkillChanges,
   resolvePlanStatusLabel,
   resolvePlanStatusTone,
@@ -80,6 +80,7 @@ import { RichPreviewProvider, type RichPreviewPayload } from './rich-media/Works
 import { NativeForkRecovery, SessionForkDialog, type SessionForkOpening } from './SessionFork'
 import { useSessionUsage } from './SessionUsageControl'
 import { TaskReplacementConfirmation } from './TaskReplacementConfirmation'
+import { filterProjectTerminalsForMention } from './TerminalAttachments'
 import { hasDecisionAnswers, sameDecision } from './useConversation'
 import { useConversationCommentComposer } from './useConversationCommentComposer'
 import { useConversationComposerController } from './useConversationComposerController'
@@ -96,6 +97,9 @@ import {
   useWorkspaceFileMentionSearch,
 } from './useWorkspaceFileMentionSearch'
 
+const EMPTY_TERMINAL_DRAFTS: readonly ComposerTerminalAttachmentDraft[] = []
+const EMPTY_PROJECT_TERMINALS: readonly TerminalSummary[] = []
+
 export interface ConversationViewProps {
   planPanelHost?: HTMLElement | null | undefined
   planPanelOpen?: boolean | undefined
@@ -105,7 +109,7 @@ export interface ConversationViewProps {
   planRestoreFocusRef?: React.RefObject<HTMLButtonElement | null> | undefined
   showPlanHeaderButton?: boolean | undefined
   onRegisterShowCurrentPlan?: ((fn: (() => void) | undefined) => void) | undefined
-  onRegisterAppendTerminalDraft?: ((fn: AppendTerminalDraftHandler | undefined) => void) | undefined
+  onRegisterCanAttachTerminal?: ((fn: (() => boolean) | undefined) => void) | undefined
   onPlanAvailable?: ((sessionId: string, taskId?: string) => void) | undefined
   onOpenPlan?: (() => void) | undefined
   onClosePlan?: (() => void) | undefined
@@ -129,6 +133,16 @@ export interface ConversationViewProps {
   onAddComposerImages?: ConversationFlow['addComposerImages'] | undefined
   onChooseComposerImages?: ConversationFlow['chooseComposerImages'] | undefined
   onRemoveComposerImage?: ConversationFlow['removeComposerImage'] | undefined
+  composerTerminals?: readonly ComposerTerminalAttachmentDraft[] | undefined
+  onAddComposerTerminalAttachment?: ConversationFlow['addComposerTerminalAttachment'] | undefined
+  onUpdateComposerTerminalAttachment?:
+    | ConversationFlow['updateComposerTerminalAttachment']
+    | undefined
+  onRemoveComposerTerminalAttachment?:
+    | ConversationFlow['removeComposerTerminalAttachment']
+    | undefined
+  projectTerminals?: readonly TerminalSummary[] | undefined
+  onFocusTerminal?: ((terminalId: string) => void) | undefined
   onComposerChange: (value: string) => void
   onComposerDocumentChange?: ((value: ComposerDocument) => boolean | void) | undefined
   onOpenSkillDocument?: ((skill: SkillSelection) => void) | undefined
@@ -225,7 +239,7 @@ export function ConversationView({
   planRestoreFocusRef,
   showPlanHeaderButton = true,
   onRegisterShowCurrentPlan,
-  onRegisterAppendTerminalDraft,
+  onRegisterCanAttachTerminal,
   onPlanAvailable,
   onOpenPlan,
   onClosePlan,
@@ -247,6 +261,12 @@ export function ConversationView({
   onAddComposerImages,
   onChooseComposerImages,
   onRemoveComposerImage,
+  composerTerminals = EMPTY_TERMINAL_DRAFTS,
+  onAddComposerTerminalAttachment,
+  onUpdateComposerTerminalAttachment,
+  onRemoveComposerTerminalAttachment,
+  projectTerminals = EMPTY_PROJECT_TERMINALS,
+  onFocusTerminal,
   onComposerChange,
   onComposerDocumentChange,
   onOpenSkillDocument,
@@ -659,7 +679,8 @@ export function ConversationView({
     composerContentReady ||
     draftComments.length > 0 ||
     Boolean(history.draftPage?.hasMore || history.draftPage?.hasEarlier) ||
-    composerImages.length > 0
+    composerImages.length > 0 ||
+    composerTerminals.length > 0
   const workingIssues = backgroundIssues.filter((issue) => issue.phase === 'background_working')
   const waitingBackgroundIssue =
     queueEnabled &&
@@ -707,6 +728,7 @@ export function ConversationView({
       history.draftPage?.hasMore ||
       history.draftPage?.hasEarlier ||
       composerImages.length ||
+      composerTerminals.length ||
       commentEditor?.body.trim()),
   )
 
@@ -729,13 +751,21 @@ export function ConversationView({
       option.label.toLowerCase().includes(queryText)
     )
   })
+  const filteredTerminalMentions = useMemo(
+    () =>
+      isSideChat || !agentActionsEnabled
+        ? []
+        : filterProjectTerminalsForMention(projectTerminals, mentionQuery?.query ?? '', t),
+    [agentActionsEnabled, isSideChat, mentionQuery?.query, projectTerminals, t],
+  )
   const fileMentionSearch = useWorkspaceFileMentionSearch({
     open: Boolean(mentionQuery && visible && !composerDisabled && !inputTakeover),
     projectId: session.projectId,
     sessionId: session.id,
     query: mentionQuery?.query ?? '',
   })
-  const totalMentionItems = filteredMentionOptions.length + fileMentionSearch.hits.length
+  const totalMentionItems =
+    filteredMentionOptions.length + filteredTerminalMentions.length + fileMentionSearch.hits.length
   const clampedMentionIndex =
     totalMentionItems > 0 ? Math.min(activeMentionIndex, totalMentionItems - 1) : 0
   const mentionListOpen = Boolean(
@@ -751,7 +781,9 @@ export function ConversationView({
   const activeMentionId = mentionListOpen
     ? clampedMentionIndex < filteredMentionOptions.length
       ? `${mentionListId}-${filteredMentionOptions[clampedMentionIndex]?.token.slice(1) ?? 'none'}`
-      : `${mentionListId}-file-${clampedMentionIndex - filteredMentionOptions.length}`
+      : clampedMentionIndex < filteredMentionOptions.length + filteredTerminalMentions.length
+        ? `${mentionListId}-terminal-${clampedMentionIndex - filteredMentionOptions.length}`
+        : `${mentionListId}-file-${clampedMentionIndex - filteredMentionOptions.length - filteredTerminalMentions.length}`
     : undefined
 
   useLayoutEffect(() => {
@@ -944,7 +976,7 @@ export function ConversationView({
     composerRevision,
     defaultRecipient,
     secondaryAgentId: activePair[1],
-    hasImages: composerImages.length > 0,
+    hasImages: composerImages.length > 0 || composerTerminals.length > 0,
     hasReturnedOrSavedInput: Boolean(
       composerReturnedInputOperationId ||
       returnedInput?.state === 'installed' ||
@@ -989,6 +1021,7 @@ export function ConversationView({
     updateComposer,
     chooseSkill,
     chooseMention,
+    chooseTerminalMention,
     chooseFileMention,
     triggerMentionButton,
     submitAnswers,
@@ -1012,6 +1045,7 @@ export function ConversationView({
     composerUserInformation,
     composerRevision,
     composerImages,
+    composerTerminals,
     draftComments,
     composerDisabled,
     disabled,
@@ -1040,6 +1074,8 @@ export function ConversationView({
     onComposerDocumentChange,
     onComposerSkillsChange,
     onComposerMentionChange,
+    onAddComposerTerminalAttachment,
+    onUpdateComposerTerminalAttachment,
     onClearSubmittedDraft,
     onOpenBtwSideChat,
     onSyncToMain,
@@ -1078,23 +1114,16 @@ export function ConversationView({
     snapshotState: snapshot?.loopBreaker,
     onNotice,
   })
-  const appendTerminalDraftRef = useRef<AppendTerminalDraftHandler>(() => 'locked')
+  const canAttachTerminalRef = useRef<() => boolean>(() => false)
   useLayoutEffect(() => {
-    appendTerminalDraftRef.current = (block, options) =>
-      appendTextToComposerEditor(
-        composerRef.current,
-        block,
-        !composerDisabled && !inputTakeover,
-        options,
-      )
-  }, [composerDisabled, inputTakeover])
+    canAttachTerminalRef.current = () => visible && !composerDisabled && !inputTakeover && !sending
+  }, [visible, composerDisabled, inputTakeover, sending])
   useEffect(() => {
-    if (!onRegisterAppendTerminalDraft) return undefined
-    const forward: AppendTerminalDraftHandler = (block, options) =>
-      appendTerminalDraftRef.current(block, options)
-    onRegisterAppendTerminalDraft(forward)
-    return () => onRegisterAppendTerminalDraft(undefined)
-  }, [onRegisterAppendTerminalDraft])
+    if (!onRegisterCanAttachTerminal) return undefined
+    const forward = (): boolean => canAttachTerminalRef.current()
+    onRegisterCanAttachTerminal(forward)
+    return () => onRegisterCanAttachTerminal(undefined)
+  }, [onRegisterCanAttachTerminal])
   const latestForkableMessageId = findLatestForkableMessageId({
     isSideChat,
     canFork: Boolean(onForkSessionCreated),
@@ -1600,6 +1629,8 @@ export function ConversationView({
           nativeInputDrafts={nativeInputDrafts}
           composer={composer}
           composerImages={composerImages}
+          composerTerminals={composerTerminals}
+          projectTerminals={projectTerminals}
           choosingImages={choosingImages}
           composerMention={composerMention}
           composerReturnedInputOperationId={composerReturnedInputOperationId}
@@ -1615,6 +1646,7 @@ export function ConversationView({
           activeSkillId={activeSkillId}
           mentionQuery={mentionQuery}
           filteredMentionOptions={filteredMentionOptions}
+          filteredTerminalMentions={filteredTerminalMentions}
           fileMentionHits={fileMentionSearch.hits}
           fileMentionsLoading={fileMentionSearch.loading}
           fileMentionsStale={fileMentionSearch.stale}
@@ -1645,6 +1677,9 @@ export function ConversationView({
           onUpdateComposer={updateComposer}
           onChooseSkill={chooseSkill}
           onChooseMention={chooseMention}
+          onChooseTerminalMention={chooseTerminalMention}
+          onRemoveComposerTerminalAttachment={onRemoveComposerTerminalAttachment}
+          onFocusTerminal={onFocusTerminal}
           onChooseFileMention={chooseFileMention}
           onTriggerMention={triggerMentionButton}
           onDismissMentionMenu={dismissMentionMenu}

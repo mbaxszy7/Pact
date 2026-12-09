@@ -67,6 +67,7 @@ import { MessageMarkdown, type ProjectFileTarget } from './MessageMarkdown'
 import { SentComments } from './SentComments'
 import { SessionControlReceiptList } from './SessionControlReceiptRow'
 import { formatCompactDuration, formatCompactTokens } from './SessionUsageControl'
+import { SentTerminalAttachmentCards } from './TerminalAttachments'
 
 export interface ConversationTranscriptRow {
   key: string
@@ -675,7 +676,13 @@ export function EditorialMessageItem({
   const messageMeta = history.window?.messageMeta[message.id]
   const sentComments = history.window?.sentCommentsByMessage[message.id]
   const commentsLoaded = Boolean(history.window?.loadedCommentMessageIds[message.id])
-  const commentOnly = isUser && !message.content && messageMeta?.hasComments
+  const commentOnly =
+    isUser && !message.content && !message.terminalAttachments?.length && messageMeta?.hasComments
+  const terminalOnly =
+    isUser &&
+    !message.content.trim() &&
+    !messageMeta?.oversized &&
+    Boolean(message.terminalAttachments?.length)
   const ownsRunActivity = Boolean(
     (message.outputSnapshot?.canonical && isRunResponseComplete(messageRun)) ||
     (!messageRun?.outputSnapshots &&
@@ -722,6 +729,7 @@ export function EditorialMessageItem({
     !messageMeta?.oversized &&
     !messageMeta?.hasComments &&
     !message.images?.length &&
+    !message.terminalAttachments?.length &&
     !message.originSideChat
       ? message.workflowHandoff
       : undefined
@@ -1000,13 +1008,19 @@ export function EditorialMessageItem({
             ) : null}
 
             <div className={isUser ? '' : 'mt-2'}>
+              {isUser && message.terminalAttachments?.length ? (
+                <SentTerminalAttachmentCards
+                  attachments={message.terminalAttachments}
+                  hasBodyText={Boolean(visibleContent.trim() || messageMeta?.oversized)}
+                />
+              ) : null}
               {backgroundReport && message.state === 'incomplete' ? (
                 <p className="text-caption text-secondary">
                   {t('conversation.message.background_unsaved')}
                 </p>
               ) : messageMeta?.oversized ? (
                 <LargeMessagePreview preview={messageMeta.oversized.preview} />
-              ) : !commentOnly ? (
+              ) : !commentOnly && !terminalOnly ? (
                 <MessageMarkdown
                   content={visibleContent}
                   skills={isUser ? (message.skills ?? []) : undefined}

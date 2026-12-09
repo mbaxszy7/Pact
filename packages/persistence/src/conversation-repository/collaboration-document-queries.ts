@@ -129,6 +129,8 @@ export function receivedInputReceipt(
       (input.batchId ?? input.clientMessageId) !== (meta.batchId ?? row.id) ||
       (input.freezeDrafts ?? true) !== (meta.freezeDrafts ?? true) ||
       JSON.stringify(input.imageIds ?? []) !== JSON.stringify(meta.imageIds) ||
+      JSON.stringify((input.terminalAttachments ?? []).map((item) => item.terminalId)) !==
+        JSON.stringify((meta.terminalAttachments ?? []).map((item) => item.terminalId)) ||
       JSON.stringify(input.skills ?? []) !== JSON.stringify(meta.skills) ||
       !routeMatches ||
       !isDeepStrictEqual(input.replyToDecision, meta.replyToDecision) ||

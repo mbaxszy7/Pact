@@ -26,10 +26,12 @@ import {
   delegateRoleInputSchema,
   delegateRoleInputShape,
   listSessionsToolInputShape,
+  listTerminalsToolInputShape,
   organizeSessionToolInputShape,
   proposeLeadSessionActionToolInputShape,
   readPactLogsToolInputShape,
   readSessionToolInputShape,
+  readTerminalToolInputShape,
   sendSessionMessageToolInputShape,
   sessionTitleInputSchema,
   sessionTitleInputShape,
@@ -694,6 +696,122 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                           ok: false,
                           code: 'unauthorized_caller',
                           message: 'This diagnostic log read capability belongs to a retired turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                return {
+                  content: [{ type: 'text' as const, text: JSON.stringify(result) }],
+                  ...(result.ok ? {} : { isError: true }),
+                }
+              },
+              {
+                alwaysLoad: true,
+                annotations: {
+                  readOnlyHint: true,
+                  destructiveHint: false,
+                  idempotentHint: true,
+                  openWorldHint: false,
+                },
+              },
+            ),
+            tool(
+              'list_terminals',
+              'List open terminals in the current Pact project (<= 8) with id, title, cwd, worktreeBranch, state, foregroundCommand, and exitCode. Read-only.',
+              listTerminalsToolInputShape,
+              async (raw, extra) => {
+                const port = input.host?.sessionControl
+                const toolUseId = extractClaudeToolUseId(extra)
+                if (
+                  isRetired() ||
+                  !port ||
+                  !consumeAdmittedSessionControlCall?.(toolUseId, 'list_terminals', raw)
+                ) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message:
+                            'This terminal listing call was not admitted by the active root turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                const result = await port.listTerminals(raw, mergeSessionControlSignal(extra))
+                if (isRetired()) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message: 'This terminal listing capability belongs to a retired turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                return {
+                  content: [{ type: 'text' as const, text: JSON.stringify(result) }],
+                  ...(result.ok ? {} : { isError: true }),
+                }
+              },
+              {
+                alwaysLoad: true,
+                annotations: {
+                  readOnlyHint: true,
+                  destructiveHint: false,
+                  idempotentHint: true,
+                  openWorldHint: false,
+                },
+              },
+            ),
+            tool(
+              'read_terminal',
+              'Read the latest bounded ANSI-stripped tail output (<= 24 KiB, tagged as untrusted terminal data) of an open terminal in the current Pact project by terminalId. Use when an attached snapshot is truncated or a live terminal has newer output. Strictly read-only.',
+              readTerminalToolInputShape,
+              async (raw, extra) => {
+                const port = input.host?.sessionControl
+                const toolUseId = extractClaudeToolUseId(extra)
+                if (
+                  isRetired() ||
+                  !port ||
+                  !consumeAdmittedSessionControlCall?.(toolUseId, 'read_terminal', raw)
+                ) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message:
+                            'This terminal read call was not admitted by the active root turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                const result = await port.readTerminal(raw, mergeSessionControlSignal(extra))
+                if (isRetired()) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message: 'This terminal read capability belongs to a retired turn.',
                         }),
                       },
                     ],

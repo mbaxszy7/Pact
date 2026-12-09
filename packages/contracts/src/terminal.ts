@@ -19,6 +19,12 @@ export const MAX_TERMINAL_DELTA_RING_BYTES = 256 * 1024
 export const MAX_TERMINAL_SNAPSHOT_CHUNK_BYTES = 40 * 1024
 export const TERMINAL_STARTUP_DEADLINE_MS = 5_000
 export const MAX_TERMINAL_LAST_EXIT_NOTICE_BYTES = 1024
+export const MAX_TERMINAL_ATTACHMENTS_PER_MESSAGE = 3
+export const MAX_TERMINAL_ATTACHMENT_TAIL_BYTES = 8 * 1024
+export const MAX_TERMINAL_ATTACHMENTS_TOTAL_EXCERPT_BYTES =
+  MAX_TERMINAL_ATTACHMENTS_PER_MESSAGE * MAX_TERMINAL_ATTACHMENT_TAIL_BYTES
+export const MAX_TERMINAL_ATTACHMENTS_JSON_BYTES = 36 * 1024
+export const MAX_MCP_TERMINAL_TAIL_BYTES = 24 * 1024
 
 function utf8Bytes(value: string): number {
   return new TextEncoder().encode(value).byteLength
@@ -54,6 +60,7 @@ export const terminalSummarySchema = z.strictObject({
   hasActiveChild: z.boolean(),
   childCount: z.number().int().min(0).max(4096),
   foregroundCommand: z.string().min(1).max(128).nullable().optional(),
+  lastCommand: z.string().min(1).max(128).nullable().optional(),
   exitCode: z.number().int().min(-0x7fffffff).max(0x7fffffff).nullable().optional(),
   exitSignal: z.string().min(1).max(32).nullable().optional(),
   errorMessage: z.string().min(1).max(512).optional(),
@@ -362,3 +369,77 @@ export const terminalPortRevokedEventSchema = z.strictObject({
   reason: z.enum(['stalled', 'worker_fault', 'closed']),
 })
 export type TerminalPortRevokedEvent = z.infer<typeof terminalPortRevokedEventSchema>
+
+export const terminalAttachmentDraftSchema = z
+  .strictObject({
+    terminalId: z.string().uuid(),
+    title: z.string().trim().min(1).max(MAX_TERMINAL_TITLE_LENGTH),
+    defaultTitleIndex: z.number().int().min(1).max(MAX_TOTAL_TERMINALS).optional(),
+    command: z.string().trim().min(1).max(1024).nullable().optional(),
+    cwd: z.string().trim().min(1).max(4096).optional(),
+    worktreeBranch: z.string().trim().min(1).max(255).nullable().optional(),
+    state: terminalStateSchema.optional(),
+    exitCode: z.number().int().min(-0x7fffffff).max(0x7fffffff).nullable().optional(),
+    inputEpoch: z.number().int().positive().optional(),
+    capturedText: z.string().optional(),
+    capturedTruncated: z.boolean().optional(),
+    capturedAt: z.string().datetime().optional(),
+  })
+  .refine(
+    (value) =>
+      value.capturedText === undefined ||
+      utf8Bytes(value.capturedText) <= MAX_TERMINAL_ATTACHMENT_TAIL_BYTES,
+    'Captured terminal output exceeds its 8 KiB byte limit.',
+  )
+export type TerminalAttachmentDraft = z.infer<typeof terminalAttachmentDraftSchema>
+
+export const terminalAttachmentDraftsSchema = z
+  .array(terminalAttachmentDraftSchema)
+  .max(MAX_TERMINAL_ATTACHMENTS_PER_MESSAGE)
+  .refine(
+    (items) => new Set(items.map((item) => item.terminalId)).size === items.length,
+    'Attached terminal IDs must be unique.',
+  )
+  .refine(
+    (items) =>
+      items.reduce(
+        (total, item) => total + (item.capturedText ? utf8Bytes(item.capturedText) : 0),
+        0,
+      ) <= MAX_TERMINAL_ATTACHMENTS_TOTAL_EXCERPT_BYTES,
+    'Attached terminal outputs exceed the 24 KiB message limit.',
+  )
+
+export const terminalAttachmentSnapshotSchema = z
+  .strictObject({
+    terminalId: z.string().uuid(),
+    title: z.string().trim().min(1).max(MAX_TERMINAL_TITLE_LENGTH),
+    defaultTitleIndex: z.number().int().min(1).max(MAX_TOTAL_TERMINALS).optional(),
+    cwd: z.string().min(1).max(4096),
+    worktreeBranch: z.string().min(1).max(255).nullable().optional(),
+    command: z.string().min(1).max(1024).nullable().optional(),
+    state: terminalStateSchema,
+    exitCode: z.number().int().min(-0x7fffffff).max(0x7fffffff).nullable(),
+    truncated: z.boolean(),
+    capturedAt: z.string().datetime(),
+    excerpt: z.string(),
+  })
+  .refine(
+    (value) => utf8Bytes(value.excerpt) <= MAX_TERMINAL_ATTACHMENT_TAIL_BYTES,
+    'Terminal attachment excerpt exceeds its 8 KiB byte limit.',
+  )
+export type TerminalAttachmentSnapshot = z.infer<typeof terminalAttachmentSnapshotSchema>
+
+export const terminalAttachmentSnapshotsSchema = z
+  .array(terminalAttachmentSnapshotSchema)
+  .max(MAX_TERMINAL_ATTACHMENTS_PER_MESSAGE)
+  .refine(
+    (items) => new Set(items.map((item) => item.terminalId)).size === items.length,
+    'Attached terminal snapshot IDs must be unique.',
+  )
+  .refine(
+    (items) =>
+      items.reduce((total, item) => total + utf8Bytes(item.excerpt), 0) <=
+        MAX_TERMINAL_ATTACHMENTS_TOTAL_EXCERPT_BYTES &&
+      utf8Bytes(JSON.stringify(items)) <= MAX_TERMINAL_ATTACHMENTS_JSON_BYTES,
+    'Attached terminal snapshots exceed the message byte budget.',
+  )

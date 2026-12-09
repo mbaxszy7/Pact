@@ -9,6 +9,7 @@ import {
   LoaderCircle,
   MessageSquarePlus,
   Square,
+  SquareTerminal,
   TriangleAlert,
   X,
 } from 'lucide-react'
@@ -40,6 +41,7 @@ import {
   type SessionSpeedSaveInput,
   type SessionUsageSnapshot,
   type SideChatSyncMainReceipt,
+  type TerminalSummary,
   type WorkspaceFileSearchHit,
 } from '@pact/contracts'
 
@@ -48,6 +50,7 @@ import type { ConversationViewProjection, nativeInputRequests } from './conversa
 import type { DraftImage } from './image-client'
 import type { ProjectFileTarget } from './MessageMarkdown'
 import type {
+  ComposerTerminalAttachmentDraft,
   ConversationComposerMention,
   ConversationFlow,
   ConversationHistoryControls,
@@ -84,6 +87,12 @@ import {
 import { SessionUsageControl } from './SessionUsageControl'
 import { SessionWarningCard } from './SessionWarningCard'
 import { SpeedMenu } from './SpeedMenu'
+import {
+  ComposerTerminalChips,
+  resolveTerminalDisplayTitle,
+  resolveTerminalMentionSubtitle,
+  TerminalStatusBadge,
+} from './TerminalAttachments'
 import { hasDecisionAnswers } from './useConversation'
 
 export interface CommentEditorState {
@@ -372,6 +381,8 @@ export interface ComposerIslandProps {
   nativeInputDrafts: ConversationFlow['nativeInputDrafts']
   composer: string
   composerImages: readonly DraftImage[]
+  composerTerminals?: readonly ComposerTerminalAttachmentDraft[] | undefined
+  projectTerminals?: readonly TerminalSummary[] | undefined
   choosingImages: boolean
   composerMention?: ConversationComposerMention | undefined
   composerReturnedInputOperationId?: string | undefined
@@ -387,6 +398,7 @@ export interface ComposerIslandProps {
   activeSkillId?: string | undefined
   mentionQuery?: MentionQuery | undefined
   filteredMentionOptions: readonly MentionOption[]
+  filteredTerminalMentions?: readonly TerminalSummary[] | undefined
   fileMentionHits?: readonly WorkspaceFileSearchHit[] | undefined
   fileMentionsLoading?: boolean | undefined
   fileMentionsStale?: boolean | undefined
@@ -421,6 +433,9 @@ export interface ComposerIslandProps {
   onUpdateComposer: (value: string, cursor: number, edits?: ComposerEdit[]) => void
   onChooseSkill: (entry: ComposerSkillOption) => void
   onChooseMention: (option: MentionOption) => void
+  onChooseTerminalMention?: ((terminal: TerminalSummary) => void) | undefined
+  onRemoveComposerTerminalAttachment?: ((terminalId: string) => void) | undefined
+  onFocusTerminal?: ((terminalId: string) => void) | undefined
   onChooseFileMention?: ((hit: WorkspaceFileSearchHit) => void) | undefined
   onTriggerMention?: (() => void) | undefined
   onDismissMentionMenu: () => void
@@ -477,6 +492,8 @@ export interface ComposerIslandProps {
 }
 
 const EMPTY_FILE_MENTION_HITS: readonly WorkspaceFileSearchHit[] = []
+const EMPTY_TERMINAL_ATTACHMENTS: readonly ComposerTerminalAttachmentDraft[] = []
+const EMPTY_PROJECT_TERMINALS: readonly TerminalSummary[] = []
 
 export function ComposerIsland({
   session,
@@ -536,6 +553,8 @@ export function ComposerIsland({
   nativeInputDrafts,
   composer,
   composerImages,
+  composerTerminals = EMPTY_TERMINAL_ATTACHMENTS,
+  projectTerminals = EMPTY_PROJECT_TERMINALS,
   choosingImages,
   composerMention,
   composerReturnedInputOperationId,
@@ -551,6 +570,7 @@ export function ComposerIsland({
   activeSkillId,
   mentionQuery,
   filteredMentionOptions,
+  filteredTerminalMentions = EMPTY_PROJECT_TERMINALS,
   fileMentionHits = EMPTY_FILE_MENTION_HITS,
   fileMentionsLoading = false,
   fileMentionsStale = false,
@@ -581,6 +601,9 @@ export function ComposerIsland({
   onUpdateComposer,
   onChooseSkill,
   onChooseMention,
+  onChooseTerminalMention,
+  onRemoveComposerTerminalAttachment,
+  onFocusTerminal,
   onChooseFileMention,
   onTriggerMention,
   onDismissMentionMenu,
@@ -1233,7 +1256,10 @@ export function ComposerIsland({
                         {history.restoringInput
                           ? t('conversation.composer.restoring_unsent')
                           : returnedInput.state === 'installed' &&
-                              (composer || composerImages.length || draftComments.length)
+                              (composer ||
+                                composerImages.length ||
+                                composerTerminals.length ||
+                                draftComments.length)
                             ? t('conversation.composer.unsent_restored')
                             : t('conversation.composer.unsent_available')}
                       </span>
@@ -1250,6 +1276,7 @@ export function ComposerIsland({
                       {returnedInput.state === 'pending' ||
                       (!composer &&
                         !composerImages.length &&
+                        !composerTerminals.length &&
                         !hasDecisionAnswers(history.decisionDraft)) ? (
                         <>
                           <button
@@ -1259,6 +1286,7 @@ export function ComposerIsland({
                               composer ||
                               hasDecisionAnswers(history.decisionDraft) ||
                               composerImages.length ||
+                              composerTerminals.length ||
                               composerMention ||
                               draftComments.some(
                                 (comment) => !returnedInput.commentIds.includes(comment.id),
@@ -1283,6 +1311,7 @@ export function ComposerIsland({
                           {returnedInput.state === 'pending' &&
                           (composer ||
                             composerImages.length ||
+                            composerTerminals.length ||
                             composerMention ||
                             draftComments.length) ? (
                             <span>{t('conversation.composer.sending_replaces_returned')}</span>
@@ -1291,6 +1320,14 @@ export function ComposerIsland({
                       ) : null}
                     </div>
                   ) : null}
+
+                  <ComposerTerminalChips
+                    attachments={composerTerminals}
+                    projectTerminals={projectTerminals}
+                    disabled={composerDisabled || sending}
+                    onRemove={(terminalId) => onRemoveComposerTerminalAttachment?.(terminalId)}
+                    onFocusTerminal={onFocusTerminal}
+                  />
 
                   <ConversationImages
                     sessionId={session.id}
@@ -1450,7 +1487,9 @@ export function ComposerIsland({
                         }
                       }
                       const totalMentionItems =
-                        filteredMentionOptions.length + fileMentionHits.length
+                        filteredMentionOptions.length +
+                        filteredTerminalMentions.length +
+                        fileMentionHits.length
                       if (mentionQuery && mentionListOpen) {
                         if (event.key === 'Escape') {
                           event.preventDefault()
@@ -1481,12 +1520,17 @@ export function ComposerIsland({
                           totalMentionItems > 0
                         ) {
                           event.preventDefault()
-                          if (activeMentionIndex < filteredMentionOptions.length) {
+                          const terminalStart = filteredMentionOptions.length
+                          const fileStart = terminalStart + filteredTerminalMentions.length
+                          if (activeMentionIndex < terminalStart) {
                             const option = filteredMentionOptions[activeMentionIndex]
                             if (option) onChooseMention(option)
+                          } else if (activeMentionIndex < fileStart) {
+                            const terminalOption =
+                              filteredTerminalMentions[activeMentionIndex - terminalStart]
+                            if (terminalOption) onChooseTerminalMention?.(terminalOption)
                           } else if (!fileMentionsStale) {
-                            const fileHit =
-                              fileMentionHits[activeMentionIndex - filteredMentionOptions.length]
+                            const fileHit = fileMentionHits[activeMentionIndex - fileStart]
                             if (fileHit) onChooseFileMention?.(fileHit)
                           }
                           return
@@ -1696,7 +1740,9 @@ export function ComposerIsland({
                   >
                     {filteredMentionOptions.length > 0 ? (
                       <div>
-                        {fileMentionHits.length > 0 || fileMentionsLoading ? (
+                        {filteredTerminalMentions.length > 0 ||
+                        fileMentionHits.length > 0 ||
+                        fileMentionsLoading ? (
                           <p className="px-2.5 pt-1 pb-1 text-[11px] font-medium text-tertiary">
                             {t('conversation.mention.roles_group')}
                           </p>
@@ -1769,10 +1815,89 @@ export function ComposerIsland({
                       </div>
                     ) : null}
 
-                    {fileMentionHits.length > 0 || fileMentionsLoading ? (
+                    {filteredTerminalMentions.length > 0 ? (
                       <div
                         className={
                           filteredMentionOptions.length > 0
+                            ? 'mt-1 border-t border-border pt-1'
+                            : undefined
+                        }
+                      >
+                        <div className="flex items-center justify-between gap-2 px-2.5 pt-1 pb-1 text-[11px] font-medium text-tertiary">
+                          <span>{t('conversation.mention.terminals_group')}</span>
+                          <span className="tabular-nums">{filteredTerminalMentions.length}</span>
+                        </div>
+                        {filteredTerminalMentions.map((terminal, termIndex) => {
+                          const index = filteredMentionOptions.length + termIndex
+                          const active = index === activeMentionIndex
+                          const displayTitle = resolveTerminalDisplayTitle(terminal, t)
+                          const subtitle = resolveTerminalMentionSubtitle(terminal)
+                          const alreadyAttached = composerTerminals.some(
+                            (item) => item.terminalId === terminal.id,
+                          )
+                          return (
+                            <button
+                              id={`${mentionListId}-terminal-${termIndex}`}
+                              key={terminal.id}
+                              type="button"
+                              role="option"
+                              data-mention-index={index}
+                              data-mention-terminal={terminal.id}
+                              aria-selected={active}
+                              className={`flex min-h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-control px-2.5 py-1.5 text-left text-caption ${active ? 'bg-surface-muted text-primary' : 'text-secondary hover:bg-surface-muted/70 hover:text-primary'}`}
+                              onMouseEnter={() => onActiveMentionIndexChange(index)}
+                              onMouseDown={(event) => event.preventDefault()}
+                              onClick={() => onChooseTerminalMention?.(terminal)}
+                            >
+                              <span className="flex min-w-0 flex-1 items-center gap-2">
+                                <SquareTerminal
+                                  aria-hidden="true"
+                                  className="size-3.5 shrink-0 text-focus"
+                                  strokeWidth={1.85}
+                                />
+                                <span className="shrink-0 font-medium whitespace-nowrap text-primary">
+                                  {displayTitle}
+                                </span>
+                                {subtitle ? (
+                                  <span className="min-w-0 truncate font-mono text-[11px] text-tertiary">
+                                    {subtitle}
+                                  </span>
+                                ) : null}
+                              </span>
+                              <span className="flex shrink-0 items-center gap-1.5">
+                                {terminal.worktreeBranch ? (
+                                  <span className="max-w-28 truncate rounded-[5px] border border-border bg-surface-raised px-1.5 py-0.5 font-mono text-[10.5px] leading-none text-secondary">
+                                    {terminal.worktreeBranch}
+                                  </span>
+                                ) : null}
+                                <TerminalStatusBadge
+                                  state={terminal.state}
+                                  exitCode={terminal.exitCode}
+                                  hasActiveChild={terminal.hasActiveChild}
+                                />
+                                {alreadyAttached ? (
+                                  <span
+                                    className="inline-flex text-focus"
+                                    title={t('conversation.terminal.attached')}
+                                  >
+                                    <Check
+                                      aria-hidden="true"
+                                      className="size-3.5"
+                                      strokeWidth={2.2}
+                                    />
+                                  </span>
+                                ) : null}
+                              </span>
+                            </button>
+                          )
+                        })}
+                      </div>
+                    ) : null}
+
+                    {fileMentionHits.length > 0 || fileMentionsLoading ? (
+                      <div
+                        className={
+                          filteredMentionOptions.length > 0 || filteredTerminalMentions.length > 0
                             ? 'mt-1 border-t border-border pt-1'
                             : undefined
                         }
@@ -1788,7 +1913,10 @@ export function ComposerIsland({
                         </div>
                         <div className={fileMentionsStale ? 'pointer-events-none opacity-45' : ''}>
                           {fileMentionHits.map((hit, fileIndex) => {
-                            const index = filteredMentionOptions.length + fileIndex
+                            const index =
+                              filteredMentionOptions.length +
+                              filteredTerminalMentions.length +
+                              fileIndex
                             const active = index === activeMentionIndex
                             const shortDir = hit.parentDir
                               ? hit.parentDir.split('/').length > 2
@@ -1871,6 +1999,7 @@ export function ComposerIsland({
                     ) : null}
 
                     {filteredMentionOptions.length === 0 &&
+                    filteredTerminalMentions.length === 0 &&
                     fileMentionHits.length === 0 &&
                     !fileMentionsLoading &&
                     fileMentionsSettled ? (

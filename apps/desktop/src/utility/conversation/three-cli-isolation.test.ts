@@ -17,6 +17,7 @@ import {
   BUILTIN_ADVISOR_ROLE_ID,
   LEAD_ROLE_ID,
   PACT_MCP_SERVER_NAMES,
+  SESSION_CONTROL_UNTRUSTED_TERMINAL_NOTICE,
   collaborationTaskSchema,
   defaultBuiltInAdvisorRole,
   encodeBoundedOpenPlanCallKey,
@@ -3841,10 +3842,23 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       runFailures: [],
       truncated: false,
     }))
+    const listTerminalsSpy = vi.fn<RunSessionControlPort['listTerminals']>(async () => ({
+      ok: true as const,
+      projectId: randomUUID(),
+      terminals: [],
+      total: 0,
+    }))
+    const readTerminalSpy = vi.fn<RunSessionControlPort['readTerminal']>(async () => ({
+      ok: false as const,
+      code: 'not_found' as const,
+      message: 'Terminal not found in this project.',
+    }))
     const sessionControlPort: RunSessionControlPort = {
       listSessions: listSessionsSpy,
       readSession: readSessionSpy,
       readPactLogs: readPactLogsSpy,
+      listTerminals: listTerminalsSpy,
+      readTerminal: readTerminalSpy,
     }
     const extractToolNames = (reply: unknown): string[] => {
       const tools = getField(getField(reply, 'result'), 'tools')
@@ -4031,6 +4045,8 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         'mcp__pact_specialist_direct__list_sessions',
         'mcp__pact_specialist_direct__read_session',
         'mcp__pact_specialist_direct__read_pact_logs',
+        'mcp__pact_specialist_direct__list_terminals',
+        'mcp__pact_specialist_direct__read_terminal',
       ]),
     )
     expect(directClaude.rootAllowed).toEqual({})
@@ -4092,6 +4108,8 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       'list_sessions',
       'read_session',
       'read_pact_logs',
+      'list_terminals',
+      'read_terminal',
     ])
     expect(directToolNames).not.toContain('delegate_role')
     expect(directToolNames).not.toContain('propose_lead_session_action')
@@ -4333,8 +4351,10 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
     expect(agyDirectServer.serverTier).toBe(PACT_MCP_SERVER_NAMES.specialistDirect)
     expect(Array.from(agyDirectServer.allowedToolNames).toSorted()).toEqual([
       'list_sessions',
+      'list_terminals',
       'read_pact_logs',
       'read_session',
+      'read_terminal',
     ])
     const agyDescriptor = await agyDirectServer.start()
     try {
@@ -4471,7 +4491,13 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       method: 'tools/list',
     })
     expect(extractToolNames(forkProbeModernList)).toEqual(
-      expect.arrayContaining(['list_sessions', 'read_session', 'read_pact_logs']),
+      expect.arrayContaining([
+        'list_sessions',
+        'read_session',
+        'read_pact_logs',
+        'list_terminals',
+        'read_terminal',
+      ]),
     )
     const forkProbeNoTurnCall = await postMcpJson(forkProbeLeadUrl, {
       jsonrpc: '2.0',
@@ -4791,6 +4817,17 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         entries: [],
         runFailures: [],
         truncated: false,
+      }),
+      listTerminals: async () => ({
+        ok: true,
+        projectId: randomUUID(),
+        terminals: [],
+        total: 0,
+      }),
+      readTerminal: async () => ({
+        ok: false,
+        code: 'not_found',
+        message: 'missing',
       }),
       createSession: createSessionSpy,
       sendSessionMessage: sendSessionSpy,
@@ -5157,6 +5194,17 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         logDirectoryAvailable: true,
         truncated: false,
       }),
+      listTerminals: async () => ({
+        ok: true,
+        projectId: randomUUID(),
+        terminals: [],
+        total: 0,
+      }),
+      readTerminal: async () => ({
+        ok: false,
+        code: 'not_found',
+        message: 'stub',
+      }),
       proposeLeadSessionAction: proposeSpy,
     }
     const leadOnlyPort: RunSessionControlPort = {
@@ -5166,6 +5214,8 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       listSessions: directSpecialistPort.listSessions,
       readSession: directSpecialistPort.readSession,
       readPactLogs: directSpecialistPort.readPactLogs,
+      listTerminals: directSpecialistPort.listTerminals,
+      readTerminal: directSpecialistPort.readTerminal,
     }
 
     // 1. Codex: pact_specialist_direct exposes propose_lead_session_action & requires verified native root; pact_lead & pact_specialist_source NEVER expose it
@@ -5514,6 +5564,8 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       'list_sessions',
       'read_session',
       'read_pact_logs',
+      'list_terminals',
+      'read_terminal',
       'create_session',
       'send_session_message',
       'organize_session',
@@ -5528,6 +5580,8 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       'list_sessions',
       'read_session',
       'read_pact_logs',
+      'list_terminals',
+      'read_terminal',
       'propose_lead_session_action',
     ]) {
       expect(`mcp_${directName}_${tool}`.length).toBeLessThanOrEqual(64)
@@ -5713,6 +5767,13 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
           sessionControl: {
             listSessions: async () => ({ ok: true, sessions: [], truncated: false }),
             readSession: async () => ({ ok: false, code: 'not_found', message: 'stub' }),
+            listTerminals: async () => ({
+              ok: true,
+              projectId: randomUUID(),
+              terminals: [],
+              total: 0,
+            }),
+            readTerminal: async () => ({ ok: false, code: 'not_found', message: 'stub' }),
             readPactLogs: async (_input, signal) =>
               new Promise((resolveResult) => {
                 signalReadyResolve?.()
@@ -5767,5 +5828,452 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
     } finally {
       await cancelPeerServer.dispose()
     }
+  })
+
+  it('enforces Step 3 read-only list_terminals & read_terminal isolation and dispatch across Codex, Claude, and Antigravity', async () => {
+    const projectId = randomUUID()
+    const terminalId = randomUUID()
+    const listTerminalsSpy = vi.fn<RunSessionControlPort['listTerminals']>(async () => ({
+      ok: true as const,
+      projectId,
+      terminals: [
+        {
+          terminalId,
+          index: 1,
+          title: 'Terminal 1',
+          cwd: '/tmp/alpha',
+          worktreeBranch: 'main',
+          state: 'running' as const,
+          hasActiveChild: true,
+          foregroundCommand: 'pnpm test',
+          exitCode: null,
+          exitSignal: null,
+          cols: 120,
+          rows: 32,
+        },
+      ],
+      total: 1,
+    }))
+    const readTerminalSpy = vi.fn<RunSessionControlPort['readTerminal']>(async () => ({
+      ok: true as const,
+      untrustedTerminalOutput: true as const,
+      untrustedDataNotice: SESSION_CONTROL_UNTRUSTED_TERMINAL_NOTICE,
+      terminalId,
+      projectId,
+      title: 'Terminal 1',
+      cwd: '/tmp/alpha',
+      worktreeBranch: 'main',
+      state: 'exited' as const,
+      hasActiveChild: false,
+      foregroundCommand: 'pnpm test',
+      exitCode: 1,
+      truncated: false,
+      bytes: 11,
+      text: 'FAIL test 1',
+    }))
+    const terminalPort: RunSessionControlPort = {
+      listSessions: async () => ({ ok: true, sessions: [], truncated: false }),
+      readSession: async () => ({ ok: false, code: 'not_found', message: 'stub' }),
+      readPactLogs: async () => ({
+        ok: true,
+        order: 'newest_first',
+        logDirectoryAvailable: true,
+        entries: [],
+        runFailures: [],
+        truncated: false,
+      }),
+      listTerminals: listTerminalsSpy,
+      readTerminal: readTerminalSpy,
+    }
+
+    // 1. Codex: exposed on pact_lead & pact_specialist_direct (never pact_specialist_source or Side Chat),
+    //    verifies root turn metadata on tools/call, and exposes zero terminal write tools.
+    const codexServer = new PactPeerToolServer()
+    codexServer.setCodexNativeTurnRootSupported(true)
+    const codexDirectUrl = await codexServer.start(PACT_MCP_SERVER_NAMES.specialistDirect, {
+      sideChat: false,
+    })
+    const codexSourceUrl = await codexServer.start(PACT_MCP_SERVER_NAMES.specialistSource, {
+      sideChat: false,
+    })
+    const codexSideChatUrl = await codexServer.start(PACT_MCP_SERVER_NAMES.lead, {
+      sideChat: true,
+    })
+    try {
+      const receipt = codexServer.beginTurn(
+        'codex',
+        false,
+        undefined,
+        false,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          serverTier: PACT_MCP_SERVER_NAMES.specialistDirect,
+          sideChat: false,
+          roleId: BUILTIN_ADVISOR_ROLE_ID,
+          subagentDepth: 0,
+          sessionControl: terminalPort,
+          requireNativeTurnRoot: true,
+        },
+      )
+      codexServer.bindNativeTurnRoot(
+        receipt,
+        { executorId: 'exec-term', threadId: 'thr-term', turnId: 'turn-term' },
+        () => true,
+      )
+      const directTools = readToolNames(
+        await postMcpJson(codexDirectUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      )
+      expect(directTools).toEqual(expect.arrayContaining(['list_terminals', 'read_terminal']))
+      expect(directTools.some((name) => /write_terminal|close_terminal/u.test(name))).toBe(false)
+      const sourceTools = readToolNames(
+        await postMcpJson(codexSourceUrl, { jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+      )
+      expect(sourceTools).not.toContain('list_terminals')
+      expect(sourceTools).not.toContain('read_terminal')
+      const sideChatTools = readToolNames(
+        await postMcpJson(codexSideChatUrl, { jsonrpc: '2.0', id: 3, method: 'tools/list' }),
+      )
+      expect(sideChatTools).not.toContain('list_terminals')
+      expect(sideChatTools).not.toContain('read_terminal')
+
+      const codexListOk = await postMcpJson(codexDirectUrl, {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: {
+          name: 'list_terminals',
+          arguments: {},
+          _meta: {
+            threadId: 'thr-term',
+            'x-codex-turn-metadata': { thread_id: 'thr-term', turn_id: 'turn-term' },
+          },
+        },
+      })
+      expect(getBooleanField(getField(codexListOk, 'result'), 'isError')).toBe(false)
+      const codexReadOk = await postMcpJson(codexDirectUrl, {
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'tools/call',
+        params: {
+          name: 'read_terminal',
+          arguments: { terminalId, maxBytes: 4096 },
+          _meta: {
+            threadId: 'thr-term',
+            'x-codex-turn-metadata': { thread_id: 'thr-term', turn_id: 'turn-term' },
+          },
+        },
+      })
+      expect(getBooleanField(getField(codexReadOk, 'result'), 'isError')).toBe(false)
+      expect(listTerminalsSpy).toHaveBeenCalledTimes(1)
+      expect(readTerminalSpy).toHaveBeenCalledTimes(1)
+
+      const codexSubagentDenied = await postMcpJson(codexDirectUrl, {
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'tools/call',
+        params: {
+          name: 'read_terminal',
+          arguments: { terminalId },
+          _meta: {
+            threadId: 'thr-sub',
+            'x-codex-turn-metadata': { thread_id: 'thr-sub', turn_id: 'turn-sub' },
+          },
+        },
+      })
+      expect(getBooleanField(getField(codexSubagentDenied, 'result'), 'isError')).toBe(true)
+      codexServer.endTurn(receipt)
+    } finally {
+      await codexServer.dispose()
+    }
+
+    // 2. Claude: exposed ONLY when sessionControlReadAllowed=true; PreToolUse admits root, denies subagent & tampered args.
+    const claudeSessionId = randomUUID()
+    const claudeAbort = new AbortController()
+    const claudeMemory = new NativeWorkingMemory()
+    const claudeCoordinator = new ClaudePlanCaptureCoordinator({
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal runtime double for PreToolUse terminal MCP test.
+      runtime: {
+        nativeEvidence: new Map(),
+        recordEvidence: () => undefined,
+        nativeForkFiles: {},
+      } as unknown as ConstructorParameters<typeof ClaudePlanCaptureCoordinator>[0]['runtime'],
+      input: {
+        sessionId: claudeSessionId,
+        runId: randomUUID(),
+        cwd: '/tmp/claude-term',
+        model: null,
+        effort: null,
+        permissionMode: 'ask',
+        promptEnvelope: {
+          version: 'pact-agent-prompt-v1',
+          sessionId: claudeSessionId,
+          message: { id: randomUUID(), content: 'inspect terminal' },
+          comments: [],
+        },
+        roleId: BUILTIN_ADVISOR_ROLE_ID,
+        host: { sessionControl: terminalPort },
+      },
+      resolvedSessionId: claudeSessionId,
+      workflow: undefined,
+      authorization: undefined,
+      nativePlanning: false,
+      nativeRetention: false,
+      nativeOpenPlanPublish: false,
+      nativeReview: false,
+      nativeInputResult: false,
+      readOnlyStage: false,
+      effectiveReadOnly: true,
+      allowLeadInteractiveQuestions: false,
+      allowReadOnlySubagents: false,
+      delegateRoleAllowed: false,
+      sessionControlReadAllowed: true,
+      sessionControlCreateOrMessageAllowed: false,
+      sessionControlOrganizeAllowed: false,
+      sessionControlProposeLeadHandoffAllowed: false,
+      peerServerName: PACT_MCP_SERVER_NAMES.specialistDirect,
+      titleToolName: `mcp__${PACT_MCP_SERVER_NAMES.specialistDirect}__set_session_title`,
+      reviewToolName: `mcp__${PACT_MCP_SERVER_NAMES.specialistDirect}__submit_review`,
+      inputResultToolName: `mcp__${PACT_MCP_SERVER_NAMES.specialistDirect}__submit_input_result`,
+      retentionToolName: `mcp__${PACT_MCP_SERVER_NAMES.specialistDirect}__retain_frozen_plan`,
+      publishPlanToolName: `mcp__${PACT_MCP_SERVER_NAMES.specialistDirect}__submit_plan_chunk`,
+      delegateRoleToolName: `mcp__${PACT_MCP_SERVER_NAMES.specialistDirect}__delegate_role`,
+      signal: claudeAbort.signal,
+      observationSignal: claudeAbort.signal,
+      permissionWait: new NativePermissionWait(),
+      queryMemory: claudeMemory,
+      isTerminalOrReleased: () => false,
+      getProjectionFailure: () => undefined,
+      setProjectionFailure: () => undefined,
+      failProjection: () => undefined,
+    })
+    const claudeServer = createClaudeTurnMcpServer({
+      serverName: PACT_MCP_SERVER_NAMES.specialistDirect,
+      input: {
+        sessionId: claudeSessionId,
+        runId: randomUUID(),
+        cwd: '/tmp/claude-term',
+        model: null,
+        effort: null,
+        promptEnvelope: {
+          version: 'pact-agent-prompt-v1',
+          sessionId: claudeSessionId,
+          message: { id: randomUUID(), content: 'inspect terminal' },
+          comments: [],
+        },
+        roleId: BUILTIN_ADVISOR_ROLE_ID,
+        host: { sessionControl: terminalPort },
+      },
+      workflow: undefined,
+      authorization: undefined,
+      hasSourceReader: false,
+      sourceReader: undefined,
+      sourceGrant: undefined,
+      nativeInputResult: false,
+      nativeReview: false,
+      nativeOpenPlanPublish: false,
+      nativeRetention: false,
+      delegateRoleAllowed: false,
+      sessionControlReadAllowed: true,
+      consumeAdmittedSessionControlCall: (toolUseId, toolName, args) =>
+        claudeCoordinator.consumeAdmittedSessionControlCall(toolUseId, toolName, args),
+      openPlanPublish: { chunks: [], byteLength: 0 },
+      permissionWait: new NativePermissionWait(),
+      isRetired: () => false,
+      canRetainPlan: () => false,
+    })
+    const claudeTools = getRegisteredToolMap(claudeServer)
+    expect(Object.keys(claudeTools)).toEqual(
+      expect.arrayContaining(['list_terminals', 'read_terminal']),
+    )
+    expect(
+      Object.keys(claudeTools).some((name) => /write_terminal|close_terminal/u.test(name)),
+    ).toBe(false)
+    expect(
+      collaborationToolAllowed(
+        `mcp__${PACT_MCP_SERVER_NAMES.specialistDirect}__read_terminal`,
+        PACT_MCP_SERVER_NAMES.specialistDirect,
+        { allowSessionControlRead: true },
+      ),
+    ).toBe(true)
+    expect(
+      collaborationToolAllowed(
+        `mcp__${PACT_MCP_SERVER_NAMES.specialistSource}__read_terminal`,
+        PACT_MCP_SERVER_NAMES.specialistSource,
+        { allowSessionControlRead: false },
+      ),
+    ).toBe(false)
+
+    const hooks = claudeCoordinator.buildSdkHooks()
+    const preToolUseHook = hooks.PreToolUse?.[0]?.hooks[0]
+    expect(preToolUseHook).toBeDefined()
+    const rootAdmit = await preToolUseHook!(
+      {
+        hook_event_name: 'PreToolUse',
+        session_id: claudeSessionId,
+        transcript_path: '/tmp/transcript.jsonl',
+        cwd: '/tmp/claude-term',
+        tool_name: `mcp__${PACT_MCP_SERVER_NAMES.specialistDirect}__read_terminal`,
+        tool_use_id: 'tu-read-term-1',
+        tool_input: { terminalId, maxBytes: 2048 },
+      },
+      'tu-read-term-1',
+      { signal: claudeAbort.signal },
+    )
+    expect(rootAdmit).toEqual({})
+    // Tampered terminalId must fail consumption; exact admitted args succeed.
+    expect(
+      claudeCoordinator.consumeAdmittedSessionControlCall('tu-read-term-1', 'read_terminal', {
+        terminalId: randomUUID(),
+        maxBytes: 2048,
+      }),
+    ).toBeUndefined()
+    const readToolEntry = claudeTools.read_terminal
+    expect(isObjectRecord(readToolEntry) && typeof readToolEntry.handler === 'function').toBe(true)
+    const claudeRes: unknown =
+      isObjectRecord(readToolEntry) && typeof readToolEntry.handler === 'function'
+        ? await readToolEntry.handler(
+            { terminalId, maxBytes: 2048 },
+            { _meta: { 'claudecode/toolUseId': 'tu-read-term-1' } },
+          )
+        : undefined
+    expect(getBooleanField(claudeRes, 'isError')).toBeUndefined()
+    expect(readTerminalSpy).toHaveBeenCalledTimes(2)
+
+    const subagentDeny = await preToolUseHook!(
+      {
+        hook_event_name: 'PreToolUse',
+        session_id: claudeSessionId,
+        transcript_path: '/tmp/transcript.jsonl',
+        cwd: '/tmp/claude-term',
+        agent_id: 'subagent-1',
+        tool_name: `mcp__${PACT_MCP_SERVER_NAMES.specialistDirect}__list_terminals`,
+        tool_use_id: 'tu-sub-term-1',
+        tool_input: {},
+      },
+      'tu-sub-term-1',
+      { signal: claudeAbort.signal },
+    )
+    expect(subagentDeny).toMatchObject({ hookSpecificOutput: { permissionDecision: 'deny' } })
+
+    // 3. Antigravity: exposed on lead/direct server (not delegated), executes verified root read_terminal,
+    //    denies subagent, denies missing ACP args, and rejects HTTP arg stripping on terminalId/maxBytes.
+    expect(
+      compareArgsFingerprints(
+        buildCompactArgsFingerprint({ terminalId, maxBytes: 1024 }, true),
+        buildCompactArgsFingerprint({ terminalId }, false)!,
+      ),
+    ).toBe('mismatch')
+
+    const agyServer = new AgyRunMcpServer({
+      runId: randomUUID(),
+      roleId: LEAD_ROLE_ID,
+      subagentDepth: 0,
+      isSideChat: false,
+      getNativeSessionId: () => 'agy-term-conv',
+      getExecutorId: () => 'exec-agy-term',
+      getRootStepIdx: () => 0,
+      hasZeroTurnStepBoundary: () => true,
+      bindingGeneration: 1,
+      isRootCurrent: () => true,
+      isSourceCurrent: () => true,
+      workflow: undefined,
+      authorization: undefined,
+      requestSessionTitle: false,
+      sourceGrant: undefined,
+      sourceReader: undefined,
+      isPlanRetentionCurrent: () => false,
+      sessionControl: terminalPort,
+    })
+    expect(agyServer.allowedToolNames.has('list_terminals')).toBe(true)
+    expect(agyServer.allowedToolNames.has('read_terminal')).toBe(true)
+    expect(agyServer.formatToolUsageInstructions()).toContain('list_terminals({})')
+    expect(agyServer.formatToolUsageInstructions()).toContain('read_terminal({ terminalId: uuid')
+    const agyDescriptor = await agyServer.start()
+    try {
+      const agyListTools = readToolNames(
+        await postMcpJson(agyDescriptor.url, { jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      )
+      expect(agyListTools).toEqual(expect.arrayContaining(['list_terminals', 'read_terminal']))
+      expect(agyListTools.some((name) => /write_terminal|close_terminal/u.test(name))).toBe(false)
+
+      agyServer.pinRootTrajectoryId('traj-term')
+      agyServer.observeAcpToolCall({
+        toolCallId: 'tc-read-term-1',
+        rawToolName: `mcp_${agyServer.serverName}_read_terminal`,
+        status: 'in_progress',
+        progressToken: 'traj-term:1',
+        args: { terminalId, maxBytes: 4096 },
+      })
+      const agySubagentDenied = await postMcpJson(
+        agyDescriptor.url,
+        {
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: {
+            name: 'read_terminal',
+            arguments: { terminalId, maxBytes: 4096 },
+            _meta: {
+              'antigravity.google/root_conversation_id': 'agy-term-conv',
+              'antigravity.google/conversation_id': 'agy-subagent-conv',
+              progressToken: 'traj-term:1',
+            },
+          },
+        },
+        { 'Content-Type': 'application/json' },
+      )
+      expect(getBooleanField(getField(agySubagentDenied, 'result'), 'isError')).toBe(true)
+
+      const agyRootOk = await postMcpJson(
+        agyDescriptor.url,
+        {
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: {
+            name: 'read_terminal',
+            arguments: { terminalId, maxBytes: 4096 },
+            _meta: {
+              'antigravity.google/root_conversation_id': 'agy-term-conv',
+              'antigravity.google/conversation_id': 'agy-term-conv',
+              progressToken: 'traj-term:1',
+            },
+          },
+        },
+        { 'Content-Type': 'application/json' },
+      )
+      expect(getBooleanField(getField(agyRootOk, 'result'), 'isError')).toBeUndefined()
+      expect(readTerminalSpy).toHaveBeenCalledTimes(3)
+    } finally {
+      await agyServer.close()
+    }
+
+    const agyDelegatedServer = new AgyRunMcpServer({
+      runId: randomUUID(),
+      roleId: BUILTIN_ADVISOR_ROLE_ID,
+      subagentDepth: 1,
+      delegationId: randomUUID(),
+      isSideChat: false,
+      getNativeSessionId: () => 'agy-del-conv',
+      getExecutorId: () => 'exec-agy-del',
+      getRootStepIdx: () => 0,
+      hasZeroTurnStepBoundary: () => true,
+      bindingGeneration: 1,
+      isRootCurrent: () => true,
+      isSourceCurrent: () => true,
+      workflow: undefined,
+      authorization: undefined,
+      requestSessionTitle: false,
+      sourceGrant: undefined,
+      sourceReader: undefined,
+      isPlanRetentionCurrent: () => false,
+      sessionControl: terminalPort,
+    })
+    expect(agyDelegatedServer.allowedToolNames.has('list_terminals')).toBe(false)
+    expect(agyDelegatedServer.allowedToolNames.has('read_terminal')).toBe(false)
   })
 })

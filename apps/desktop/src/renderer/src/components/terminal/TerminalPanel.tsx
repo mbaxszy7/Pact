@@ -70,6 +70,7 @@ interface TerminalPanelProps {
   onOpenManageScripts?: (() => void) | undefined
   activeScriptRun?: TerminalScriptRunInfo | undefined
   onFixError?: ((terminal: TerminalSummary, scriptRun?: TerminalScriptRunInfo) => void) | undefined
+  onAttachContext?: ((terminal: TerminalSummary) => void) | undefined
   fixingError?: boolean | undefined
 }
 
@@ -146,6 +147,7 @@ export function TerminalPanel({
   onOpenManageScripts,
   activeScriptRun,
   onFixError,
+  onAttachContext,
   fixingError = false,
 }: TerminalPanelProps): React.JSX.Element {
   const { t } = useI18n()
@@ -848,6 +850,26 @@ export function TerminalPanel({
                     <Wrench aria-hidden="true" className="size-3" strokeWidth={1.9} />
                   )}
                   <span>{t('scripts.fix_error')}</span>
+                </button>
+              ) : activeTerminal && onAttachContext ? (
+                <button
+                  type="button"
+                  data-terminal-attach-context
+                  aria-label={t('conversation.terminal.attach_context_aria')}
+                  disabled={fixingError}
+                  onClick={() => onAttachContext(activeTerminal)}
+                  className="pact-pressable inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-control border border-border bg-surface-raised px-2 text-caption font-medium text-secondary transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus disabled:cursor-wait disabled:opacity-60"
+                >
+                  {fixingError ? (
+                    <LoaderCircle
+                      aria-hidden="true"
+                      className="size-3 animate-spin"
+                      strokeWidth={2}
+                    />
+                  ) : (
+                    <SquareTerminal aria-hidden="true" className="size-3" strokeWidth={1.9} />
+                  )}
+                  <span>{t('conversation.terminal.attach_context')}</span>
                 </button>
               ) : null}
               {onRunScript && onOpenManageScripts ? (

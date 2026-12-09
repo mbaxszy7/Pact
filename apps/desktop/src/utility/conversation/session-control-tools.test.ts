@@ -8,18 +8,25 @@ import {
   BUILTIN_ADVISOR_ROLE_ID,
   COLLABORATION_PROTOCOL,
   LEAD_ROLE_ID,
+  MAX_MCP_TERMINAL_TAIL_BYTES,
+  MAX_TERMINALS_PER_PROJECT,
   MESSAGE_ANCHOR_TEXT_BASIS,
   SESSION_CONTROL_FAILURE_SUMMARY_MAX_CHARS,
   SESSION_CONTROL_LOGS_MAX_BYTES,
   SESSION_CONTROL_READ_MAX_BYTES,
   SESSION_CONTROL_UNTRUSTED_EXCERPT_NOTICE,
+  SESSION_CONTROL_UNTRUSTED_TERMINAL_NOTICE,
   defaultBuiltInAdvisorRole,
   isLeadSessionControlWriteStageAllowed,
+  listTerminalsToolResultSchema,
+  readTerminalToolResultSchema,
   type DiagnosticRecord,
   type SessionCatalogPushEvent,
+  type TerminalSummary,
 } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 
+import type { ConversationTerminalCoordinator } from './conversation-types'
 import type { DiagnosticLogReaderFn } from './diagnostic-log-client'
 
 import { SessionControlToolBroker } from './session-control-tools'
@@ -2805,5 +2812,271 @@ describe('SessionControlToolBroker (Module A read-only foundation)', () => {
     })
     expect(serialized).toContain('"speaker":"cross_session_peer"')
     expect(serialized).toContain(`"sourceSessionId":"${rootSessionId}"`)
+  })
+})
+
+function makeSummary(
+  overrides: Partial<TerminalSummary> & { id: string; projectId: string },
+): TerminalSummary {
+  return {
+    index: 1,
+    title: 'Terminal 1',
+    shell: '/bin/zsh',
+    cwd: '/tmp/alpha-core',
+    worktreeBranch: 'main',
+    state: 'running',
+    hasActiveChild: true,
+    childCount: 1,
+    foregroundCommand: 'pnpm test',
+    exitCode: null,
+    exitSignal: null,
+    cols: 120,
+    rows: 32,
+    seq: 7,
+    inputEpoch: 2,
+    inputModes: { bracketedPaste: true, applicationCursor: false },
+    ...overrides,
+  }
+}
+
+describe('SessionControlToolBroker (Step 3 read-only terminal MCP tools)', () => {
+  it('list_terminals isolates strictly to caller project, caps at 8, omits internal fields, and fails closed when unavailable', async () => {
+    const { db, projectId, rootSessionId } = await createDbFixture()
+    const otherProjectId = randomUUID()
+    const ownTerminals: TerminalSummary[] = Array.from({ length: 10 }, (_, idx) =>
+      makeSummary({
+        id: randomUUID(),
+        projectId,
+        index: idx + 1,
+        title: `Terminal ${idx + 1}`,
+        exitCode: idx === 0 ? 0 : idx === 1 ? 1 : null,
+      }),
+    )
+    const foreignTerminal = makeSummary({
+      id: randomUUID(),
+      projectId: otherProjectId,
+      index: 1,
+      title: 'Secret Foreign Terminal',
+      cwd: '/tmp/other-project',
+    })
+    const coordinator: ConversationTerminalCoordinator = {
+      listBlockingProjectSummaries: () => [],
+      acquireProjectArchiveLock: () => () => undefined,
+      releaseIdleProjectTerminals: async () => undefined,
+      listProjectTerminalSummaries: () => [foreignTerminal, ...ownTerminals],
+    }
+
+    const broker = new SessionControlToolBroker({
+      sessions: db.sessionRepository,
+      conversations: db.conversationRepository,
+      terminals: coordinator,
+    })
+
+    const leadPort = broker.createPortForRun({
+      sessionId: rootSessionId,
+      runId: randomUUID(),
+      roleId: LEAD_ROLE_ID,
+      subagentDepth: 0,
+      isSideChat: false,
+      hasReviewTool: false,
+      isTurnActive: () => true,
+    })!
+    const directPort = broker.createPortForRun({
+      sessionId: rootSessionId,
+      runId: randomUUID(),
+      roleId: BUILTIN_ADVISOR_ROLE_ID,
+      subagentDepth: 0,
+      isSideChat: false,
+      hasReviewTool: false,
+      isTurnActive: () => true,
+    })!
+
+    const listed = await leadPort.listTerminals({})
+    expect(listed.ok).toBe(true)
+    if (!listed.ok) throw new Error(listed.message)
+    const validated = listTerminalsToolResultSchema.parse(listed)
+    expect(validated.projectId).toBe(projectId)
+    expect(validated.total).toBe(MAX_TERMINALS_PER_PROJECT)
+    expect(validated.terminals).toHaveLength(MAX_TERMINALS_PER_PROJECT)
+    expect(validated.terminals.some((t) => t.terminalId === foreignTerminal.id)).toBe(false)
+    expect(validated.terminals[0]?.exitCode).toBe(0)
+    expect(Object.hasOwn(validated.terminals[0]!, 'inputEpoch')).toBe(false)
+    expect(Object.hasOwn(validated.terminals[0]!, 'shell')).toBe(false)
+
+    // Direct non-Lead @role also has Tier R read access.
+    const directListed = await directPort.listTerminals({})
+    expect(directListed).toMatchObject({ ok: true, projectId, total: MAX_TERMINALS_PER_PROJECT })
+
+    // Strict input schema rejects unexpected keys.
+    const badArgs = await leadPort.listTerminals({ projectId: otherProjectId })
+    expect(badArgs).toMatchObject({ ok: false, code: 'invalid_arguments' })
+
+    // Unavailable when no terminal coordinator is wired.
+    const noTerminalBroker = new SessionControlToolBroker({
+      sessions: db.sessionRepository,
+      conversations: db.conversationRepository,
+    })
+    const noTermPort = noTerminalBroker.createPortForRun({
+      sessionId: rootSessionId,
+      runId: randomUUID(),
+      roleId: LEAD_ROLE_ID,
+      subagentDepth: 0,
+      isSideChat: false,
+      hasReviewTool: false,
+      isTurnActive: () => true,
+    })!
+    expect(await noTermPort.listTerminals({})).toMatchObject({ ok: false, code: 'unavailable' })
+    expect(await noTermPort.readTerminal({ terminalId: ownTerminals[0]!.id })).toMatchObject({
+      ok: false,
+      code: 'unavailable',
+    })
+  })
+
+  it('read_terminal enforces strict project isolation, TOCTOU check, ANSI stripping, 24 KiB UTF-8 clamp, untrusted tagging, and abort handling', async () => {
+    const { db, projectId, rootSessionId } = await createDbFixture()
+    const otherProjectId = randomUUID()
+    const ownTerminalId = randomUUID()
+    const foreignTerminalId = randomUUID()
+    const closingTerminalId = randomUUID()
+    const hangingTerminalId = randomUUID()
+
+    const summaries = new Map<string, TerminalSummary>([
+      [
+        ownTerminalId,
+        makeSummary({
+          id: ownTerminalId,
+          projectId,
+          title: 'Vitest Runner',
+          foregroundCommand: 'pnpm test',
+          state: 'exited',
+          hasActiveChild: false,
+          exitCode: 0,
+        }),
+      ],
+      [
+        foreignTerminalId,
+        makeSummary({
+          id: foreignTerminalId,
+          projectId: otherProjectId,
+          title: 'Foreign Prod Shell',
+          cwd: '/tmp/other',
+        }),
+      ],
+      [
+        closingTerminalId,
+        makeSummary({
+          id: closingTerminalId,
+          projectId,
+          title: 'Closing Tab',
+        }),
+      ],
+      [
+        hangingTerminalId,
+        makeSummary({
+          id: hangingTerminalId,
+          projectId,
+          title: 'Slow Tab',
+        }),
+      ],
+    ])
+
+    const readPlainTailSpy = vi.fn<
+      NonNullable<ConversationTerminalCoordinator['readPlainTailForContext']>
+    >(async (terminalId, _maxBytes) => {
+      if (terminalId === closingTerminalId) {
+        summaries.delete(closingTerminalId)
+        return {
+          ok: true,
+          value: { terminalId, text: 'late output', truncated: false, exitCode: 0 },
+        }
+      }
+      if (terminalId === hangingTerminalId) {
+        return await new Promise(() => undefined)
+      }
+      // Return raw ANSI + C0/C1 control chars + oversized UTF-8 payload (> maxBytes)
+      const payload = `\u001b[31mERROR\u001b[0m\u001b]0;Window Title\u0007\u0000\u0008\n${'🔥'.repeat(8000)}`
+      return {
+        ok: true,
+        value: { terminalId, text: payload, truncated: false, exitCode: 0 },
+      }
+    })
+
+    const coordinator: ConversationTerminalCoordinator = {
+      listBlockingProjectSummaries: () => [],
+      acquireProjectArchiveLock: () => () => undefined,
+      releaseIdleProjectTerminals: async () => undefined,
+      findTerminalSummary: (id) => summaries.get(id),
+      readPlainTailForContext: readPlainTailSpy,
+    }
+
+    const broker = new SessionControlToolBroker({
+      sessions: db.sessionRepository,
+      conversations: db.conversationRepository,
+      terminals: coordinator,
+    })
+    const port = broker.createPortForRun({
+      sessionId: rootSessionId,
+      runId: randomUUID(),
+      roleId: LEAD_ROLE_ID,
+      subagentDepth: 0,
+      isSideChat: false,
+      hasReviewTool: false,
+      isTurnActive: () => true,
+    })!
+
+    // 1. Cross-project terminal returns not_found without ever reading output.
+    const foreignRes = await port.readTerminal({ terminalId: foreignTerminalId })
+    expect(foreignRes).toEqual({
+      ok: false,
+      code: 'not_found',
+      message: 'Terminal not found in this project.',
+    })
+    expect(readPlainTailSpy).not.toHaveBeenCalled()
+
+    // 2. Same-project terminal strips ANSI/controls, clamps UTF-8 strictly <= 24 KiB, preserves exitCode 0, and sets untrusted tags.
+    const ownRes = await port.readTerminal({ terminalId: ownTerminalId })
+    expect(ownRes.ok).toBe(true)
+    if (!ownRes.ok) throw new Error(ownRes.message)
+    const validated = readTerminalToolResultSchema.parse(ownRes)
+    expect(validated.untrustedTerminalOutput).toBe(true)
+    expect(validated.untrustedDataNotice).toBe(SESSION_CONTROL_UNTRUSTED_TERMINAL_NOTICE)
+    expect(validated.exitCode).toBe(0)
+    expect(validated.truncated).toBe(true)
+    expect(validated.bytes).toBeLessThanOrEqual(MAX_MCP_TERMINAL_TAIL_BYTES)
+    expect(Buffer.byteLength(validated.text, 'utf8')).toBe(validated.bytes)
+    expect(validated.text).not.toContain('\u001b')
+    expect(validated.text).not.toContain('\u0000')
+    expect(validated.text).not.toContain('Window Title')
+
+    // 3. Respects custom maxBytes (e.g. 512) and rejects out-of-range values.
+    const smallRes = await port.readTerminal({ terminalId: ownTerminalId, maxBytes: 512 })
+    expect(smallRes.ok).toBe(true)
+    if (!smallRes.ok) throw new Error(smallRes.message)
+    expect(smallRes.bytes).toBeLessThanOrEqual(512)
+    expect(smallRes.truncated).toBe(true)
+    expect(await port.readTerminal({ terminalId: ownTerminalId, maxBytes: 128 })).toMatchObject({
+      ok: false,
+      code: 'invalid_arguments',
+    })
+    expect(
+      await port.readTerminal({
+        terminalId: ownTerminalId,
+        maxBytes: MAX_MCP_TERMINAL_TAIL_BYTES + 1,
+      }),
+    ).toMatchObject({ ok: false, code: 'invalid_arguments' })
+
+    // 4. TOCTOU: terminal removed mid-read returns not_found instead of leaking stale output.
+    const closedMidRead = await port.readTerminal({ terminalId: closingTerminalId })
+    expect(closedMidRead).toMatchObject({ ok: false, code: 'not_found' })
+
+    // 5. Caller AbortSignal cancels pending terminal read immediately.
+    const abortController = new AbortController()
+    const pendingRead = port.readTerminal({ terminalId: hangingTerminalId }, abortController.signal)
+    abortController.abort()
+    expect(await pendingRead).toMatchObject({ ok: false, code: 'unavailable' })
+
+    // 6. Strictly read-only: zero terminal write/close methods on the port.
+    expect('writeTerminal' in port).toBe(false)
+    expect('closeTerminal' in port).toBe(false)
   })
 })

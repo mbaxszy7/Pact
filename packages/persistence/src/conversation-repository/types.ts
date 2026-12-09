@@ -26,6 +26,7 @@ import {
   type RolePersistence,
   type RuntimeAgentId,
   type SkillSelection,
+  type TerminalAttachmentSnapshot,
   type TurnWriteAccess,
   type UserInformationDeclaration,
 } from '@pact/contracts'
@@ -176,6 +177,7 @@ export interface HandoffBundle {
   content: string
   comments: Array<Pick<AnchoredComment, 'id' | 'body' | 'anchor'>>
   images?: ConversationImage[]
+  terminalAttachments?: TerminalAttachmentSnapshot[]
 }
 
 export interface HandoffSourceRef {
@@ -247,6 +249,7 @@ export interface HandoffRow {
   sequence: number
   role: 'user' | 'assistant' | 'system'
   contentBytes: number
+  attachmentBytes: number
   contentRevision: number
   handledBy: RuntimeAgentId
 }
@@ -335,6 +338,7 @@ export interface BeginRunInput {
   content: string
   imageIds?: string[] | undefined
   imageOwnerKey?: string | undefined
+  terminalAttachmentSnapshots?: TerminalAttachmentSnapshot[] | undefined
   expectedCommentsRevision: number
   commentIds: string[]
   agentId: RuntimeAgentId

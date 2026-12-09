@@ -90,6 +90,7 @@ export interface ScriptManagedTerminalEntry {
   cwdPotentiallyChanged: boolean
   scriptDispatchInFlight: boolean
   scriptDispatchCooldownUntilMs: number
+  activeScriptCommand?: string | undefined
   workerCreated: boolean
   workerFaulted: boolean
   memoryExceeded: boolean
@@ -115,6 +116,7 @@ export interface TerminalScriptExecutionHost<TEntry extends ScriptManagedTermina
   readonly activeByProject: Map<string, string>
   readonly workerRequestTimeoutMs: number
   readonly createForScript: (input: TerminalCreateInput) => Promise<RpcResult<TerminalSummary>>
+  readonly emitStateUpsert?: (summary: TerminalSummary) => void
   readonly shutdownEntry: (
     entry: TEntry,
     options: { force: boolean; graceMs: number; deadlineMs: number; reason: 'closed' },
@@ -336,6 +338,13 @@ export async function runTerminalScriptCommand<TEntry extends ScriptManagedTermi
       entry.scriptDispatchInFlight = false
       if (written) {
         if (SCRIPT_CWD_CHANGE_RE.test(trimmed)) entry.cwdPotentiallyChanged = true
+        const boundedCommand = trimmed.slice(0, 128)
+        entry.activeScriptCommand = boundedCommand
+        entry.summary = {
+          ...entry.summary,
+          lastCommand: boundedCommand,
+        }
+        host.emitStateUpsert?.(entry.summary)
         host.activeByProject.set(entry.summary.projectId, entry.summary.id)
         return {
           ok: true,
@@ -424,6 +433,13 @@ export async function runTerminalScriptCommand<TEntry extends ScriptManagedTermi
     }
     committedWrite = true
     if (SCRIPT_CWD_CHANGE_RE.test(trimmed)) entry.cwdPotentiallyChanged = true
+    const boundedCommand = trimmed.slice(0, 128)
+    entry.activeScriptCommand = boundedCommand
+    entry.summary = {
+      ...entry.summary,
+      lastCommand: boundedCommand,
+    }
+    host.emitStateUpsert?.(entry.summary)
     host.activeByProject.set(entry.summary.projectId, entry.summary.id)
     return {
       ok: true,
@@ -452,6 +468,7 @@ export async function runTerminalScriptCommand<TEntry extends ScriptManagedTermi
 export async function readTerminalPlainTail<TEntry extends ScriptManagedTerminalEntry>(
   host: TerminalScriptExecutionHost<TEntry>,
   input: TerminalTailReadInput,
+  maxBytesCap: number = MAX_PROJECT_SCRIPT_TAIL_BYTES,
 ): Promise<RpcResult<TerminalTailReadResult>> {
   const entry = host.terminals.get(input.terminalId)
   if (!entry) {
@@ -517,10 +534,7 @@ export async function readTerminalPlainTail<TEntry extends ScriptManagedTerminal
       },
     }
   }
-  const maxBytes = Math.min(
-    MAX_PROJECT_SCRIPT_TAIL_BYTES,
-    Math.max(256, Math.trunc(input.maxBytes ?? MAX_PROJECT_SCRIPT_TAIL_BYTES)),
-  )
+  const maxBytes = Math.min(maxBytesCap, Math.max(256, Math.trunc(input.maxBytes ?? maxBytesCap)))
   try {
     const rawReply = await host.requestWorkerTail(input.terminalId, maxBytes)
     if (

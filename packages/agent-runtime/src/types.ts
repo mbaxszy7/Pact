@@ -10,6 +10,7 @@ import type {
   CreateSessionToolResult,
   DelegateRoleResult,
   ListSessionsToolResult,
+  ListTerminalsToolResult,
   NativeBackgroundReport,
   NativeBackgroundReportIdentity,
   NativeContextRebuildChunk,
@@ -27,6 +28,7 @@ import type {
   ProposeLeadSessionActionToolResult,
   ReadPactLogsToolResult,
   ReadSessionToolResult,
+  ReadTerminalToolResult,
   RoleCapability,
   RolePersistence,
   RunEffectiveExecutionSettings,
@@ -442,6 +444,14 @@ export interface RunSessionControlPort {
     input: unknown,
     signal?: AbortSignal,
   ) => Promise<ReadPactLogsToolResult | SessionControlToolError>
+  readonly listTerminals: (
+    input: unknown,
+    signal?: AbortSignal,
+  ) => Promise<ListTerminalsToolResult | SessionControlToolError>
+  readonly readTerminal: (
+    input: unknown,
+    signal?: AbortSignal,
+  ) => Promise<ReadTerminalToolResult | SessionControlToolError>
   readonly createSession?: (
     input: unknown,
     options: {

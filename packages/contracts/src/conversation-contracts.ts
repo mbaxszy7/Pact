@@ -87,6 +87,11 @@ import {
 import { CONVERSATION_ACTIVE_SESSIONS_PER_VIEWER, originSideChatSchema } from './side-chats.js'
 import { skillSelectionsSchema } from './skills.js'
 import {
+  MAX_TERMINAL_ATTACHMENTS_PER_MESSAGE,
+  terminalAttachmentDraftsSchema,
+  terminalAttachmentSnapshotsSchema,
+} from './terminal.js'
+import {
   gitOidSchema,
   sessionCheckpointRestoreResultSchema,
   workspaceChangeSetSchema,
@@ -418,6 +423,7 @@ const conversationMessageBaseSchema = z.strictObject({
     .optional(),
   skills: skillSelectionsSchema.optional(),
   images: conversationImagesSchema.optional(),
+  terminalAttachments: terminalAttachmentSnapshotsSchema.optional(),
   id: z.string().uuid(),
   sessionId: z.string().uuid(),
   runId: z.string().uuid().optional(),
@@ -457,12 +463,20 @@ const hasValidCrossSessionOrigin = (message: {
   originSideChat?: unknown
   originCrossSession?: unknown
 }): boolean => !message.originCrossSession || (message.role === 'user' && !message.originSideChat)
+const hasValidTerminalAttachmentsRole = (message: {
+  role: 'user' | 'assistant' | 'system'
+  terminalAttachments?: readonly unknown[] | undefined
+}): boolean => !message.terminalAttachments?.length || message.role === 'user'
 export const conversationMessageSchema = conversationMessageBaseSchema
   .refine(hasValidWorkspaceRestoreRole, 'Only system messages can carry workspaceRestore metadata.')
   .refine(hasValidWorkflowHandoffRole, 'Only user messages can carry workflowHandoff metadata.')
   .refine(
     hasValidCrossSessionOrigin,
     'Only user messages without originSideChat can carry originCrossSession metadata.',
+  )
+  .refine(
+    hasValidTerminalAttachmentsRole,
+    'Only user messages can carry terminalAttachments metadata.',
   )
 const conversationMessageMetadataSchema = conversationMessageBaseSchema
   .omit({ content: true })
@@ -471,6 +485,10 @@ const conversationMessageMetadataSchema = conversationMessageBaseSchema
   .refine(
     hasValidCrossSessionOrigin,
     'Only user messages without originSideChat can carry originCrossSession metadata.',
+  )
+  .refine(
+    hasValidTerminalAttachmentsRole,
+    'Only user messages can carry terminalAttachments metadata.',
   )
 export type ConversationMessage = z.infer<typeof conversationMessageSchema>
 
@@ -870,6 +888,10 @@ export const rebuildReturnedInputRecordSchema = z.strictObject({
     .array(z.strictObject({ id: z.string().uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/u) }))
     .max(128)
     .optional(),
+  terminalAttachmentsSha256: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/u)
+    .optional(),
   version: z.literal('rebuild-return-v1'),
   state: z.enum(['prepared', 'pending', 'installed', 'consumed']),
   messageId: z.string().uuid(),
@@ -909,6 +931,12 @@ export const conversationQueuedInputSchema = z.strictObject({
   imageCount: z.number().int().nonnegative().max(128),
   commentCount: z.number().int().nonnegative(),
   skillCount: z.number().int().nonnegative(),
+  terminalCount: z
+    .number()
+    .int()
+    .nonnegative()
+    .max(MAX_TERMINAL_ATTACHMENTS_PER_MESSAGE)
+    .optional(),
 })
 export type ConversationQueuedInput = z.infer<typeof conversationQueuedInputSchema>
 export const conversationQueueStateSchema = z.strictObject({
@@ -1351,6 +1379,7 @@ export const conversationPageSchema = z
       commentsNextPosition: z.number().int().nonnegative().nullable(),
       images: conversationImagesSchema.optional(),
       skills: skillSelectionsSchema.optional(),
+      terminalAttachments: terminalAttachmentSnapshotsSchema.optional(),
       route: conversationMessageRouteSchema,
       batchId: z.string().uuid().optional(),
     }),
@@ -1358,6 +1387,7 @@ export const conversationPageSchema = z
       scope: z.literal('rebuild-input'),
       images: conversationImagesSchema.optional(),
       skills: skillSelectionsSchema.optional(),
+      terminalAttachments: terminalAttachmentSnapshotsSchema.optional(),
       sessionId: z.string().uuid(),
       operationId: z.string().uuid(),
       messageId: z.string().uuid(),
@@ -1684,6 +1714,7 @@ export const conversationSendInputSchema = z
     inputId: z.string().uuid().optional(),
     imageIds: z.array(z.string().uuid()).max(128).optional(),
     skills: skillSelectionsSchema.optional(),
+    terminalAttachments: terminalAttachmentDraftsSchema.optional(),
     content: z.string().trim(),
     batchId: z.string().uuid().optional(),
     freezeDrafts: z.boolean().optional(),
@@ -1710,6 +1741,7 @@ export const conversationSendInputSchema = z
         input.queueReturnOperationId ||
         input.skills?.length ||
         input.imageIds?.length ||
+        input.terminalAttachments?.length ||
         input.commentIds.length)
     )
       context.addIssue({
@@ -1733,6 +1765,7 @@ export const conversationSendInputSchema = z
       !input.content &&
       !input.inputId &&
       !input.imageIds?.length &&
+      !input.terminalAttachments?.length &&
       input.commentIds.length === 0 &&
       !input.freezeDrafts
     ) {
@@ -1775,6 +1808,7 @@ export const collaborationReceivedMetadataSchema = z.strictObject({
   rolePolicy: z.literal('split-stages-v1').optional(),
   skills: skillSelectionsSchema.default([]),
   imageIds: conversationSendInputSchema.shape.imageIds.default([]),
+  terminalAttachments: terminalAttachmentSnapshotsSchema.optional(),
   commentIds: conversationSendInputSchema.shape.commentIds,
   route: queuedCollaborationRouteSchema.optional(),
   targetRoleId: roleIdSchema.optional(),

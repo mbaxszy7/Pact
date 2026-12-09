@@ -59,6 +59,9 @@ export async function loadCollaborationBasis(
         anchor,
       })),
       ...(resolvedImages.length ? { images: resolvedImages } : {}),
+      ...(source.terminalAttachments?.length
+        ? { terminalAttachments: source.terminalAttachments }
+        : {}),
     }
   }
   const original = await read(task.taskMessageId)
@@ -859,6 +862,24 @@ export class CollaborationAndHandoffCoordinator {
         ...(input.metadata.batchId ? { batchId: input.metadata.batchId } : {}),
         freezeDrafts: false,
         ...(input.metadata.imageIds.length ? { imageIds: input.metadata.imageIds } : {}),
+        ...(input.metadata.terminalAttachments?.length
+          ? {
+              terminalAttachments: input.metadata.terminalAttachments.map((snapshot) => ({
+                terminalId: snapshot.terminalId,
+                title: snapshot.title,
+                cwd: snapshot.cwd,
+                ...(snapshot.worktreeBranch !== undefined
+                  ? { worktreeBranch: snapshot.worktreeBranch }
+                  : {}),
+                ...(snapshot.command !== undefined ? { command: snapshot.command } : {}),
+                state: snapshot.state,
+                exitCode: snapshot.exitCode,
+                capturedText: snapshot.excerpt,
+                capturedTruncated: snapshot.truncated,
+                capturedAt: snapshot.capturedAt,
+              })),
+            }
+          : {}),
       },
       {
         ...(next
@@ -890,6 +911,9 @@ export class CollaborationAndHandoffCoordinator {
         ...(input.metadata.originSideChat ? { originSideChat: input.metadata.originSideChat } : {}),
         ...(input.metadata.originCrossSession
           ? { originCrossSession: input.metadata.originCrossSession }
+          : {}),
+        ...(input.metadata.terminalAttachments?.length
+          ? { resolvedTerminalAttachments: input.metadata.terminalAttachments }
           : {}),
       },
     )

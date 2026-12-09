@@ -11,6 +11,7 @@ import type {
   RoleDelegationDecision,
   RuntimeAgentId,
   SkillSelection,
+  TerminalAttachmentSnapshot,
   NativeContextRebuildInput,
 } from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
@@ -27,6 +28,7 @@ import { composerRouteIntent } from './composer-document'
 import {
   bodyTextEncoder,
   EMPTY_COMPOSER_IMAGES,
+  EMPTY_COMPOSER_TERMINALS,
   formatDecisionAnswers,
   hasDecisionAnswers,
   INLINE_INPUT_BYTES,
@@ -35,9 +37,11 @@ import {
   sameDecision,
   sameSyncMainPayload,
   sha256Hex,
+  toWireTerminalAttachmentDraft,
   uploadLargeConversationInput,
   type CommentDraftInputWithoutRevision,
   type CommentDraftSaveOutcome,
+  type ComposerTerminalAttachmentDraft,
   type ConversationComposerDraft,
   type ConversationComposerMention,
   type DecisionReplyContext,
@@ -64,6 +68,27 @@ export interface ConversationActionsHost {
  * Cohesive React hook owning all conversation write operations, queue & return-to-composer
  * flows, side-chat sync-back, prepared-information cancellation, and native interaction responses.
  */
+function snapshotToTerminalDraft(
+  snap: import('@pact/contracts').TerminalAttachmentSnapshot,
+): ComposerTerminalAttachmentDraft {
+  const draft: ComposerTerminalAttachmentDraft = {
+    attachmentId: crypto.randomUUID(),
+    terminalId: snap.terminalId,
+    title: snap.title,
+    ...(snap.defaultTitleIndex ? { defaultTitleIndex: snap.defaultTitleIndex } : {}),
+    cwd: snap.cwd,
+    state: snap.state,
+    exitCode: snap.exitCode,
+    capturedText: snap.excerpt,
+    capturedTruncated: snap.truncated,
+    capturedAt: snap.capturedAt,
+    tailStatus: 'ready',
+  }
+  if (snap.worktreeBranch !== undefined) draft.worktreeBranch = snap.worktreeBranch
+  if (snap.command !== undefined) draft.command = snap.command
+  return draft
+}
+
 export function useConversationActions(host: ConversationActionsHost) {
   const { t } = useI18n()
   const tRef = useRef(t)
@@ -90,6 +115,7 @@ export function useConversationActions(host: ConversationActionsHost) {
   const composerDraft = sessionId ? composerState.draftsBySession[sessionId] : undefined
   const composer = composerDraft?.text ?? ''
   const composerImages = composerDraft?.images ?? EMPTY_COMPOSER_IMAGES
+  const composerTerminals = composerDraft?.terminalAttachments ?? EMPTY_COMPOSER_TERMINALS
   const composerMention = composerDraft?.mention
   const restoringInput = composerState.restoringInput
   const windowState = projectionState.window
@@ -168,7 +194,8 @@ export function useConversationActions(host: ConversationActionsHost) {
             prefix.error ||
             composerStore.getDraftsBySession()[sessionId]?.returnedInputOperationId ||
             composerStore.getDraftsBySession()[sessionId]?.queueReturnOperationId ||
-            composerStore.getDraftsBySession()[sessionId]?.images?.length))
+            composerStore.getDraftsBySession()[sessionId]?.images?.length ||
+            composerStore.getDraftsBySession()[sessionId]?.terminalAttachments?.length))
       ) {
         onNotice(t('conversation.actions.saved_input_blocked'))
         return false
@@ -181,6 +208,12 @@ export function useConversationActions(host: ConversationActionsHost) {
       return false
     }
     const imageIds = images.map((entry) => entry.image!.id)
+    const terminalAttachments =
+      decision || standalone
+        ? []
+        : (composerStore.getDraftsBySession()[sessionId]?.terminalAttachments ?? []).map(
+            toWireTerminalAttachmentDraft,
+          )
     const currentRevision = projection.getWindow()?.view.commentsRevision
     if (currentRevision === undefined) return false
     if (!decision && !standalone && draftsReadyRevision !== currentRevision) {
@@ -191,9 +224,33 @@ export function useConversationActions(host: ConversationActionsHost) {
       return false
     }
     const pending = composerStore.getPendingSubmission(sessionId)
+    const samePendingTerminalAttachments = (() => {
+      if (!pending) return true
+      const pendingDrafts = pending.sourceDocument.terminalAttachments ?? []
+      const currentDrafts =
+        decision || standalone
+          ? []
+          : (composerStore.getDraftsBySession()[sessionId]?.terminalAttachments ?? [])
+      if (
+        pendingDrafts.length > 0 &&
+        pendingDrafts.every((item) => Boolean(item.attachmentId)) &&
+        currentDrafts.every((item) => Boolean(item.attachmentId))
+      ) {
+        return (
+          pendingDrafts.length === currentDrafts.length &&
+          pendingDrafts.every(
+            (item, index) => item.attachmentId === currentDrafts[index]?.attachmentId,
+          )
+        )
+      }
+      return (
+        JSON.stringify(pending.terminalAttachments ?? []) === JSON.stringify(terminalAttachments)
+      )
+    })()
     if (
       pending &&
       (JSON.stringify(pending.imageIds) !== JSON.stringify(imageIds) ||
+        !samePendingTerminalAttachments ||
         pending.content !== content ||
         JSON.stringify(pending.userInformation) !== JSON.stringify(userInformation) ||
         JSON.stringify(pending.route) !== JSON.stringify(selectedRoute) ||
@@ -253,6 +310,11 @@ export function useConversationActions(host: ConversationActionsHost) {
         : (preserved?.userInformation ?? sourceDocument.userInformation),
       sourceDocument,
       imageIds: preserved?.imageIds ?? imageIds,
+      ...(preserved?.terminalAttachments?.length
+        ? { terminalAttachments: preserved.terminalAttachments }
+        : terminalAttachments.length
+          ? { terminalAttachments }
+          : {}),
       inputId: preserved?.inputId,
       composerRevision: preserved
         ? (preserved.composerRevision ?? preserved.sourceDocument.revision ?? 0)
@@ -308,6 +370,9 @@ export function useConversationActions(host: ConversationActionsHost) {
       ...(submissionRoute ? { route: submissionRoute } : {}),
       ...(frozen.skills?.length ? { skills: frozen.skills } : {}),
       ...(frozen.imageIds.length ? { imageIds: frozen.imageIds } : {}),
+      ...(frozen.terminalAttachments?.length
+        ? { terminalAttachments: frozen.terminalAttachments }
+        : {}),
     }
     const inlineBytes =
       bodyTextEncoder.encode(JSON.stringify({ ...sendMetadata, content: '' })).byteLength +
@@ -1235,7 +1300,8 @@ export function useConversationActions(host: ConversationActionsHost) {
         afterPosition: number | undefined,
         first = true
       let restoredImages: ConversationImage[] = [],
-        restoredSkills: SkillSelection[] = []
+        restoredSkills: SkillSelection[] = [],
+        restoredTerminals: TerminalAttachmentSnapshot[] = []
       let restoredRoute: import('@pact/contracts').ConversationMessageRoute | undefined
       const chunks: string[] = []
       while (true) {
@@ -1269,6 +1335,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         if (first) {
           restoredImages = page.images ?? []
           restoredSkills = page.skills ?? []
+          restoredTerminals = page.terminalAttachments ?? []
           restoredRoute = page.route
           first = false
         } else if (JSON.stringify(restoredRoute) !== JSON.stringify(page.route)) {
@@ -1297,6 +1364,8 @@ export function useConversationActions(host: ConversationActionsHost) {
         (composerStore.getDraftsBySession()[sessionId]?.revision ?? 0) !== (draft.revision ?? 0)
       )
         return false
+      const restoredTerminalDrafts: ComposerTerminalAttachmentDraft[] =
+        restoredTerminals.map(snapshotToTerminalDraft)
       const preparedDraft = composerStore.prepareReturnDraft(owner, {
         text: chunks.join(''),
         queueReturnOperationId: operationId,
@@ -1308,6 +1377,7 @@ export function useConversationActions(host: ConversationActionsHost) {
           status: 'ready',
           image,
         })),
+        ...(restoredTerminalDrafts.length ? { terminalAttachments: restoredTerminalDrafts } : {}),
       })
       if (!preparedDraft) return false
       const fresh = projection.getWindow()
@@ -1402,6 +1472,7 @@ export function useConversationActions(host: ConversationActionsHost) {
       if (
         hasDecisionAnswers(draft?.decisionAnswers) ||
         draft?.images?.length ||
+        draft?.terminalAttachments?.length ||
         draft?.text ||
         draft?.mention ||
         draftsReadyRevision !== current.view.commentsRevision ||
@@ -1440,6 +1511,7 @@ export function useConversationActions(host: ConversationActionsHost) {
       try {
         let restoredImages: ConversationImage[] = []
         let restoredSkills: SkillSelection[] = []
+        let restoredTerminals: TerminalAttachmentSnapshot[] = []
         let restoredRoute: import('@pact/contracts').ConversationMessageRoute | undefined
         let explicitReturnedTarget = false
         let chars = 0,
@@ -1471,6 +1543,7 @@ export function useConversationActions(host: ConversationActionsHost) {
           if (first) {
             restoredImages = page.images ?? []
             restoredSkills = page.skills ?? []
+            restoredTerminals = page.terminalAttachments ?? []
             restoredRoute = page.route
             explicitReturnedTarget = page.route.type !== 'primary'
             first = false
@@ -1494,6 +1567,7 @@ export function useConversationActions(host: ConversationActionsHost) {
           latest?.text ||
           latest?.mention ||
           latest?.images?.length ||
+          latest?.terminalAttachments?.length ||
           hasDecisionAnswers(latest?.decisionAnswers)
         )
           return false
@@ -1527,6 +1601,8 @@ export function useConversationActions(host: ConversationActionsHost) {
             }
           }
         }
+        const restoredTerminalDrafts: ComposerTerminalAttachmentDraft[] =
+          restoredTerminals.map(snapshotToTerminalDraft)
         const preparedDraft = composerStore.prepareReturnDraft(owner, {
           text,
           returnedInputOperationId: recovery.operationId,
@@ -1537,6 +1613,7 @@ export function useConversationActions(host: ConversationActionsHost) {
             status: 'ready',
             image,
           })),
+          ...(restoredTerminalDrafts.length ? { terminalAttachments: restoredTerminalDrafts } : {}),
           route: restoredRoute,
           mention: restoredMention,
         })
@@ -1566,6 +1643,7 @@ export function useConversationActions(host: ConversationActionsHost) {
           value?.text ||
           value?.mention ||
           value?.images?.length ||
+          value?.terminalAttachments?.length ||
           hasDecisionAnswers(value?.decisionAnswers)
         )
           return false
@@ -1605,6 +1683,7 @@ export function useConversationActions(host: ConversationActionsHost) {
       composer ||
       composerMention ||
       composerImages.length ||
+      composerTerminals.length ||
       hasDecisionAnswers(composerDraft?.decisionAnswers) ||
       !visible
     )
@@ -1617,6 +1696,7 @@ export function useConversationActions(host: ConversationActionsHost) {
     composer,
     composerMention,
     composerImages.length,
+    composerTerminals.length,
     visible,
     draftsReadyRevision,
     windowState?.view.commentsRevision,

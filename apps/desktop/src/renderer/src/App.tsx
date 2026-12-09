@@ -1026,6 +1026,10 @@ function App(): React.JSX.Element {
           onAddConversationImages={conversation.addComposerImages}
           onChooseConversationImages={conversation.chooseComposerImages}
           onRemoveConversationImage={conversation.removeComposerImage}
+          conversationComposerTerminals={conversation.composerTerminals}
+          onAddConversationTerminalAttachment={conversation.addComposerTerminalAttachment}
+          onUpdateConversationTerminalAttachment={conversation.updateComposerTerminalAttachment}
+          onRemoveConversationTerminalAttachment={conversation.removeComposerTerminalAttachment}
           conversationComposerSkills={conversation.composerSkills}
           onConversationComposerSkillsChange={(values) => conversation.setComposerSkills(values)}
           conversationComposerMention={conversation.composerMention}

@@ -88,4 +88,58 @@ describe('QueueMessageBar cross-session pause localization and resume', () => {
     fireEvent.click(resumeButton)
     expect(onResume).toHaveBeenCalledOnce()
   })
+
+  it('displays queued terminal attachment count badge alongside images and comments', async () => {
+    const enLocaleSnapshot: LocaleSnapshot = {
+      requested: { preference: 'en', revision: 1 },
+      effective: { locale: 'en', systemLocale: 'en', direction: 'ltr', revision: 1 },
+    }
+    vi.stubGlobal('pact', {
+      onLocaleChanged: vi.fn<DesktopBridge['onLocaleChanged']>(() => () => undefined),
+      getLocaleSettings: vi.fn<DesktopBridge['getLocaleSettings']>(async () => ({
+        ok: true,
+        value: enLocaleSnapshot,
+      })),
+      updateLocaleSettings: vi.fn<DesktopBridge['updateLocaleSettings']>(async () => ({
+        ok: true,
+        value: enLocaleSnapshot,
+      })),
+    })
+
+    render(
+      <LocaleProvider>
+        <QueueMessageBar
+          queue={{
+            enabled: true,
+            revision: 1,
+            input: {
+              id: '11111111-1111-4111-8111-111111111111',
+              revision: 1,
+              recipient: 'claude',
+              preview: '',
+              workflowCommand: false,
+              state: 'queued',
+              imageCount: 0,
+              commentCount: 0,
+              skillCount: 0,
+              terminalCount: 2,
+            },
+          }}
+          pending={false}
+          disabled={false}
+          showSteer={false}
+          canSteer={false}
+          canResume={false}
+          steerUnavailableReason=""
+          onSteer={async () => true}
+          onEdit={async () => true}
+          onRemove={async () => true}
+          onResume={async () => true}
+          onSetEnabled={async () => true}
+        />
+      </LocaleProvider>,
+    )
+
+    await waitFor(() => expect(screen.getByText(/2 terminals/u)).toBeTruthy())
+  })
 })

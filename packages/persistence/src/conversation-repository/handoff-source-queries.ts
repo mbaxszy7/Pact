@@ -64,7 +64,12 @@ import {
   workspaceChangeSets,
   workspaceFileChanges,
 } from '../schema/index.js'
-import { storedDocuments, storedReceivedMetadata, toComment } from './helpers.js'
+import {
+  storedDocuments,
+  storedReceivedMetadata,
+  toComment,
+  toTerminalAttachments,
+} from './helpers.js'
 import { resolvePersistentRoleId } from './native-control-queries.js'
 import {
   BODY_INTERNAL_READ_BYTES,
@@ -274,6 +279,7 @@ function handoffRows(
       sequence: conversationMessages.sequence,
       role: conversationMessages.role,
       contentBytes: sql<number>`length(CAST(${conversationMessages.content} AS BLOB))`,
+      attachmentBytes: sql<number>`coalesce(length(CAST(${conversationMessages.terminalAttachmentsJson} AS BLOB)), 0)`,
       contentRevision: conversationMessages.contentRevision,
       handledBy: sql<RuntimeAgentId>`coalesce(${agentRuns.agentId}, ${conversationMessages.agentId})`,
     })
@@ -530,6 +536,7 @@ export async function readCollaborationSource(
       sequence: conversationMessages.sequence,
       role: conversationMessages.role,
       contentBytes: sql<number>`length(CAST(${conversationMessages.content} AS BLOB))`,
+      attachmentBytes: sql<number>`coalesce(length(CAST(${conversationMessages.terminalAttachmentsJson} AS BLOB)), 0)`,
       contentRevision: conversationMessages.contentRevision,
       handledBy: agentRuns.agentId,
     })
@@ -1260,6 +1267,7 @@ export function quotedSource(
       sourceMessageId: conversationMessages.sourceMessageId,
       contentRevision: conversationMessages.contentRevision,
       state: conversationMessages.state,
+      terminalAttachmentsJson: conversationMessages.terminalAttachmentsJson,
     })
     .from(conversationMessages)
     .where(
@@ -1345,6 +1353,18 @@ export function quotedSource(
       repo.collaborationDocumentRow(sessionId, commentsDoc)
       documents.push({ key: 'comments', source: commentsDoc })
     }
+  }
+  if (
+    message.role === 'user' &&
+    message.terminalAttachmentsJson &&
+    toTerminalAttachments(message).terminalAttachments?.length
+  ) {
+    const terminalDoc = repo.saveCollaborationDocument(
+      message.runId,
+      message.terminalAttachmentsJson,
+    )
+    repo.collaborationDocumentRow(sessionId, terminalDoc)
+    documents.push({ key: 'terminal_attachments', source: terminalDoc })
   }
   const turn = repo.database
     .select()
@@ -1912,6 +1932,7 @@ export async function readRunHandoff(
         sequence: conversationMessages.sequence,
         role: conversationMessages.role,
         contentBytes: sql<number>`length(CAST(${conversationMessages.content} AS BLOB))`,
+        attachmentBytes: sql<number>`coalesce(length(CAST(${conversationMessages.terminalAttachmentsJson} AS BLOB)), 0)`,
         contentRevision: conversationMessages.contentRevision,
         handledBy: sql<RuntimeAgentId>`coalesce(${agentRuns.agentId}, ${conversationMessages.agentId})`,
       })
@@ -1993,7 +2014,12 @@ function admitHandoffRows(
   let bytes = 0
   for (const row of rows) {
     const comments = commentSizes.get(row.id)
-    const itemBytes = row.contentBytes + (comments?.bytes ?? 0) + 512 + (comments?.count ?? 0) * 256
+    const itemBytes =
+      row.contentBytes +
+      row.attachmentBytes +
+      (comments?.bytes ?? 0) +
+      512 +
+      (comments?.count ?? 0) * 256
     if (itemBytes > budget)
       throw new HandoffTooLargeError('A required Message exceeds Pact’s safe page size.')
     if (bytes + itemBytes > budget) break
@@ -2087,6 +2113,7 @@ function hydrateHandoffRows(
           >`CASE WHEN length(CAST(${conversationMessages.content} AS BLOB)) <= ${HANDOFF_PAGE_BYTES} THEN ${conversationMessages.content} ELSE NULL END`,
       contentRevision: conversationMessages.contentRevision,
       originCrossSessionJson: conversationMessages.originCrossSessionJson,
+      terminalAttachmentsJson: conversationMessages.terminalAttachmentsJson,
     })
     .from(conversationMessages)
     .where(
@@ -2154,6 +2181,12 @@ function hydrateHandoffRows(
         /* Ignore malformed historical origin payload. */
       }
     }
+    const terminalAttachments =
+      row.role === 'user'
+        ? toTerminalAttachments({
+            terminalAttachmentsJson: body.terminalAttachmentsJson,
+          }).terminalAttachments
+        : undefined
     const speaker =
       row.role === 'user'
         ? originCrossSession
@@ -2180,6 +2213,7 @@ function hydrateHandoffRows(
       content: content + report,
       comments: commentsByMessage.get(row.id) ?? [],
       ...(imagesByMessage.get(row.id)?.length ? { images: imagesByMessage.get(row.id)! } : {}),
+      ...(terminalAttachments?.length ? { terminalAttachments } : {}),
     }
     return {
       ...source,

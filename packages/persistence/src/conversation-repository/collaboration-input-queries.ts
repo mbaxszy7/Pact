@@ -19,6 +19,7 @@ import {
   pactCommandRouteAllowed,
   parseComposerCommandPrefix,
   stripRetiredCollaborationFields,
+  terminalAttachmentSnapshotsSchema,
   type AnchoredComment,
   type CollaborationAskRef,
   type CollaborationReplyIntentBasis,
@@ -28,6 +29,7 @@ import {
   type OriginCrossSession,
   type OriginSideChat,
   type RuntimeAgentId,
+  type TerminalAttachmentSnapshot,
 } from '@pact/contracts'
 
 import type { ConversationRepositoryHost } from './context.js'
@@ -84,6 +86,7 @@ export function assertDecisionInput(
     | 'replaceTask'
     | 'freezeDrafts'
     | 'imageIds'
+    | 'terminalAttachments'
     | 'commentIds'
     | 'skills'
     | 'route'
@@ -133,6 +136,7 @@ export function assertDecisionInput(
   if (
     input.freezeDrafts !== false ||
     input.imageIds?.length ||
+    input.terminalAttachments?.length ||
     input.commentIds.length ||
     input.skills?.length ||
     input.returnedInputOperationId ||
@@ -381,6 +385,7 @@ export function receiveCollaborationInput(
     syncMainOperationId?: string
     targetRoleId?: string
     targetRoleSlug?: string
+    terminalAttachments?: TerminalAttachmentSnapshot[]
   },
 ): ConversationPatch {
   return repo.database.transaction(() => {
@@ -492,6 +497,7 @@ export function receiveCollaborationInput(
         freezeDrafts ||
         input.commentIds.length ||
         input.imageIds?.length ||
+        input.terminalAttachments?.length ||
         input.skills?.length ||
         input.userInformation ||
         input.replyToDecision ||
@@ -618,9 +624,12 @@ export function receiveCollaborationInput(
         'The explicit Agent recipients conflict. Your draft was preserved.',
       )
     const images = repo.resolveMessageImages(input.sessionId, input.imageIds ?? [], ownerKey)
-    if (!commentCount && !images.length && !repo.bodyHasText(body))
+    const terminalAttachments = options?.terminalAttachments?.length
+      ? terminalAttachmentSnapshotsSchema.parse(options.terminalAttachments)
+      : undefined
+    if (!commentCount && !images.length && !terminalAttachments?.length && !repo.bodyHasText(body))
       throw new RunOperationConflictError(
-        'Write a message, add a Comment, or attach an image before sending.',
+        'Write a message, add a Comment, or attach an image or terminal before sending.',
       )
     const requestedRoute = input.route ?? prefix.route
     const intent =
@@ -704,6 +713,7 @@ export function receiveCollaborationInput(
       replyIntentBasis: intent,
       skills: input.skills ?? [],
       imageIds: images.map((v) => v.id),
+      ...(terminalAttachments ? { terminalAttachments } : {}),
       commentIds: [],
       batchId: input.batchId ?? input.clientMessageId,
       freezeDrafts,

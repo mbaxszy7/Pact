@@ -429,6 +429,72 @@ describe('M4-3 Project Quick Scripts UI', () => {
     })
     expect(idleScriptView.container.querySelector('[data-terminal-fix-error]')).toBeTruthy()
     idleScriptView.unmount()
+
+    // In the same single header slot, neutral Attach context renders when Fix error is inactive, never side-by-side.
+    const onAttachContext = vi.fn<(terminal: TerminalSummary) => void>()
+    const attachView = render(
+      withLocale(
+        <TerminalPanel
+          projectId={okTerminal.projectId}
+          active
+          workspaceContainerRef={containerRef}
+          terminals={[okTerminal]}
+          uiState={{ open: true, maximized: false, height: 248, activeTerminalId: okTerminal.id }}
+          busy={false}
+          onSelectTab={vi.fn<(id: string) => void>()}
+          onCreateTab={vi.fn<() => void>()}
+          onRequestCloseTab={vi.fn<(id: string) => void>()}
+          onConfirmCloseTab={vi.fn<() => void>()}
+          onCancelCloseTab={vi.fn<() => void>()}
+          onToggleMaximize={vi.fn<() => void>()}
+          onCollapse={vi.fn<() => void>()}
+          onHeightChange={vi.fn<(h: number) => void>()}
+          onInputError={vi.fn<(id: string, msg: string | undefined) => void>()}
+          onFixError={onFixError}
+          onAttachContext={onAttachContext}
+        />,
+      ),
+    )
+    expect(attachView.container.querySelector('[data-terminal-fix-error]')).toBeNull()
+    const attachBtn = attachView.container.querySelector('[data-terminal-attach-context]')
+    expect(attachBtn).toBeTruthy()
+    if (attachBtn instanceof HTMLButtonElement) fireEvent.click(attachBtn)
+    expect(onAttachContext).toHaveBeenCalledWith(okTerminal)
+    attachView.unmount()
+
+    const failedNoDuplicateView = render(
+      withLocale(
+        <TerminalPanel
+          projectId={failedTerminal.projectId}
+          active
+          workspaceContainerRef={containerRef}
+          terminals={[failedTerminal]}
+          uiState={{
+            open: true,
+            maximized: false,
+            height: 248,
+            activeTerminalId: failedTerminal.id,
+          }}
+          busy={false}
+          onSelectTab={vi.fn<(id: string) => void>()}
+          onCreateTab={vi.fn<() => void>()}
+          onRequestCloseTab={vi.fn<(id: string) => void>()}
+          onConfirmCloseTab={vi.fn<() => void>()}
+          onCancelCloseTab={vi.fn<() => void>()}
+          onToggleMaximize={vi.fn<() => void>()}
+          onCollapse={vi.fn<() => void>()}
+          onHeightChange={vi.fn<(h: number) => void>()}
+          onInputError={vi.fn<(id: string, msg: string | undefined) => void>()}
+          onFixError={onFixError}
+          onAttachContext={onAttachContext}
+        />,
+      ),
+    )
+    expect(failedNoDuplicateView.container.querySelector('[data-terminal-fix-error]')).toBeTruthy()
+    expect(
+      failedNoDuplicateView.container.querySelector('[data-terminal-attach-context]'),
+    ).toBeNull()
+    failedNoDuplicateView.unmount()
   })
 
   it('guards against stale listProjectScripts responses on rapid project switch', async () => {

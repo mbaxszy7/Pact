@@ -24,10 +24,12 @@ import {
   createSessionToolInputSchema,
   delegateRoleInputSchema,
   listSessionsToolInputSchema,
+  listTerminalsToolInputSchema,
   organizeSessionToolInputSchema,
   proposeLeadSessionActionToolInputSchema,
   readPactLogsToolInputSchema,
   readSessionToolInputSchema,
+  readTerminalToolInputSchema,
   sendSessionMessageToolInputSchema,
 } from '@pact/contracts'
 
@@ -133,6 +135,14 @@ function normalizeSessionControlArgs(toolName: string, raw: unknown): unknown {
   }
   if (toolName === 'read_pact_logs') {
     const parsed = readPactLogsToolInputSchema.safeParse(candidate)
+    return parsed.success ? parsed.data : candidate
+  }
+  if (toolName === 'list_terminals') {
+    const parsed = listTerminalsToolInputSchema.safeParse(candidate)
+    return parsed.success ? parsed.data : candidate
+  }
+  if (toolName === 'read_terminal') {
+    const parsed = readTerminalToolInputSchema.safeParse(candidate)
     return parsed.success ? parsed.data : candidate
   }
   if (toolName === 'create_session') {
@@ -1252,7 +1262,7 @@ export class ClaudePlanCaptureCoordinator {
                 }
               }
               const sessionControlMatch =
-                /^mcp__(pact_[a-z0-9_]+)__(list_sessions|read_session|read_pact_logs|create_session|send_session_message|organize_session|propose_lead_session_action)$/u.exec(
+                /^mcp__(pact_[a-z0-9_]+)__(list_sessions|read_session|read_pact_logs|list_terminals|read_terminal|create_session|send_session_message|organize_session|propose_lead_session_action)$/u.exec(
                   hook.tool_name,
                 )
               if (sessionControlMatch) {
@@ -1266,7 +1276,9 @@ export class ClaudePlanCaptureCoordinator {
                 const toolEnabled =
                   matchedTool === 'list_sessions' ||
                   matchedTool === 'read_session' ||
-                  matchedTool === 'read_pact_logs'
+                  matchedTool === 'read_pact_logs' ||
+                  matchedTool === 'list_terminals' ||
+                  matchedTool === 'read_terminal'
                     ? Boolean(sessionControlReadAllowed)
                     : isProposeLeadHandoff
                       ? Boolean(sessionControlProposeLeadHandoffAllowed)

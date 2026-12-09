@@ -13,6 +13,7 @@ import {
   type OriginCrossSession,
   skillSelectionsSchema,
   storedCommentAnchor,
+  terminalAttachmentSnapshotsSchema,
   workspaceRestoreMessageMetaSchema,
   type AgentActivity,
   type AnchoredComment,
@@ -24,7 +25,6 @@ import {
 } from '@pact/contracts'
 
 import type { PactDrizzleDatabase } from '../drizzle-database.js'
-import type { ProjectedSessionTitle } from '../session-projection.js'
 
 import {
   agentRuns,
@@ -34,10 +34,12 @@ import {
   conversationMessages,
   nativeAgentContexts,
   nativeRebuildOperations,
+  sessionCheckpoints,
   sessions,
   type agentRunActivities,
   type anchoredComments,
 } from '../schema/index.js'
+import { projectSessionTitle, type ProjectedSessionTitle } from '../session-projection.js'
 import {
   publicRunColumns,
   RunOperationConflictError,
@@ -391,14 +393,14 @@ export function toOriginCrossSession(
 
 export function toWorkspaceRestore(
   row: { workspaceRestoreJson?: string | null },
-  liveProtectiveCheckpointIds?: ReadonlySet<string>,
+  protectiveCheckpointIds?: ReadonlySet<string>,
 ): Pick<ConversationMessage, 'workspaceRestore'> {
   if (!row.workspaceRestoreJson) return {}
   const parsed = workspaceRestoreMessageMetaSchema.safeParse(JSON.parse(row.workspaceRestoreJson))
   if (!parsed.success) return {}
   const available =
-    parsed.data.protectiveCheckpointId !== null && liveProtectiveCheckpointIds !== undefined
-      ? liveProtectiveCheckpointIds.has(parsed.data.protectiveCheckpointId)
+    parsed.data.protectiveCheckpointId !== null && protectiveCheckpointIds !== undefined
+      ? protectiveCheckpointIds.has(parsed.data.protectiveCheckpointId)
       : parsed.data.protectiveCheckpointAvailable
   return {
     workspaceRestore: {
@@ -419,6 +421,21 @@ export function toMessageSkills(row: {
         skills: frozenSkillInvocationSchema.parse(JSON.parse(row.skillInvocationJson)).selections,
       }
     : {}
+}
+
+export function toTerminalAttachments(row: {
+  terminalAttachmentsJson?: string | null
+}): Pick<ConversationMessage, 'terminalAttachments'> {
+  if (!row.terminalAttachmentsJson) return {}
+  let parsedJson: unknown
+  try {
+    parsedJson = JSON.parse(row.terminalAttachmentsJson)
+  } catch {
+    return {}
+  }
+  const parsed = terminalAttachmentSnapshotsSchema.safeParse(parsedJson)
+  if (!parsed.success || parsed.data.length === 0) return {}
+  return { terminalAttachments: parsed.data }
 }
 
 export function toComment(row: typeof anchoredComments.$inferSelect): AnchoredComment {
@@ -515,4 +532,76 @@ export function toNativeContext(row: typeof nativeAgentContexts.$inferSelect): N
       ? { rebuiltThroughSequence: row.rebuiltThroughSequence }
       : {}),
   }
+}
+
+export function liveOriginSideChatTitles(
+  repo: { readonly database: PactDrizzleDatabase },
+  rows: ReadonlyArray<{ originSideChatJson?: string | null }>,
+): Map<string, ProjectedSessionTitle> {
+  const ids = new Set<string>()
+  for (const row of rows) {
+    if (!row.originSideChatJson) continue
+    const parsed = originSideChatSchema.safeParse(JSON.parse(row.originSideChatJson))
+    if (parsed.success) ids.add(parsed.data.sideChatId)
+  }
+  const titles = new Map<string, ProjectedSessionTitle>()
+  if (ids.size === 0) return titles
+  const uniqueIds = [...ids]
+  for (let start = 0; start < uniqueIds.length; start += 200) {
+    const chunk = uniqueIds.slice(start, start + 200)
+    const fetched = repo.database
+      .select({
+        id: sessions.id,
+        title: sessions.title,
+        titleSource: sessions.titleSource,
+      })
+      .from(sessions)
+      .where(inArray(sessions.id, chunk))
+      .all()
+    for (const entry of fetched) {
+      titles.set(entry.id, projectSessionTitle(entry.title, entry.titleSource, 'side_chat'))
+    }
+  }
+  return titles
+}
+
+export function liveProtectiveCheckpointIds(
+  repo: { readonly database: PactDrizzleDatabase },
+  rows: ReadonlyArray<{ sessionId: string; workspaceRestoreJson?: string | null }>,
+): Set<string> {
+  const idsBySession = new Map<string, Set<string>>()
+  for (const row of rows) {
+    if (!row.workspaceRestoreJson) continue
+    try {
+      const parsed = workspaceRestoreMessageMetaSchema.safeParse(
+        JSON.parse(row.workspaceRestoreJson),
+      )
+      if (parsed.success && parsed.data.protectiveCheckpointId) {
+        let set = idsBySession.get(row.sessionId)
+        if (!set) {
+          set = new Set()
+          idsBySession.set(row.sessionId, set)
+        }
+        set.add(parsed.data.protectiveCheckpointId)
+      }
+    } catch {
+      /* Ignore malformed metadata rows. */
+    }
+  }
+  const existing = new Set<string>()
+  for (const [sessionId, ids] of idsBySession) {
+    const uniqueIds = [...ids]
+    for (let start = 0; start < uniqueIds.length; start += 200) {
+      const chunk = uniqueIds.slice(start, start + 200)
+      const fetched = repo.database
+        .select({ id: sessionCheckpoints.id })
+        .from(sessionCheckpoints)
+        .where(
+          and(eq(sessionCheckpoints.sessionId, sessionId), inArray(sessionCheckpoints.id, chunk)),
+        )
+        .all()
+      for (const entry of fetched) existing.add(entry.id)
+    }
+  }
+  return existing
 }
