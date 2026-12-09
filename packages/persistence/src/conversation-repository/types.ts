@@ -12,6 +12,7 @@ import {
   type CollaborationInputBatchReference,
   type CollaborationTask,
   type CollaborationTurnAuthorization,
+  type ContextMode,
   type ConversationActivityChange,
   type ConversationMessageChange,
   type ConversationMessageRoute,
@@ -86,7 +87,9 @@ export const publicRunColumns = {
   roleCapability: agentRuns.roleCapability,
   rolePersistence: agentRuns.rolePersistence,
   turnWriteAccess: agentRuns.turnWriteAccess,
+  contextMode: agentRuns.contextMode,
   delegationId: agentRuns.delegationId,
+  fanoutBatchId: agentRuns.fanoutBatchId,
   status: agentRuns.status,
   attemptCount: agentRuns.attemptCount,
   settingsRevision: agentRuns.settingsRevision,
@@ -326,6 +329,8 @@ export interface BeginRunInput {
   batchId?: string | undefined
   freezeDrafts?: boolean | undefined
   receivedInputId?: string | undefined
+  expectedReceivedQueueRevision?: number | undefined
+  expectedReceivedBodyInputId?: string | undefined
   collaboration?: CollaborationTask | undefined
   expectedCollaborationRevision?: number | undefined
   sessionId: string
@@ -348,7 +353,9 @@ export interface BeginRunInput {
   roleCapability?: RoleCapability | undefined
   rolePersistence?: RolePersistence | undefined
   turnWriteAccess?: TurnWriteAccess | undefined
+  contextMode?: ContextMode | undefined
   delegationId?: string | undefined
+  fanoutBatchId?: string | undefined
   settingsRevision: number
   model: string | null
   effort: string | null
@@ -378,7 +385,9 @@ export interface BeginRoutedContinuationInput {
   roleCapability?: RoleCapability | undefined
   rolePersistence?: RolePersistence | undefined
   turnWriteAccess?: TurnWriteAccess | undefined
+  contextMode?: ContextMode | undefined
   delegationId?: string | undefined
+  fanoutBatchId?: string | undefined
   settingsRevision: number
   model: string | null
   effort: string | null
@@ -438,5 +447,6 @@ export interface EnqueueRoleDelegationInput {
   readonly doneCriteria: string
   readonly contextRefs?: readonly string[] | undefined
   readonly suggestedPaths?: readonly string[] | undefined
+  readonly contextMode?: ContextMode | undefined
   readonly forbidWriteRoles?: boolean | undefined
 }

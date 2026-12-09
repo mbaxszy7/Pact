@@ -39,6 +39,7 @@ import {
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
+import { hydrateLinkedTargetStates } from './conversation-repository/cross-session-inbox-queries.js'
 import { RunOperationConflictError } from './conversation-repository/types.js'
 import { liveProjects, liveRootSessions } from './live-predicates.js'
 import {
@@ -580,6 +581,7 @@ export interface RecordSessionControlActionInput {
   readonly summary: SessionControlActionSummaryPayload
   readonly hopDepth: number
   readonly deliveredMessageId?: string | null | undefined
+  readonly replyToCaller?: boolean | undefined
   readonly createdAt?: string | undefined
 }
 
@@ -613,6 +615,12 @@ function hydrateSessionControlActionRows(
       liveSessions.set(row.id, { title: projected.title.slice(0, 240) })
     }
   }
+  const liveTargetStates = hydrateLinkedTargetStates(
+    database,
+    rows
+      .filter((r) => r.kind !== 'organize_session' && r.targetSessionId !== null)
+      .map((r) => r.targetSessionId!),
+  )
   const results: SessionControlActionSummary[] = []
   for (const row of rows) {
     let summary: SessionControlActionSummaryPayload = {}
@@ -624,6 +632,10 @@ function hydrateSessionControlActionRows(
     }
     const liveTarget = row.targetSessionId ? liveSessions.get(row.targetSessionId) : undefined
     const targetDeleted = row.targetSessionId !== null && liveTarget === undefined
+    const liveState =
+      !targetDeleted && row.kind !== 'organize_session' && row.targetSessionId
+        ? liveTargetStates.get(row.targetSessionId)
+        : undefined
     results.push({
       id: row.id,
       sourceSessionId: row.sourceSessionId,
@@ -640,6 +652,9 @@ function hydrateSessionControlActionRows(
       summary,
       hopDepth: row.hopDepth,
       deliveredMessageId: row.deliveredMessageId,
+      ...(row.replyToCaller ? { replyToCaller: true } : {}),
+      ...(row.replyDeliveredAt !== null ? { replyDeliveredAt: row.replyDeliveredAt } : {}),
+      ...(liveState ? { liveTarget: liveState } : {}),
       createdAt: row.createdAt,
     })
   }
@@ -716,6 +731,22 @@ export function findSessionControlActionByCall(
   return hydrateSessionControlActionRows(database, [row])[0]
 }
 
+function statusForDeliveryStatus(
+  deliveryStatus: SessionControlActionSummaryPayload['deliveryStatus'] | undefined,
+  fallback: SessionControlActionStatus,
+): SessionControlActionStatus {
+  if (fallback === 'failed') return fallback
+  if (deliveryStatus === 'queued_paused') return 'queued_paused'
+  if (
+    deliveryStatus === 'steered' ||
+    deliveryStatus === 'queued' ||
+    deliveryStatus === 'coalesced'
+  ) {
+    return 'completed'
+  }
+  return fallback
+}
+
 export function recordSessionControlAction(
   database: PactDrizzleDatabase,
   input: RecordSessionControlActionInput,
@@ -723,6 +754,7 @@ export function recordSessionControlAction(
   const createdAt = input.createdAt ?? new Date().toISOString()
   const summaryJson = encodeBoundedActionSummary(input.summary)
   const canonicalCallId = canonicalizeSessionControlCallId(input.nativeCallId)
+  const effectiveStatus = statusForDeliveryStatus(input.summary.deliveryStatus, input.status)
   database
     .insert(sessionControlActions)
     .values({
@@ -732,7 +764,7 @@ export function recordSessionControlAction(
       sourceMessageId: input.sourceMessageId ?? null,
       nativeCallId: canonicalCallId,
       kind: input.kind,
-      status: input.status,
+      status: effectiveStatus,
       targetProjectId: input.targetProjectId,
       targetSessionId: input.targetSessionId,
       targetSessionTitle: input.targetSessionTitle.slice(0, 240),
@@ -740,6 +772,7 @@ export function recordSessionControlAction(
       summaryJson,
       hopDepth: Math.max(0, Math.min(2, Math.trunc(input.hopDepth))),
       deliveredMessageId: input.deliveredMessageId ?? null,
+      replyToCaller: Boolean(input.replyToCaller),
       createdAt,
     })
     .run()
@@ -749,6 +782,43 @@ export function recordSessionControlAction(
     .where(eq(sessionControlActions.id, input.id))
     .get()!
   return hydrateSessionControlActionRows(database, [inserted])[0]!
+}
+
+export function updateSessionControlActionDeliveryStatus(
+  database: PactDrizzleDatabase,
+  actionId: string,
+  deliveryStatus: NonNullable<SessionControlActionSummaryPayload['deliveryStatus']>,
+): SessionControlActionSummary | undefined {
+  const row = database
+    .select()
+    .from(sessionControlActions)
+    .where(eq(sessionControlActions.id, actionId))
+    .get()
+  if (!row) return undefined
+  let summary: SessionControlActionSummaryPayload = {}
+  try {
+    const parsed = sessionControlActionSummaryPayloadSchema.safeParse(JSON.parse(row.summaryJson))
+    if (parsed.success) summary = parsed.data
+  } catch {
+    /* Ignore malformed summary payloads defensively. */
+  }
+  const updatedJson = encodeBoundedActionSummary({ ...summary, deliveryStatus })
+  const nextStatus = statusForDeliveryStatus(deliveryStatus, row.status)
+  database
+    .update(sessionControlActions)
+    .set({ summaryJson: updatedJson, status: nextStatus })
+    .where(eq(sessionControlActions.id, actionId))
+    .run()
+  const refreshed = database
+    .select()
+    .from(sessionControlActions)
+    .where(eq(sessionControlActions.id, actionId))
+    .get()
+  return refreshed ? hydrateSessionControlActionRows(database, [refreshed])[0] : undefined
+}
+
+export function deleteSessionControlAction(database: PactDrizzleDatabase, actionId: string): void {
+  database.delete(sessionControlActions).where(eq(sessionControlActions.id, actionId)).run()
 }
 
 export function countSessionControlActionsForRun(
@@ -865,6 +935,27 @@ export function listSessionControlActionsForRuns(
     .limit(maxItems)
     .all()
   return hydrateSessionControlActionRows(database, rows)
+}
+
+export function listSessionControlActionsTargetingChild(
+  database: PactDrizzleDatabase,
+  sourceSessionId: string,
+  targetSessionId: string,
+  limit = 8,
+): SessionControlActionSummary[] {
+  const rows = database
+    .select()
+    .from(sessionControlActions)
+    .where(
+      and(
+        eq(sessionControlActions.sourceSessionId, sourceSessionId),
+        eq(sessionControlActions.targetSessionId, targetSessionId),
+      ),
+    )
+    .orderBy(desc(sessionControlActions.createdAt), desc(sessionControlActions.id))
+    .limit(Math.max(1, Math.min(limit, 8)))
+    .all()
+  return hydrateSessionControlActionRows(database, rows.toReversed())
 }
 
 export function liveOriginCrossSessionSources(

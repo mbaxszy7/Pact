@@ -831,7 +831,8 @@ describe('Native workflow admission and durable dispatch', () => {
 
   it('rereads current source ownership and document facts across rollback and Stop', async () => {
     const f = await fixture('codex', false, true)
-    native.next = { plan: 'Authoritative source.\n'.repeat(700) }
+    const fullPlan = 'Authoritative source.\n'.repeat(3000)
+    native.next = { plan: fullPlan }
     expect((await f.flow.send(f.input('/plan Verify current source authorization'))).ok).toBe(true)
     await f.settled()
     const task = f.db.conversationRepository.collaboration(f.sessionId)!
@@ -852,11 +853,12 @@ describe('Native workflow admission and durable dispatch', () => {
       grant = input.promptEnvelope.sourceGrant!,
       reader = (raw: unknown) => input.host!.workflow!.sourceReader!.read(raw).page
     const first = reader({ ...grant, document, offset: 0 })
-    expect(first.nextOffset).toBe(4096)
+    expect(first.nextOffset).toBe(28 * 1024)
+    const page2Offset = first.nextOffset!
     const before = f.db.performanceDiagnostics()!.sqlite.operations
-    const next = reader({ ...grant, document, offset: 4096 })
-    expect(next.text).toBe('Authoritative source.\n'.repeat(700).slice(4096, 8192))
-    expect(reader({ ...grant, document, offset: 8192 }).text).toBeTruthy()
+    const next = reader({ ...grant, document, offset: page2Offset })
+    expect(next.text).toBe(fullPlan.slice(page2Offset, next.nextOffset!))
+    expect(reader({ ...grant, document, offset: next.nextOffset! }).text).toBeTruthy()
     expect(f.db.performanceDiagnostics()!.sqlite.operations).toBeGreaterThan(before)
     expect(() => reader({ ...grant, grant: randomUUID(), document, offset: 0 })).toThrow(
       /capability/u,
@@ -880,13 +882,13 @@ describe('Native workflow admission and durable dispatch', () => {
           .set({ sealed: false })
           .where(eq(conversationBodyInputs.id, document.id))
           .run()
-        expect(() => reader({ ...grant, document, offset: 4096 })).toThrow(
+        expect(() => reader({ ...grant, document, offset: page2Offset })).toThrow(
           /outside this Run authorization|immutable source does not match/u,
         )
         throw new Error('rollback-source-fixture')
       }),
     ).toThrow('rollback-source-fixture')
-    expect(reader({ ...grant, document, offset: 4096 }).text).toBe(next.text)
+    expect(reader({ ...grant, document, offset: page2Offset }).text).toBe(next.text)
     expect(f.db.conversationRepository.nativeContext(f.sessionId, actor)?.bindingGeneration).toBe(1)
     expect(() =>
       f.db.drizzle.transaction((transaction) => {
@@ -895,13 +897,13 @@ describe('Native workflow admission and durable dispatch', () => {
           .set({ bindingGeneration: 2 })
           .where(eq(nativeAgentContexts.sessionId, f.sessionId))
           .run()
-        expect(() => reader({ ...grant, document, offset: 4096 })).toThrow(/retired Turn/u)
+        expect(() => reader({ ...grant, document, offset: page2Offset })).toThrow(/retired Turn/u)
         throw new Error('rollback-binding-fixture')
       }),
     ).toThrow('rollback-binding-fixture')
-    expect(reader({ ...grant, document, offset: 4096 }).text).toBe(next.text)
+    expect(reader({ ...grant, document, offset: page2Offset }).text).toBe(next.text)
     expect(f.flow.stop({ sessionId: f.sessionId })).toMatchObject({ ok: true })
-    expect(() => reader({ ...grant, document, offset: 8192 })).toThrow(/retired Turn/u)
+    expect(() => reader({ ...grant, document, offset: next.nextOffset! })).toThrow(/retired Turn/u)
     await f.flow.dispose()
     f.db.close()
     expect(() => f.db.conversationRepository.findRun(input.runId)).toThrow(/not open/u)

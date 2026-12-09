@@ -48,6 +48,7 @@ export interface ClaudePermissionHandlerInput {
   readonly readOnly?: boolean | undefined
   readonly allowAskUserQuestion?: boolean | undefined
   readonly allowReadOnlySubagents?: boolean | undefined
+  readonly allowDeferredToolSearch?: boolean | undefined
   readonly isTurnEnded?: (() => boolean) | undefined
   readonly requestPermission?: NativePermissionRequester | undefined
   readonly requestUserInput?: NativeUserInputRequester | undefined
@@ -490,6 +491,13 @@ export function permissionHandler(
       return task
     }
     if (input.readOnly) {
+      if (toolName === 'ToolSearch' && input.allowDeferredToolSearch === true && !options.agentID) {
+        return Promise.resolve({
+          behavior: 'allow' as const,
+          toolUseID: options.toolUseID,
+          updatedInput: toolInput,
+        })
+      }
       if (toolName === 'Agent' && input.allowReadOnlySubagents === true && !options.agentID) {
         if (signal.aborted || input.isTurnEnded?.()) {
           return Promise.resolve({

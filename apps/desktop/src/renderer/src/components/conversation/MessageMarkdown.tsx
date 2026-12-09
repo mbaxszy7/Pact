@@ -62,6 +62,8 @@ interface MessageMarkdownProps {
   messageId?: string | undefined
   onCreateComment?: ((selection: MessageTextSelection) => void) | undefined
   onAskInSideChat?: ((selection: MessageTextSelection) => void) | undefined
+  independentCheckRoleSlug?: string | undefined
+  onIndependentCheck?: ((selection: MessageTextSelection) => void) | undefined
   documentSelection?: DocumentSelectionAdapter | undefined
 }
 
@@ -235,6 +237,8 @@ export const MessageMarkdown = memo(function MessageMarkdown({
   messageId,
   onCreateComment,
   onAskInSideChat,
+  independentCheckRoleSlug,
+  onIndependentCheck,
   documentSelection,
 }: MessageMarkdownProps): React.JSX.Element {
   const openProjectFileRef = useRef(onOpenProjectFile)
@@ -343,6 +347,8 @@ export const MessageMarkdown = memo(function MessageMarkdown({
       messageId={messageId}
       onCreateComment={onCreateComment}
       onAskInSideChat={onAskInSideChat}
+      independentCheckRoleSlug={independentCheckRoleSlug}
+      onIndependentCheck={onIndependentCheck}
       documentSelection={documentSelection}
     >
       {renderedMarkdown}

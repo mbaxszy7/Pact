@@ -856,6 +856,7 @@ export class CollaborationAndHandoffCoordinator {
           input.metadata.route?.type === 'all'
             ? { type: 'all' }
             : { type: 'agent', agentId: targetActor },
+        ...(input.metadata.contextMode ? { contextMode: input.metadata.contextMode } : {}),
         ...(input.metadata.skills.length ? { skills: input.metadata.skills } : {}),
         expectedCommentsRevision: currentDrafts.commentsRevision,
         commentIds: [],
@@ -905,8 +906,13 @@ export class CollaborationAndHandoffCoordinator {
         ...(prefix.pact === 'plan' && input.metadata.planReviewerRoleId
           ? { queuedPlanReviewerRoleId: input.metadata.planReviewerRoleId }
           : {}),
+        ...(input.metadata.parallelTargets?.length
+          ? { queuedParallelTargets: input.metadata.parallelTargets }
+          : {}),
         preserveDraftComments: true,
         receivedInputId: input.id,
+        expectedReceivedQueueRevision: input.queueRevision,
+        expectedReceivedBodyInputId: input.inputId,
         receivedComments: input.comments,
         ...(input.metadata.originSideChat ? { originSideChat: input.metadata.originSideChat } : {}),
         ...(input.metadata.originCrossSession
@@ -921,9 +927,23 @@ export class CollaborationAndHandoffCoordinator {
       !result.ok &&
       this.core.conversations.receivedCollaborationInput(sessionId)?.id === input.id
     ) {
-      this.core.publish(
-        this.core.conversations.pauseConversationQueue(sessionId, result.error.message),
-      )
+      const latestQueued = this.core.conversations.receivedCollaborationInput(sessionId)
+      if (latestQueued && latestQueued.queueRevision !== input.queueRevision) {
+        // Another cross-session message coalesced into this queued item during async prep:
+        // reschedule immediately to dispatch the fresh coalesced body without pausing.
+        this.schedulePendingRoutedContinuations()
+      } else {
+        const isPrivilegePause =
+          result.error.message ===
+          'Received from a lower-permission session. Resume in this session when ready.'
+        this.core.publish(
+          this.core.conversations.pauseConversationQueue(
+            sessionId,
+            result.error.message,
+            isPrivilegePause ? 'cross_session_permission' : undefined,
+          ),
+        )
+      }
     }
   }
 

@@ -517,6 +517,7 @@ export interface ConversationFlow {
     options?: {
       readonly standalone?: boolean | undefined
       readonly leadHandoffRunId?: string | undefined
+      readonly contextMode?: import('@pact/contracts').ContextMode | undefined
     },
   ): Promise<boolean>
   saveCommentDraft(input: CommentDraftInputWithoutRevision): Promise<CommentDraftSaveOutcome>
@@ -532,6 +533,7 @@ export interface ConversationFlow {
     delegationId: string,
     decision: RoleDelegationDecision,
     expectedApprovalKind?: RoleDelegationApprovalKind,
+    answer?: string,
   ): Promise<boolean>
   revokeDelegationPolicy?(input: Omit<RevokeDelegationPolicyInput, 'sessionId'>): Promise<boolean>
   nativeInputDrafts: Record<string, NativeInputDraft>
@@ -542,6 +544,7 @@ export interface ConversationFlow {
     initializeOnly?: boolean,
   ): void
   stop(background?: import('@pact/contracts').BackgroundStopTarget): Promise<boolean>
+  stopSpecialistRun?(runId: string): Promise<boolean>
   checkNativeContext(agentId: RuntimeAgentId, runId?: string): Promise<boolean>
   rebuildNativeContext(
     agentId: RuntimeAgentId,
@@ -616,6 +619,7 @@ export interface PendingSubmission {
   kind: 'message' | 'decision'
   standalone?: boolean | undefined
   leadHandoffRunId?: string | undefined
+  contextMode?: import('@pact/contracts').ContextMode | undefined
   askOnly?: ConversationSendInput['askOnly']
   replyToDecision?: ConversationSendInput['replyToDecision'] | undefined
   replaceTask?: ConversationSendInput['replaceTask'] | undefined

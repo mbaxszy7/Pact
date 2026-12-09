@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -2497,5 +2497,120 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       BUILTIN_ADVISOR_ROLE_ID,
     )
     expect(advisorCtxAfterCodeReview?.nativeSessionId).toBe(advisorPlanSessionId)
+  })
+
+  it('keeps delegated clean_brief free of parent root inputBatch/comments in RunExecutor while preserving direct clean_brief inputBatch/comments', async () => {
+    const f = await createDelegationFixture({ leadAgent: 'claude', advisorAgent: 'codex' })
+
+    // Seed an earlier message so we can anchor a comment to it.
+    harness.queue.push({ answer: 'Earlier biased polling discussion.' })
+    expect((await f.flow.send(f.makeSendInput('Earlier polling idea'))).ok).toBe(true)
+    await f.waitForIdle()
+    const seedPage = f.db.conversationRepository.readPage({
+      scope: 'messages',
+      sessionId: f.sessionId,
+    })
+    if (seedPage.scope !== 'messages') throw new Error('Expected messages page')
+    const anchorMsg = seedPage.messages.find((m) => m.message.role === 'assistant')!.message
+    const anchorText = 'Earlier biased polling discussion.'
+    const anchorHash = createHash('sha256').update(anchorText).digest('hex')
+
+    // 1. User sends a large prompt (>16 KiB -> inputBatch) + anchored comment to Lead,
+    //    and Lead delegates to @advisor (defaults to clean_brief).
+    const c1Id = randomUUID()
+    const drafts1 = f.db.conversationRepository.readPage({
+      scope: 'drafts',
+      sessionId: f.sessionId,
+    })
+    const rev1 = drafts1.scope === 'drafts' ? drafts1.commentsRevision : 0
+    f.db.conversationRepository.saveCommentDraft({
+      mode: 'create',
+      sessionId: f.sessionId,
+      commentId: c1Id,
+      expectedCommentsRevision: rev1,
+      body: 'Biased user note on earlier polling discussion',
+      anchor: {
+        type: 'message',
+        messageId: anchorMsg.id,
+        contentHash: anchorHash,
+        textBasis: 'markdown-visible-v2',
+        startOffset: 0,
+        endOffset: 10,
+        quote: anchorText.slice(0, 10),
+      },
+    })
+    const runsBeforeDeleg = harness.runs.length
+    harness.queue.push(
+      {
+        delegate: {
+          roleSlug: 'advisor',
+          goal: 'Audit token refresh independently',
+          doneCriteria: 'Return unbiased advice',
+        },
+        answer: 'Delegating to @advisor.',
+      },
+      { answer: 'Fresh independent analysis.' },
+      { answer: 'Lead summary.' },
+    )
+    const leadSend = await f.flow.send({
+      ...f.makeSendInput(`Biased Lead prompt: ${'L'.repeat(20 * 1024)}`),
+      commentIds: [c1Id],
+    })
+    expect(leadSend).toMatchObject({ ok: true })
+    await f.waitForIdle()
+
+    const delegAdvisorRun = harness.runs
+      .slice(runsBeforeDeleg)
+      .find((r) => r.roleId === BUILTIN_ADVISOR_ROLE_ID)
+    expect(delegAdvisorRun).toBeDefined()
+    expect(delegAdvisorRun!.promptEnvelope.contextMode).toBe('clean_brief')
+    expect(delegAdvisorRun!.promptEnvelope.inputBatchRef).toBeUndefined()
+    expect(delegAdvisorRun!.promptEnvelope.comments).toEqual([])
+    expect(delegAdvisorRun!.promptEnvelope.sourceGrant).toBeUndefined()
+    expect(delegAdvisorRun!.host?.sessionControl).toBeUndefined()
+
+    // 2. Direct user @advisor message with contextMode: 'clean_brief' MUST preserve its OWN
+    //    inputBatchRef & comments while still blocking prior handoff & sessionControl.
+    const c2Id = randomUUID()
+    const drafts2 = f.db.conversationRepository.readPage({
+      scope: 'drafts',
+      sessionId: f.sessionId,
+    })
+    const rev2 = drafts2.scope === 'drafts' ? drafts2.commentsRevision : 0
+    f.db.conversationRepository.saveCommentDraft({
+      mode: 'create',
+      sessionId: f.sessionId,
+      commentId: c2Id,
+      expectedCommentsRevision: rev2,
+      body: 'Specific question attached to direct @advisor clean_brief message',
+      anchor: {
+        type: 'message',
+        messageId: anchorMsg.id,
+        contentHash: anchorHash,
+        textBasis: 'markdown-visible-v2',
+        startOffset: 0,
+        endOffset: 10,
+        quote: anchorText.slice(0, 10),
+      },
+    })
+    const runsBeforeDirect = harness.runs.length
+    harness.queue.push({ answer: 'Direct clean_brief answer.' })
+    const directSend = await f.flow.send({
+      ...f.makeSendInput(`@advisor Check this large snippet: ${'D'.repeat(20 * 1024)}`),
+      commentIds: [c2Id],
+      contextMode: 'clean_brief',
+    })
+    expect(directSend).toMatchObject({ ok: true })
+    await f.waitForIdle()
+
+    const directAdvisorRun = harness.runs
+      .slice(runsBeforeDirect)
+      .find((r) => r.roleId === BUILTIN_ADVISOR_ROLE_ID)
+    expect(directAdvisorRun).toBeDefined()
+    expect(directAdvisorRun!.promptEnvelope.contextMode).toBe('clean_brief')
+    expect(directAdvisorRun!.promptEnvelope.inputBatchRef).toBeDefined()
+    expect(directAdvisorRun!.promptEnvelope.comments).toHaveLength(1)
+    expect(directAdvisorRun!.promptEnvelope.handoffContext).toBeUndefined()
+    expect(directAdvisorRun!.host?.sessionControl).toBeUndefined()
   })
 })

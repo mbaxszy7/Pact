@@ -25,6 +25,7 @@ import {
 
 import type { ConversationViewProjection } from './conversation-window'
 import type { ConversationTranscriptRow } from './EditorialMessageItem'
+import type { ParallelFanoutEntry } from './ParallelFanoutCard'
 import type { ConversationHistoryControls } from './useConversation'
 import type { ConversationMessageNavigation } from './useConversationPlanPreview'
 
@@ -308,8 +309,60 @@ export function useConversationTranscriptVirtualizer(
   useEffect(collapseCompletedOutput, [collapseCompletedOutput])
 
   const rows = useMemo<ConversationTranscriptRow[]>(() => {
-    const messages = (snapshot?.messages ?? []).filter(
-      (message) =>
+    const isSilentClarificationLeadRun = (run: AgentRun | undefined): boolean =>
+      Boolean(
+        run &&
+        (run.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
+        run.delegationId &&
+        run.fanoutBatchId,
+      )
+
+    const fanoutGroups = new Map<string, AgentRun[]>()
+    for (const run of snapshot?.runs ?? []) {
+      if (!run.fanoutBatchId || (run.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID) continue
+      const list = fanoutGroups.get(run.fanoutBatchId) ?? []
+      list.push(run)
+      fanoutGroups.set(run.fanoutBatchId, list)
+    }
+    const groupedFanoutBatches = new Map<
+      string,
+      { readonly batchId: string; readonly entries: readonly ParallelFanoutEntry[] }
+    >()
+    const groupedRunToBatch = new Map<string, string>()
+    for (const [batchId, batchRuns] of fanoutGroups) {
+      if (batchRuns.length < 2) continue
+      const ordered = batchRuns.toSorted((left, right) =>
+        left.createdAt === right.createdAt
+          ? left.id.localeCompare(right.id)
+          : left.createdAt.localeCompare(right.createdAt),
+      )
+      const entries: ParallelFanoutEntry[] = ordered.map((run) => {
+        groupedRunToBatch.set(run.id, batchId)
+        const canonicalMsg = (snapshot?.messages ?? []).find(
+          (candidate) =>
+            candidate.role === 'assistant' &&
+            candidate.runId === run.id &&
+            candidate.outputSnapshot?.canonical !== false,
+        )
+        const matchingDelegation = snapshot?.delegations?.find(
+          (candidate) =>
+            candidate.specialistRunId === run.id ||
+            (run.delegationId !== undefined && candidate.id === run.delegationId),
+        )
+        return {
+          run,
+          message: canonicalMsg,
+          delegation: matchingDelegation,
+        }
+      })
+      groupedFanoutBatches.set(batchId, { batchId, entries })
+    }
+
+    const messages = (snapshot?.messages ?? []).filter((message) => {
+      if (message.role === 'assistant' && message.runId) {
+        if (isSilentClarificationLeadRun(runsById.get(message.runId))) return false
+      }
+      return (
         message.role !== 'assistant' ||
         message.content.trim() ||
         history.window?.messageMeta[message.id]?.oversized ||
@@ -318,8 +371,9 @@ export function useConversationTranscriptVirtualizer(
           message.runId &&
           (hasVisibleChanges(runsById.get(message.runId)) ||
             runsById.get(message.runId)?.collaboration),
-        ),
-    )
+        )
+      )
+    })
     const result: ConversationTranscriptRow[] = messages.map((message) => ({
       key:
         message.outputSnapshot && message.outputSnapshot.ordinal > 0
@@ -335,7 +389,7 @@ export function useConversationTranscriptVirtualizer(
     }))
     for (const context of history.window?.runContexts ?? []) {
       const run = runsById.get(context.runId)
-      if (run && !isRunResponseComplete(run))
+      if (run && !isSilentClarificationLeadRun(run) && !isRunResponseComplete(run))
         result.push({ key: `run-context:${context.runId}`, message: undefined, run, context })
     }
     result.sort((left, right) =>
@@ -426,6 +480,8 @@ export function useConversationTranscriptVirtualizer(
     if (
       activeRun &&
       !activeRunHasMessage &&
+      !isSilentClarificationLeadRun(activeRun) &&
+      !groupedRunToBatch.has(activeRun.id) &&
       !result.some((row) => row.context?.runId === activeRun.id)
     )
       result.push({
@@ -433,9 +489,52 @@ export function useConversationTranscriptVirtualizer(
         message: undefined,
         run: activeRun,
       })
-    return result
+
+    if (groupedFanoutBatches.size === 0) return result
+
+    const emittedBatches = new Set<string>()
+    const collapsed: ConversationTranscriptRow[] = []
+    for (const row of result) {
+      const rowRunId =
+        row.run?.id ?? (row.message?.role === 'assistant' ? row.message.runId : undefined)
+      const batchId = rowRunId ? groupedRunToBatch.get(rowRunId) : undefined
+      if (!batchId) {
+        collapsed.push(row)
+        continue
+      }
+      if (!emittedBatches.has(batchId)) {
+        emittedBatches.add(batchId)
+        const group = groupedFanoutBatches.get(batchId)!
+        collapsed.push({
+          key: `fanout:${batchId}`,
+          message: undefined,
+          run: undefined,
+          fanout: group,
+        })
+      }
+    }
+    for (const [batchId, group] of groupedFanoutBatches) {
+      if (emittedBatches.has(batchId)) continue
+      const firstRun = group.entries[0]?.run
+      const fanoutRow: ConversationTranscriptRow = {
+        key: `fanout:${batchId}`,
+        message: undefined,
+        run: undefined,
+        fanout: group,
+      }
+      const userIndex = firstRun
+        ? collapsed.findIndex((row) => row.message?.id === firstRun.userMessageId)
+        : -1
+      if (userIndex >= 0) {
+        collapsed.splice(userIndex + 1, 0, fanoutRow)
+      } else {
+        collapsed.push(fanoutRow)
+      }
+    }
+    return collapsed
   }, [
     snapshot?.messages,
+    snapshot?.delegations,
     history.window?.messageMeta,
     history.window?.sourceMessageId,
     activeRun,

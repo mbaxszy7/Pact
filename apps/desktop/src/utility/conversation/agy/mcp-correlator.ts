@@ -1,4 +1,7 @@
-import { COLLABORATION_PUBLISHED_PLAN_MAX_BYTES } from '@pact/contracts'
+import {
+  COLLABORATION_PUBLISHED_PLAN_MAX_BYTES,
+  MAX_PARALLEL_READ_ONLY_FANOUT,
+} from '@pact/contracts'
 
 import { isValidAgyTrajectoryId } from '../agy-native-storage'
 import {
@@ -95,8 +98,9 @@ export class McpCallCorrelator {
 
   private titleConfirmed = false
   private pendingTitleOwner: string | undefined
-  private delegationConfirmed = false
-  private pendingDelegationOwner: string | undefined
+  private confirmedDelegationCount = 0
+  private hasWriteDelegation = false
+  private readonly pendingDelegationOwners = new Map<string, 'read_only' | 'write'>()
   private openPlanFinalized = false
   private acknowledgedFinalOpenPlan = false
   private readonly confirmedPlanChunks: Buffer[] = []
@@ -144,7 +148,14 @@ export class McpCallCorrelator {
   }
 
   get isDelegationSlotTaken(): boolean {
-    return this.delegationConfirmed || this.pendingDelegationOwner !== undefined
+    return this.isDelegationSlotTakenFor('read_only')
+  }
+
+  isDelegationSlotTakenFor(capability: 'read_only' | 'write'): boolean {
+    const total = this.confirmedDelegationCount + this.pendingDelegationOwners.size
+    if (this.hasWriteDelegation) return true
+    if (capability === 'write') return total > 0
+    return total >= MAX_PARALLEL_READ_ONLY_FANOUT
   }
 
   get isOpenPlanFinalizedOrPendingFinal(): boolean {
@@ -582,8 +593,12 @@ export class McpCallCorrelator {
     if (this.pendingTitleOwner === ownerKey) {
       this.pendingTitleOwner = undefined
     }
-    if (this.pendingDelegationOwner === ownerKey) {
-      this.pendingDelegationOwner = undefined
+    if (this.pendingDelegationOwners.has(ownerKey)) {
+      const removedCap = this.pendingDelegationOwners.get(ownerKey)
+      this.pendingDelegationOwners.delete(ownerKey)
+      if (removedCap === 'write' && this.confirmedDelegationCount === 0) {
+        this.hasWriteDelegation = [...this.pendingDelegationOwners.values()].includes('write')
+      }
     }
     this.markClaimedTokenConsumedForOwner(ownerKey, staged?.progressToken)
     const failedChunkIdx = this.pendingPlanChunks.findIndex(
@@ -675,8 +690,10 @@ export class McpCallCorrelator {
     if (this.pendingTitleOwner === oldOwnerKey) {
       this.pendingTitleOwner = newOwnerKey
     }
-    if (this.pendingDelegationOwner === oldOwnerKey) {
-      this.pendingDelegationOwner = newOwnerKey
+    if (this.pendingDelegationOwners.has(oldOwnerKey)) {
+      const cap = this.pendingDelegationOwners.get(oldOwnerKey)!
+      this.pendingDelegationOwners.delete(oldOwnerKey)
+      this.pendingDelegationOwners.set(newOwnerKey, cap)
     }
     for (const chunk of this.pendingPlanChunks) {
       if (chunk.ownerKey === oldOwnerKey) {
@@ -1786,8 +1803,17 @@ export class McpCallCorrelator {
     if (kind.type === 'title' && this.isTitleSlotTaken) {
       return { ok: false, error: 'A session title was already submitted in this turn.' }
     }
-    if (kind.type === 'delegate_role' && this.isDelegationSlotTaken) {
-      return { ok: false, error: 'Only one delegation may be queued per Lead turn.' }
+    if (
+      kind.type === 'delegate_role' &&
+      this.isDelegationSlotTakenFor(kind.capability ?? 'read_only')
+    ) {
+      return {
+        ok: false,
+        error:
+          kind.capability === 'write'
+            ? 'Cannot mix file-editing and parallel read-only delegations in the same turn.'
+            : `At most ${MAX_PARALLEL_READ_ONLY_FANOUT} read-only delegations may be queued per Lead turn.`,
+      }
     }
     if (kind.type === 'publish_plan_chunk' && this.isOpenPlanFinalizedOrPendingFinal) {
       return { ok: false, error: 'A published Plan has already been finalized in this root turn.' }
@@ -1846,7 +1872,9 @@ export class McpCallCorrelator {
     if (kind.type === 'title') {
       this.pendingTitleOwner = ownerKey
     } else if (kind.type === 'delegate_role') {
-      this.pendingDelegationOwner = ownerKey
+      const cap = kind.capability ?? 'read_only'
+      this.pendingDelegationOwners.set(ownerKey, cap)
+      if (cap === 'write') this.hasWriteDelegation = true
     }
     return { ok: true, ownerKey }
   }
@@ -2077,9 +2105,16 @@ export class McpCallCorrelator {
     } else if (kind.type === 'retain_plan') {
       promoted = info.toolName === 'retain_current_plan' ? kind : undefined
     } else if (kind.type === 'delegate_role') {
-      if (this.pendingDelegationOwner === ownerKey) this.pendingDelegationOwner = undefined
-      if (!this.delegationConfirmed && info.toolName === 'delegate_role') {
-        this.delegationConfirmed = true
+      const cap = this.pendingDelegationOwners.get(ownerKey) ?? kind.capability ?? 'read_only'
+      this.pendingDelegationOwners.delete(ownerKey)
+      if (
+        info.toolName === 'delegate_role' &&
+        (cap === 'read_only'
+          ? this.confirmedDelegationCount < MAX_PARALLEL_READ_ONLY_FANOUT
+          : this.confirmedDelegationCount === 0)
+      ) {
+        this.confirmedDelegationCount += 1
+        if (cap === 'write') this.hasWriteDelegation = true
         promoted = {
           type: 'delegate_role',
           nativeCallId: `agy:${info.toolCallId.slice(0, 220)}`,
@@ -2219,7 +2254,7 @@ export class McpCallCorrelator {
     }
     this.activeCallRetirementCallbacks.clear()
     this.pendingTitleOwner = undefined
-    this.pendingDelegationOwner = undefined
+    this.pendingDelegationOwners.clear()
     this.provisionalTokenOwners.clear()
     this.stagedOutcomes.clear()
     this.pendingPlanChunks.length = 0
@@ -2250,7 +2285,7 @@ export class McpCallCorrelator {
     this.provisionalTokenOwners.clear()
     this.stagedOutcomes.clear()
     this.pendingTitleOwner = undefined
-    this.pendingDelegationOwner = undefined
+    this.pendingDelegationOwners.clear()
     this.pendingPlanChunks.length = 0
     this.confirmedPlanChunks.length = 0
     this.confirmedPlanBytes = 0

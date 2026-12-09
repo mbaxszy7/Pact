@@ -111,8 +111,144 @@ export class NativeRecoveryCoordinator {
     if (this.core.disposed) return this.core.shuttingDown()
     try {
       if (input.background) return this.stopBackground(input.sessionId, input.background)
+      // Targeted single-specialist independent Stop for parallel read-only fan-out runs:
+      // aborts ONLY that specialist without interrupting sibling specialists or pausing the session.
+      if (input.runId) {
+        const target = this.core.activeExecutions.getByRunId(input.runId)
+        if (
+          target &&
+          target.run.sessionId === input.sessionId &&
+          target.run.fanoutBatchId &&
+          target.run.turnWriteAccess === 'read_only'
+        ) {
+          const beforeStop = this.core.conversations.findRun(target.run.id)
+          const alreadyCompleted =
+            !beforeStop ||
+            beforeStop.status === 'completed' ||
+            beforeStop.status === 'failed' ||
+            beforeStop.status === 'interrupted' ||
+            (beforeStop.dispatchPhase === 'ended' && beforeStop.nativeOutcome === 'completed')
+          if (alreadyCompleted) {
+            const patch = this.core.conversations.metadataPatch(input.sessionId)
+            return { ok: true, value: patch }
+          }
+          let streamSaved = true
+          try {
+            streamSaved = target.lastArchiver
+              ? target.lastArchiver.freezeForeground()
+              : (target.streamBuffer?.dispose() ?? true)
+          } finally {
+            target.streamBuffer = undefined
+            target.adapter = undefined
+            target.cancelledByUser = true
+            target.abortController.abort(createRunStopAbortReason('user_stop'))
+          }
+          this.core.delegations.cancelForRunStop(input.sessionId, target.run.id)
+          const current = this.core.conversations.findRun(target.run.id)
+          if (current && ['starting', 'running', 'recovering'].includes(current.status)) {
+            const outputFailure = target.lastArchiver?.outputFailure
+            const patch = !streamSaved
+              ? this.core.conversations.failRun(
+                  current.id,
+                  outputFailure?.kind ?? 'protocol_error',
+                  outputFailure?.message ??
+                    'The specialist stopped, but its latest output could not be saved.',
+                  true,
+                  { userStopped: true },
+                )
+              : this.core.conversations.failRun(
+                  current.id,
+                  'user_stopped',
+                  'Stopped by the user.',
+                  true,
+                )
+            this.core.publish(patch)
+            return { ok: true, value: patch }
+          }
+          const patch = this.core.conversations.metadataPatch(input.sessionId)
+          this.core.publish(patch)
+          return { ok: true, value: patch }
+        }
+        // Targeted stop with an explicit runId MUST NEVER fall through to full-session stop-all!
+        const savedTarget = this.core.conversations.findRun(input.runId)
+        if (!savedTarget || savedTarget.sessionId !== input.sessionId) {
+          return {
+            ok: false,
+            error: {
+              code: 'CONFLICT',
+              message: 'The target run does not belong to this session.',
+            },
+          }
+        }
+        if (
+          savedTarget.status === 'completed' ||
+          savedTarget.status === 'failed' ||
+          savedTarget.status === 'interrupted'
+        ) {
+          // Already-terminal targeted run: read-only idempotent receipt (never mutate delegations).
+          const patch = this.core.conversations.metadataPatch(input.sessionId)
+          return { ok: true, value: patch }
+        }
+        return {
+          ok: false,
+          error: {
+            code: 'CONFLICT',
+            message: 'The specified run cannot be stopped independently.',
+          },
+        }
+      }
       this.pauseSessionForStop(input.sessionId)
-      const execution = this.core.activeExecutions.get(input.sessionId)
+      this.core.sendAndSteer.cancelDirectFanout(input.sessionId)
+      const executions = this.core.activeExecutions.forSession(input.sessionId)
+      const execution = executions[0]
+      // Abort any extra parallel fan-out siblings when doing a full session-wide Stop.
+      for (const sibling of executions.slice(1)) {
+        const beforeSiblingStop = this.core.conversations.findRun(sibling.run.id)
+        if (
+          !beforeSiblingStop ||
+          !['starting', 'running', 'recovering'].includes(beforeSiblingStop.status) ||
+          (beforeSiblingStop.dispatchPhase === 'ended' &&
+            beforeSiblingStop.nativeOutcome === 'completed')
+        ) {
+          continue
+        }
+        let siblingStreamSaved = true
+        try {
+          siblingStreamSaved = sibling.lastArchiver
+            ? sibling.lastArchiver.freezeForeground()
+            : (sibling.streamBuffer?.dispose() ?? true)
+        } finally {
+          sibling.streamBuffer = undefined
+          sibling.adapter = undefined
+          sibling.cancelledByUser = true
+          sibling.abortController.abort(createRunStopAbortReason('user_stop'))
+        }
+        const savedSibling = this.core.conversations.findRun(sibling.run.id)
+        if (savedSibling && ['starting', 'running', 'recovering'].includes(savedSibling.status)) {
+          try {
+            const outputFailure = sibling.lastArchiver?.outputFailure
+            this.core.publish(
+              !siblingStreamSaved
+                ? this.core.conversations.failRun(
+                    savedSibling.id,
+                    outputFailure?.kind ?? 'protocol_error',
+                    outputFailure?.message ??
+                      'The specialist stopped, but its latest output could not be saved.',
+                    true,
+                    { userStopped: true },
+                  )
+                : this.core.conversations.failRun(
+                    savedSibling.id,
+                    'user_stopped',
+                    'Stopped by the user.',
+                    true,
+                  ),
+            )
+          } catch (error) {
+            if (!(error instanceof RunOperationConflictError)) throw error
+          }
+        }
+      }
       const continuation = this.core.preparingContinuations.get(input.sessionId)
       const preparingSend = [...this.core.preparingSends.values()].find(
         (entry) => entry.input.sessionId === input.sessionId,

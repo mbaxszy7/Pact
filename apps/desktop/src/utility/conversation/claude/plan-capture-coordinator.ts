@@ -16,6 +16,7 @@ import type { DiagnosticEvent } from '@pact/contracts/diagnostics'
 import {
   COLLABORATION_PLAN_CHUNK_BYTES,
   COLLABORATION_PUBLISHED_PLAN_MAX_BYTES,
+  MAX_PARALLEL_READ_ONLY_FANOUT,
   PACT_MCP_SERVER_NAMES,
   collaborationInputOutcomeAllowed,
   collaborationPlanRetentionInputSchema,
@@ -205,10 +206,13 @@ export class ClaudePlanCaptureCoordinator {
   reviewResult: import('@pact/contracts').CollaborationReviewObservation | undefined
   reviewConflict = false
   inputResult: import('@pact/contracts').CollaborationInputObservation | undefined
-  private validatedDelegation:
-    | { args: DelegateRoleInput; toolUseId?: string | undefined }
-    | undefined
-  private delegationCommitted = false
+  private readonly validatedDelegations: Array<{
+    args: DelegateRoleInput
+    capability: 'read_only' | 'write'
+    toolUseId?: string | undefined
+  }> = []
+  private committedDelegationCount = 0
+  private hasWriteDelegation = false
   private readonly pendingDelegationCommits: Promise<void>[] = []
   private readonly validatedInputResults = new Map<string, CollaborationInputObservation>()
   private readonly admittedSessionControlCalls = new Map<
@@ -241,26 +245,46 @@ export class ClaudePlanCaptureCoordinator {
     )
   }
 
-  isDelegationSlotTaken(): boolean {
-    return this.delegationCommitted || this.validatedDelegation !== undefined
+  isDelegationSlotTaken(capability: 'read_only' | 'write' = 'read_only'): boolean {
+    const total = this.committedDelegationCount + this.validatedDelegations.length
+    if (this.hasWriteDelegation) return true
+    if (capability === 'write') return total > 0
+    return total >= MAX_PARALLEL_READ_ONLY_FANOUT
   }
 
-  recordValidatedDelegation(args: DelegateRoleInput, toolUseId?: string): boolean {
-    if (this.delegationCommitted || this.validatedDelegation !== undefined) {
+  recordValidatedDelegation(
+    args: DelegateRoleInput,
+    toolUseId?: string,
+    capability: 'read_only' | 'write' = 'read_only',
+  ): boolean {
+    if (this.isDelegationSlotTaken(capability)) {
       return false
     }
-    this.validatedDelegation = { args, ...(toolUseId ? { toolUseId } : {}) }
+    this.validatedDelegations.push({ args, capability, ...(toolUseId ? { toolUseId } : {}) })
+    if (capability === 'write') this.hasWriteDelegation = true
     return true
   }
 
   releaseValidatedDelegation(toolUseId?: string): void {
-    if (!this.validatedDelegation) return
-    if (
-      !toolUseId ||
-      !this.validatedDelegation.toolUseId ||
-      this.validatedDelegation.toolUseId === toolUseId
-    ) {
-      this.validatedDelegation = undefined
+    if (this.validatedDelegations.length === 0) return
+    let index = -1
+    if (toolUseId) {
+      index = this.validatedDelegations.findIndex((entry) => entry.toolUseId === toolUseId)
+      if (
+        index < 0 &&
+        this.validatedDelegations.length === 1 &&
+        !this.validatedDelegations[0]!.toolUseId
+      ) {
+        index = 0
+      }
+    } else if (this.validatedDelegations.length === 1 && !this.validatedDelegations[0]!.toolUseId) {
+      index = 0
+    }
+    if (index >= 0) {
+      const [removed] = this.validatedDelegations.splice(index, 1)
+      if (removed?.capability === 'write' && this.committedDelegationCount === 0) {
+        this.hasWriteDelegation = this.validatedDelegations.some((e) => e.capability === 'write')
+      }
     }
   }
 
@@ -498,15 +522,16 @@ export class ClaudePlanCaptureCoordinator {
     } else {
       // Claude SDK 0.3.319 may pass plain rendered content in PostToolUse without structuredContent.
       // Preserve handler-validated staging instead of discarding it when the call succeeded.
-      const staged = this.validatedDelegation
-      if (!staged || (staged.toolUseId && staged.toolUseId !== id)) {
-        return
-      }
       const parsedHookInput = delegateRoleInputSchema.safeParse(hook.tool_input)
-      if (
-        !staged.toolUseId &&
-        (!parsedHookInput.success || !isDeepStrictEqual(staged.args, parsedHookInput.data))
-      ) {
+      const staged =
+        this.validatedDelegations.find((entry) => entry.toolUseId === id) ??
+        this.validatedDelegations.find(
+          (entry) =>
+            !entry.toolUseId &&
+            parsedHookInput.success &&
+            isDeepStrictEqual(entry.args, parsedHookInput.data),
+        )
+      if (!staged) {
         return
       }
       confirmedArgs = staged.args
@@ -538,21 +563,20 @@ export class ClaudePlanCaptureCoordinator {
     args: DelegateRoleInput,
     confirmedByHook: boolean,
   ): void {
-    const staged = this.validatedDelegation
-    if (this.delegationCommitted) return
-    if (!staged) {
-      return
-    }
-    if (staged.toolUseId && staged.toolUseId !== toolUseId) {
-      return
-    }
-    if (!confirmedByHook && !staged.toolUseId && !isDeepStrictEqual(staged.args, args)) {
-      return
-    }
+    const index = this.validatedDelegations.findIndex((entry) => {
+      if (entry.toolUseId) return entry.toolUseId === toolUseId
+      return (
+        isDeepStrictEqual(entry.args, args) &&
+        (confirmedByHook || this.validatedDelegations.length === 1)
+      )
+    })
+    if (index < 0) return
+    const staged = this.validatedDelegations[index]!
     const enqueue = this.host.input.host?.workflow?.enqueueDelegation
     if (typeof enqueue !== 'function') return
-    this.validatedDelegation = undefined
-    this.delegationCommitted = true
+    this.validatedDelegations.splice(index, 1)
+    this.committedDelegationCount += 1
+    if (staged.capability === 'write') this.hasWriteDelegation = true
     const commitArgs = staged.args
     const pending = Promise.resolve()
       .then(() =>
@@ -565,6 +589,7 @@ export class ClaudePlanCaptureCoordinator {
           ...(commitArgs.suggestedPaths !== undefined
             ? { suggestedPaths: commitArgs.suggestedPaths }
             : {}),
+          ...(commitArgs.contextMode !== undefined ? { contextMode: commitArgs.contextMode } : {}),
         }),
       )
       .then((result) => {
@@ -1782,8 +1807,9 @@ export class ClaudePlanCaptureCoordinator {
     this.planCaptureFailure = undefined
     this.workflowCalls.clear()
     this.planCalls.clear()
-    this.validatedDelegation = undefined
-    this.delegationCommitted = false
+    this.validatedDelegations.length = 0
+    this.committedDelegationCount = 0
+    this.hasWriteDelegation = false
     this.pendingDelegationCommits.length = 0
     this.validatedInputResults.clear()
     this.admittedSessionControlCalls.clear()

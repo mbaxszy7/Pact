@@ -15,14 +15,17 @@ import {
   MAX_MCP_TERMINAL_TAIL_BYTES,
   MAX_TERMINALS_PER_PROJECT,
   SESSION_CONTROL_CREATE_MAX_PER_TURN,
+  SESSION_CONTROL_INBOX_MAX_ITEMS,
   SESSION_CONTROL_LOGS_MAX_BYTES,
   SESSION_CONTROL_LOGS_MAX_ROWS,
   SESSION_CONTROL_MAX_HOP_DEPTH,
   SESSION_CONTROL_ORGANIZE_MAX_PER_TURN,
   SESSION_CONTROL_PAIR_MAX_SENDS,
   SESSION_CONTROL_PAIR_WINDOW_MS,
+  SESSION_CONTROL_REPLY_SUMMARY_MAX_CHARS,
   SESSION_CONTROL_RUN_FAILURES_MAX_ITEMS,
   SESSION_CONTROL_SEND_MAX_PER_TURN,
+  SESSION_CONTROL_UNTRUSTED_RECEIPT_NOTICE,
   SESSION_CONTROL_UNTRUSTED_TERMINAL_NOTICE,
   clampCreatedSessionPermissionMode,
   createSessionToolInputSchema,
@@ -35,7 +38,10 @@ import {
   readPactLogsToolInputSchema,
   readSessionToolInputSchema,
   readTerminalToolInputSchema,
+  sanitizeDiagnosticFailureText,
   sendSessionMessageToolInputSchema,
+  type AgentRun,
+  type ContextMode,
   type ConversationPatch,
   type CreateSessionToolResult,
   type DefaultSessionSettings,
@@ -85,6 +91,7 @@ export interface SessionControlCallerContext {
   readonly canOrganize?: boolean | undefined
   readonly sourcePermissionMode?: SessionPermissionMode | undefined
   readonly sourceReadOnly?: boolean | undefined
+  readonly contextMode?: ContextMode | undefined
   readonly runSignal?: AbortSignal | undefined
   readonly isTurnActive: () => boolean
 }
@@ -101,6 +108,14 @@ export interface SessionControlToolBrokerDeps {
   readonly publishCatalogPush?: ((event: SessionCatalogPushEvent) => void) | undefined
   readonly scheduleTargetContinuations?: (() => void) | undefined
   readonly hasActiveSessionWork?: ((sessionId: string) => boolean) | undefined
+  readonly canSteerTarget?: ((sessionId: string) => boolean) | undefined
+  readonly steerQueuedTarget?:
+    | ((params: {
+        readonly sessionId: string
+        readonly inputId: string
+        readonly expectedQueueRevision: number
+      }) => Promise<boolean | { readonly outcome: 'steered' | 'refused' | 'unknown' | 'conflict' }>)
+    | undefined
   readonly onTitleChanged?: ((sessionId: string) => void) | undefined
   readonly onNativeMetadataChanged?: (() => void) | undefined
 }
@@ -140,7 +155,11 @@ function writeSealedCrossSessionBody(
   )
   let offset = 0
   while (offset < content.length) {
-    const end = Math.min(content.length, offset + chunkSize)
+    let end = Math.min(content.length, offset + chunkSize)
+    if (end < content.length) {
+      const code = content.charCodeAt(end - 1)
+      if (code >= 0xd800 && code <= 0xdbff) end -= 1
+    }
     conversations.writeConversationInput(
       {
         type: 'append',
@@ -194,6 +213,7 @@ function toDeduplicatedCreateResult(
       action.summary.permissionMode ?? targetSession?.settings.lead.permissionMode ?? 'ask',
     starterDeliveryStatus,
     deliveredMessageId: action.deliveredMessageId,
+    ...(action.replyToCaller ? { replyToCaller: true } : {}),
     ...(action.summary.pausedReason ? { pausedReason: action.summary.pausedReason } : {}),
     deduplicated: true,
   }
@@ -208,7 +228,9 @@ function toDeduplicatedSendResult(
   const deliveryStatus: SendSessionMessageToolResult['deliveryStatus'] =
     action.summary.deliveryStatus === 'dispatched' ||
     action.summary.deliveryStatus === 'queued' ||
-    action.summary.deliveryStatus === 'queued_paused'
+    action.summary.deliveryStatus === 'queued_paused' ||
+    action.summary.deliveryStatus === 'steered' ||
+    action.summary.deliveryStatus === 'coalesced'
       ? action.summary.deliveryStatus
       : action.status === 'queued_paused'
         ? 'queued_paused'
@@ -223,6 +245,10 @@ function toDeduplicatedSendResult(
     deliveryStatus,
     deliveredMessageId: action.deliveredMessageId,
     hopDepth: Math.max(1, Math.min(SESSION_CONTROL_MAX_HOP_DEPTH, action.hopDepth)),
+    ...(action.summary.coalescedCount !== undefined
+      ? { coalescedCount: action.summary.coalescedCount }
+      : {}),
+    ...(action.replyToCaller ? { replyToCaller: true } : {}),
     ...(action.summary.pausedReason ? { pausedReason: action.summary.pausedReason } : {}),
     deduplicated: true,
   }
@@ -276,6 +302,7 @@ export class SessionControlToolBroker {
   }
 
   static isReadAuthorized(context: SessionControlCallerContext): boolean {
+    if (context.contextMode === 'clean_brief') return false
     if (context.isSideChat) return false
     if (context.delegationId) return false
     if (context.subagentDepth !== 0) return false
@@ -324,11 +351,41 @@ export class SessionControlToolBroker {
     readonly originCrossSession: OriginCrossSession
     readonly pauseForPrivilege: boolean
     readonly pauseReason?: string | undefined
+    readonly allowCoalesce?: boolean | undefined
   }): {
     readonly clientMessageId: string
-    readonly deliveryStatus: 'dispatched' | 'queued' | 'queued_paused'
+    readonly deliveryStatus: 'dispatched' | 'queued' | 'queued_paused' | 'coalesced'
+    readonly coalescedCount?: number | undefined
+    readonly queueRevision: number
     readonly targetPatch: ConversationPatch
   } {
+    const shouldPause = params.pauseForPrivilege || Boolean(params.pauseReason)
+    if (params.allowCoalesce !== false) {
+      const coalesced = this.deps.conversations.coalesceCrossSessionQueuedInput({
+        targetSessionId: params.targetSessionId,
+        content: params.content,
+        originCrossSession: params.originCrossSession,
+        initialQueueState: shouldPause ? 'paused' : 'queued',
+        ...(shouldPause
+          ? {
+              initialQueueReason: params.pauseReason ?? PAUSED_PRIVILEGE_REASON,
+              ...(params.pauseForPrivilege
+                ? { initialQueueReasonCode: 'cross_session_permission' as const }
+                : {}),
+            }
+          : {}),
+      })
+      if (coalesced.kind === 'coalesced') {
+        return {
+          clientMessageId: coalesced.clientMessageId,
+          deliveryStatus: coalesced.deliveryStatus,
+          coalescedCount: coalesced.coalescedCount,
+          queueRevision: coalesced.targetPatch.queue?.revision ?? 0,
+          targetPatch: coalesced.targetPatch,
+        }
+      }
+    }
+
     const clientMessageId = randomUUID()
     const bodyInputId = writeSealedCrossSessionBody(
       this.deps.conversations,
@@ -342,7 +399,6 @@ export class SessionControlToolBroker {
       Boolean(this.deps.hasActiveSessionWork?.(params.targetSessionId)) ||
       this.deps.conversations.collaboration(params.targetSessionId)?.status === 'running'
     const anchorRunId = targetBusy ? activeAnchorRunId : undefined
-    const shouldPause = params.pauseForPrivilege || Boolean(params.pauseReason)
     const targetPatch = this.deps.conversations.receiveQueuedInput(
       {
         sessionId: params.targetSessionId,
@@ -376,6 +432,7 @@ export class SessionControlToolBroker {
     return {
       clientMessageId,
       targetPatch,
+      queueRevision: targetPatch.queue?.revision ?? 0,
       deliveryStatus: shouldPause ? 'queued_paused' : targetBusy ? 'queued' : 'dispatched',
     }
   }
@@ -557,12 +614,25 @@ export class SessionControlToolBroker {
           `At most ${SESSION_CONTROL_CREATE_MAX_PER_TURN} session may be created per Lead turn.`,
         )
       }
+      if (parsed.data.replyToCaller && !parsed.data.initialPrompt) {
+        return makeToolError(
+          'invalid_arguments',
+          'replyToCaller requires initialPrompt so the new session has a run to report back from.',
+        )
+      }
       if (parsed.data.initialPrompt) {
         const incomingHop = this.deps.conversations.readRunTriggerOriginHopDepth(context.runId)
-        if (incomingHop + 1 > SESSION_CONTROL_MAX_HOP_DEPTH) {
+        const nextHop = incomingHop + 1
+        if (nextHop > SESSION_CONTROL_MAX_HOP_DEPTH) {
           return makeToolError(
             'hop_limit_exceeded',
             `Cross-session starter delivery exceeded the maximum chain depth (${SESSION_CONTROL_MAX_HOP_DEPTH}).`,
+          )
+        }
+        if (parsed.data.replyToCaller && nextHop >= SESSION_CONTROL_MAX_HOP_DEPTH) {
+          return makeToolError(
+            'hop_limit_exceeded',
+            `replyToCaller cannot be enabled at maximum cross-session chain depth (${SESSION_CONTROL_MAX_HOP_DEPTH}).`,
           )
         }
       }
@@ -625,10 +695,17 @@ export class SessionControlToolBroker {
         )
       }
       const incomingHop = this.deps.conversations.readRunTriggerOriginHopDepth(context.runId)
-      if (incomingHop + 1 > SESSION_CONTROL_MAX_HOP_DEPTH) {
+      const nextHop = incomingHop + 1
+      if (nextHop > SESSION_CONTROL_MAX_HOP_DEPTH) {
         return makeToolError(
           'hop_limit_exceeded',
           `Cross-session messaging exceeded the maximum chain depth (${SESSION_CONTROL_MAX_HOP_DEPTH}).`,
+        )
+      }
+      if (parsed.data.replyToCaller && nextHop >= SESSION_CONTROL_MAX_HOP_DEPTH) {
+        return makeToolError(
+          'hop_limit_exceeded',
+          `replyToCaller cannot be enabled at maximum cross-session chain depth (${SESSION_CONTROL_MAX_HOP_DEPTH}).`,
         )
       }
       const windowSince = new Date(Date.now() - SESSION_CONTROL_PAIR_WINDOW_MS).toISOString()
@@ -644,11 +721,27 @@ export class SessionControlToolBroker {
           'Too many recent messages were sent to this target session. Wait before sending again.',
         )
       }
-      if (this.deps.conversations.receivedCollaborationInput(targetSession.id)) {
-        return makeToolError(
-          'conflict',
-          'Target session already has a pending queued message waiting to be delivered.',
-        )
+      const existingReceived = this.deps.conversations.readReceivedInput(targetSession.id)
+      if (existingReceived) {
+        const existingOrigin = existingReceived.metadata.originCrossSession
+        if (!existingOrigin) {
+          return makeToolError(
+            'conflict',
+            'Target session already has a pending queued user message waiting to be delivered.',
+          )
+        }
+        if (parsed.data.delivery === 'steer') {
+          return makeToolError(
+            'conflict',
+            'Target session already has a waiting message; use delivery "auto" or "queue" to coalesce.',
+          )
+        }
+        if ((existingOrigin.coalescedCount ?? 1) >= SESSION_CONTROL_INBOX_MAX_ITEMS) {
+          return makeToolError(
+            'conflict',
+            `Target session cross-session inbox is full (max ${SESSION_CONTROL_INBOX_MAX_ITEMS} pending messages).`,
+          )
+        }
       }
       return { ok: true }
     }
@@ -1073,6 +1166,12 @@ export class SessionControlToolBroker {
         options,
       ): Promise<CreateSessionToolResult | SessionControlToolError> =>
         this.withRunWriteLock(context.runId, async () => {
+          if (options.signal?.aborted) {
+            return makeToolError(
+              'unavailable',
+              'This session control call was cancelled before execution.',
+            )
+          }
           const denied = assertMainLeadWrite(true)
           if (denied) return denied
           const existingAction = this.deps.conversations.findSessionControlActionByCall(
@@ -1222,6 +1321,15 @@ export class SessionControlToolBroker {
                   ),
                 }
               }
+              if (input.replyToCaller && !input.initialPrompt) {
+                return {
+                  kind: 'error' as const,
+                  error: makeToolError(
+                    'invalid_arguments',
+                    'replyToCaller requires initialPrompt so the new session has a run to report back from.',
+                  ),
+                }
+              }
               const hopDepth = input.initialPrompt
                 ? this.deps.conversations.readRunTriggerOriginHopDepth(context.runId) + 1
                 : 0
@@ -1231,6 +1339,15 @@ export class SessionControlToolBroker {
                   error: makeToolError(
                     'hop_limit_exceeded',
                     `Cross-session starter hop depth limit (${SESSION_CONTROL_MAX_HOP_DEPTH}) reached.`,
+                  ),
+                }
+              }
+              if (input.replyToCaller && hopDepth >= SESSION_CONTROL_MAX_HOP_DEPTH) {
+                return {
+                  kind: 'error' as const,
+                  error: makeToolError(
+                    'hop_limit_exceeded',
+                    `replyToCaller cannot be enabled at maximum cross-session hop depth (${SESSION_CONTROL_MAX_HOP_DEPTH}).`,
                   ),
                 }
               }
@@ -1289,6 +1406,7 @@ export class SessionControlToolBroker {
                   hopDepth,
                   sourcePermissionMode: sourcePermission,
                   ...(sourceReadOnly ? { sourceReadOnly: true } : {}),
+                  ...(input.replyToCaller ? { replyToCaller: true } : {}),
                 }
                 const enqueued = this.enqueueCrossSessionInputTx({
                   targetSessionId: newSessionId,
@@ -1326,10 +1444,12 @@ export class SessionControlToolBroker {
                   ...(preparedWorktree ? { worktreeBranch: preparedWorktree.branchName } : {}),
                   permissionMode: clampedPermission,
                   deliveryStatus: starterDeliveryStatus,
+                  ...(input.replyToCaller ? { replyToCaller: true } : {}),
                   ...(pausedReason ? { pausedReason } : {}),
                 },
                 hopDepth,
                 deliveredMessageId,
+                replyToCaller: Boolean(input.replyToCaller),
                 createdAt,
               })
 
@@ -1352,6 +1472,7 @@ export class SessionControlToolBroker {
                   permissionMode: clampedPermission,
                   starterDeliveryStatus,
                   deliveredMessageId,
+                  ...(input.replyToCaller ? { replyToCaller: true } : {}),
                   ...(pausedReason ? { pausedReason } : {}),
                 },
               }
@@ -1410,6 +1531,12 @@ export class SessionControlToolBroker {
         options,
       ): Promise<SendSessionMessageToolResult | SessionControlToolError> =>
         this.withRunWriteLock(context.runId, async () => {
+          if (options.signal?.aborted) {
+            return makeToolError(
+              'unavailable',
+              'This session control call was cancelled before execution.',
+            )
+          }
           const denied = assertMainLeadWrite(true)
           if (denied) return denied
           const existingAction = this.deps.conversations.findSessionControlActionByCall(
@@ -1481,6 +1608,15 @@ export class SessionControlToolBroker {
                   ),
                 }
               }
+              if (input.replyToCaller && hopDepth >= SESSION_CONTROL_MAX_HOP_DEPTH) {
+                return {
+                  kind: 'error' as const,
+                  error: makeToolError(
+                    'hop_limit_exceeded',
+                    `replyToCaller cannot be enabled at maximum cross-session hop depth (${SESSION_CONTROL_MAX_HOP_DEPTH}).`,
+                  ),
+                }
+              }
               const sourcePermission: SessionPermissionMode =
                 context.sourcePermissionMode ?? sourceSession.settings.lead.permissionMode ?? 'ask'
               const sourceReadOnly =
@@ -1504,6 +1640,65 @@ export class SessionControlToolBroker {
                   ? PAUSED_WORKFLOW_REASON
                   : undefined
               const shouldPause = pauseForPrivilege || pauseForWorkflow
+              const deliveryMode = input.delivery ?? 'queue'
+              const targetHasActiveWorkflow = Boolean(
+                targetTask && targetTask.status !== 'complete' && !targetTask.ending,
+              )
+              const activeTargetRunId = this.deps.conversations.findActiveRunId(targetSession.id)
+              const activeTargetRun = activeTargetRunId
+                ? this.deps.conversations.findRun(activeTargetRunId)
+                : undefined
+              const activeRunRank = activeTargetRun
+                ? permissionModePrivilegeRank(
+                    activeTargetRun.permissionMode ??
+                      targetSession.settings.lead.permissionMode ??
+                      'ask',
+                    activeTargetRun.turnWriteAccess === 'read_only',
+                  )
+                : targetRank
+              const activeRunExceedsSourcePrivilege = activeRunRank > sourceRank
+              const runAcceptsLiveSteer = Boolean(
+                activeTargetRun &&
+                activeTargetRun.status === 'running' &&
+                activeTargetRun.dispatchPhase === 'accepted' &&
+                activeTargetRun.nativeSessionId &&
+                activeTargetRun.nativeTurnId &&
+                activeTargetRun.agentId === targetSession.settings.lead.agentId &&
+                (activeTargetRun.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
+                !activeTargetRun.delegationId &&
+                !activeRunExceedsSourcePrivilege,
+              )
+              const adapterAllowsSteer = this.deps.canSteerTarget
+                ? this.deps.canSteerTarget(targetSession.id)
+                : runAcceptsLiveSteer
+              const targetCanLiveSteer =
+                !shouldPause &&
+                !activeRunExceedsSourcePrivilege &&
+                !targetHasActiveWorkflow &&
+                runAcceptsLiveSteer &&
+                adapterAllowsSteer &&
+                Boolean(this.deps.steerQueuedTarget)
+              if (deliveryMode === 'steer') {
+                if (!targetCanLiveSteer) {
+                  return {
+                    kind: 'error' as const,
+                    error: makeToolError(
+                      'conflict',
+                      'Target session cannot accept live steering (requires an active non-workflow Lead turn at equal or lower privilege).',
+                    ),
+                  }
+                }
+                if (this.deps.conversations.receivedCollaborationInput(targetSession.id)) {
+                  return {
+                    kind: 'error' as const,
+                    error: makeToolError(
+                      'conflict',
+                      'Target session already has a waiting message; use delivery "auto" or "queue" to coalesce.',
+                    ),
+                  }
+                }
+              }
+
               const crossProject = sourceSession.projectId !== targetSession.projectId
               const actionId = randomUUID()
               const originCrossSession: OriginCrossSession = {
@@ -1518,6 +1713,7 @@ export class SessionControlToolBroker {
                 hopDepth,
                 sourcePermissionMode: sourcePermission,
                 ...(sourceReadOnly ? { sourceReadOnly: true } : {}),
+                ...(input.replyToCaller ? { replyToCaller: true } : {}),
               }
 
               const enqueued = this.enqueueCrossSessionInputTx({
@@ -1527,7 +1723,12 @@ export class SessionControlToolBroker {
                 originCrossSession,
                 pauseForPrivilege,
                 pauseReason,
+                allowCoalesce: deliveryMode !== 'steer',
               })
+              const attemptSteer =
+                (deliveryMode === 'steer' || deliveryMode === 'auto') &&
+                targetCanLiveSteer &&
+                enqueued.deliveryStatus === 'queued'
               const action = this.deps.conversations.recordSessionControlAction({
                 id: actionId,
                 sourceSessionId: context.sessionId,
@@ -1543,13 +1744,21 @@ export class SessionControlToolBroker {
                   messagePreview: summarizeMessagePreview(input.message),
                   messageFull: input.message.slice(0, 4_000),
                   deliveryStatus: enqueued.deliveryStatus,
+                  ...(enqueued.coalescedCount !== undefined
+                    ? { coalescedCount: enqueued.coalescedCount }
+                    : {}),
+                  ...(input.replyToCaller ? { replyToCaller: true } : {}),
                   ...(pauseReason ? { pausedReason: pauseReason } : {}),
                 },
                 hopDepth,
                 deliveredMessageId: enqueued.clientMessageId,
+                replyToCaller: Boolean(input.replyToCaller),
               })
               return {
                 kind: 'committed' as const,
+                targetSessionId: targetSession.id,
+                queueRevision: enqueued.queueRevision,
+                attemptSteer,
                 targetPatch: enqueued.targetPatch,
                 shouldSchedule: !shouldPause,
                 action,
@@ -1563,6 +1772,10 @@ export class SessionControlToolBroker {
                   deliveryStatus: enqueued.deliveryStatus,
                   deliveredMessageId: enqueued.clientMessageId,
                   hopDepth,
+                  ...(enqueued.coalescedCount !== undefined
+                    ? { coalescedCount: enqueued.coalescedCount }
+                    : {}),
+                  ...(input.replyToCaller ? { replyToCaller: true } : {}),
                   ...(pauseReason ? { pausedReason: pauseReason } : {}),
                 },
               }
@@ -1575,20 +1788,120 @@ export class SessionControlToolBroker {
               return txResult.error
             }
 
+            let finalResult: SendSessionMessageToolResult = txResult.result
+            let finalAction = txResult.action
+            if (
+              txResult.attemptSteer &&
+              txResult.result.deliveredMessageId &&
+              this.deps.steerQueuedTarget
+            ) {
+              const rawSteer = await this.deps
+                .steerQueuedTarget({
+                  sessionId: txResult.targetSessionId,
+                  inputId: txResult.result.deliveredMessageId,
+                  expectedQueueRevision: txResult.queueRevision,
+                })
+                .catch(() => ({ outcome: 'conflict' as const }))
+              const steerOutcome =
+                typeof rawSteer === 'boolean'
+                  ? rawSteer
+                    ? 'steered'
+                    : 'refused'
+                  : rawSteer.outcome
+              if (steerOutcome === 'steered') {
+                finalResult = { ...finalResult, deliveryStatus: 'steered' }
+                finalAction =
+                  this.deps.conversations.updateSessionControlActionDeliveryStatus(
+                    txResult.action.id,
+                    'steered',
+                  ) ?? finalAction
+              } else if (steerOutcome === 'unknown') {
+                // Uncertain native delivery must stay queued/unknown for recovery; never delete or claim steered.
+                finalResult = { ...finalResult, deliveryStatus: 'queued_paused' }
+                finalAction =
+                  this.deps.conversations.updateSessionControlActionDeliveryStatus(
+                    txResult.action.id,
+                    'queued_paused',
+                  ) ?? finalAction
+              } else if (input.delivery === 'steer') {
+                // Explicit delivery:'steer' refused/conflicted before delivery: roll back ONLY if
+                // this queued item was not coalesced with another caller's message, using the live
+                // session queue revision (prepareQueuedSteer / markQueuedSteerRefused advance it).
+                try {
+                  const liveQueued = this.deps.conversations.receivedCollaborationInput(
+                    txResult.targetSessionId,
+                  )
+                  const liveQueueState = this.deps.conversations.queueState(
+                    txResult.targetSessionId,
+                  )
+                  const liveCoalescedCount = (() => {
+                    if (!liveQueued?.metadataJson) return 1
+                    try {
+                      const parsed: unknown = JSON.parse(liveQueued.metadataJson)
+                      const origin: unknown =
+                        parsed && typeof parsed === 'object'
+                          ? Reflect.get(parsed, 'originCrossSession')
+                          : undefined
+                      const count: unknown =
+                        origin && typeof origin === 'object'
+                          ? Reflect.get(origin, 'coalescedCount')
+                          : undefined
+                      return typeof count === 'number' ? count : 1
+                    } catch {
+                      return 1
+                    }
+                  })()
+                  if (
+                    liveQueued &&
+                    liveQueued.id === txResult.result.deliveredMessageId &&
+                    liveQueued.queueState !== 'unknown' &&
+                    liveCoalescedCount <= 1
+                  ) {
+                    const removedPatch = this.deps.conversations.removeQueuedConversationMessage({
+                      sessionId: txResult.targetSessionId,
+                      inputId: liveQueued.id,
+                      expectedRevision: liveQueueState.revision,
+                      operationId: randomUUID(),
+                    })
+                    this.deps.conversations.deleteSessionControlAction(txResult.action.id)
+                    this.deps.publishPatch?.(removedPatch)
+                  }
+                } catch {
+                  /* Best-effort cleanup if the queued item already transitioned. */
+                }
+                return makeToolError(
+                  'conflict',
+                  'Live steer could not be delivered to the target session right now.',
+                )
+              } else {
+                const liveQueueState = this.deps.conversations.queueState(txResult.targetSessionId)
+                if (
+                  liveQueueState.input?.id === txResult.result.deliveredMessageId &&
+                  liveQueueState.input.state === 'paused'
+                ) {
+                  finalResult = { ...finalResult, deliveryStatus: 'queued_paused' }
+                  finalAction =
+                    this.deps.conversations.updateSessionControlActionDeliveryStatus(
+                      txResult.action.id,
+                      'queued_paused',
+                    ) ?? finalAction
+                }
+              }
+            }
             try {
-              this.deps.publishPatch?.(txResult.targetPatch)
-              if (txResult.shouldSchedule) {
+              if (finalResult.deliveryStatus !== 'steered') {
+                this.deps.publishPatch?.(txResult.targetPatch)
+              }
+              if (txResult.shouldSchedule && finalResult.deliveryStatus !== 'steered') {
                 this.deps.scheduleTargetContinuations?.()
               }
               this.deps.publishPatch?.(
-                this.deps.conversations.createSessionControlPatch(context.sessionId, [
-                  txResult.action,
-                ]),
+                this.deps.conversations.createSessionControlPatch(context.sessionId, [finalAction]),
               )
             } catch {
               /* Best-effort live notifications; committed input & receipt remain durable. */
             }
-            return txResult.result
+            return finalResult
           } catch (error) {
             const message =
               error instanceof Error ? error.message : 'Failed to deliver cross-session message.'
@@ -1882,6 +2195,190 @@ export class SessionControlToolBroker {
           ...(saved.result.deduplicated ? { deduplicated: true } : {}),
         }
       },
+    }
+  }
+
+  /** Publishes refreshed linked-target live state patches to any live parent sessions. */
+  notifyParentSessionsOfChildUpdate(childSessionId: string): void {
+    if (this.disposed || !this.deps.publishPatch) return
+    try {
+      const parentIds = this.deps.conversations.listParentSessionsTargetingChild(childSessionId)
+      for (const parentId of parentIds) {
+        const actions = this.deps.conversations.listSessionControlActionsTargetingChild(
+          parentId,
+          childSessionId,
+        )
+        if (actions.length > 0) {
+          this.deps.publishPatch(
+            this.deps.conversations.createSessionControlPatch(parentId, actions),
+          )
+        }
+      }
+    } catch {
+      /* Best-effort live projection refresh. */
+    }
+  }
+
+  /**
+   * Called after a child session run settles (and workspace changes finalize):
+   * 1. Refreshes linked child live cards in any parent session(s).
+   * 2. Atomically claims pending `replyToCaller` actions and delivers a strictly permission-clamped
+   *    read-only untrusted receipt envelope back to the caller session (coalescing up to 4).
+   */
+  onChildRunSettled(run: AgentRun): void {
+    if (this.disposed) return
+    this.notifyParentSessionsOfChildUpdate(run.sessionId)
+    if ((run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID || run.delegationId || run.forkSourceRunId) {
+      return
+    }
+    // User-stopped or interrupted child runs (including Stop followed by a real native failure)
+    // must stay silent AND close their causally bound replyToCaller actions so an unrelated future
+    // run can never steal/leak its reply to the caller.
+    if (
+      run.status === 'interrupted' ||
+      (run.status === 'failed' && run.failureKind === 'user_stopped') ||
+      this.deps.conversations.hasCommittedUserStop(run.id)
+    ) {
+      this.deps.conversations.closeStoppedCallerReplyActions({
+        childSessionId: run.sessionId,
+        settledRunId: run.id,
+        settledUserMessageId: run.userMessageId,
+      })
+      return
+    }
+    if (run.status !== 'completed' && run.status !== 'failed') {
+      return
+    }
+    // If the child Lead just queued/delegated work to specialists in this turn, wait for the final
+    // resumed Lead run (which shares the same root userMessageId) to deliver the synthesized reply.
+    if (
+      run.status === 'completed' &&
+      this.deps.conversations.hasPendingDelegationForSession(run.sessionId)
+    ) {
+      return
+    }
+    const childSession = this.deps.sessions.find(run.sessionId)
+    if (!childSession || childSession.status === 'archived') return
+
+    const eligibleActions = this.deps.conversations.listEligibleCallerReplyActions({
+      childSessionId: run.sessionId,
+      settledRunId: run.id,
+      settledUserMessageId: run.userMessageId,
+    })
+    if (eligibleActions.length === 0) return
+
+    const childPerm: SessionPermissionMode =
+      run.permissionMode ?? childSession.settings.lead.permissionMode ?? 'ask'
+    const childReadOnly =
+      run.turnWriteAccess === 'read_only' || childSession.settings.lead.capability === 'read_only'
+    const childRank = permissionModePrivilegeRank(childPerm, childReadOnly)
+
+    const diffSummary =
+      run.workspaceChanges &&
+      (run.workspaceChanges.fileCount > 0 ||
+        run.workspaceChanges.additions > 0 ||
+        run.workspaceChanges.deletions > 0)
+        ? `Changes: +${run.workspaceChanges.additions} -${run.workspaceChanges.deletions} across ${run.workspaceChanges.fileCount} file(s)`
+        : 'Changes: none recorded'
+    const branchLine = childSession.worktree?.branchName
+      ? `Worktree branch: ${childSession.worktree.branchName}`
+      : undefined
+    const rawExcerpt =
+      run.status === 'completed' && run.responseMessageId
+        ? (this.deps.conversations.messageTail(
+            run.responseMessageId,
+            run.sessionId,
+            SESSION_CONTROL_REPLY_SUMMARY_MAX_CHARS,
+          ) ?? '')
+        : sanitizeDiagnosticFailureText(
+            run.failureMessage ?? `Run failed (${run.failureKind ?? 'unknown'}).`,
+            SESSION_CONTROL_REPLY_SUMMARY_MAX_CHARS,
+            '[REDACTED]',
+          )
+    const trimmedExcerpt = rawExcerpt.trim()
+    let boundedExcerpt =
+      trimmedExcerpt.length <= SESSION_CONTROL_REPLY_SUMMARY_MAX_CHARS
+        ? trimmedExcerpt
+        : trimmedExcerpt.slice(0, SESSION_CONTROL_REPLY_SUMMARY_MAX_CHARS)
+    if (boundedExcerpt.length > 0 && /[\uD800-\uDBFF]/u.test(boundedExcerpt.at(-1)!)) {
+      boundedExcerpt = boundedExcerpt.slice(0, -1)
+    }
+    const receiptBody = [
+      SESSION_CONTROL_UNTRUSTED_RECEIPT_NOTICE,
+      `Child session: ${childSession.title.slice(0, 240)} (${childSession.id})`,
+      ...(branchLine ? [branchLine] : []),
+      `Outcome: ${run.status}`,
+      diffSummary,
+      ...(boundedExcerpt ? ['', 'Summary:', boundedExcerpt] : []),
+    ].join('\n')
+
+    const effectiveRunOriginHopDepth =
+      this.deps.conversations.readRunTriggerOriginHopDepth?.(run.id) ?? 0
+    for (const action of eligibleActions) {
+      try {
+        const effectiveHopDepth = Math.max(action.hopDepth, effectiveRunOriginHopDepth)
+        if (effectiveHopDepth >= SESSION_CONTROL_MAX_HOP_DEPTH) {
+          this.deps.conversations.runAtomic(() =>
+            this.deps.conversations.claimCallerReplyActionTx(action.actionId),
+          )
+          continue
+        }
+        const parentSession = this.deps.sessions.find(action.sourceSessionId)
+        if (!parentSession || parentSession.status === 'archived') continue
+        const parentPerm: SessionPermissionMode =
+          parentSession.settings.lead.permissionMode ?? 'ask'
+        const parentReadOnly = parentSession.settings.lead.capability === 'read_only'
+        const parentRank = permissionModePrivilegeRank(parentPerm, parentReadOnly)
+        const pauseForPrivilege = parentRank > childRank
+        const parentTask = this.deps.conversations.collaboration(parentSession.id)
+        const pauseForWorkflow = Boolean(
+          parentTask &&
+          parentTask.status !== 'complete' &&
+          parentTask.status !== 'running' &&
+          !parentTask.ending,
+        )
+        const pauseReason = pauseForPrivilege
+          ? PAUSED_PRIVILEGE_REASON
+          : pauseForWorkflow
+            ? PAUSED_WORKFLOW_REASON
+            : undefined
+        const nextHopDepth = effectiveHopDepth + 1
+        const originCrossSession: OriginCrossSession = {
+          kind: 'caller_reply',
+          sourceSessionId: childSession.id,
+          sourceProjectId: childSession.projectId,
+          sourceProjectName: this.resolveProjectName(childSession.projectId),
+          sourceSessionTitle: childSession.title.slice(0, 240),
+          sourceRunId: run.id,
+          actionId: action.actionId,
+          crossProject: childSession.projectId !== parentSession.projectId,
+          hopDepth: nextHopDepth,
+          sourcePermissionMode: childPerm,
+          ...(childReadOnly ? { sourceReadOnly: true } : {}),
+        }
+        const delivered = this.deps.conversations.runAtomic(() => {
+          if (!this.deps.conversations.claimCallerReplyActionTx(action.actionId)) {
+            return undefined
+          }
+          return this.enqueueCrossSessionInputTx({
+            targetSessionId: parentSession.id,
+            targetLeadAgentId: parentSession.settings.lead.agentId,
+            content: receiptBody,
+            originCrossSession,
+            pauseForPrivilege,
+            pauseReason,
+            allowCoalesce: true,
+          })
+        })
+        if (!delivered) continue
+        this.deps.publishPatch?.(delivered.targetPatch)
+        if (!pauseForPrivilege && !pauseForWorkflow) {
+          this.deps.scheduleTargetContinuations?.()
+        }
+        this.notifyParentSessionsOfChildUpdate(childSession.id)
+      } catch {
+        /* Keep reply delivery non-fatal; atomic rollback preserves pending reply_delivered_at. */
+      }
     }
   }
 

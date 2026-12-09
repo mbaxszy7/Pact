@@ -969,9 +969,9 @@ export class ArchiveAndQuitCoordinator {
       [...this.core.nativeChecks.keys()].some((key) => belongs(key.split(':')[0]!)) ||
       [...this.core.adapters.values()].some((entry) => {
         if (!belongs(entry.sessionId) || !entry.adapter.hasActiveBackgroundWork?.()) return false
-        const foreground = this.core.activeExecutions.get(entry.sessionId)
-        return (
-          !foreground || Boolean(this.core.conversations.findRun(foreground.run.id)?.nativeOutcome)
+        const foregrounds = this.core.activeExecutions.forSession(entry.sessionId)
+        return foregrounds.every((fg) =>
+          Boolean(this.core.conversations.findRun(fg.run.id)?.nativeOutcome),
         )
       }) ||
       this.scopeHasUnrecordedArchiveFailure(scope) ||
@@ -1122,19 +1122,19 @@ export class ArchiveAndQuitCoordinator {
       }
       for (const task of work.tasks) {
         const sessionId = task.sessionId
-        const execution = this.core.activeExecutions.get(sessionId)
+        const executions = this.core.activeExecutions.forSession(sessionId)
         const preparations = [...this.core.preparingSends.values()].filter(
           (entry) => entry.input.sessionId === sessionId,
         )
         const continuation = this.core.preparingContinuations.get(sessionId)
         const promises = [
-          execution?.completion,
+          ...executions.map((entry) => entry.completion),
           continuation?.completion,
           ...preparations.map((entry) => entry.task),
         ].filter((promise): promise is Promise<void> | Promise<RpcResult<ConversationPatch>> =>
           Boolean(promise),
         )
-        if (execution) runIds.push(execution.run.id)
+        for (const execution of executions) runIds.push(execution.run.id)
         const stop = this.core.stopSession(sessionId)
         if (!stop.ok) failures.add(sessionId)
         pending.add(sessionId)
@@ -1278,6 +1278,7 @@ export class ArchiveAndQuitCoordinator {
       }
       for (const archivedId of archivedSessionIds) {
         this.core.clearSessionBreaker(archivedId)
+        this.core.sessionControlTools.notifyParentSessionsOfChildUpdate(archivedId)
       }
       if (scope.kind === 'project') {
         for (const candidateSessionId of this.core.loopBreakers.keys()) {
@@ -1539,7 +1540,7 @@ export class ArchiveAndQuitCoordinator {
             !saved.executorId ||
             !owner ||
             !this.core.adapterOwnsExecutor(owner.adapter, saved.executorId) ||
-            this.core.adapters.get(`${saved.sessionId}:${saved.agentId}`)?.adapter !==
+            this.core.adapters.get(this.core.adapterSlotKeyForRun(saved))?.adapter !==
               owner.adapter ||
             !this.core.conversations.isCurrentBackgroundCursor(saved.id)
           )
@@ -1600,6 +1601,7 @@ export class ArchiveAndQuitCoordinator {
     for (const execution of executions) execution.abortController.abort()
     for (const admission of preparing) admission.controller.abort()
     for (const continuation of preparingContinuations) continuation.controller.abort()
+    this.core.sendAndSteer.cancelDirectFanout()
     const delegationShutdownTasks = this.core.delegations.abortPreparationsForShutdown()
     for (const controller of this.core.routingOpenInputs.values()) controller.abort()
     for (const rebuild of nativeRebuilds) rebuild.abortController.abort()

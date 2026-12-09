@@ -2,12 +2,15 @@ import type {
   AgentPromptEnvelope,
   AgentPromptPlanSummary,
   HandoffSpineEntry,
+  InitialUserRequestSummary,
   PeerWorkspaceChangeFile,
   PeerWorkspaceChangeLedgerEntry,
+  RecentActivityPromptEntry,
 } from '@pact/agent-runtime'
 import type {
   AgentRun,
   AnchoredComment,
+  ContextMode,
   ConversationSnapshot,
   RolePersistence,
   RuntimeAgentId,
@@ -15,7 +18,12 @@ import type {
   WorkspaceStateSyncEvent,
 } from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
-import type { ConversationRepository, HandoffBundle, HandoffSourceRef } from '@pact/persistence'
+import type {
+  ConversationRepository,
+  HandoffBundle,
+  HandoffSourceRef,
+  RoleContextUsageMetrics,
+} from '@pact/persistence'
 
 import { agentPromptImageGroups, serializeAgentPromptEnvelope } from '@pact/agent-runtime'
 import {
@@ -45,6 +53,9 @@ import { NATIVE_OWNER_WORKING_BYTES } from './native-working-memory'
 
 const CONTEXT_BROKER_L0_MAX_BYTES = 24 * 1024
 export const CONTEXT_BROKER_L1_MAX_BYTES = 32 * 1024
+export const CONTEXT_BROKER_L1_TIGHT_BYTES = 12 * 1024
+export const CONTEXT_BROKER_L1_MODERATE_BYTES = 20 * 1024
+export const CONTEXT_BROKER_L1_EXPANDED_BYTES = 48 * 1024
 const CONTEXT_BROKER_RECENT_TURNS = 6
 const CONTEXT_BROKER_SPINE_PREVIEW_CHARS = 160
 const CONTEXT_BROKER_MAX_SPINE_ENTRIES = 128
@@ -54,8 +65,30 @@ const CONTEXT_BROKER_PLAN_EXCERPT_MAX_CHARS = 2000
 const CONTEXT_BROKER_PLAN_EXCERPT_MAX_BYTES = 4 * 1024
 const MAX_CHANGE_SET_PAGES = 64
 
+/** Computes a bounded dynamic L1 handoff byte budget from reported role context window usage. */
+export function computeDynamicL1BudgetBytes(
+  usage?: RoleContextUsageMetrics,
+  persistence: RolePersistence = 'persistent',
+): number {
+  if (persistence === 'ephemeral_cold' || !usage || usage.contextWindowTokens <= 0) {
+    return CONTEXT_BROKER_L1_MAX_BYTES
+  }
+  const utilization = usage.contextUsedTokens / usage.contextWindowTokens
+  if (utilization >= 0.8) return CONTEXT_BROKER_L1_TIGHT_BYTES
+  if (utilization >= 0.65) return CONTEXT_BROKER_L1_MODERATE_BYTES
+  if (utilization <= 0.35 && usage.contextWindowTokens >= 180_000) {
+    return CONTEXT_BROKER_L1_EXPANDED_BYTES
+  }
+  return CONTEXT_BROKER_L1_MAX_BYTES
+}
+
 export interface CollectedHandoff {
   targetAgentId: RuntimeAgentId
+  contextMode?: ContextMode | undefined
+  l1BudgetBytes?: number | undefined
+  initialUserRequest?: InitialUserRequestSummary | undefined
+  recentActivitySummary?: RecentActivityPromptEntry[] | undefined
+  earlierOmittedCount?: number | undefined
   inlineBundles: HandoffBundle[]
   foldedImageGroups: Array<{
     messageId: string
@@ -159,6 +192,7 @@ function boundUtf8Text(text: string, maxChars: number, maxBytes: number): string
 export class CrossAgentContextBroker {
   private readonly envelopeTargets = new WeakMap<AgentPromptEnvelope, RuntimeAgentId>()
   private readonly envelopeInlineSequences = new WeakMap<AgentPromptEnvelope, Map<string, number>>()
+  private readonly envelopeL1Budgets = new WeakMap<AgentPromptEnvelope, number>()
 
   constructor(private readonly deps: CrossAgentContextBrokerDeps) {}
 
@@ -171,6 +205,7 @@ export class CrossAgentContextBroker {
     workflow?: boolean | undefined
     targetRoleId?: string | undefined
     targetRolePersistence?: RolePersistence | undefined
+    contextMode?: ContextMode | undefined
   }): Promise<CollectedHandoff> {
     const {
       sessionId,
@@ -181,7 +216,33 @@ export class CrossAgentContextBroker {
       workflow = false,
       targetRoleId,
       targetRolePersistence = 'persistent',
+      contextMode,
     } = input
+    if (contextMode === 'clean_brief') {
+      return {
+        targetAgentId,
+        contextMode: 'clean_brief',
+        l1BudgetBytes: CONTEXT_BROKER_L1_MAX_BYTES,
+        earlierOmittedCount: 0,
+        inlineBundles: [],
+        foldedImageGroups: [],
+        spine: [],
+        sourceRefs: [],
+        peerWorkspaceChanges: [],
+      }
+    }
+    const roleUsage =
+      typeof this.deps.conversations.readLatestRoleContextUsage === 'function'
+        ? this.deps.conversations.readLatestRoleContextUsage(sessionId, targetRoleId)
+        : undefined
+    const l1BudgetBytes = computeDynamicL1BudgetBytes(roleUsage, targetRolePersistence)
+    const deadline = Date.now() + HANDOFF_READ_DEADLINE_MS
+    const checkDeadline = (): void => {
+      if (signal.aborted || Date.now() >= deadline) {
+        throw new HandoffSourceUnavailableError('Reading the Agent handoff timed out.')
+      }
+    }
+    checkDeadline()
     const range = this.deps.conversations.handoffRange(
       sessionId,
       targetAgentId,
@@ -192,11 +253,18 @@ export class CrossAgentContextBroker {
       range.throughSequence,
       throughSequence ?? range.throughSequence,
     )
-    const deadline = Date.now() + HANDOFF_READ_DEADLINE_MS
-    const checkDeadline = (): void => {
-      if (signal.aborted || Date.now() >= deadline) {
-        throw new HandoffSourceUnavailableError('Reading the Agent handoff timed out.')
-      }
+    let earlierOmittedCount = 0
+    if (
+      targetRolePersistence === 'ephemeral_cold' &&
+      !workflow &&
+      typeof this.deps.conversations.selectBoundedEphemeralColdHandoffRows === 'function'
+    ) {
+      earlierOmittedCount = this.deps.conversations.selectBoundedEphemeralColdHandoffRows(
+        sessionId,
+        range.afterSequence,
+        effectiveThrough,
+        excludeMessageId,
+      ).omittedEarlierCount
     }
     const inlineBundles: HandoffBundle[] = []
     const foldedImageGroups: CollectedHandoff['foldedImageGroups'] = []
@@ -252,7 +320,7 @@ export class CrossAgentContextBroker {
       inlineBundles.push(bundle)
       while (inlineBundles.length > CONTEXT_BROKER_RECENT_TURNS) {
         const folded = inlineBundles.shift()
-        if (folded) pushSpine(folded, CONTEXT_BROKER_L1_MAX_BYTES)
+        if (folded) pushSpine(folded, l1BudgetBytes)
       }
     }
 
@@ -278,20 +346,41 @@ export class CrossAgentContextBroker {
       signal,
       deadline,
     )
+    const hasPriorHistory = inlineBundles.length > 0 || spine.length > 0 || earlierOmittedCount > 0
+    const initialUserRequest =
+      !workflow &&
+      hasPriorHistory &&
+      typeof this.deps.conversations.readInitialUserRequestAnchor === 'function'
+        ? this.deps.conversations.readInitialUserRequestAnchor(sessionId, {
+            excludeMessageId,
+            maxSequence: effectiveThrough,
+          })
+        : undefined
+    const recentActivitySummary =
+      !workflow &&
+      hasPriorHistory &&
+      typeof this.deps.conversations.readRecentActivityErrorSummary === 'function'
+        ? this.deps.conversations.readRecentActivityErrorSummary(sessionId)
+        : []
+    const anchorBytes = initialUserRequest
+      ? Buffer.byteLength(JSON.stringify(initialUserRequest), 'utf8')
+      : 0
+    const activityBytes = encodedJsonBytes(recentActivitySummary)
     const ledgerBytes = encodedJsonBytes(peerWorkspaceChanges)
-    const sharedHistoryBudget = Math.max(0, CONTEXT_BROKER_L1_MAX_BYTES - ledgerBytes)
+    const reservedMetaBytes = ledgerBytes + anchorBytes + activityBytes
+    const sharedHistoryBudget = Math.max(0, l1BudgetBytes - reservedMetaBytes)
 
-    // Trim oldest spine text entries if ledger + spine exceeds the shared L1 32 KiB budget.
+    // Trim oldest spine text entries if metadata + spine exceeds the dynamic L1 budget.
     while (spine.length > 0 && spineBytes > sharedHistoryBudget) {
       spine.shift()
       spineBytes = encodedJsonBytes(spine)
     }
 
-    // Enforce the shared L1 32 KiB budget across peer ledger, spine, and inline unseen turns.
+    // Enforce the shared dynamic L1 budget across metadata, spine, and inline unseen turns.
     let inlineBytes = encodedJsonBytes(inlineBundles)
     while (
       inlineBundles.length > 0 &&
-      (ledgerBytes + spineBytes + inlineBytes > CONTEXT_BROKER_L1_MAX_BYTES ||
+      (reservedMetaBytes + spineBytes + inlineBytes > l1BudgetBytes ||
         inlineBytes > HANDOFF_SAFETY_BYTES)
     ) {
       const folded = inlineBundles.shift()
@@ -302,6 +391,11 @@ export class CrossAgentContextBroker {
 
     return {
       targetAgentId,
+      ...(contextMode ? { contextMode } : {}),
+      l1BudgetBytes,
+      ...(initialUserRequest ? { initialUserRequest } : {}),
+      ...(recentActivitySummary.length > 0 ? { recentActivitySummary } : {}),
+      ...(earlierOmittedCount > 0 ? { earlierOmittedCount } : {}),
       inlineBundles,
       foldedImageGroups,
       spine,
@@ -443,6 +537,7 @@ export class CrossAgentContextBroker {
     pendingImages?: ConversationImage[] | undefined
     imageOwner?: string | undefined
     suppressSkillInvocation?: boolean | undefined
+    suppressInputBatch?: boolean | undefined
   }): AgentPromptEnvelope {
     const {
       sessionId,
@@ -452,6 +547,7 @@ export class CrossAgentContextBroker {
       pendingImages,
       imageOwner,
       suppressSkillInvocation,
+      suppressInputBatch,
     } = input
     const imageMetadata =
       pendingImages ?? this.deps.conversations.imagesForMessage(message.id, sessionId)
@@ -477,11 +573,20 @@ export class CrossAgentContextBroker {
     const envelope: AgentPromptEnvelope = {
       version: 'pact-agent-prompt-v1',
       sessionId,
+      ...(handoff?.contextMode ? { contextMode: handoff.contextMode } : {}),
       ...(skillInvocation ? { skillInvocation } : {}),
       message: { ...message, ...(currentImages.length ? { images: currentImages } : {}) },
-      inputBatchRef:
-        this.deps.conversations.inputBatchForMessage(sessionId, message.id) ?? undefined,
+      inputBatchRef: suppressInputBatch
+        ? undefined
+        : (this.deps.conversations.inputBatchForMessage(sessionId, message.id) ?? undefined),
       comments: comments.map(({ id, body, anchor }) => ({ id, body, anchor })),
+      ...(handoff?.initialUserRequest ? { initialUserRequest: handoff.initialUserRequest } : {}),
+      ...(handoff?.recentActivitySummary?.length
+        ? { recentActivitySummary: handoff.recentActivitySummary }
+        : {}),
+      ...(handoff?.earlierOmittedCount
+        ? { handoffEarlierOmittedCount: handoff.earlierOmittedCount }
+        : {}),
       ...(handoffImages.length > 0 ? { handoffImages } : {}),
       ...(inlineBundles.length > 0
         ? {
@@ -523,6 +628,9 @@ export class CrossAgentContextBroker {
     }
     if (handoff?.targetAgentId) {
       this.envelopeTargets.set(envelope, handoff.targetAgentId)
+    }
+    if (handoff?.l1BudgetBytes) {
+      this.envelopeL1Budgets.set(envelope, handoff.l1BudgetBytes)
     }
     if (inlineBundles.length > 0) {
       this.envelopeInlineSequences.set(
@@ -659,24 +767,36 @@ export class CrossAgentContextBroker {
     return bounded.at(-1)?.sequence ?? -1
   }
 
+  private l1BudgetForEnvelope(envelope: AgentPromptEnvelope): number {
+    return this.envelopeL1Budgets.get(envelope) ?? CONTEXT_BROKER_L1_MAX_BYTES
+  }
+
   private trimL1HistoryToBudget(envelope: AgentPromptEnvelope, reservedBytes: number): void {
+    const budgetBytes = this.l1BudgetForEnvelope(envelope)
     const l1HistoryBytes = (): number =>
       encodedJsonBytes(envelope.peerWorkspaceChanges ?? []) +
       encodedJsonBytes(envelope.workspaceStateEvents ?? []) +
+      (envelope.initialUserRequest
+        ? Buffer.byteLength(JSON.stringify(envelope.initialUserRequest), 'utf8')
+        : 0) +
+      encodedJsonBytes(envelope.recentActivitySummary ?? []) +
       encodedJsonBytes(envelope.handoffSpine ?? []) +
       encodedJsonBytes(envelope.handoffContext ?? [])
     const inlineSequences = this.envelopeInlineSequences.get(envelope)
     while (
       envelope.handoffSpine &&
-      envelope.handoffSpine.length > 1 &&
-      l1HistoryBytes() + reservedBytes > CONTEXT_BROKER_L1_MAX_BYTES
+      envelope.handoffSpine.length > 0 &&
+      l1HistoryBytes() + reservedBytes > budgetBytes
     ) {
       envelope.handoffSpine.shift()
+    }
+    if (envelope.handoffSpine && envelope.handoffSpine.length === 0) {
+      delete envelope.handoffSpine
     }
     while (
       envelope.handoffContext &&
       envelope.handoffContext.length > 0 &&
-      l1HistoryBytes() + reservedBytes > CONTEXT_BROKER_L1_MAX_BYTES
+      l1HistoryBytes() + reservedBytes > budgetBytes
     ) {
       const folded = envelope.handoffContext.shift()
       if (!folded) break
@@ -704,30 +824,60 @@ export class CrossAgentContextBroker {
       while (nextSpine.length > CONTEXT_BROKER_MAX_SPINE_ENTRIES) {
         nextSpine.shift()
       }
+      const staticOverhead =
+        encodedJsonBytes(envelope.peerWorkspaceChanges ?? []) +
+        encodedJsonBytes(envelope.workspaceStateEvents ?? []) +
+        (envelope.initialUserRequest
+          ? Buffer.byteLength(JSON.stringify(envelope.initialUserRequest), 'utf8')
+          : 0) +
+        encodedJsonBytes(envelope.recentActivitySummary ?? [])
       while (
         nextSpine.length > 1 &&
-        encodedJsonBytes(envelope.peerWorkspaceChanges ?? []) +
-          encodedJsonBytes(envelope.workspaceStateEvents ?? []) +
+        staticOverhead +
           encodedJsonBytes(nextSpine) +
           encodedJsonBytes(envelope.handoffContext) +
           reservedBytes >
-          CONTEXT_BROKER_L1_MAX_BYTES
+          budgetBytes
       ) {
         nextSpine.shift()
       }
       if (
-        encodedJsonBytes(envelope.peerWorkspaceChanges ?? []) +
-          encodedJsonBytes(envelope.workspaceStateEvents ?? []) +
+        staticOverhead +
           encodedJsonBytes(nextSpine) +
           encodedJsonBytes(envelope.handoffContext) +
           reservedBytes <=
-        CONTEXT_BROKER_L1_MAX_BYTES
+        budgetBytes
       ) {
         envelope.handoffSpine = nextSpine
       }
     }
     if (envelope.handoffContext && envelope.handoffContext.length === 0) {
       delete envelope.handoffContext
+    }
+    // Enforce the envelope's dynamic L1 tier budget strictly even when optional summaries/anchors
+    // combine with mandatory workspaceStateEvents on tight 12 KiB tiers.
+    while (
+      envelope.recentActivitySummary &&
+      envelope.recentActivitySummary.length > 0 &&
+      l1HistoryBytes() + reservedBytes > budgetBytes
+    ) {
+      envelope.recentActivitySummary.pop()
+    }
+    if (envelope.recentActivitySummary && envelope.recentActivitySummary.length === 0) {
+      delete envelope.recentActivitySummary
+    }
+    if (envelope.initialUserRequest && l1HistoryBytes() + reservedBytes > budgetBytes) {
+      delete envelope.initialUserRequest
+    }
+    while (
+      envelope.peerWorkspaceChanges &&
+      envelope.peerWorkspaceChanges.length > 0 &&
+      l1HistoryBytes() + reservedBytes > budgetBytes
+    ) {
+      envelope.peerWorkspaceChanges.shift()
+    }
+    if (envelope.peerWorkspaceChanges && envelope.peerWorkspaceChanges.length === 0) {
+      delete envelope.peerWorkspaceChanges
     }
   }
 
@@ -752,18 +902,23 @@ export class CrossAgentContextBroker {
       stage,
       ...(reviewVerdict ? { reviewVerdict } : {}),
     }
+    const budgetBytes = this.l1BudgetForEnvelope(envelope)
     const l1HistoryBytes = (): number =>
       encodedJsonBytes(envelope.peerWorkspaceChanges ?? []) +
       encodedJsonBytes(envelope.workspaceStateEvents ?? []) +
+      (envelope.initialUserRequest
+        ? Buffer.byteLength(JSON.stringify(envelope.initialUserRequest), 'utf8')
+        : 0) +
+      encodedJsonBytes(envelope.recentActivitySummary ?? []) +
       encodedJsonBytes(envelope.handoffSpine ?? []) +
       encodedJsonBytes(envelope.handoffContext ?? [])
     const baseSummaryBytes = Buffer.byteLength(JSON.stringify(summary), 'utf8')
-    // Ensure the shared 32 KiB L1 budget accommodates the base planSummary metadata alongside
-    // peer workspace ledger, workspace sync events, spine, and inline unseen history.
+    // Ensure the shared dynamic L1 budget accommodates the base planSummary metadata alongside
+    // peer workspace ledger, workspace sync events, anchor, activity, spine, and inline unseen history.
     this.trimL1HistoryToBudget(envelope, baseSummaryBytes)
 
     const usedBeforePlan = l1HistoryBytes()
-    const remainingForPlan = CONTEXT_BROKER_L1_MAX_BYTES - usedBeforePlan
+    const remainingForPlan = budgetBytes - usedBeforePlan
     const planDoc = task.planReference?.document
     if (isCollaborationOpenMode(task) && planDoc && remainingForPlan > baseSummaryBytes + 20) {
       try {
@@ -790,7 +945,7 @@ export class CrossAgentContextBroker {
               const totalL1Bytes =
                 usedBeforePlan +
                 Buffer.byteLength(JSON.stringify({ ...summary, excerpt: candidate }), 'utf8')
-              if (totalL1Bytes <= CONTEXT_BROKER_L1_MAX_BYTES) {
+              if (totalL1Bytes <= budgetBytes) {
                 summary.excerpt = candidate
                 break
               }

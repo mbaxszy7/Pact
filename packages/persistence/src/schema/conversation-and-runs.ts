@@ -29,7 +29,9 @@ export const conversationMessages = sqliteTable(
     roleDisplayName: text('role_display_name'),
     roleCapability: text('role_capability', { enum: ['read_only', 'write'] }),
     rolePersistence: text('role_persistence', { enum: ['persistent', 'ephemeral_cold'] }),
+    contextMode: text('context_mode', { enum: ['clean_brief', 'incremental_handoff'] }),
     delegationId: text('delegation_id'),
+    fanoutBatchId: text('fanout_batch_id'),
     routeKind: text('route_kind', { enum: ['primary', 'agent', 'all'] }),
     routeAgentsJson: text('route_agents_json'),
     skillInvocationJson: text('skill_invocation_json'),
@@ -123,7 +125,9 @@ export const agentRuns = sqliteTable(
     turnWriteAccess: text('turn_write_access', { enum: ['read_only', 'write'] })
       .notNull()
       .default('write'),
+    contextMode: text('context_mode', { enum: ['clean_brief', 'incremental_handoff'] }),
     delegationId: text('delegation_id'),
+    fanoutBatchId: text('fanout_batch_id'),
     status: text('status', {
       enum: ['starting', 'running', 'recovering', 'completed', 'failed', 'interrupted'],
     }).notNull(),
@@ -214,11 +218,19 @@ export const agentRuns = sqliteTable(
     updatedAt: text('updated_at').notNull(),
   },
   (table) => [
-    uniqueIndex('agent_runs_one_active_per_session')
+    uniqueIndex('agent_runs_one_active_exclusive_per_session')
+      .on(table.sessionId)
+      .where(
+        sql`${table.status} IN ('starting', 'running', 'recovering') AND ${table.controlDisposition} <> 'abandoned' AND (${table.fanoutBatchId} IS NULL OR ${table.turnWriteAccess} <> 'read_only')`,
+      ),
+    index('agent_runs_active_per_session_idx')
       .on(table.sessionId)
       .where(
         sql`${table.status} IN ('starting', 'running', 'recovering') AND ${table.controlDisposition} <> 'abandoned'`,
       ),
+    index('agent_runs_fanout_batch_idx')
+      .on(table.sessionId, table.fanoutBatchId)
+      .where(sql`${table.fanoutBatchId} IS NOT NULL`),
     index('agent_runs_session_created_idx').on(table.sessionId, table.createdAt),
     index('agent_runs_session_unsettled_work_idx')
       .on(table.sessionId)
@@ -690,6 +702,7 @@ export const roleDelegations = sqliteTable(
     parentRunId: text('parent_run_id')
       .notNull()
       .references(() => agentRuns.id, { onDelete: 'cascade' }),
+    fanoutBatchId: text('fanout_batch_id'),
     nativeCallId: text('native_call_id').notNull(),
     turnSequenceOrdinal: integer('turn_sequence_ordinal').notNull(),
     targetRoleId: text('target_role_id').notNull(),
@@ -700,6 +713,7 @@ export const roleDelegations = sqliteTable(
     capability: text('capability', { enum: ['read_only', 'write'] }).notNull(),
     turnWriteAccess: text('turn_write_access', { enum: ['read_only', 'write'] }).notNull(),
     rolePersistence: text('role_persistence', { enum: ['persistent', 'ephemeral_cold'] }).notNull(),
+    contextMode: text('context_mode', { enum: ['clean_brief', 'incremental_handoff'] }),
     goal: text('goal').notNull(),
     doneCriteria: text('done_criteria').notNull(),
     contextRefsJson: text('context_refs_json').notNull().default('[]'),
@@ -728,6 +742,7 @@ export const roleDelegations = sqliteTable(
     resumeClaimedAt: text('resume_claimed_at'),
     resultSummary: text('result_summary'),
     declineReason: text('decline_reason'),
+    clarificationJson: text('clarification_json'),
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),
   },
@@ -746,6 +761,9 @@ export const roleDelegations = sqliteTable(
     index('role_delegations_specialist_run_idx')
       .on(table.specialistRunId)
       .where(sql`${table.specialistRunId} IS NOT NULL`),
+    index('role_delegations_fanout_batch_idx')
+      .on(table.sessionId, table.fanoutBatchId)
+      .where(sql`${table.fanoutBatchId} IS NOT NULL`),
     check('role_delegations_agent_check', sql.raw("target_agent_id IN ('claude', 'codex', 'agy')")),
     check('role_delegations_capability_check', sql.raw("capability IN ('read_only', 'write')")),
     check(
@@ -964,6 +982,8 @@ export const sessionControlActions = sqliteTable(
     summaryJson: text('summary_json').notNull(),
     hopDepth: integer('hop_depth').notNull().default(0),
     deliveredMessageId: text('delivered_message_id'),
+    replyToCaller: integer('reply_to_caller', { mode: 'boolean' }).notNull().default(false),
+    replyDeliveredAt: text('reply_delivered_at'),
     createdAt: text('created_at').notNull(),
   },
   (table) => [
@@ -979,6 +999,14 @@ export const sessionControlActions = sqliteTable(
       table.sourceSessionId,
       table.createdAt,
     ),
+    index('session_control_actions_target_source_created_idx')
+      .on(table.targetSessionId, table.sourceSessionId, table.createdAt)
+      .where(sql`${table.targetSessionId} IS NOT NULL`),
+    index('session_control_actions_pending_reply_idx')
+      .on(table.targetSessionId, table.replyToCaller)
+      .where(
+        sql`${table.replyToCaller} = 1 AND ${table.replyDeliveredAt} IS NULL AND ${table.targetSessionId} IS NOT NULL`,
+      ),
     check(
       'session_control_actions_kind_check',
       sql.raw("kind IN ('create_session', 'send_session_message', 'organize_session')"),

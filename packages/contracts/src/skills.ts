@@ -1,7 +1,7 @@
 import { z } from 'zod'
 
 import { PACT_SKILLS, pactSkillSchema, type PactSkill } from './collaboration.js'
-import { isReservedRoleSlug, ROLE_SLUG_PATTERN } from './roles.js'
+import { isReservedRoleSlug, MAX_PARALLEL_READ_ONLY_FANOUT, ROLE_SLUG_PATTERN } from './roles.js'
 
 export const PACT_COMPOSER_SKILLS = [...PACT_SKILLS, 'btw'] as const
 export type PactComposerSkill = (typeof PACT_COMPOSER_SKILLS)[number]
@@ -192,6 +192,8 @@ export interface ComposerCommandPrefix {
   btw?: { start: number; end: number }
   route?: AgentRoute
   roleSlug?: string
+  /** Up to 3 distinct leading `@<role_slug>` targets for direct read-only parallel fan-out. */
+  roleSlugs?: string[]
   skills: Array<{ name: string; start: number; end: number }>
   argumentsStart: number
   error?: string
@@ -267,11 +269,29 @@ export function parseComposerCommandPrefix(
       if (isReservedRoleSlug(target) || !ROLE_SLUG_PATTERN.test(target)) {
         break
       }
-      if (result.roleSlug || result.route) {
+      if (result.route) {
         result.error = 'Choose one target role for this message.'
         break
       }
-      result.roleSlug = target
+      if (result.roleSlug) {
+        if (result.pact || result.btw) {
+          result.error = 'Choose one target role for this message.'
+          break
+        }
+        const existing = result.roleSlugs ?? [result.roleSlug]
+        if (existing.includes(target)) {
+          result.error = 'Mention each target role only once.'
+          break
+        }
+        if (existing.length >= MAX_PARALLEL_READ_ONLY_FANOUT) {
+          result.error = `Mention at most ${MAX_PARALLEL_READ_ONLY_FANOUT} read-only roles in parallel.`
+          break
+        }
+        result.roleSlugs = [...existing, target]
+      } else {
+        result.roleSlug = target
+        result.roleSlugs = [target]
+      }
     } else if (token[2]?.toLowerCase() === 'build') {
       result.error =
         '/build has been retired. Send your request directly to the Lead Agent, or use /plan or /review.'
@@ -317,6 +337,12 @@ export function parseComposerCommandPrefix(
     }
     offset += token[0].length
   }
+  if (
+    (result.pact || result.btw || result.skills.length > 0 || selections.length > 0) &&
+    result.roleSlugs &&
+    result.roleSlugs.length > 1
+  )
+    result.error = 'Choose one target role for this message.'
   if (result.pact && (result.skills.length || selections.length))
     result.error = 'Use a Pact Skill or native Skills in one request, not both.'
   if (result.pact && result.route?.type === 'all')

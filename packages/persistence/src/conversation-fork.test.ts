@@ -886,7 +886,7 @@ it('admits a 9000-message frozen prefix when its actual complete material is bel
           sessionId: f.sourceId,
           role: 'user' as const,
           // Retain the original serialized workload after adding nullable message snapshot metadata.
-          content: 'x'.repeat(228),
+          content: 'x'.repeat(208),
           state: 'complete' as const,
           sequence: start + index,
           createdAt: timestamp,

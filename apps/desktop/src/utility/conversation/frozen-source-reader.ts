@@ -9,6 +9,8 @@ import type { ConversationRepository, CutoffCatalogItem } from '@pact/persistenc
 
 import {
   COLLABORATION_PAGE_BYTES,
+  FROZEN_SOURCE_DOCUMENT_SLICE_BYTES,
+  SESSION_SEARCH_MAX_BYTES,
   collaborationSourceAnyReadSchema,
   collaborationSourceAnyReferencePayloadSchema,
   collaborationSourceIndexNavigation,
@@ -69,7 +71,40 @@ type Sources = Pick<
   | 'readWorkflowInputs'
   | 'readRunSources'
   | 'readCutoffSource'
->
+> & {
+  readonly searchSessionMessages?: ConversationRepository['searchSessionMessages'] | undefined
+}
+
+export interface FrozenSourceReaderOptions {
+  readonly allowSessionSearch?: boolean | undefined
+  readonly maxSearchSequence?: number | undefined
+}
+
+/** Surrogate-safe UTF-8 byte slicing for L2 document pages (never splits surrogate pairs). */
+function sliceUtf8Safe(value: string, maxBytes: number): string {
+  if (Buffer.byteLength(value, 'utf8') <= maxBytes) return value
+  let low = 0
+  let high = value.length
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2)
+    let end = mid
+    if (end > 0 && end < value.length) {
+      const code = value.charCodeAt(end - 1)
+      if (code >= 0xd800 && code <= 0xdbff) end -= 1
+    }
+    if (Buffer.byteLength(value.slice(0, end), 'utf8') <= maxBytes) {
+      low = mid
+    } else {
+      high = mid - 1
+    }
+  }
+  let end = low
+  if (end > 0 && end < value.length) {
+    const code = value.charCodeAt(end - 1)
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1
+  }
+  return value.slice(0, Math.max(1, end))
+}
 
 export type FrozenSourceTarget = AgentSourceTarget | CollaborationSourceCutoffTarget
 
@@ -117,6 +152,8 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
   private key: Buffer | undefined = randomBytes(32)
   private readonly cancelled = (): void => this.retire()
   private readonly authorizedCutoffs: Set<string>
+  private readonly allowSessionSearch: boolean
+  private readonly maxSearchSequence?: number | undefined
   private activeRead = false
 
   constructor(
@@ -129,9 +166,15 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
     private readonly signal?: AbortSignal,
     private readonly originalBatchId?: string,
     authorizedCutoffIds: readonly string[] = [],
+    options?: FrozenSourceReaderOptions,
   ) {
     this.identity = Object.freeze({ ...identity })
     this.authorizedCutoffs = new Set(authorizedCutoffIds)
+    this.allowSessionSearch =
+      options?.allowSessionSearch !== undefined
+        ? options.allowSessionSearch
+        : typeof sources.searchSessionMessages === 'function'
+    this.maxSearchSequence = options?.maxSearchSequence
     if (signal?.aborted) this.retire()
     else signal?.addEventListener('abort', this.cancelled, { once: true })
   }
@@ -270,6 +313,12 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
                     ...(native.commentId === undefined ? {} : { commentId: native.commentId }),
                   }
                 : {}),
+              ...(native.source === 'search'
+                ? {
+                    query: native.query,
+                    ...(native.limit === undefined ? {} : { limit: native.limit }),
+                  }
+                : {}),
               document:
                 native.source === 'root_document'
                   ? nativeStep(true, 'repository_scope', () => {
@@ -302,7 +351,7 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
         : reference
           ? this.resolveReference(reference.sourceReference, reference.offset)
           : collaborationSourceAnyReadSchema.parse(raw)
-      if (native || request.source === 'cutoff')
+      if (native || request.source === 'cutoff' || request.source === 'search')
         nativeStep(Boolean(native), 'request_parse', () => this.explicitSelection(request))
       this.authorize(request, Boolean(native))
       const cutoffPart: CollaborationSourceCutoffPart | undefined =
@@ -390,16 +439,43 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
           throw native
             ? new NativeSourceReadFailure('page_validation', true)
             : new Error('The document source changed.')
-        let text = original.text.slice(0, 4096)
-        if (text.length < original.text.length && /[\uD800-\uDBFF]/u.test(text.at(-1)!))
-          text = text.slice(0, -1)
-        page = {
+        let text = sliceUtf8Safe(original.text, FROZEN_SOURCE_DOCUMENT_SLICE_BYTES)
+        const buildDocPage = (candidate: string): CollaborationSourceReadResult => ({
           source: request.source,
           document,
-          text,
+          text: candidate,
           offset: request.offset,
           nextOffset:
-            request.offset + text.length < document.chars ? request.offset + text.length : null,
+            request.offset + candidate.length < document.chars
+              ? request.offset + candidate.length
+              : null,
+        })
+        while (text.length > 1 && !fits(buildDocPage(text))) {
+          let nextLen = Math.max(1, Math.floor(text.length * 0.75))
+          if (nextLen < text.length && /[\uD800-\uDBFF]/u.test(text[nextLen - 1]!)) {
+            nextLen = Math.max(1, nextLen - 1)
+          }
+          text = text.slice(0, nextLen)
+        }
+        page = buildDocPage(text)
+      } else if (request.source === 'search') {
+        if (typeof this.sources.searchSessionMessages !== 'function') {
+          throw new Error('Session history search is unavailable for this source reader.')
+        }
+        const searchResult = nativeStep(Boolean(native), 'page_read', () =>
+          this.sources.searchSessionMessages!(this.sessionId, request.query!, {
+            ...(this.maxSearchSequence !== undefined
+              ? { maxSequence: this.maxSearchSequence }
+              : {}),
+            ...(request.limit !== undefined ? { limit: request.limit } : {}),
+            maxBytes: SESSION_SEARCH_MAX_BYTES,
+          }),
+        )
+        page = {
+          source: 'search',
+          text: JSON.stringify(searchResult),
+          offset: request.offset,
+          nextOffset: null,
         }
       } else if (request.source === 'batch') {
         const readPart = (
@@ -642,6 +718,23 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
   }
 
   private explicitSelection(request: CollaborationSourceAnyRead): void {
+    if (request.source === 'search') {
+      if (
+        !request.query ||
+        request.document !== undefined ||
+        request.batchId !== undefined ||
+        request.cutoffId !== undefined ||
+        request.part !== undefined ||
+        request.messageId !== undefined ||
+        request.commentId !== undefined
+      ) {
+        throw new Error('A search source request requires only query (and optional limit).')
+      }
+      return
+    }
+    if (request.query !== undefined || request.limit !== undefined) {
+      throw new Error('query and limit are only valid for source="search" requests.')
+    }
     if (
       request.source === 'document'
         ? !request.document ||
@@ -690,6 +783,13 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
       else if (request.source === 'cutoff') {
         if (!validCutoffTargetSelection(request) || !this.authorizedCutoffs.has(request.cutoffId!))
           throw new Error('The cutoff source is outside this Run authorization.')
+      } else if (request.source === 'search') {
+        if (!this.allowSessionSearch || typeof this.sources.searchSessionMessages !== 'function') {
+          throw new Error('Session history search is not authorized for this Run.')
+        }
+        if (!request.query) {
+          throw new Error('Supply a non-empty query for session history search.')
+        }
       } else this.sources.readRunSources(request.runId, request.offset)
     })
   }

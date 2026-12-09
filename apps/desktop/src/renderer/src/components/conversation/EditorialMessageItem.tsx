@@ -8,6 +8,7 @@ import {
   CornerUpLeft,
   Info,
   LoaderCircle,
+  Sparkles,
   Split,
   TriangleAlert,
   X,
@@ -64,6 +65,7 @@ import { isRunResponseComplete } from './conversation-window'
 import { ConversationImages } from './ConversationImages'
 import { LargeMessagePreview } from './LargeBodyPreview'
 import { MessageMarkdown, type ProjectFileTarget } from './MessageMarkdown'
+import { ParallelFanoutCard, type ParallelFanoutEntry } from './ParallelFanoutCard'
 import { SentComments } from './SentComments'
 import { SessionControlReceiptList } from './SessionControlReceiptRow'
 import { formatCompactDuration, formatCompactTokens } from './SessionUsageControl'
@@ -74,6 +76,12 @@ export interface ConversationTranscriptRow {
   message: ConversationViewProjection['messages'][number] | undefined
   run: AgentRun | undefined
   context?: ConversationRunContext | undefined
+  fanout?:
+    | {
+        readonly batchId: string
+        readonly entries: readonly ParallelFanoutEntry[]
+      }
+    | undefined
 }
 
 export interface EditorialMessageItemProps {
@@ -113,6 +121,15 @@ export interface EditorialMessageItemProps {
   onCreateMessageComment: (selection: MessageTextSelection) => void
   onCreatePlanComment: (selection: PlanTextSelection | ReportTextSelection) => void
   onAskInSideChat?: ((selection: MessageTextSelection) => void) | undefined
+  independentCheckRoleSlug?: string | undefined
+  onIndependentCheck?: ((selection: MessageTextSelection) => void) | undefined
+  selectedSpecialistRunId?: string | undefined
+  onSelectSpecialistRun?: ((runId: string) => void) | undefined
+  onStopSpecialistRun?: ((runId: string) => Promise<boolean> | void) | undefined
+  selectedLinkedActionId?: string | undefined
+  onInspectLinkedWorktree?:
+    | ((action: import('@pact/contracts').SessionControlActionSummary) => void)
+    | undefined
   onOpenSideChat?: ((sideChatId: string) => void) | undefined
   onOpenSession?: ((sessionId: string, projectId?: string) => void) | undefined
   resolveSideChatTitle?: ((sideChatId: string, fallbackTitle: string) => string) | undefined
@@ -308,6 +325,13 @@ export function EditorialMessageItem({
   onCreateMessageComment,
   onCreatePlanComment,
   onAskInSideChat,
+  independentCheckRoleSlug,
+  onIndependentCheck,
+  selectedSpecialistRunId,
+  onSelectSpecialistRun,
+  onStopSpecialistRun,
+  selectedLinkedActionId,
+  onInspectLinkedWorktree,
   onOpenSideChat,
   onOpenSession,
   resolveSideChatTitle,
@@ -328,6 +352,19 @@ export function EditorialMessageItem({
   const { message } = row
   const placeholderRun = row.run ?? activeRun
 
+  if (row.fanout) {
+    return (
+      <ParallelFanoutCard
+        batchId={row.fanout.batchId}
+        entries={row.fanout.entries}
+        selectedRunId={selectedSpecialistRunId}
+        disabled={disabled || recoveryLocked}
+        onSelectSpecialist={onSelectSpecialistRun}
+        onStopSpecialist={onStopSpecialistRun}
+      />
+    )
+  }
+
   if (row.context && row.run) {
     const run = row.run
     const contextCrestLabel = resolveDirectRoleCrestLabel(
@@ -343,7 +380,18 @@ export function EditorialMessageItem({
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-caption">
           <SpeakerCrest agentId={run.agentId} label={contextCrestLabel} />
           <RunConfiguration run={run} />
-          {run.handoffMessageCount && run.rolePersistence !== 'ephemeral_cold' ? (
+          {run.contextMode === 'clean_brief' ? (
+            <span
+              data-pact-clean-brief-badge="assistant"
+              className="inline-flex items-center gap-1 rounded-pill border border-focus/30 bg-accent-soft px-2 py-0.5 text-[11px] font-medium leading-none text-focus"
+            >
+              <Sparkles aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.85} />
+              {t('conversation.context_mode.fresh_view_badge')}
+            </span>
+          ) : null}
+          {run.contextMode !== 'clean_brief' &&
+          run.handoffMessageCount &&
+          run.rolePersistence !== 'ephemeral_cold' ? (
             <ContextReceipt count={run.handoffMessageCount} accepted={Boolean(run.nativeTurnId)} />
           ) : null}
         </div>
@@ -483,7 +531,17 @@ export function EditorialMessageItem({
             <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-caption">
               <SpeakerCrest agentId={placeholderRun.agentId} label={placeholderRoleLabel} />
               <RunConfiguration run={placeholderRun} />
-              {placeholderRun.handoffMessageCount &&
+              {placeholderRun.contextMode === 'clean_brief' ? (
+                <span
+                  data-pact-clean-brief-badge="assistant"
+                  className="inline-flex items-center gap-1 rounded-pill border border-focus/30 bg-accent-soft px-2 py-0.5 text-[11px] font-medium leading-none text-focus"
+                >
+                  <Sparkles aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.85} />
+                  {t('conversation.context_mode.fresh_view_badge')}
+                </span>
+              ) : null}
+              {placeholderRun.contextMode !== 'clean_brief' &&
+              placeholderRun.handoffMessageCount &&
               placeholderRun.rolePersistence !== 'ephemeral_cold' ? (
                 <ContextReceipt
                   count={placeholderRun.handoffMessageCount}
@@ -504,6 +562,8 @@ export function EditorialMessageItem({
               actions={(snapshot?.sessionControlActions ?? []).filter(
                 (action) => action.sourceRunId === placeholderRun.id,
               )}
+              selectedActionId={selectedLinkedActionId}
+              onInspectWorktree={onInspectLinkedWorktree}
               onOpenSession={onOpenSession}
             />
           </div>
@@ -717,6 +777,9 @@ export function EditorialMessageItem({
   const showUserSideChatBadge = Boolean(
     !isSideChat && isUser && message.originSideChat && onOpenSideChat,
   )
+  const isCleanBriefMessage =
+    message.contextMode === 'clean_brief' || messageRun?.contextMode === 'clean_brief'
+  const showUserCleanBriefBadge = !isSideChat && isUser && isCleanBriefMessage
   const crossSessionOrigin = !isSideChat && isUser ? message.originCrossSession : undefined
   const runSessionControlActions =
     !isUser && ownsRunActivity && activityRunId
@@ -833,6 +896,16 @@ export function EditorialMessageItem({
                   ? onAskInSideChat
                   : undefined
               }
+              independentCheckRoleSlug={independentCheckRoleSlug}
+              onIndependentCheck={
+                !isSideChat &&
+                !recoveryLocked &&
+                !inputTakeover &&
+                !messageMeta?.oversized &&
+                message.state !== 'streaming'
+                  ? onIndependentCheck
+                  : undefined
+              }
             />
           ) : null}
           {messageRun && hasVisibleChanges(messageRun) && messageRun.workspaceChanges ? (
@@ -888,7 +961,10 @@ export function EditorialMessageItem({
             {isUser ? (
               <>
                 <span className="sr-only">{t('conversation.role.you')}</span>
-                {crossSessionOrigin || replyRecipientBadge || showUserSideChatBadge ? (
+                {crossSessionOrigin ||
+                replyRecipientBadge ||
+                showUserSideChatBadge ||
+                showUserCleanBriefBadge ? (
                   <div className="mb-1.5 flex min-w-0 flex-wrap items-center gap-1.5 text-caption">
                     {crossSessionOrigin
                       ? (() => {
@@ -944,6 +1020,19 @@ export function EditorialMessageItem({
                         {replyRecipientBadge.label}
                       </span>
                     ) : null}
+                    {showUserCleanBriefBadge ? (
+                      <span
+                        data-pact-clean-brief-badge="user"
+                        className="inline-flex items-center gap-1 rounded-pill border border-focus/30 bg-accent-soft px-2 py-0.5 text-[11px] font-medium leading-none text-focus"
+                      >
+                        <Sparkles
+                          aria-hidden="true"
+                          className="size-3 shrink-0"
+                          strokeWidth={1.85}
+                        />
+                        {t('conversation.context_mode.clean_on')}
+                      </span>
+                    ) : null}
                     {showUserSideChatBadge && message.originSideChat && onOpenSideChat ? (
                       <button
                         type="button"
@@ -981,7 +1070,17 @@ export function EditorialMessageItem({
                 ) : messageRun ? (
                   <RunConfiguration run={messageRun} />
                 ) : null}
+                {!backgroundReport && isCleanBriefMessage ? (
+                  <span
+                    data-pact-clean-brief-badge="assistant"
+                    className="inline-flex items-center gap-1 rounded-pill border border-focus/30 bg-accent-soft px-2 py-0.5 text-[11px] font-medium leading-none text-focus"
+                  >
+                    <Sparkles aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.85} />
+                    {t('conversation.context_mode.fresh_view_badge')}
+                  </span>
+                ) : null}
                 {ownsRunActivity &&
+                !isCleanBriefMessage &&
                 messageRun?.handoffMessageCount &&
                 messageRun.rolePersistence !== 'ephemeral_cold' ? (
                   <ContextReceipt
@@ -1039,6 +1138,18 @@ export function EditorialMessageItem({
                       ? onAskInSideChat
                       : undefined
                   }
+                  independentCheckRoleSlug={independentCheckRoleSlug}
+                  onIndependentCheck={
+                    !isSideChat &&
+                    !recoveryLocked &&
+                    !inputTakeover &&
+                    !backgroundReport &&
+                    !messageMeta?.oversized &&
+                    message.state !== 'streaming' &&
+                    (isUser || message.role === 'assistant')
+                      ? onIndependentCheck
+                      : undefined
+                  }
                 />
               ) : null}
               {message.images?.length ? (
@@ -1073,6 +1184,8 @@ export function EditorialMessageItem({
               {runSessionControlActions.length > 0 ? (
                 <SessionControlReceiptList
                   actions={runSessionControlActions}
+                  selectedActionId={selectedLinkedActionId}
+                  onInspectWorktree={onInspectLinkedWorktree}
                   onOpenSession={onOpenSession}
                 />
               ) : null}

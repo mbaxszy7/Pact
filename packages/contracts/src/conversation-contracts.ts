@@ -43,6 +43,7 @@ import { nativePermissionRequestSchema, NATIVE_PERMISSION_REQUESTS } from './nat
 import { loopBreakerStateSchema, runUsageMetricsSchema } from './observability.js'
 import { userInformationDeclarationSchema } from './prepared-input.js'
 import {
+  contextModeSchema,
   MAX_DELEGATION_PATCH_ITEMS,
   MAX_NATIVE_CONTEXT_PATCH_ITEMS,
   MAX_ROLE_DISPLAY_NAME_CHARS,
@@ -435,7 +436,9 @@ const conversationMessageBaseSchema = z.strictObject({
   roleDisplayName: z.string().min(1).max(MAX_ROLE_DISPLAY_NAME_CHARS).optional(),
   roleCapability: roleCapabilitySchema.optional(),
   rolePersistence: rolePersistenceSchema.optional(),
+  contextMode: contextModeSchema.optional(),
   delegationId: z.string().uuid().optional(),
+  fanoutBatchId: z.string().uuid().optional(),
   route: conversationMessageRouteSchema.optional(),
   pendingAgentId: runtimeAgentIdSchema.optional(),
   sourceMessageId: z.string().uuid().optional(),
@@ -733,7 +736,9 @@ export const agentRunSchema = z.strictObject({
   roleCapability: roleCapabilitySchema.optional(),
   rolePersistence: rolePersistenceSchema.optional(),
   turnWriteAccess: turnWriteAccessSchema.optional(),
+  contextMode: contextModeSchema.optional(),
   delegationId: z.string().uuid().optional(),
+  fanoutBatchId: z.string().uuid().optional(),
   status: z.enum(['starting', 'running', 'recovering', 'completed', 'failed', 'interrupted']),
   attemptCount: z.number().int().positive(),
   settingsRevision: z.number().int().positive(),
@@ -1727,6 +1732,8 @@ export const conversationSendInputSchema = z
         z.strictObject({ type: z.literal('all') }),
       ])
       .optional(),
+    /** Optional per-turn context delivery mode (clean_brief is only valid for read-only non-Lead roles). */
+    contextMode: contextModeSchema.optional(),
     /** The Composer's confirmed reference to the unfinished task this command replaces. */
     replaceTask: collaborationReplacementSchema.optional(),
   })
@@ -1735,6 +1742,7 @@ export const conversationSendInputSchema = z
       input.askOnly &&
       (input.freezeDrafts !== false ||
         input.route ||
+        input.contextMode ||
         input.userInformation ||
         input.replyToDecision ||
         input.returnedInputOperationId ||
@@ -1814,6 +1822,18 @@ export const collaborationReceivedMetadataSchema = z.strictObject({
   targetRoleId: roleIdSchema.optional(),
   targetRoleSlug: z.string().regex(ROLE_SLUG_PATTERN).optional(),
   targetRoleCapability: roleCapabilitySchema.optional(),
+  parallelTargets: z
+    .array(
+      z.strictObject({
+        roleId: roleIdSchema,
+        roleSlug: z.string().regex(ROLE_SLUG_PATTERN),
+        agentId: runtimeAgentIdSchema,
+      }),
+    )
+    .min(2)
+    .max(3)
+    .optional(),
+  contextMode: contextModeSchema.optional(),
   planReviewerRoleId: roleIdSchema.optional(),
   replyToDecision: conversationSendInputSchema.shape.replyToDecision,
   replaceTask: conversationSendInputSchema.shape.replaceTask,
@@ -1834,6 +1854,7 @@ export type ConversationRetryInput = z.infer<typeof conversationRetryInputSchema
 
 export const conversationStopInputSchema = z.strictObject({
   sessionId: z.string().uuid(),
+  runId: z.string().uuid().optional(),
   background: backgroundStopTargetSchema.optional(),
 })
 export type ConversationStopInput = z.infer<typeof conversationStopInputSchema>

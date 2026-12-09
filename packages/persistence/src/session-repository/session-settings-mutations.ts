@@ -75,7 +75,7 @@ export function buildSessionSettingsRevisionValues(
 export function buildReplacementGateQueries(sessionId: string, retiredRoleIds: readonly string[]) {
   return {
     activeRun: sql`
-      SELECT id FROM ${agentRuns} INDEXED BY agent_runs_one_active_per_session
+      SELECT id FROM ${agentRuns} INDEXED BY agent_runs_active_per_session_idx
       WHERE ${agentRuns.sessionId} = ${sessionId}
         AND ${agentRuns.forkSourceRunId} IS NULL
         AND ${agentRuns.controlDisposition} <> 'abandoned'
@@ -166,7 +166,7 @@ export function buildReplacementGateQueries(sessionId: string, retiredRoleIds: r
 
 function assertSafeLeadCapabilityChange(transaction: DrizzleTransaction, sessionId: string): void {
   const activeLeadRun = transaction.get<{ id: string }>(sql`
-    SELECT id FROM ${agentRuns} INDEXED BY agent_runs_one_active_per_session
+    SELECT id FROM ${agentRuns} INDEXED BY agent_runs_active_per_session_idx
     WHERE ${agentRuns.sessionId} = ${sessionId}
       AND ${agentRuns.forkSourceRunId} IS NULL
       AND ${agentRuns.controlDisposition} <> 'abandoned'

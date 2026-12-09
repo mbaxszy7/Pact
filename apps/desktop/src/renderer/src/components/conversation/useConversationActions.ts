@@ -152,10 +152,12 @@ export function useConversationActions(host: ConversationActionsHost) {
     options?: {
       readonly standalone?: boolean | undefined
       readonly leadHandoffRunId?: string | undefined
+      readonly contextMode?: ConversationSendInput['contextMode']
     },
   ): Promise<boolean> => {
     const standalone = Boolean(options?.standalone)
     const leadHandoffRunId = options?.leadHandoffRunId
+    const requestedContextMode = decision || standalone ? undefined : options?.contextMode
     if (!sessionId || sending || composerStore.getReturnOperation()?.sessionId === sessionId)
       return false
     const original = composerSnapshot.trim()
@@ -259,6 +261,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         pending.askOnly !== undefined ||
         Boolean(pending.standalone) !== standalone ||
         pending.leadHandoffRunId !== leadHandoffRunId ||
+        pending.contextMode !== requestedContextMode ||
         JSON.stringify(pending.replaceTask) !== JSON.stringify(replaceTask))
     ) {
       pending.acknowledgementError = t('conversation.actions.confirm_previous')
@@ -305,6 +308,7 @@ export function useConversationActions(host: ConversationActionsHost) {
       kind: decision ? 'decision' : 'message',
       ...(standalone ? { standalone: true } : {}),
       ...(leadHandoffRunId ? { leadHandoffRunId } : {}),
+      ...(requestedContextMode ? { contextMode: requestedContextMode } : {}),
       userInformation: decision
         ? undefined
         : (preserved?.userInformation ?? sourceDocument.userInformation),
@@ -368,6 +372,7 @@ export function useConversationActions(host: ConversationActionsHost) {
       ...(frozen.askOnly ? { askOnly: frozen.askOnly } : {}),
       batchId: clientMessageId,
       ...(submissionRoute ? { route: submissionRoute } : {}),
+      ...(frozen.contextMode ? { contextMode: frozen.contextMode } : {}),
       ...(frozen.skills?.length ? { skills: frozen.skills } : {}),
       ...(frozen.imageIds.length ? { imageIds: frozen.imageIds } : {}),
       ...(frozen.terminalAttachments?.length
@@ -1049,6 +1054,7 @@ export function useConversationActions(host: ConversationActionsHost) {
     delegationId: string,
     decision: RoleDelegationDecision,
     expectedApprovalKind?: RoleDelegationApprovalKind,
+    answer?: string,
   ): Promise<boolean> => {
     if (!sessionId) return false
     try {
@@ -1057,6 +1063,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         delegationId,
         decision,
         ...(expectedApprovalKind ? { expectedApprovalKind } : {}),
+        ...(answer !== undefined ? { answer } : {}),
       })
       if (!result.ok) {
         onErrorNotice(result.error.message)
@@ -1787,6 +1794,22 @@ export function useConversationActions(host: ConversationActionsHost) {
     }
   }
 
+  const stopSpecialistRun = async (runId: string): Promise<boolean> => {
+    if (!sessionId) return false
+    try {
+      const result = await window.pact.stopConversation({ sessionId, runId })
+      if (!result.ok) {
+        onErrorNotice(result.error.message)
+        return false
+      }
+      projection.cachePatch(result.value)
+      return true
+    } catch (error) {
+      onErrorNotice(error instanceof Error ? error.message : t('conversation.actions.stop_failed'))
+      return false
+    }
+  }
+
   return {
     restoringInput,
     send,
@@ -1806,5 +1829,6 @@ export function useConversationActions(host: ConversationActionsHost) {
     restoreReturnedInput,
     discardReturnedInput,
     stop,
+    stopSpecialistRun,
   }
 }

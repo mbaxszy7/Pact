@@ -29,6 +29,7 @@ import {
 } from '../schema/index.js'
 import { collaboration } from './collaboration-document-queries.js'
 import { saveCollaboration } from './collaboration-stage-queries.js'
+import { parseDelegationClarification } from './fanout-delegation-queries.js'
 import {
   clearAwaitingDelegationOnPlanTx,
   ensureRootUserBatchGrantTx,
@@ -61,6 +62,12 @@ export function beginDelegationResumeLeadRun(
       readonly delegation: StoredRoleDelegationRecord
       readonly patch: ConversationPatch
       readonly reportRef?: import('@pact/contracts').CollaborationDocument | undefined
+      readonly batchDelegations?:
+        | ReadonlyArray<{
+            readonly delegation: StoredRoleDelegationRecord
+            readonly reportRef?: import('@pact/contracts').CollaborationDocument | undefined
+          }>
+        | undefined
       readonly collaboration?: CollaborationTask | undefined
       readonly collaborationAuthorization?: CollaborationTurnAuthorization | undefined
     }
@@ -71,18 +78,102 @@ export function beginDelegationResumeLeadRun(
   }
   const claimed = host.database.transaction((transaction) => {
     const now = new Date().toISOString()
-    const delegation = transaction
-      .update(roleDelegations)
-      .set({ resumeClaimedAt: now, updatedAt: now })
-      .where(
-        and(
-          eq(roleDelegations.id, input.delegationId),
-          isNull(roleDelegations.resumeClaimedAt),
-          inArray(roleDelegations.status, ['completed', 'declined', 'failed']),
-        ),
-      )
-      .returning()
+    const candidate = transaction
+      .select()
+      .from(roleDelegations)
+      .where(eq(roleDelegations.id, input.delegationId))
       .get()
+    if (!candidate) return undefined
+
+    let delegation: typeof roleDelegations.$inferSelect | undefined
+    let batchRows: Array<typeof roleDelegations.$inferSelect> = []
+
+    if (candidate.fanoutBatchId) {
+      const siblings = transaction
+        .select()
+        .from(roleDelegations)
+        .where(
+          and(
+            eq(roleDelegations.sessionId, candidate.sessionId),
+            eq(roleDelegations.fanoutBatchId, candidate.fanoutBatchId),
+          ),
+        )
+        .orderBy(asc(roleDelegations.turnSequenceOrdinal), asc(roleDelegations.id))
+        .all()
+      if (siblings.length === 0) return undefined
+      // Durable Fan-Out Barrier: wait until EVERY sibling in the batch has settled AND
+      // no sibling is waiting on Lead or user clarification.
+      const anyUnsettled = siblings.some((row) => {
+        if (row.status === 'cancelled') return false
+        if (
+          row.status === 'queued_on_turn' ||
+          row.status === 'awaiting_approval' ||
+          row.status === 'approved' ||
+          row.status === 'running'
+        ) {
+          return true
+        }
+        const clar = parseDelegationClarification(row.clarificationJson)
+        return clar?.status === 'pending_lead' || clar?.status === 'pending_user'
+      })
+      if (anyUnsettled) return undefined
+
+      // If every sibling was cancelled (e.g. user stopped all specialists), never auto-resume Lead.
+      if (siblings.every((row) => row.status === 'cancelled')) {
+        transaction
+          .update(roleDelegations)
+          .set({ resumeClaimedAt: now, updatedAt: now })
+          .where(
+            and(
+              eq(roleDelegations.sessionId, candidate.sessionId),
+              eq(roleDelegations.fanoutBatchId, candidate.fanoutBatchId),
+              isNull(roleDelegations.resumeClaimedAt),
+            ),
+          )
+          .run()
+        return undefined
+      }
+
+      const claimedSiblings = transaction
+        .update(roleDelegations)
+        .set({ resumeClaimedAt: now, updatedAt: now })
+        .where(
+          and(
+            eq(roleDelegations.sessionId, candidate.sessionId),
+            eq(roleDelegations.fanoutBatchId, candidate.fanoutBatchId),
+            isNull(roleDelegations.resumeClaimedAt),
+            inArray(roleDelegations.status, ['completed', 'declined', 'failed', 'cancelled']),
+          ),
+        )
+        .returning()
+        .all()
+      if (claimedSiblings.length === 0) return undefined
+      batchRows = siblings.map(
+        (row) => claimedSiblings.find((claimedRow) => claimedRow.id === row.id) ?? row,
+      )
+      delegation =
+        batchRows.find((row) => row.id === candidate.id && row.status !== 'cancelled') ??
+        batchRows.find((row) => row.status !== 'cancelled') ??
+        batchRows[0]
+    } else {
+      const clar = parseDelegationClarification(candidate.clarificationJson)
+      if (clar?.status === 'pending_lead' || clar?.status === 'pending_user') {
+        return undefined
+      }
+      delegation = transaction
+        .update(roleDelegations)
+        .set({ resumeClaimedAt: now, updatedAt: now })
+        .where(
+          and(
+            eq(roleDelegations.id, input.delegationId),
+            isNull(roleDelegations.resumeClaimedAt),
+            inArray(roleDelegations.status, ['completed', 'declined', 'failed']),
+          ),
+        )
+        .returning()
+        .get()
+      if (delegation) batchRows = [delegation]
+    }
     if (!delegation) return undefined
 
     const activeRun = transaction
@@ -147,11 +238,12 @@ export function beginDelegationResumeLeadRun(
       .from(workflowTurns)
       .where(eq(workflowTurns.runId, delegation.parentRunId))
       .get()
+    const batchIds = batchRows.map((row) => row.id)
+    const awaitingMatch = currentTask?.awaitingDelegationId
+      ? batchRows.find((row) => row.id === currentTask.awaitingDelegationId)
+      : undefined
     const resumingAwaitingTask = Boolean(
-      currentTask &&
-      !currentTask.ending &&
-      currentTask.status === 'waiting' &&
-      currentTask.awaitingDelegationId === delegation.id,
+      currentTask && !currentTask.ending && currentTask.status === 'waiting' && awaitingMatch,
     )
     // G1-2: If the parent Run was a workflow turn whose Plan, decision, capture failure, or next
     // stage already settled (e.g. late Plan recovered while delegation was `declined`), never
@@ -170,7 +262,7 @@ export function beginDelegationResumeLeadRun(
         host.workflowInputResult(delegation.parentRunId) !== undefined ||
         host.workflowPlanHasUnansweredInput(delegation.parentRunId)
       if (parentWorkflowProgressed) {
-        if (currentTask && currentTask.awaitingDelegationId === delegation.id) {
+        if (currentTask && awaitingMatch) {
           saveCollaboration(host, {
             ...currentTask,
             awaitingDelegationId: undefined,
@@ -226,12 +318,12 @@ export function beginDelegationResumeLeadRun(
       }
     }
     if (input.yieldOnly) {
-      // Revert the optimistic resumeClaimedAt CAS because resume is still valid; caller will
-      // proceed through normal preparation and claim again cleanly without orphaning a run.
+      // Revert the optimistic resumeClaimedAt CAS across the whole batch because resume is still
+      // valid; caller will proceed through normal preparation and claim again cleanly.
       transaction
         .update(roleDelegations)
         .set({ resumeClaimedAt: null, updatedAt: now })
-        .where(eq(roleDelegations.id, delegation.id))
+        .where(inArray(roleDelegations.id, batchIds))
         .run()
       return undefined
     }
@@ -484,6 +576,18 @@ export function beginDelegationResumeLeadRun(
       )
     }
 
+    if (batchRows.length > 1) {
+      transaction
+        .update(roleDelegations)
+        .set({ resumeLeadRunId: runId, updatedAt: now })
+        .where(
+          inArray(
+            roleDelegations.id,
+            batchRows.map((row) => row.id),
+          ),
+        )
+        .run()
+    }
     const updatedDelegation = transaction
       .update(roleDelegations)
       .set({ resumeLeadRunId: runId, updatedAt: now })
@@ -505,72 +609,81 @@ export function beginDelegationResumeLeadRun(
         delegationId: delegation.id,
         targetRoleSlug: delegation.targetRoleSlug,
         delegationStatus: delegation.status,
+        ...(delegation.fanoutBatchId
+          ? { fanoutBatchId: delegation.fanoutBatchId, batchSize: batchRows.length }
+          : {}),
       }),
       createdAt: now,
     })
 
-    let reportRef: import('@pact/contracts').CollaborationDocument | undefined
-    if (delegation.specialistRunId) {
-      const specialistRun = host.findRun(delegation.specialistRunId)
-      if (specialistRun?.responseMessageId) {
-        reportRef = host.messageDocument(
-          delegation.sessionId,
-          specialistRun.id,
-          specialistRun.responseMessageId,
+    const freezeReportRef = (
+      row: typeof roleDelegations.$inferSelect,
+    ): import('@pact/contracts').CollaborationDocument | undefined => {
+      if (!row.specialistRunId) return undefined
+      const specialistRun = host.findRun(row.specialistRunId)
+      if (!specialistRun?.responseMessageId) return undefined
+      const doc = host.messageDocument(
+        row.sessionId,
+        specialistRun.id,
+        specialistRun.responseMessageId,
+      )
+      if (!doc) return undefined
+      const existingRef = transaction
+        .select({
+          sourceRevision: conversationRunSourceRefs.sourceRevision,
+          batchId: conversationRunSourceRefs.batchId,
+          documentsJson: conversationRunSourceRefs.documentsJson,
+        })
+        .from(conversationRunSourceRefs)
+        .where(
+          and(
+            eq(conversationRunSourceRefs.runId, runId),
+            eq(conversationRunSourceRefs.sourceMessageId, specialistRun.responseMessageId),
+          ),
         )
-        if (reportRef) {
-          const existingRef = transaction
-            .select({
-              sourceRevision: conversationRunSourceRefs.sourceRevision,
-              batchId: conversationRunSourceRefs.batchId,
-              documentsJson: conversationRunSourceRefs.documentsJson,
-            })
-            .from(conversationRunSourceRefs)
-            .where(
-              and(
-                eq(conversationRunSourceRefs.runId, runId),
-                eq(conversationRunSourceRefs.sourceMessageId, specialistRun.responseMessageId),
-              ),
-            )
-            .get()
-          const existingDocs: unknown[] = []
-          if (existingRef?.documentsJson) {
-            try {
-              const parsed: unknown = JSON.parse(existingRef.documentsJson)
-              if (Array.isArray(parsed)) {
-                existingDocs.push(...parsed)
-              }
-            } catch {
-              // Ignore malformed legacy document metadata and append reportRef cleanly.
-            }
+        .get()
+      const existingDocs: unknown[] = []
+      if (existingRef?.documentsJson) {
+        try {
+          const parsed: unknown = JSON.parse(existingRef.documentsJson)
+          if (Array.isArray(parsed)) {
+            existingDocs.push(...parsed)
           }
-          const alreadyHasReport = existingDocs.some((entry) => {
-            if (!entry || typeof entry !== 'object') return false
-            const source: unknown = Reflect.get(entry, 'source')
-            return Boolean(
-              source && typeof source === 'object' && Reflect.get(source, 'id') === reportRef?.id,
-            )
-          })
-          const mergedDocumentsJson = alreadyHasReport
-            ? existingRef!.documentsJson
-            : JSON.stringify([...existingDocs, { key: 'body', source: reportRef }])
-          transaction
-            .insert(conversationRunSourceRefs)
-            .values({
-              runId,
-              sourceMessageId: specialistRun.responseMessageId,
-              sourceRevision: existingRef?.sourceRevision ?? 1,
-              batchId: existingRef?.batchId ?? null,
-              documentsJson: mergedDocumentsJson,
-            })
-            .onConflictDoUpdate({
-              target: [conversationRunSourceRefs.runId, conversationRunSourceRefs.sourceMessageId],
-              set: { documentsJson: mergedDocumentsJson },
-            })
-            .run()
+        } catch {
+          // Ignore malformed legacy document metadata and append reportRef cleanly.
         }
       }
+      const alreadyHasReport = existingDocs.some((entry) => {
+        if (!entry || typeof entry !== 'object') return false
+        const source: unknown = Reflect.get(entry, 'source')
+        return Boolean(source && typeof source === 'object' && Reflect.get(source, 'id') === doc.id)
+      })
+      const mergedDocumentsJson = alreadyHasReport
+        ? existingRef!.documentsJson
+        : JSON.stringify([...existingDocs, { key: 'body', source: doc }])
+      transaction
+        .insert(conversationRunSourceRefs)
+        .values({
+          runId,
+          sourceMessageId: specialistRun.responseMessageId,
+          sourceRevision: existingRef?.sourceRevision ?? 1,
+          batchId: existingRef?.batchId ?? null,
+          documentsJson: mergedDocumentsJson,
+        })
+        .onConflictDoUpdate({
+          target: [conversationRunSourceRefs.runId, conversationRunSourceRefs.sourceMessageId],
+          set: { documentsJson: mergedDocumentsJson },
+        })
+        .run()
+      return doc
     }
+
+    const batchDelegations = batchRows.map((row) => ({
+      row:
+        row.id === delegation.id ? (updatedDelegation ?? row) : { ...row, resumeLeadRunId: runId },
+      reportRef: freezeReportRef(row),
+    }))
+    const reportRef = batchDelegations.find((entry) => entry.row.id === delegation.id)?.reportRef
 
     const startedRun = host.findRun(runId)
     if (!startedRun) {
@@ -579,7 +692,8 @@ export function beginDelegationResumeLeadRun(
 
     return {
       run: startedRun,
-      delegation: updatedDelegation,
+      delegation: updatedDelegation ?? delegation,
+      batchDelegations,
       hasCollaboration: Boolean(nextTask),
       reportRef,
     }
@@ -603,6 +717,14 @@ export function beginDelegationResumeLeadRun(
     delegation: toDelegationRecord(claimed.delegation),
     patch,
     ...(claimed.reportRef ? { reportRef: claimed.reportRef } : {}),
+    ...(claimed.batchDelegations.length > 1
+      ? {
+          batchDelegations: claimed.batchDelegations.map((entry) => {
+            const delegation = toDelegationRecord(entry.row)
+            return entry.reportRef ? { delegation, reportRef: entry.reportRef } : { delegation }
+          }),
+        }
+      : {}),
     ...(activeTask ? { collaboration: activeTask } : {}),
     ...(activeAuth ? { collaborationAuthorization: activeAuth } : {}),
   }
@@ -632,7 +754,32 @@ export function pausePlanOnDelegationResumeFailure(
       .returning()
       .get()
     if (!row) return undefined
-    clearAwaitingDelegationOnPlanTx(host, row.sessionId, [row.id], 'failure', input.reason)
+    let batchIds = [row.id]
+    if (row.fanoutBatchId) {
+      const siblingRows = transaction
+        .select({ id: roleDelegations.id })
+        .from(roleDelegations)
+        .where(
+          and(
+            eq(roleDelegations.sessionId, row.sessionId),
+            eq(roleDelegations.fanoutBatchId, row.fanoutBatchId),
+          ),
+        )
+        .all()
+      batchIds = siblingRows.map((entry) => entry.id)
+      transaction
+        .update(roleDelegations)
+        .set({ resumeClaimedAt: now, updatedAt: now })
+        .where(
+          and(
+            eq(roleDelegations.sessionId, row.sessionId),
+            eq(roleDelegations.fanoutBatchId, row.fanoutBatchId),
+            isNull(roleDelegations.resumeClaimedAt),
+          ),
+        )
+        .run()
+    }
+    clearAwaitingDelegationOnPlanTx(host, row.sessionId, batchIds, 'failure', input.reason)
     appendAgentEvent(transaction, {
       sessionId: row.sessionId,
       runId: row.specialistRunId ?? row.parentRunId,
@@ -656,14 +803,28 @@ function cancelDelegationsWhere(
 ): { readonly cancelledIds: string[] } {
   return host.database.transaction((transaction) => {
     const now = new Date().toISOString()
+    const stoppedRunDelegationId = runId
+      ? transaction
+          .select({ delegationId: agentRuns.delegationId })
+          .from(agentRuns)
+          .where(and(eq(agentRuns.id, runId), eq(agentRuns.sessionId, sessionId)))
+          .get()?.delegationId
+      : null
     const runFilter = runId
-      ? or(eq(roleDelegations.parentRunId, runId), eq(roleDelegations.specialistRunId, runId))
+      ? stoppedRunDelegationId
+        ? or(
+            eq(roleDelegations.parentRunId, runId),
+            eq(roleDelegations.specialistRunId, runId),
+            eq(roleDelegations.id, stoppedRunDelegationId),
+          )
+        : or(eq(roleDelegations.parentRunId, runId), eq(roleDelegations.specialistRunId, runId))
       : undefined
     const cancelledRows = transaction
       .update(roleDelegations)
       .set({
         status: 'cancelled',
         declineReason: reason,
+        clarificationJson: null,
         resumeClaimedAt: now,
         updatedAt: now,
       })
@@ -679,7 +840,7 @@ function cancelDelegationsWhere(
           ]),
         ),
       )
-      .returning({ id: roleDelegations.id })
+      .returning({ id: roleDelegations.id, fanoutBatchId: roleDelegations.fanoutBatchId })
       .all()
     const unclaimedResumes = transaction
       .update(roleDelegations)
@@ -692,11 +853,50 @@ function cancelDelegationsWhere(
           isNull(roleDelegations.resumeClaimedAt),
         ),
       )
-      .returning({ id: roleDelegations.id })
+      .returning({ id: roleDelegations.id, fanoutBatchId: roleDelegations.fanoutBatchId })
       .all()
-    const cancelledIds = [...cancelledRows.map((r) => r.id), ...unclaimedResumes.map((r) => r.id)]
+    const affectedRows = [...cancelledRows, ...unclaimedResumes]
+    const cancelledIds = affectedRows.map((r) => r.id)
     if (cancelledIds.length > 0) {
-      clearAwaitingDelegationOnPlanTx(host, sessionId, cancelledIds, 'stopped')
+      if (runId) {
+        // Targeted single-specialist Stop: if another non-cancelled sibling in the same fan-out
+        // batch still exists, keep the workflow task waiting and repoint its awaitingDelegationId
+        // anchor if it happened to point to the stopped member.
+        const currentTask = collaboration(host, sessionId)
+        const stoppedAnchor = currentTask?.awaitingDelegationId
+          ? affectedRows.find((r) => r.id === currentTask.awaitingDelegationId)
+          : undefined
+        if (stoppedAnchor?.fanoutBatchId && currentTask && !currentTask.ending) {
+          const remainingSibling = transaction
+            .select({ id: roleDelegations.id })
+            .from(roleDelegations)
+            .where(
+              and(
+                eq(roleDelegations.sessionId, sessionId),
+                eq(roleDelegations.fanoutBatchId, stoppedAnchor.fanoutBatchId),
+                ne(roleDelegations.status, 'cancelled'),
+              ),
+            )
+            .orderBy(asc(roleDelegations.turnSequenceOrdinal), asc(roleDelegations.id))
+            .limit(1)
+            .get()
+          if (remainingSibling) {
+            saveCollaboration(host, {
+              ...currentTask,
+              revision: currentTask.revision + 1,
+              awaitingDelegationId: remainingSibling.id,
+            })
+          } else {
+            clearAwaitingDelegationOnPlanTx(host, sessionId, cancelledIds, 'stopped')
+          }
+        } else if (!stoppedAnchor) {
+          clearAwaitingDelegationOnPlanTx(host, sessionId, cancelledIds, 'stopped')
+        } else {
+          clearAwaitingDelegationOnPlanTx(host, sessionId, cancelledIds, 'stopped')
+        }
+      } else {
+        clearAwaitingDelegationOnPlanTx(host, sessionId, cancelledIds, 'stopped')
+      }
     }
     return { cancelledIds }
   })

@@ -6,6 +6,7 @@ import { Worker } from 'node:worker_threads'
 import type {
   AgentRun,
   CollaborationDocument,
+  ContextMode,
   ConversationGetInput,
   ConversationInputState,
   ConversationInputWrite,
@@ -93,7 +94,6 @@ import type { AgyAgentAdapterOptions, AgyCompletedPactPublishPlanCall } from './
 import type { ConversationAdmissionGate } from './conversation-admission-gate'
 import type { ConversationImages } from './conversation-images'
 import type {
-  ActiveExecution,
   ActiveNativeCheck,
   ActiveNativeFork,
   ActiveNativeRebuild,
@@ -137,6 +137,7 @@ import {
 } from '../session-worktree/session-worktree-manager'
 import { WorkspaceChangeError } from '../workspace-changes/workspace-changes'
 import { isPathInsideRoot } from '../workspace-changes/workspace-git'
+import { ActiveExecutionRegistry } from './active-execution-registry'
 import { AgentExecutionError } from './agent-execution-error'
 import { AgyAcpConnectionPool } from './agy-acp-connection'
 import {
@@ -206,7 +207,7 @@ export class ConversationRuntimeCore {
   lastSettledStreamTrace: OwnedStreamTrace | undefined
   suppressedProgress = 0
   publishedProgress = 0
-  readonly activeExecutions = new Map<string, ActiveExecution>()
+  readonly activeExecutions = new ActiveExecutionRegistry()
   readonly nativeRebuilds = new Map<string, ActiveNativeRebuild>()
   readonly preparingSends = new Map<string, PreparingSend>()
   readonly collaborationActions = new Map<
@@ -302,6 +303,9 @@ export class ConversationRuntimeCore {
       scheduleTargetContinuations: () => this.collaboration?.schedulePendingRoutedContinuations(),
       hasActiveSessionWork: (sessionId) =>
         this.activeExecutions.has(sessionId) || this.gate.hasSessionOperation(sessionId, true),
+      canSteerTarget: (sessionId) => this.sendAndSteer?.canLiveSteerSession(sessionId) ?? false,
+      steerQueuedTarget: (p) =>
+        this.sendAndSteer?.steerCrossSessionQueuedTarget(p) ?? Promise.resolve(false),
       onTitleChanged: (sessionId) => this.archiveAndQuit?.sessionTitleChanged(sessionId),
       onNativeMetadataChanged: () => this.archiveAndQuit?.nativeMetadataChanged(),
     })
@@ -347,6 +351,14 @@ export class ConversationRuntimeCore {
     for (const listener of this.sessionCatalogPushListeners) {
       listener(event)
     }
+  }
+
+  adapterSlotKeyForRun(
+    run: Pick<AgentRun, 'id' | 'sessionId' | 'agentId' | 'fanoutBatchId'>,
+  ): string {
+    return run.fanoutBatchId
+      ? `${run.sessionId}:${run.agentId}:fanout:${run.id}`
+      : `${run.sessionId}:${run.agentId}`
   }
 
   adapterOwnsExecutor(adapter: AgentAdapter, expectedExecutorId: string): boolean {
@@ -535,6 +547,7 @@ export class ConversationRuntimeCore {
     workflow = false,
     targetRoleId?: string,
     targetRolePersistence?: RolePersistence,
+    contextMode?: ContextMode,
   ): Promise<CollectedHandoff> {
     return this.contextBroker.collectHandoff({
       sessionId,
@@ -545,6 +558,7 @@ export class ConversationRuntimeCore {
       workflow,
       targetRoleId,
       targetRolePersistence,
+      contextMode,
     })
   }
 
@@ -642,6 +656,7 @@ export class ConversationRuntimeCore {
         // Ignore if session was archived or removed concurrently.
       }
     }
+    this.sessionControlTools.notifyParentSessionsOfChildUpdate(rootSessionId)
   }
 
   handleSessionWorkspaceSwitched(sessionId: string, previousWorktreePath?: string): void {
@@ -668,10 +683,11 @@ export class ConversationRuntimeCore {
       [...this.skillDiscoveries.values()].every(
         (owner) => owner.sessionId !== candidate.sessionId || owner.agentId !== candidate.agentId,
       ) &&
-      [...this.activeExecutions.values()].every(
-        (execution) =>
-          execution.run.sessionId !== candidate.sessionId ||
-          execution.protectedAgentId !== candidate.agentId,
+      [...this.activeExecutions.values()].every((execution) =>
+        execution.run.fanoutBatchId
+          ? execution.adapter !== candidate.adapter
+          : execution.run.sessionId !== candidate.sessionId ||
+            execution.protectedAgentId !== candidate.agentId,
       ) &&
       [...this.nativeRebuilds.entries()].every(
         ([rebuildSessionId, rebuild]) =>
@@ -843,6 +859,7 @@ export class ConversationRuntimeCore {
     signal?: AbortSignal,
     cwd?: string,
     onAcquired?: (adapter: AgentAdapter) => void,
+    slotSuffix?: string,
   ): Promise<AgentAdapter> {
     const previous = this.adapterSlotTail
     const gate = Promise.withResolvers<void>()
@@ -860,7 +877,7 @@ export class ConversationRuntimeCore {
         throw new RunOperationConflictError(`${agentDisplayName(agentId)} is not ready.`)
       }
       const agyAppDataDir = agentId === 'agy' ? resolveEffectiveAgyAppDataDir() : undefined
-      const key = `${sessionId}:${agentId}`
+      const key = slotSuffix ? `${sessionId}:${agentId}:${slotSuffix}` : `${sessionId}:${agentId}`
       const cached = this.adapters.get(key)
       if (
         cached?.executablePath === executablePath &&
@@ -1339,8 +1356,14 @@ export class ConversationRuntimeCore {
           if (part.scope !== 'collaboration-text' || !part.text.length) {
             throw new Error('The document source has a missing segment.')
           }
-          // oxlint-disable-next-line no-await-in-loop -- One physical input segment is credited at a time.
-          await request({ type: 'append', text: part.text })
+          // Markdown worker caps each append segment at 8,192 UTF-16 code units; chunk larger L2 pages safely.
+          for (let seg = 0; seg < part.text.length;) {
+            let end = Math.min(part.text.length, seg + 8_192)
+            if (end < part.text.length && /[\uD800-\uDBFF]/u.test(part.text[end - 1]!)) end -= 1
+            // oxlint-disable-next-line no-await-in-loop -- One physical input segment is credited at a time.
+            await request({ type: 'append', text: part.text.slice(seg, end) })
+            seg = end
+          }
           offset += part.text.length
         }
         let pages = 0

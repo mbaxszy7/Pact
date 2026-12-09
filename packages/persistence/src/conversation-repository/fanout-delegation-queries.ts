@@ -1,0 +1,648 @@
+import { and, asc, desc, eq, inArray, isNull, ne, sql } from 'drizzle-orm'
+import { randomUUID } from 'node:crypto'
+
+import {
+  delegationClarificationSchema,
+  LEAD_ROLE_ID,
+  MAX_PARALLEL_READ_ONLY_FANOUT,
+  type AgentRun,
+  type ContextMode,
+  type ConversationPatch,
+  type DelegationClarification,
+  type DelegationClarificationOption,
+  type RoleDelegationSummary,
+  type RuntimeAgentId,
+} from '@pact/contracts'
+
+import type { ConversationRepositoryHost } from './context.js'
+import type { HandoffSourceRef } from './types.js'
+
+import { appendAgentEvent } from '../agent-event-journal.js'
+import {
+  agentRuns,
+  conversationBodyInputs,
+  conversationBodyParts,
+  conversationMessages,
+  roleDelegations,
+  sessionRoles,
+  sessions,
+  sessionSettingsRevisions,
+  workflowTurns,
+} from '../schema/index.js'
+import { assertSessionAvailable } from '../workspace-archive-repository.js'
+import {
+  ensureRootUserBatchGrantTx,
+  toDelegationRecord,
+  toDelegationSummary,
+  type StoredRoleDelegationRecord,
+} from './role-delegation-queries.js'
+import {
+  activeRunStatuses,
+  HANDOFF_SOURCE_IDS_BYTES,
+  HandoffTooLargeError,
+  publicRunColumns,
+  RunOperationConflictError,
+} from './types.js'
+
+export function parseDelegationClarification(
+  raw: string | null | undefined,
+): DelegationClarification | undefined {
+  if (!raw) return undefined
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    const checked = delegationClarificationSchema.safeParse(parsed)
+    return checked.success ? checked.data : undefined
+  } catch {
+    return undefined
+  }
+}
+
+export function listDelegationsForFanoutBatch(
+  host: ConversationRepositoryHost,
+  sessionId: string,
+  fanoutBatchId: string,
+): StoredRoleDelegationRecord[] {
+  return host.database
+    .select()
+    .from(roleDelegations)
+    .where(
+      and(
+        eq(roleDelegations.sessionId, sessionId),
+        eq(roleDelegations.fanoutBatchId, fanoutBatchId),
+      ),
+    )
+    .orderBy(asc(roleDelegations.turnSequenceOrdinal), asc(roleDelegations.id))
+    .all()
+    .map(toDelegationRecord)
+}
+
+export function listDelegationSummariesForFanoutBatch(
+  host: ConversationRepositoryHost,
+  sessionId: string,
+  fanoutBatchId: string,
+): RoleDelegationSummary[] {
+  return host.database
+    .select()
+    .from(roleDelegations)
+    .where(
+      and(
+        eq(roleDelegations.sessionId, sessionId),
+        eq(roleDelegations.fanoutBatchId, fanoutBatchId),
+      ),
+    )
+    .orderBy(asc(roleDelegations.turnSequenceOrdinal), asc(roleDelegations.id))
+    .all()
+    .map(toDelegationSummary)
+}
+
+/**
+ * Records a deadlock-free specialist clarification request (`pending_lead` or `pending_user`)
+ * strictly after the specialist turn has ended and released its execution slot.
+ */
+export function recordDelegationClarification(
+  host: ConversationRepositoryHost,
+  input: {
+    readonly delegationId: string
+    readonly status: 'pending_lead' | 'pending_user'
+    readonly question: string
+    readonly options?: readonly DelegationClarificationOption[] | undefined
+  },
+):
+  | {
+      readonly delegation: StoredRoleDelegationRecord
+      readonly patch: ConversationPatch
+    }
+  | undefined {
+  const updated = host.database.transaction((transaction) => {
+    const row = transaction
+      .select()
+      .from(roleDelegations)
+      .where(eq(roleDelegations.id, input.delegationId))
+      .get()
+    if (!row || row.status === 'cancelled' || row.resumeClaimedAt !== null) return undefined
+    const existing = parseDelegationClarification(row.clarificationJson)
+    if (existing?.status === 'answered') return undefined
+    const clarification: DelegationClarification = delegationClarificationSchema.parse({
+      status: input.status,
+      question: input.question.trim().slice(0, 400),
+      ...(input.options?.length ? { options: input.options.slice(0, 4) } : {}),
+    })
+    const now = new Date().toISOString()
+    const nextRow = transaction
+      .update(roleDelegations)
+      .set({
+        ...(input.status === 'pending_user' ? { status: 'awaiting_approval' as const } : {}),
+        clarificationJson: JSON.stringify(clarification),
+        updatedAt: now,
+      })
+      .where(eq(roleDelegations.id, row.id))
+      .returning()
+      .get()
+    if (!nextRow) return undefined
+    appendAgentEvent(transaction, {
+      sessionId: row.sessionId,
+      runId: row.specialistRunId ?? row.parentRunId,
+      eventType:
+        input.status === 'pending_user'
+          ? 'delegation.clarification_needs_user'
+          : 'delegation.clarification_needs_lead',
+      payload: JSON.stringify({
+        delegationId: row.id,
+        targetRoleSlug: row.targetRoleSlug,
+        question: clarification.question,
+      }),
+      createdAt: now,
+    })
+    return nextRow
+  })
+  if (!updated) return undefined
+  return {
+    delegation: toDelegationRecord(updated),
+    patch: host.metadataPatch(updated.sessionId),
+  }
+}
+
+/**
+ * Records Lead's silent answer or the user's explicit decision on a pending clarification,
+ * moving the delegation back to `approved` (with `specialistRunId = null`) so the specialist
+ * re-dispatches cleanly with the resolved answer while preserving the fan-out barrier.
+ */
+export function resolveDelegationClarification(
+  host: ConversationRepositoryHost,
+  input: {
+    readonly sessionId: string
+    readonly delegationId: string
+    readonly answer: string
+    readonly resolvedBy: 'lead' | 'user'
+  },
+): {
+  readonly delegation: StoredRoleDelegationRecord
+  readonly patch: ConversationPatch
+  readonly alreadyResolved: boolean
+} {
+  const result = host.database.transaction((transaction) => {
+    assertSessionAvailable(transaction, input.sessionId)
+    const row = transaction
+      .select()
+      .from(roleDelegations)
+      .where(
+        and(
+          eq(roleDelegations.id, input.delegationId),
+          eq(roleDelegations.sessionId, input.sessionId),
+        ),
+      )
+      .get()
+    if (!row) {
+      throw new RunOperationConflictError('This delegation clarification is no longer available.')
+    }
+    if (row.status === 'cancelled' || row.resumeClaimedAt !== null) {
+      throw new RunOperationConflictError('This delegation has already been cancelled or settled.')
+    }
+    const existing = parseDelegationClarification(row.clarificationJson)
+    if (!existing) {
+      throw new RunOperationConflictError('This delegation is not waiting for a clarification.')
+    }
+    const normalizedAnswer = input.answer.trim().slice(0, 600)
+    if (existing.status === 'answered') {
+      if (existing.answer === normalizedAnswer && existing.resolvedBy === input.resolvedBy) {
+        return { row, alreadyResolved: true }
+      }
+      throw new RunOperationConflictError(
+        'This delegation clarification has already been answered differently.',
+      )
+    }
+    if (
+      (input.resolvedBy === 'user' && existing.status !== 'pending_user') ||
+      (input.resolvedBy === 'lead' && existing.status !== 'pending_lead')
+    ) {
+      throw new RunOperationConflictError(
+        'This delegation clarification is no longer waiting for this responder.',
+      )
+    }
+    const nextClarification: DelegationClarification = delegationClarificationSchema.parse({
+      status: 'answered',
+      question: existing.question,
+      ...(existing.options?.length ? { options: existing.options } : {}),
+      answer: normalizedAnswer,
+      resolvedBy: input.resolvedBy,
+    })
+    const now = new Date().toISOString()
+    const updated = transaction
+      .update(roleDelegations)
+      .set({
+        status: 'approved',
+        specialistRunId: null,
+        clarificationJson: JSON.stringify(nextClarification),
+        updatedAt: now,
+      })
+      .where(eq(roleDelegations.id, row.id))
+      .returning()
+      .get()
+    if (!updated) {
+      throw new RunOperationConflictError('This delegation clarification already settled.')
+    }
+    appendAgentEvent(transaction, {
+      sessionId: row.sessionId,
+      runId: row.parentRunId,
+      eventType: 'delegation.clarification_answered',
+      payload: JSON.stringify({
+        delegationId: row.id,
+        targetRoleSlug: row.targetRoleSlug,
+        resolvedBy: input.resolvedBy,
+      }),
+      createdAt: now,
+    })
+    return { row: updated, alreadyResolved: false }
+  })
+  return {
+    delegation: toDelegationRecord(result.row),
+    patch: host.metadataPatch(input.sessionId),
+    alreadyResolved: result.alreadyResolved,
+  }
+}
+
+/**
+ * Starts a lightweight read-only Lead micro-turn to silently evaluate a specialist's
+ * `needs_lead` clarification question without interrupting the user or conflicting with
+ * sibling read-only fan-out runs.
+ */
+export function beginFanoutClarificationLeadRun(
+  host: ConversationRepositoryHost,
+  input: {
+    readonly delegationId: string
+    readonly handoffSourceRefs?: ReadonlyArray<HandoffSourceRef> | undefined
+  },
+):
+  | {
+      readonly run: AgentRun
+      readonly delegation: StoredRoleDelegationRecord
+      readonly patch: ConversationPatch
+    }
+  | undefined {
+  const handoffSourceIds = JSON.stringify(input.handoffSourceRefs ?? [])
+  if (Buffer.byteLength(handoffSourceIds, 'utf8') > HANDOFF_SOURCE_IDS_BYTES) {
+    throw new HandoffTooLargeError('The required Agent context is too large to save safely.')
+  }
+  const created = host.database.transaction((transaction) => {
+    const delegation = transaction
+      .select()
+      .from(roleDelegations)
+      .where(eq(roleDelegations.id, input.delegationId))
+      .get()
+    if (!delegation || delegation.resumeClaimedAt !== null || delegation.status === 'cancelled') {
+      return undefined
+    }
+    const clarification = parseDelegationClarification(delegation.clarificationJson)
+    if (!clarification || clarification.status !== 'pending_lead') return undefined
+
+    const session = transaction
+      .select({
+        id: sessions.id,
+        status: sessions.status,
+        settingsRevision: sessions.settingsRevision,
+      })
+      .from(sessions)
+      .where(eq(sessions.id, delegation.sessionId))
+      .get()
+    if (!session || session.status === 'archived') return undefined
+
+    const revRow = transaction
+      .select({
+        leadAgentId: sessionSettingsRevisions.leadAgentId,
+        leadModel: sessionSettingsRevisions.leadModel,
+        leadEffort: sessionSettingsRevisions.leadEffort,
+        leadSpeed: sessionSettingsRevisions.leadSpeed,
+      })
+      .from(sessionSettingsRevisions)
+      .where(
+        and(
+          eq(sessionSettingsRevisions.sessionId, delegation.sessionId),
+          eq(sessionSettingsRevisions.revision, session.settingsRevision),
+        ),
+      )
+      .get()
+    if (!revRow) return undefined
+
+    const existingLeadMicroTurn = transaction
+      .select({ id: agentRuns.id })
+      .from(agentRuns)
+      .where(
+        and(
+          eq(agentRuns.sessionId, delegation.sessionId),
+          eq(agentRuns.delegationId, delegation.id),
+          eq(agentRuns.roleId, LEAD_ROLE_ID),
+          eq(agentRuns.rolePersistence, 'ephemeral_cold'),
+        ),
+      )
+      .limit(1)
+      .get()
+    if (existingLeadMicroTurn) return undefined
+
+    const activeRuns = transaction
+      .select({
+        id: agentRuns.id,
+        roleId: agentRuns.roleId,
+        turnWriteAccess: agentRuns.turnWriteAccess,
+        fanoutBatchId: agentRuns.fanoutBatchId,
+      })
+      .from(agentRuns)
+      .where(
+        and(
+          eq(agentRuns.sessionId, delegation.sessionId),
+          inArray(agentRuns.status, [...activeRunStatuses]),
+          ne(agentRuns.controlDisposition, 'abandoned'),
+          isNull(agentRuns.forkSourceRunId),
+        ),
+      )
+      .all()
+    if (
+      activeRuns.some(
+        (r) =>
+          r.roleId === LEAD_ROLE_ID ||
+          r.turnWriteAccess !== 'read_only' ||
+          !delegation.fanoutBatchId ||
+          r.fanoutBatchId !== delegation.fanoutBatchId,
+      )
+    ) {
+      return undefined
+    }
+
+    const isWorkflowParent = Boolean(
+      transaction
+        .select({ runId: workflowTurns.runId })
+        .from(workflowTurns)
+        .where(eq(workflowTurns.runId, delegation.parentRunId))
+        .limit(1)
+        .get(),
+    )
+    const now = new Date().toISOString()
+    const runId = randomUUID()
+    transaction
+      .insert(agentRuns)
+      .values({
+        id: runId,
+        sessionId: delegation.sessionId,
+        userMessageId: delegation.rootUserMessageId,
+        agentId: revRow.leadAgentId,
+        roleId: LEAD_ROLE_ID,
+        roleSlug: LEAD_ROLE_ID,
+        roleDisplayName: 'Lead',
+        roleCapability: 'read_only',
+        rolePersistence: 'ephemeral_cold',
+        turnWriteAccess: 'read_only',
+        contextMode: 'incremental_handoff',
+        delegationId: delegation.id,
+        fanoutBatchId: delegation.fanoutBatchId,
+        status: 'starting',
+        bindingGeneration: 1,
+        nativeEffectsState: 'not_dispatched',
+        attemptCount: 1,
+        settingsRevision: session.settingsRevision,
+        permissionMode: 'ask',
+        model: revRow.leadModel,
+        effort: revRow.leadEffort,
+        speed: revRow.leadSpeed,
+        handoffSourceIds,
+        handoffMessageCount: input.handoffSourceRefs?.length ?? 0,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .run()
+    transaction
+      .update(sessions)
+      .set({ status: 'discussing', updatedAt: now })
+      .where(and(eq(sessions.id, delegation.sessionId), ne(sessions.status, 'archived')))
+      .run()
+    host.freezeRunSources(runId, input.handoffSourceRefs ?? [], isWorkflowParent)
+    const startedRun = host.findRun(runId)
+    if (!startedRun) return undefined
+    return { run: startedRun, delegation }
+  })
+  if (!created) return undefined
+  return {
+    run: created.run,
+    delegation: toDelegationRecord(created.delegation),
+    patch: host.runPatch(created.run.id),
+  }
+}
+
+/**
+ * Inserts a sibling read-only `ephemeral_cold` run sharing the same `userMessageId` and
+ * `fanoutBatchId` as the first run of a direct user multi-`@` (`@role1 @role2`) send.
+ */
+export function beginDirectFanoutSiblingRun(
+  host: ConversationRepositoryHost,
+  input: {
+    readonly sessionId: string
+    readonly userMessageId: string
+    readonly fanoutBatchId: string
+    readonly roleId: string
+    readonly roleSlug: string
+    readonly roleDisplayName: string
+    readonly agentId: RuntimeAgentId
+    readonly model: string | null
+    readonly effort: string | null
+    readonly speed: 'native' | 'standard' | 'fast'
+    readonly settingsRevision: number
+    readonly contextMode?: ContextMode | undefined
+    readonly handoffSourceRefs?: ReadonlyArray<HandoffSourceRef> | undefined
+  },
+): { readonly run: AgentRun; readonly patch: ConversationPatch } {
+  const handoffSourceIds = JSON.stringify(input.handoffSourceRefs ?? [])
+  if (Buffer.byteLength(handoffSourceIds, 'utf8') > HANDOFF_SOURCE_IDS_BYTES) {
+    throw new HandoffTooLargeError('The required Agent context is too large to save safely.')
+  }
+  const createdRun = host.database.transaction((transaction) => {
+    assertSessionAvailable(transaction, input.sessionId)
+    const activeRuns = transaction
+      .select({
+        id: agentRuns.id,
+        fanoutBatchId: agentRuns.fanoutBatchId,
+        turnWriteAccess: agentRuns.turnWriteAccess,
+      })
+      .from(agentRuns)
+      .where(
+        and(
+          eq(agentRuns.sessionId, input.sessionId),
+          inArray(agentRuns.status, [...activeRunStatuses]),
+          ne(agentRuns.controlDisposition, 'abandoned'),
+          isNull(agentRuns.forkSourceRunId),
+        ),
+      )
+      .all()
+    if (
+      activeRuns.some(
+        (r) => r.fanoutBatchId !== input.fanoutBatchId || r.turnWriteAccess !== 'read_only',
+      ) ||
+      activeRuns.length >= MAX_PARALLEL_READ_ONLY_FANOUT
+    ) {
+      throw new RunOperationConflictError('This Session already has an incompatible active Run.')
+    }
+
+    const activeRole = transaction
+      .select()
+      .from(sessionRoles)
+      .where(
+        and(
+          eq(sessionRoles.sessionId, input.sessionId),
+          eq(sessionRoles.id, input.roleId),
+          isNull(sessionRoles.retiredAt),
+        ),
+      )
+      .get()
+    if (!activeRole || activeRole.capability !== 'read_only') {
+      throw new RunOperationConflictError(
+        `Parallel @${input.roleSlug} requires an active read-only role.`,
+      )
+    }
+
+    const now = new Date().toISOString()
+    const runId = randomUUID()
+    transaction
+      .insert(agentRuns)
+      .values({
+        id: runId,
+        sessionId: input.sessionId,
+        userMessageId: input.userMessageId,
+        agentId: input.agentId,
+        roleId: input.roleId,
+        roleSlug: input.roleSlug,
+        roleDisplayName: input.roleDisplayName,
+        roleCapability: 'read_only',
+        rolePersistence: 'ephemeral_cold',
+        turnWriteAccess: 'read_only',
+        contextMode: input.contextMode ?? null,
+        delegationId: null,
+        fanoutBatchId: input.fanoutBatchId,
+        status: 'starting',
+        bindingGeneration: 1,
+        nativeEffectsState: 'not_dispatched',
+        attemptCount: 1,
+        settingsRevision: input.settingsRevision,
+        permissionMode: 'ask',
+        model: input.model,
+        effort: input.effort,
+        speed: input.speed,
+        handoffSourceIds,
+        handoffMessageCount: input.handoffSourceRefs?.length ?? 0,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .run()
+    transaction
+      .update(sessions)
+      .set({ status: 'discussing', updatedAt: now })
+      .where(and(eq(sessions.id, input.sessionId), ne(sessions.status, 'archived')))
+      .run()
+    host.freezeRunSources(runId, input.handoffSourceRefs ?? [], false)
+    ensureRootUserBatchGrantTx(host, transaction, runId, input.sessionId, input.userMessageId)
+    const run = host.findRun(runId)
+    if (!run) throw new RunOperationConflictError('The fan-out Run could not be loaded.')
+    return run
+  })
+  return {
+    run: createdRun,
+    patch: host.runPatch(createdRun.id),
+  }
+}
+
+/**
+ * Reads the trailing `maxChars` of a committed message directly in SQLite (up to 16 KiB)
+ * without hydrating multi-MiB bodies, ensuring end-of-message protocol tags like
+ * `<pact_needs_lead>` and `<pact_needs_user>` are never truncated by head previews.
+ */
+function safeUtf16Tail(text: string, maxUnits: number): string {
+  let result = text.length <= maxUnits ? text : text.slice(-maxUnits)
+  if (result.length > 0 && /[\uDC00-\uDFFF]/u.test(result[0]!)) {
+    result = result.slice(1)
+  }
+  if (result.length > 0 && /[\uD800-\uDBFF]/u.test(result.at(-1)!)) {
+    result = result.slice(0, -1)
+  }
+  return result
+}
+
+export function messageTail(
+  host: ConversationRepositoryHost,
+  messageId: string,
+  sessionId: string,
+  maxChars = 8_192,
+): string | undefined {
+  const limit = Math.max(1, Math.min(16_384, Math.trunc(maxChars)))
+  const row = host.database
+    .select({
+      tail: sql<string>`CASE WHEN length(${conversationMessages.content}) <= ${limit} THEN ${conversationMessages.content} ELSE substr(${conversationMessages.content}, -${limit}) END`,
+    })
+    .from(conversationMessages)
+    .where(
+      and(eq(conversationMessages.id, messageId), eq(conversationMessages.sessionId, sessionId)),
+    )
+    .get()
+  if (row?.tail && row.tail.trim().length > 0) return safeUtf16Tail(row.tail, limit)
+  const parts = host.database
+    .select({
+      text: conversationBodyParts.text,
+      offset: conversationBodyParts.offset,
+    })
+    .from(conversationBodyInputs)
+    .innerJoin(conversationBodyParts, eq(conversationBodyParts.inputId, conversationBodyInputs.id))
+    .where(
+      and(
+        eq(conversationBodyInputs.sessionId, sessionId),
+        eq(conversationBodyInputs.committedMessageId, messageId),
+      ),
+    )
+    .orderBy(desc(conversationBodyParts.offset))
+    .limit(4)
+    .all()
+  if (parts.length === 0) return undefined
+  const combined = parts
+    .toReversed()
+    .map((p) => p.text)
+    .join('')
+  return safeUtf16Tail(combined, limit)
+}
+
+/**
+ * Returns the newest eligible active (non-abandoned, non-fork, current-generation) run for a
+ * session when one exists, falling back to `latestEligibleRun`. Ensures multi-run parallel
+ * fan-outs remain `working` while keeping `readPage` and `createPatch` eligibility identical.
+ */
+export function latestActiveOrEligibleRun(
+  host: ConversationRepositoryHost,
+  sessionId: string,
+  fallbackLatest?: AgentRun,
+): AgentRun | undefined {
+  const eligibleFallback =
+    fallbackLatest !== undefined
+      ? fallbackLatest
+      : (() => {
+          const row = host.sourceQueries.latestEligibleRun().get({ sessionId })
+          return row ? host.toRun(row) : undefined
+        })()
+  if (
+    eligibleFallback &&
+    eligibleFallback.controlDisposition !== 'abandoned' &&
+    (eligibleFallback.status === 'starting' ||
+      eligibleFallback.status === 'running' ||
+      eligibleFallback.status === 'recovering')
+  ) {
+    return eligibleFallback
+  }
+  const activeRow = host.database
+    .select(publicRunColumns)
+    .from(agentRuns)
+    .where(
+      and(
+        eq(agentRuns.sessionId, sessionId),
+        isNull(agentRuns.forkSourceRunId),
+        ne(agentRuns.controlDisposition, 'abandoned'),
+        inArray(agentRuns.status, [...activeRunStatuses]),
+        sql`NOT EXISTS (SELECT 1 FROM native_agent_contexts n WHERE n.session_id=${agentRuns.sessionId} AND n.role_id=${agentRuns.roleId} AND ${agentRuns.rolePersistence}='persistent' AND n.binding_generation<>${agentRuns.bindingGeneration})`,
+      ),
+    )
+    .orderBy(desc(agentRuns.createdAt), desc(sql`rowid`))
+    .limit(1)
+    .get()
+  return activeRow ? host.toRun(activeRow) : eligibleFallback
+}

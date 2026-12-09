@@ -2810,8 +2810,8 @@ describe('SessionControlToolBroker (Module A read-only foundation)', () => {
         },
       ],
     })
-    expect(serialized).toContain('"speaker":"cross_session_peer"')
-    expect(serialized).toContain(`"sourceSessionId":"${rootSessionId}"`)
+    expect(serialized).toContain('speaker="cross_session_peer"')
+    expect(serialized).toContain(`cross_session="${rootSessionId}"`)
   })
 })
 

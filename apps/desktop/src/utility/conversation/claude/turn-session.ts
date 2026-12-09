@@ -1232,9 +1232,9 @@ export class ClaudeTurnSession {
         !this.planCapture.planPublication.plan &&
         !this.planCapture.inputResult &&
         !this.permissionWait.waiting,
-      isDelegationSlotTaken: () => this.planCapture.isDelegationSlotTaken(),
-      recordValidatedDelegation: (args, toolUseId) =>
-        this.planCapture.recordValidatedDelegation(args, toolUseId),
+      isDelegationSlotTaken: (capability) => this.planCapture.isDelegationSlotTaken(capability),
+      recordValidatedDelegation: (args, toolUseId, capability) =>
+        this.planCapture.recordValidatedDelegation(args, toolUseId, capability),
       recordValidatedInputResult: (outcome, toolUseId) =>
         this.planCapture.recordValidatedInputResult(outcome, toolUseId),
       stageOpenPlanChunk: (raw, toolUseId) => this.planCapture.stageOpenPlanChunk(raw, toolUseId),
@@ -1251,6 +1251,11 @@ export class ClaudeTurnSession {
           nativeSessionId: this.resolvedSessionId,
         }
       }
+      const hasDeferredMcpTools =
+        this.sessionControlReadAllowed ||
+        this.sessionControlCreateOrMessageAllowed ||
+        this.sessionControlOrganizeAllowed ||
+        this.sessionControlProposeLeadHandoffAllowed
       this.session = this.runtime.dependencies.query({
         prompt: this.createRootPromptStream(),
         options: {
@@ -1290,6 +1295,7 @@ export class ClaudeTurnSession {
               readOnly: this.effectiveReadOnly,
               allowAskUserQuestion: this.allowLeadInteractiveQuestions,
               allowReadOnlySubagents: this.allowReadOnlySubagents,
+              allowDeferredToolSearch: hasDeferredMcpTools,
               isTurnEnded: () => this.terminalKnown || this.transportReleased,
               requestPermission: this.input.host?.interactions?.requestPermission,
               requestUserInput: this.input.host?.interactions?.requestUserInput,
@@ -1348,7 +1354,13 @@ export class ClaudeTurnSession {
             ? {
                 permissionMode: 'plan' as const,
                 planModeInstructions: collaborationPlanningInstructions,
-                tools: [...CLAUDE_WORKFLOW_READ_ONLY_TOOLS, 'Write', 'Edit', 'ExitPlanMode'],
+                tools: [
+                  ...CLAUDE_WORKFLOW_READ_ONLY_TOOLS,
+                  'Write',
+                  'Edit',
+                  'ExitPlanMode',
+                  ...(hasDeferredMcpTools ? ['ToolSearch'] : []),
+                ],
                 disallowedTools: ['Agent'],
                 strictMcpConfig: true,
               }
@@ -1360,6 +1372,7 @@ export class ClaudeTurnSession {
                       ? CLAUDE_WORKFLOW_READ_ONLY_TOOLS
                       : CLAUDE_READ_ONLY_TOOLS),
                     ...(this.allowReadOnlySubagents ? ['Agent'] : []),
+                    ...(hasDeferredMcpTools ? ['ToolSearch'] : []),
                   ],
                   disallowedTools: this.allowReadOnlySubagents
                     ? [...CLAUDE_READ_ONLY_DISALLOWED_TOOLS]

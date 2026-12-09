@@ -129,7 +129,6 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
       <SessionUsageControl
         sessionId={usage.sessionId}
         usage={usage}
-        targetRoleId={LEAD_ROLE_ID}
         isSideChat={false}
         onForkLatest={onForkLatest}
       />,
@@ -159,7 +158,6 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
             },
           ],
         }}
-        targetRoleId={LEAD_ROLE_ID}
         isSideChat={false}
       />,
     )
@@ -178,22 +176,10 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
       'true',
     )
     rerender(
-      <SessionUsageControl
-        sessionId={usage.sessionId}
-        usage={usage}
-        targetRoleId="99999999-9999-4999-8999-999999999999"
-        isSideChat={false}
-      />,
+      <SessionUsageControl sessionId={usage.sessionId} usage={undefined} isSideChat={false} />,
     )
     expect(document.querySelector('[data-pact-usage-capsule]')).toBeNull()
-    rerender(
-      <SessionUsageControl
-        sessionId={usage.sessionId}
-        usage={usage}
-        targetRoleId={LEAD_ROLE_ID}
-        isSideChat={false}
-      />,
-    )
+    rerender(<SessionUsageControl sessionId={usage.sessionId} usage={usage} isSideChat={false} />)
     expect(document.querySelector('[data-pact-usage-capsule]')?.getAttribute('aria-expanded')).toBe(
       'false',
     )
@@ -504,7 +490,7 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
     expect(screen.getByText('All roles are read-only')).toBeTruthy()
   })
 
-  it('4E: ComposerRoleStrip lists active roles in order, skips retired roles, and opens Session settings', () => {
+  it('4E: ComposerRoleStrip renders compact Lead trigger, skips retired roles, inserts @role on click, and opens Session settings', () => {
     const session = makeSession({
       roles: [
         {
@@ -535,36 +521,45 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
       defaultModel: 'Default',
     })
     expect(summaries.map((item) => item.label)).toEqual(['Lead', '@advisor'])
+    expect(summaries[1]?.slug).toBe('advisor')
+    expect(summaries[1]?.capability).toBe('read_only')
 
     const onOpenSessionSettings = vi.fn<() => void>()
-    render(
+    const onInsertRoleMention = vi.fn<(slug: string) => void>()
+    const { container } = render(
       <ComposerRoleStrip
         sessionId={session.id}
         settings={session.settings}
         onOpenSessionSettings={onOpenSessionSettings}
+        onInsertRoleMention={onInsertRoleMention}
       />,
     )
-    expect(screen.getAllByText('Lead').length).toBeGreaterThan(0)
+    const trigger = container.querySelector('[data-pact-role-strip-trigger]')
+    expect(trigger?.textContent).toContain('Lead')
+    expect(trigger?.textContent).toContain('+1 role')
     expect(screen.getAllByText('@advisor').length).toBeGreaterThan(0)
     expect(screen.queryByText('@retired-bot')).toBeNull()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Session settings' }))
+    fireEvent.click(container.querySelector('[data-pact-role-roster-insert="advisor"]')!)
+    expect(onInsertRoleMention).toHaveBeenCalledWith('advisor')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Session settings', hidden: true }))
     expect(onOpenSessionSettings).toHaveBeenCalledTimes(1)
   })
 
-  it('4E: avoids double-deducting overflow reserve after +N mounts and ResizeObserver fires', () => {
-    let triggerResize: (() => void) | undefined
-    class FakeResizeObserver implements ResizeObserver {
-      constructor(cb: ResizeObserverCallback) {
-        triggerResize = () => cb([], this)
-      }
-      observe(): void {}
-      unobserve(): void {}
-      disconnect(): void {}
-    }
-    vi.stubGlobal('ResizeObserver', FakeResizeObserver)
+  it('4E: ComposerRoleStrip omits specialist count/hint when Lead-only and shows capability badges when multiple roles exist', () => {
+    const leadOnly = makeSession({ roles: [] })
+    const { container, rerender } = render(
+      <ComposerRoleStrip
+        sessionId={leadOnly.id}
+        settings={leadOnly.settings}
+        onInsertRoleMention={vi.fn<(slug: string) => void>()}
+      />,
+    )
+    expect(container.querySelector('[data-pact-role-strip-more]')).toBeNull()
+    expect(screen.queryByText('Click any @role to insert into input')).toBeNull()
 
-    const session = makeSession({
+    const multiRole = makeSession({
       roles: [
         {
           ...defaultBuiltInAdvisorRole('codex'),
@@ -589,41 +584,17 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
         },
       ],
     })
-
-    const { container } = render(
-      <ComposerRoleStrip sessionId={session.id} settings={session.settings} />,
+    rerender(
+      <ComposerRoleStrip
+        sessionId={multiRole.id}
+        settings={multiRole.settings}
+        onInsertRoleMention={vi.fn<(slug: string) => void>()}
+      />,
     )
-    const strip = container.querySelector('[data-pact-composer-role-strip]')!
-    const measureEl = strip.children[0]!
-    const listEl = strip.children[1]!
-
-    // Mock 3 items of 160px each (total = 160*3 + 32 = 512px) and initial listEl width = 420px
-    for (const child of measureEl.children) {
-      Object.defineProperty(child, 'offsetWidth', { configurable: true, value: 160 })
-    }
-    let currentListWidth = 420
-    Object.defineProperty(listEl, 'clientWidth', {
-      configurable: true,
-      get: () => currentListWidth,
-    })
-
-    // First resize pass: 512 > 420, budget = 420 - 56 = 364 -> fits 2 items (160 + 16 + 160 = 336 <= 364)
-    act(() => {
-      triggerResize?.()
-    })
-    const afterFirstPass = container.querySelectorAll('[data-pact-role-strip-item]')
-    expect(afterFirstPass.length).toBe(2)
-
-    // Now +1 button is mounted (offsetWidth = 40px) and listEl shrinks to 376px
-    const moreBtn = container.querySelector('[data-pact-role-strip-more]')!
-    Object.defineProperty(moreBtn, 'offsetWidth', { configurable: true, value: 40 })
-    currentListWidth = 376
-    act(() => {
-      triggerResize?.()
-    })
-
-    // Must STILL keep 2 items (336 <= 376), NOT double-deduct 56px (376 - 56 = 320 < 336 -> 1)
-    expect(container.querySelectorAll('[data-pact-role-strip-item]').length).toBe(2)
+    expect(container.querySelector('[data-pact-role-strip-more]')?.textContent).toBe('+2 roles')
+    expect(screen.getByText('Read-only')).toBeTruthy()
+    expect(screen.getByText('Can edit')).toBeTruthy()
+    expect(screen.getByText('Click any @role to insert into input')).toBeTruthy()
   })
 
   it('4D: PermissionMenu Full access confirmation covers writable specialist roles alongside writable Lead', () => {
@@ -771,12 +742,7 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
       usage: { contextUsedTokens: 60_000, contextWindowTokens: 200_000 },
     }
     const view = render(
-      <SessionUsageProbe
-        session={session}
-        latestRun={baseRun}
-        activeRun={baseRun}
-        roleSlug="frontend"
-      />,
+      <SessionUsageProbe session={session} latestRun={baseRun} activeRun={baseRun} />,
     )
     await waitFor(() => {
       expect(getSessionUsage).toHaveBeenCalledTimes(1)
@@ -791,13 +757,9 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
           updatedAt: '2026-12-08T00:00:02.000Z',
           usage: { contextUsedTokens: 100_000, contextWindowTokens: 200_000 },
         }}
-        roleSlug="frontend"
       />,
     )
     expect(getSessionUsage).toHaveBeenCalledTimes(1)
-    expect(
-      view.container.querySelector('[data-probe-target]')?.getAttribute('data-probe-target'),
-    ).toBe('55555555-5555-4555-8555-555555555555')
     expect(view.container.querySelector('[data-probe-used]')?.getAttribute('data-probe-used')).toBe(
       '100000',
     )
@@ -821,7 +783,6 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
           ],
           roleTotals: [],
         }}
-        targetRoleId={LEAD_ROLE_ID}
         isSideChat={false}
       />,
     )
@@ -981,18 +942,18 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
     const runB: AgentRun = { ...runA, id: 'run-b', sessionId: sessionB.id }
 
     const firstA = render(
-      <SessionUsageProbe session={sessionA} latestRun={runA} activeRun={undefined} roleSlug="" />,
+      <SessionUsageProbe session={sessionA} latestRun={runA} activeRun={undefined} />,
     )
     await waitFor(() => expect(getSessionUsage).toHaveBeenCalledTimes(1))
     // Unmount A (switch to B) and remount fresh A while A's first RPC is still in flight.
     firstA.unmount()
     const mountB = render(
-      <SessionUsageProbe session={sessionB} latestRun={runB} activeRun={undefined} roleSlug="" />,
+      <SessionUsageProbe session={sessionB} latestRun={runB} activeRun={undefined} />,
     )
     await waitFor(() => expect(getSessionUsage).toHaveBeenCalledTimes(2))
     mountB.unmount()
     const secondA = render(
-      <SessionUsageProbe session={sessionA} latestRun={runA} activeRun={undefined} roleSlug="" />,
+      <SessionUsageProbe session={sessionA} latestRun={runA} activeRun={undefined} />,
     )
     // Must reuse in-flight A request instead of issuing a second concurrent A read.
     expect(
@@ -1069,12 +1030,7 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
       usage: { contextUsedTokens: 150_000, contextWindowTokens: 200_000 },
     }
     const view = render(
-      <SessionUsageProbe
-        session={session}
-        latestRun={olderLive}
-        activeRun={olderLive}
-        roleSlug=""
-      />,
+      <SessionUsageProbe session={session} latestRun={olderLive} activeRun={olderLive} />,
     )
     await waitFor(() =>
       expect(
@@ -1093,7 +1049,6 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
         session={session}
         latestRun={newerUnknownWindow}
         activeRun={newerUnknownWindow}
-        roleSlug=""
       />,
     )
     expect(view.container.querySelector('[data-probe-used]')?.getAttribute('data-probe-used')).toBe(
@@ -1114,12 +1069,7 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
       usage: { contextUsedTokens: 12_000, contextWindowTokens: 128_000 },
     }
     view.rerender(
-      <SessionUsageProbe
-        session={session}
-        latestRun={olderLive}
-        activeRun={ephemeralRun}
-        roleSlug=""
-      />,
+      <SessionUsageProbe session={session} latestRun={olderLive} activeRun={ephemeralRun} />,
     )
     expect(
       view.container.querySelector('[data-probe-contexts]')?.getAttribute('data-probe-contexts'),
@@ -1129,7 +1079,6 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
     const boundaries = render(
       <SessionUsageControl
         sessionId={session.id}
-        targetRoleId={LEAD_ROLE_ID}
         isSideChat={false}
         usage={{
           sessionId: session.id,
@@ -1204,7 +1153,6 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
     const contextOnly = render(
       <SessionUsageControl
         sessionId={session.id}
-        targetRoleId={LEAD_ROLE_ID}
         isSideChat={false}
         usage={{
           sessionId: session.id,
@@ -1244,7 +1192,6 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
     const mixedReported = render(
       <SessionUsageControl
         sessionId={session.id}
-        targetRoleId={LEAD_ROLE_ID}
         isSideChat={false}
         usage={{
           sessionId: session.id,
@@ -1290,24 +1237,19 @@ function SessionUsageProbe({
   session,
   latestRun,
   activeRun,
-  roleSlug,
 }: {
   session: CollaborationSession
   latestRun: AgentRun
   activeRun: AgentRun | undefined
-  roleSlug: string
 }): React.JSX.Element {
   const result = useSessionUsage({
     session,
-    isSideChat: false,
     latestRun,
     activeRun,
-    resolvedComposerRoute: roleSlug ? { type: 'role', roleSlug } : undefined,
   })
   const leadCtx = result.usage?.roleContexts.find((item) => item.roleId === LEAD_ROLE_ID)
   return (
     <div
-      data-probe-target={result.targetRoleId}
       data-probe-used={String(leadCtx?.contextUsedTokens ?? '')}
       data-probe-window={String(leadCtx?.contextWindowTokens ?? '')}
       data-probe-contexts={(result.usage?.roleContexts ?? []).map((c) => c.roleId).join(',')}

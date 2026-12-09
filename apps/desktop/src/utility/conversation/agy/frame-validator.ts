@@ -1400,7 +1400,11 @@ export type StagedMcpOutcomeKind =
   | { type: 'input_result'; observation: CollaborationInputObservation }
   | { type: 'retain_plan' }
   | { type: 'publish_plan_chunk'; offset: number; byteLength: number; complete: boolean }
-  | { type: 'delegate_role'; args: DelegateRoleInput }
+  | {
+      type: 'delegate_role'
+      args: DelegateRoleInput
+      capability?: 'read_only' | 'write' | undefined
+    }
 
 export interface StagedMcpOutcomeRecord {
   ownerKey: string

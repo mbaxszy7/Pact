@@ -152,10 +152,19 @@ export interface SendOptions {
   collaboration?: CollaborationTask | undefined
   expectedCollaborationRevision?: number | undefined
   receivedInputId?: string | undefined
+  expectedReceivedQueueRevision?: number | undefined
+  expectedReceivedBodyInputId?: string | undefined
   receivedComments?: AnchoredComment[] | undefined
   queuedRoute?: ConversationMessageRoute | undefined
   queuedRoleId?: string | undefined
   queuedRoleCapability?: RoleCapability | undefined
+  queuedParallelTargets?:
+    | ReadonlyArray<{
+        readonly roleId: string
+        readonly roleSlug: string
+        readonly agentId: RuntimeAgentId
+      }>
+    | undefined
   queuedPlanReviewerRoleId?: string | undefined
   retryOriginalRoleId?: string | undefined
   retryOriginalTurnWriteAccess?: 'read_only' | 'write' | undefined

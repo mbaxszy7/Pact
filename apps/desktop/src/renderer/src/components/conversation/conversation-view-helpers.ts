@@ -888,6 +888,7 @@ export function transcriptRowSpacing(
   nextRow: import('./EditorialMessageItem').ConversationTranscriptRow | undefined,
   runsById: ReadonlyMap<string, AgentRun>,
 ): { paddingClass: string; compactHoverSlot: boolean } {
+  if (row.fanout) return { paddingClass: 'pb-3', compactHoverSlot: false }
   if (!nextRow) return { paddingClass: 'pb-4', compactHoverSlot: false }
 
   const isUser = row.message?.role === 'user'
