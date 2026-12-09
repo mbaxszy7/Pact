@@ -1308,10 +1308,24 @@ export function mergeConversationPatch(
     const existingRun = runs.get(run.id)
     if (existingRun?.outputSnapshots?.settled && run.outputSnapshots?.settled === false)
       resyncMessages = true
+    const preservedWorkspaceChanges =
+      patch.resync?.messages && run.workspaceChanges === undefined && existingRun?.workspaceChanges
+        ? existingRun.workspaceChanges
+        : undefined
+    const preservedProgressSteps =
+      patch.resync?.progressStepsOmitted &&
+      run.progressSteps === undefined &&
+      existingRun?.progressSteps
+        ? existingRun.progressSteps
+        : undefined
     runs.set(
       run.id,
-      patch.resync?.messages && run.workspaceChanges === undefined && existingRun?.workspaceChanges
-        ? { ...run, workspaceChanges: existingRun.workspaceChanges }
+      preservedWorkspaceChanges || preservedProgressSteps
+        ? {
+            ...run,
+            ...(preservedWorkspaceChanges ? { workspaceChanges: preservedWorkspaceChanges } : {}),
+            ...(preservedProgressSteps ? { progressSteps: preservedProgressSteps } : {}),
+          }
         : run,
     )
   }

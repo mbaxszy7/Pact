@@ -22,6 +22,7 @@ import type {
   CollaborationSession,
   ConversationRunContext,
   MessageCommentAnchor,
+  RunProgressStep,
   RuntimeAgentId,
   WorkspaceChangeSet,
 } from '@pact/contracts'
@@ -32,6 +33,7 @@ import {
   BUILTIN_ADVISOR_DEFAULT_NAME,
   BUILTIN_ADVISOR_SLUG,
   isConversationBackgroundReport,
+  isLeadProgressEligible,
   LEAD_ROLE_ID,
 } from '@pact/contracts'
 
@@ -66,6 +68,7 @@ import { ConversationImages } from './ConversationImages'
 import { LargeMessagePreview } from './LargeBodyPreview'
 import { MessageMarkdown, type ProjectFileTarget } from './MessageMarkdown'
 import { ParallelFanoutCard, type ParallelFanoutEntry } from './ParallelFanoutCard'
+import { ArchivedRunProgressSteps } from './RunProgressChecklist'
 import { SentComments } from './SentComments'
 import { SessionControlReceiptList } from './SessionControlReceiptRow'
 import { formatCompactDuration, formatCompactTokens } from './SessionUsageControl'
@@ -401,6 +404,7 @@ export function EditorialMessageItem({
           activities={activitiesByRun.get(run.id) ?? []}
           active={['starting', 'running', 'recovering'].includes(run.status)}
           available
+          progressSteps={archivedLeadProgressSteps(run, isSideChat)}
           history={history}
           onRead={onBeginDetailRead}
         />
@@ -410,8 +414,33 @@ export function EditorialMessageItem({
 
   if (!message && row.key.startsWith('changes:') && row.run) {
     const run = row.run
+    const changesRunActive = ['starting', 'running', 'recovering'].includes(run.status)
+    const changesProgressSteps = archivedLeadProgressSteps(run, isSideChat)
+    const changesHasAssistantMessage = Boolean(
+      snapshot?.messages.some(
+        (candidate) => candidate.role === 'assistant' && candidate.runId === run.id,
+      ),
+    )
+    const changesHasContextRow = rows.some((candidate) => candidate.context?.runId === run.id)
     return (
       <article className="flex w-full min-w-0 flex-col" data-pact-change-run-id={run.id}>
+        {!changesRunActive &&
+        changesProgressSteps &&
+        !changesHasAssistantMessage &&
+        !changesHasContextRow ? (
+          <div className="mb-2">
+            <RunWorkLog
+              runId={run.id}
+              agentId={run.agentId}
+              activities={activitiesByRun.get(run.id) ?? []}
+              active={false}
+              available={Boolean(activitiesByRun.get(run.id)?.length)}
+              progressSteps={changesProgressSteps}
+              history={history}
+              onRead={onBeginDetailRead}
+            />
+          </div>
+        ) : null}
         <EditorialChangeGroup
           run={run}
           rows={rows}
@@ -420,11 +449,7 @@ export function EditorialMessageItem({
           renderWorkspaceChanges={renderWorkspaceChanges}
           onViewSavedResponse={onViewSavedResponse}
         />
-        {run.collaboration &&
-        !['starting', 'running', 'recovering'].includes(run.status) &&
-        !snapshot?.messages.some(
-          (candidate) => candidate.role === 'assistant' && candidate.runId === run.id,
-        ) ? (
+        {run.collaboration && !changesRunActive && !changesHasAssistantMessage ? (
           <CollaborationReview
             session={session}
             run={run}
@@ -555,6 +580,7 @@ export function EditorialMessageItem({
               activities={activitiesByRun.get(placeholderRun.id) ?? []}
               active={runActive}
               available={Boolean(activitiesByRun.get(placeholderRun.id)?.length)}
+              progressSteps={archivedLeadProgressSteps(placeholderRun, isSideChat)}
               history={history}
               onRead={onBeginDetailRead}
             />
@@ -1101,6 +1127,7 @@ export function EditorialMessageItem({
                 available={
                   retryInThisSlot ? activities.length > 0 : Boolean(messageMeta?.hasActivities)
                 }
+                progressSteps={archivedLeadProgressSteps(messageRun, isSideChat)}
                 history={history}
                 onRead={onBeginDetailRead}
               />
@@ -1500,6 +1527,22 @@ function MessageResponseIndicator({
   )
 }
 
+function archivedLeadProgressSteps(
+  run: AgentRun | undefined,
+  isSideChat: boolean,
+): readonly RunProgressStep[] | undefined {
+  if (
+    !run ||
+    !isLeadProgressEligible({
+      roleId: run.roleId,
+      delegationId: run.delegationId,
+      isSideChat,
+    })
+  )
+    return undefined
+  return run.progressSteps && run.progressSteps.length > 0 ? run.progressSteps : undefined
+}
+
 function RunWorkLog({
   runId,
   agentId,
@@ -1507,6 +1550,7 @@ function RunWorkLog({
   active,
   completed = false,
   available,
+  progressSteps,
   history,
   onRead,
 }: {
@@ -1516,6 +1560,7 @@ function RunWorkLog({
   active: boolean
   completed?: boolean
   available: boolean
+  progressSteps?: readonly RunProgressStep[] | undefined
   history: ConversationHistoryControls
   onRead: () => void
 }): React.JSX.Element | null {
@@ -1523,8 +1568,17 @@ function RunWorkLog({
   const detailError =
     history.activityError?.runId === runId ? history.activityError.message : undefined
   const guideClass = agentId ? speakerLineClass(agentId) : 'border-border-strong'
+  const archivedProgressSteps =
+    !active && progressSteps && progressSteps.length > 0 ? progressSteps : undefined
 
   if (!available && activities.length === 0 && !detailError) {
+    if (archivedProgressSteps) {
+      return (
+        <div className="mt-2">
+          <ArchivedRunProgressSteps steps={archivedProgressSteps} agentId={agentId} />
+        </div>
+      )
+    }
     return active ? (
       <output
         className={`mt-2 flex items-center gap-2 border-l-2 pl-3 text-caption text-secondary ${guideClass}`}
@@ -1537,7 +1591,13 @@ function RunWorkLog({
   const viewing = history.window?.activityView?.runId === runId
   const truncated = viewing && Boolean(history.window?.activityView?.truncated)
   const loading = history.loadingActivityRunId === runId
-  const showLoadingRow = !detailError && activities.length === 0 && (loading || viewing)
+  const showStandaloneArchivedFallback =
+    Boolean(archivedProgressSteps) &&
+    activities.length === 0 &&
+    !loading &&
+    (viewing || Boolean(detailError))
+  const showLoadingRow =
+    !detailError && activities.length === 0 && (loading || (viewing && !archivedProgressSteps))
   const canLoad =
     Boolean(detailError) || (available && !viewing && !loading && activities.length === 0)
   const statusAccentClass = agentId ? speakerForegroundClass(agentId) : 'text-secondary'
@@ -1561,7 +1621,13 @@ function RunWorkLog({
           oversizedActivities={history.oversizedActivities}
           expandedBody={history.expandedActivityBody}
           onLoadMoreBody={history.loadMoreActivityBody}
+          progressSteps={archivedProgressSteps}
         />
+      ) : null}
+      {showStandaloneArchivedFallback && archivedProgressSteps ? (
+        <div className={canLoad || detailError ? 'mb-1.5' : undefined}>
+          <ArchivedRunProgressSteps steps={archivedProgressSteps} agentId={agentId} />
+        </div>
       ) : null}
       {showLoadingRow ? (
         <div

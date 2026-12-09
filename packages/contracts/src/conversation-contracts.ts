@@ -1,5 +1,6 @@
 import { z } from 'zod'
 
+import { runProgressStepsSchema } from './agent-events.js'
 import { agyRebuildInitializationWitnessSchema } from './agy-storage.js'
 import {
   anchoredCommentSchema,
@@ -768,6 +769,7 @@ export const agentRunSchema = z.strictObject({
   leadHandoffProposal: leadHandoffProposalSchema.optional(),
   leadHandoffState: leadHandoffStateSchema.optional(),
   usage: runUsageMetricsSchema.optional(),
+  progressSteps: runProgressStepsSchema.optional(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
 })
@@ -1641,6 +1643,7 @@ export const conversationPatchSchema = z
         messages: z.boolean(),
         drafts: z.boolean(),
         activityRunIds: z.array(z.string().uuid()).max(4),
+        progressStepsOmitted: z.boolean().optional(),
       })
       .optional(),
   })
@@ -1651,6 +1654,35 @@ export const conversationPatchSchema = z
     `Conversation Patch must not exceed ${CONVERSATION_PATCH_BYTES} UTF-8 bytes.`,
   )
 export type ConversationPatch = z.infer<typeof conversationPatchSchema>
+
+/** Progressively strips re-readable Run fields when a ConversationPatch exceeds 64 KiB. */
+export function stripOversizedPatchRunFields(patch: ConversationPatch, fits: () => boolean): void {
+  if (!patch.resync) return
+  for (const field of ['workspaceChanges', 'progressSteps'] as const) {
+    if (fits() || patch.runs.length === 0) break
+    let stripped = false
+    patch.runs = patch.runs.map((run) => {
+      if (run[field] === undefined) return run
+      stripped = true
+      const next = { ...run }
+      delete next[field]
+      return next
+    })
+    if (stripped) {
+      patch.resync.messages = true
+      if (field === 'progressSteps') patch.resync.progressStepsOmitted = true
+    }
+  }
+  if (!fits() && patch.runs.length > 0) {
+    patch.runs = patch.runs.map((run) => {
+      const next = { ...run }
+      if ((next.nativeSessionId?.length ?? 0) > 256) delete next.nativeSessionId
+      if ((next.nativeTurnId?.length ?? 0) > 256) delete next.nativeTurnId
+      return next
+    })
+    patch.resync.messages = true
+  }
+}
 
 /** Bounded physical writes; logical message text is assembled by the Utility owner. */
 export const CONVERSATION_INPUT_PART_CHARS = 8192

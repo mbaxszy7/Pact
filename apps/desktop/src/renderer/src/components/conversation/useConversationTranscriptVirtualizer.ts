@@ -20,6 +20,7 @@ import {
   CONVERSATION_MARKDOWN_BYTES,
   CONVERSATION_WINDOW_MESSAGES,
   conversationMessageOrder,
+  isLeadProgressEligible,
   LEAD_ROLE_ID,
 } from '@pact/contracts'
 
@@ -50,6 +51,7 @@ import {
 export interface UseConversationTranscriptVirtualizerOptions {
   readonly visible: boolean
   readonly loading: boolean
+  readonly isSideChat?: boolean | undefined
   readonly snapshot: ConversationViewProjection | undefined
   readonly history: ConversationHistoryControls
   readonly activeRun: AgentRun | undefined
@@ -75,6 +77,7 @@ export function useConversationTranscriptVirtualizer(
   const {
     visible,
     loading,
+    isSideChat = false,
     snapshot,
     history,
     activeRun,
@@ -309,6 +312,13 @@ export function useConversationTranscriptVirtualizer(
   useEffect(collapseCompletedOutput, [collapseCompletedOutput])
 
   const rows = useMemo<ConversationTranscriptRow[]>(() => {
+    const hasArchivedLeadProgress = (run: AgentRun | undefined): boolean =>
+      Boolean(
+        run &&
+        !isSideChat &&
+        isLeadProgressEligible({ roleId: run.roleId, delegationId: run.delegationId }) &&
+        (run.progressSteps?.length ?? 0) > 0,
+      )
     const isSilentClarificationLeadRun = (run: AgentRun | undefined): boolean =>
       Boolean(
         run &&
@@ -370,7 +380,8 @@ export function useConversationTranscriptVirtualizer(
         Boolean(
           message.runId &&
           (hasVisibleChanges(runsById.get(message.runId)) ||
-            runsById.get(message.runId)?.collaboration),
+            runsById.get(message.runId)?.collaboration ||
+            hasArchivedLeadProgress(runsById.get(message.runId))),
         )
       )
     })
@@ -460,7 +471,7 @@ export function useConversationTranscriptVirtualizer(
     }
     for (const run of snapshot?.runs ?? []) {
       if (
-        !run.collaboration ||
+        (!run.collaboration && !hasArchivedLeadProgress(run)) ||
         ['starting', 'running', 'recovering'].includes(run.status) ||
         result.some(
           (row) =>
@@ -542,6 +553,7 @@ export function useConversationTranscriptVirtualizer(
     snapshot?.runs,
     history.window?.runArtifacts,
     history.window?.runContexts,
+    isSideChat,
     runsById,
   ])
 

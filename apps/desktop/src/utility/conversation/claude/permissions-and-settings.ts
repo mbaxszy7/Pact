@@ -49,6 +49,7 @@ export interface ClaudePermissionHandlerInput {
   readonly allowAskUserQuestion?: boolean | undefined
   readonly allowReadOnlySubagents?: boolean | undefined
   readonly allowDeferredToolSearch?: boolean | undefined
+  readonly allowLeadProgressTools?: boolean | undefined
   readonly isTurnEnded?: (() => boolean) | undefined
   readonly requestPermission?: NativePermissionRequester | undefined
   readonly requestUserInput?: NativeUserInputRequester | undefined
@@ -400,6 +401,14 @@ export function fastModeDisabledDetail(reason: unknown): string | undefined {
   }
 }
 
+const CLAUDE_SESSION_PROGRESS_TOOLS = new Set([
+  'TodoWrite',
+  'TaskCreate',
+  'TaskUpdate',
+  'TaskGet',
+  'TaskList',
+])
+
 export function permissionHandler(
   input: ClaudePermissionHandlerInput,
   providerSignal: AbortSignal,
@@ -523,6 +532,22 @@ export function permissionHandler(
         ...denied,
         message:
           'This turn is physically read-only. Workspace edits, shell execution, and permission prompts are denied.',
+      })
+    }
+    if (
+      input.allowLeadProgressTools === true &&
+      CLAUDE_SESSION_PROGRESS_TOOLS.has(toolName) &&
+      !options.agentID &&
+      !options.mcpServer &&
+      !options.blockedPath &&
+      !fullAccess &&
+      !signal.aborted &&
+      !input.isTurnEnded?.()
+    ) {
+      return Promise.resolve({
+        behavior: 'allow' as const,
+        toolUseID: options.toolUseID,
+        updatedInput: toolInput,
       })
     }
     if (fullAccess)

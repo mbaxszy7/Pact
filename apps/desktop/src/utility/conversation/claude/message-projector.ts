@@ -1,6 +1,6 @@
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk'
 
-import type { NormalizedAgentEvent } from '@pact/contracts'
+import type { NormalizedAgentEvent, RunProgressStepStatus } from '@pact/contracts'
 
 import { canonicalToolKey, type AgentRunInput } from '@pact/agent-runtime'
 import {
@@ -8,7 +8,10 @@ import {
   collaborationPlanRetentionInputSchema,
   collaborationReviewObservationSchema,
   delegateRoleInputSchema,
+  isLeadProgressEligible,
   nativeBackgroundReportIdentitySchema,
+  normalizeRunProgressStepStatus,
+  normalizeRunProgressSteps,
   sessionTitleInputSchema,
 } from '@pact/contracts'
 
@@ -95,6 +98,27 @@ export class ClaudeMessageProjector {
   >()
   private readonly titleCalls = new Map<string, string>()
   private titleRecorded = false
+  private readonly progressTasks = new Map<
+    string,
+    { subject?: string | undefined; activeForm?: string | undefined; status: RunProgressStepStatus }
+  >()
+  private readonly suppressedProgressToolUseIds = new Set<string>()
+  private readonly pendingTaskMutations = new Map<
+    string,
+    | { readonly kind: 'create'; readonly tempKey: string }
+    | {
+        readonly kind: 'update'
+        readonly taskId: string
+        readonly previous:
+          | {
+              subject?: string | undefined
+              activeForm?: string | undefined
+              status: RunProgressStepStatus
+            }
+          | undefined
+      }
+  >()
+  private lastProgressStepsJson: string | undefined
 
   private assistantMessageId: string
   private nativeResultAssistantText = false
@@ -136,8 +160,94 @@ export class ClaudeMessageProjector {
     this.reasoningBlocks.clear()
     this.reasoningBytes = 0
     this.tools.clear()
+    this.progressTasks.clear()
+    this.suppressedProgressToolUseIds.clear()
+    this.pendingTaskMutations.clear()
+    this.lastProgressStepsJson = undefined
     this.deferredResult = undefined
     this.deferredResultMemory.resize(0)
+  }
+
+  private isLeadTopLevelMessage(parentToolUseId: string | null | undefined): boolean {
+    return parentToolUseId == null && isLeadProgressEligible(this.host.input)
+  }
+
+  private rememberSuppressedProgressTool(toolUseId: string): void {
+    if (!toolUseId || toolUseId.length > 1024) return
+    if (
+      !this.suppressedProgressToolUseIds.has(toolUseId) &&
+      this.suppressedProgressToolUseIds.size >= 128
+    ) {
+      const oldest = this.suppressedProgressToolUseIds.values().next().value
+      if (oldest !== undefined) this.suppressedProgressToolUseIds.delete(oldest)
+    }
+    this.suppressedProgressToolUseIds.add(toolUseId)
+  }
+
+  private setProgressTaskBounded(
+    key: string,
+    entry: {
+      subject?: string | undefined
+      activeForm?: string | undefined
+      status: RunProgressStepStatus
+    },
+  ): void {
+    if (!this.progressTasks.has(key) && this.progressTasks.size >= 64) {
+      let evictKey: string | undefined
+      for (const [k, v] of this.progressTasks) {
+        if (v.status === 'completed' || v.status === 'skipped') {
+          evictKey = k
+          break
+        }
+      }
+      evictKey ??= this.progressTasks.keys().next().value
+      if (evictKey !== undefined) this.progressTasks.delete(evictKey)
+    }
+    this.progressTasks.set(key, entry)
+  }
+
+  private rememberPendingTaskMutation(
+    toolUseId: string,
+    mutation:
+      | { readonly kind: 'create'; readonly tempKey: string }
+      | {
+          readonly kind: 'update'
+          readonly taskId: string
+          readonly previous:
+            | {
+                subject?: string | undefined
+                activeForm?: string | undefined
+                status: RunProgressStepStatus
+              }
+            | undefined
+        },
+  ): void {
+    if (!this.pendingTaskMutations.has(toolUseId) && this.pendingTaskMutations.size >= 64) {
+      const oldest = this.pendingTaskMutations.keys().next().value
+      if (oldest !== undefined) this.pendingTaskMutations.delete(oldest)
+    }
+    this.pendingTaskMutations.set(toolUseId, mutation)
+  }
+
+  private *emitProgressStepsIfChanged(): Generator<NormalizedAgentEvent> {
+    const steps = normalizeRunProgressSteps(
+      [...this.progressTasks.values()].map((entry) => ({
+        title:
+          entry.status === 'in_progress'
+            ? (entry.activeForm ?? entry.subject ?? '')
+            : (entry.subject ?? entry.activeForm ?? ''),
+        status: entry.status,
+      })),
+    )
+    const serialized = JSON.stringify(steps)
+    if (serialized === this.lastProgressStepsJson) return
+    this.lastProgressStepsJson = serialized
+    yield {
+      agentId: 'claude',
+      type: 'run.steps.updated',
+      turnId: this.host.input.runId,
+      steps,
+    }
   }
 
   *flushDeferredOnEof(): Generator<NormalizedAgentEvent> {
@@ -822,6 +932,97 @@ export class ClaudeMessageProjector {
         planCapture.planCalls.add(block.id)
         continue
       }
+      if (
+        this.isLeadTopLevelMessage(message.parent_tool_use_id) &&
+        (block.name === 'TodoWrite' ||
+          block.name === 'TaskCreate' ||
+          block.name === 'TaskUpdate' ||
+          block.name === 'TaskGet' ||
+          block.name === 'TaskList')
+      ) {
+        this.rememberSuppressedProgressTool(block.id)
+        if (block.name === 'TodoWrite' && block.input && typeof block.input === 'object') {
+          const todos = Reflect.get(block.input, 'todos')
+          if (Array.isArray(todos)) {
+            const nextEntries: Array<{
+              subject?: string | undefined
+              activeForm?: string | undefined
+              status: RunProgressStepStatus
+            }> = []
+            for (const todo of todos) {
+              if (!todo || typeof todo !== 'object') continue
+              const status =
+                normalizeRunProgressStepStatus(Reflect.get(todo, 'status')) ?? 'pending'
+              const rawActiveForm = Reflect.get(todo, 'activeForm')
+              const rawContent = Reflect.get(todo, 'content')
+              const subject =
+                typeof rawContent === 'string' && rawContent.trim() ? rawContent : undefined
+              const activeForm =
+                typeof rawActiveForm === 'string' && rawActiveForm.trim()
+                  ? rawActiveForm
+                  : undefined
+              if (subject || activeForm) {
+                nextEntries.push({ subject, activeForm, status })
+              }
+            }
+            if (todos.length === 0 || nextEntries.length > 0) {
+              this.progressTasks.clear()
+              this.pendingTaskMutations.clear()
+              for (const [index, entry] of nextEntries.entries()) {
+                this.setProgressTaskBounded(`todo:${index}`, entry)
+              }
+              yield* this.emitProgressStepsIfChanged()
+            }
+          }
+        } else if (block.name === 'TaskCreate' && block.input && typeof block.input === 'object') {
+          const rawSubject = Reflect.get(block.input, 'subject')
+          const rawActiveForm = Reflect.get(block.input, 'activeForm')
+          const subject =
+            typeof rawSubject === 'string' && rawSubject.trim() ? rawSubject : undefined
+          const activeForm =
+            typeof rawActiveForm === 'string' && rawActiveForm.trim() ? rawActiveForm : undefined
+          if (subject || activeForm) {
+            const tempKey = `pending:${block.id}`
+            this.setProgressTaskBounded(tempKey, { subject, activeForm, status: 'pending' })
+            this.rememberPendingTaskMutation(block.id, { kind: 'create', tempKey })
+            yield* this.emitProgressStepsIfChanged()
+          }
+        } else if (block.name === 'TaskUpdate' && block.input && typeof block.input === 'object') {
+          const rawTaskId = Reflect.get(block.input, 'taskId')
+          const taskId =
+            typeof rawTaskId === 'string' || typeof rawTaskId === 'number'
+              ? String(rawTaskId).trim()
+              : ''
+          if (taskId) {
+            const previous = this.progressTasks.get(taskId)
+            this.rememberPendingTaskMutation(block.id, {
+              kind: 'update',
+              taskId,
+              previous: previous ? { ...previous } : undefined,
+            })
+            const rawStatus = Reflect.get(block.input, 'status')
+            if (typeof rawStatus === 'string' && rawStatus.trim().toLowerCase() === 'deleted') {
+              this.progressTasks.delete(taskId)
+            } else {
+              const nextStatus =
+                normalizeRunProgressStepStatus(rawStatus) ?? previous?.status ?? 'pending'
+              const rawSubject = Reflect.get(block.input, 'subject')
+              const rawActiveForm = Reflect.get(block.input, 'activeForm')
+              const subject =
+                typeof rawSubject === 'string' && rawSubject.trim() ? rawSubject : previous?.subject
+              const activeForm =
+                typeof rawActiveForm === 'string' && rawActiveForm.trim()
+                  ? rawActiveForm
+                  : previous?.activeForm
+              if (subject || activeForm || previous || rawStatus !== undefined) {
+                this.setProgressTaskBounded(taskId, { subject, activeForm, status: nextStatus })
+              }
+            }
+            yield* this.emitProgressStepsIfChanged()
+          }
+        }
+        continue
+      }
       const activity = describeTool(block.name, block.input, this.host.input.cwd)
       if (block.name === 'Skill' && block.input && typeof block.input === 'object') {
         const name = Reflect.get(block.input, 'skill')
@@ -866,6 +1067,60 @@ export class ClaudeMessageProjector {
     for (const block of content) {
       if (block.type !== 'tool_result') continue
       if (this.host.isTerminalKnown() && !this.tools.has(block.tool_use_id)) continue
+      if (this.suppressedProgressToolUseIds.delete(block.tool_use_id)) {
+        const mutation = this.pendingTaskMutations.get(block.tool_use_id)
+        if (mutation) {
+          this.pendingTaskMutations.delete(block.tool_use_id)
+          if (mutation.kind === 'create') {
+            if (block.is_error) {
+              if (this.progressTasks.delete(mutation.tempKey)) {
+                yield* this.emitProgressStepsIfChanged()
+              }
+            } else {
+              const resolvedId = extractClaudeCreatedTaskId(message, block.content)
+              const tempEntry = resolvedId ? this.progressTasks.get(mutation.tempKey) : undefined
+              if (resolvedId && tempEntry) {
+                const existingResolved = this.progressTasks.get(resolvedId)
+                const merged = existingResolved
+                  ? {
+                      subject: existingResolved.subject ?? tempEntry.subject,
+                      activeForm: existingResolved.activeForm ?? tempEntry.activeForm,
+                      status: existingResolved.status,
+                    }
+                  : tempEntry
+                const rekeyed = new Map<
+                  string,
+                  {
+                    subject?: string | undefined
+                    activeForm?: string | undefined
+                    status: RunProgressStepStatus
+                  }
+                >()
+                for (const [k, v] of this.progressTasks) {
+                  if (k === mutation.tempKey) {
+                    rekeyed.set(resolvedId, merged)
+                  } else if (k === resolvedId) {
+                    continue
+                  } else {
+                    rekeyed.set(k, v)
+                  }
+                }
+                this.progressTasks.clear()
+                for (const [k, v] of rekeyed) this.progressTasks.set(k, v)
+                yield* this.emitProgressStepsIfChanged()
+              }
+            }
+          } else if (mutation.kind === 'update' && block.is_error) {
+            if (mutation.previous) {
+              this.setProgressTaskBounded(mutation.taskId, mutation.previous)
+            } else {
+              this.progressTasks.delete(mutation.taskId)
+            }
+            yield* this.emitProgressStepsIfChanged()
+          }
+        }
+        continue
+      }
       const retention = planCapture.retentionCalls.get(block.tool_use_id)
       if (retention) {
         if (block.is_error || !this.host.isCurrentRequestMatched() || this.host.isTerminalKnown())
@@ -1216,4 +1471,53 @@ export class ClaudeMessageProjector {
       outcome,
     }
   }
+}
+
+function readTaskIdFromRecord(value: unknown): string | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const task = Reflect.get(value, 'task')
+  if (task && typeof task === 'object') {
+    const nested = Reflect.get(task, 'id') ?? Reflect.get(task, 'taskId')
+    if (typeof nested === 'string' || typeof nested === 'number') {
+      const cleaned = String(nested).trim()
+      if (cleaned) return cleaned
+    }
+  }
+  const direct = Reflect.get(value, 'taskId') ?? Reflect.get(value, 'id')
+  if (typeof direct === 'string' || typeof direct === 'number') {
+    const cleaned = String(direct).trim()
+    if (cleaned) return cleaned
+  }
+  return undefined
+}
+
+function extractClaudeCreatedTaskId(message: unknown, content: unknown): string | undefined {
+  if (message && typeof message === 'object') {
+    const fromToolUseResult = readTaskIdFromRecord(Reflect.get(message, 'tool_use_result'))
+    if (fromToolUseResult) return fromToolUseResult
+  }
+  let text = ''
+  if (typeof content === 'string') {
+    text = content
+  } else if (Array.isArray(content)) {
+    text = content
+      .map((entry: unknown) =>
+        entry && typeof entry === 'object' && Reflect.get(entry, 'type') === 'text'
+          ? String(Reflect.get(entry, 'text') ?? '')
+          : '',
+      )
+      .join('\n')
+  }
+  const trimmed = text.trim()
+  if (!trimmed) return undefined
+  if (trimmed.startsWith('{')) {
+    try {
+      const fromJson = readTaskIdFromRecord(JSON.parse(trimmed))
+      if (fromJson) return fromJson
+    } catch {
+      // fall through to bounded text match
+    }
+  }
+  const match = /\bTask\s*#([A-Za-z0-9_-]{1,64})\b/iu.exec(trimmed)
+  return match?.[1]
 }

@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, lte, max, ne, sql } from 'drizzle-orm'
+import { and, desc, eq, inArray, isNotNull, isNull, lte, max, ne, sql } from 'drizzle-orm'
 import { createHash } from 'node:crypto'
 
 import {
@@ -10,6 +10,7 @@ import {
   nativePermissionRequestSchema,
   originCrossSessionSchema,
   originSideChatSchema,
+  runProgressStepsSchema,
   type OriginCrossSession,
   skillSelectionsSchema,
   storedCommentAnchor,
@@ -22,6 +23,7 @@ import {
   type ConversationMessage,
   type ConversationPage,
   type NativeAgentContext,
+  type RunProgressStep,
 } from '@pact/contracts'
 
 import type { PactDrizzleDatabase } from '../drizzle-database.js'
@@ -604,4 +606,41 @@ export function liveProtectiveCheckpointIds(
     }
   }
   return existing
+}
+
+export function toProgressSteps(json: string | null | undefined): RunProgressStep[] | undefined {
+  if (!json) return undefined
+  try {
+    const parsed = runProgressStepsSchema.safeParse(JSON.parse(json))
+    return parsed.success && parsed.data.length > 0 ? parsed.data : undefined
+  } catch {
+    return undefined
+  }
+}
+
+export function readProgressStepRunsForUsers(
+  repo: { readonly database: PactDrizzleDatabase },
+  sessionId: string,
+  userMessageIds: readonly string[],
+) {
+  if (userMessageIds.length === 0) return []
+  const session = repo.database
+    .select({ parentSessionId: sessions.parentSessionId })
+    .from(sessions)
+    .where(eq(sessions.id, sessionId))
+    .get()
+  if (session?.parentSessionId) return []
+  return repo.database
+    .select(publicRunColumns)
+    .from(agentRuns)
+    .where(
+      and(
+        eq(agentRuns.sessionId, sessionId),
+        inArray(agentRuns.userMessageId, [...userMessageIds]),
+        eq(agentRuns.roleId, 'lead'),
+        isNull(agentRuns.delegationId),
+        isNotNull(agentRuns.progressStepsJson),
+      ),
+    )
+    .all()
 }

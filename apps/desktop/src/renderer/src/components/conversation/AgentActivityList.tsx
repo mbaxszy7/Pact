@@ -1,13 +1,19 @@
 import { Check, ChevronDown, ChevronUp, LoaderCircle, Square, X } from 'lucide-react'
 import { useEffect, useId, useRef, useState } from 'react'
 
-import type { AgentActivity, ConversationPageActivity, RuntimeAgentId } from '@pact/contracts'
+import type {
+  AgentActivity,
+  ConversationPageActivity,
+  RunProgressStep,
+  RuntimeAgentId,
+} from '@pact/contracts'
 
 import type { ExpandedActivityBody, LoadMoreActivityBody } from './conversation-window'
 
 import { useI18n } from '../../i18n/LocaleProvider'
 import { speakerForegroundClass, speakerLineClass } from './conversation-view-helpers'
 import { LargeActivityPreview } from './LargeBodyPreview'
+import { ArchivedRunProgressSteps } from './RunProgressChecklist'
 
 const COLLAPSE_RETAIN_FALLBACK_MS = 260
 
@@ -23,6 +29,7 @@ interface AgentActivityListProps {
   oversizedActivities?: Record<string, Extract<ConversationPageActivity, { kind: 'oversized' }>>
   expandedBody?: ExpandedActivityBody | undefined
   onLoadMoreBody?: LoadMoreActivityBody
+  progressSteps?: readonly RunProgressStep[] | undefined
 }
 
 export function AgentActivityList({
@@ -37,6 +44,7 @@ export function AgentActivityList({
   oversizedActivities,
   expandedBody,
   onLoadMoreBody,
+  progressSteps,
 }: AgentActivityListProps): React.JSX.Element | null {
   const { t } = useI18n()
   const [expanded, setExpanded] = useState(active || defaultExpanded)
@@ -158,6 +166,9 @@ export function AgentActivityList({
           <div className="min-h-0 overflow-hidden">
             {truncationNotice ? (
               <p className="pt-1 text-caption text-tertiary">{truncationNotice}</p>
+            ) : null}
+            {!active && progressSteps && progressSteps.length > 0 ? (
+              <ArchivedRunProgressSteps steps={progressSteps} embedded />
             ) : null}
             <ol className="space-y-2 pb-1 pt-1.5">
               {activities.map((activity, index) => (

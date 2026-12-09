@@ -1304,6 +1304,14 @@ export const enConversationCatalog = {
     'Squash-merged cleanly. Ready to archive and remove worktree.',
   'conversation.linked_worktree.archived_note': 'Worktree archived and cleaned.',
   'conversation.linked_worktree.reply_delivered': 'Reported back to Lead',
+
+  // Lead run live & archived progress checklist
+  'conversation.progress.aria': 'Progress checklist',
+  'conversation.progress.heading': 'Progress steps',
+  'conversation.progress.all_done': 'All steps completed',
+  'conversation.progress.incomplete': 'Some steps did not complete',
+  'conversation.progress.toggle_aria': 'Toggle progress checklist',
+  'conversation.progress.log_summary': 'Progress steps · {completed}/{total}',
 } as const
 
 export type ConversationCatalog = typeof enConversationCatalog

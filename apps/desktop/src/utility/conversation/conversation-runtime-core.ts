@@ -74,6 +74,7 @@ import {
   resolveActiveRoles,
   resolveConfiguredAgents,
   STREAM_TRACE_TTL_MS,
+  stripOversizedPatchRunFields,
 } from '@pact/contracts'
 import {
   HandoffSourceUnavailableError,
@@ -2440,24 +2441,7 @@ export function boundConversationPatchToBudget(patch: ConversationPatch): Conver
     activityRunIds,
   }
 
-  if (!fits() && patch.runs.length > 0) {
-    patch.runs = patch.runs.map((run) => {
-      const { workspaceChanges: _workspaceChanges, ...bounded } = run
-      return bounded
-    })
-    patch.resync.messages = true
-  }
-  if (!fits() && patch.runs.length > 0) {
-    const trimmedRuns: ConversationPatch['runs'] = []
-    for (const run of patch.runs) {
-      const next = { ...run }
-      if (next.nativeSessionId && next.nativeSessionId.length > 256) delete next.nativeSessionId
-      if (next.nativeTurnId && next.nativeTurnId.length > 256) delete next.nativeTurnId
-      trimmedRuns.push(next)
-    }
-    patch.runs = trimmedRuns
-    patch.resync.messages = true
-  }
+  stripOversizedPatchRunFields(patch, fits)
 
   // If stacked runtime overlays still push the patch past 64 KiB, progressively shed non-empty
   // re-readable optional fields while preserving tiny explicit clearing sentinels (`null` / `[]`).

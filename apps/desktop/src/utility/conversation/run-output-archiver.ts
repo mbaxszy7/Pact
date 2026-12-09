@@ -163,7 +163,8 @@ export class RunOutputArchiver {
       type === 'peer.assistance.requested' ||
       type === 'session.title.updated' ||
       type === 'interaction.requested' ||
-      type === 'run.compaction'
+      type === 'run.compaction' ||
+      type === 'run.steps.updated'
     )
   }
 
@@ -255,7 +256,7 @@ export class RunOutputArchiver {
         return
       }
       // Late facts preserve their answer, but never establish workflow acceptance.
-      if (fact.type === 'run.compaction') {
+      if (fact.type === 'run.compaction' || fact.type === 'run.steps.updated') {
         return
       }
       if (fact.type === 'collaboration.plan') {
@@ -594,6 +595,12 @@ export class RunOutputArchiver {
     }
     if (fact.type === 'text.delta' || fact.type === 'reasoning.summary.delta') {
       this.foregroundBuffer.push(fact)
+      return
+    }
+    if (fact.type === 'run.steps.updated') {
+      if (this.outputFailureValue) throw this.outputFailureValue
+      const patch = this.host.applyEvent(fact, false)
+      this.emitPublished(patch, true)
       return
     }
 

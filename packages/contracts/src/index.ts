@@ -48,15 +48,27 @@ export {
   type MessageCommentAnchor,
 } from './anchored-comments.js'
 export {
+  isLeadProgressEligible,
+  MAX_RUN_PROGRESS_STEPS,
+  MAX_RUN_PROGRESS_STEP_TITLE_BYTES,
+  MAX_RUN_PROGRESS_STEP_TITLE_CHARS,
   nativeBackgroundReportIdentitySchema,
   type NativeBackgroundReportIdentity,
   nativeBackgroundReportSchema,
   type NativeBackgroundReport,
   normalizedAgentEventSchema,
+  normalizeRunProgressStepStatus,
+  normalizeRunProgressSteps,
+  runProgressStepSchema,
+  runProgressStepsSchema,
+  runProgressStepStatusSchema,
   sessionTitleInputSchema,
   sessionTitleInputShape,
   conversationStreamDeltaKey,
   type NormalizedAgentEvent,
+  type RawRunProgressStepInput,
+  type RunProgressStep,
+  type RunProgressStepStatus,
 } from './agent-events.js'
 export * from './ipc-and-health.js'
 export * from './roles.js'
