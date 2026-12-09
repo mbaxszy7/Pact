@@ -1,22 +1,27 @@
-import { and, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
 
 import {
   buildBoundedDelegationSummary,
+  defaultDelegationContextMode,
   defaultLeadPermissionMode,
   DELEGATION_READ_ONLY_AUTO_LIMIT,
   DELEGATION_READ_ONLY_MAX_LIMIT,
   DELEGATION_WRITE_MAX_LIMIT,
   isCollaborationOpenMode,
   LEAD_ROLE_ID,
+  MAX_PARALLEL_READ_ONLY_FANOUT,
   delegateRoleInputSchema,
+  delegationClarificationSchema,
   deriveRolePersistence,
   resolveLeadDelegationPolicy,
   writeApprovalGrantSchema,
   type AgentRun,
   type CollaborationTask,
+  type ContextMode,
   type ConversationPatch,
   type DelegateRoleResult,
+  type DelegationClarification,
   type DelegationQuotaSnapshot,
   type LeadDelegationPolicy,
   type RevokeDelegationPolicyInput,
@@ -91,6 +96,7 @@ export function clearAwaitingDelegationOnPlanTx(
 export interface StoredRoleDelegationRecord extends RoleDelegationSummary {
   readonly nativeCallId: string
   readonly rolePersistence: 'persistent' | 'ephemeral_cold'
+  readonly contextMode: ContextMode
   readonly contextRefs: string[]
   readonly suggestedPaths: string[]
   readonly resultSummary: string | null
@@ -123,22 +129,42 @@ function parseWriteApprovalGrants(raw: string): WriteApprovalGrant[] {
   }
 }
 
+function parseStoredClarification(
+  raw: string | null | undefined,
+): DelegationClarification | undefined {
+  if (!raw) return undefined
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    const checked = delegationClarificationSchema.safeParse(parsed)
+    return checked.success ? checked.data : undefined
+  } catch {
+    return undefined
+  }
+}
+
 export function toDelegationSummary(
   row: typeof roleDelegations.$inferSelect,
 ): RoleDelegationSummary {
-  return buildBoundedDelegationSummary(row)
+  const clarification = parseStoredClarification(row.clarificationJson)
+  return buildBoundedDelegationSummary({
+    ...row,
+    ...(clarification ? { clarification } : {}),
+  })
 }
 
 export function toDelegationRecord(
   row: typeof roleDelegations.$inferSelect,
 ): StoredRoleDelegationRecord {
+  const clarification = parseStoredClarification(row.clarificationJson)
   return {
     ...toDelegationSummary(row),
     goal: row.goal,
     doneCriteria: row.doneCriteria,
     ...(row.declineReason !== null ? { declineReason: row.declineReason } : {}),
+    ...(clarification ? { clarification } : {}),
     nativeCallId: row.nativeCallId,
     rolePersistence: row.rolePersistence,
+    contextMode: row.contextMode ?? defaultDelegationContextMode(row.capability),
     contextRefs: parseJsonStringArray(row.contextRefsJson),
     suggestedPaths: parseJsonStringArray(row.suggestedPathsJson),
     resultSummary: row.resultSummary,
@@ -295,6 +321,7 @@ function countRootDelegationUsageTx(
             inArray(roleDelegations.status, ['failed', 'cancelled']),
             isNotNull(roleDelegations.specialistRunId),
           ),
+          sql`EXISTS (SELECT 1 FROM agent_runs r WHERE r.delegation_id = ${roleDelegations.id} AND r.role_id <> ${LEAD_ROLE_ID})`,
         ),
       ),
     )
@@ -446,7 +473,11 @@ export function findPendingDelegationForSession(
 }
 
 export type ValidateRoleDelegationResult =
-  | { readonly ok: true; readonly targetRoleSlug: string }
+  | {
+      readonly ok: true
+      readonly targetRoleSlug: string
+      readonly capability: 'read_only' | 'write'
+    }
   | Extract<DelegateRoleResult, { readonly ok: false }>
 
 function resolveParentRunDelegationPolicyTx(
@@ -541,16 +572,20 @@ function validateRoleDelegationCandidateTx(
   }
 
   const existingOnParent = transaction
-    .select({ id: roleDelegations.id, status: roleDelegations.status })
+    .select({
+      id: roleDelegations.id,
+      status: roleDelegations.status,
+      capability: roleDelegations.capability,
+      fanoutBatchId: roleDelegations.fanoutBatchId,
+    })
     .from(roleDelegations)
     .where(eq(roleDelegations.parentRunId, input.parentRunId))
-    .limit(1)
-    .get()
-  if (existingOnParent) {
+    .all()
+  if (existingOnParent.some((row) => row.capability === 'write')) {
     return {
       ok: false,
       code: 'delegation_already_queued',
-      message: 'Only one delegation may be queued per Lead turn.',
+      message: 'Only one file-editing delegation may be queued per Lead turn.',
       remainingQuota,
       nextStep: 'Finish this short turn so Pact can execute the queued delegation.',
     }
@@ -596,6 +631,27 @@ function validateRoleDelegationCandidateTx(
           remainingQuota,
           nextStep: 'Pick an active @role from the roster or complete the work directly.',
         }
+  }
+
+  if (existingOnParent.length > 0) {
+    if (activeRole.capability !== 'read_only') {
+      return {
+        ok: false,
+        code: 'delegation_already_queued',
+        message: 'Cannot mix file-editing and parallel read-only delegations in the same turn.',
+        remainingQuota,
+        nextStep: 'Finish this short turn so Pact can execute the queued read-only delegations.',
+      }
+    }
+    if (existingOnParent.length >= MAX_PARALLEL_READ_ONLY_FANOUT) {
+      return {
+        ok: false,
+        code: 'delegation_already_queued',
+        message: `At most ${MAX_PARALLEL_READ_ONLY_FANOUT} read-only delegations may be queued in parallel per Lead turn.`,
+        remainingQuota,
+        nextStep: 'Finish this short turn so Pact can execute the queued parallel delegations.',
+      }
+    }
   }
 
   if (activeRole.capability === 'write' && forbidWriteRoles) {
@@ -683,6 +739,7 @@ export function validateRoleDelegation(
     doneCriteria: input.doneCriteria,
     ...(input.contextRefs !== undefined ? { contextRefs: [...input.contextRefs] } : {}),
     ...(input.suggestedPaths !== undefined ? { suggestedPaths: [...input.suggestedPaths] } : {}),
+    ...(input.contextMode !== undefined ? { contextMode: input.contextMode } : {}),
   })
   if (!parsed.success) {
     return {
@@ -767,7 +824,11 @@ export function validateRoleDelegation(
     parentRun.turnWriteAccess === 'read_only',
   )
   if (!validated.ok) return validated
-  return { ok: true, targetRoleSlug: validated.activeRole.slug }
+  return {
+    ok: true,
+    targetRoleSlug: validated.activeRole.slug,
+    capability: validated.activeRole.capability,
+  }
 }
 
 /**
@@ -794,6 +855,7 @@ export function enqueueRoleDelegation(
     doneCriteria: input.doneCriteria,
     ...(input.contextRefs !== undefined ? { contextRefs: [...input.contextRefs] } : {}),
     ...(input.suggestedPaths !== undefined ? { suggestedPaths: [...input.suggestedPaths] } : {}),
+    ...(input.contextMode !== undefined ? { contextMode: input.contextMode } : {}),
   })
   if (!parsed.success) {
     return {
@@ -886,13 +948,26 @@ export function enqueueRoleDelegation(
     const forbidWriteRoles =
       input.forbidWriteRoles === true || delegationPolicy === 'read_only_only'
 
+    const isWorkflowParent = Boolean(host.collaborationTurnAuthorization(input.parentRunId))
+    const resolveEffectiveContextMode = (capability: 'read_only' | 'write'): ContextMode =>
+      isWorkflowParent
+        ? 'incremental_handoff'
+        : (parsed.data.contextMode ?? input.contextMode ?? defaultDelegationContextMode(capability))
+
     if (existingSameCall) {
+      const requestedMode = resolveEffectiveContextMode(existingSameCall.capability)
+      const existingMode =
+        existingSameCall.contextMode ??
+        (isWorkflowParent
+          ? 'incremental_handoff'
+          : defaultDelegationContextMode(existingSameCall.capability))
       const samePayload =
         existingSameCall.targetRoleSlug === parsed.data.roleSlug &&
         existingSameCall.goal === parsed.data.goal &&
         existingSameCall.doneCriteria === parsed.data.doneCriteria &&
         existingSameCall.contextRefsJson === contextRefsJson &&
         existingSameCall.suggestedPathsJson === suggestedPathsJson &&
+        existingMode === requestedMode &&
         !(forbidWriteRoles && existingSameCall.capability === 'write')
       if (samePayload && existingSameCall.status === 'queued_on_turn') {
         return {
@@ -943,12 +1018,44 @@ export function enqueueRoleDelegation(
     const delegationId = randomUUID()
     const timestamp = new Date().toISOString()
     const turnWriteAccess = activeRole.capability === 'write' ? 'write' : 'read_only'
-    const rolePersistence = deriveRolePersistence(
-      activeRole.id,
-      activeRole.capability,
-      turnWriteAccess,
-      { delegated: true },
-    )
+    const effectiveContextMode: ContextMode = resolveEffectiveContextMode(activeRole.capability)
+    const rolePersistence =
+      effectiveContextMode === 'clean_brief'
+        ? 'ephemeral_cold'
+        : deriveRolePersistence(activeRole.id, activeRole.capability, turnWriteAccess, {
+            delegated: true,
+          })
+
+    const existingReadOnlySiblings =
+      activeRole.capability === 'read_only'
+        ? transaction
+            .select({
+              id: roleDelegations.id,
+              fanoutBatchId: roleDelegations.fanoutBatchId,
+            })
+            .from(roleDelegations)
+            .where(
+              and(
+                eq(roleDelegations.parentRunId, input.parentRunId),
+                eq(roleDelegations.capability, 'read_only'),
+              ),
+            )
+            .all()
+        : []
+    let fanoutBatchId: string | null = null
+    if (existingReadOnlySiblings.length > 0) {
+      fanoutBatchId = existingReadOnlySiblings[0]!.fanoutBatchId ?? randomUUID()
+      transaction
+        .update(roleDelegations)
+        .set({ fanoutBatchId, updatedAt: timestamp })
+        .where(
+          and(
+            eq(roleDelegations.parentRunId, input.parentRunId),
+            isNull(roleDelegations.fanoutBatchId),
+          ),
+        )
+        .run()
+    }
 
     transaction
       .insert(roleDelegations)
@@ -957,6 +1064,7 @@ export function enqueueRoleDelegation(
         sessionId: input.sessionId,
         rootUserMessageId,
         parentRunId: input.parentRunId,
+        fanoutBatchId,
         nativeCallId,
         turnSequenceOrdinal: nextOrdinal,
         targetRoleId: activeRole.id,
@@ -967,6 +1075,7 @@ export function enqueueRoleDelegation(
         capability: activeRole.capability,
         turnWriteAccess,
         rolePersistence,
+        contextMode: effectiveContextMode,
         goal: parsed.data.goal,
         doneCriteria: parsed.data.doneCriteria,
         contextRefsJson,
@@ -1005,6 +1114,7 @@ function cancelStaleRoleDelegationTx(
     .set({
       status: 'cancelled',
       declineReason: 'role_definition_changed',
+      clarificationJson: null,
       resumeClaimedAt: now,
       updatedAt: now,
     })
@@ -1081,10 +1191,11 @@ export function reconcileLeadTurnDelegations(
   options: { readonly planSubmitted: boolean },
 ): {
   readonly queuedDelegation?: StoredRoleDelegationRecord | undefined
+  readonly queuedDelegations?: StoredRoleDelegationRecord[] | undefined
   readonly supersededDelegationId?: string | undefined
 } {
   return host.database.transaction((transaction) => {
-    const queued = transaction
+    const queuedRows = transaction
       .select()
       .from(roleDelegations)
       .where(
@@ -1098,8 +1209,9 @@ export function reconcileLeadTurnDelegations(
           ),
         ),
       )
-      .limit(1)
-      .get()
+      .orderBy(asc(roleDelegations.turnSequenceOrdinal), asc(roleDelegations.id))
+      .all()
+    const queued = queuedRows[0]
     if (!queued) return {}
     if (options.planSubmitted) {
       const currentTask = collaboration(host, queued.sessionId)
@@ -1115,7 +1227,8 @@ export function reconcileLeadTurnDelegations(
       }
       return { supersededDelegationId: queued.id }
     }
-    return { queuedDelegation: toDelegationRecord(queued) }
+    const records = queuedRows.map(toDelegationRecord)
+    return { queuedDelegation: records[0], queuedDelegations: records }
   })
 }
 
@@ -1213,6 +1326,23 @@ export function recordDelegationDecision(
       )
     }
 
+    // If this delegation already started and is now waiting on a user clarification (`pending_user`),
+    // isolate replayed pre-execution approval responses (`allow_once` / `allow_session`) so they
+    // return an idempotent already_started receipt instead of mutating session policy or clobbering
+    // the clarification into `approved` with a non-null `specialistRunId`.
+    const pendingClarification = (() => {
+      if (!row.clarificationJson) return undefined
+      try {
+        const parsed = delegationClarificationSchema.safeParse(JSON.parse(row.clarificationJson))
+        return parsed.success ? parsed.data : undefined
+      } catch {
+        return undefined
+      }
+    })()
+    if (pendingClarification?.status === 'pending_user' && input.decision !== 'decline') {
+      return { action: 'already_started' as const, row }
+    }
+
     const now = new Date().toISOString()
 
     // Bind user consent strictly to the approval prompt kind the user actually confirmed (F2-F4 / G1-1),
@@ -1250,6 +1380,7 @@ export function recordDelegationDecision(
         .set({
           status: 'declined',
           declineReason: 'user_declined',
+          clarificationJson: null,
           updatedAt: now,
         })
         .where(and(eq(roleDelegations.id, row.id), eq(roleDelegations.status, 'awaiting_approval')))
@@ -1524,8 +1655,12 @@ export function beginDelegatedSpecialistRun(
       throw new RunOperationConflictError('This delegation has already started or settled.')
     }
 
-    const activeRun = transaction
-      .select({ id: agentRuns.id })
+    const activeRuns = transaction
+      .select({
+        id: agentRuns.id,
+        fanoutBatchId: agentRuns.fanoutBatchId,
+        turnWriteAccess: agentRuns.turnWriteAccess,
+      })
       .from(agentRuns)
       .where(
         and(
@@ -1535,9 +1670,19 @@ export function beginDelegatedSpecialistRun(
           isNull(agentRuns.forkSourceRunId),
         ),
       )
-      .get()
-    if (activeRun) {
-      throw new RunOperationConflictError('This Session already has an active Run.')
+      .all()
+    const isParallelReadOnlyFanout =
+      Boolean(delegation.fanoutBatchId) && delegation.turnWriteAccess === 'read_only'
+    if (activeRuns.length > 0) {
+      const compatibleFanout =
+        isParallelReadOnlyFanout &&
+        activeRuns.length < MAX_PARALLEL_READ_ONLY_FANOUT &&
+        activeRuns.every(
+          (r) => r.fanoutBatchId === delegation.fanoutBatchId && r.turnWriteAccess === 'read_only',
+        )
+      if (!compatibleFanout) {
+        throw new RunOperationConflictError('This Session already has an active Run.')
+      }
     }
 
     const parentRun = transaction
@@ -1714,7 +1859,9 @@ export function beginDelegatedSpecialistRun(
     }
 
     // Re-verify auto-approval policies, final CWD Git status & per-message quota atomically (I12).
-    if (input.authorization.mode === 'user_approved') {
+    const isClarificationResume =
+      parseStoredClarification(delegation.clarificationJson)?.status === 'answered'
+    if (input.authorization.mode === 'user_approved' && !isClarificationResume) {
       const liveIsGitRepo = input.authorization.isGitRepo ?? true
       const requiredApprovalKind = evaluateRequiredApprovalKindTx(
         transaction,
@@ -1807,12 +1954,15 @@ export function beginDelegatedSpecialistRun(
       turnWriteAccess === 'read_only' || activeRole.capability !== 'write'
         ? 'ask'
         : (revRow.leadPermissionMode ?? defaultLeadPermissionMode(activeRole.agentId))
-    const rolePersistence = deriveRolePersistence(
-      activeRole.id,
-      activeRole.capability,
-      turnWriteAccess,
-      { delegated: true },
-    )
+    const effectiveContextMode: ContextMode = input.inheritWorkflowScope
+      ? 'incremental_handoff'
+      : (delegation.contextMode ?? defaultDelegationContextMode(activeRole.capability))
+    const rolePersistence =
+      effectiveContextMode === 'clean_brief'
+        ? 'ephemeral_cold'
+        : deriveRolePersistence(activeRole.id, activeRole.capability, turnWriteAccess, {
+            delegated: true,
+          })
     const bindingGeneration =
       rolePersistence === 'ephemeral_cold'
         ? 1
@@ -1832,7 +1982,9 @@ export function beginDelegatedSpecialistRun(
         roleCapability: activeRole.capability,
         rolePersistence,
         turnWriteAccess,
+        contextMode: effectiveContextMode,
         delegationId: delegation.id,
+        fanoutBatchId: isParallelReadOnlyFanout ? delegation.fanoutBatchId : null,
         status: 'starting',
         bindingGeneration,
         nativeEffectsState: 'not_dispatched',
@@ -1849,19 +2001,23 @@ export function beginDelegatedSpecialistRun(
       })
       .run()
     host.freezeRunSources(runId, input.handoffSourceRefs ?? [], Boolean(input.inheritWorkflowScope))
-    ensureRootUserBatchGrantTx(
-      host,
-      transaction,
-      runId,
-      delegation.sessionId,
-      delegation.rootUserMessageId,
-    )
+    if (effectiveContextMode !== 'clean_brief') {
+      ensureRootUserBatchGrantTx(
+        host,
+        transaction,
+        runId,
+        delegation.sessionId,
+        delegation.rootUserMessageId,
+      )
+    }
 
     const updatedDelegation = transaction
       .update(roleDelegations)
       .set({
         status: 'running',
         specialistRunId: runId,
+        rolePersistence,
+        contextMode: effectiveContextMode,
         updatedAt: now,
       })
       .where(

@@ -62,6 +62,11 @@ import { useI18n } from '../../i18n/LocaleProvider'
 import { InputReplacement } from '../ui/InputReplacement'
 import { CollaborationQuestionCard } from './CollaborationQuestionCard'
 import { extractComposerFileMentions, type ComposerDocument } from './composer-document'
+import {
+  ComposerCleanBriefStrip,
+  ComposerQuoteChipBar,
+  type ComposerQuoteChip,
+} from './ComposerCleanBriefStrip'
 import { ComposerEditor } from './ComposerEditor'
 import { ComposerRoleStrip } from './ComposerRoleStrip'
 import {
@@ -484,11 +489,16 @@ export interface ComposerIslandProps {
   onClearReviewRepairSelection?: (() => void) | undefined
   fixSubmitting?: boolean | undefined
   sessionUsage?: SessionUsageSnapshot | undefined
-  usageTargetRoleId?: string | undefined
   onRefreshSessionUsage?: (() => void) | undefined
   onForkFromUsage?: (() => void) | undefined
   loopBreaker?: LoopBreakerState | undefined
   onRespondLoopBreaker?: ((input: LoopBreakerActionInput) => Promise<boolean>) | undefined
+  cleanBriefTargetRoleSlug?: string | undefined
+  parallelReadOnlyRoleSlugs?: readonly string[] | undefined
+  cleanBriefEnabled?: boolean | undefined
+  onToggleCleanBrief?: (() => void) | undefined
+  quoteChip?: ComposerQuoteChip | undefined
+  onRemoveQuoteChip?: (() => void) | undefined
 }
 
 const EMPTY_FILE_MENTION_HITS: readonly WorkspaceFileSearchHit[] = []
@@ -636,11 +646,16 @@ export function ComposerIsland({
   onClearReviewRepairSelection,
   fixSubmitting = false,
   sessionUsage,
-  usageTargetRoleId = LEAD_ROLE_ID,
   onRefreshSessionUsage,
   onForkFromUsage,
   loopBreaker,
   onRespondLoopBreaker,
+  cleanBriefTargetRoleSlug,
+  parallelReadOnlyRoleSlugs,
+  cleanBriefEnabled = false,
+  onToggleCleanBrief,
+  quoteChip,
+  onRemoveQuoteChip,
 }: ComposerIslandProps): React.JSX.Element {
   const { t } = useI18n()
   const [imageDropActive, setImageDropActive] = useState(false)
@@ -685,6 +700,28 @@ export function ComposerIsland({
     } finally {
       setRecreatingWorktree(false)
     }
+  }
+  const handleInsertRoleMention = (slug: string): void => {
+    if (composerDisabled || inputTakeover) return
+    const currentDoc = composerRef.current?.document() ?? editorValue
+    const currentText = currentDoc.text
+    const token = `@${slug}`
+    const prefixMatch = /^[ \t]*(?:@[a-z0-9][a-z0-9_-]*(?:[ \t]+|$))*/iu.exec(currentText)
+    const leadingPrefix = prefixMatch?.[0] ?? ''
+    const existingTokens = leadingPrefix.match(/@[a-z0-9][a-z0-9_-]*/giu) ?? []
+    if (existingTokens.some((entry) => entry.toLowerCase() === token.toLowerCase())) {
+      composerRef.current?.focus()
+      return
+    }
+    const insertAt = leadingPrefix.length
+    const needsLeadingSpace = insertAt > 0 && !/[ \t]$/u.test(leadingPrefix)
+    const remainder = currentText.slice(insertAt)
+    const needsTrailingSpace = remainder.length === 0 || !/^\s/u.test(remainder)
+    const insertion = `${needsLeadingSpace ? ' ' : ''}${token}${needsTrailingSpace ? ' ' : ''}`
+    const nextText = `${currentText.slice(0, insertAt)}${insertion}${remainder}`
+    const nextCursor = insertAt + insertion.length
+    composerRef.current?.focus()
+    onUpdateComposer(nextText, nextCursor, [{ start: insertAt, end: insertAt, text: insertion }])
   }
 
   const isHandoffArriving =
@@ -1160,6 +1197,19 @@ export function ComposerIsland({
                 />
               ) : null}
 
+              {!planPanelExpanded &&
+              ((cleanBriefTargetRoleSlug && onToggleCleanBrief) ||
+                (parallelReadOnlyRoleSlugs && parallelReadOnlyRoleSlugs.length >= 2)) ? (
+                <ComposerCleanBriefStrip
+                  roleSlug={cleanBriefTargetRoleSlug}
+                  parallelRoleSlugs={parallelReadOnlyRoleSlugs}
+                  showCleanBriefToggle={Boolean(cleanBriefTargetRoleSlug && onToggleCleanBrief)}
+                  enabled={cleanBriefEnabled}
+                  disabled={composerDisabled || sending || inputTakeover}
+                  onToggle={onToggleCleanBrief ?? (() => undefined)}
+                />
+              ) : null}
+
               <div
                 ref={composerBoxRef}
                 style={{ anchorName: composerMenuAnchor }}
@@ -1207,15 +1257,6 @@ export function ComposerIsland({
                 }}
                 aria-disabled={recoveryLocked}
               >
-                {!isSideChat ? (
-                  <ComposerRoleStrip
-                    sessionId={session.id}
-                    settings={session.settings}
-                    disabled={sessionSettingsSaving || recoveryLocked}
-                    visible={visible && !nativePresentationSuspended && !inputTakeover}
-                    onOpenSessionSettings={onOpenSessionSettings}
-                  />
-                ) : null}
                 <div className="pact-composer-editing flex min-h-16 w-full flex-col gap-1.5">
                   {!planPanelExpanded && reviewRepairSelection ? (
                     <div
@@ -1328,6 +1369,14 @@ export function ComposerIsland({
                     onRemove={(terminalId) => onRemoveComposerTerminalAttachment?.(terminalId)}
                     onFocusTerminal={onFocusTerminal}
                   />
+
+                  {!planPanelExpanded && quoteChip ? (
+                    <ComposerQuoteChipBar
+                      quoteChip={quoteChip}
+                      disabled={composerDisabled || sending || inputTakeover}
+                      onRemoveQuoteChip={onRemoveQuoteChip}
+                    />
+                  ) : null}
 
                   <ConversationImages
                     sessionId={session.id}
@@ -2045,11 +2094,22 @@ export function ComposerIsland({
                     </button>
                   ) : null}
 
-                  <div className="ml-auto flex shrink-0 items-center gap-1.5">
+                  {!isSideChat ? (
+                    <ComposerRoleStrip
+                      sessionId={session.id}
+                      settings={session.settings}
+                      disabled={sessionSettingsSaving || recoveryLocked}
+                      insertDisabled={composerDisabled || inputTakeover}
+                      visible={visible && !nativePresentationSuspended && !inputTakeover}
+                      onOpenSessionSettings={onOpenSessionSettings}
+                      onInsertRoleMention={handleInsertRoleMention}
+                    />
+                  ) : null}
+
+                  <div className="ml-auto flex shrink-0 items-center gap-1.5 pl-2">
                     <SessionUsageControl
                       sessionId={session.id}
                       usage={sessionUsage}
-                      targetRoleId={usageTargetRoleId}
                       isSideChat={isSideChat}
                       visible={visible && !nativePresentationSuspended && !inputTakeover}
                       onRefresh={onRefreshSessionUsage}

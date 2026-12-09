@@ -1,4 +1,4 @@
-import { MessageCirclePlus, MessagesSquare } from 'lucide-react'
+import { MessageCirclePlus, MessagesSquare, Sparkles } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 
 import { useI18n } from '../../i18n/LocaleProvider'
@@ -38,6 +38,8 @@ interface MessageSelectionSurfaceProps {
   messageId?: string | undefined
   onCreateComment?: ((selection: MessageTextSelection) => void) | undefined
   onAskInSideChat?: ((selection: MessageTextSelection) => void) | undefined
+  independentCheckRoleSlug?: string | undefined
+  onIndependentCheck?: ((selection: MessageTextSelection) => void) | undefined
   documentSelection?: DocumentSelectionAdapter | undefined
 }
 
@@ -626,7 +628,7 @@ function DocumentSelectionSurface({
         <button
           ref={actionRef}
           type="button"
-          className="absolute z-10 inline-flex h-8 w-32 items-center justify-center gap-1.5 whitespace-nowrap rounded-control bg-surface-inverse px-2.5 text-caption font-medium text-inverse shadow-popover transition-[filter] duration-150 ease-out-pact hover:brightness-95 active:brightness-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+          className="absolute z-10 inline-flex h-8 w-32 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-control bg-surface-inverse px-2.5 text-caption font-medium text-inverse shadow-popover transition-[filter] duration-150 ease-out-pact hover:brightness-95 active:brightness-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
           style={{ left: view.left, top: view.top }}
           aria-label={t('conversation.selection.comment_aria')}
           onPointerDown={(event) => event.preventDefault()}
@@ -675,6 +677,8 @@ function NativeMessageSelectionSurface({
   messageId,
   onCreateComment,
   onAskInSideChat,
+  independentCheckRoleSlug,
+  onIndependentCheck,
 }: MessageSelectionSurfaceProps): React.JSX.Element {
   const { t } = useI18n()
   const hostRef = useRef<HTMLDivElement>(null)
@@ -784,7 +788,10 @@ function NativeMessageSelectionSurface({
     }
   }, [selection])
 
-  const hasActions = Boolean(messageId && (onCreateComment || onAskInSideChat))
+  const showIndependentCheck = Boolean(onIndependentCheck && independentCheckRoleSlug)
+  const hasActions = Boolean(
+    messageId && (onCreateComment || onAskInSideChat || showIndependentCheck),
+  )
   const open = Boolean(selection && hasActions)
   const coords = selection ?? lastCoords
 
@@ -804,12 +811,12 @@ function NativeMessageSelectionSurface({
           data-open={open ? 'true' : 'false'}
           inert={!open}
           aria-hidden={!open}
-          className="pact-selection-surface-actions absolute z-10 h-8 items-center rounded-control bg-surface-inverse p-0.5 text-inverse shadow-popover"
+          className="pact-selection-surface-actions absolute z-10 h-8 items-center overflow-hidden rounded-control bg-surface-inverse p-0 text-inverse shadow-popover"
           style={{ left: coords.left, top: coords.top }}
         >
           {onCreateComment ? (
             <button
-              className="inline-flex h-7 items-center justify-center gap-1.5 whitespace-nowrap rounded-[calc(var(--radius-control)-2px)] px-2.5 text-caption font-medium text-inverse transition-[filter] duration-150 ease-out-pact hover:brightness-95 active:brightness-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+              className="inline-flex h-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap px-2.5 text-caption font-medium text-inverse transition-colors duration-150 ease-out-pact hover:bg-current/8 active:bg-current/14 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
               type="button"
               aria-label={t('conversation.selection.comment_aria')}
               title={t('conversation.selection.comment_aria')}
@@ -829,18 +836,18 @@ function NativeMessageSelectionSurface({
             >
               <MessageCirclePlus
                 aria-hidden="true"
-                className="size-4 shrink-0"
+                className="size-3.5 shrink-0"
                 strokeWidth={1.75}
               />
-              {t('file.comment.add')}
+              {t('conversation.selection.comment_short')}
             </button>
           ) : null}
           {onCreateComment && onAskInSideChat ? (
-            <span aria-hidden="true" className="mx-0.5 h-4 w-px bg-current/20" />
+            <span aria-hidden="true" className="h-4 w-px shrink-0 bg-current/15" />
           ) : null}
           {onAskInSideChat ? (
             <button
-              className="inline-flex h-7 items-center justify-center gap-1.5 whitespace-nowrap rounded-[calc(var(--radius-control)-2px)] px-2.5 text-caption font-medium text-inverse transition-[filter] duration-150 ease-out-pact hover:brightness-95 active:brightness-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+              className="inline-flex h-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap px-2.5 text-caption font-medium text-inverse transition-colors duration-150 ease-out-pact hover:bg-current/8 active:bg-current/14 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
               type="button"
               aria-label={t('conversation.selection.ask_side_chat')}
               title={t('conversation.selection.ask_side_chat')}
@@ -858,8 +865,44 @@ function NativeMessageSelectionSurface({
                 setSelection(undefined)
               }}
             >
-              <MessagesSquare aria-hidden="true" className="size-4 shrink-0" strokeWidth={1.75} />
-              {t('conversation.selection.ask_side_chat')}
+              <MessagesSquare aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.75} />
+              {t('conversation.selection.side_chat_short')}
+            </button>
+          ) : null}
+          {showIndependentCheck && (onCreateComment || onAskInSideChat) ? (
+            <span aria-hidden="true" className="h-4 w-px shrink-0 bg-current/15" />
+          ) : null}
+          {showIndependentCheck && independentCheckRoleSlug && onIndependentCheck ? (
+            <button
+              data-pact-selection-independent-check={independentCheckRoleSlug}
+              className="inline-flex h-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap px-2.5 text-caption font-medium text-inverse transition-colors duration-150 ease-out-pact hover:bg-current/8 active:bg-current/14 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
+              type="button"
+              aria-label={t('conversation.selection.independent_check', {
+                slug: independentCheckRoleSlug,
+              })}
+              title={t('conversation.selection.independent_check', {
+                slug: independentCheckRoleSlug,
+              })}
+              onMouseDown={(event) => event.preventDefault()}
+              onMouseUp={(event) => event.stopPropagation()}
+              onKeyUp={(event) => event.stopPropagation()}
+              onClick={() => {
+                if (!selection) return
+                onIndependentCheck({
+                  messageId,
+                  startOffset: selection.startOffset,
+                  endOffset: selection.endOffset,
+                  quote: selection.quote,
+                })
+                setSelection(undefined)
+              }}
+            >
+              <Sparkles aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.85} />
+              <span className="max-w-[140px] truncate">
+                {t('conversation.selection.independent_check_short', {
+                  slug: independentCheckRoleSlug,
+                })}
+              </span>
             </button>
           ) : null}
         </div>

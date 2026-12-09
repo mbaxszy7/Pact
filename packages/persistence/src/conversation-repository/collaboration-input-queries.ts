@@ -434,9 +434,12 @@ export function receiveCollaborationInput(
       .from(sessions)
       .where(eq(sessions.id, input.sessionId))
       .get()
+    const freezeDrafts = input.freezeDrafts ?? true
     if (
       !session ||
-      (!isExternalOrigin && session.commentsRevision !== input.expectedCommentsRevision)
+      (!isExternalOrigin &&
+        freezeDrafts &&
+        session.commentsRevision !== input.expectedCommentsRevision)
     )
       throw new RunOperationConflictError('Comment drafts changed before receipt.')
     if (
@@ -446,7 +449,6 @@ export function receiveCollaborationInput(
         collaboration(repo, input.sessionId)?.status === 'complete')
     )
       throw new RunOperationConflictError('The queue is disabled. Your draft was preserved.')
-    const freezeDrafts = input.freezeDrafts ?? true
     if (!freezeDrafts && input.commentIds.length)
       throw new RunOperationConflictError(
         'A preserved draft cannot also be included in this message.',
@@ -706,6 +708,20 @@ export function receiveCollaborationInput(
           : undefined
     const frozenPlanReviewerRoleId =
       prefix.pact === 'plan' && explicitRole ? explicitRole.id : undefined
+    const frozenParallelTargets =
+      prefix.roleSlugs && prefix.roleSlugs.length > 1 && !prefix.pact && !prefix.btw
+        ? (() => {
+            const resolved = prefix.roleSlugs
+              .map((slug) => activeRoles.find((r) => r.slug === slug))
+              .filter(
+                (r): r is (typeof activeRoles)[number] =>
+                  r !== undefined && r.capability === 'read_only',
+              )
+            return resolved.length === prefix.roleSlugs.length
+              ? resolved.map((r) => ({ roleId: r.id, roleSlug: r.slug, agentId: r.agentId }))
+              : undefined
+          })()
+        : undefined
     const metadata = JSON.stringify({
       workflowCommand,
       ...(inTaskReview ? { inTaskReview: true } : {}),
@@ -721,6 +737,8 @@ export function receiveCollaborationInput(
       ...(frozenTargetRoleId ? { targetRoleId: frozenTargetRoleId } : {}),
       ...(frozenTargetRoleSlug ? { targetRoleSlug: frozenTargetRoleSlug } : {}),
       ...(frozenTargetRoleCapability ? { targetRoleCapability: frozenTargetRoleCapability } : {}),
+      ...(frozenParallelTargets ? { parallelTargets: frozenParallelTargets } : {}),
+      ...(input.contextMode ? { contextMode: input.contextMode } : {}),
       ...(frozenPlanReviewerRoleId ? { planReviewerRoleId: frozenPlanReviewerRoleId } : {}),
       replyToDecision: input.replyToDecision,
       replaceTask: input.replaceTask,

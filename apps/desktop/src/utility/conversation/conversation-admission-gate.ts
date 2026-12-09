@@ -58,6 +58,7 @@ export class ConversationAdmissionGate {
           (owner.sessionId === sessionId || owner.sourceSessionId === sessionId),
       ) ||
       this.core.activeExecutions.has(sessionId) ||
+      this.core.sendAndSteer.hasDirectFanout(sessionId) ||
       this.core.preparingContinuations.has(sessionId) ||
       Boolean(
         allowUnresolvedArchive
@@ -85,8 +86,9 @@ export class ConversationAdmissionGate {
 
   /** All new execution admissions share this gate; confirmed work permits explicit Send. */
   hasBlockingBackgroundWork(sessionId: string): boolean {
-    const activeExecution = this.core.activeExecutions.get(sessionId)
-    if (activeExecution?.cancelledByUser) return true
+    const activeExecutions = this.core.activeExecutions.forSession(sessionId)
+    if (activeExecutions.some((entry) => entry.cancelledByUser)) return true
+    const activeRunIds = new Set(activeExecutions.map((entry) => entry.run.id))
     const contexts = this.core.conversations.nativeContexts(sessionId)
     const hasBlockedContext = contexts.some((binding) => {
       const latest = this.core.conversations.latestAgentRun(
@@ -120,7 +122,7 @@ export class ConversationAdmissionGate {
     })
     if (hasBlockedContext) return true
     const unsettledCold = this.core.conversations.unsettledColdNativeRun(sessionId)
-    if (unsettledCold && unsettledCold.id !== activeExecution?.run.id) {
+    if (unsettledCold && !activeRunIds.has(unsettledCold.id)) {
       const owner = this.core.nativeObservations.get(unsettledCold.id)
       const activeColdWork = Boolean(
         owner?.adapter.hasActiveBackgroundWork?.(unsettledCold.id) &&
@@ -142,7 +144,7 @@ export class ConversationAdmissionGate {
       const latest =
         this.core.conversations.unacknowledgedNativeRun(sessionId, agentId) ??
         this.core.conversations.latestAgentRun(sessionId, agentId)
-      if (!latest || latest.id === activeExecution?.run.id) return false
+      if (!latest || activeRunIds.has(latest.id)) return false
       return (
         ['pending', 'unknown'].includes(latest.nativeEffectsState ?? '') ||
         (['not_sent', 'rejected'].includes(latest.dispatchPhase ?? '') &&
@@ -379,8 +381,8 @@ export class ConversationAdmissionGate {
     }
     addRun(this.core.conversations.unacknowledgedNativeRun(sessionId))
     addRun(this.core.conversations.unsettledColdNativeRun(sessionId))
-    const activeExecution = this.core.activeExecutions.get(sessionId)
-    if (activeExecution) {
+    const activeSessionExecutions = this.core.activeExecutions.forSession(sessionId)
+    for (const activeExecution of activeSessionExecutions) {
       addRun(this.core.conversations.findRun(activeExecution.run.id) ?? activeExecution.run)
     }
     const runs: Array<AgentRun | undefined> = [...runById.values()]
@@ -394,7 +396,7 @@ export class ConversationAdmissionGate {
       }
       return !this.core.conversations.hasCompleteResponse(run.id) ? [run.id] : []
     })
-    const stoppingRunId = activeExecution?.cancelledByUser ? activeExecution.run.id : undefined
+    const stoppingRunId = activeSessionExecutions.find((entry) => entry.cancelledByUser)?.run.id
     const projection = activeRoleIds
       ? projectSessionIssues(sessionId, contexts, runs, cursors, incomplete, rebuildOperations, {
           isArchivedRejection: isCodexArchivedSessionRejection,
@@ -458,7 +460,10 @@ export class ConversationAdmissionGate {
         issue.title = `Checking ${agentDisplayName(issue.agentId)} session`
         issue.reason = ''
       }
-      if (activeExecution && issue.runId === activeExecution.run.id && issue.action !== 'none') {
+      if (
+        activeSessionExecutions.some((entry) => entry.run.id === issue.runId) &&
+        issue.action !== 'none'
+      ) {
         issue.action = 'none'
       }
       issue.abandon ||= this.core.conversations.bindingHasUnsettledWork(
@@ -468,9 +473,10 @@ export class ConversationAdmissionGate {
         issue.roleId,
       )
     }
-    if (activeExecution?.cancelledByUser) {
+    const stoppingExecution = activeSessionExecutions.find((entry) => entry.cancelledByUser)
+    if (stoppingExecution) {
       if (projection.inputGate === 'open') projection.inputGate = 'send_blocked'
-      projection.stoppingAgentId = activeExecution.run.agentId
+      projection.stoppingAgentId = stoppingExecution.run.agentId
     } else if (projection.inputGate === 'open' && this.hasBlockingBackgroundWork(sessionId)) {
       projection.inputGate = 'send_blocked'
     }

@@ -1,0 +1,4 @@
+ALTER TABLE `session_control_actions` ADD `reply_to_caller` integer DEFAULT false NOT NULL;--> statement-breakpoint
+ALTER TABLE `session_control_actions` ADD `reply_delivered_at` text;--> statement-breakpoint
+CREATE INDEX `session_control_actions_target_source_created_idx` ON `session_control_actions` (`target_session_id`,`source_session_id`,`created_at`) WHERE "session_control_actions"."target_session_id" IS NOT NULL;--> statement-breakpoint
+CREATE INDEX `session_control_actions_pending_reply_idx` ON `session_control_actions` (`target_session_id`,`reply_to_caller`) WHERE "session_control_actions"."reply_to_caller" = 1 AND "session_control_actions"."reply_delivered_at" IS NULL AND "session_control_actions"."target_session_id" IS NOT NULL;

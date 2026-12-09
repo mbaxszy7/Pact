@@ -23,6 +23,7 @@ import {
   collaborationActor,
   LEAD_ROLE_ID,
   parseComposerCommandPrefix,
+  resolveActiveRoles,
   resolveAdvisorRole,
   resolveRoleById,
 } from '@pact/contracts'
@@ -69,10 +70,12 @@ import {
   nativeInputRequests,
 } from './conversation-window'
 import { CurrentPlanPanel } from './CurrentPlanPanel'
+import { DelegationClarificationDock } from './DelegationClarificationDock'
 import { DelegationProposalBar } from './DelegationProposalBar'
 import { EditorialMessageItem } from './EditorialMessageItem'
 import { ImageGallery } from './ImageGallery'
 import { LeadHandoffBar } from './LeadHandoffBar'
+import { LinkedChildPermissionDock } from './LinkedChildPermissionDock'
 import { useLoopBreakerControl } from './LoopBreakerBar'
 import { NativePermissionCard } from './NativePermissionCard'
 import { ActiveReviewDock } from './ReviewFindingsCard'
@@ -175,6 +178,13 @@ export interface ConversationViewProps {
   onSaveCommentDraft: ConversationFlow['saveCommentDraft']
   onRemoveCommentDraft: (commentId: string) => Promise<boolean>
   onStop: ConversationFlow['stop']
+  onStopSpecialistRun?: ((runId: string) => Promise<boolean>) | undefined
+  selectedSpecialistRunId?: string | undefined
+  onSelectSpecialistRun?: ((runId: string) => void) | undefined
+  selectedLinkedActionId?: string | undefined
+  onInspectLinkedWorktree?:
+    | ((action: import('@pact/contracts').SessionControlActionSummary) => void)
+    | undefined
   onRebuildNativeContext: ConversationFlow['rebuildNativeContext']
   onCheckNativeContext: ConversationFlow['checkNativeContext']
   onUndoWorkspaceChanges: (changeSetId: string) => Promise<boolean>
@@ -197,6 +207,7 @@ export interface ConversationViewProps {
         delegationId: string,
         decision: RoleDelegationDecision,
         expectedApprovalKind?: RoleDelegationApprovalKind,
+        answer?: string,
       ) => Promise<boolean>)
     | undefined
   onOpenWorkspaceChanges: (
@@ -299,6 +310,11 @@ export function ConversationView({
   onSaveCommentDraft,
   onRemoveCommentDraft,
   onStop,
+  onStopSpecialistRun,
+  selectedSpecialistRunId,
+  onSelectSpecialistRun,
+  selectedLinkedActionId,
+  onInspectLinkedWorktree,
   onRebuildNativeContext,
   onCheckNativeContext,
   onUndoWorkspaceChanges,
@@ -497,20 +513,28 @@ export function ConversationView({
     sameDecision(history.decisionDraft?.reference, decisionReply.reference) &&
     hasDecisionAnswers(history.decisionDraft),
   )
-  const latestRunRoleId = latestRun?.roleId ?? LEAD_ROLE_ID
+  const newestActiveSnapshotRun = [...(snapshot?.runs ?? [])]
+    .toReversed()
+    .find(
+      (run) =>
+        run.controlDisposition !== 'abandoned' &&
+        ['starting', 'running', 'recovering'].includes(run.status),
+    )
+  const effectiveActiveCandidate = newestActiveSnapshotRun ?? latestRun
+  const effectiveActiveRoleId = effectiveActiveCandidate?.roleId ?? LEAD_ROLE_ID
   const activeRun =
-    latestRun &&
-    latestRun.controlDisposition !== 'abandoned' &&
-    ['starting', 'running', 'recovering'].includes(latestRun.status) &&
-    (latestRun.rolePersistence === 'ephemeral_cold' ||
+    effectiveActiveCandidate &&
+    effectiveActiveCandidate.controlDisposition !== 'abandoned' &&
+    ['starting', 'running', 'recovering'].includes(effectiveActiveCandidate.status) &&
+    (effectiveActiveCandidate.rolePersistence === 'ephemeral_cold' ||
       !(snapshot?.nativeContexts ?? []).some(
         (context) =>
-          context.agentId === latestRun.agentId &&
-          (context.roleId ?? LEAD_ROLE_ID) === latestRunRoleId &&
+          context.agentId === effectiveActiveCandidate.agentId &&
+          (context.roleId ?? LEAD_ROLE_ID) === effectiveActiveRoleId &&
           context.continuationState &&
           !['responding', 'waiting_user'].includes(context.continuationState),
       ))
-      ? latestRun
+      ? effectiveActiveCandidate
       : undefined
 
   const sessionIssues = snapshot?.sessionIssues
@@ -1015,6 +1039,13 @@ export function ConversationView({
     replacementFailed,
     editorValue,
     pactCommandHint,
+    cleanBriefTargetRoleSlug,
+    parallelReadOnlyRoleSlugs,
+    cleanBriefEnabled,
+    toggleCleanBrief,
+    quoteChip,
+    clearQuoteChip,
+    startIndependentCheck,
     dismissMentionMenu,
     acceptComposerDocument,
     cursorChanged,
@@ -1104,10 +1135,8 @@ export function ConversationView({
 
   const sessionUsage = useSessionUsage({
     session,
-    isSideChat,
     latestRun,
     activeRun,
-    resolvedComposerRoute,
   })
   const loopBreaker = useLoopBreakerControl({
     sessionId: session.id,
@@ -1161,12 +1190,39 @@ export function ConversationView({
     />
   )
 
+  const pendingClarificationDelegation = !isSideChat
+    ? snapshot?.delegations?.find((entry) => entry.clarification?.status === 'pending_user')
+    : undefined
   const awaitingDelegation = !isSideChat
-    ? snapshot?.delegations?.find((entry) => entry.status === 'awaiting_approval')
+    ? snapshot?.delegations?.find(
+        (entry) =>
+          entry.status === 'awaiting_approval' && entry.clarification?.status !== 'pending_user',
+      )
     : undefined
   const awaitingDelegationRole = awaitingDelegation
     ? resolveRoleById(session.settings.roles, awaitingDelegation.targetRoleId)
     : undefined
+  const pendingLinkedChildAction = !isSideChat
+    ? snapshot?.sessionControlActions?.find(
+        (entry) => !entry.targetDeleted && Boolean(entry.liveTarget?.pendingPermission),
+      )
+    : undefined
+
+  const independentCheckRoleSlug = useMemo(() => {
+    if (isSideChat || unfinishedTask) return undefined
+    const activeRoles = resolveActiveRoles(session.settings.roles)
+    const advisor = resolveAdvisorRole(activeRoles)
+    if (advisor && advisor.capability === 'read_only') return advisor.slug
+    return activeRoles.find((role) => role.capability === 'read_only')?.slug
+  }, [isSideChat, session.settings.roles, unfinishedTask])
+
+  const handleIndependentCheck = useCallback(
+    (selection: MessageTextSelection): void => {
+      if (!independentCheckRoleSlug) return
+      startIndependentCheck(selection, independentCheckRoleSlug)
+    },
+    [independentCheckRoleSlug, startIndependentCheck],
+  )
 
   const pendingLeadHandoffRun = useMemo(() => {
     if (isSideChat || session.status === 'archived') return undefined
@@ -1448,6 +1504,15 @@ export function ConversationView({
                           onCreateMessageComment={handleCreateMessageComment}
                           onCreatePlanComment={handleCreatePlanComment}
                           onAskInSideChat={onAskInSideChat}
+                          independentCheckRoleSlug={independentCheckRoleSlug}
+                          onIndependentCheck={
+                            independentCheckRoleSlug ? handleIndependentCheck : undefined
+                          }
+                          selectedSpecialistRunId={selectedSpecialistRunId}
+                          onSelectSpecialistRun={onSelectSpecialistRun}
+                          onStopSpecialistRun={onStopSpecialistRun}
+                          selectedLinkedActionId={selectedLinkedActionId}
+                          onInspectLinkedWorktree={onInspectLinkedWorktree}
                           onOpenSideChat={onOpenSideChat}
                           onOpenSession={onOpenSession}
                           resolveSideChatTitle={resolveSideChatTitle}
@@ -1604,7 +1669,7 @@ export function ConversationView({
           showStop={showStop}
           stopLabel={stopLabel}
           showSend={showSend}
-          hasDraft={hasDraft}
+          hasDraft={hasDraft || Boolean(quoteChip)}
           isBtwReady={isBtwReady}
           btwSubmitting={btwSubmitting}
           isMainRoute={isMainRoute}
@@ -1636,6 +1701,12 @@ export function ConversationView({
           composerReturnedInputOperationId={composerReturnedInputOperationId}
           editorValue={editorValue}
           pactCommandHint={pactCommandHint}
+          cleanBriefTargetRoleSlug={cleanBriefTargetRoleSlug}
+          parallelReadOnlyRoleSlugs={parallelReadOnlyRoleSlugs}
+          cleanBriefEnabled={cleanBriefEnabled}
+          onToggleCleanBrief={toggleCleanBrief}
+          quoteChip={quoteChip}
+          onRemoveQuoteChip={clearQuoteChip}
           handoffArriveKey={handoffArriveKey}
           lastMainSync={lastMainSync}
           draftComments={draftComments}
@@ -1727,12 +1798,27 @@ export function ConversationView({
             ) : undefined
           }
           delegationProposalBar={
-            awaitingDelegation && onRespondRoleDelegation ? (
+            pendingClarificationDelegation && onRespondRoleDelegation ? (
+              <DelegationClarificationDock
+                delegation={pendingClarificationDelegation}
+                disabled={!agentActionsEnabled || recoveryLocked || stopping}
+                onRespond={onRespondRoleDelegation}
+              />
+            ) : awaitingDelegation && onRespondRoleDelegation ? (
               <DelegationProposalBar
                 delegation={awaitingDelegation}
                 role={awaitingDelegationRole}
                 disabled={!agentActionsEnabled || recoveryLocked || stopping}
                 onRespond={onRespondRoleDelegation}
+              />
+            ) : pendingLinkedChildAction?.liveTarget?.pendingPermission ? (
+              <LinkedChildPermissionDock
+                action={pendingLinkedChildAction}
+                pendingPermission={pendingLinkedChildAction.liveTarget.pendingPermission}
+                disabled={!agentActionsEnabled || recoveryLocked || stopping}
+                onRespond={onRespondNativePermission}
+                onInspect={onInspectLinkedWorktree}
+                onOpenSession={onOpenSession}
               />
             ) : undefined
           }
@@ -1808,7 +1894,6 @@ export function ConversationView({
           onClearReviewRepairSelection={reviewRepair.clearSelection}
           fixSubmitting={reviewRepair.fixSubmitting}
           sessionUsage={sessionUsage.usage}
-          usageTargetRoleId={sessionUsage.targetRoleId}
           onRefreshSessionUsage={sessionUsage.refresh}
           onForkFromUsage={
             latestForkableMessageId

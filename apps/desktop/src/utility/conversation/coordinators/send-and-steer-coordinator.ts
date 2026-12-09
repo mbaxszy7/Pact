@@ -102,6 +102,34 @@ function fitTerminalSnapshotsJsonBudget(
   return terminalAttachmentSnapshotsSchema.parse(adjusted)
 }
 
+function resolveParallelReadOnlyRolesOrThrow(
+  settings: SessionSettings,
+  prefix: ReturnType<typeof parseComposerCommandPrefix>,
+): SessionRole[] {
+  const slugs = prefix.roleSlugs
+  if (!slugs || slugs.length < 2) return []
+  const activeRoles = resolveActiveRoles(settings.roles)
+  const resolved: SessionRole[] = []
+  for (const slug of slugs) {
+    const role = resolveRoleBySlug(activeRoles, slug)
+    if (!role) {
+      const retiredRole = settings.roles.find((r) => r.slug === slug && Boolean(r.retiredAt))
+      throw new RunOperationConflictError(
+        retiredRole
+          ? `@${slug} has been retired in this Session. Choose active read-only @roles; your draft was preserved.`
+          : `No active role named @${slug} is configured in this Session. Your draft was preserved.`,
+      )
+    }
+    if (role.capability !== 'read_only') {
+      throw new RunOperationConflictError(
+        `Parallel @ mentions support read-only roles only (@${role.slug} can edit files). Your draft was preserved.`,
+      )
+    }
+    resolved.push(role)
+  }
+  return resolved
+}
+
 function resolveComposerRoleOrThrow(
   settings: SessionSettings,
   prefix: ReturnType<typeof parseComposerCommandPrefix>,
@@ -128,7 +156,36 @@ function resolveComposerRoleOrThrow(
 }
 
 export class SendAndSteerCoordinator {
+  private readonly activeDirectFanouts = new Map<string, Set<AbortController>>()
+
   constructor(private readonly core: ConversationRuntimeCore) {}
+
+  activeDirectFanoutCount(): number {
+    let count = 0
+    for (const controllers of this.activeDirectFanouts.values()) {
+      count += controllers.size
+    }
+    return count
+  }
+
+  hasDirectFanout(sessionId: string): boolean {
+    const controllers = this.activeDirectFanouts.get(sessionId)
+    return Boolean(controllers && controllers.size > 0)
+  }
+
+  cancelDirectFanout(sessionId?: string): void {
+    if (sessionId !== undefined) {
+      const controllers = this.activeDirectFanouts.get(sessionId)
+      if (!controllers) return
+      this.activeDirectFanouts.delete(sessionId)
+      for (const controller of controllers) controller.abort()
+      return
+    }
+    for (const controllers of this.activeDirectFanouts.values()) {
+      for (const controller of controllers) controller.abort()
+    }
+    this.activeDirectFanouts.clear()
+  }
 
   async send(
     input: ConversationSendInput,
@@ -248,8 +305,19 @@ export class SendAndSteerCoordinator {
         )
       const inTaskReview = this.core.conversations.isInTaskReviewCommand(task, prefix.pact)
       let explicitRole: SessionRole | undefined
+      let parallelReadOnlyRoles: SessionRole[] = []
       if (targetSession && targetSession.status !== 'archived') {
-        explicitRole = resolveComposerRoleOrThrow(targetSession.settings, prefix)
+        parallelReadOnlyRoles = resolveParallelReadOnlyRolesOrThrow(targetSession.settings, prefix)
+        if (parallelReadOnlyRoles.length >= 2) {
+          if (targetSession.parentSessionId || task || prefix.pact || input.replyToDecision) {
+            throw new RunOperationConflictError(
+              'Parallel @ mentions are only available for regular messages in a main Session. Your draft was preserved.',
+            )
+          }
+          explicitRole = parallelReadOnlyRoles[0]
+        } else {
+          explicitRole = resolveComposerRoleOrThrow(targetSession.settings, prefix)
+        }
         const allowedAgents = new Set<RuntimeAgentId>(
           task && (!prefix.pact || inTaskReview)
             ? [task.owner, task.reviewer, ...(explicitRole ? [explicitRole.agentId] : [])]
@@ -270,6 +338,20 @@ export class SendAndSteerCoordinator {
         }
       }
       this.core.conversations.assertTaskReplacement(input, Boolean(prefix.pact) && !inTaskReview)
+      if (input.contextMode === 'clean_brief') {
+        const cleanBriefAllowed =
+          !targetSession?.parentSessionId &&
+          !task &&
+          !prefix.pact &&
+          !input.askOnly &&
+          !input.replyToDecision &&
+          Boolean(explicitRole && explicitRole.capability === 'read_only')
+        if (!cleanBriefAllowed) {
+          throw new RunOperationConflictError(
+            'Clean context mode is only available for direct messages to read-only roles. Your draft was preserved.',
+          )
+        }
+      }
       if (!prefix.pact && task?.kind === 'build') {
         throw new RunOperationConflictError(
           '/build has been retired; historical /build tasks are read-only. Start a new /plan or /review to replace it.',
@@ -290,6 +372,9 @@ export class SendAndSteerCoordinator {
         if (!session || session.status === 'archived')
           throw new RunOperationConflictError('The Session is unavailable.')
         const queuedExplicitRole = resolveComposerRoleOrThrow(session.settings, prefix)
+        if (!task && !prefix.pact && prefix.roleSlugs && prefix.roleSlugs.length >= 2) {
+          resolveParallelReadOnlyRolesOrThrow(session.settings, prefix)
+        }
         const [leadAgentId, advisorAgentId] = resolveSessionLeadAndAdvisor(session.settings)
         const requestedRoute = input.route ?? prefix.route
         const queuedActiveRoles = resolveActiveRoles(session.settings.roles)
@@ -566,6 +651,43 @@ export class SendAndSteerCoordinator {
     }
   }
 
+  async steerCrossSessionQueuedTarget(params: {
+    readonly sessionId: string
+    readonly inputId: string
+    readonly expectedQueueRevision: number
+  }): Promise<{ readonly outcome: 'steered' | 'refused' | 'unknown' | 'conflict' }> {
+    const operationId = randomUUID()
+    const result = await this.steerQueuedConversationMessage({
+      sessionId: params.sessionId,
+      inputId: params.inputId,
+      operationId,
+      expectedRevision: params.expectedQueueRevision,
+    })
+    const remaining = this.core.conversations.receivedCollaborationInput(params.sessionId)
+    if (!remaining || remaining.id !== params.inputId) {
+      return { outcome: result.ok ? 'steered' : 'conflict' }
+    }
+    if (remaining.queueState === 'unknown') {
+      return { outcome: 'unknown' }
+    }
+    return { outcome: result.ok ? 'refused' : 'conflict' }
+  }
+
+  canLiveSteerSession(sessionId: string): boolean {
+    if (this.core.disposed || this.core.gate.nativeQuitSealed()) return false
+    if (this.core.conversations.archives.blocksSession(sessionId)) return false
+    const execution = this.core.activeExecutions.get(sessionId)
+    if (!execution || execution.steering || execution.abortController.signal.aborted) return false
+    if (!execution.promptEnvelope || !execution.adapter?.steer) return false
+    const run = this.core.conversations.findRun(execution.run.id)
+    if (!run || run.status !== 'running' || run.dispatchPhase !== 'accepted') return false
+    if ((run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID || run.delegationId) return false
+    if (!run.nativeSessionId || !run.nativeTurnId) return false
+    const session = this.core.sessions.find(sessionId)
+    if (!session || run.agentId !== session.settings.lead.agentId) return false
+    return this.core.nativeObservations.has(run.id)
+  }
+
   async steerQueuedConversationMessage(
     input: ConversationQueueActionInput,
   ): Promise<RpcResult<ConversationPatch>> {
@@ -661,18 +783,24 @@ export class SendAndSteerCoordinator {
             queued.metadata.originCrossSession.sourcePermissionMode,
             queued.metadata.originCrossSession.sourceReadOnly === true,
           )
-          const targetRank = permissionModePrivilegeRank(
+          const targetSettingsRank = permissionModePrivilegeRank(
             targetSession?.settings.lead.permissionMode ?? 'ask',
             targetSession?.settings.lead.capability === 'read_only',
           )
-          if (targetRank > sourceRank) {
-            this.core.publish(
-              this.core.conversations.pauseConversationQueue(
-                sessionId,
-                'Received from a lower-permission session. Resume in this session when ready.',
-                'cross_session_permission',
-              ),
-            )
+          const activeRunRank = permissionModePrivilegeRank(
+            run.permissionMode ?? targetSession?.settings.lead.permissionMode ?? 'ask',
+            run.turnWriteAccess === 'read_only',
+          )
+          if (Math.max(targetSettingsRank, activeRunRank) > sourceRank) {
+            if (targetSettingsRank > sourceRank) {
+              this.core.publish(
+                this.core.conversations.pauseConversationQueue(
+                  sessionId,
+                  'Received from a lower-permission session. Resume in this session when ready.',
+                  'cross_session_permission',
+                ),
+              )
+            }
             throw new RunOperationConflictError(
               'Received from a lower-permission session. Resume in this session when ready.',
             )
@@ -950,6 +1078,7 @@ export class SendAndSteerCoordinator {
           (input.freezeDrafts ?? !options.preserveDraftComments) &&
         prior.returnedInputOperationId === input.returnedInputOperationId &&
         prior.queueReturnOperationId === input.queueReturnOperationId &&
+        (prior.contextMode ?? null) === (input.contextMode ?? null) &&
         isDeepStrictEqual(prior.replaceTask, input.replaceTask) &&
         prior.commentIds.length === input.commentIds.length &&
         prior.commentIds.every((id, index) => id === input.commentIds[index])
@@ -1146,8 +1275,25 @@ export class SendAndSteerCoordinator {
     const explicitRoute = input.route ?? prePrefix.route
     if (options.collaboration) {
       extraRequiredAgents.push(options.collaboration.actor)
+    } else if (options.queuedParallelTargets && options.queuedParallelTargets.length >= 2) {
+      for (const target of options.queuedParallelTargets) {
+        extraRequiredAgents.push(target.agentId)
+      }
     } else if (options.queuedRoute && 'agentId' in options.queuedRoute) {
       extraRequiredAgents.push(options.queuedRoute.agentId)
+      if (prePrefix.roleSlugs && prePrefix.roleSlugs.length >= 2 && preSession) {
+        const preActiveRoles = resolveActiveRoles(preSession.settings.roles)
+        for (const slug of prePrefix.roleSlugs) {
+          const targetRole = resolveRoleBySlug(preActiveRoles, slug)
+          if (targetRole) extraRequiredAgents.push(targetRole.agentId)
+        }
+      }
+    } else if (prePrefix.roleSlugs && prePrefix.roleSlugs.length >= 2 && preSession) {
+      const preActiveRoles = resolveActiveRoles(preSession.settings.roles)
+      for (const slug of prePrefix.roleSlugs) {
+        const targetRole = resolveRoleBySlug(preActiveRoles, slug)
+        if (targetRole) extraRequiredAgents.push(targetRole.agentId)
+      }
     } else if (prePrefix.roleSlug && preSession) {
       const targetRole = resolveRoleBySlug(
         resolveActiveRoles(preSession.settings.roles),
@@ -1485,19 +1631,46 @@ export class SendAndSteerCoordinator {
         if (binding && binding.continuationState !== 'ready')
           return this.core.nativeRecoveryRequired()
       }
+      const isPreDirectFanout = Boolean(
+        !isCrossSession &&
+        !options.collaboration &&
+        !context.value.session.parentSessionId &&
+        ((options.queuedParallelTargets && options.queuedParallelTargets.length >= 2) ||
+          (commandPrefix.roleSlugs && commandPrefix.roleSlugs.length >= 2)),
+      )
       const preparing = this.core.preparingSends.get(input.clientMessageId)
       if (preparing?.controller === controller) preparing.protectedAgentId = agentId
-      const adapter = await this.core.adapterFor(
-        input.sessionId,
-        agentId,
-        context.value.executablePaths[agentId],
-        controller.signal,
-        context.value.projectDirectory,
-      )
+      const adapter = isPreDirectFanout
+        ? undefined
+        : await this.core.adapterFor(
+            input.sessionId,
+            agentId,
+            context.value.executablePaths[agentId],
+            controller.signal,
+            context.value.projectDirectory,
+          )
       const nativeContext =
         rolePersistence === 'persistent'
           ? this.core.conversations.nativeContext(input.sessionId, agentId, roleConfig.roleId)
           : undefined
+      const effectiveContextMode =
+        input.contextMode === 'clean_brief' ? ('clean_brief' as const) : input.contextMode
+      if (effectiveContextMode === 'clean_brief') {
+        const cleanBriefEligible =
+          !context.value.session.parentSessionId &&
+          !isCrossSession &&
+          !options.collaboration &&
+          !commandPrefix.pact &&
+          !input.askOnly &&
+          !input.replyToDecision &&
+          roleConfig.roleId !== LEAD_ROLE_ID &&
+          roleConfig.roleCapability === 'read_only'
+        if (!cleanBriefEligible) {
+          throw new RunOperationConflictError(
+            'Clean context mode is only available for direct messages to read-only roles. Your draft was preserved.',
+          )
+        }
+      }
       const handoff = await this.core.collectHandoff(
         input.sessionId,
         agentId,
@@ -1507,6 +1680,7 @@ export class SendAndSteerCoordinator {
         Boolean(options.collaboration || commandPrefix.pact),
         roleConfig.roleId,
         rolePersistence,
+        effectiveContextMode,
       )
       if (this.core.disposed) return this.core.shuttingDown()
       if (controller.signal.aborted)
@@ -1611,7 +1785,7 @@ export class SendAndSteerCoordinator {
       }
       this.core.contextBroker.assertPromptFitsBudget(prompt, agentId)
       if (!collaboration)
-        adapter.preflightPrompt?.({
+        adapter?.preflightPrompt?.({
           runId: input.clientMessageId,
           sessionId: input.sessionId,
           ...(nativeContext?.nativeSessionId
@@ -1804,8 +1978,46 @@ export class SendAndSteerCoordinator {
           )
         }
       }
+      const directFanoutRoles =
+        !isCrossSession &&
+        !collaboration &&
+        !context.value.session.parentSessionId &&
+        options.queuedParallelTargets &&
+        options.queuedParallelTargets.length >= 2
+          ? (() => {
+              const liveActiveRoles = resolveActiveRoles(effectiveSessionSettings.roles)
+              const resolved: SessionRole[] = []
+              for (const frozen of options.queuedParallelTargets) {
+                const liveRole = liveActiveRoles.find((r) => r.id === frozen.roleId)
+                if (
+                  !liveRole ||
+                  liveRole.capability !== 'read_only' ||
+                  liveRole.agentId !== frozen.agentId
+                ) {
+                  throw new RunOperationConflictError(
+                    `Target role @${frozen.roleSlug} changed or was retired while queued. Resume or edit it to retry.`,
+                  )
+                }
+                resolved.push(liveRole)
+              }
+              return resolved
+            })()
+          : !isCrossSession &&
+              !collaboration &&
+              !context.value.session.parentSessionId &&
+              commandPrefix.roleSlugs &&
+              commandPrefix.roleSlugs.length >= 2
+            ? resolveParallelReadOnlyRolesOrThrow(effectiveSessionSettings, commandPrefix)
+            : []
+      const directFanoutBatchId = directFanoutRoles.length >= 2 ? randomUUID() : undefined
       const started = this.core.conversations.beginRun({
         ...(options.receivedInputId ? { receivedInputId: options.receivedInputId } : {}),
+        ...(options.expectedReceivedQueueRevision !== undefined
+          ? { expectedReceivedQueueRevision: options.expectedReceivedQueueRevision }
+          : {}),
+        ...(options.expectedReceivedBodyInputId !== undefined
+          ? { expectedReceivedBodyInputId: options.expectedReceivedBodyInputId }
+          : {}),
         ...(collaboration ? { collaboration } : {}),
         expectedCollaborationRevision: options.expectedCollaborationRevision,
         collaborationActionReceiptId: options.collaborationActionReceiptId,
@@ -1840,6 +2052,8 @@ export class SendAndSteerCoordinator {
         roleCapability: effectiveRoleConfig.roleCapability,
         rolePersistence,
         turnWriteAccess,
+        ...(effectiveContextMode ? { contextMode: effectiveContextMode } : {}),
+        ...(directFanoutBatchId ? { fanoutBatchId: directFanoutBatchId } : {}),
         settingsRevision: effectiveSettingsRevision,
         model: effectiveRoleConfig.model,
         effort: effectiveRoleConfig.effort,
@@ -1879,13 +2093,172 @@ export class SendAndSteerCoordinator {
         const frozenSettingsForExecution =
           this.core.sessions.findSettingsRevision(input.sessionId, started.run.settingsRevision) ??
           effectiveSessionSettings
-        void this.core.executor.execute(
+        const firstExecution = this.core.executor.execute(
           started.run,
           prompt,
           context.value.projectDirectory,
           frozenSettingsForExecution,
           context.value.executablePaths,
         )
+        if (directFanoutBatchId && directFanoutRoles.length >= 2) {
+          const siblingRoles = directFanoutRoles.slice(1)
+          const fanoutController = new AbortController()
+          let sessionControllers = this.activeDirectFanouts.get(input.sessionId)
+          if (!sessionControllers) {
+            sessionControllers = new Set()
+            this.activeDirectFanouts.set(input.sessionId, sessionControllers)
+          }
+          sessionControllers.add(fanoutController)
+          const launchSibling = async (
+            siblingRole: SessionRole,
+          ): Promise<{ readonly completion: Promise<void> } | undefined> => {
+            if (
+              fanoutController.signal.aborted ||
+              this.core.disposed ||
+              this.core.gate.nativeQuitSealed() ||
+              this.core.conversations.nativeRecoveryBlocksInput(input.sessionId)
+            ) {
+              return undefined
+            }
+            const sibHandoff = await this.core.collectHandoff(
+              input.sessionId,
+              siblingRole.agentId,
+              fanoutController.signal,
+              undefined,
+              undefined,
+              false,
+              siblingRole.id,
+              'ephemeral_cold',
+              effectiveContextMode,
+            )
+            if (
+              fanoutController.signal.aborted ||
+              this.core.disposed ||
+              this.core.gate.nativeQuitSealed() ||
+              this.core.conversations.nativeRecoveryBlocksInput(input.sessionId)
+            ) {
+              return undefined
+            }
+            const sibPrompt = this.promptEnvelope(
+              input.sessionId,
+              { id: started.run.userMessageId, content: input.content },
+              drafts,
+              sibHandoff,
+              this.core.conversations.resolveMessageImages(
+                input.sessionId,
+                input.imageIds ?? [],
+                options.imageOwnerKey,
+              ),
+              options.imageOwnerKey,
+            )
+            sibPrompt.targetAgentId = siblingRole.agentId
+            sibPrompt.inputBatchRef = prompt.inputBatchRef
+            if (prompt.terminalAttachments?.length) {
+              sibPrompt.terminalAttachments = prompt.terminalAttachments
+            }
+            if (prompt.sessionWorktreeBranch !== undefined) {
+              sibPrompt.sessionWorktreeBranch = prompt.sessionWorktreeBranch
+            }
+            const sibStarted = this.core.conversations.beginDirectFanoutSiblingRun({
+              sessionId: input.sessionId,
+              userMessageId: started.run.userMessageId,
+              fanoutBatchId: directFanoutBatchId,
+              roleId: siblingRole.id,
+              roleSlug: siblingRole.slug,
+              roleDisplayName: siblingRole.displayName,
+              agentId: siblingRole.agentId,
+              model: siblingRole.model,
+              effort: siblingRole.effort,
+              speed: siblingRole.speed ?? 'native',
+              settingsRevision: started.run.settingsRevision,
+              contextMode: effectiveContextMode,
+              handoffSourceRefs: sibHandoff.sourceRefs,
+            })
+            this.core.publish(sibStarted.patch)
+            try {
+              return {
+                completion: this.core.executor.execute(
+                  sibStarted.run,
+                  sibPrompt,
+                  context.value.projectDirectory,
+                  frozenSettingsForExecution,
+                  context.value.executablePaths,
+                ),
+              }
+            } catch (execError) {
+              const message =
+                execError instanceof Error
+                  ? execError.message.slice(0, 240)
+                  : 'Parallel specialist execution failed to start.'
+              this.core.publish(
+                this.core.conversations.failRun(sibStarted.run.id, 'protocol_error', message, true),
+              )
+              return undefined
+            }
+          }
+          void (async () => {
+            const inFlight = new Set<Promise<void>>()
+            const trackExecution = (exec: Promise<void>): void => {
+              const tracked = exec
+                .catch(() => undefined)
+                .finally(() => {
+                  inFlight.delete(tracked)
+                })
+              inFlight.add(tracked)
+            }
+            trackExecution(firstExecution)
+            const waitForCapacity = async (): Promise<boolean> => {
+              for (;;) {
+                if (
+                  fanoutController.signal.aborted ||
+                  this.core.disposed ||
+                  this.core.gate.nativeQuitSealed()
+                ) {
+                  return false
+                }
+                const available = Math.max(
+                  0,
+                  MAX_AGENT_OPERATIONS - this.core.gate.operationCount(),
+                )
+                const sessionActive = this.core.activeExecutions.forSession(input.sessionId).length
+                const canAdmit = sessionActive === 0 ? available >= 1 : available >= 2
+                if (canAdmit || inFlight.size === 0) return true
+                // oxlint-disable-next-line no-await-in-loop -- Bounded sleep until capacity frees or fan-out aborts.
+                await new Promise<void>((resolve) => {
+                  const onFanoutAbort = () => {
+                    clearTimeout(timer)
+                    resolve()
+                  }
+                  const timer = setTimeout(() => {
+                    fanoutController.signal.removeEventListener('abort', onFanoutAbort)
+                    resolve()
+                  }, 250)
+                  timer.unref?.()
+                  fanoutController.signal.addEventListener('abort', onFanoutAbort, { once: true })
+                })
+              }
+            }
+            const drainSibling = async (index: number): Promise<void> => {
+              if (index >= siblingRoles.length) return
+              const ready = await waitForCapacity()
+              if (!ready) return
+              const launched = await launchSibling(siblingRoles[index]!).catch(() => undefined)
+              if (launched) {
+                trackExecution(launched.completion)
+              }
+              await drainSibling(index + 1)
+            }
+            try {
+              await drainSibling(0)
+            } finally {
+              const currentSet = this.activeDirectFanouts.get(input.sessionId)
+              currentSet?.delete(fanoutController)
+              if (currentSet && currentSet.size === 0) {
+                this.activeDirectFanouts.delete(input.sessionId)
+              }
+            }
+          })()
+        }
       }
       return { ok: true, value: started.patch }
     } catch (error) {

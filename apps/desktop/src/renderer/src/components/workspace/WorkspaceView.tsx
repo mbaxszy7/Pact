@@ -67,11 +67,13 @@ import {
 } from '../conversation/CheckpointRestoreModal'
 import { nativeRecoveryTargets } from '../conversation/conversation-window'
 import { ConversationView, type ConversationViewProps } from '../conversation/ConversationView'
+import { LinkedWorktreeDetailPanel } from '../conversation/LinkedWorktreeDetailPanel'
 import { RichPreviewInspectorPanel } from '../conversation/rich-media/RichPreviewInspectorPanel'
 import {
   SkillDocumentPanel,
   type SkillDocumentPanelState,
 } from '../conversation/SkillDocumentPanel'
+import { SpecialistDetailPanel } from '../conversation/SpecialistDetailPanel'
 import { ProjectFilePanel } from '../project-file/ProjectFilePanel'
 import {
   WorkspaceChangesPanel,
@@ -302,6 +304,7 @@ interface WorkspaceViewProps {
       }
     | undefined
   onStopRun: ConversationFlow['stop']
+  onStopSpecialistRun?: ((runId: string) => Promise<boolean>) | undefined
   onRebuildNativeContext: ConversationFlow['rebuildNativeContext']
   onCheckNativeContext: ConversationFlow['checkNativeContext']
   onUndoWorkspaceChanges: (changeSetId: string) => Promise<boolean>
@@ -321,6 +324,7 @@ interface WorkspaceViewProps {
         delegationId: string,
         decision: import('@pact/contracts').RoleDelegationDecision,
         expectedApprovalKind?: import('@pact/contracts').RoleDelegationApprovalKind,
+        answer?: string,
       ) => Promise<boolean>)
     | undefined
   onRevokeDelegationPolicy?:
@@ -380,6 +384,12 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   }>()
   const [planHost, setPlanHost] = useState<HTMLDivElement | null>(null)
   const [requestedTab, setRequestedTab] = useState<ContextInspectorTab>('plan')
+  const [inspectedSpecialist, setInspectedSpecialist] = useState<
+    { readonly sessionId: string; readonly runId: string } | undefined
+  >()
+  const [inspectedLinkedAction, setInspectedLinkedAction] = useState<
+    { readonly sessionId: string; readonly actionId: string } | undefined
+  >()
   const [sideChatsMountedSessionId, setSideChatsMountedSessionId] = useState<string | undefined>()
   const [restoreRequest, setRestoreRequest] = useState<CheckpointRestoreRequest | undefined>()
   const [sessionDiffRefreshToken, setSessionDiffRefreshToken] = useState(0)
@@ -502,7 +512,24 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     selectedSession && !selectedSession.parentSessionId && props.sideChatsPanel,
   )
   const planAvailable = Boolean(selectedSession && planPane?.sessionId === selectedSession.id)
-  const rightContextOpen = props.sessionSettingsOpen || Boolean(props.sideChatsOpen) || previewOpen
+  const activeSpecialistRun =
+    selectedSession && inspectedSpecialist?.sessionId === selectedSession.id
+      ? props.conversation?.runs.find((run) => run.id === inspectedSpecialist.runId)
+      : undefined
+  const activeLinkedAction =
+    selectedSession && inspectedLinkedAction?.sessionId === selectedSession.id
+      ? props.conversation?.sessionControlActions?.find(
+          (entry) => entry.id === inspectedLinkedAction.actionId,
+        )
+      : undefined
+  const hasSpecialistPanel = Boolean(activeSpecialistRun)
+  const hasWorktreePanel = Boolean(activeLinkedAction)
+  const rightContextOpen =
+    props.sessionSettingsOpen ||
+    Boolean(props.sideChatsOpen) ||
+    previewOpen ||
+    hasSpecialistPanel ||
+    hasWorktreePanel
 
   // Track external panel arrivals synchronously during render so the sliding-pill tab follows immediately.
   const hasChangesPanel = Boolean(props.workspaceChangesPanel || uncommittedChangesOpen)
@@ -662,6 +689,8 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     if (props.projectFilePanel || props.skillDocumentPanel || props.richPreviewPanel)
       ids.push('file')
     if (props.sessionSettingsOpen) ids.push('settings')
+    if (hasSpecialistPanel) ids.push('specialist')
+    if (hasWorktreePanel) ids.push('worktree')
     return ids
   }, [
     selectedSession,
@@ -675,10 +704,14 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     props.skillDocumentPanel,
     props.richPreviewPanel,
     props.sessionSettingsOpen,
+    hasSpecialistPanel,
+    hasWorktreePanel,
   ])
 
   const effectiveActiveTab: ContextInspectorTab = useMemo(() => {
     if (availableTabIds.includes(requestedTab)) return requestedTab
+    if (hasWorktreePanel) return 'worktree'
+    if (hasSpecialistPanel) return 'specialist'
     if (props.skillDocumentPanel || props.richPreviewPanel || props.projectFilePanel) return 'file'
     if (props.workspaceChangesPanel || uncommittedChangesOpen) return 'changes'
     if (props.sessionSettingsOpen) return 'settings'
@@ -688,6 +721,8 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   }, [
     availableTabIds,
     requestedTab,
+    hasWorktreePanel,
+    hasSpecialistPanel,
     props.skillDocumentPanel,
     props.richPreviewPanel,
     props.projectFilePanel,
@@ -1144,11 +1179,35 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
 
   const closeInspector = useCallback((): void => {
     setUncommittedChangesSessionId(undefined)
+    setInspectedSpecialist(undefined)
+    setInspectedLinkedAction(undefined)
     setPlanPane((current) => (current ? { ...current, open: false, expanded: false } : current))
     onInspectorNavigate?.()
     onInspectorStateChange?.({ open: false, activeTab: effectiveActiveTab })
     onSessionSettingsOpenChange(false)
   }, [onSessionSettingsOpenChange, onInspectorNavigate, onInspectorStateChange, effectiveActiveTab])
+
+  const handleSelectSpecialistRun = useCallback(
+    (runId: string): void => {
+      if (!selectedSession) return
+      setInspectedLinkedAction(undefined)
+      setInspectedSpecialist({ sessionId: selectedSession.id, runId })
+      setRequestedTab('specialist')
+      onInspectorStateChange?.({ open: true, activeTab: 'specialist' })
+    },
+    [selectedSession, onInspectorStateChange],
+  )
+
+  const handleInspectLinkedWorktree = useCallback(
+    (action: import('@pact/contracts').SessionControlActionSummary): void => {
+      if (!selectedSession) return
+      setInspectedSpecialist(undefined)
+      setInspectedLinkedAction({ sessionId: selectedSession.id, actionId: action.id })
+      setRequestedTab('worktree')
+      onInspectorStateChange?.({ open: true, activeTab: 'worktree' })
+    },
+    [selectedSession, onInspectorStateChange],
+  )
 
   const openInspector = useCallback((): void => {
     if (!selectedSession || settingsPage) return
@@ -1664,6 +1723,50 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
               changesPanel={changesPanelNode}
               filePanel={filePanelNode}
               settingsPanel={settingsPanelNode}
+              specialistPanel={
+                activeSpecialistRun ? (
+                  <SpecialistDetailPanel
+                    run={activeSpecialistRun}
+                    message={props.conversation?.messages.find(
+                      (candidate) =>
+                        candidate.role === 'assistant' &&
+                        candidate.runId === activeSpecialistRun.id &&
+                        candidate.outputSnapshot?.canonical !== false,
+                    )}
+                    delegation={props.conversation?.delegations?.find(
+                      (candidate) =>
+                        candidate.specialistRunId === activeSpecialistRun.id ||
+                        (activeSpecialistRun.delegationId !== undefined &&
+                          candidate.id === activeSpecialistRun.delegationId),
+                    )}
+                    activities={(props.conversation?.activities ?? []).filter(
+                      (activity) => activity.runId === activeSpecialistRun.id,
+                    )}
+                    disabled={!props.agentActionsEnabled || props.stoppingMessage}
+                    onClose={() => setInspectedSpecialist(undefined)}
+                    onOpenProjectFile={props.onOpenProjectFile}
+                    onStopSpecialist={props.onStopSpecialistRun}
+                  />
+                ) : undefined
+              }
+              worktreePanel={
+                activeLinkedAction ? (
+                  <LinkedWorktreeDetailPanel
+                    key={activeLinkedAction.id}
+                    action={activeLinkedAction}
+                    onClose={() => setInspectedLinkedAction(undefined)}
+                    onOpenSession={props.onOpenSession}
+                    onArchiveSession={(childId) =>
+                      props.onArchiveSession(childId, { defaultWorktreeDisposition: 'remove' })
+                    }
+                    onDeliveryCompleted={() => {
+                      props.conversationHistory.retryRead()
+                      props.sessionWorkspace.retry()
+                    }}
+                    onNotice={props.onNotice}
+                  />
+                ) : undefined
+              }
               changesStageKey={changesStageKey}
               fileStageKey={fileStageKey}
             />
@@ -1694,6 +1797,10 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
             terminalHostContainerRef={terminalHostContainerRef}
             restoreFocusAfterTerminalCollapse={restoreFocusAfterTerminalCollapse}
             planPane={planPaneValue}
+            selectedSpecialistRunId={activeSpecialistRun?.id}
+            onSelectSpecialistRun={handleSelectSpecialistRun}
+            selectedLinkedActionId={activeLinkedAction?.id}
+            onInspectLinkedWorktree={handleInspectLinkedWorktree}
             worktreeDelivery={activeWorktreeSession ? worktreeDelivery : undefined}
             onArchiveAndCleanWorktree={handleArchiveAndCleanWorktree}
           />
@@ -1784,6 +1891,10 @@ function WorkspaceContentWithTerminals({
   terminalHostContainerRef,
   restoreFocusAfterTerminalCollapse,
   planPane,
+  selectedSpecialistRunId,
+  onSelectSpecialistRun,
+  selectedLinkedActionId,
+  onInspectLinkedWorktree,
   worktreeDelivery,
   onArchiveAndCleanWorktree,
 }: {
@@ -1821,6 +1932,12 @@ function WorkspaceContentWithTerminals({
     onClose: () => void
     restoreFocusRef: React.RefObject<HTMLButtonElement | null>
   }
+  selectedSpecialistRunId?: string | undefined
+  onSelectSpecialistRun?: ((runId: string) => void) | undefined
+  selectedLinkedActionId?: string | undefined
+  onInspectLinkedWorktree?:
+    | ((action: import('@pact/contracts').SessionControlActionSummary) => void)
+    | undefined
   worktreeDelivery?: WorktreeDeliveryController | undefined
   onArchiveAndCleanWorktree: () => void
 }): ReactNode {
@@ -1895,6 +2012,10 @@ function WorkspaceContentWithTerminals({
               onUndoWorkspaceChanges={onUndoWorkspaceChanges}
               onUndoWorkspaceFile={onUndoWorkspaceFile}
               planPane={planPane}
+              selectedSpecialistRunId={selectedSpecialistRunId}
+              onSelectSpecialistRun={onSelectSpecialistRun}
+              selectedLinkedActionId={selectedLinkedActionId}
+              onInspectLinkedWorktree={onInspectLinkedWorktree}
               worktreeDelivery={worktreeDelivery}
               onArchiveAndCleanWorktree={onArchiveAndCleanWorktree}
             />
@@ -2021,6 +2142,10 @@ function WorkspaceContent({
   onUndoWorkspaceChanges,
   onUndoWorkspaceFile,
   planPane,
+  selectedSpecialistRunId,
+  onSelectSpecialistRun,
+  selectedLinkedActionId,
+  onInspectLinkedWorktree,
   worktreeDelivery,
   onArchiveAndCleanWorktree,
 }: {
@@ -2051,6 +2176,12 @@ function WorkspaceContent({
     onClose: () => void
     restoreFocusRef: React.RefObject<HTMLButtonElement | null>
   }
+  selectedSpecialistRunId?: string | undefined
+  onSelectSpecialistRun?: ((runId: string) => void) | undefined
+  selectedLinkedActionId?: string | undefined
+  onInspectLinkedWorktree?:
+    | ((action: import('@pact/contracts').SessionControlActionSummary) => void)
+    | undefined
   worktreeDelivery?: WorktreeDeliveryController | undefined
   onArchiveAndCleanWorktree: () => void
 }): ReactNode {
@@ -2172,6 +2303,11 @@ function WorkspaceContent({
               onSaveCommentDraft={props.onSaveCommentDraft}
               onRemoveCommentDraft={props.onRemoveCommentDraft}
               onStop={props.onStopRun}
+              onStopSpecialistRun={props.onStopSpecialistRun}
+              selectedSpecialistRunId={selectedSpecialistRunId}
+              onSelectSpecialistRun={onSelectSpecialistRun}
+              selectedLinkedActionId={selectedLinkedActionId}
+              onInspectLinkedWorktree={onInspectLinkedWorktree}
               onRebuildNativeContext={props.onRebuildNativeContext}
               onCheckNativeContext={props.onCheckNativeContext}
               onUndoWorkspaceChanges={onUndoWorkspaceChanges}

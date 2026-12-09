@@ -13,6 +13,7 @@ import {
   sourceReadCallIdentity,
   sourceReadDiagnosticSchema,
   COLLABORATION_PAGE_BYTES,
+  FROZEN_SOURCE_DOCUMENT_SLICE_BYTES,
   defaultBuiltInAdvisorRole,
 } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
@@ -1118,7 +1119,9 @@ it('current document selectors retain complete Unicode pages, canonical authoriz
           testObject(reply['_meta'])['pactSourceRoot'],
         )
       expect(page.document).toEqual(f.body)
-      expect(page.text.length).toBeLessThanOrEqual(4096)
+      expect(Buffer.byteLength(page.text, 'utf8')).toBeLessThanOrEqual(
+        FROZEN_SOURCE_DOCUMENT_SLICE_BYTES,
+      )
       expect(Buffer.byteLength(JSON.stringify({ page, proof }))).toBeLessThanOrEqual(
         COLLABORATION_PAGE_BYTES,
       )

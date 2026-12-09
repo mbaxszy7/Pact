@@ -88,8 +88,11 @@ import type {
 
 import * as forkFacts from './conversation-fork.js'
 import * as collaborationQueries from './conversation-repository/collaboration-queries.js'
+import * as contextEngineQueries from './conversation-repository/context-engine-queries.js'
 import { createConversationRepositoryHost } from './conversation-repository/create-host.js'
+import * as crossSessionInboxQueries from './conversation-repository/cross-session-inbox-queries.js'
 import * as eventStreamQueries from './conversation-repository/event-stream-queries.js'
+import * as fanoutDelegationQueries from './conversation-repository/fanout-delegation-queries.js'
 import * as handoffSourceQueries from './conversation-repository/handoff-source-queries.js'
 import * as handoffWorkflowQueries from './conversation-repository/handoff-workflow-queries.js'
 import * as mediaAndBodyQueries from './conversation-repository/media-and-body-queries.js'
@@ -108,9 +111,12 @@ import {
   findActiveRunIdForSession,
   findSessionControlActionByCall,
   listSessionControlActionsForRuns,
+  listSessionControlActionsTargetingChild,
   querySanitizedRunFailures,
   readRunTriggerOriginHopDepth,
+  deleteSessionControlAction,
   recordSessionControlAction,
+  updateSessionControlActionDeliveryStatus,
   resolveLeadHandoffProposalRow,
   saveLeadHandoffProposal,
   type RecordSessionControlActionInput,
@@ -689,6 +695,60 @@ export class ConversationRepository {
     )
   }
 
+  readInitialUserRequestAnchor(
+    sessionId: string,
+    options?: {
+      readonly excludeMessageId?: string | undefined
+      readonly maxSequence?: number | undefined
+      readonly maxBytes?: number | undefined
+    },
+  ): contextEngineQueries.InitialUserRequestAnchor | undefined {
+    return contextEngineQueries.readInitialUserRequestAnchor(this.host, sessionId, options)
+  }
+
+  readRecentActivityErrorSummary(
+    sessionId: string,
+    options?: {
+      readonly maxBytes?: number | undefined
+    },
+  ): contextEngineQueries.RecentActivitySummaryItem[] {
+    return contextEngineQueries.readRecentActivityErrorSummary(this.host, sessionId, options)
+  }
+
+  readLatestRoleContextUsage(
+    sessionId: string,
+    roleId?: string,
+  ): contextEngineQueries.RoleContextUsageMetrics | undefined {
+    return contextEngineQueries.readLatestRoleContextUsage(this.host, sessionId, roleId)
+  }
+
+  searchSessionMessages(
+    sessionId: string,
+    query: string,
+    options?: {
+      readonly maxSequence?: number | undefined
+      readonly limit?: number | undefined
+      readonly maxBytes?: number | undefined
+    },
+  ): contextEngineQueries.SessionSearchMessagesResult {
+    return contextEngineQueries.searchSessionMessages(this.host, sessionId, query, options)
+  }
+
+  selectBoundedEphemeralColdHandoffRows(
+    sessionId: string,
+    afterSequence: number,
+    throughSequence: number,
+    excludeMessageId?: string,
+  ): contextEngineQueries.EphemeralColdHandoffSelection {
+    return contextEngineQueries.selectBoundedEphemeralColdHandoffRows(
+      this.host,
+      sessionId,
+      afterSequence,
+      throughSequence,
+      excludeMessageId,
+    )
+  }
+
   async readCollaborationSource(
     sessionId: string,
     messageId: string,
@@ -1214,6 +1274,10 @@ export class ConversationRepository {
 
   messagePreview(messageId: string, sessionId: string, maxChars = 240): string | undefined {
     return messageWindowQueries.messagePreview(this.host, messageId, sessionId, maxChars)
+  }
+
+  messageTail(messageId: string, sessionId: string, maxChars = 8_192): string | undefined {
+    return fanoutDelegationQueries.messageTail(this.host, messageId, sessionId, maxChars)
   }
 
   messageMetadata(
@@ -2046,6 +2110,41 @@ export class ConversationRepository {
     )
   }
 
+  listDelegationsForFanoutBatch(
+    sessionId: string,
+    fanoutBatchId: string,
+  ): roleDelegationQueries.StoredRoleDelegationRecord[] {
+    return fanoutDelegationQueries.listDelegationsForFanoutBatch(
+      this.host,
+      sessionId,
+      fanoutBatchId,
+    )
+  }
+
+  recordDelegationClarification(
+    input: Parameters<typeof fanoutDelegationQueries.recordDelegationClarification>[1],
+  ): ReturnType<typeof fanoutDelegationQueries.recordDelegationClarification> {
+    return fanoutDelegationQueries.recordDelegationClarification(this.host, input)
+  }
+
+  resolveDelegationClarification(
+    input: Parameters<typeof fanoutDelegationQueries.resolveDelegationClarification>[1],
+  ): ReturnType<typeof fanoutDelegationQueries.resolveDelegationClarification> {
+    return fanoutDelegationQueries.resolveDelegationClarification(this.host, input)
+  }
+
+  beginFanoutClarificationLeadRun(
+    input: Parameters<typeof fanoutDelegationQueries.beginFanoutClarificationLeadRun>[1],
+  ): ReturnType<typeof fanoutDelegationQueries.beginFanoutClarificationLeadRun> {
+    return fanoutDelegationQueries.beginFanoutClarificationLeadRun(this.host, input)
+  }
+
+  beginDirectFanoutSiblingRun(
+    input: Parameters<typeof fanoutDelegationQueries.beginDirectFanoutSiblingRun>[1],
+  ): ReturnType<typeof fanoutDelegationQueries.beginDirectFanoutSiblingRun> {
+    return fanoutDelegationQueries.beginDirectFanoutSiblingRun(this.host, input)
+  }
+
   hasCommittedUserStop(runId: string): boolean {
     return this.host.hasCommittedUserStop(runId)
   }
@@ -2106,6 +2205,60 @@ export class ConversationRepository {
     limit?: number,
   ): SessionControlActionSummary[] {
     return listSessionControlActionsForRuns(this.host.database, sourceSessionId, runIds, limit)
+  }
+
+  listSessionControlActionsTargetingChild(
+    sourceSessionId: string,
+    targetSessionId: string,
+    limit?: number,
+  ): SessionControlActionSummary[] {
+    return listSessionControlActionsTargetingChild(
+      this.host.database,
+      sourceSessionId,
+      targetSessionId,
+      limit,
+    )
+  }
+
+  coalesceCrossSessionQueuedInput(
+    params: Parameters<typeof crossSessionInboxQueries.coalesceCrossSessionQueuedInput>[1],
+  ) {
+    return crossSessionInboxQueries.coalesceCrossSessionQueuedInput(this.host, params)
+  }
+
+  listEligibleCallerReplyActions(
+    params: Parameters<typeof crossSessionInboxQueries.listEligibleCallerReplyActions>[1],
+  ) {
+    return crossSessionInboxQueries.listEligibleCallerReplyActions(this.host.database, params)
+  }
+
+  closeStoppedCallerReplyActions(
+    params: Parameters<typeof crossSessionInboxQueries.closeStoppedCallerReplyActions>[1],
+  ): number {
+    return crossSessionInboxQueries.closeStoppedCallerReplyActions(this.host.database, params)
+  }
+
+  claimCallerReplyActionTx(actionId: string): boolean {
+    return crossSessionInboxQueries.claimCallerReplyActionTx(this.host.database, actionId)
+  }
+
+  updateSessionControlActionDeliveryStatus(
+    actionId: string,
+    deliveryStatus: NonNullable<SessionControlActionSummary['summary']['deliveryStatus']>,
+  ): SessionControlActionSummary | undefined {
+    return updateSessionControlActionDeliveryStatus(this.host.database, actionId, deliveryStatus)
+  }
+
+  deleteSessionControlAction(actionId: string): void {
+    deleteSessionControlAction(this.host.database, actionId)
+  }
+
+  listParentSessionsTargetingChild(childSessionId: string, limit = 64): string[] {
+    return crossSessionInboxQueries.listParentSessionsTargetingChild(
+      this.host.database,
+      childSessionId,
+      limit,
+    )
   }
 
   createSessionControlPatch(

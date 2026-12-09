@@ -26,9 +26,11 @@ import {
 } from '@pact/contracts'
 
 import type { useI18n } from '../../i18n/LocaleProvider'
+import type { ComposerQuoteChip } from './ComposerCleanBriefStrip'
 import type { ComposerEditorHandle } from './ComposerEditor'
 import type { ConversationViewProjection } from './conversation-window'
 import type { DraftImage } from './image-client'
+import type { MessageTextSelection } from './MessageSelectionSurface'
 import type {
   ComposerTerminalAttachmentDraft,
   ConversationComposerMention,
@@ -112,6 +114,46 @@ export interface UseConversationComposerControllerOptions {
   onSend: ConversationFlow['send']
   onNotice: (message: string) => void
   t: ReturnType<typeof useI18n>['t']
+}
+
+function roleKeyMatchesOrExtends(selectedKey: string, currentKey: string): boolean {
+  if (selectedKey === currentKey) return true
+  const currentSet = new Set(currentKey.split(','))
+  return selectedKey.split(',').every((id) => currentSet.has(id))
+}
+
+export function useScopedCleanBriefState(
+  sessionId: string,
+  targetRoleId: string | undefined,
+): {
+  readonly enabled: boolean
+  readonly toggle: () => void
+  readonly enableFor: (roleKey: string) => void
+  readonly reset: () => void
+} {
+  const [selection, setSelection] = useState<
+    { readonly sessionId: string; readonly roleId: string } | undefined
+  >(undefined)
+  const enabled = Boolean(
+    targetRoleId &&
+    selection?.sessionId === sessionId &&
+    roleKeyMatchesOrExtends(selection.roleId, targetRoleId),
+  )
+  const toggle = (): void => {
+    if (!targetRoleId) return
+    setSelection((current) =>
+      current?.sessionId === sessionId && roleKeyMatchesOrExtends(current.roleId, targetRoleId)
+        ? undefined
+        : { sessionId, roleId: targetRoleId },
+    )
+  }
+  const enableFor = (roleKey: string): void => {
+    setSelection({ sessionId, roleId: roleKey })
+  }
+  const reset = (): void => {
+    setSelection(undefined)
+  }
+  return { enabled, toggle, enableFor, reset }
 }
 
 export function useConversationComposerController({
@@ -244,6 +286,107 @@ export function useConversationComposerController({
   )
 
   const composerPrefix = parseComposerCommandPrefix(composer, composerSkills)
+  const hasPriorMessages = Boolean((snapshot?.messages.length ?? 0) > 0 || history.window?.hasOlder)
+  const readOnlyTargetRoles = useMemo(() => {
+    if (
+      isSideChat ||
+      unfinishedTask ||
+      composerPrefix.pact ||
+      composerPrefix.btw ||
+      composerPrefix.error
+    ) {
+      return []
+    }
+    const slugs =
+      composerPrefix.roleSlugs && composerPrefix.roleSlugs.length >= 2
+        ? composerPrefix.roleSlugs
+        : composerPrefix.roleSlug
+          ? [composerPrefix.roleSlug]
+          : []
+    if (slugs.length === 0) return []
+    const activeRoles = resolveActiveRoles(session.settings.roles)
+    const resolved = slugs
+      .map((slug) => resolveRoleBySlug(activeRoles, slug))
+      .filter((role): role is NonNullable<typeof role> => Boolean(role))
+    if (resolved.length !== slugs.length) return []
+    if (resolved.some((role) => role.capability !== 'read_only')) return []
+    return resolved
+  }, [
+    isSideChat,
+    unfinishedTask,
+    composerPrefix.pact,
+    composerPrefix.btw,
+    composerPrefix.error,
+    composerPrefix.roleSlug,
+    composerPrefix.roleSlugs,
+    session.settings.roles,
+  ])
+  const parallelReadOnlyRoleSlugs =
+    readOnlyTargetRoles.length >= 2 ? readOnlyTargetRoles.map((role) => role.slug) : undefined
+  const cleanBriefTargetRole = hasPriorMessages ? readOnlyTargetRoles[0] : undefined
+  const cleanBriefRoleKey =
+    hasPriorMessages && readOnlyTargetRoles.length > 0
+      ? readOnlyTargetRoles
+          .map((role) => role.id)
+          .toSorted()
+          .join(',')
+      : undefined
+
+  const {
+    enabled: cleanBriefEnabled,
+    toggle: toggleCleanBrief,
+    enableFor: enableCleanBriefFor,
+    reset: resetCleanBrief,
+  } = useScopedCleanBriefState(session.id, cleanBriefRoleKey)
+
+  const [scopedQuoteChip, setScopedQuoteChip] = useState<
+    (ComposerQuoteChip & { readonly sessionId: string }) | undefined
+  >(undefined)
+  const quoteChip: ComposerQuoteChip | undefined =
+    scopedQuoteChip?.sessionId === session.id
+      ? { messageId: scopedQuoteChip.messageId, quote: scopedQuoteChip.quote }
+      : undefined
+  const clearQuoteChip = (): void => {
+    setScopedQuoteChip(undefined)
+  }
+  const startIndependentCheck = (selection: MessageTextSelection, roleSlug: string): void => {
+    const trimmedQuote = selection.quote.trim()
+    if (!trimmedQuote) return
+    const activeRoles = resolveActiveRoles(session.settings.roles)
+    const targetRole = resolveRoleBySlug(activeRoles, roleSlug)
+    if (!targetRole || targetRole.capability !== 'read_only') return
+    const prefixText = `@${targetRole.slug} `
+    const nextDocument: ComposerDocument = {
+      text: prefixText,
+      skills: [],
+      mention: {
+        route: { type: 'role', roleSlug: targetRole.slug, agentId: targetRole.agentId },
+        token: `@${targetRole.slug}`,
+        start: 0,
+        end: targetRole.slug.length + 1,
+      },
+      route: { type: 'role', roleSlug: targetRole.slug, agentId: targetRole.agentId },
+    }
+    setScopedQuoteChip({
+      sessionId: session.id,
+      messageId: selection.messageId,
+      quote: trimmedQuote,
+    })
+    if (hasPriorMessages) {
+      enableCleanBriefFor(targetRole.id)
+    }
+    setMentionQuery(undefined)
+    skillComposer.close()
+    composerRef.current?.focus()
+    if (composerRef.current) {
+      composerRef.current.apply(nextDocument, {
+        start: prefixText.length,
+        end: prefixText.length,
+      })
+    } else {
+      acceptComposerDocument(nextDocument, prefixText.length, false)
+    }
+  }
   const pactCommandHint = (() => {
     if (isSideChat || !composerPrefix.pact || composerPrefix.error) return undefined
     const activeRoles = resolveActiveRoles(session.settings.roles)
@@ -714,6 +857,7 @@ export function useConversationComposerController({
     }
     if (
       (!composerHasContent(document.text) &&
+        !quoteChip &&
         draftComments.length === 0 &&
         composerImages.length === 0 &&
         composerTerminals.length === 0 &&
@@ -747,15 +891,55 @@ export function useConversationComposerController({
     }
     const submittedDecisionKey = decisionKey
     const targetRoute = sendRoute
-    const sent = await onSend(
-      document.text,
-      draftComments.map((comment) => comment.id),
-      targetRoute,
-      document.skills.map((entry) =>
-        Object.assign({}, entry, { start: entry.start - removed, end: entry.end - removed }),
-      ),
+    const submitCleanBrief = Boolean(
+      cleanBriefTargetRole &&
+      cleanBriefEnabled &&
+      !isSideChat &&
+      !unfinishedTask &&
+      !prefix.pact &&
+      prefix.roleSlug === cleanBriefTargetRole.slug,
     )
+    let submittedText = document.text
+    let submittedSkills = document.skills.map((entry) =>
+      Object.assign({}, entry, { start: entry.start - removed, end: entry.end - removed }),
+    )
+    if (quoteChip) {
+      const quotedLines = quoteChip.quote
+        .split(/\r?\n/u)
+        .map((line) => `> ${line}`)
+        .join('\n')
+      const prefixEnd = Math.max(0, Math.min(prefix.argumentsStart, document.text.length))
+      const leadingPrefix = document.text.slice(0, prefixEnd)
+      const userBody = document.text.slice(prefixEnd).trimStart()
+      const insertion = userBody ? `${quotedLines}\n\n` : quotedLines
+      const separator = leadingPrefix && !/\s$/u.test(leadingPrefix) ? ' ' : ''
+      submittedText = `${leadingPrefix}${separator}${insertion}${userBody}`
+      const delta = submittedText.length - document.text.length
+      submittedSkills = submittedSkills.map((entry) =>
+        entry.start + removed >= prefixEnd
+          ? Object.assign({}, entry, { start: entry.start + delta, end: entry.end + delta })
+          : entry,
+      )
+    }
+    const sent = submitCleanBrief
+      ? await onSend(
+          submittedText,
+          draftComments.map((comment) => comment.id),
+          targetRoute,
+          submittedSkills,
+          undefined,
+          undefined,
+          { contextMode: 'clean_brief' },
+        )
+      : await onSend(
+          submittedText,
+          draftComments.map((comment) => comment.id),
+          targetRoute,
+          submittedSkills,
+        )
     if (sent) {
+      resetCleanBrief()
+      clearQuoteChip()
       setAnsweredDecisionKey(submittedDecisionKey)
       refreshTaskPlan()
       skillComposer.close()
@@ -845,6 +1029,13 @@ export function useConversationComposerController({
     replacementFailed,
     editorValue,
     pactCommandHint,
+    cleanBriefTargetRoleSlug: cleanBriefTargetRole?.slug,
+    parallelReadOnlyRoleSlugs,
+    cleanBriefEnabled: Boolean(cleanBriefTargetRole && cleanBriefEnabled),
+    toggleCleanBrief,
+    quoteChip,
+    clearQuoteChip,
+    startIndependentCheck,
     dismissMentionMenu,
     acceptComposerDocument,
     cursorChanged,

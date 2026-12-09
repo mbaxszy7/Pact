@@ -48,6 +48,7 @@ import {
   frozenSourceInstructions,
 } from '../collaboration-prompt'
 import { readFrozenSourceTool } from '../frozen-source-reader'
+import { BoundedSourceReadQueue } from '../source-read-queue'
 
 interface ClaudeOpenPlanPublishState {
   chunks: Buffer[]
@@ -81,8 +82,12 @@ export interface ClaudeTurnMcpServerParams {
   readonly permissionWait: NativePermissionWait
   readonly isRetired: () => boolean
   readonly canRetainPlan: () => boolean
-  readonly isDelegationSlotTaken?: () => boolean
-  readonly recordValidatedDelegation?: (args: DelegateRoleInput, toolUseId?: string) => boolean
+  readonly isDelegationSlotTaken?: (capability?: 'read_only' | 'write') => boolean
+  readonly recordValidatedDelegation?: (
+    args: DelegateRoleInput,
+    toolUseId?: string,
+    capability?: 'read_only' | 'write',
+  ) => boolean
   readonly recordValidatedInputResult?: (
     outcome: CollaborationInputObservation,
     toolUseId?: string,
@@ -222,7 +227,6 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
   const peerServer = createSdkMcpServer({
     name: serverName,
     version: '1.0.0',
-    alwaysLoad: true,
     timeout: 10_000,
     instructions: workflow
       ? collaborationInstructions(workflow, authorization, undefined, { leadReadOnly })
@@ -287,6 +291,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                 }
               },
               {
+                alwaysLoad: true,
                 annotations: {
                   readOnlyHint: true,
                   destructiveHint: false,
@@ -455,12 +460,12 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                     structuredContent: { pactDelegation: err },
                   }
                 }
-                if (isDelegationSlotTaken?.()) {
+                if (isDelegationSlotTaken?.('read_only')) {
                   const err = {
                     ok: false as const,
                     code: 'delegation_already_queued' as const,
-                    message: 'Only one delegation may be queued per Lead turn.',
-                    nextStep: 'Finish this Lead turn so Pact can run the queued delegation.',
+                    message: 'Delegation slot capacity for this Lead turn is full.',
+                    nextStep: 'Finish this Lead turn so Pact can run the queued delegations.',
                   }
                   return {
                     content: [{ type: 'text' as const, text: JSON.stringify(err) }],
@@ -495,6 +500,9 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                   ...(parsed.data.suggestedPaths !== undefined
                     ? { suggestedPaths: parsed.data.suggestedPaths }
                     : {}),
+                  ...(parsed.data.contextMode !== undefined
+                    ? { contextMode: parsed.data.contextMode }
+                    : {}),
                 })
                 if (!precheck.ok) {
                   return {
@@ -504,12 +512,16 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                   }
                 }
                 const toolUseId = extractClaudeToolUseId(extra)
-                if (!recordValidatedDelegation(parsed.data, toolUseId)) {
+                const roleCapability = precheck.capability ?? 'read_only'
+                if (!recordValidatedDelegation(parsed.data, toolUseId, roleCapability)) {
                   const err = {
                     ok: false as const,
                     code: 'delegation_already_queued' as const,
-                    message: 'Only one delegation may be queued per Lead turn.',
-                    nextStep: 'Finish this Lead turn so Pact can run the queued delegation.',
+                    message:
+                      roleCapability === 'write'
+                        ? 'Cannot mix file-editing and parallel read-only delegations in the same turn.'
+                        : 'Delegation slot capacity for this Lead turn is full.',
+                    nextStep: 'Finish this Lead turn so Pact can run the queued delegations.',
                   }
                   return {
                     content: [{ type: 'text' as const, text: JSON.stringify(err) }],
@@ -592,7 +604,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                 }
               },
               {
-                alwaysLoad: true,
+                searchHint: 'list pact sessions find other conversations',
                 annotations: {
                   readOnlyHint: true,
                   destructiveHint: false,
@@ -650,7 +662,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                 }
               },
               {
-                alwaysLoad: true,
+                searchHint: 'read pact session history messages official plan excerpt',
                 annotations: {
                   readOnlyHint: true,
                   destructiveHint: false,
@@ -708,7 +720,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                 }
               },
               {
-                alwaysLoad: true,
+                searchHint: 'read pact diagnostic logs run failure summaries',
                 annotations: {
                   readOnlyHint: true,
                   destructiveHint: false,
@@ -766,7 +778,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                 }
               },
               {
-                alwaysLoad: true,
+                searchHint: 'list open project terminals command state exit code',
                 annotations: {
                   readOnlyHint: true,
                   destructiveHint: false,
@@ -824,7 +836,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                 }
               },
               {
-                alwaysLoad: true,
+                searchHint: 'read live open terminal tail output logs',
                 annotations: {
                   readOnlyHint: true,
                   destructiveHint: false,
@@ -839,7 +851,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
         ? [
             tool(
               'create_session',
-              'Create a new Pact root session in the background (create-only, does not steal focus). Optionally specify projectId, initialPrompt, useWorktree/branchName/baseRef, or groupId. Main Lead only (<= 1/turn).',
+              'Create a new Pact root session in the background (create-only, does not steal focus). Optionally specify projectId, initialPrompt, useWorktree/branchName/baseRef, groupId, or replyToCaller (send a read-only completion receipt back when finished). Main Lead only (<= 1/turn).',
               createSessionToolInputShape,
               async (raw, extra) => {
                 const port = input.host?.sessionControl
@@ -875,7 +887,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                 }
               },
               {
-                alwaysLoad: true,
+                searchHint: 'create background pact session git worktree parallel work',
                 annotations: {
                   readOnlyHint: false,
                   destructiveHint: false,
@@ -886,7 +898,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
             ),
             tool(
               'send_session_message',
-              'Deliver a direct cross-session message to another Pact root session Lead. Main Lead only (<= 3/turn, max hop depth 2). Higher-permission targets enqueue paused until the user resumes.',
+              'Deliver a cross-session message to another Pact root session Lead (coalesces up to 4 queued messages; optional delivery "auto"|"queue"|"steer" for non-workflow turns and replyToCaller for read-only completion receipt). Main Lead only (<= 3/turn, max hop depth 2).',
               sendSessionMessageToolInputShape,
               async (raw, extra) => {
                 const port = input.host?.sessionControl
@@ -922,7 +934,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                 }
               },
               {
-                alwaysLoad: true,
+                searchHint: 'send message steer another pact session cross-session',
                 annotations: {
                   readOnlyHint: false,
                   destructiveHint: false,
@@ -973,7 +985,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                 }
               },
               {
-                alwaysLoad: true,
+                searchHint: 'organize rename pin move pact session sidebar group',
                 annotations: {
                   readOnlyHint: false,
                   destructiveHint: false,
@@ -1024,7 +1036,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                 }
               },
               {
-                alwaysLoad: true,
+                searchHint: 'propose cross-session action handoff lead',
                 annotations: {
                   readOnlyHint: true,
                   destructiveHint: false,
@@ -1101,6 +1113,16 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
   }
 
   if (hasSourceReader) {
+    const sourceReadQueue = new BoundedSourceReadQueue()
+    if (sessionControlSignal) {
+      if (sessionControlSignal.aborted) {
+        sourceReadQueue.dispose()
+      } else {
+        sessionControlSignal.addEventListener('abort', () => sourceReadQueue.dispose(), {
+          once: true,
+        })
+      }
+    }
     peerServer.instance.registerTool(
       'read_collaboration_source',
       {
@@ -1114,11 +1136,15 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
         },
         _meta: { 'anthropic/alwaysLoad': true },
       },
-      async (raw: unknown) => {
+      async (raw: unknown, extra?: { signal?: AbortSignal }) => {
         if (isRetired() || sourceGrant?.active !== true)
           throw new Error('This source reader belongs to a retired root Turn.')
-        const page = readFrozenSourceTool(sourceGrant, raw, sourceReader, undefined)
-        return { content: [{ type: 'text' as const, text: JSON.stringify(page) }] }
+        return await sourceReadQueue.run(() => {
+          if (isRetired() || !sourceGrant.active)
+            throw new Error('This source reader belongs to a retired root Turn.')
+          const page = readFrozenSourceTool(sourceGrant, raw, sourceReader, undefined)
+          return { content: [{ type: 'text' as const, text: JSON.stringify(page) }] }
+        }, mergeSessionControlSignal(extra))
       },
     )
   }

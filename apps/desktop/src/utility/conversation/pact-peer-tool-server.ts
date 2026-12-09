@@ -9,8 +9,10 @@ import type {
 
 import {
   LEAD_ROLE_ID,
+  MAX_PARALLEL_READ_ONLY_FANOUT,
   PACT_MCP_SERVER_NAMES,
   type PactMcpServerName,
+  type RoleCapability,
   listSessionsToolInputSchema,
   listTerminalsToolInputSchema,
   createSessionToolInputSchema,
@@ -66,6 +68,7 @@ import {
   readFrozenSourceTool,
   readNativeFrozenSourceTool,
 } from './frozen-source-reader'
+import { BoundedSourceReadQueue } from './source-read-queue'
 
 const jsonSha256 = (input: unknown) =>
   createHash('sha256').update(JSON.stringify(input)).digest('hex')
@@ -115,13 +118,13 @@ interface PactTurnState {
   readonly enqueueDelegation?: RunWorkflowSink['enqueueDelegation'] | undefined
   readonly sessionControl?: RunSessionControlPort | undefined
   readonly requireNativeTurnRoot: boolean
-  delegationCommitted: boolean
-  stagedDelegation?:
-    | {
-        readonly token: string
-        readonly args: DelegateRoleInput
-      }
-    | undefined
+  committedDelegationCount: number
+  hasWriteDelegation: boolean
+  stagedDelegations: Array<{
+    readonly token: string
+    readonly args: DelegateRoleInput
+    readonly capability: RoleCapability
+  }>
   nativeRoot?:
     | {
         readonly executorId: string
@@ -151,7 +154,7 @@ export class PactPeerToolServer {
   readonly capabilityReceipt = randomUUID()
   private http: HttpServer | undefined
   private activeRequests = 0
-  private activeSourceRequests = 0
+  private readonly sourceReadQueue = new BoundedSourceReadQueue()
   private readonly activeHttpRequests = new Map<string, AbortController>()
   private origin: string | undefined
   private turn: PactTurnState | undefined
@@ -225,12 +228,20 @@ export class PactPeerToolServer {
    */
   commitStagedDelegation(turnReceipt: string, stageToken?: string): DelegateRoleInput | undefined {
     const turn = this.turn
-    if (!turn || turn.receipt !== turnReceipt || turn.delegationCommitted) return undefined
-    const staged = turn.stagedDelegation
+    if (!turn || turn.receipt !== turnReceipt) return undefined
+    const index =
+      stageToken !== undefined
+        ? turn.stagedDelegations.findIndex((entry) => entry.token === stageToken)
+        : turn.stagedDelegations.length === 1
+          ? 0
+          : -1
+    if (index < 0 || index >= turn.stagedDelegations.length) return undefined
+    const [staged] = turn.stagedDelegations.splice(index, 1)
     if (!staged) return undefined
-    if (stageToken !== undefined && staged.token !== stageToken) return undefined
-    turn.stagedDelegation = undefined
-    turn.delegationCommitted = true
+    turn.committedDelegationCount += 1
+    if (staged.capability === 'write') {
+      turn.hasWriteDelegation = true
+    }
     return staged.args
   }
 
@@ -243,17 +254,17 @@ export class PactPeerToolServer {
   releaseStagedDelegation(
     turnReceipt: string,
     stageToken?: string,
-    allowUnmatchedTransportFailure = false,
+    _allowUnmatchedTransportFailure = false,
   ): void {
     const turn = this.turn
-    if (!turn || turn.receipt !== turnReceipt || turn.delegationCommitted) return
-    if (!turn.stagedDelegation) return
-    if (stageToken === undefined) {
-      if (!allowUnmatchedTransportFailure) return
-    } else if (turn.stagedDelegation.token !== stageToken) {
-      return
+    if (!turn || turn.receipt !== turnReceipt || turn.stagedDelegations.length === 0) return
+    // Never evict an arbitrary staged entry when no stageToken matches: a concurrent sibling's
+    // already-staged token must stay intact until exact token confirmation or endTurn cleanup.
+    if (stageToken === undefined) return
+    const index = turn.stagedDelegations.findIndex((entry) => entry.token === stageToken)
+    if (index >= 0) {
+      turn.stagedDelegations.splice(index, 1)
     }
-    turn.stagedDelegation = undefined
   }
 
   /**
@@ -439,7 +450,9 @@ export class PactPeerToolServer {
       sessionControl:
         isMainLeadRoot || isDirectSpecialist ? turnOptions?.sessionControl : undefined,
       requireNativeTurnRoot: Boolean(turnOptions?.requireNativeTurnRoot),
-      delegationCommitted: false,
+      committedDelegationCount: 0,
+      hasWriteDelegation: false,
+      stagedDelegations: [],
     }
     return this.turn.receipt
   }
@@ -1065,6 +1078,7 @@ export class PactPeerToolServer {
   async dispose(): Promise<void> {
     this.origin = undefined
     this.codexNativeTurnRootSupported = false
+    this.sourceReadQueue.dispose('This Pact MCP server has been disposed.')
     for (const controller of this.activeHttpRequests.values()) {
       controller.abort()
     }
@@ -1356,7 +1370,7 @@ export class PactPeerToolServer {
                   name: 'create_session',
                   agyEnabled: allowCreateOrMessageListing,
                   description:
-                    'Create a new Pact root session in the background (create-only, does not steal focus). Optionally specify projectId, initialPrompt, useWorktree/branchName/baseRef, or groupId. Main Lead only (<= 1/turn).',
+                    'Create a new Pact root session in the background (create-only, does not steal focus). Optionally specify projectId, initialPrompt, useWorktree/branchName/baseRef, groupId, or replyToCaller (read-only completion receipt back to caller). Main Lead only (<= 1/turn).',
                   inputSchema: createSessionToolInputSchema.toJSONSchema(),
                   annotations: {
                     readOnlyHint: false,
@@ -1369,7 +1383,7 @@ export class PactPeerToolServer {
                   name: 'send_session_message',
                   agyEnabled: allowCreateOrMessageListing,
                   description:
-                    'Deliver a direct cross-session message to another Pact root session Lead. Main Lead only (<= 3/turn, max hop depth 2). Higher-permission targets enqueue paused until the user resumes.',
+                    'Deliver a cross-session message to another Pact root session Lead (coalesces up to 4 queued messages; optional delivery "auto"|"queue"|"steer" and replyToCaller). Main Lead only (<= 3/turn, max hop depth 2).',
                   inputSchema: sendSessionMessageToolInputSchema.toJSONSchema(),
                   annotations: {
                     readOnlyHint: false,
@@ -1472,7 +1486,10 @@ export class PactPeerToolServer {
           }
         }
         if (name === 'read_collaboration_source') {
-          if (this.activeSourceRequests >= 1) {
+          let releaseSourceSlot: (() => void) | undefined
+          try {
+            releaseSourceSlot = await this.sourceReadQueue.acquire(requestSignal)
+          } catch (error) {
             return {
               jsonrpc: '2.0',
               id: request.id,
@@ -1480,15 +1497,20 @@ export class PactPeerToolServer {
                 content: [
                   {
                     type: 'text',
-                    text: 'Another frozen source read is already active. Wait for it to finish; source reads are not queued.',
+                    text:
+                      error instanceof Error
+                        ? error.message
+                        : 'Too many concurrent frozen source reads. Wait for an earlier read to finish.',
                   },
                 ],
                 isError: true,
               },
             }
           }
-          this.activeSourceRequests += 1
           try {
+            if (requestSignal?.aborted) {
+              throw new Error('This frozen source read was cancelled before execution.')
+            }
             if (sourceFailure) {
               sourceFailure.entryOwner =
                 sourceGrant && sourceGrant === this.sourceGrant ? 'passed' : 'rejected'
@@ -1638,7 +1660,7 @@ export class PactPeerToolServer {
             }
             return reply
           } finally {
-            this.activeSourceRequests = Math.max(0, this.activeSourceRequests - 1)
+            releaseSourceSlot()
           }
         }
         if (name === 'publish_session_title') {
@@ -1932,13 +1954,6 @@ export class PactPeerToolServer {
               'Provide a valid active roleSlug, concise goal, and verifiable doneCriteria.',
             )
           }
-          if (turn.delegationCommitted || turn.stagedDelegation !== undefined) {
-            return makeDelegationError(
-              'invalid_arguments',
-              'Only one delegation may be queued per Lead turn.',
-              'End this Lead turn so Pact can execute the already-requested delegation.',
-            )
-          }
           const precheck = turn.validateDelegation({
             roleSlug: parsed.data.roleSlug,
             goal: parsed.data.goal,
@@ -1948,6 +1963,9 @@ export class PactPeerToolServer {
               : {}),
             ...(parsed.data.suggestedPaths !== undefined
               ? { suggestedPaths: parsed.data.suggestedPaths }
+              : {}),
+            ...(parsed.data.contextMode !== undefined
+              ? { contextMode: parsed.data.contextMode }
               : {}),
           })
           if (!precheck.ok) {
@@ -1963,10 +1981,33 @@ export class PactPeerToolServer {
               },
             }
           }
+          const requestedCapability: RoleCapability = precheck.capability ?? 'read_only'
+          const totalPlanned = turn.committedDelegationCount + turn.stagedDelegations.length
+          const anyWritePlanned =
+            turn.hasWriteDelegation ||
+            turn.stagedDelegations.some((entry) => entry.capability === 'write')
+          if (totalPlanned > 0 && (anyWritePlanned || requestedCapability === 'write')) {
+            return makeDelegationError(
+              'invalid_arguments',
+              'Cannot mix write and read-only delegations or queue more than one write delegation in the same Lead turn.',
+              'End this Lead turn so Pact can execute the already-requested delegation.',
+            )
+          }
+          if (totalPlanned >= MAX_PARALLEL_READ_ONLY_FANOUT) {
+            return makeDelegationError(
+              'invalid_arguments',
+              `At most ${MAX_PARALLEL_READ_ONLY_FANOUT} parallel read-only delegations may be queued per Lead turn.`,
+              'End this Lead turn so Pact can execute the queued read-only specialists in parallel.',
+            )
+          }
           // R6-F2 / V5-F6: Reserve with a unique per-call stageToken and commit ONLY when Codex
           // confirms item/completed (non-error) for this root mcpToolCall; explicit failure frees it.
           const stageToken = randomUUID()
-          turn.stagedDelegation = { token: stageToken, args: parsed.data }
+          turn.stagedDelegations.push({
+            token: stageToken,
+            args: parsed.data,
+            capability: requestedCapability,
+          })
           const stagedReceipt = {
             ok: true as const,
             status: 'staged_pending_completion' as const,

@@ -135,7 +135,8 @@ export function receivedInputReceipt(
       !routeMatches ||
       !isDeepStrictEqual(input.replyToDecision, meta.replyToDecision) ||
       !isDeepStrictEqual(input.replaceTask, meta.replaceTask) ||
-      !isDeepStrictEqual(input.askOnly, askOnly)
+      !isDeepStrictEqual(input.askOnly, askOnly) ||
+      (input.contextMode ?? undefined) !== (meta.contextMode ?? undefined)
     )
       throw new RunOperationConflictError('This received nonce belongs to different input.')
   }

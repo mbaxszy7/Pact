@@ -44,6 +44,19 @@ export {
   type HandoffBundle,
   type HandoffSourceRef,
 } from './conversation-repository.js'
+export {
+  EPHEMERAL_TAIL_MAX_BYTES,
+  EPHEMERAL_TAIL_MAX_ROWS,
+  INITIAL_REQUEST_ANCHOR_MAX_BYTES,
+  RECENT_ACTIVITY_SUMMARY_MAX_BYTES,
+  truncateUtf8Safe,
+  type EphemeralColdHandoffSelection,
+  type InitialUserRequestAnchor,
+  type RecentActivitySummaryItem,
+  type RoleContextUsageMetrics,
+  type SessionSearchMessageHit,
+  type SessionSearchMessagesResult,
+} from './conversation-repository/context-engine-queries.js'
 export { ProjectCatalogRepository } from './project-catalog-repository.js'
 export {
   ProjectScriptsLimitError,

@@ -1,16 +1,29 @@
+import type {
+  Options as ClaudeQueryOptions,
+  SDKMessage,
+  query as claudeQueryFn,
+} from '@anthropic-ai/claude-agent-sdk'
+
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 
-import type { AgentPromptEnvelope } from '@pact/agent-runtime'
-
 import {
+  serializeAgentPromptEnvelope,
+  type AgentPromptEnvelope,
+  type AgentRunInput,
+  type RunSessionControlPort,
+} from '@pact/agent-runtime'
+import {
+  BUILTIN_ADVISOR_ROLE_ID,
   CHECKPOINT_RESTORE_PREVIEW_BYTES,
   CONVERSATION_MARKDOWN_BYTES,
   CONVERSATION_PAGE_BYTES,
   CONVERSATION_PAGE_ITEMS,
   CONVERSATION_PATCH_BYTES,
+  LEAD_ROLE_ID,
   MAX_COMMENTS_PER_MESSAGE,
+  PACT_MCP_SERVER_NAMES,
   SIDE_CHAT_LIST_PAGE_BYTES,
   SIDE_CHAT_LIST_PAGE_ITEMS,
   SIDE_CHAT_LIST_RESIDENT_BYTES,
@@ -25,6 +38,7 @@ import {
   WORKTREE_DELIVERY_STATUS_BYTES,
   conversationPageSchema,
   conversationPatchSchema,
+  collaborationTaskSchema,
   listSideChatsPageSchema,
   rebuildInputRecoverySchema,
   sessionCheckpointRestorePreviewSchema,
@@ -54,8 +68,15 @@ import { PactDatabase, paginateWorkspaceFileList } from '@pact/persistence'
 import { agentEventJournal, nativeAgentContexts, sessions } from '@pact/persistence/schema'
 
 import { measureLogicalPayloadBytes } from '../../shared/logical-payload-bytes'
+import { AgyRunMcpServer } from '../conversation/agy/peer-mcp-server'
+import { buildAgyTurnSystemAppend } from '../conversation/agy/permission-and-elicitation'
+import { ClaudeAgentAdapter } from '../conversation/claude-agent-adapter'
+import { createClaudeTurnMcpServer } from '../conversation/claude/turn-mcp-server'
+import { buildCodexTurnStartParams } from '../conversation/codex/types'
 import { boundConversationPatchToBudget } from '../conversation/conversation-runtime-core'
 import { CrossAgentContextBroker } from '../conversation/cross-agent-context-broker'
+import { NativePermissionWait } from '../conversation/native-permission-wait'
+import { PactPeerToolServer } from '../conversation/pact-peer-tool-server'
 import { dispatchUtilityRpcRequest, type UtilityRpcDispatcherContext } from '../rpc-dispatcher'
 import { toAppError } from '../session-worktree/worktree-delivery-git'
 import { buildBoundedWorktreeDeliveryStatus } from '../session-worktree/worktree-delivery-service'
@@ -1291,5 +1312,1090 @@ describe('Wire-protocol byte budgets (Iteration A M5 gate)', () => {
       roleId: randomUUID(),
     })
     assertFitsBudget('delegation.policy.revoke.request input', revokeInput, 1024)
+  })
+})
+
+interface ListedMcpTool {
+  readonly name: string
+  readonly description?: string
+  readonly inputSchema?: unknown
+  readonly raw: Record<string, unknown>
+}
+
+function getToolMeta(toolDef: ListedMcpTool, key: string): unknown {
+  const meta = Reflect.get(toolDef.raw, '_meta')
+  return meta && typeof meta === 'object' ? Reflect.get(meta, key) : undefined
+}
+
+function parseListedMcpTools(payload: unknown): ListedMcpTool[] {
+  const result = payload && typeof payload === 'object' ? Reflect.get(payload, 'result') : undefined
+  const rawTools = result && typeof result === 'object' ? Reflect.get(result, 'tools') : undefined
+  if (!Array.isArray(rawTools)) return []
+  const parsed: ListedMcpTool[] = []
+  for (const item of rawTools) {
+    if (!item || typeof item !== 'object') continue
+    const name = Reflect.get(item, 'name')
+    if (typeof name !== 'string') continue
+    const description = Reflect.get(item, 'description')
+    parsed.push({
+      name,
+      ...(typeof description === 'string' ? { description } : {}),
+      inputSchema: Reflect.get(item, 'inputSchema'),
+      raw: Object.fromEntries(Object.entries(item)),
+    })
+  }
+  return parsed
+}
+
+async function listClaudeSdkServerTools(
+  server: ReturnType<typeof createClaudeTurnMcpServer>,
+): Promise<ListedMcpTool[]> {
+  const replies: object[] = []
+  const transport: Parameters<typeof server.instance.connect>[0] = {
+    start: async () => undefined,
+    close: async () => undefined,
+    send: async (message) => {
+      replies.push(message)
+    },
+  }
+  await server.instance.connect(transport)
+  let nextId = 0
+  const exchange = async (method: string, params: Record<string, unknown>) => {
+    const id = ++nextId
+    transport.onmessage?.({ jsonrpc: '2.0', id, method, params })
+    await vi.waitFor(() => {
+      expect(replies.some((reply) => Reflect.get(reply, 'id') === id)).toBe(true)
+    })
+    return replies.find((reply) => Reflect.get(reply, 'id') === id)!
+  }
+  try {
+    await exchange('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'budget-guard', version: '1' },
+    })
+    transport.onmessage?.({ jsonrpc: '2.0', method: 'notifications/initialized' })
+    const listed = await exchange('tools/list', {})
+    return parseListedMcpTools(listed)
+  } finally {
+    await server.instance.close()
+  }
+}
+
+async function listHttpMcpTools(url: string): Promise<ListedMcpTool[]> {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+  })
+  expect(response.ok).toBe(true)
+  const payload: unknown = await response.json()
+  return parseListedMcpTools(payload)
+}
+
+function makeStubSessionControlPort(options?: {
+  readonly canProposeLeadHandoff?: boolean
+}): RunSessionControlPort {
+  return {
+    canCreateOrMessage: true,
+    canOrganize: true,
+    ...(options?.canProposeLeadHandoff ? { canProposeLeadHandoff: true } : {}),
+    listSessions: async () => ({
+      ok: true,
+      sessions: [],
+      truncated: false,
+      totalMatched: 0,
+    }),
+    readSession: async () => ({
+      ok: false,
+      code: 'not_found',
+      message: 'stub',
+    }),
+    readPactLogs: async () => ({
+      ok: false,
+      code: 'not_found',
+      message: 'stub',
+    }),
+    listTerminals: async () => ({
+      ok: false,
+      code: 'not_found',
+      message: 'stub',
+    }),
+    readTerminal: async () => ({
+      ok: false,
+      code: 'not_found',
+      message: 'stub',
+    }),
+    createSession: async () => ({
+      ok: false,
+      code: 'not_found',
+      message: 'stub',
+    }),
+    sendSessionMessage: async () => ({
+      ok: false,
+      code: 'not_found',
+      message: 'stub',
+    }),
+    organizeSession: async () => ({
+      ok: false,
+      code: 'not_found',
+      message: 'stub',
+    }),
+    ...(options?.canProposeLeadHandoff
+      ? {
+          proposeLeadSessionAction: async () => ({
+            ok: false,
+            code: 'not_found',
+            message: 'stub',
+          }),
+        }
+      : {}),
+  }
+}
+
+function makeBudgetRunInput(options: {
+  readonly agentId: 'claude' | 'codex' | 'agy'
+  readonly roleId: string
+  readonly roleSlug?: string
+  readonly roleInstructions?: string
+  readonly subagentDepth?: number
+  readonly delegationId?: string
+  readonly requestSessionTitle?: true
+  readonly promptEnvelope: AgentPromptEnvelope
+  readonly sessionControl?: RunSessionControlPort
+  readonly withDelegationHost?: boolean
+}): AgentRunInput {
+  const runId = randomUUID()
+  return {
+    runId,
+    sessionId: options.promptEnvelope.sessionId,
+    roleId: options.roleId,
+    ...(options.roleSlug ? { roleSlug: options.roleSlug } : {}),
+    ...(options.roleInstructions ? { roleInstructions: options.roleInstructions } : {}),
+    ...(options.subagentDepth !== undefined ? { subagentDepth: options.subagentDepth } : {}),
+    ...(options.delegationId ? { delegationId: options.delegationId } : {}),
+    permissionMode: 'native',
+    cwd: '/tmp/pact-budget-guard',
+    model: null,
+    effort: null,
+    promptEnvelope: {
+      ...options.promptEnvelope,
+      targetAgentId: options.agentId,
+      ...(options.requestSessionTitle ? { requestSessionTitle: true } : {}),
+    },
+    ...(options.sessionControl || options.withDelegationHost
+      ? {
+          host: {
+            ...(options.sessionControl ? { sessionControl: options.sessionControl } : {}),
+            ...(options.withDelegationHost
+              ? {
+                  workflow: {
+                    validateDelegation: () => ({
+                      ok: true as const,
+                      targetRoleSlug: 'advisor',
+                      capability: 'read_only' as const,
+                    }),
+                    enqueueDelegation: () => ({
+                      ok: true as const,
+                      delegationId: randomUUID(),
+                      targetRoleSlug: 'advisor',
+                      status: 'queued_on_turn' as const,
+                      idempotentReplay: false,
+                    }),
+                  },
+                }
+              : {}),
+          },
+        }
+      : {}),
+  }
+}
+
+describe('Phase 4 prompt + MCP tool schema budgets across Claude, Codex, and Antigravity', () => {
+  const CLAUDE_ALWAYS_LOAD_ALLOWLIST = new Set([
+    'submit_input_result',
+    'publish_session_title',
+    'publish_plan',
+    'delegate_role',
+    'submit_review',
+    'retain_current_plan',
+    'read_collaboration_source',
+  ])
+
+  const CLAUDE_DEFERRED_ON_DEMAND_TOOLS = [
+    'list_sessions',
+    'read_session',
+    'read_pact_logs',
+    'list_terminals',
+    'read_terminal',
+    'create_session',
+    'send_session_message',
+    'organize_session',
+    'propose_lead_session_action',
+  ] as const
+
+  it('restricts Claude MCP anthropic/alwaysLoad strictly to turn-critical tools and defers on-demand tools with searchHint', async () => {
+    const sessionId = randomUUID()
+    const sessionControl = makeStubSessionControlPort({ canProposeLeadHandoff: true })
+    const baseEnvelope: AgentPromptEnvelope = {
+      version: 'pact-agent-prompt-v1',
+      sessionId,
+      message: { id: randomUUID(), content: 'Inspect the auth refresh path.' },
+      comments: [],
+    }
+
+    // 1) Typical Main Lead turn (delegation + all 8 session-control/terminal tools, no title/workflow)
+    const leadInput = makeBudgetRunInput({
+      agentId: 'claude',
+      roleId: LEAD_ROLE_ID,
+      promptEnvelope: baseEnvelope,
+      sessionControl,
+      withDelegationHost: true,
+    })
+    const leadTools = await listClaudeSdkServerTools(
+      createClaudeTurnMcpServer({
+        serverName: PACT_MCP_SERVER_NAMES.lead,
+        input: leadInput,
+        workflow: undefined,
+        authorization: undefined,
+        hasSourceReader: false,
+        sourceReader: undefined,
+        sourceGrant: undefined,
+        nativeInputResult: false,
+        nativeReview: false,
+        nativeOpenPlanPublish: false,
+        nativeRetention: false,
+        delegateRoleAllowed: true,
+        sessionControlReadAllowed: true,
+        sessionControlCreateOrMessageAllowed: true,
+        sessionControlOrganizeAllowed: true,
+        consumeAdmittedSessionControlCall: () => randomUUID(),
+        openPlanPublish: { chunks: [], byteLength: 0 },
+        permissionWait: new NativePermissionWait(),
+        isRetired: () => false,
+        canRetainPlan: () => false,
+        recordValidatedDelegation: () => true,
+      }),
+    )
+
+    const alwaysLoadedLeadTools = leadTools.filter(
+      (toolDef) => getToolMeta(toolDef, 'anthropic/alwaysLoad') === true,
+    )
+    const deferredLeadTools = leadTools.filter(
+      (toolDef) => getToolMeta(toolDef, 'anthropic/alwaysLoad') !== true,
+    )
+    expect(alwaysLoadedLeadTools.map((toolDef) => toolDef.name)).toEqual(['delegate_role'])
+    expect(deferredLeadTools.map((toolDef) => toolDef.name).toSorted()).toEqual(
+      CLAUDE_DEFERRED_ON_DEMAND_TOOLS.filter(
+        (name) => name !== 'propose_lead_session_action',
+      ).toSorted(),
+    )
+    for (const toolDef of deferredLeadTools) {
+      const searchHint = getToolMeta(toolDef, 'anthropic/searchHint')
+      expect(typeof searchHint).toBe('string')
+      expect(typeof searchHint === 'string' && searchHint.trim().length > 0).toBe(true)
+    }
+
+    const alwaysLoadedBytes = Buffer.byteLength(
+      JSON.stringify(alwaysLoadedLeadTools.map((toolDef) => toolDef.raw)),
+      'utf8',
+    )
+    const totalLeadToolsBytes = Buffer.byteLength(
+      JSON.stringify(leadTools.map((toolDef) => toolDef.raw)),
+      'utf8',
+    )
+    expect(alwaysLoadedBytes).toBeLessThanOrEqual(2_500)
+    expect(totalLeadToolsBytes).toBeLessThanOrEqual(14 * 1024)
+    expect(alwaysLoadedBytes / totalLeadToolsBytes).toBeLessThanOrEqual(0.25)
+
+    // 2) First-turn Main Lead (`requestSessionTitle: true`) keeps publish_session_title always-loaded
+    const firstTurnLeadTools = await listClaudeSdkServerTools(
+      createClaudeTurnMcpServer({
+        serverName: PACT_MCP_SERVER_NAMES.lead,
+        input: makeBudgetRunInput({
+          agentId: 'claude',
+          roleId: LEAD_ROLE_ID,
+          requestSessionTitle: true,
+          promptEnvelope: baseEnvelope,
+          sessionControl,
+          withDelegationHost: true,
+        }),
+        workflow: undefined,
+        authorization: undefined,
+        hasSourceReader: false,
+        sourceReader: undefined,
+        sourceGrant: undefined,
+        nativeInputResult: false,
+        nativeReview: false,
+        nativeOpenPlanPublish: false,
+        nativeRetention: false,
+        delegateRoleAllowed: true,
+        sessionControlReadAllowed: true,
+        sessionControlCreateOrMessageAllowed: true,
+        sessionControlOrganizeAllowed: true,
+        consumeAdmittedSessionControlCall: () => randomUUID(),
+        openPlanPublish: { chunks: [], byteLength: 0 },
+        permissionWait: new NativePermissionWait(),
+        isRetired: () => false,
+        canRetainPlan: () => false,
+        recordValidatedDelegation: () => true,
+      }),
+    )
+    expect(
+      firstTurnLeadTools
+        .filter((toolDef) => getToolMeta(toolDef, 'anthropic/alwaysLoad') === true)
+        .map((toolDef) => toolDef.name)
+        .toSorted(),
+    ).toEqual(['delegate_role', 'publish_session_title'])
+
+    // 3) Direct specialist turn has zero alwaysLoad tools (all 6 on-demand tools deferred)
+    const directSpecialistTools = await listClaudeSdkServerTools(
+      createClaudeTurnMcpServer({
+        serverName: PACT_MCP_SERVER_NAMES.specialistDirect,
+        input: makeBudgetRunInput({
+          agentId: 'claude',
+          roleId: BUILTIN_ADVISOR_ROLE_ID,
+          roleSlug: 'advisor',
+          promptEnvelope: baseEnvelope,
+          sessionControl,
+        }),
+        workflow: undefined,
+        authorization: undefined,
+        hasSourceReader: false,
+        sourceReader: undefined,
+        sourceGrant: undefined,
+        nativeInputResult: false,
+        nativeReview: false,
+        nativeOpenPlanPublish: false,
+        nativeRetention: false,
+        delegateRoleAllowed: false,
+        sessionControlReadAllowed: true,
+        sessionControlProposeLeadHandoffAllowed: true,
+        consumeAdmittedSessionControlCall: () => randomUUID(),
+        openPlanPublish: { chunks: [], byteLength: 0 },
+        permissionWait: new NativePermissionWait(),
+        isRetired: () => false,
+        canRetainPlan: () => false,
+      }),
+    )
+    expect(directSpecialistTools).toHaveLength(6)
+    expect(
+      directSpecialistTools.filter(
+        (toolDef) => getToolMeta(toolDef, 'anthropic/alwaysLoad') === true,
+      ),
+    ).toHaveLength(0)
+
+    // 4) Full workflow + frozen source Lead turn only marks the exact allowlist as alwaysLoad
+    const sourceGrant = { runId: leadInput.runId, grant: randomUUID(), active: true }
+    const fullWorkflowTools = await listClaudeSdkServerTools(
+      createClaudeTurnMcpServer({
+        serverName: PACT_MCP_SERVER_NAMES.lead,
+        input: makeBudgetRunInput({
+          agentId: 'claude',
+          roleId: LEAD_ROLE_ID,
+          requestSessionTitle: true,
+          promptEnvelope: { ...baseEnvelope, sourceGrant },
+          sessionControl,
+          withDelegationHost: true,
+        }),
+        workflow: undefined,
+        authorization: undefined,
+        hasSourceReader: true,
+        sourceReader: undefined,
+        sourceGrant,
+        nativeInputResult: true,
+        nativeReview: true,
+        nativeOpenPlanPublish: true,
+        nativeRetention: true,
+        delegateRoleAllowed: true,
+        sessionControlReadAllowed: true,
+        sessionControlCreateOrMessageAllowed: true,
+        sessionControlOrganizeAllowed: true,
+        consumeAdmittedSessionControlCall: () => randomUUID(),
+        openPlanPublish: { chunks: [], byteLength: 0 },
+        permissionWait: new NativePermissionWait(),
+        isRetired: () => false,
+        canRetainPlan: () => true,
+        recordValidatedDelegation: () => true,
+      }),
+    )
+    const allAlwaysLoadedNames = fullWorkflowTools
+      .filter((toolDef) => getToolMeta(toolDef, 'anthropic/alwaysLoad') === true)
+      .map((toolDef) => toolDef.name)
+    expect(new Set(allAlwaysLoadedNames)).toEqual(CLAUDE_ALWAYS_LOAD_ALLOWLIST)
+  })
+
+  it('keeps typical Lead and clean_brief specialist prompt + MCP schema overhead within strict budgets across Claude, Codex, and Antigravity', async () => {
+    const sessionId = randomUUID()
+    const sessionControl = makeStubSessionControlPort()
+    const roles = [
+      defaultBuiltInAdvisorRole('claude'),
+      ...Array.from({ length: 5 }, (_, idx) => ({
+        id: randomUUID(),
+        slug: `specialist-${idx + 1}`,
+        isBuiltin: false,
+        displayName: `Specialist ${idx + 1}`,
+        specialty: 'Focused module review, security auditing, and read-only architecture checks.',
+        capability: idx % 2 === 0 ? ('read_only' as const) : ('write' as const),
+        ...(idx % 2 === 1 ? { writeScope: ['apps/desktop/src/**'] } : {}),
+        agentId: (['claude', 'codex', 'agy'] as const)[idx % 3]!,
+        model: null,
+        effort: null,
+        speed: 'native' as const,
+        instructions: '',
+        position: idx + 1,
+      })),
+    ]
+    const compactRoster = buildLeadCompactRosterPrompt(roles)
+    const leadEnvelope: AgentPromptEnvelope = {
+      version: 'pact-agent-prompt-v1',
+      sessionId,
+      compactRoster,
+      initialUserRequest: {
+        messageId: randomUUID(),
+        sequence: 1,
+        content: 'Harden cross-session worktree permissions and verify refresh-token rotation.',
+      },
+      recentActivitySummary: [
+        {
+          runId: randomUUID(),
+          sequence: 5,
+          toolName: 'Bash',
+          title: 'pnpm test packages/persistence',
+          status: 'completed',
+          excerpt: '42 passed (1.4s)',
+        },
+      ],
+      peerWorkspaceChanges: [
+        {
+          runId: randomUUID(),
+          agentId: 'codex',
+          sequence: 4,
+          files: [
+            {
+              path: 'apps/desktop/src/utility/conversation/session-control-tools.ts',
+              kind: 'modified',
+              additions: 48,
+              deletions: 12,
+            },
+            {
+              path: 'packages/persistence/src/conversation-repository/cross-session-inbox-queries.ts',
+              kind: 'modified',
+              additions: 31,
+              deletions: 4,
+            },
+          ],
+        },
+      ],
+      message: {
+        id: randomUUID(),
+        content:
+          'Check whether any remaining permission escalation edge cases exist in cross-session reply delivery and summarize the fix.',
+      },
+      comments: [],
+    }
+
+    const cleanBriefEnvelope: AgentPromptEnvelope = {
+      version: 'pact-agent-prompt-v1',
+      sessionId,
+      contextMode: 'clean_brief',
+      peerWorkspaceChanges: leadEnvelope.peerWorkspaceChanges,
+      message: {
+        id: randomUUID(),
+        content:
+          'Goal: Audit monotonic permission enforcement on replyToCaller receipts.\nDone criteria: List any bypass path with exact file/line evidence or confirm none found.',
+      },
+      comments: [],
+    }
+    const specialistRoleInstructions =
+      'Focus strictly on trust boundaries, permission lattices, and concrete failure paths. Report verified evidence only.'
+
+    // --- 1. Claude ---
+    const claudeLeadPrompt = serializeAgentPromptEnvelope({
+      ...leadEnvelope,
+      targetAgentId: 'claude',
+    })
+    const claudeLeadTools = await listClaudeSdkServerTools(
+      createClaudeTurnMcpServer({
+        serverName: PACT_MCP_SERVER_NAMES.lead,
+        input: makeBudgetRunInput({
+          agentId: 'claude',
+          roleId: LEAD_ROLE_ID,
+          promptEnvelope: leadEnvelope,
+          sessionControl,
+          withDelegationHost: true,
+        }),
+        workflow: undefined,
+        authorization: undefined,
+        hasSourceReader: false,
+        sourceReader: undefined,
+        sourceGrant: undefined,
+        nativeInputResult: false,
+        nativeReview: false,
+        nativeOpenPlanPublish: false,
+        nativeRetention: false,
+        delegateRoleAllowed: true,
+        sessionControlReadAllowed: true,
+        sessionControlCreateOrMessageAllowed: true,
+        sessionControlOrganizeAllowed: true,
+        consumeAdmittedSessionControlCall: () => randomUUID(),
+        openPlanPublish: { chunks: [], byteLength: 0 },
+        permissionWait: new NativePermissionWait(),
+        isRetired: () => false,
+        canRetainPlan: () => false,
+        recordValidatedDelegation: () => true,
+      }),
+    )
+    const claudeLeadAlwaysLoadedBytes = Buffer.byteLength(
+      JSON.stringify(
+        claudeLeadTools
+          .filter((toolDef) => getToolMeta(toolDef, 'anthropic/alwaysLoad') === true)
+          .map((toolDef) => toolDef.raw),
+      ),
+      'utf8',
+    )
+    const claudeLeadPromptBytes = Buffer.byteLength(claudeLeadPrompt, 'utf8')
+    expect(claudeLeadPromptBytes).toBeLessThanOrEqual(8 * 1024)
+    expect(claudeLeadAlwaysLoadedBytes + claudeLeadPromptBytes).toBeLessThanOrEqual(10 * 1024)
+
+    const claudeCleanBriefPrompt = serializeAgentPromptEnvelope({
+      ...cleanBriefEnvelope,
+      targetAgentId: 'claude',
+    })
+    expect(claudeCleanBriefPrompt).not.toContain('<pact_handoff_messages>')
+    const claudeCleanBriefTotalBytes =
+      Buffer.byteLength(claudeCleanBriefPrompt, 'utf8') +
+      Buffer.byteLength(`Role instructions:\n${specialistRoleInstructions}`, 'utf8')
+    expect(claudeCleanBriefTotalBytes).toBeLessThanOrEqual(4 * 1024)
+
+    // --- 2. Codex ---
+    const codexPeerServer = new PactPeerToolServer()
+    try {
+      const leadUrl = await codexPeerServer.start(PACT_MCP_SERVER_NAMES.lead, { sideChat: false })
+      codexPeerServer.beginTurn(
+        'codex',
+        false,
+        undefined,
+        false,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          serverTier: PACT_MCP_SERVER_NAMES.lead,
+          sideChat: false,
+          roleId: LEAD_ROLE_ID,
+          subagentDepth: 0,
+          validateDelegation: () => ({
+            ok: true,
+            targetRoleSlug: 'advisor',
+            capability: 'read_only',
+          }),
+          enqueueDelegation: () => ({
+            ok: true,
+            delegationId: randomUUID(),
+            targetRoleSlug: 'advisor',
+            status: 'queued_on_turn',
+            idempotentReplay: false,
+          }),
+          sessionControl,
+          requireNativeTurnRoot: true,
+        },
+      )
+      const codexLeadTools = await listHttpMcpTools(leadUrl)
+      const codexLeadToolNames = codexLeadTools.map((toolDef) => toolDef.name)
+      expect(codexLeadTools).toHaveLength(15)
+      expect(codexLeadToolNames).toEqual(
+        expect.arrayContaining([
+          'delegate_role',
+          'list_sessions',
+          'read_session',
+          'read_pact_logs',
+          'list_terminals',
+          'read_terminal',
+          'create_session',
+          'send_session_message',
+          'organize_session',
+        ]),
+      )
+      const codexLeadSchemaBytes = Buffer.byteLength(
+        JSON.stringify(codexLeadTools.map((toolDef) => toolDef.raw)),
+        'utf8',
+      )
+      const codexLeadTurnParams = buildCodexTurnStartParams({
+        threadId: 'th-budget-lead',
+        input: makeBudgetRunInput({
+          agentId: 'codex',
+          roleId: LEAD_ROLE_ID,
+          promptEnvelope: leadEnvelope,
+          sessionControl,
+          withDelegationHost: true,
+        }),
+        workflow: undefined,
+        authorization: undefined,
+        sourceReader: undefined,
+        sourceReadForm: 'legacy',
+        withSourceCallable: (text) => text,
+        phasePolicy: undefined,
+        readOnly: false,
+        modeModel: 'gpt-5.4',
+        modeEffort: 'high',
+        serviceTier: undefined,
+      })
+      const codexLeadInputBytes = Buffer.byteLength(
+        JSON.stringify(codexLeadTurnParams['input']),
+        'utf8',
+      )
+      expect(codexLeadSchemaBytes).toBeLessThanOrEqual(25 * 1024)
+      expect(codexLeadInputBytes).toBeLessThanOrEqual(8 * 1024)
+      expect(codexLeadSchemaBytes + codexLeadInputBytes).toBeLessThanOrEqual(33 * 1024)
+
+      const sourceUrl = await codexPeerServer.start(PACT_MCP_SERVER_NAMES.specialistSource, {
+        sideChat: false,
+      })
+      codexPeerServer.beginTurn(
+        'codex',
+        false,
+        undefined,
+        false,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          serverTier: PACT_MCP_SERVER_NAMES.specialistSource,
+          sideChat: false,
+          roleId: BUILTIN_ADVISOR_ROLE_ID,
+          subagentDepth: 1,
+          delegationId: randomUUID(),
+        },
+      )
+      const codexCleanBriefTools = await listHttpMcpTools(sourceUrl)
+      const codexCleanBriefToolNames = codexCleanBriefTools.map((toolDef) => toolDef.name)
+      expect(codexCleanBriefToolNames).toEqual(['read_collaboration_source'])
+      expect(codexCleanBriefToolNames).not.toContain('delegate_role')
+      expect(codexCleanBriefToolNames).not.toContain('list_sessions')
+      const codexCleanBriefSchemaBytes = Buffer.byteLength(
+        JSON.stringify(codexCleanBriefTools.map((toolDef) => toolDef.raw)),
+        'utf8',
+      )
+      const codexCleanBriefParams = buildCodexTurnStartParams({
+        threadId: 'th-budget-spec',
+        input: makeBudgetRunInput({
+          agentId: 'codex',
+          roleId: BUILTIN_ADVISOR_ROLE_ID,
+          roleSlug: 'advisor',
+          roleInstructions: specialistRoleInstructions,
+          subagentDepth: 1,
+          delegationId: randomUUID(),
+          promptEnvelope: cleanBriefEnvelope,
+        }),
+        workflow: undefined,
+        authorization: undefined,
+        sourceReader: undefined,
+        sourceReadForm: 'legacy',
+        withSourceCallable: (text) => text,
+        phasePolicy: undefined,
+        readOnly: true,
+        modeModel: 'gpt-5.4',
+        modeEffort: 'high',
+        serviceTier: undefined,
+      })
+      const codexCleanBriefInputJson = JSON.stringify(codexCleanBriefParams['input'])
+      const codexCleanBriefInputBytes = Buffer.byteLength(codexCleanBriefInputJson, 'utf8')
+      expect(codexCleanBriefInputJson).not.toContain('<pact_handoff_messages>')
+      expect(codexCleanBriefInputBytes).toBeLessThanOrEqual(4 * 1024)
+      expect(codexCleanBriefSchemaBytes + codexCleanBriefInputBytes).toBeLessThanOrEqual(11 * 1024)
+    } finally {
+      await codexPeerServer.dispose()
+    }
+
+    // --- 3. Antigravity ---
+    const agyLeadServer = new AgyRunMcpServer({
+      runId: randomUUID(),
+      roleId: LEAD_ROLE_ID,
+      subagentDepth: 0,
+      getNativeSessionId: () => 'agy-budget-lead',
+      getExecutorId: () => 'agy-exec-budget',
+      getRootStepIdx: () => 0,
+      hasZeroTurnStepBoundary: () => true,
+      bindingGeneration: 1,
+      isRootCurrent: () => true,
+      isSourceCurrent: () => true,
+      workflow: undefined,
+      authorization: undefined,
+      requestSessionTitle: false,
+      sourceGrant: undefined,
+      sourceReader: undefined,
+      isPlanRetentionCurrent: () => false,
+      validateDelegation: () => ({
+        ok: true,
+        targetRoleSlug: 'advisor',
+        capability: 'read_only',
+      }),
+      enqueueDelegation: () => ({
+        ok: true,
+        delegationId: randomUUID(),
+        targetRoleSlug: 'advisor',
+        status: 'queued_on_turn',
+        idempotentReplay: false,
+      }),
+      sessionControl,
+    })
+    const agyCleanBriefServer = new AgyRunMcpServer({
+      runId: randomUUID(),
+      roleId: BUILTIN_ADVISOR_ROLE_ID,
+      subagentDepth: 1,
+      delegationId: randomUUID(),
+      getNativeSessionId: () => 'agy-budget-spec',
+      getExecutorId: () => 'agy-exec-budget',
+      getRootStepIdx: () => 0,
+      hasZeroTurnStepBoundary: () => true,
+      bindingGeneration: 1,
+      isRootCurrent: () => true,
+      isSourceCurrent: () => true,
+      workflow: undefined,
+      authorization: undefined,
+      requestSessionTitle: false,
+      sourceGrant: undefined,
+      sourceReader: undefined,
+      isPlanRetentionCurrent: () => false,
+    })
+    const agyLeadEndpoint = await agyLeadServer.start()
+    try {
+      const agyLeadTools = await listHttpMcpTools(agyLeadEndpoint.url)
+      expect(agyLeadTools).toHaveLength(9)
+      expect(agyLeadTools.map((toolDef) => toolDef.name)).toEqual(
+        expect.arrayContaining([
+          'delegate_role',
+          'list_sessions',
+          'read_session',
+          'read_pact_logs',
+          'list_terminals',
+          'read_terminal',
+          'create_session',
+          'send_session_message',
+          'organize_session',
+        ]),
+      )
+      const agyLeadSchemaBytes = Buffer.byteLength(
+        JSON.stringify(agyLeadTools.map((toolDef) => toolDef.raw)),
+        'utf8',
+      )
+      const { systemAppend: agyLeadSystemAppend } = buildAgyTurnSystemAppend({
+        workflow: undefined,
+        authorization: undefined,
+        readOnlyStage: false,
+        planModeStage: false,
+        mcpServer: agyLeadServer,
+      })
+      const agyLeadPrompt = serializeAgentPromptEnvelope({
+        ...leadEnvelope,
+        targetAgentId: 'agy',
+      })
+      const agyLeadSystemBytes = Buffer.byteLength(agyLeadSystemAppend, 'utf8')
+      const agyLeadPromptBytes = Buffer.byteLength(agyLeadPrompt, 'utf8')
+      expect(agyLeadSystemAppend).toContain('contextMode?: "clean_brief"|"incremental_handoff"')
+      expect(agyLeadSchemaBytes).toBeLessThanOrEqual(14 * 1024)
+      expect(agyLeadSystemBytes).toBeLessThanOrEqual(6 * 1024)
+      expect(agyLeadPromptBytes).toBeLessThanOrEqual(8 * 1024)
+      expect(agyLeadSchemaBytes + agyLeadSystemBytes + agyLeadPromptBytes).toBeLessThanOrEqual(
+        26 * 1024,
+      )
+
+      expect(agyCleanBriefServer.hasTools).toBe(false)
+      const { systemAppend: agyCleanBriefSystemAppend } = buildAgyTurnSystemAppend({
+        workflow: undefined,
+        authorization: undefined,
+        readOnlyStage: true,
+        planModeStage: false,
+        mcpServer: agyCleanBriefServer,
+        roleInstructions: specialistRoleInstructions,
+      })
+      const agyCleanBriefPrompt = serializeAgentPromptEnvelope({
+        ...cleanBriefEnvelope,
+        targetAgentId: 'agy',
+      })
+      expect(agyCleanBriefPrompt).not.toContain('<pact_handoff_messages>')
+      const agyCleanBriefTotalBytes =
+        Buffer.byteLength(agyCleanBriefSystemAppend, 'utf8') +
+        Buffer.byteLength(agyCleanBriefPrompt, 'utf8')
+      expect(agyCleanBriefTotalBytes).toBeLessThanOrEqual(6 * 1024)
+    } finally {
+      await agyLeadServer.close()
+      await agyCleanBriefServer.close()
+    }
+  })
+
+  it('permits root ToolSearch (and denies subagents) on Claude read-only and /plan turns with deferred MCP tools', async () => {
+    const sessionId = randomUUID()
+    const sessionControl = makeStubSessionControlPort({ canProposeLeadHandoff: true })
+    interface CapturedClaudeTurn {
+      readonly options: ClaudeQueryOptions | undefined
+      readonly rootPreToolUse: unknown
+      readonly subagentPreToolUse: unknown
+      readonly rootCanUseTool: unknown
+      readonly subagentCanUseTool: unknown
+    }
+    const captured: CapturedClaudeTurn[] = []
+
+    const adapter = new ClaudeAgentAdapter('/fake/claude', {
+      query: ({ prompt, options }) => {
+        const sid = options?.sessionId ?? randomUUID()
+        async function* stream(): AsyncGenerator<SDKMessage, void> {
+          for await (const rawMessage of prompt) {
+            const rawUuid =
+              rawMessage && typeof rawMessage === 'object'
+                ? Reflect.get(rawMessage, 'uuid')
+                : undefined
+            const userMsgUuid = typeof rawUuid === 'string' ? rawUuid : randomUUID()
+            const preHook = options?.hooks?.PreToolUse?.[0]?.hooks?.[0]
+            const hookAbort = new AbortController().signal
+            const rootPreToolUse = preHook
+              ? await preHook(
+                  {
+                    hook_event_name: 'PreToolUse',
+                    session_id: sid,
+                    transcript_path: '',
+                    cwd: '/tmp/pact-budget-guard',
+                    tool_name: 'ToolSearch',
+                    tool_input: { query: 'select:mcp__pact_lead__list_sessions' },
+                    tool_use_id: 'tu-root-search',
+                  },
+                  'tu-root-search',
+                  { signal: hookAbort },
+                )
+              : undefined
+            const subagentPreToolUse = preHook
+              ? await preHook(
+                  {
+                    hook_event_name: 'PreToolUse',
+                    session_id: sid,
+                    transcript_path: '',
+                    cwd: '/tmp/pact-budget-guard',
+                    agent_id: 'subagent-1',
+                    tool_name: 'ToolSearch',
+                    tool_input: { query: 'select:mcp__pact_lead__list_sessions' },
+                    tool_use_id: 'tu-sub-search',
+                  },
+                  'tu-sub-search',
+                  { signal: hookAbort },
+                )
+              : undefined
+            const rootCanUseTool = options?.canUseTool
+              ? await options.canUseTool(
+                  'ToolSearch',
+                  { query: 'select:mcp__pact_lead__list_sessions' },
+                  {
+                    signal: hookAbort,
+                    requestId: 'req-root-perm',
+                    toolUseID: 'tu-root-perm',
+                    decisionReason: 'test',
+                  },
+                )
+              : undefined
+            const subagentCanUseTool = options?.canUseTool
+              ? await options.canUseTool(
+                  'ToolSearch',
+                  { query: 'select:mcp__pact_lead__list_sessions' },
+                  {
+                    signal: hookAbort,
+                    requestId: 'req-sub-perm',
+                    toolUseID: 'tu-sub-perm',
+                    agentID: 'subagent-1',
+                    decisionReason: 'test',
+                  },
+                )
+              : undefined
+            captured.push({
+              options,
+              rootPreToolUse,
+              subagentPreToolUse,
+              rootCanUseTool,
+              subagentCanUseTool,
+            })
+            // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic Claude SDK stream fixture.
+            yield {
+              type: 'assistant',
+              session_id: sid,
+              uuid: randomUUID(),
+              message: {
+                id: randomUUID(),
+                role: 'assistant',
+                model: 'claude-sonnet-5-5',
+                content: [{ type: 'text', text: 'ok' }],
+              },
+            } as unknown as SDKMessage
+            // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic Claude SDK stream fixture.
+            yield {
+              type: 'result',
+              subtype: 'success',
+              session_id: sid,
+              uuid: randomUUID(),
+              user_message_uuid: userMsgUuid,
+              result: 'ok',
+              is_error: false,
+            } as unknown as SDKMessage
+            break
+          }
+        }
+        const gen = stream()
+        const queryHandle = Object.assign(gen, {
+          close: () => undefined,
+          interrupt: async () => undefined,
+          initializationResult: async () => ({
+            current_permission_mode: options?.permissionMode ?? 'default',
+            models: [],
+          }),
+          setPermissionMode: async () => undefined,
+          supportedModels: async () => [],
+          supportedCommands: async () => [],
+          accountInfo: async () => ({}),
+        })
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic Claude Query handle.
+        return queryHandle as unknown as ReturnType<typeof claudeQueryFn>
+      },
+      getSessionInfo: async () => undefined,
+      getSessionMessages: async () => [],
+    })
+
+    const runTurn = async (input: AgentRunInput): Promise<void> => {
+      const events: unknown[] = []
+      for await (const event of adapter.run(input, new AbortController().signal)) {
+        events.push(event)
+      }
+      expect(events.length).toBeGreaterThan(0)
+    }
+
+    try {
+      // 1) Read-only user-direct @advisor with deferred session-control tools -> ToolSearch enabled for root only
+      await runTurn({
+        runId: randomUUID(),
+        sessionId,
+        roleId: BUILTIN_ADVISOR_ROLE_ID,
+        roleSlug: 'advisor',
+        roleCapability: 'read_only',
+        rolePersistence: 'ephemeral_cold',
+        turnWriteAccess: 'read_only',
+        subagentDepth: 0,
+        permissionMode: 'native',
+        cwd: '/tmp/pact-budget-guard',
+        model: null,
+        effort: null,
+        promptEnvelope: {
+          version: 'pact-agent-prompt-v1',
+          sessionId,
+          message: { id: randomUUID(), content: 'Check open terminals' },
+          comments: [],
+        },
+        host: { sessionControl },
+      })
+
+      // 2) /plan Lead turn with deferred session-control tools -> ToolSearch enabled for root only
+      const planRunId = randomUUID()
+      const planTaskId = randomUUID()
+      const planMsgId = randomUUID()
+      const planTask = collaborationTaskSchema.parse({
+        id: planTaskId,
+        sessionId,
+        protocol: 'native-workflow-v1',
+        kind: 'plan',
+        task: 'Draft an implementation plan',
+        taskMessageId: planMsgId,
+        owner: 'claude',
+        reviewer: 'claude',
+        stage: 'plan',
+        actor: 'claude',
+        status: 'running',
+        automation: 'active',
+        openMode: false,
+        runId: planRunId,
+        revision: 1,
+        planVersion: 0,
+        inputSequence: 0,
+        handledInputSequence: 0,
+        discussionRounds: 0,
+        reviewCycles: 0,
+        repairAttempts: 0,
+      })
+      await runTurn({
+        runId: planRunId,
+        sessionId,
+        roleId: LEAD_ROLE_ID,
+        turnWriteAccess: 'read_only',
+        subagentDepth: 0,
+        permissionMode: 'native',
+        cwd: '/tmp/pact-budget-guard',
+        model: null,
+        effort: null,
+        promptEnvelope: {
+          version: 'pact-agent-prompt-v1',
+          sessionId,
+          collaboration: planTask,
+          collaborationAuthorization: {
+            runId: planRunId,
+            taskId: planTaskId,
+            taskRevision: 1,
+            stage: 'plan',
+            actor: 'claude',
+            inputSequence: 0,
+          },
+          message: { id: planMsgId, content: 'Draft an implementation plan' },
+          comments: [],
+        },
+        host: { sessionControl },
+      })
+
+      // 3) Delegated read-only specialist (subagentDepth: 1, no session-control tools) -> NO ToolSearch
+      await runTurn({
+        runId: randomUUID(),
+        sessionId,
+        roleId: BUILTIN_ADVISOR_ROLE_ID,
+        roleSlug: 'advisor',
+        roleCapability: 'read_only',
+        rolePersistence: 'ephemeral_cold',
+        turnWriteAccess: 'read_only',
+        subagentDepth: 1,
+        delegationId: randomUUID(),
+        permissionMode: 'native',
+        cwd: '/tmp/pact-budget-guard',
+        model: null,
+        effort: null,
+        promptEnvelope: {
+          version: 'pact-agent-prompt-v1',
+          sessionId,
+          contextMode: 'clean_brief',
+          message: { id: randomUUID(), content: 'Audit auth module' },
+          comments: [],
+        },
+      })
+    } finally {
+      await adapter.dispose()
+    }
+
+    const [directAdvisor, planLead, delegatedAdvisor] = captured
+    expect(directAdvisor?.options?.tools).toContain('ToolSearch')
+    expect(directAdvisor?.rootPreToolUse).toEqual({})
+    expect(directAdvisor?.subagentPreToolUse).toMatchObject({
+      hookSpecificOutput: { permissionDecision: 'deny' },
+    })
+    expect(directAdvisor?.rootCanUseTool).toMatchObject({ behavior: 'allow' })
+    expect(directAdvisor?.subagentCanUseTool).toMatchObject({ behavior: 'deny' })
+
+    expect(planLead?.options?.tools).toContain('ToolSearch')
+    expect(planLead?.rootPreToolUse).toEqual({})
+    expect(planLead?.subagentPreToolUse).toMatchObject({
+      hookSpecificOutput: { permissionDecision: 'deny' },
+    })
+    expect(planLead?.rootCanUseTool).toMatchObject({ behavior: 'allow' })
+    expect(planLead?.subagentCanUseTool).toMatchObject({ behavior: 'deny' })
+
+    expect(delegatedAdvisor?.options?.tools).not.toContain('ToolSearch')
+    expect(delegatedAdvisor?.rootPreToolUse).toMatchObject({
+      hookSpecificOutput: { permissionDecision: 'deny' },
+    })
+    expect(delegatedAdvisor?.rootCanUseTool).toMatchObject({ behavior: 'deny' })
   })
 })

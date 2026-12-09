@@ -331,7 +331,7 @@ export class SessionRepository {
         SELECT id FROM agent_runs
         WHERE session_id = ${sessions.id} AND control_disposition <> 'abandoned' AND fork_source_run_id IS NULL
           AND (role_persistence = 'ephemeral_cold' OR NOT EXISTS (SELECT 1 FROM native_agent_contexts n WHERE n.session_id=agent_runs.session_id AND n.role_id=agent_runs.role_id AND n.binding_generation<>agent_runs.binding_generation))
-        ORDER BY created_at DESC, rowid DESC
+        ORDER BY CASE WHEN status IN ('starting', 'running', 'recovering') THEN 0 ELSE 1 END, created_at DESC, rowid DESC
         LIMIT 1
       )`
       const latestCompletedSequence = sql<number | null>`(
@@ -793,7 +793,7 @@ export class SessionRepository {
       SELECT id FROM agent_runs
       WHERE session_id = ${sessions.id} AND control_disposition <> 'abandoned' AND fork_source_run_id IS NULL
         AND (role_persistence = 'ephemeral_cold' OR NOT EXISTS (SELECT 1 FROM native_agent_contexts n WHERE n.session_id=agent_runs.session_id AND n.role_id=agent_runs.role_id AND n.binding_generation<>agent_runs.binding_generation))
-      ORDER BY created_at DESC, rowid DESC
+      ORDER BY CASE WHEN status IN ('starting', 'running', 'recovering') THEN 0 ELSE 1 END, created_at DESC, rowid DESC
       LIMIT 1
     )`
     const projection = transaction
@@ -976,7 +976,11 @@ export class SessionRepository {
           sql`(${agentRuns.rolePersistence} = 'ephemeral_cold' OR NOT EXISTS (SELECT 1 FROM native_agent_contexts n WHERE n.session_id=${agentRuns.sessionId} AND n.role_id=${agentRuns.roleId} AND n.binding_generation<>${agentRuns.bindingGeneration}))`,
         ),
       )
-      .orderBy(desc(agentRuns.createdAt), sql`agent_runs.rowid DESC`)
+      .orderBy(
+        sql`CASE WHEN ${agentRuns.status} IN ('starting', 'running', 'recovering') THEN 0 ELSE 1 END`,
+        desc(agentRuns.createdAt),
+        sql`agent_runs.rowid DESC`,
+      )
       .get()
     const latestCompletedMessage = this.database
       .select({ sequence: conversationMessages.sequence })

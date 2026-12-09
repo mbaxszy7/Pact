@@ -92,7 +92,7 @@ export class RunExecutor {
     run: AgentRun,
     work: (execution: ActiveExecution) => Promise<void>,
   ): Promise<void> {
-    if (this.core.activeExecutions.has(run.sessionId)) {
+    if (this.core.activeExecutions.hasConflictForRun(run)) {
       throw new RunOperationConflictError('This Session already has an active operation.')
     }
     const execution: ActiveExecution = {
@@ -101,13 +101,13 @@ export class RunExecutor {
       deliveryPossible: false,
       abortController: new AbortController(),
     }
-    this.core.activeExecutions.set(run.sessionId, execution)
+    this.core.activeExecutions.add(execution)
     execution.completion = work(execution)
       .catch((error: unknown) => {
         if (
           !this.core.disposed &&
           !execution.cancelledByUser &&
-          this.core.activeExecutions.get(execution.run.sessionId) === execution &&
+          this.core.activeExecutions.getByRunId(execution.run.id) === execution &&
           this.core.conversations.findRun(execution.run.id)?.status !== 'completed'
         ) {
           this.core.publish(
@@ -200,10 +200,18 @@ export class RunExecutor {
             this.core.conversations
               .listDelegationsForParentRun(execution.run.id)
               .some((entry) => entry.status === 'queued_on_turn')
+          const queuedReceived = this.core.conversations.receivedCollaborationInput(run.sessionId)
+          const isSingleFanoutSiblingStop = Boolean(
+            finished?.fanoutBatchId &&
+            finished.turnWriteAccess === 'read_only' &&
+            queuedReceived?.anchorRunId &&
+            queuedReceived.anchorRunId !== finished.id,
+          )
           if (
             !this.core.disposed &&
+            !isSingleFanoutSiblingStop &&
             this.core.conversations.queueState(run.sessionId).input?.state === 'queued' &&
-            !this.core.conversations.receivedCollaborationInput(run.sessionId)?.taskId &&
+            !queuedReceived?.taskId &&
             (finished?.status !== 'completed' ||
               finished.dispatchPhase !== 'ended' ||
               finished.nativeOutcome !== 'completed' ||
@@ -219,8 +227,13 @@ export class RunExecutor {
               ),
             )
           }
-          if (this.core.activeExecutions.get(run.sessionId) === execution) {
-            this.core.activeExecutions.delete(run.sessionId)
+          if (this.core.activeExecutions.getByRunId(run.id) === execution) {
+            this.core.activeExecutions.deleteByRunId(run.id)
+          }
+          if (run.fanoutBatchId) {
+            void this.core
+              .evictIdleAdaptersForSessions(new Set([run.sessionId]))
+              .catch(() => undefined)
           }
           if (!this.core.disposed && finished) {
             if (workspaceFinalizeError !== undefined) {
@@ -232,6 +245,10 @@ export class RunExecutor {
               )
             } else {
               this.core.delegations.onRunSettled(finished)
+            }
+            const hasDeferredBackgroundWork = this.core.nativeObservations.has(execution.run.id)
+            if (!hasDeferredBackgroundWork && workspaceFinalizeError === undefined) {
+              this.core.sessionControlTools.onChildRunSettled(finished)
             }
           }
           if (!this.core.disposed) {
@@ -251,8 +268,8 @@ export class RunExecutor {
       owner.archiver.flush()
       return
     }
-    const execution = this.core.activeExecutions.get(run.sessionId)
-    const foreground = execution?.run.id === run.id ? execution.streamBuffer : undefined
+    const execution = this.core.activeExecutions.getByRunId(run.id)
+    const foreground = execution?.streamBuffer
     if (foreground && !foreground.flush()) {
       this.failRunOutput(
         run,
@@ -272,8 +289,8 @@ export class RunExecutor {
       return owner.archiver.markAborted(error)
     }
     const failure = classifyAgentError(error)
-    const execution = this.core.activeExecutions.get(run.sessionId)
-    if (execution?.run.id === run.id) execution.streamBuffer?.discard()
+    const execution = this.core.activeExecutions.getByRunId(run.id)
+    execution?.streamBuffer?.discard()
     this.core.publish(this.core.conversations.recordOutputFailure(run.id, failure))
     if (this.core.conversations.findRun(run.id)?.dispatchPhase === 'ended') {
       this.core.publish(this.core.conversations.settleKnownNativeEnding(run.id))
@@ -318,7 +335,7 @@ export class RunExecutor {
     }
     const activeAdapter =
       this.core.nativeObservations.get(runId)?.adapter ??
-      this.core.adapters.get(`${run.sessionId}:${run.agentId}`)?.adapter
+      this.core.adapters.get(this.core.adapterSlotKeyForRun(run))?.adapter
     if (activeAdapter?.hasActiveBackgroundWork?.(runId)) {
       const recorded = this.core.workspaceChanges?.summary(runId)
       if (run.dispatchPhase === 'ended' && recorded && recorded.fileCount > 0) {
@@ -435,7 +452,7 @@ export class RunExecutor {
       !this.core.disposed &&
       !execution.abortController.signal.aborted &&
       !execution.cancelledByUser &&
-      this.core.activeExecutions.get(execution.run.sessionId) === execution &&
+      this.core.activeExecutions.getByRunId(runId) === execution &&
       execution.run.id === runId
     )
   }
@@ -497,6 +514,8 @@ export class RunExecutor {
         executablePaths[run.agentId],
         signal,
         cwd,
+        undefined,
+        run.fanoutBatchId ? `fanout:${run.id}` : undefined,
       )
       execution.adapter = adapter
       this.core.archiveAndQuit.nativeMetadataChanged()
@@ -603,7 +622,7 @@ export class RunExecutor {
     }
 
     const ownsCurrentNativeRun = (): boolean =>
-      this.core.activeExecutions.get(run.sessionId) === execution &&
+      this.core.activeExecutions.getByRunId(run.id) === execution &&
       execution.run.id === run.id &&
       this.core.conversations.ownsNativeControl(run.id)
     const ownsAdmittedForegroundBatch = (): boolean => {
@@ -842,7 +861,11 @@ export class RunExecutor {
             return undefined
           }
           const settledRun = this.core.conversations.findRun(run.id)
-          if (settledRun) this.core.delegations.onRunSettled(settledRun)
+          if (settledRun) {
+            this.core.sessionControlTools.onChildRunSettled(settledRun)
+            this.core.sessionControlTools.notifyParentSessionsOfChildUpdate(settledRun.sessionId)
+            this.core.delegations.onRunSettled(settledRun)
+          }
           return undefined
         },
         (error: unknown) => {
@@ -892,55 +915,85 @@ export class RunExecutor {
         )
       }
       this.core.publish(this.core.conversations.updateAttempt(run.id, 1, false))
+      this.core.sessionControlTools.notifyParentSessionsOfChildUpdate(run.sessionId)
       const frozenWorkflow = this.core.conversations.collaboration(run.sessionId, run.id, false)
       promptEnvelope.collaboration = frozenWorkflow
         ? this.core.conversations.collaborationPromptState(frozenWorkflow)
         : undefined
       promptEnvelope.collaborationAuthorization = frozenAuthorization
-      const originalInputBatch = this.core.conversations.inputBatchForRun(run.id)
-      promptEnvelope.inputBatchRef = originalInputBatch ?? promptEnvelope.inputBatchRef
+      const isCleanBriefRun = run.contextMode === 'clean_brief'
+      const suppressDelegatedRootInput = isCleanBriefRun && Boolean(run.delegationId)
+      const originalInputBatch = suppressDelegatedRootInput
+        ? undefined
+        : this.core.conversations.inputBatchForRun(run.id)
+      promptEnvelope.inputBatchRef = suppressDelegatedRootInput
+        ? undefined
+        : (originalInputBatch ?? promptEnvelope.inputBatchRef)
       promptEnvelope.requiredInputScopeRef =
         promptEnvelope.collaborationAuthorization?.sourceManifestRef ?? undefined
-      this.core.contextBroker.inlineCurrentComments(promptEnvelope, {
-        sessionId: run.sessionId,
-        runId: run.id,
-        batchId: promptEnvelope.inputBatchRef?.id,
-      })
-      this.core.contextBroker.attachWorkspaceStateEvents(
-        promptEnvelope,
-        run.sessionId,
-        run.agentId,
-        run.bindingGeneration ?? 1,
-        { roleId: run.roleId, ephemeralCold: isEphemeralCold },
-      )
+      if (suppressDelegatedRootInput) {
+        promptEnvelope.comments = []
+      } else {
+        this.core.contextBroker.inlineCurrentComments(promptEnvelope, {
+          sessionId: run.sessionId,
+          runId: run.id,
+          batchId: promptEnvelope.inputBatchRef?.id,
+        })
+      }
+      if (!isCleanBriefRun) {
+        this.core.contextBroker.attachWorkspaceStateEvents(
+          promptEnvelope,
+          run.sessionId,
+          run.agentId,
+          run.bindingGeneration ?? 1,
+          { roleId: run.roleId, ephemeralCold: isEphemeralCold },
+        )
+      }
       this.core.contextBroker.attachPlanSummary(promptEnvelope, run.sessionId, run.id)
-      workspaceSyncThroughSeq = isEphemeralCold
-        ? -1
-        : Math.max(
-            -1,
-            ...(promptEnvelope.workspaceStateEvents ?? []).map((entry) => entry.sequence),
-          )
+      workspaceSyncThroughSeq =
+        isEphemeralCold || isCleanBriefRun
+          ? -1
+          : Math.max(
+              -1,
+              ...(promptEnvelope.workspaceStateEvents ?? []).map((entry) => entry.sequence),
+            )
       const runSession = this.core.sessions.find(run.sessionId)
-      const authorizedCutoffIds = this.core.sendAndSteer.authorizedCutoffsForEnvelope(
-        run,
-        promptEnvelope,
-        Boolean(runSession?.parentSessionId),
-      )
-      injectedCutoffIds = this.core.sendAndSteer.attachCutoffSupplement(
-        run.sessionId,
-        run.agentId,
-        run.bindingGeneration ?? 1,
-        promptEnvelope,
-        authorizedCutoffIds,
-        { roleId: run.roleId, ephemeralCold: isEphemeralCold },
-      )
+      const authorizedCutoffIds = isCleanBriefRun
+        ? []
+        : this.core.sendAndSteer.authorizedCutoffsForEnvelope(
+            run,
+            promptEnvelope,
+            Boolean(runSession?.parentSessionId),
+          )
+      injectedCutoffIds = isCleanBriefRun
+        ? []
+        : this.core.sendAndSteer.attachCutoffSupplement(
+            run.sessionId,
+            run.agentId,
+            run.bindingGeneration ?? 1,
+            promptEnvelope,
+            authorizedCutoffIds,
+            { roleId: run.roleId, ephemeralCold: isEphemeralCold },
+          )
+      const allowSessionSearch =
+        !isCleanBriefRun && !runSession?.parentSessionId && !promptEnvelope.collaboration
+      const maxSearchSequence = allowSessionSearch
+        ? this.core.conversations.handoffRange(
+            run.sessionId,
+            run.agentId,
+            run.roleId,
+            'ephemeral_cold',
+          ).throughSequence
+        : undefined
       promptEnvelope.sourceGrant =
         promptEnvelope.collaboration ||
         promptEnvelope.inputBatchRef ||
         promptEnvelope.handoffContext?.some((source) => source.inputBatchRef) ||
         Boolean(promptEnvelope.handoffSpine?.length) ||
+        Boolean(promptEnvelope.handoffEarlierOmittedCount) ||
         Boolean(promptEnvelope.handoffImages?.length) ||
         Boolean(promptEnvelope.delegationResolution?.reportRef) ||
+        Boolean(promptEnvelope.delegationResolutions?.some((entry) => Boolean(entry.reportRef))) ||
         authorizedCutoffIds.length > 0
           ? { runId: run.id, grant: generation }
           : undefined
@@ -971,6 +1024,7 @@ export class RunExecutor {
           signal,
           originalInputBatch?.id,
           authorizedCutoffIds,
+          { allowSessionSearch, maxSearchSequence },
         )
       }
       const resolvedRoleConfig = resolveSessionRoleConfig(settings, run.agentId, run.roleId, {
@@ -1106,7 +1160,12 @@ export class RunExecutor {
               this.core.publish(
                 this.core.conversations.recordDispatch(run.id, phase, nativeId, executorId),
               )
-              if (phase === 'accepted') markInjectedCutoffs()
+              if (phase === 'accepted') {
+                markInjectedCutoffs()
+                if (!promptEnvelope.collaboration && effectiveRoleId === LEAD_ROLE_ID) {
+                  this.core.sessionControlTools.notifyParentSessionsOfChildUpdate(run.sessionId)
+                }
+              }
             }
           },
           recordNativeEvidence: (evidence) => {
@@ -1475,6 +1534,7 @@ export class RunExecutor {
                 doneCriteria: req.doneCriteria,
                 contextRefs: req.contextRefs,
                 suggestedPaths: req.suggestedPaths,
+                ...(req.contextMode ? { contextMode: req.contextMode } : {}),
                 forbidWriteRoles,
               })
             }
@@ -1521,6 +1581,7 @@ export class RunExecutor {
                 doneCriteria: req.doneCriteria,
                 contextRefs: req.contextRefs,
                 suggestedPaths: req.suggestedPaths,
+                ...(req.contextMode ? { contextMode: req.contextMode } : {}),
                 forbidWriteRoles,
               })
             }
@@ -1577,6 +1638,7 @@ export class RunExecutor {
           sourcePermissionMode: run.permissionMode,
           sourceReadOnly:
             effectiveTurnWriteAccess === 'read_only' || effectiveRoleCapability === 'read_only',
+          ...(run.contextMode ? { contextMode: run.contextMode } : {}),
           runSignal: signal,
           isTurnActive: () => stillOwned() && !signal.aborted,
         }),
@@ -1614,9 +1676,19 @@ export class RunExecutor {
       enteredNativeAdapter = true
       execution.enteredNativeAdapter = true
 
+      let notifiedParentTurnStarted = false
       for await (const event of adapter.run(runInput, signal)) {
         if (this.core.disposed) return
         await archiver.admitEvent(event, 'foreground', signal)
+        if (
+          !notifiedParentTurnStarted &&
+          event.type === 'turn.started' &&
+          !promptEnvelope.collaboration &&
+          effectiveRoleId === LEAD_ROLE_ID
+        ) {
+          notifiedParentTurnStarted = true
+          this.core.sessionControlTools.notifyParentSessionsOfChildUpdate(run.sessionId)
+        }
         this.core.observeBreakerEvent(
           run.sessionId,
           run.id,

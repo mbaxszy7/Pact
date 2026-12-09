@@ -21,7 +21,6 @@ import { isDeepStrictEqual } from 'node:util'
 import {
   activeUnresolvedReview,
   agentDisplayName,
-  buildBoundedDelegationSummary,
   collaborationActor,
   collaborationMarkdownNodeSchema,
   collaborationNextStage,
@@ -105,6 +104,7 @@ import {
   projectSessionTitle,
   type ProjectedSessionTitle,
 } from '../session-projection.js'
+import { latestActiveOrEligibleRun } from './fanout-delegation-queries.js'
 import { liveWorkflowHandoffs } from './handoff-workflow-queries.js'
 import {
   fitsPage,
@@ -121,6 +121,7 @@ import {
   toTerminalAttachments,
   toWorkspaceRestore,
 } from './helpers.js'
+import { toDelegationSummary } from './role-delegation-queries.js'
 import {
   BODY_CHUNK_CHARS,
   BODY_INTERNAL_READ_BYTES,
@@ -463,24 +464,41 @@ function activeDelegationSummaries(
   repo: ConversationRepositoryHost,
   sessionId: string,
 ): RoleDelegationSummary[] {
-  const rows = repo.database
+  const unsettledRows = repo.database
     .select()
     .from(roleDelegations)
     .where(
       and(
         eq(roleDelegations.sessionId, sessionId),
-        inArray(roleDelegations.status, [
-          'queued_on_turn',
-          'awaiting_approval',
-          'approved',
-          'running',
-        ]),
+        isNull(roleDelegations.resumeClaimedAt),
+        ne(roleDelegations.status, 'cancelled'),
       ),
     )
     .orderBy(desc(roleDelegations.createdAt), desc(roleDelegations.id))
     .limit(MAX_DELEGATION_PATCH_ITEMS)
     .all()
-  return rows.map((delegation) => buildBoundedDelegationSummary(delegation))
+  const remaining = MAX_DELEGATION_PATCH_ITEMS - unsettledRows.length
+  const settledClarificationRows =
+    remaining > 0
+      ? repo.database
+          .select()
+          .from(roleDelegations)
+          .where(
+            and(
+              eq(roleDelegations.sessionId, sessionId),
+              isNotNull(roleDelegations.fanoutBatchId),
+              isNotNull(roleDelegations.clarificationJson),
+              isNotNull(roleDelegations.resumeClaimedAt),
+              inArray(roleDelegations.status, ['completed', 'failed', 'declined']),
+            ),
+          )
+          .orderBy(desc(roleDelegations.updatedAt), desc(roleDelegations.id))
+          .limit(remaining)
+          .all()
+      : []
+  return [...unsettledRows, ...settledClarificationRows].map((delegation) =>
+    toDelegationSummary(delegation),
+  )
 }
 
 export function readPage(
@@ -614,14 +632,27 @@ export function readPage(
         'The document does not belong to the requested source Run.',
       )
     if (input.offset > row.chars) throw new RunOperationConflictError('Invalid document offset.')
-    const parts = repo.sourceQueries.documentPart().all({
-      documentId: row.id,
-      offset: input.offset,
-    })
-    const part = parts[0]
-    let text = part ? part.text.slice(input.offset - part.offset) : ''
-    while (Buffer.byteLength(JSON.stringify({ text })) > 40 * 1024)
-      text = text.slice(0, Math.max(1, text.length - 256))
+    // Read contiguous body parts up to 28 KiB UTF-8 per page (within the 48 KiB wire envelope).
+    let text = ''
+    let cursorOffset = input.offset
+    for (let step = 0; step < 5; step += 1) {
+      const part = repo.sourceQueries.documentPart().all({
+        documentId: row.id,
+        offset: cursorOffset,
+      })[0]
+      if (!part) break
+      const slice = part.text.slice(cursorOffset - part.offset)
+      if (!slice) break
+      text += slice
+      cursorOffset += slice.length
+      if (cursorOffset >= row.chars || Buffer.byteLength(text, 'utf8') >= 28 * 1024) break
+    }
+    if (Buffer.byteLength(text, 'utf8') > 28 * 1024) text = text.slice(0, 28 * 1024)
+    while (
+      Buffer.byteLength(text, 'utf8') > 28 * 1024 ||
+      Buffer.byteLength(JSON.stringify({ text }), 'utf8') > 36 * 1024
+    )
+      text = text.slice(0, Math.max(1, text.length - 512))
     if (text.length && /[\uD800-\uDBFF]/u.test(text.at(-1)!)) text = text.slice(0, -1)
     return {
       scope: 'collaboration-text',
@@ -996,7 +1027,9 @@ export function readPage(
           roleDisplayName: conversationMessages.roleDisplayName,
           roleCapability: conversationMessages.roleCapability,
           rolePersistence: conversationMessages.rolePersistence,
+          contextMode: conversationMessages.contextMode,
           delegationId: conversationMessages.delegationId,
+          fanoutBatchId: conversationMessages.fanoutBatchId,
           routeKind: conversationMessages.routeKind,
           routeAgentsJson: conversationMessages.routeAgentsJson,
           routePendingAgentId: conversationMessages.routePendingAgentId,
@@ -1049,14 +1082,7 @@ export function readPage(
         })
       }
     }
-    const latestRunRow = repo.database
-      .select(publicRunColumns)
-      .from(agentRuns)
-      .where(and(eq(agentRuns.sessionId, input.sessionId), isNull(agentRuns.forkSourceRunId)))
-      .orderBy(desc(agentRuns.createdAt), desc(sql`rowid`))
-      .limit(1)
-      .get()
-    const latestRun = latestRunRow ? toRun(repo, latestRunRow) : undefined
+    const latestRun = latestActiveOrEligibleRun(repo, input.sessionId)
     const latestCompleteAssistantSequence = repo.database
       .select({ value: max(conversationMessages.sequence) })
       .from(conversationMessages)
@@ -1196,7 +1222,9 @@ export function readPage(
         ...(row.roleDisplayName ? { roleDisplayName: row.roleDisplayName } : {}),
         ...(row.roleCapability ? { roleCapability: row.roleCapability } : {}),
         ...(row.rolePersistence ? { rolePersistence: row.rolePersistence } : {}),
+        ...(row.contextMode ? { contextMode: row.contextMode } : {}),
         ...(row.delegationId ? { delegationId: row.delegationId } : {}),
+        ...(row.fanoutBatchId ? { fanoutBatchId: row.fanoutBatchId } : {}),
         ...(row.sourceMessageId ? { sourceMessageId: row.sourceMessageId } : {}),
         ...(!row.isVisible && isConversationBackgroundReport(row)
           ? { historicalBackgroundReport: true as const }
@@ -1460,7 +1488,9 @@ export function message(
       roleDisplayName: conversationMessages.roleDisplayName,
       roleCapability: conversationMessages.roleCapability,
       rolePersistence: conversationMessages.rolePersistence,
+      contextMode: conversationMessages.contextMode,
       delegationId: conversationMessages.delegationId,
+      fanoutBatchId: conversationMessages.fanoutBatchId,
       routeKind: conversationMessages.routeKind,
       routeAgentsJson: conversationMessages.routeAgentsJson,
       routePendingAgentId: conversationMessages.routePendingAgentId,
@@ -1632,7 +1662,9 @@ export function messageChange(
       roleDisplayName: conversationMessages.roleDisplayName,
       roleCapability: conversationMessages.roleCapability,
       rolePersistence: conversationMessages.rolePersistence,
+      contextMode: conversationMessages.contextMode,
       delegationId: conversationMessages.delegationId,
+      fanoutBatchId: conversationMessages.fanoutBatchId,
       routeKind: conversationMessages.routeKind,
       routeAgentsJson: conversationMessages.routeAgentsJson,
       routePendingAgentId: conversationMessages.routePendingAgentId,
@@ -1693,7 +1725,9 @@ export function messageChange(
       ...(row.roleDisplayName ? { roleDisplayName: row.roleDisplayName } : {}),
       ...(row.roleCapability ? { roleCapability: row.roleCapability } : {}),
       ...(row.rolePersistence ? { rolePersistence: row.rolePersistence } : {}),
+      ...(row.contextMode ? { contextMode: row.contextMode } : {}),
       ...(row.delegationId ? { delegationId: row.delegationId } : {}),
+      ...(row.fanoutBatchId ? { fanoutBatchId: row.fanoutBatchId } : {}),
       ...(row.sourceMessageId ? { sourceMessageId: row.sourceMessageId } : {}),
       ...(!row.isVisible && isConversationBackgroundReport(row)
         ? { historicalBackgroundReport: true as const }
@@ -1758,7 +1792,11 @@ export function createPatch(
   repo.patchCount += 1
   const observation = nextObservation(repo, sessionId)
   const latestRunRow = repo.sourceQueries.latestEligibleRun().get({ sessionId })
-  const latestRun = latestRunRow ? toRun(repo, latestRunRow) : undefined
+  const latestRun = latestActiveOrEligibleRun(
+    repo,
+    sessionId,
+    latestRunRow ? toRun(repo, latestRunRow) : undefined,
+  )
   const latestRunId = latestRun?.id
   const received = repo.database
     .select({ id: collaborationInputs.id })
@@ -1969,6 +2007,7 @@ export function submittedRunReceipt(
     | 'freezeDrafts'
     | 'preserveDraftComments'
     | 'receivedInputId'
+    | 'contextMode'
     | 'replyToDecision'
     | 'replaceTask'
     | 'userInformation'
@@ -1987,6 +2026,7 @@ export function submittedRunReceipt(
     existingMessage.sessionId !== input.sessionId ||
     existingMessage.role !== 'user' ||
     existingMessage.content !== input.content ||
+    (existingMessage.contextMode ?? undefined) !== (input.contextMode ?? undefined) ||
     JSON.stringify(repo.imagesForMessage(existingMessage.id).map((image) => image.id)) !==
       JSON.stringify(input.imageIds ?? []) ||
     JSON.stringify(
@@ -2153,7 +2193,9 @@ function toMessage(
     ...(row.roleDisplayName ? { roleDisplayName: row.roleDisplayName } : {}),
     ...(row.roleCapability ? { roleCapability: row.roleCapability } : {}),
     ...(row.rolePersistence ? { rolePersistence: row.rolePersistence } : {}),
+    ...(row.contextMode ? { contextMode: row.contextMode } : {}),
     ...(row.delegationId ? { delegationId: row.delegationId } : {}),
+    ...(row.fanoutBatchId ? { fanoutBatchId: row.fanoutBatchId } : {}),
     ...(row.sourceMessageId ? { sourceMessageId: row.sourceMessageId } : {}),
     ...(row.isVisible === false && isConversationBackgroundReport(row)
       ? { historicalBackgroundReport: true as const }
@@ -2371,7 +2413,9 @@ export function toRun(
     ...(row.roleCapability ? { roleCapability: row.roleCapability } : {}),
     ...(row.rolePersistence ? { rolePersistence: row.rolePersistence } : {}),
     ...(row.turnWriteAccess ? { turnWriteAccess: row.turnWriteAccess } : {}),
+    ...(row.contextMode ? { contextMode: row.contextMode } : {}),
     ...(row.delegationId ? { delegationId: row.delegationId } : {}),
+    ...(row.fanoutBatchId ? { fanoutBatchId: row.fanoutBatchId } : {}),
     status: row.status,
     attemptCount: row.attemptCount,
     bindingGeneration: row.bindingGeneration,

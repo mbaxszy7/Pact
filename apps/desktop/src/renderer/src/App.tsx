@@ -1117,6 +1117,9 @@ function App(): React.JSX.Element {
           onConversationComposerMentionChange={(value) => conversation.setComposerMention(value)}
           onCreateFileComment={panels.createFileComment}
           onStopRun={(background) => conversation.stop(background)}
+          onStopSpecialistRun={(runId) =>
+            conversation.stopSpecialistRun?.(runId) ?? Promise.resolve(false)
+          }
           onRebuildNativeContext={(agentId, options) =>
             conversation.rebuildNativeContext(agentId, options)
           }
@@ -1125,9 +1128,13 @@ function App(): React.JSX.Element {
             conversation.respondNativePermission(operationId, permissionId, decision)
           }
           onRespondNativeInput={(input) => conversation.respondNativeInput(input)}
-          onRespondRoleDelegation={(delegationId, decision, expectedApprovalKind) =>
-            conversation.respondRoleDelegation?.(delegationId, decision, expectedApprovalKind) ??
-            Promise.resolve(false)
+          onRespondRoleDelegation={(delegationId, decision, expectedApprovalKind, answer) =>
+            conversation.respondRoleDelegation?.(
+              delegationId,
+              decision,
+              expectedApprovalKind,
+              answer,
+            ) ?? Promise.resolve(false)
           }
           onRevokeDelegationPolicy={(input) =>
             conversation.revokeDelegationPolicy?.(input) ?? Promise.resolve(false)

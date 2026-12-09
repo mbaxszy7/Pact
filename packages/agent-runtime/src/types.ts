@@ -7,6 +7,7 @@ import type {
   CollaborationRetainedPlan,
   CollaborationReviewObservation,
   ConfirmedUnsentBoundary,
+  ContextMode,
   CreateSessionToolResult,
   DelegateRoleResult,
   ListSessionsToolResult,
@@ -393,11 +394,16 @@ export interface AgentDelegationEnqueueInput {
   readonly doneCriteria: string
   readonly contextRefs?: readonly string[] | undefined
   readonly suggestedPaths?: readonly string[] | undefined
+  readonly contextMode?: ContextMode | undefined
 }
 
 export type AgentDelegationEnqueueResult = DelegateRoleResult
 export type AgentDelegationValidationResult =
-  | { readonly ok: true; readonly targetRoleSlug: string }
+  | {
+      readonly ok: true
+      readonly targetRoleSlug: string
+      readonly capability?: 'read_only' | 'write' | undefined
+    }
   | Extract<DelegateRoleResult, { readonly ok: false }>
 
 export interface RunWorkflowSink {

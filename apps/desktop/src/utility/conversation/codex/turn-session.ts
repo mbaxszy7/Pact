@@ -495,6 +495,7 @@ export class CodexTurnSession {
               doneCriteria: args.doneCriteria,
               ...(args.contextRefs !== undefined ? { contextRefs: args.contextRefs } : {}),
               ...(args.suggestedPaths !== undefined ? { suggestedPaths: args.suggestedPaths } : {}),
+              ...(args.contextMode !== undefined ? { contextMode: args.contextMode } : {}),
             }),
           )
           .then((result) => {

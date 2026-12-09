@@ -19,6 +19,7 @@ import {
   originSideChatSchema,
   pactCommandRouteAllowed,
   parseComposerCommandPrefix,
+  permissionModePrivilegeRank,
   terminalAttachmentSnapshotsSchema,
   workspaceChangeSetSchema,
   workspaceRestoreMessageMetaSchema,
@@ -123,6 +124,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
     : receivedMeta?.terminalAttachments?.length
       ? terminalAttachmentSnapshotsSchema.parse(receivedMeta.terminalAttachments)
       : undefined
+  const effectiveContextMode = input.contextMode ?? receivedMeta?.contextMode
   if (effectiveOriginSideChat && effectiveOriginCrossSession) {
     throw new RunOperationConflictError(
       'A message cannot carry both side-chat and cross-session origin metadata.',
@@ -403,6 +405,10 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           received.id !== input.receivedInputId ||
           received.state !== 'accepted' ||
           received.queueState !== 'queued' ||
+          (input.expectedReceivedQueueRevision !== undefined &&
+            received.queueRevision !== input.expectedReceivedQueueRevision) ||
+          (input.expectedReceivedBodyInputId !== undefined &&
+            received.inputId !== input.expectedReceivedBodyInputId) ||
           (!session.queueEnabled && !input.collaboration && !effectiveOriginCrossSession) ||
           session.queuePauseReason
         )
@@ -571,6 +577,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           terminalAttachmentsJson: effectiveTerminalAttachments?.length
             ? JSON.stringify(effectiveTerminalAttachments)
             : null,
+          contextMode: effectiveContextMode ?? null,
           content: input.content,
           state: 'complete',
           sequence: messageSequence,
@@ -696,6 +703,61 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
               return { model: revRow.leadModel, effort: revRow.leadEffort }
             })()
           : undefined
+      const resolvedRunSettings = legacyPendingOrigRun
+        ? {
+            permissionMode:
+              runRoleCapability === 'read_only' || runTurnWriteAccess === 'read_only'
+                ? ('ask' as const)
+                : legacyPendingOrigRun.permissionMode,
+            speed: legacyPendingOrigRun.speed ?? ('native' as const),
+          }
+        : (() => {
+            const resolved = repo.runSettingsAt(
+              input.sessionId,
+              input.agentId,
+              effectiveSettingsRevision,
+              runRoleId,
+            )
+            return {
+              permissionMode:
+                runRoleCapability === 'read_only' || runTurnWriteAccess === 'read_only'
+                  ? ('ask' as const)
+                  : resolved.permissionMode,
+              speed: resolved.speed,
+            }
+          })()
+      if (input.receivedInputId && effectiveOriginCrossSession?.sourcePermissionMode) {
+        const hasManualResume = Boolean(
+          transaction
+            .select({ id: conversationQueueOperations.id })
+            .from(conversationQueueOperations)
+            .where(
+              and(
+                eq(conversationQueueOperations.sessionId, input.sessionId),
+                eq(conversationQueueOperations.inputId, input.receivedInputId),
+                eq(conversationQueueOperations.kind, 'resume'),
+                eq(conversationQueueOperations.state, 'complete'),
+              ),
+            )
+            .limit(1)
+            .get(),
+        )
+        if (!hasManualResume) {
+          const sourceRank = permissionModePrivilegeRank(
+            effectiveOriginCrossSession.sourcePermissionMode,
+            effectiveOriginCrossSession.sourceReadOnly === true,
+          )
+          const targetRank = permissionModePrivilegeRank(
+            resolvedRunSettings.permissionMode ?? 'ask',
+            runRoleCapability === 'read_only' || runTurnWriteAccess === 'read_only',
+          )
+          if (targetRank > sourceRank) {
+            throw new RunOperationConflictError(
+              'Received from a lower-permission session. Resume in this session when ready.',
+            )
+          }
+        }
+      }
       supersededHandoffRunIds = input.leadHandoffRunId
         ? handOffLeadHandoffProposalTx(transaction, input.sessionId, input.leadHandoffRunId)
         : supersedePendingLeadHandoffProposalsTx(transaction, input.sessionId)
@@ -715,7 +777,9 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           roleCapability: runRoleCapability,
           rolePersistence: runRolePersistence,
           turnWriteAccess: runTurnWriteAccess,
+          contextMode: effectiveContextMode ?? null,
           delegationId: input.delegationId ?? null,
+          fanoutBatchId: input.fanoutBatchId ?? null,
           status: 'starting',
           bindingGeneration:
             runRolePersistence === 'ephemeral_cold'
@@ -725,29 +789,8 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           nativeEffectsState: 'not_dispatched',
           attemptCount: 1,
           settingsRevision: effectiveSettingsRevision,
-          ...(legacyPendingOrigRun
-            ? {
-                permissionMode:
-                  runRoleCapability === 'read_only' || runTurnWriteAccess === 'read_only'
-                    ? 'ask'
-                    : legacyPendingOrigRun.permissionMode,
-                speed: legacyPendingOrigRun.speed ?? 'native',
-              }
-            : (() => {
-                const resolved = repo.runSettingsAt(
-                  input.sessionId,
-                  input.agentId,
-                  effectiveSettingsRevision,
-                  runRoleId,
-                )
-                return {
-                  permissionMode:
-                    runRoleCapability === 'read_only' || runTurnWriteAccess === 'read_only'
-                      ? 'ask'
-                      : resolved.permissionMode,
-                  speed: resolved.speed,
-                }
-              })()),
+          permissionMode: resolvedRunSettings.permissionMode,
+          speed: resolvedRunSettings.speed,
           model: liveAgentModelSettings ? liveAgentModelSettings.model : input.model,
           effort: liveAgentModelSettings ? liveAgentModelSettings.effort : input.effort,
           handoffSourceIds,
@@ -1094,7 +1137,9 @@ export function beginRoutedContinuation(
         roleCapability: continuationCapability,
         rolePersistence: continuationPersistence,
         turnWriteAccess: continuationWriteAccess,
+        contextMode: input.contextMode ?? null,
         delegationId: input.delegationId ?? null,
+        fanoutBatchId: input.fanoutBatchId ?? null,
         status: 'starting',
         bindingGeneration:
           continuationPersistence === 'ephemeral_cold'

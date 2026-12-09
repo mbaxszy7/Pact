@@ -8,7 +8,6 @@ import {
   isNotNull,
   isNull,
   lte,
-  max,
   ne,
   or,
   sql,
@@ -64,6 +63,8 @@ import {
   workspaceChangeSets,
   workspaceFileChanges,
 } from '../schema/index.js'
+import { handoffRange, readEphemeralColdTailSources } from './context-engine-queries.js'
+export { handoffRange }
 import {
   storedDocuments,
   storedReceivedMetadata,
@@ -93,82 +94,6 @@ import {
   type RunSourcesPage,
   type WorkflowInputsPage,
 } from './types.js'
-
-export function handoffRange(
-  repo: ConversationRepositoryHost,
-  sessionId: string,
-  targetAgentId: RuntimeAgentId,
-  targetRoleId?: string,
-  targetRolePersistence: RolePersistence = 'persistent',
-): { afterSequence: number; throughSequence: number } {
-  const latest = repo.database
-    .select({ sequence: max(conversationMessages.sequence) })
-    .from(conversationMessages)
-    .where(eq(conversationMessages.sessionId, sessionId))
-    .get()
-  if (targetRolePersistence === 'ephemeral_cold') {
-    return {
-      afterSequence: -1,
-      throughSequence: latest?.sequence ?? -1,
-    }
-  }
-  const resolvedRoleId = resolvePersistentRoleId(
-    repo.database,
-    sessionId,
-    targetAgentId,
-    targetRoleId,
-  )
-  const context = resolvedRoleId
-    ? repo.database
-        .select({
-          nativeSessionId: nativeAgentContexts.nativeSessionId,
-          bindingGeneration: nativeAgentContexts.bindingGeneration,
-          sequence: nativeAgentContexts.rebuiltThroughSequence,
-          forkSequence: nativeAgentContexts.forkThroughSequence,
-        })
-        .from(nativeAgentContexts)
-        .where(
-          and(
-            eq(nativeAgentContexts.sessionId, sessionId),
-            eq(nativeAgentContexts.roleId, resolvedRoleId),
-          ),
-        )
-        .get()
-    : undefined
-  const lastAccepted =
-    context && context.nativeSessionId && resolvedRoleId
-      ? repo.database
-          .select({ sequence: conversationMessages.sequence })
-          .from(agentRuns)
-          .innerJoin(conversationMessages, eq(conversationMessages.id, agentRuns.userMessageId))
-          .where(
-            and(
-              eq(agentRuns.sessionId, sessionId),
-              eq(agentRuns.roleId, resolvedRoleId),
-              eq(agentRuns.rolePersistence, 'persistent'),
-              isNull(agentRuns.forkSourceRunId),
-              eq(agentRuns.nativeSessionId, context.nativeSessionId),
-              eq(agentRuns.bindingGeneration, context.bindingGeneration),
-              isNotNull(agentRuns.nativeTurnId),
-              or(
-                sql`${agentRuns.failureKind} IS NULL`,
-                sql`${agentRuns.failureKind} NOT IN ('context_limit', 'unknown_delivery')`,
-              ),
-            ),
-          )
-          .orderBy(desc(agentRuns.createdAt), desc(conversationMessages.sequence))
-          .limit(1)
-          .get()
-      : undefined
-  return {
-    afterSequence: Math.max(
-      lastAccepted?.sequence ?? -1,
-      context?.sequence ?? -1,
-      context?.forkSequence ?? -1,
-    ),
-    throughSequence: latest?.sequence ?? -1,
-  }
-}
 
 function askOnlySource(
   repo: ConversationRepositoryHost,
@@ -430,6 +355,22 @@ export async function* readHandoffSources(
   targetRolePersistence: RolePersistence = 'persistent',
 ): AsyncIterable<HandoffBundle> {
   const deadline = Date.now() + HANDOFF_READ_DEADLINE_MS
+  if (targetRolePersistence === 'ephemeral_cold' && !workflow) {
+    yield* readEphemeralColdTailSources(
+      repo,
+      sessionId,
+      afterSequence,
+      throughSequence,
+      signal,
+      deadline,
+      excludeMessageId,
+      {
+        hydrateRow: readHandoffSource,
+        checkBackgroundReport: backgroundReportDocument,
+      },
+    )
+    return
+  }
   let cursor = afterSequence,
     totalBytes = 0
   while (cursor < throughSequence) {

@@ -286,7 +286,9 @@ function commitBackgroundReport(
           roleDisplayName: run.roleDisplayName ?? null,
           roleCapability: run.roleCapability ?? 'write',
           rolePersistence: run.rolePersistence ?? 'persistent',
+          contextMode: run.contextMode ?? null,
           delegationId: run.delegationId ?? null,
+          fanoutBatchId: run.fanoutBatchId ?? null,
           isVisible: current,
           state,
           content,
@@ -608,24 +610,43 @@ export function commitEvents(
   try {
     const patch = repo.database.transaction((transaction) => {
       if (events.some((event) => event.type !== 'session.title.updated')) {
+        const latest = archive
+          ? undefined
+          : transaction
+              .select({
+                id: agentRuns.id,
+                fanoutBatchId: agentRuns.fanoutBatchId,
+                turnWriteAccess: agentRuns.turnWriteAccess,
+              })
+              .from(agentRuns)
+              .where(eq(agentRuns.sessionId, sessionId))
+              .orderBy(desc(agentRuns.createdAt), desc(sql`rowid`))
+              .limit(1)
+              .get()
         const current = transaction
           .select({
             id: agentRuns.id,
             agentId: agentRuns.agentId,
             status: agentRuns.status,
             nativeTurnId: agentRuns.nativeTurnId,
+            fanoutBatchId: agentRuns.fanoutBatchId,
+            turnWriteAccess: agentRuns.turnWriteAccess,
           })
           .from(agentRuns)
-          .where(
-            archive
-              ? and(eq(agentRuns.id, runId), eq(agentRuns.sessionId, sessionId))
-              : eq(agentRuns.sessionId, sessionId),
-          )
-          .orderBy(desc(agentRuns.createdAt), desc(sql`rowid`))
-          .limit(1)
+          .where(and(eq(agentRuns.id, runId), eq(agentRuns.sessionId, sessionId)))
           .get()
+        const ownsSession =
+          archive ||
+          latest?.id === runId ||
+          Boolean(
+            current?.fanoutBatchId &&
+            current.turnWriteAccess === 'read_only' &&
+            latest?.fanoutBatchId === current.fanoutBatchId &&
+            latest.turnWriteAccess === 'read_only',
+          )
         if (
-          current?.id !== runId ||
+          !current ||
+          !ownsSession ||
           events.some((event) => event.agentId !== current.agentId) ||
           !(archive || activeRunStatuses.some((status) => status === current.status))
         )
@@ -1325,7 +1346,9 @@ function applyEventWithinTransaction(
           roleDisplayName: run.roleDisplayName ?? null,
           roleCapability: run.roleCapability ?? 'write',
           rolePersistence: run.rolePersistence ?? 'persistent',
+          contextMode: run.contextMode ?? null,
           delegationId: run.delegationId ?? null,
+          fanoutBatchId: run.fanoutBatchId ?? null,
           content: nextContent,
           state: bodyState ?? 'streaming',
           sequence: messageSequence,
@@ -1365,6 +1388,8 @@ function applyEventWithinTransaction(
       .select({
         roleId: agentRuns.roleId,
         rolePersistence: agentRuns.rolePersistence,
+        fanoutBatchId: agentRuns.fanoutBatchId,
+        turnWriteAccess: agentRuns.turnWriteAccess,
         status: agentRuns.status,
         dispatchPhase: agentRuns.dispatchPhase,
         nativeOutcome: agentRuns.nativeOutcome,
@@ -1610,15 +1635,37 @@ function applyEventWithinTransaction(
       runId,
       status: nextActivityStatus,
     })
-    if (!archive)
-      transaction
-        .update(sessions)
-        .set({
-          status: effectiveOutcome === 'completed' ? 'idle' : 'paused',
-          updatedAt: now,
-        })
-        .where(and(eq(sessions.id, sessionId), isNull(sessions.archivedAt)))
-        .run()
+    if (!archive) {
+      const hasActiveSiblingFanout = Boolean(
+        existingRunOutcome?.fanoutBatchId &&
+        existingRunOutcome.turnWriteAccess === 'read_only' &&
+        transaction
+          .select({ id: agentRuns.id })
+          .from(agentRuns)
+          .where(
+            and(
+              eq(agentRuns.sessionId, sessionId),
+              eq(agentRuns.fanoutBatchId, existingRunOutcome.fanoutBatchId),
+              ne(agentRuns.id, runId),
+              inArray(agentRuns.status, ['starting', 'running', 'recovering']),
+              ne(agentRuns.controlDisposition, 'abandoned'),
+              isNull(agentRuns.forkSourceRunId),
+            ),
+          )
+          .limit(1)
+          .get(),
+      )
+      if (!hasActiveSiblingFanout) {
+        transaction
+          .update(sessions)
+          .set({
+            status: effectiveOutcome === 'completed' ? 'idle' : 'paused',
+            updatedAt: now,
+          })
+          .where(and(eq(sessions.id, sessionId), isNull(sessions.archivedAt)))
+          .run()
+      }
+    }
   }
   if (sealedBody && event.type === 'text.completed' && messageChange) {
     transaction
@@ -1666,16 +1713,28 @@ export function failRun(
   const run = repo.findRun(runId)
   if (!run) throw new Error('Agent Run does not exist.')
   const latest = repo.database
-    .select({ id: agentRuns.id })
+    .select({
+      id: agentRuns.id,
+      fanoutBatchId: agentRuns.fanoutBatchId,
+      turnWriteAccess: agentRuns.turnWriteAccess,
+    })
     .from(agentRuns)
     .where(eq(agentRuns.sessionId, run.sessionId))
     .orderBy(desc(agentRuns.createdAt), desc(sql`rowid`))
     .limit(1)
     .get()
+  const ownsFailureSettlement =
+    latest?.id === runId ||
+    Boolean(
+      run.fanoutBatchId &&
+      run.turnWriteAccess === 'read_only' &&
+      latest?.fanoutBatchId === run.fanoutBatchId &&
+      latest.turnWriteAccess === 'read_only',
+    )
   const isUserStop =
     interrupted && (failureKind === 'user_stopped' || options?.userStopped === true)
   if (
-    latest?.id !== runId ||
+    !ownsFailureSettlement ||
     run.status === 'completed' ||
     (isUserStop && run.dispatchPhase === 'ended' && run.nativeOutcome === 'completed')
   )
@@ -1763,11 +1822,30 @@ export function failRun(
         )
         .run()
     supersededHandoffRunIds = supersedePendingLeadHandoffProposalsTx(transaction, run.sessionId)
-    transaction
-      .update(sessions)
-      .set({ status: 'paused', updatedAt })
-      .where(and(eq(sessions.id, run.sessionId), isNull(sessions.archivedAt)))
-      .run()
+    const hasActiveSiblingFanout = Boolean(
+      run.fanoutBatchId &&
+      run.turnWriteAccess === 'read_only' &&
+      transaction
+        .select({ id: agentRuns.id })
+        .from(agentRuns)
+        .where(
+          and(
+            eq(agentRuns.sessionId, run.sessionId),
+            eq(agentRuns.fanoutBatchId, run.fanoutBatchId),
+            ne(agentRuns.id, runId),
+            inArray(agentRuns.status, ['starting', 'running', 'recovering']),
+          ),
+        )
+        .limit(1)
+        .get(),
+    )
+    if (!hasActiveSiblingFanout) {
+      transaction
+        .update(sessions)
+        .set({ status: 'paused', updatedAt })
+        .where(and(eq(sessions.id, run.sessionId), isNull(sessions.archivedAt)))
+        .run()
+    }
   })
   const updated = repo.findRun(runId)
   if (!updated) throw new Error('Agent Run does not exist.')

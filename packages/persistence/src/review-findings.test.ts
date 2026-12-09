@@ -30,6 +30,7 @@ import {
   agentEventJournal,
   agentRuns,
   collaborationActionReceipts,
+  conversationBodyParts,
   conversationMessages,
   sessionWorktrees,
   sessions,
@@ -2176,8 +2177,14 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
         offset = p.nextOffset
       }
     }
+    const originalPartCount = db.drizzle
+      .select({ count: sql<number>`count(*)` })
+      .from(conversationBodyParts)
+      .where(eq(conversationBodyParts.inputId, originalRef.id))
+      .get()!.count
+    expect(originalPartCount).toBeGreaterThanOrEqual(2)
     const originalRead = readAllPages(sessionId, originalRef)
-    expect(originalRead.pages).toBeGreaterThanOrEqual(2)
+    expect(originalRead.pages).toBeGreaterThanOrEqual(1)
     expect(sha256(originalRead.text)).toBe(originalRef.sha256)
 
     completeTurn(originalRun.id, { answer: 'Completed targeted repair.' })

@@ -64,6 +64,7 @@ import {
   readNativeFrozenSourceTool,
 } from '../frozen-source-reader'
 import { safeNativePermissionText } from '../native-permission-wait'
+import { BoundedSourceReadQueue } from '../source-read-queue'
 import {
   buildCompactArgsFingerprint,
   canonicalizeProgressToken,
@@ -138,7 +139,7 @@ export class AgyRunMcpServer {
   private readonly activeHttpRequests = new Map<string, AbortController>()
   private httpClosed = false
   private activeRequests = 0
-  private activeSourceReads = 0
+  private readonly sourceReadQueue = new BoundedSourceReadQueue()
   private readonly correlator: McpCallCorrelator
   readonly sourceCapability: AgentCollaborationSourceCapability
   readonly allowedToolNames = new Set<string>()
@@ -425,10 +426,10 @@ export class AgyRunMcpServer {
     const prefix = `mcp_${this.serverName}_`
     if (this.allowedToolNames.has('read_collaboration_source')) {
       const legacyForm =
-        '{ runId: uuid, grant: uuid, source: "document"|"batch"|"inputs"|"handoff_sources"|"cutoff", offset: integer, document?: object, batchId?: uuid, cutoffId?: uuid, part?: "catalog"|"message"|"comments"|"comment", messageId?: uuid, commentId?: uuid }'
+        '{ runId: uuid, grant: uuid, source: "document"|"batch"|"inputs"|"handoff_sources"|"cutoff"|"search", offset: integer, document?: object, batchId?: uuid, cutoffId?: uuid, part?: "catalog"|"message"|"comments"|"comment", messageId?: uuid, commentId?: uuid, query?: string, limit?: integer }'
       const sourceRefForm = '{ sourceReference: string, offset: integer }'
       const nativeRootForm =
-        '{ context: "native-root-v1", source: "document"|"batch"|"root_batch"|"root_document"|"inputs"|"handoff_sources"|"cutoff", offset: integer, part?: "body"|"user_information"|"clarification_answer"|"comment"|"catalog"|"message"|"comments", ordinal?: integer, document?: object, batchId?: uuid, cutoffId?: uuid, messageId?: uuid, commentId?: uuid }'
+        '{ context: "native-root-v1", source: "document"|"batch"|"root_batch"|"root_document"|"inputs"|"handoff_sources"|"cutoff"|"search", offset: integer, part?: "body"|"user_information"|"clarification_answer"|"comment"|"catalog"|"message"|"comments", ordinal?: integer, document?: object, batchId?: uuid, cutoffId?: uuid, messageId?: uuid, commentId?: uuid, query?: string, limit?: integer }'
       const supportedForms: string[] = []
       if (this.sourceCapability.sourceReference) supportedForms.push(sourceRefForm)
       if (this.sourceCapability.nativeRoot) supportedForms.push(nativeRootForm)
@@ -458,7 +459,7 @@ export class AgyRunMcpServer {
     }
     if (this.allowedToolNames.has('delegate_role')) {
       contracts.push(
-        `${prefix}delegate_role({ roleSlug: string, goal: string, doneCriteria: string, contextRefs?: string[], suggestedPaths?: string[] })`,
+        `${prefix}delegate_role({ roleSlug: string, goal: string, doneCriteria: string, contextMode?: "clean_brief"|"incremental_handoff", contextRefs?: string[], suggestedPaths?: string[] })`,
       )
     }
     if (this.allowedToolNames.has('list_sessions')) {
@@ -484,12 +485,12 @@ export class AgyRunMcpServer {
     }
     if (this.allowedToolNames.has('create_session')) {
       contracts.push(
-        `${prefix}create_session({ projectId?: uuid, title: string(1..160), initialPrompt?: string, useWorktree?: boolean, branchName?: string, baseRef?: string, groupId?: uuid })`,
+        `${prefix}create_session({ projectId?: uuid, title: string(1..160), initialPrompt?: string, useWorktree?: boolean, branchName?: string, baseRef?: string, groupId?: uuid, replyToCaller?: boolean })`,
       )
     }
     if (this.allowedToolNames.has('send_session_message')) {
       contracts.push(
-        `${prefix}send_session_message({ targetSessionId: uuid, message: string(1..8000) })`,
+        `${prefix}send_session_message({ targetSessionId: uuid, message: string(1..8000), delivery?: "auto"|"queue"|"steer", replyToCaller?: boolean })`,
       )
     }
     if (this.allowedToolNames.has('organize_session')) {
@@ -567,6 +568,7 @@ export class AgyRunMcpServer {
 
   async close(deadlineMs = AGY_MCP_CLOSE_TIMEOUT_MS): Promise<void> {
     this.httpClosed = true
+    this.sourceReadQueue.dispose('This Antigravity MCP server was closed.')
     for (const controller of this.activeHttpRequests.values()) {
       controller.abort()
     }
@@ -917,7 +919,7 @@ export class AgyRunMcpServer {
       tools.push({
         name: 'create_session',
         description:
-          'Create a new root Pact session (optionally in another project, inside a Git worktree, or with an initial starter prompt queued asynchronously). Permission mode is strictly clamped to no higher than the current session.',
+          'Create a new root Pact session in the background (optionally in another project, inside a Git worktree, with an initial starter prompt, or with replyToCaller for a read-only completion receipt). Permission mode is strictly clamped to no higher than the current session.',
         inputSchema: createSessionToolInputSchema.toJSONSchema(),
       })
     }
@@ -925,7 +927,7 @@ export class AgyRunMcpServer {
       tools.push({
         name: 'send_session_message',
         description:
-          'Send a plain-text message to another existing active root Pact session (asynchronous delivery; queued for user review if the target has higher privileges). Max 3 sends per turn.',
+          'Deliver a cross-session message to another existing active root Pact session Lead (coalesces up to 4 queued messages; optional delivery "auto"|"queue"|"steer" and replyToCaller for a read-only completion receipt; queued for user review if the target has higher privileges). Max 3 sends per turn.',
         inputSchema: sendSessionMessageToolInputSchema.toJSONSchema(),
       })
     }
@@ -1147,11 +1149,29 @@ export class AgyRunMcpServer {
       if (!this.config.sourceGrant) {
         return rejectClaimedTool('No source capability is bound to this root.')
       }
-      if (this.activeSourceReads >= 2) {
-        return rejectClaimedTool('Concurrent source reads exceeded the per-root limit.')
-      }
-      this.activeSourceReads += 1
+      let releaseSourceSlot: (() => void) | undefined
       try {
+        releaseSourceSlot = await this.sourceReadQueue.acquire(requestSignal)
+      } catch (error) {
+        const message =
+          error instanceof Error
+            ? error.message
+            : 'Concurrent source reads exceeded the per-root limit.'
+        return rejectClaimedTool(safeNativePermissionText(message, 512))
+      }
+      try {
+        if (requestSignal?.aborted || this.httpClosed || !this.config.isSourceCurrent()) {
+          return rejectClaimedTool('This MCP tool call was cancelled before execution.')
+        }
+        const postWaitClaim = this.correlator.revalidateLiveClaim(
+          auth.progressToken,
+          toolName,
+          auth.httpFingerprint,
+          isCurrent,
+        )
+        if (!postWaitClaim.ok) {
+          return rejectClaimedTool(postWaitClaim.error)
+        }
         const nativeReq = collaborationSourceNativeReadSchema.safeParse(rawArgs)
         if (nativeReq.success && !this.sourceCapability.nativeRoot) {
           return rejectClaimedTool(
@@ -1199,7 +1219,7 @@ export class AgyRunMcpServer {
             : 'Source read failed.'
         return rejectClaimedTool(safeNativePermissionText(message, 512))
       } finally {
-        this.activeSourceReads = Math.max(0, this.activeSourceReads - 1)
+        releaseSourceSlot()
       }
     }
 
@@ -1411,7 +1431,7 @@ export class AgyRunMcpServer {
         return rejectClaimedTool('delegate_role is restricted to the active Lead root turn.')
       }
       if (this.correlator.isDelegationSlotTaken) {
-        return rejectClaimedTool('Only one delegation may be queued per Lead turn.')
+        return rejectClaimedTool('Delegation slot capacity for this Lead turn is full.')
       }
       const parsed = delegateRoleInputSchema.safeParse(rawArgs)
       if (!parsed.success) {
@@ -1427,6 +1447,7 @@ export class AgyRunMcpServer {
         ...(parsed.data.suggestedPaths !== undefined
           ? { suggestedPaths: parsed.data.suggestedPaths }
           : {}),
+        ...(parsed.data.contextMode !== undefined ? { contextMode: parsed.data.contextMode } : {}),
       })
       if (!precheck.ok) {
         this.correlator.consumeRejectedClaim(auth.progressToken)
@@ -1442,7 +1463,11 @@ export class AgyRunMcpServer {
       const staged = this.correlator.stageOutcome(
         auth,
         toolName,
-        { type: 'delegate_role', args: parsed.data },
+        {
+          type: 'delegate_role',
+          args: parsed.data,
+          ...(precheck.capability ? { capability: precheck.capability } : {}),
+        },
         isCurrent,
       )
       if (!staged.ok) {

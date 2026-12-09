@@ -3,7 +3,14 @@ import type { ReactNode } from 'react'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { SideChatStage } from './SideChatStage'
 
-export type ContextInspectorTab = 'plan' | 'sidechats' | 'changes' | 'file' | 'settings'
+export type ContextInspectorTab =
+  | 'plan'
+  | 'sidechats'
+  | 'changes'
+  | 'file'
+  | 'settings'
+  | 'specialist'
+  | 'worktree'
 
 export interface ContextInspectorProps {
   activeTab: ContextInspectorTab
@@ -15,6 +22,8 @@ export interface ContextInspectorProps {
   changesPanel?: ReactNode
   filePanel?: ReactNode
   settingsPanel?: ReactNode
+  specialistPanel?: ReactNode
+  worktreePanel?: ReactNode
   changesStageKey?: string | undefined
   fileStageKey?: string | undefined
 }
@@ -33,6 +42,8 @@ export function ContextInspector({
   changesPanel,
   filePanel,
   settingsPanel,
+  specialistPanel,
+  worktreePanel,
   changesStageKey,
   fileStageKey,
 }: ContextInspectorProps): React.JSX.Element {
@@ -114,6 +125,30 @@ export function ContextInspector({
             aria-hidden={activeTab !== 'settings'}
           >
             {settingsPanel}
+          </div>
+        ) : null}
+
+        {specialistPanel ? (
+          <div
+            data-inspector-pane="specialist"
+            className="h-full min-h-0 bg-surface"
+            hidden={activeTab !== 'specialist'}
+            inert={activeTab !== 'specialist'}
+            aria-hidden={activeTab !== 'specialist'}
+          >
+            {specialistPanel}
+          </div>
+        ) : null}
+
+        {worktreePanel ? (
+          <div
+            data-inspector-pane="worktree"
+            className="h-full min-h-0 bg-surface"
+            hidden={activeTab !== 'worktree'}
+            inert={activeTab !== 'worktree'}
+            aria-hidden={activeTab !== 'worktree'}
+          >
+            {worktreePanel}
           </div>
         ) : null}
       </div>

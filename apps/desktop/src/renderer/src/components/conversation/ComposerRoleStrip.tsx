@@ -1,21 +1,25 @@
 import { ChevronDown, Pencil } from 'lucide-react'
-import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
-import { LEAD_ROLE_ID, type RuntimeAgentId, type SessionSettings } from '@pact/contracts'
+import {
+  LEAD_ROLE_ID,
+  type RoleCapability,
+  type RuntimeAgentId,
+  type SessionSettings,
+} from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
 import { hidePopoverSafely, speakerDotClass } from './conversation-view-helpers'
 
 export interface ComposerRoleSummary {
   readonly id: string
+  readonly slug?: string | undefined
   readonly label: string
   readonly agentId: RuntimeAgentId
   readonly cliShort: string
   readonly modelLabel: string
+  readonly capability?: RoleCapability | undefined
 }
-
-const ITEM_GAP_PX = 16
-const OVERFLOW_RESERVE_PX = 56
 
 function shortCliName(agentId: RuntimeAgentId): string {
   if (agentId === 'claude') return 'Claude'
@@ -40,10 +44,12 @@ export function buildComposerRoleSummaries(
     if (role.retiredAt) continue
     items.push({
       id: role.id,
+      slug: role.slug,
       label: `@${role.slug}`,
       agentId: role.agentId,
       cliShort: shortCliName(role.agentId),
       modelLabel: role.model ?? labels.defaultModel,
+      capability: role.capability,
     })
   }
   return items
@@ -53,21 +59,22 @@ export function ComposerRoleStrip({
   sessionId,
   settings,
   disabled,
+  insertDisabled,
   visible = true,
   onOpenSessionSettings,
+  onInsertRoleMention,
 }: {
   sessionId: string
   settings: SessionSettings
   disabled?: boolean | undefined
+  insertDisabled?: boolean | undefined
   visible?: boolean | undefined
   onOpenSessionSettings?: (() => void) | undefined
+  onInsertRoleMention?: ((slug: string) => void) | undefined
 }): React.JSX.Element {
   const { t } = useI18n()
   const popoverId = `role-roster-${useId()}-${sessionId}`
-  const anchorName = `--roster-${sessionId.slice(0, 8)}`
-  const listRef = useRef<HTMLDivElement>(null)
-  const measureRef = useRef<HTMLDivElement>(null)
-  const moreButtonRef = useRef<HTMLButtonElement>(null)
+  const anchorName = `--roster-${sessionId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 16) || 'session'}`
   const popoverRef = useRef<HTMLDivElement>(null)
   const [popoverOpen, setPopoverOpen] = useState(false)
 
@@ -80,156 +87,61 @@ export function ComposerRoleStrip({
     [settings, t],
   )
 
-  const [visibleCount, setVisibleCount] = useState<number>(roles.length)
-
-  const recomputeFit = useCallback(() => {
-    const listEl = listRef.current
-    const measureEl = measureRef.current
-    if (!listEl || !measureEl) return
-    const available = listEl.clientWidth
-    if (available <= 0) {
-      setVisibleCount(roles.length)
-      return
-    }
-    const children = [...measureEl.children]
-    if (children.length === 0) {
-      setVisibleCount(roles.length)
-      return
-    }
-    let total = 0
-    const widths: number[] = []
-    for (let index = 0; index < children.length; index += 1) {
-      const child = children[index]
-      const width = child instanceof HTMLElement ? child.offsetWidth : 0
-      widths.push(width)
-      total += width + (index > 0 ? ITEM_GAP_PX : 0)
-    }
-    const moreMountedWidth = moreButtonRef.current ? moreButtonRef.current.offsetWidth + 4 : 0
-    const fullAvailable = available + moreMountedWidth
-    if (total <= (moreMountedWidth > 0 ? fullAvailable - 1 : available + 1)) {
-      setVisibleCount(roles.length)
-      return
-    }
-    const limit = moreMountedWidth > 0 ? available : Math.max(0, available - OVERFLOW_RESERVE_PX)
-    let used = 0
-    let fit = 1
-    for (let index = 0; index < widths.length; index += 1) {
-      const nextWidth = widths[index]! + (index > 0 ? ITEM_GAP_PX : 0)
-      if (index === 0 || used + nextWidth <= limit) {
-        used += nextWidth
-        fit = index + 1
-      } else {
-        break
-      }
-    }
-    setVisibleCount(fit)
-  }, [roles])
-
-  useLayoutEffect(() => {
-    recomputeFit()
-    const listEl = listRef.current
-    if (!listEl || typeof ResizeObserver === 'undefined') return undefined
-    const observer = new ResizeObserver(() => recomputeFit())
-    observer.observe(listEl)
-    return () => observer.disconnect()
-  }, [recomputeFit])
-
   useLayoutEffect(() => {
     if (!visible) {
       hidePopoverSafely(popoverRef.current)
     }
   }, [visible])
 
-  const clampedVisibleCount = Math.max(1, Math.min(visibleCount, roles.length))
-  const visibleRoles = roles.slice(0, clampedVisibleCount)
-  const hiddenCount = roles.length - visibleRoles.length
-
-  useLayoutEffect(() => {
-    if (hiddenCount === 0 && popoverOpen) {
-      hidePopoverSafely(popoverRef.current)
-    }
-  }, [hiddenCount, popoverOpen])
+  const leadRole = roles[0]!
+  const specialistCount = Math.max(0, roles.length - 1)
+  const canInsertRole = Boolean(onInsertRoleMention && !insertDisabled)
 
   return (
     <div
       data-pact-composer-role-strip
       aria-label={t('conversation.composer.roster_aria')}
-      className="relative -mx-2.5 -mt-2.5 mb-0.5 flex h-[34px] items-center justify-between gap-2 rounded-t-[15px] border-b border-border bg-surface-muted/65 pr-2 pl-3.5 text-caption"
+      className="flex min-w-0 items-center"
     >
-      {/* Hidden offscreen row for deterministic single-pass width measurement */}
-      <div
-        ref={measureRef}
-        aria-hidden="true"
-        className="pointer-events-none invisible absolute top-0 left-0 flex flex-nowrap items-center gap-4 whitespace-nowrap"
+      <button
+        type="button"
+        popoverTarget={popoverId}
+        style={{ anchorName }}
+        data-pact-role-strip-trigger
+        data-pact-role-strip-item={leadRole.id}
+        aria-label={
+          specialistCount > 0
+            ? t('conversation.composer.roster_more_aria', { count: roles.length })
+            : t('conversation.composer.roster_aria')
+        }
+        aria-expanded={popoverOpen}
+        aria-haspopup="dialog"
+        title={`${leadRole.label} · ${leadRole.cliShort} · ${leadRole.modelLabel}`}
+        className={`group pact-pressable inline-flex h-8 max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-caption transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus ${popoverOpen ? 'bg-surface-muted text-primary' : 'text-secondary hover:bg-surface-muted hover:text-primary'}`}
       >
-        {roles.map((role) => (
+        <span
+          aria-hidden="true"
+          className={`size-1.5 shrink-0 rounded-full ${speakerDotClass(leadRole.agentId)}`}
+        />
+        <span className="shrink-0 font-medium text-primary">{leadRole.label}</span>
+        <span aria-hidden="true" className="shrink-0 text-tertiary">
+          ·
+        </span>
+        <span className="min-w-0 truncate text-secondary">{leadRole.modelLabel}</span>
+        {specialistCount > 0 ? (
           <span
-            key={role.id}
-            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap"
-          >
-            <span className="size-1.5 shrink-0 rounded-full" />
-            <span className="font-medium">{role.label}</span>
-            <span>{role.cliShort}</span>
-            <span>· {role.modelLabel}</span>
-          </span>
-        ))}
-      </div>
-
-      {/* Visible single-line role list */}
-      <div
-        ref={listRef}
-        className="flex min-w-0 flex-1 flex-nowrap items-center gap-4 overflow-hidden"
-      >
-        {visibleRoles.map((role) => (
-          <span
-            key={role.id}
-            data-pact-role-strip-item={role.id}
-            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap"
-            title={`${role.label} · ${role.cliShort} · ${role.modelLabel}`}
-          >
-            <span
-              aria-hidden="true"
-              className={`size-1.5 shrink-0 rounded-full ${speakerDotClass(role.agentId)}`}
-            />
-            <span className="font-medium text-primary">{role.label}</span>
-            <span className="text-secondary">{role.cliShort}</span>
-            <span className="text-tertiary">· {role.modelLabel}</span>
-          </span>
-        ))}
-      </div>
-
-      <div className="flex shrink-0 items-center gap-1">
-        {hiddenCount > 0 ? (
-          <button
-            ref={moreButtonRef}
-            type="button"
-            popoverTarget={popoverId}
-            style={{ anchorName }}
             data-pact-role-strip-more
-            aria-label={t('conversation.composer.roster_more_aria', { count: roles.length })}
-            aria-expanded={popoverOpen}
-            aria-haspopup="dialog"
-            className={`inline-flex h-[22px] shrink-0 cursor-pointer items-center gap-0.5 rounded-md px-1.5 text-[11.5px] font-medium tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus ${popoverOpen ? 'bg-row-hover text-primary' : 'text-secondary hover:bg-row-hover hover:text-primary'}`}
+            className={`shrink-0 rounded-pill px-1.5 py-0.5 text-caption leading-none font-medium tabular-nums text-secondary transition-colors ${popoverOpen ? 'bg-surface-raised' : 'bg-surface-muted group-hover:bg-surface-raised'}`}
           >
-            <span>+{hiddenCount}</span>
-            <ChevronDown aria-hidden="true" className="size-3 opacity-70" strokeWidth={1.75} />
-          </button>
+            {t('conversation.composer.roster_more_roles', { count: specialistCount })}
+          </span>
         ) : null}
-
-        {onOpenSessionSettings ? (
-          <button
-            type="button"
-            data-pact-role-strip-edit
-            disabled={disabled}
-            aria-label={t('conversation.composer.roster_edit_aria')}
-            title={t('conversation.composer.roster_edit_aria')}
-            onClick={onOpenSessionSettings}
-            className="grid size-[22px] shrink-0 cursor-pointer place-items-center rounded-md text-tertiary transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-40"
-          >
-            <Pencil aria-hidden="true" className="size-3" strokeWidth={1.75} />
-          </button>
-        ) : null}
-      </div>
+        <ChevronDown
+          aria-hidden="true"
+          className={`size-3 shrink-0 text-tertiary transition-transform duration-150 ${popoverOpen ? 'rotate-180' : ''}`}
+          strokeWidth={1.75}
+        />
+      </button>
 
       <div
         id={popoverId}
@@ -242,54 +154,111 @@ export function ComposerRoleStrip({
         }}
         style={{
           positionAnchor: anchorName,
-          right: 'anchor(right)',
+          left: 'anchor(left)',
+          right: 'auto',
           bottom: 'anchor(top)',
           top: 'auto',
-          left: 'auto',
           margin: '0 0 8px',
-          width: 'min(380px, calc(100vw - 32px))',
+          width: 'min(360px, calc(100vw - 32px))',
         }}
         className="pact-composer-popover overflow-hidden p-0 text-caption"
       >
         <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2">
           <span className="font-medium text-secondary">
-            {t('conversation.composer.roster_all_roles', { count: roles.length })}
+            {t('conversation.composer.roster_aria')}
           </span>
           {onOpenSessionSettings ? (
             <button
               type="button"
+              data-pact-role-strip-edit
               disabled={disabled}
+              aria-label={t('conversation.composer.roster_edit_aria')}
+              title={t('conversation.composer.roster_edit_aria')}
               onClick={() => {
                 hidePopoverSafely(popoverRef.current)
                 onOpenSessionSettings()
               }}
-              className="cursor-pointer font-medium text-focus hover:underline focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45 disabled:no-underline"
+              className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-1.5 text-caption font-medium text-secondary transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
             >
-              {t('conversation.composer.roster_edit_aria')}
+              <Pencil aria-hidden="true" className="size-3" strokeWidth={1.75} />
+              <span>{t('conversation.composer.roster_edit_short')}</span>
             </button>
           ) : null}
         </div>
-        <div className="max-h-60 overflow-y-auto p-1.5">
-          {roles.map((role) => (
-            <div
-              key={role.id}
-              data-pact-role-roster-row={role.id}
-              className="grid grid-cols-[minmax(92px,1.1fr)_68px_minmax(90px,1.2fr)] items-center gap-2 rounded-control px-2 py-1.5 hover:bg-row-hover"
-            >
-              <span className="flex min-w-0 items-center gap-1.5 font-medium text-primary">
-                <span
-                  aria-hidden="true"
-                  className={`size-1.5 shrink-0 rounded-full ${speakerDotClass(role.agentId)}`}
-                />
-                <span className="truncate">{role.label}</span>
-              </span>
-              <span className="truncate text-secondary">{role.cliShort}</span>
-              <span className="truncate text-right text-tertiary" title={role.modelLabel}>
-                {role.modelLabel}
-              </span>
-            </div>
-          ))}
+        <div className="flex max-h-60 flex-col gap-0.5 overflow-y-auto p-1.5">
+          {roles.map((role) => {
+            const capabilityLabel =
+              role.capability === 'write'
+                ? t('session_settings.can_edit_short')
+                : role.capability === 'read_only'
+                  ? t('session_settings.read_only')
+                  : undefined
+            const modelMeta = `${role.cliShort} · ${role.modelLabel}`
+
+            if (role.slug && canInsertRole && onInsertRoleMention) {
+              const slug = role.slug
+              return (
+                <button
+                  key={role.id}
+                  type="button"
+                  data-pact-role-roster-row={role.id}
+                  data-pact-role-roster-insert={slug}
+                  aria-label={t('conversation.composer.roster_insert_role_aria', { slug })}
+                  onClick={() => {
+                    hidePopoverSafely(popoverRef.current)
+                    onInsertRoleMention(slug)
+                  }}
+                  className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-control px-2 py-1.5 text-left transition-colors hover:bg-row-hover focus-visible:outline-2 focus-visible:outline-focus"
+                >
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <span
+                      aria-hidden="true"
+                      className={`size-1.5 shrink-0 rounded-full ${speakerDotClass(role.agentId)}`}
+                    />
+                    <span className="truncate font-medium text-primary">{role.label}</span>
+                    {capabilityLabel ? (
+                      <span className="shrink-0 rounded bg-surface-muted px-1.5 py-0.5 text-caption leading-none text-tertiary">
+                        {capabilityLabel}
+                      </span>
+                    ) : null}
+                  </span>
+                  <span className="min-w-0 truncate text-right text-tertiary" title={modelMeta}>
+                    {modelMeta}
+                  </span>
+                </button>
+              )
+            }
+
+            return (
+              <div
+                key={role.id}
+                data-pact-role-roster-row={role.id}
+                className="flex items-center justify-between gap-2 rounded-control px-2 py-1.5"
+              >
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <span
+                    aria-hidden="true"
+                    className={`size-1.5 shrink-0 rounded-full ${speakerDotClass(role.agentId)}`}
+                  />
+                  <span className="truncate font-medium text-primary">{role.label}</span>
+                  {capabilityLabel ? (
+                    <span className="shrink-0 rounded bg-surface-muted px-1.5 py-0.5 text-caption leading-none text-tertiary">
+                      {capabilityLabel}
+                    </span>
+                  ) : null}
+                </span>
+                <span className="min-w-0 truncate text-right text-tertiary" title={modelMeta}>
+                  {modelMeta}
+                </span>
+              </div>
+            )
+          })}
         </div>
+        {specialistCount > 0 && canInsertRole ? (
+          <p className="border-t border-border px-3 py-1.5 text-caption text-tertiary">
+            {t('conversation.composer.roster_insert_hint')}
+          </p>
+        ) : null}
       </div>
     </div>
   )

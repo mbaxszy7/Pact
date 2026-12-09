@@ -9,8 +9,6 @@ import {
   type SessionUsageSnapshot,
 } from '@pact/contracts'
 
-import type { ComposerRoute } from './composer-document'
-
 import { useI18n } from '../../i18n/LocaleProvider'
 import { hidePopoverSafely, speakerDotClass } from './conversation-view-helpers'
 
@@ -246,19 +244,14 @@ function usageTierTone(percent: number | undefined): {
 
 export function useSessionUsage({
   session,
-  isSideChat,
   latestRun,
   activeRun,
-  resolvedComposerRoute,
 }: {
   session: CollaborationSession
-  isSideChat: boolean
   latestRun?: AgentRun | undefined
   activeRun?: AgentRun | undefined
-  resolvedComposerRoute?: ComposerRoute | undefined
 }): {
   readonly usage: SessionUsageSnapshot | undefined
-  readonly targetRoleId: string
   readonly refresh: () => void
 } {
   const [usageState, setUsageState] = useState<
@@ -284,17 +277,6 @@ export function useSessionUsage({
     if (refreshKey.length > 0) refresh()
   }, [refresh, refreshKey])
 
-  const targetRoleId = (() => {
-    if (isSideChat) return LEAD_ROLE_ID
-    if (resolvedComposerRoute?.type === 'role') {
-      const target = session.settings.roles.find(
-        (role) => !role.retiredAt && role.slug === resolvedComposerRoute.roleSlug,
-      )
-      if (target && target.capability === 'write') return target.id
-    }
-    return LEAD_ROLE_ID
-  })()
-
   const baseSnapshot = usageState?.sessionId === session.id ? usageState.snapshot : undefined
   const usage = useMemo(
     () => overlayLiveRunUsage(baseSnapshot, session, activeRun),
@@ -303,7 +285,6 @@ export function useSessionUsage({
 
   return {
     usage,
-    targetRoleId,
     refresh,
   }
 }
@@ -311,7 +292,6 @@ export function useSessionUsage({
 export function SessionUsageControl({
   sessionId,
   usage,
-  targetRoleId,
   isSideChat,
   visible = true,
   onRefresh,
@@ -319,26 +299,24 @@ export function SessionUsageControl({
 }: {
   sessionId: string
   usage?: SessionUsageSnapshot | undefined
-  targetRoleId: string
   isSideChat: boolean
   visible?: boolean | undefined
   onRefresh?: (() => void) | undefined
   onForkLatest?: (() => void) | undefined
 }): React.JSX.Element | null {
-  const targetContext: RoleContextUsage | undefined = usage?.roleContexts.find(
-    (entry) => entry.roleId === targetRoleId,
+  const leadContext: RoleContextUsage | undefined = usage?.roleContexts.find(
+    (entry) => entry.roleId === LEAD_ROLE_ID,
   )
   const hasAnyTotals = usage?.roleTotals.some(hasReportedTokenBreakdown) ?? false
-  // If composer targets a specific writable role that has not run yet, stay quiet until data exists.
-  if (!usage || (!targetContext && (targetRoleId !== LEAD_ROLE_ID || !hasAnyTotals))) {
+  if (!usage || (!leadContext && !hasAnyTotals)) {
     return null
   }
   return (
     <SessionUsageControlContent
-      key={`${sessionId}:${targetRoleId}`}
+      key={sessionId}
       sessionId={sessionId}
       usage={usage}
-      targetContext={targetContext}
+      leadContext={leadContext}
       isSideChat={isSideChat}
       visible={visible}
       onRefresh={onRefresh}
@@ -350,7 +328,7 @@ export function SessionUsageControl({
 function SessionUsageControlContent({
   sessionId,
   usage,
-  targetContext,
+  leadContext,
   isSideChat,
   visible,
   onRefresh,
@@ -358,7 +336,7 @@ function SessionUsageControlContent({
 }: {
   sessionId: string
   usage: SessionUsageSnapshot
-  targetContext: RoleContextUsage | undefined
+  leadContext: RoleContextUsage | undefined
   isSideChat: boolean
   visible: boolean
   onRefresh?: (() => void) | undefined
@@ -377,10 +355,10 @@ function SessionUsageControlContent({
   }, [visible])
 
   const percent =
-    targetContext && targetContext.contextWindowTokens && targetContext.contextWindowTokens > 0
+    leadContext && leadContext.contextWindowTokens && leadContext.contextWindowTokens > 0
       ? Math.min(
           100,
-          Math.round((targetContext.contextUsedTokens / targetContext.contextWindowTokens) * 100),
+          Math.round((leadContext.contextUsedTokens / leadContext.contextWindowTokens) * 100),
         )
       : undefined
   const tone = usageTierTone(percent)
@@ -396,15 +374,11 @@ function SessionUsageControlContent({
   const capsuleLabel =
     percent !== undefined
       ? `${percent}%`
-      : targetContext
-        ? formatCompactTokens(targetContext.contextUsedTokens)
+      : leadContext
+        ? formatCompactTokens(leadContext.contextUsedTokens)
         : formatCompactTokens(totalEffectiveTokens)
 
-  const contextRoleLabel = targetContext
-    ? targetContext.roleId === LEAD_ROLE_ID
-      ? t('conversation.role.lead')
-      : `@${targetContext.roleSlug}`
-    : t('conversation.role.lead')
+  const contextRoleLabel = t('conversation.role.lead')
 
   const showNearLimit = percent !== undefined && percent >= 80
   const sortedTotals = [...usage.roleTotals].toSorted((a, b) => {
@@ -474,22 +448,22 @@ function SessionUsageControlContent({
         className="pact-composer-popover overflow-y-auto p-3 text-caption"
       >
         <div className="flex flex-col gap-2.5">
-          {targetContext ? (
+          {leadContext ? (
             <div>
               <div className="flex items-center justify-between gap-2">
                 <span className="truncate font-medium text-primary">
                   {t('conversation.usage.context_title', { role: contextRoleLabel })}
                 </span>
                 <span className={`shrink-0 font-mono font-medium tabular-nums ${tone.text}`}>
-                  {targetContext.contextWindowTokens && percent !== undefined
-                    ? `${formatCompactTokens(targetContext.contextUsedTokens)} / ${formatCompactTokens(targetContext.contextWindowTokens)} · ${percent}%`
+                  {leadContext.contextWindowTokens && percent !== undefined
+                    ? `${formatCompactTokens(leadContext.contextUsedTokens)} / ${formatCompactTokens(leadContext.contextWindowTokens)} · ${percent}%`
                     : t('conversation.usage.used_only', {
-                        used: formatCompactTokens(targetContext.contextUsedTokens),
+                        used: formatCompactTokens(leadContext.contextUsedTokens),
                       })}
                 </span>
               </div>
 
-              {targetContext.contextWindowTokens && percent !== undefined ? (
+              {leadContext.contextWindowTokens && percent !== undefined ? (
                 <div className="relative mt-2 h-[3px] w-full rounded-full bg-border-strong">
                   <div
                     className={`h-full rounded-full transition-[width] duration-150 ${tone.bar}`}
@@ -502,7 +476,7 @@ function SessionUsageControlContent({
                 </div>
               ) : null}
 
-              {targetContext.compactedRecently ? (
+              {leadContext.compactedRecently ? (
                 <p className="mt-1.5 text-[11px] text-status-ready-foreground">
                   {t('conversation.usage.compacted')}
                 </p>
@@ -531,7 +505,7 @@ function SessionUsageControlContent({
           {hasAnyRoleTotals ? (
             <div
               className={
-                targetContext
+                leadContext
                   ? 'flex flex-col gap-2 border-t border-border pt-2.5'
                   : 'flex flex-col gap-2'
               }

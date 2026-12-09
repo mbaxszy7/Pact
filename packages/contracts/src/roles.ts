@@ -29,6 +29,7 @@ export const MAX_NATIVE_CONTEXT_PATCH_ITEMS = 8
 export const DELEGATION_READ_ONLY_AUTO_LIMIT = 3
 export const DELEGATION_READ_ONLY_MAX_LIMIT = 10
 export const DELEGATION_WRITE_MAX_LIMIT = 6
+export const MAX_PARALLEL_READ_ONLY_FANOUT = 3
 export const MAX_DELEGATION_MICRO_LEDGER_BYTES = 2 * 1024
 
 export const COMPACT_ROSTER_PLANNING_RULES = [
@@ -58,7 +59,7 @@ export function buildLeadCompactRosterPrompt(
   const rules = options?.leadReadOnly
     ? COMPACT_ROSTER_READ_ONLY_LEAD_RULES
     : COMPACT_ROSTER_PLANNING_RULES
-  return `Available session roles (invoke delegate_role at most once per turn when helpful):\n${roster}\n\n${rules}`
+  return `Available session roles (delegate_role: up to 3 read-only in parallel, or 1 write per turn):\n${roster}\n\n${rules}`
 }
 
 export type LeadDelegationPolicy = 'none' | 'read_only_only' | 'all_roles'
@@ -148,6 +149,13 @@ export type RoleCapability = z.infer<typeof roleCapabilitySchema>
 
 export const rolePersistenceSchema = z.enum(['persistent', 'ephemeral_cold'])
 export type RolePersistence = z.infer<typeof rolePersistenceSchema>
+
+export const contextModeSchema = z.enum(['clean_brief', 'incremental_handoff'])
+export type ContextMode = z.infer<typeof contextModeSchema>
+
+export function defaultDelegationContextMode(capability: RoleCapability): ContextMode {
+  return capability === 'read_only' ? 'clean_brief' : 'incremental_handoff'
+}
 
 export const turnWriteAccessSchema = z.enum(['read_only', 'write'])
 export type TurnWriteAccess = z.infer<typeof turnWriteAccessSchema>
@@ -462,12 +470,128 @@ export const roleDelegationApprovalKindSchema = z.enum([
 ])
 export type RoleDelegationApprovalKind = z.infer<typeof roleDelegationApprovalKindSchema>
 
+export const delegationClarificationOptionSchema = z.strictObject({
+  label: z.string().trim().min(1).max(120),
+  recommended: z.boolean().optional(),
+})
+export type DelegationClarificationOption = z.infer<typeof delegationClarificationOptionSchema>
+
+export const delegationClarificationStatusSchema = z.enum([
+  'pending_lead',
+  'pending_user',
+  'answered',
+])
+export type DelegationClarificationStatus = z.infer<typeof delegationClarificationStatusSchema>
+
+export const delegationClarificationSchema = z.strictObject({
+  status: delegationClarificationStatusSchema,
+  question: z.string().trim().min(1).max(400),
+  options: z.array(delegationClarificationOptionSchema).max(4).optional(),
+  answer: z.string().trim().min(1).max(600).optional(),
+  resolvedBy: z.enum(['lead', 'user']).optional(),
+})
+export type DelegationClarification = z.infer<typeof delegationClarificationSchema>
+
+export const specialistNeedsLeadPayloadSchema = z.strictObject({
+  question: z.string().trim().min(1).max(400),
+  needsUserDecision: z.boolean().optional(),
+  options: z.array(delegationClarificationOptionSchema).max(4).optional(),
+})
+export type SpecialistNeedsLeadPayload = z.infer<typeof specialistNeedsLeadPayloadSchema>
+
+function extractTerminalTagBody(
+  text: string,
+  openTag: string,
+  closeTag: string,
+): string | undefined {
+  const trimmed = text.trimEnd()
+  if (!trimmed.endsWith(closeTag)) return undefined
+  const end = trimmed.length - closeTag.length
+  const start = trimmed.lastIndexOf(openTag, end)
+  if (start < 0 || end - start > 4_096) return undefined
+  const body = trimmed.slice(start + openTag.length, end).trim()
+  return body || undefined
+}
+
+/**
+ * Safely parses an optional terminal `<pact_needs_lead>{...}</pact_needs_lead>` block emitted by a
+ * read-only delegated specialist at turn end (slot already released; zero deadlock risk).
+ * Mid-report quoted examples are ignored because the closing tag must end the response.
+ */
+export function parseSpecialistNeedsLeadTag(text: string): SpecialistNeedsLeadPayload | undefined {
+  const body = extractTerminalTagBody(text, '<pact_needs_lead>', '</pact_needs_lead>')
+  if (!body) return undefined
+  try {
+    const parsed: unknown = JSON.parse(body)
+    const checked = specialistNeedsLeadPayloadSchema.safeParse(parsed)
+    return checked.success ? checked.data : undefined
+  } catch {
+    return undefined
+  }
+}
+
+export type LeadClarificationTagResult =
+  | { readonly kind: 'answer'; readonly answer: string }
+  | {
+      readonly kind: 'needs_user'
+      readonly question: string
+      readonly options?: DelegationClarificationOption[] | undefined
+    }
+
+/**
+ * Safely parses Lead's silent clarification micro-turn terminal reply:
+ * - `<pact_lead_clarification>...</pact_lead_clarification>` (Lead answers without interrupting user)
+ * - `<pact_needs_user>{ "question": "...", "options": [...] }</pact_needs_user>` (escalate to user dock)
+ */
+export function parseLeadClarificationTag(text: string): LeadClarificationTagResult | undefined {
+  const userBody = extractTerminalTagBody(text, '<pact_needs_user>', '</pact_needs_user>')
+  if (userBody) {
+    try {
+      const parsed: unknown = JSON.parse(userBody)
+      const checked = specialistNeedsLeadPayloadSchema.safeParse(parsed)
+      if (checked.success) {
+        return {
+          kind: 'needs_user',
+          question: checked.data.question,
+          ...(checked.data.options?.length ? { options: checked.data.options } : {}),
+        }
+      }
+    } catch {
+      return undefined
+    }
+    return undefined
+  }
+  const ansBody = extractTerminalTagBody(
+    text,
+    '<pact_lead_clarification>',
+    '</pact_lead_clarification>',
+  )
+  if (ansBody) {
+    let answer = ansBody
+    if (ansBody.startsWith('{')) {
+      try {
+        const parsed: unknown = JSON.parse(ansBody)
+        const checked = z.object({ answer: z.string().trim().min(1) }).safeParse(parsed)
+        if (checked.success) {
+          answer = checked.data.answer
+        }
+      } catch {
+        // Keep plain-text fallback.
+      }
+    }
+    const trimmed = answer.slice(0, 600)
+    if (trimmed) return { kind: 'answer', answer: trimmed }
+  }
+  return undefined
+}
+
 export const roleDelegationSummarySchema = z
   .strictObject({
     id: z.string().uuid(),
     sessionId: z.string().uuid(),
     rootUserMessageId: z.string().uuid(),
     parentRunId: z.string().uuid(),
+    fanoutBatchId: z.string().uuid().nullable().optional(),
     turnSequenceOrdinal: z.number().int().positive(),
     targetRoleId: roleIdSchema,
     targetRoleSlug: roleSlugSchema,
@@ -476,6 +600,7 @@ export const roleDelegationSummarySchema = z
     targetAgentId: roleAgentSchema,
     capability: roleCapabilitySchema,
     turnWriteAccess: turnWriteAccessSchema,
+    contextMode: contextModeSchema.optional(),
     status: roleDelegationStatusSchema,
     approvalKind: roleDelegationApprovalKindSchema.nullable().optional(),
     goal: z.string().min(1).max(240),
@@ -483,6 +608,7 @@ export const roleDelegationSummarySchema = z
     specialistRunId: z.string().uuid().nullable().optional(),
     resumeLeadRunId: z.string().uuid().nullable().optional(),
     declineReason: z.string().max(160).nullable().optional(),
+    clarification: delegationClarificationSchema.nullable().optional(),
     createdAt: z.string().datetime(),
     updatedAt: z.string().datetime(),
   })
@@ -696,12 +822,21 @@ function truncateStringToJsonBytes(value: string, maxJsonBytes: number, fallback
 export function buildBoundedDelegationSummary(
   input: Omit<
     RoleDelegationSummary,
-    'approvalKind' | 'specialistRunId' | 'resumeLeadRunId' | 'declineReason'
+    | 'approvalKind'
+    | 'specialistRunId'
+    | 'resumeLeadRunId'
+    | 'declineReason'
+    | 'contextMode'
+    | 'fanoutBatchId'
+    | 'clarification'
   > & {
+    readonly fanoutBatchId?: string | null | undefined
+    readonly contextMode?: ContextMode | null | undefined
     readonly approvalKind?: RoleDelegationApprovalKind | null | undefined
     readonly specialistRunId?: string | null | undefined
     readonly resumeLeadRunId?: string | null | undefined
     readonly declineReason?: string | null | undefined
+    readonly clarification?: DelegationClarification | null | undefined
   },
 ): RoleDelegationSummary {
   const baseGoal = sliceCodePoints(input.goal.trim() || 'Delegated task', MAX_DELEGATION_GOAL_CHARS)
@@ -712,12 +847,34 @@ export function buildBoundedDelegationSummary(
   const baseDecline = input.declineReason
     ? sliceCodePoints(input.declineReason, MAX_DELEGATION_DECLINE_REASON_CHARS)
     : undefined
+  const baseClarification: DelegationClarification | undefined = input.clarification
+    ? {
+        status: input.clarification.status,
+        question: sliceCodePoints(
+          input.clarification.question.trim() || 'Clarification needed',
+          280,
+        ),
+        ...(input.clarification.options?.length
+          ? {
+              options: input.clarification.options.slice(0, 4).map((opt) => {
+                const label = sliceCodePoints(opt.label.trim() || 'Option', 120)
+                return opt.recommended ? { label, recommended: true } : { label }
+              }),
+            }
+          : {}),
+        ...(input.clarification.answer
+          ? { answer: sliceCodePoints(input.clarification.answer.trim(), 280) }
+          : {}),
+        ...(input.clarification.resolvedBy ? { resolvedBy: input.clarification.resolvedBy } : {}),
+      }
+    : undefined
 
   const summary: RoleDelegationSummary = {
     id: input.id,
     sessionId: input.sessionId,
     rootUserMessageId: input.rootUserMessageId,
     parentRunId: input.parentRunId,
+    ...(input.fanoutBatchId ? { fanoutBatchId: input.fanoutBatchId } : {}),
     turnSequenceOrdinal: input.turnSequenceOrdinal,
     targetRoleId: input.targetRoleId,
     targetRoleSlug: input.targetRoleSlug,
@@ -729,6 +886,7 @@ export function buildBoundedDelegationSummary(
     targetAgentId: input.targetAgentId,
     capability: input.capability,
     turnWriteAccess: input.turnWriteAccess,
+    ...(input.contextMode ? { contextMode: input.contextMode } : {}),
     status: input.status,
     ...(input.approvalKind ? { approvalKind: input.approvalKind } : {}),
     goal: baseGoal,
@@ -736,12 +894,38 @@ export function buildBoundedDelegationSummary(
     ...(input.specialistRunId ? { specialistRunId: input.specialistRunId } : {}),
     ...(input.resumeLeadRunId ? { resumeLeadRunId: input.resumeLeadRunId } : {}),
     ...(baseDecline ? { declineReason: baseDecline } : {}),
+    ...(baseClarification ? { clarification: baseClarification } : {}),
     createdAt: input.createdAt,
     updatedAt: input.updatedAt,
   }
 
   let excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
   if (excess <= 0) return summary
+
+  if (summary.clarification) {
+    if (summary.clarification.answer) {
+      const answerBytes = utf8ByteLength(JSON.stringify(summary.clarification.answer))
+      const cut = Math.min(Math.max(0, answerBytes - 48), excess)
+      if (cut > 0) {
+        summary.clarification = {
+          ...summary.clarification,
+          answer: truncateStringToJsonBytes(summary.clarification.answer, answerBytes - cut, '…'),
+        }
+        excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
+        if (excess <= 0) return summary
+      }
+    }
+    const qBytes = utf8ByteLength(JSON.stringify(summary.clarification.question))
+    const qCut = Math.min(Math.max(0, qBytes - 64), excess)
+    if (qCut > 0) {
+      summary.clarification = {
+        ...summary.clarification,
+        question: truncateStringToJsonBytes(summary.clarification.question, qBytes - qCut, '…'),
+      }
+      excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
+      if (excess <= 0) return summary
+    }
+  }
 
   if (summary.declineReason) {
     const currentBytes = utf8ByteLength(JSON.stringify(summary.declineReason))
@@ -766,6 +950,52 @@ export function buildBoundedDelegationSummary(
   excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
   if (excess > 0 && summary.declineReason) {
     delete summary.declineReason
+    excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
+  }
+  if (excess > 0 && summary.clarification?.options?.length) {
+    const opts = summary.clarification.options
+    const perOptMax = Math.max(
+      16,
+      Math.floor(
+        (opts.reduce((sum, opt) => sum + utf8ByteLength(JSON.stringify(opt.label)), 0) - excess) /
+          opts.length,
+      ),
+    )
+    summary.clarification = {
+      ...summary.clarification,
+      options: opts.map((opt) => ({
+        ...opt,
+        label: truncateStringToJsonBytes(opt.label, perOptMax, '…'),
+      })),
+    }
+    excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
+    while (
+      excess > 0 &&
+      summary.clarification.options &&
+      summary.clarification.options.length > 0
+    ) {
+      summary.clarification = {
+        ...summary.clarification,
+        options: summary.clarification.options.map((opt) => ({
+          ...opt,
+          label: truncateStringToJsonBytes(
+            opt.label,
+            Math.max(
+              8,
+              utf8ByteLength(JSON.stringify(opt.label)) - Math.ceil(excess / opts.length),
+            ),
+            '…',
+          ),
+        })),
+      }
+      const nextExcess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
+      if (nextExcess >= excess) {
+        const { options: _dropped, ...restClarification } = summary.clarification
+        summary.clarification = restClarification
+        break
+      }
+      excess = nextExcess
+    }
   }
   return summary
 }
@@ -814,6 +1044,7 @@ export const delegateRoleInputShape = {
     )
     .max(MAX_DELEGATION_SUGGESTED_PATHS)
     .optional(),
+  contextMode: contextModeSchema.optional(),
 } as const
 
 export const delegateRoleInputSchema = z.strictObject(delegateRoleInputShape)
@@ -870,15 +1101,34 @@ export const roleDelegationDecisionSchema = z.enum([
   'allow_session',
   'disable_limit_and_allow',
   'decline',
+  'answer_clarification',
 ])
 export type RoleDelegationDecision = z.infer<typeof roleDelegationDecisionSchema>
 
-export const roleDelegationRespondInputSchema = z.strictObject({
-  sessionId: z.string().uuid(),
-  delegationId: z.string().uuid(),
-  decision: roleDelegationDecisionSchema,
-  expectedApprovalKind: roleDelegationApprovalKindSchema.optional(),
-})
+export const roleDelegationRespondInputSchema = z
+  .strictObject({
+    sessionId: z.string().uuid(),
+    delegationId: z.string().uuid(),
+    decision: roleDelegationDecisionSchema,
+    expectedApprovalKind: roleDelegationApprovalKindSchema.optional(),
+    answer: z.string().trim().min(1).max(600).optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.decision === 'answer_clarification' && !value.answer) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['answer'],
+        message: 'Answering a specialist clarification requires a non-empty answer.',
+      })
+    }
+    if (value.decision !== 'answer_clarification' && value.answer !== undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['answer'],
+        message: 'answer is only valid when decision is answer_clarification.',
+      })
+    }
+  })
 export type RoleDelegationRespondInput = z.infer<typeof roleDelegationRespondInputSchema>
 
 export const revokeDelegationPolicyInputSchema = z

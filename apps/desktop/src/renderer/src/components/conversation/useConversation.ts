@@ -260,6 +260,7 @@ export function useConversation(
     restoreReturnedInput,
     discardReturnedInput,
     stop,
+    stopSpecialistRun,
   } = useConversationActions({
     sessionId,
     visible,
@@ -427,6 +428,7 @@ export function useConversation(
     nativeInputDrafts: projectionSnapshot.nativeInputDrafts,
     setNativeInputDraft,
     stop,
+    stopSpecialistRun,
     rebuildNativeContext,
     checkNativeContext,
     history: {

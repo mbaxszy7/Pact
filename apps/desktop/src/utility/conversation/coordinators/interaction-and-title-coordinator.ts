@@ -478,8 +478,8 @@ export class InteractionAndTitleCoordinator {
       input.nativeSessionId &&
       !this.core.conversations.nativeContext(owner.sessionId, owner.agentId, owner.roleId)
     ) {
-      const execution = this.core.activeExecutions.get(owner.sessionId)
-      if (execution?.run.id === owner.id)
+      const execution = this.core.activeExecutions.getByRunId(owner.id)
+      if (execution)
         this.core.publish(
           this.core.conversations.applyEvent(owner.sessionId, owner.id, {
             type: 'session.started',
@@ -583,8 +583,8 @@ export class InteractionAndTitleCoordinator {
       id: randomUUID(),
       createdAt: new Date().toISOString(),
     })
-    const current = this.core.activeExecutions.get(owner.sessionId)
-    if (current?.run.id === owner.id) current.streamBuffer?.flush()
+    const current = this.core.activeExecutions.getByRunId(owner.id)
+    if (current) current.streamBuffer?.flush()
     const result = Promise.withResolvers<T>()
     let settled = false
     const ownerRoleKey = resolvedOwnerRoleId ?? LEAD_ROLE_ID
@@ -631,6 +631,7 @@ export class InteractionAndTitleCoordinator {
         settled = true
         this.core.permissions.delete(request.id)
         this.core.publish(patch)
+        this.core.sessionControlTools.notifyParentSessionsOfChildUpdate(owner.sessionId)
       } catch {
         settled = true
         this.core.permissions.delete(request.id)
@@ -683,6 +684,7 @@ export class InteractionAndTitleCoordinator {
       clearTimeout(timeout)
       signal.removeEventListener('abort', abort)
       this.core.publish(patch)
+      this.core.sessionControlTools.notifyParentSessionsOfChildUpdate(owner.sessionId)
       result.resolve(decision)
       return patch
     }
@@ -712,6 +714,7 @@ export class InteractionAndTitleCoordinator {
           scope(sessionHasPendingInteractions()),
         ),
       )
+      this.core.sessionControlTools.notifyParentSessionsOfChildUpdate(owner.sessionId)
       signal.addEventListener('abort', abort, { once: true })
       if (signal.aborted) abort()
     } catch (error) {
