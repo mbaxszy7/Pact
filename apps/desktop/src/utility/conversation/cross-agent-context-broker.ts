@@ -11,6 +11,7 @@ import type {
   ConversationSnapshot,
   RolePersistence,
   RuntimeAgentId,
+  TerminalAttachmentSnapshot,
   WorkspaceStateSyncEvent,
 } from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
@@ -93,11 +94,30 @@ function normalizePreview(text: string, maxChars: number): string {
   return `${slice.trimEnd()}...`
 }
 
+function summarizeTerminalAttachmentsForSpine(
+  attachments: ReadonlyArray<TerminalAttachmentSnapshot> | undefined,
+): string {
+  if (!attachments?.length) return ''
+  return attachments
+    .map((attachment) => {
+      const status =
+        attachment.exitCode !== null
+          ? `exit ${attachment.exitCode}`
+          : attachment.state === 'running'
+            ? 'running'
+            : attachment.state
+      return `[Terminal ${attachment.title}${attachment.command ? ` (${attachment.command})` : ''}: ${status}]`
+    })
+    .join(' ')
+}
+
 function toSpineEntry(bundle: HandoffBundle): HandoffSpineEntry {
+  const terminalPrefix = summarizeTerminalAttachmentsForSpine(bundle.terminalAttachments)
+  const baseText = [terminalPrefix, bundle.content].filter(Boolean).join(' ')
   const previewSource =
     !bundle.inputBatchRef && bundle.comments.length > 0
-      ? `[${bundle.comments.length} comment(s)] ${bundle.content}`
-      : bundle.content
+      ? `[${bundle.comments.length} comment(s)] ${baseText}`
+      : baseText
   return {
     messageId: bundle.messageId,
     sequence: bundle.sequence,
@@ -466,7 +486,15 @@ export class CrossAgentContextBroker {
       ...(inlineBundles.length > 0
         ? {
             handoffContext: inlineBundles.map(
-              ({ messageId, speaker, originCrossSession, content, comments: sent, images }) => {
+              ({
+                messageId,
+                speaker,
+                originCrossSession,
+                content,
+                comments: sent,
+                images,
+                terminalAttachments,
+              }) => {
                 const entry: NonNullable<AgentPromptEnvelope['handoffContext']>[number] = {
                   messageId,
                   inputBatchRef:
@@ -475,6 +503,7 @@ export class CrossAgentContextBroker {
                   ...(originCrossSession ? { originCrossSession } : {}),
                   content,
                   comments: sent,
+                  ...(terminalAttachments?.length ? { terminalAttachments } : {}),
                 }
                 if (images?.length) {
                   entry.images = images.map((image) => {
@@ -657,10 +686,12 @@ export class CrossAgentContextBroker {
           { messageId: folded.messageId, images: folded.images },
         ]
       }
+      const terminalPrefix = summarizeTerminalAttachmentsForSpine(folded.terminalAttachments)
+      const baseText = [terminalPrefix, folded.content].filter(Boolean).join(' ')
       const previewSource =
         !folded.inputBatchRef && folded.comments.length > 0
-          ? `[${folded.comments.length} comment(s)] ${folded.content}`
-          : folded.content
+          ? `[${folded.comments.length} comment(s)] ${baseText}`
+          : baseText
       const spineEntry: HandoffSpineEntry = {
         messageId: folded.messageId,
         sequence: inlineSequences?.get(folded.messageId) ?? 0,

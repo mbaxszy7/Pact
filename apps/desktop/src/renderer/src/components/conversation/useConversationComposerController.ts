@@ -7,12 +7,15 @@ import type {
   RuntimeAgentId,
   SideChatSyncMainReceipt,
   SkillSelection,
+  TerminalSummary,
   UserInformationDeclaration,
 } from '@pact/contracts'
 
 import {
   collaborationActor,
   isCollaborationOpenMode,
+  MAX_TERMINAL_ATTACHMENT_TAIL_BYTES,
+  MAX_TERMINAL_ATTACHMENTS_PER_MESSAGE,
   otherAgent,
   parseComposerCommandPrefix,
   resolveActiveRoles,
@@ -27,6 +30,7 @@ import type { ComposerEditorHandle } from './ComposerEditor'
 import type { ConversationViewProjection } from './conversation-window'
 import type { DraftImage } from './image-client'
 import type {
+  ComposerTerminalAttachmentDraft,
   ConversationComposerMention,
   ConversationFlow,
   ConversationHistoryControls,
@@ -50,6 +54,7 @@ import {
   type MentionOption,
   type MentionQuery,
 } from './conversation-view-helpers'
+import { resolveTerminalCommandLabel, resolveTerminalDisplayTitle } from './TerminalAttachments'
 import { useComposerWorkspaceActions } from './useWorkspaceFileMentionSearch'
 
 export interface UseConversationComposerControllerOptions {
@@ -68,6 +73,7 @@ export interface UseConversationComposerControllerOptions {
   composerUserInformation?: UserInformationDeclaration | undefined
   composerRevision: number
   composerImages: readonly DraftImage[]
+  composerTerminals: readonly ComposerTerminalAttachmentDraft[]
   draftComments: readonly AnchoredComment[]
   composerDisabled: boolean
   disabled: boolean
@@ -96,6 +102,10 @@ export interface UseConversationComposerControllerOptions {
   onComposerDocumentChange?: ((value: ComposerDocument) => boolean | void) | undefined
   onComposerSkillsChange: (value: SkillSelection[]) => void
   onComposerMentionChange: (value: ConversationComposerMention | undefined) => void
+  onAddComposerTerminalAttachment?: ConversationFlow['addComposerTerminalAttachment'] | undefined
+  onUpdateComposerTerminalAttachment?:
+    | ConversationFlow['updateComposerTerminalAttachment']
+    | undefined
   onClearSubmittedDraft?: ((expectedRevision: number) => void) | undefined
   onOpenBtwSideChat?: ((draft: ComposerDocument) => Promise<boolean>) | undefined
   onSyncToMain?: ConversationFlow['syncToMain'] | undefined
@@ -120,6 +130,7 @@ export function useConversationComposerController({
   composerUserInformation,
   composerRevision,
   composerImages,
+  composerTerminals,
   draftComments,
   composerDisabled,
   disabled,
@@ -148,6 +159,8 @@ export function useConversationComposerController({
   onComposerDocumentChange,
   onComposerSkillsChange,
   onComposerMentionChange,
+  onAddComposerTerminalAttachment,
+  onUpdateComposerTerminalAttachment,
   onClearSubmittedDraft,
   onOpenBtwSideChat,
   onSyncToMain,
@@ -187,6 +200,7 @@ export function useConversationComposerController({
       composerRoute,
       composerReturnedInputOperationId,
       composerImages,
+      composerTerminals,
       snapshot?.commentsRevision,
     ],
   )
@@ -468,6 +482,106 @@ export function useConversationComposerController({
     setActiveMentionIndex(0)
   }
 
+  const chooseTerminalMention = (terminal: TerminalSummary): void => {
+    if (!mentionQuery || !onAddComposerTerminalAttachment) return
+    const targetSessionId = session.id
+    const attachmentId = crypto.randomUUID()
+    const displayTitle = resolveTerminalDisplayTitle(terminal, t)
+    const command = resolveTerminalCommandLabel(terminal)
+    const outcome = onAddComposerTerminalAttachment(
+      {
+        attachmentId,
+        terminalId: terminal.id,
+        title: displayTitle,
+        ...(terminal.defaultTitleIndex ? { defaultTitleIndex: terminal.defaultTitleIndex } : {}),
+        cwd: terminal.cwd,
+        ...(terminal.worktreeBranch !== undefined
+          ? { worktreeBranch: terminal.worktreeBranch }
+          : {}),
+        ...(command ? { command } : {}),
+        state: terminal.state,
+        exitCode: terminal.exitCode ?? null,
+        inputEpoch: terminal.inputEpoch,
+        tailStatus: 'loading',
+      },
+      targetSessionId,
+    )
+    if (outcome === 'limit') {
+      onNotice(
+        t('conversation.terminal.max_attached', { max: MAX_TERMINAL_ATTACHMENTS_PER_MESSAGE }),
+      )
+      setMentionQuery(undefined)
+      setActiveMentionIndex(0)
+      return
+    }
+    if (outcome === 'locked') {
+      onNotice(t('scripts.error.draft_locked'))
+      setMentionQuery(undefined)
+      setActiveMentionIndex(0)
+      return
+    }
+
+    const edits: ComposerEdit[] = [{ start: mentionQuery.start, end: mentionQuery.end, text: '' }]
+    try {
+      const nextDocument = documentAfterEdits(edits)
+      if (nextDocument) {
+        const cursor = mentionQuery.start
+        composerRef.current?.focus()
+        composerRef.current?.apply(nextDocument, { start: cursor, end: cursor }, edits)
+      }
+    } catch {
+      composerRef.current?.focus()
+    }
+    setMentionQuery(undefined)
+    setActiveMentionIndex(0)
+
+    if (typeof window.pact?.readTerminalTail === 'function') {
+      const capturedEpoch = terminal.inputEpoch
+      void window.pact
+        .readTerminalTail({
+          terminalId: terminal.id,
+          maxBytes: MAX_TERMINAL_ATTACHMENT_TAIL_BYTES,
+        })
+        .then((result) => {
+          onUpdateComposerTerminalAttachment?.(
+            terminal.id,
+            (existing) => {
+              if (existing.inputEpoch !== undefined && existing.inputEpoch !== capturedEpoch) {
+                return existing
+              }
+              if (!result.ok) {
+                return existing.capturedText !== undefined
+                  ? { ...existing, tailStatus: 'ready' }
+                  : { ...existing, tailStatus: 'unavailable' }
+              }
+              return {
+                ...existing,
+                exitCode: result.value.exitCode ?? existing.exitCode ?? null,
+                capturedText: result.value.text,
+                capturedTruncated: result.value.truncated,
+                capturedAt: new Date().toISOString(),
+                tailStatus: 'ready',
+              }
+            },
+            targetSessionId,
+            attachmentId,
+          )
+          return undefined
+        })
+        .catch(() => {
+          onUpdateComposerTerminalAttachment?.(
+            terminal.id,
+            (existing) =>
+              existing.capturedText !== undefined
+                ? { ...existing, tailStatus: 'ready' }
+                : { ...existing, tailStatus: 'unavailable' },
+            targetSessionId,
+            attachmentId,
+          )
+        })
+    }
+  }
+
   const { chooseFileMention, triggerMentionButton } = useComposerWorkspaceActions({
     sessionId: session.id,
     composerRef,
@@ -529,7 +643,7 @@ export function useConversationComposerController({
         onNotice(t('conversation.composer.btw_clear_saved'))
         return
       }
-      if (composerImages.length > 0 || draftComments.length > 0) {
+      if (composerImages.length > 0 || composerTerminals.length > 0 || draftComments.length > 0) {
         onNotice(t('conversation.composer.btw_remove_attachments'))
         return
       }
@@ -553,6 +667,10 @@ export function useConversationComposerController({
     }
     if (isSideChat && effectiveRoute.type === 'main') {
       if (mainSyncComposerBlocked || !onSyncToMain) return
+      if (composerTerminals.length > 0) {
+        onNotice(t('conversation.composer.btw_remove_attachments'))
+        return
+      }
       const syncDraft = extractMainSyncDraft(document)
       const trimmedLead = syncDraft.text.length - syncDraft.text.trimStart().length
       const syncContent = syncDraft.text.trim()
@@ -598,6 +716,7 @@ export function useConversationComposerController({
       (!composerHasContent(document.text) &&
         draftComments.length === 0 &&
         composerImages.length === 0 &&
+        composerTerminals.length === 0 &&
         !decisionAnswersReady) ||
       disabled
     )
@@ -732,6 +851,7 @@ export function useConversationComposerController({
     updateComposer,
     chooseSkill,
     chooseMention,
+    chooseTerminalMention,
     chooseFileMention,
     triggerMentionButton,
     submitAnswers,

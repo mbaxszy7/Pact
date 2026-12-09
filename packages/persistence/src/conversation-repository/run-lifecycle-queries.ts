@@ -19,6 +19,7 @@ import {
   originSideChatSchema,
   pactCommandRouteAllowed,
   parseComposerCommandPrefix,
+  terminalAttachmentSnapshotsSchema,
   workspaceChangeSetSchema,
   workspaceRestoreMessageMetaSchema,
   type AgentRun,
@@ -93,6 +94,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
       input.skillInvocation ||
       input.skills?.length ||
       input.imageIds?.length ||
+      input.terminalAttachmentSnapshots?.length ||
       input.returnedInputOperationId ||
       input.queueReturnOperationId ||
       input.replyToDecision ||
@@ -116,6 +118,11 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
   const effectiveOriginCrossSession = input.originCrossSession
     ? originCrossSessionSchema.parse(input.originCrossSession)
     : receivedMeta?.originCrossSession
+  const effectiveTerminalAttachments = input.terminalAttachmentSnapshots?.length
+    ? terminalAttachmentSnapshotsSchema.parse(input.terminalAttachmentSnapshots)
+    : receivedMeta?.terminalAttachments?.length
+      ? terminalAttachmentSnapshotsSchema.parse(receivedMeta.terminalAttachments)
+      : undefined
   if (effectiveOriginSideChat && effectiveOriginCrossSession) {
     throw new RunOperationConflictError(
       'A message cannot carry both side-chat and cross-session origin metadata.',
@@ -341,9 +348,14 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         .get()!.value
       if (input.preserveDraftComments && !input.receivedInputId && input.commentIds.length > 0)
         throw new Error('Peer actions cannot consume Comment drafts.')
-      if (!input.content.trim() && !images.length && (!draftCount || !freezeDrafts))
+      if (
+        !input.content.trim() &&
+        !images.length &&
+        !effectiveTerminalAttachments?.length &&
+        (!draftCount || !freezeDrafts)
+      )
         throw new RunOperationConflictError(
-          'Write a message, add a Comment, or attach an image before sending.',
+          'Write a message, add a Comment, or attach an image or terminal before sending.',
         )
       const queueReturn = input.queueReturnOperationId
         ? transaction
@@ -555,6 +567,9 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
             : null,
           originCrossSessionJson: effectiveOriginCrossSession
             ? JSON.stringify(effectiveOriginCrossSession)
+            : null,
+          terminalAttachmentsJson: effectiveTerminalAttachments?.length
+            ? JSON.stringify(effectiveTerminalAttachments)
             : null,
           content: input.content,
           state: 'complete',

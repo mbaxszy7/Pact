@@ -38,6 +38,7 @@ import {
   type OriginCrossSession,
   type OriginSideChat,
   type RuntimeAgentId,
+  type TerminalAttachmentSnapshot,
 } from '@pact/contracts'
 
 import type { ConversationRepositoryHost } from './context.js'
@@ -273,6 +274,9 @@ export function queueState(
           imageCount: metadata?.imageIds.length ?? 0,
           commentCount: batch?.count ?? 0,
           skillCount: metadata?.skills.length ?? 0,
+          ...(metadata?.terminalAttachments?.length
+            ? { terminalCount: metadata.terminalAttachments.length }
+            : {}),
         }
       : null,
     returnedInput: returned?.inputId
@@ -307,6 +311,7 @@ export function receiveQueuedInput(
     syncMainOperationId?: string
     targetRoleId?: string
     targetRoleSlug?: string
+    terminalAttachments?: TerminalAttachmentSnapshot[]
   },
 ): ConversationPatch {
   if (anchorRunId !== undefined) {
@@ -589,6 +594,35 @@ export function requireInstalledQueueReturn(
     .get()
   if (!row)
     throw new RunOperationConflictError('Restore the complete queue input before sending it.')
+}
+
+export function verifiedQueuedReturnTerminalAttachments(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  operationId: string,
+): import('@pact/contracts').TerminalAttachmentSnapshot[] {
+  const op = repo.database
+    .select({ inputId: conversationQueueOperations.inputId })
+    .from(conversationQueueOperations)
+    .where(
+      and(
+        eq(conversationQueueOperations.id, operationId),
+        eq(conversationQueueOperations.sessionId, sessionId),
+        eq(conversationQueueOperations.kind, 'return'),
+        inArray(conversationQueueOperations.state, ['returned', 'installed']),
+      ),
+    )
+    .get()
+  if (!op?.inputId) return []
+  const queued = repo.database
+    .select({ metadataJson: collaborationInputs.metadataJson })
+    .from(collaborationInputs)
+    .where(
+      and(eq(collaborationInputs.id, op.inputId), eq(collaborationInputs.sessionId, sessionId)),
+    )
+    .get()
+  if (!queued) return []
+  return storedReceivedMetadata(queued.metadataJson).terminalAttachments ?? []
 }
 
 export function consumeQueuedReturn(
@@ -1289,6 +1323,9 @@ export function markQueuedSteerAccepted(
         originCrossSessionJson: received.metadata.originCrossSession
           ? JSON.stringify(received.metadata.originCrossSession)
           : null,
+        terminalAttachmentsJson: received.metadata.terminalAttachments?.length
+          ? JSON.stringify(received.metadata.terminalAttachments)
+          : null,
         content: received.content,
         state: 'complete',
         sequence,
@@ -1563,7 +1600,13 @@ export function readQueuedInputSource(
     route: queueRoute(repo, row),
     ...(batch ? { batchId: batch.id } : {}),
     ...(input.offset === 0
-      ? { images: repo.resolveMessageImages(input.sessionId, meta.imageIds), skills: meta.skills }
+      ? {
+          images: repo.resolveMessageImages(input.sessionId, meta.imageIds),
+          skills: meta.skills,
+          ...(meta.terminalAttachments?.length
+            ? { terminalAttachments: meta.terminalAttachments }
+            : {}),
+        }
       : {}),
   }
   while (!fitsPage(page) && comments.length) comments.pop()

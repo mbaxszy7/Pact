@@ -3,6 +3,7 @@ import { Terminal } from '@xterm/headless'
 import { parentPort } from 'node:worker_threads'
 
 import {
+  MAX_MCP_TERMINAL_TAIL_BYTES,
   MAX_TERMINAL_DELTA_RING_BYTES,
   MAX_TERMINAL_OUTPUT_CHUNK_BYTES,
   MAX_TOTAL_TERMINALS,
@@ -600,7 +601,7 @@ function handleSnapshot(
   return task
 }
 
-const MAX_TAIL_BYTES_HARD_CAP = 8 * 1024
+const MAX_TAIL_BYTES_HARD_CAP = MAX_MCP_TERMINAL_TAIL_BYTES
 const MIN_TAIL_BYTES = 256
 
 function stripAnsiAndControl(line: string): string {

@@ -691,7 +691,7 @@ export const enWorkspaceCatalog = {
   'scripts.empty_action': 'Add command',
   'scripts.manage': 'Manage…',
   'scripts.fix_error': 'Fix error',
-  'scripts.fix_error_aria': 'Insert terminal output into Composer draft',
+  'scripts.fix_error_aria': 'Attach terminal error output to Composer',
   'scripts.prefill_pkg': 'Import from package.json',
   'scripts.click_only_note': 'Runs only on click',
   'scripts.menu_aria': 'Project commands',

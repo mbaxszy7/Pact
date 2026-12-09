@@ -38,6 +38,7 @@ export const conversationMessages = sqliteTable(
     originSideChatJson: text('origin_side_chat_json'),
     originCrossSessionJson: text('origin_cross_session_json'),
     workspaceRestoreJson: text('workspace_restore_json'),
+    terminalAttachmentsJson: text('terminal_attachments_json'),
     content: text('content').notNull(),
     contentRevision: integer('content_revision').notNull().default(0),
     state: text('state', { enum: ['complete', 'streaming', 'incomplete'] }).notNull(),

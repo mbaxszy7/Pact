@@ -40,9 +40,7 @@ import {
   LEAD_ROLE_ID,
   MAX_DELEGATION_PATCH_ITEMS,
   MAX_NATIVE_CONTEXT_PATCH_ITEMS,
-  originSideChatSchema,
   workspaceChangeSetSchema,
-  workspaceRestoreMessageMetaSchema,
   writeApprovalGrantSchema,
   type AgentRun,
   type CollaborationDocument,
@@ -91,7 +89,6 @@ import {
   conversationOutputSnapshots,
   nativeAgentContexts,
   roleDelegations,
-  sessionCheckpoints,
   sessionRoles,
   sessions,
   sessionWorktrees,
@@ -111,6 +108,8 @@ import {
 import { liveWorkflowHandoffs } from './handoff-workflow-queries.js'
 import {
   fitsPage,
+  liveOriginSideChatTitles,
+  liveProtectiveCheckpointIds,
   storedReceivedMetadata,
   toActivity,
   toComment,
@@ -119,6 +118,7 @@ import {
   toNativeContext,
   toOriginCrossSession,
   toOriginSideChat,
+  toTerminalAttachments,
   toWorkspaceRestore,
 } from './helpers.js'
 import {
@@ -1004,6 +1004,7 @@ export function readPage(
           originSideChatJson: conversationMessages.originSideChatJson,
           originCrossSessionJson: conversationMessages.originCrossSessionJson,
           workspaceRestoreJson: conversationMessages.workspaceRestoreJson,
+          terminalAttachmentsJson: conversationMessages.terminalAttachmentsJson,
           skillsJson: sql<
             string | null
           >`json_extract(${conversationMessages.skillInvocationJson}, '$.selections')`,
@@ -1206,6 +1207,7 @@ export function readPage(
         ...toOriginSideChat(row, liveSideChatTitles),
         ...toOriginCrossSession(row, liveCrossSessionSources),
         ...toWorkspaceRestore(row, liveProtectiveIds),
+        ...toTerminalAttachments(row),
         ...(liveHandoffs.get(row.id) ? { workflowHandoff: liveHandoffs.get(row.id)! } : {}),
       }
       const pageMessage =
@@ -1466,6 +1468,7 @@ export function message(
       originSideChatJson: conversationMessages.originSideChatJson,
       originCrossSessionJson: conversationMessages.originCrossSessionJson,
       workspaceRestoreJson: conversationMessages.workspaceRestoreJson,
+      terminalAttachmentsJson: conversationMessages.terminalAttachmentsJson,
       skillsJson: sql<
         string | null
       >`json_extract(${conversationMessages.skillInvocationJson}, '$.selections')`,
@@ -1637,6 +1640,7 @@ export function messageChange(
       originSideChatJson: conversationMessages.originSideChatJson,
       originCrossSessionJson: conversationMessages.originCrossSessionJson,
       workspaceRestoreJson: conversationMessages.workspaceRestoreJson,
+      terminalAttachmentsJson: conversationMessages.terminalAttachmentsJson,
       skillsJson: sql<
         string | null
       >`json_extract(${conversationMessages.skillInvocationJson}, '$.selections')`,
@@ -1700,6 +1704,7 @@ export function messageChange(
       ...toOriginSideChat(row, liveSideChatTitles),
       ...toOriginCrossSession(row, liveCrossSessionSources),
       ...toWorkspaceRestore(row, liveProtectiveIds),
+      ...toTerminalAttachments(row),
       ...(liveHandoffs.get(row.id) ? { workflowHandoff: liveHandoffs.get(row.id)! } : {}),
     },
     mode,
@@ -1967,7 +1972,10 @@ export function submittedRunReceipt(
     | 'replyToDecision'
     | 'replaceTask'
     | 'userInformation'
-  >,
+  > & {
+    terminalAttachments?: ReadonlyArray<{ readonly terminalId: string }> | undefined
+    terminalAttachmentSnapshots?: ReadonlyArray<{ readonly terminalId: string }> | undefined
+  },
 ): BeginRunResult | undefined {
   const existingMessage = repo.database
     .select()
@@ -1981,6 +1989,16 @@ export function submittedRunReceipt(
     existingMessage.content !== input.content ||
     JSON.stringify(repo.imagesForMessage(existingMessage.id).map((image) => image.id)) !==
       JSON.stringify(input.imageIds ?? []) ||
+    JSON.stringify(
+      (toTerminalAttachments(existingMessage).terminalAttachments ?? []).map(
+        (attachment) => attachment.terminalId,
+      ),
+    ) !==
+      JSON.stringify(
+        (input.terminalAttachmentSnapshots ?? input.terminalAttachments ?? []).map(
+          (attachment) => attachment.terminalId,
+        ),
+      ) ||
     JSON.stringify(
       existingMessage.skillInvocationJson
         ? frozenSkillInvocationSchema.parse(JSON.parse(existingMessage.skillInvocationJson))
@@ -2088,78 +2106,6 @@ export function contextPatch(
   return createPatch(repo, sessionId)
 }
 
-function liveOriginSideChatTitles(
-  repo: ConversationRepositoryHost,
-  rows: ReadonlyArray<{ originSideChatJson?: string | null }>,
-): Map<string, ProjectedSessionTitle> {
-  const ids = new Set<string>()
-  for (const row of rows) {
-    if (!row.originSideChatJson) continue
-    const parsed = originSideChatSchema.safeParse(JSON.parse(row.originSideChatJson))
-    if (parsed.success) ids.add(parsed.data.sideChatId)
-  }
-  const titles = new Map<string, ProjectedSessionTitle>()
-  if (ids.size === 0) return titles
-  const uniqueIds = [...ids]
-  for (let start = 0; start < uniqueIds.length; start += 200) {
-    const chunk = uniqueIds.slice(start, start + 200)
-    const fetched = repo.database
-      .select({
-        id: sessions.id,
-        title: sessions.title,
-        titleSource: sessions.titleSource,
-      })
-      .from(sessions)
-      .where(inArray(sessions.id, chunk))
-      .all()
-    for (const entry of fetched) {
-      titles.set(entry.id, projectSessionTitle(entry.title, entry.titleSource, 'side_chat'))
-    }
-  }
-  return titles
-}
-
-function liveProtectiveCheckpointIds(
-  repo: ConversationRepositoryHost,
-  rows: ReadonlyArray<{ sessionId: string; workspaceRestoreJson?: string | null }>,
-): Set<string> {
-  const idsBySession = new Map<string, Set<string>>()
-  for (const row of rows) {
-    if (!row.workspaceRestoreJson) continue
-    try {
-      const parsed = workspaceRestoreMessageMetaSchema.safeParse(
-        JSON.parse(row.workspaceRestoreJson),
-      )
-      if (parsed.success && parsed.data.protectiveCheckpointId) {
-        let set = idsBySession.get(row.sessionId)
-        if (!set) {
-          set = new Set()
-          idsBySession.set(row.sessionId, set)
-        }
-        set.add(parsed.data.protectiveCheckpointId)
-      }
-    } catch {
-      /* Ignore malformed metadata rows. */
-    }
-  }
-  const existing = new Set<string>()
-  for (const [sessionId, ids] of idsBySession) {
-    const uniqueIds = [...ids]
-    for (let start = 0; start < uniqueIds.length; start += 200) {
-      const chunk = uniqueIds.slice(start, start + 200)
-      const fetched = repo.database
-        .select({ id: sessionCheckpoints.id })
-        .from(sessionCheckpoints)
-        .where(
-          and(eq(sessionCheckpoints.sessionId, sessionId), inArray(sessionCheckpoints.id, chunk)),
-        )
-        .all()
-      for (const entry of fetched) existing.add(entry.id)
-    }
-  }
-  return existing
-}
-
 function toMessage(
   repo: ConversationRepositoryHost,
   row: Omit<
@@ -2169,12 +2115,14 @@ function toMessage(
     | 'originSideChatJson'
     | 'originCrossSessionJson'
     | 'workspaceRestoreJson'
+    | 'terminalAttachmentsJson'
   > & {
     isVisible?: boolean
     skillInvocationJson?: string | null
     originSideChatJson?: string | null
     originCrossSessionJson?: string | null
     workspaceRestoreJson?: string | null
+    terminalAttachmentsJson?: string | null
     skillsJson?: string | null
   },
   liveSideChatTitles?: ReadonlyMap<string, ProjectedSessionTitle>,
@@ -2216,6 +2164,7 @@ function toMessage(
     ...toOriginSideChat(row, resolvedTitles),
     ...toOriginCrossSession(row, resolvedCrossSessionSources),
     ...toWorkspaceRestore(row, resolvedProtectiveIds),
+    ...toTerminalAttachments(row),
     ...(resolvedHandoffs.get(row.id) ? { workflowHandoff: resolvedHandoffs.get(row.id)! } : {}),
   }
 }

@@ -25,7 +25,10 @@ import type {
   SessionSettings,
   SkillBinding,
   SkillDocument,
+  TerminalAttachmentSnapshot,
   TerminalQuitSummaryRow,
+  TerminalSummary,
+  TerminalTailReadResult,
 } from '@pact/contracts'
 import type { SessionRepository } from '@pact/persistence'
 
@@ -159,6 +162,7 @@ export interface SendOptions {
   originSideChat?: OriginSideChat | undefined
   originCrossSession?: OriginCrossSession | undefined
   syncMainOperationId?: string | undefined
+  resolvedTerminalAttachments?: TerminalAttachmentSnapshot[] | undefined
 }
 
 export interface PreparingContinuation {
@@ -299,6 +303,15 @@ export interface ForkPreparationEntry {
   task: Promise<RpcResult<SessionForkResult>>
 }
 
+export interface TerminalOwnershipRecord {
+  terminalId: string
+  projectId: string
+  title: string
+  defaultTitleIndex?: number | undefined
+  cwd: string
+  worktreeBranch?: string | null | undefined
+}
+
 export interface ConversationTerminalCoordinator {
   listBlockingProjectSummaries(projectId: string): TerminalQuitSummaryRow[]
   acquireProjectArchiveLock(projectId: string): () => void
@@ -306,6 +319,91 @@ export interface ConversationTerminalCoordinator {
   listBlockingWorktreeSummaries?(worktreeId: string): TerminalQuitSummaryRow[]
   acquireWorktreeArchiveLock?(worktreeId: string): () => void
   closeWorktreeTerminals?(worktreeId: string): Promise<{ closedAll: boolean }>
+  findTerminalSummary?(terminalId: string): TerminalSummary | undefined
+  findTerminalOwnership?(terminalId: string): TerminalOwnershipRecord | undefined
+  listProjectTerminalSummaries?(projectId: string): TerminalSummary[]
+  readPlainTailForContext?(
+    terminalId: string,
+    maxBytes: number,
+  ): Promise<RpcResult<TerminalTailReadResult>>
+}
+
+export function stripTerminalAnsiAndControl(raw: string): string {
+  const normalized = raw.replaceAll('\r\n', '\n').replaceAll('\r', '\n')
+  let cleaned = ''
+  let i = 0
+  while (i < normalized.length) {
+    const code = normalized.charCodeAt(i)
+    if (code === 0x1b) {
+      const next = normalized.charCodeAt(i + 1)
+      if (next === 0x5b) {
+        // CSI: ESC [ ... [@-~]
+        i += 2
+        while (i < normalized.length) {
+          const c = normalized.charCodeAt(i)
+          i += 1
+          if (c >= 0x40 && c <= 0x7e) break
+        }
+        continue
+      }
+      if (next === 0x5d || next === 0x50 || next === 0x5e || next === 0x5f) {
+        // OSC / DCS / PM / APC: terminated by BEL or ST (ESC \)
+        i += 2
+        while (i < normalized.length) {
+          const c = normalized.charCodeAt(i)
+          if (c === 0x07) {
+            i += 1
+            break
+          }
+          if (c === 0x1b && normalized.charCodeAt(i + 1) === 0x5c) {
+            i += 2
+            break
+          }
+          i += 1
+        }
+        continue
+      }
+      i += Math.min(2, normalized.length - i)
+      continue
+    }
+    if (code === 0x09 || code === 0x0a) {
+      cleaned += normalized[i]!
+      i += 1
+      continue
+    }
+    if (code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
+      i += 1
+      continue
+    }
+    cleaned += normalized[i]!
+    i += 1
+  }
+  return cleaned
+}
+
+export function sliceTerminalTailUtf8(
+  text: string,
+  maxBytes: number,
+): { text: string; clamped: boolean } {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return { text, clamped: false }
+  if (maxBytes <= 0) return { text: '', clamped: text.length > 0 }
+  let lo = 0
+  let hi = text.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (Buffer.byteLength(text.slice(mid), 'utf8') <= maxBytes) hi = mid
+    else lo = mid + 1
+  }
+  let start = lo
+  if (
+    start > 0 &&
+    start < text.length &&
+    text.charCodeAt(start) >= 0xdc00 &&
+    text.charCodeAt(start) <= 0xdfff
+  ) {
+    start += 1
+  }
+  return { text: text.slice(start), clamped: true }
 }
 
 export interface ResolvedSessionRoleConfig {

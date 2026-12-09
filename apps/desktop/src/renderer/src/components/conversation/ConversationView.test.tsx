@@ -2542,20 +2542,20 @@ describe('task replacement confirmation', () => {
     Object.defineProperty(typeAt, 'getTargetRanges', { value: () => [] })
     fireEvent(editor, typeAt)
     mounted.rerender(<ConversationView {...renderProps(sessionA, composerText || '@')} />)
-    await screen.findByRole('listbox', { name: 'Roles and files' })
+    await screen.findByRole('listbox', { name: 'Roles, terminals, and files' })
 
     // 3. Switch A -> B: both overlays clear immediately
     mounted.rerender(<ConversationView {...renderProps(sessionB, '')} />)
     await waitFor(() => {
       expect(screen.queryByRole('dialog')).toBeNull()
-      expect(screen.queryByRole('listbox', { name: 'Roles and files' })).toBeNull()
+      expect(screen.queryByRole('listbox', { name: 'Roles, terminals, and files' })).toBeNull()
     })
 
     // 4. Switch B -> A: neither stale Fork dialog nor stale @ mention menu resurrects
     mounted.rerender(<ConversationView {...renderProps(sessionA, composerText || '@')} />)
     await waitFor(() => {
       expect(screen.queryByRole('dialog')).toBeNull()
-      expect(screen.queryByRole('listbox', { name: 'Roles and files' })).toBeNull()
+      expect(screen.queryByRole('listbox', { name: 'Roles, terminals, and files' })).toBeNull()
     })
     expect(forkPrepare).toHaveBeenCalledTimes(1)
   })
@@ -2726,7 +2726,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     Object.defineProperty(typeAt, 'getTargetRanges', { value: () => [] })
     fireEvent(editor, typeAt)
 
-    const listbox = await screen.findByRole('listbox', { name: 'Roles and files' })
+    const listbox = await screen.findByRole('listbox', { name: 'Roles, terminals, and files' })
     const options = within(listbox).getAllByRole('option')
     expect(options.map((option) => option.textContent)).toEqual([
       expect.stringContaining('@advisor'),
@@ -2925,7 +2925,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     Object.defineProperty(typeAt, 'getTargetRanges', { value: () => [] })
     fireEvent(editor, typeAt)
 
-    const listbox = await screen.findByRole('listbox', { name: 'Roles and files' })
+    const listbox = await screen.findByRole('listbox', { name: 'Roles, terminals, and files' })
     const options = within(listbox).getAllByRole('option')
     expect(options.map((option) => option.textContent)).toEqual([
       expect.stringContaining('@advisor'),

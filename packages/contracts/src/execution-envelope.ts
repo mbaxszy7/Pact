@@ -10,6 +10,7 @@ import { conversationImagesSchema } from './images.js'
 import { userClarificationSchema } from './prepared-input.js'
 import { originCrossSessionSchema, SESSION_CONTROL_MAX_HOP_DEPTH } from './session-control.js'
 import { frozenSkillInvocationSchema, nativeSkillSchema } from './skills.js'
+import { terminalAttachmentSnapshotsSchema } from './terminal.js'
 import {
   WORKSPACE_STATE_SYNC_MAX_EVENTS,
   workspaceStateSyncEventSchema,
@@ -36,6 +37,7 @@ export type HandoffCrossSessionOrigin = z.infer<typeof handoffCrossSessionOrigin
 const basisMessage = textMessage.extend({
   document: collaborationDocumentSchema.optional(),
   inputBatchRef: collaborationInputBatchReferenceSchema.optional(),
+  terminalAttachments: terminalAttachmentSnapshotsSchema.optional(),
   comments,
 })
 
@@ -64,6 +66,8 @@ export const frozenExecutionEnvelopeSchema = z
     message: textMessage,
     comments,
     originCrossSession: originCrossSessionSchema.optional(),
+    terminalAttachments: terminalAttachmentSnapshotsSchema.optional(),
+    sessionWorktreeBranch: z.string().nullable().optional(),
     handoffContext: z
       .array(
         z.strictObject({
@@ -74,6 +78,7 @@ export const frozenExecutionEnvelopeSchema = z
           originCrossSession: handoffCrossSessionOriginSchema.optional(),
           content: z.string(),
           images: conversationImagesSchema.optional(),
+          terminalAttachments: terminalAttachmentSnapshotsSchema.optional(),
           comments,
         }),
       )
@@ -146,6 +151,7 @@ export const frozenExecutionEnvelopeSchema = z
           document: collaborationDocumentSchema.optional(),
           message: textMessage.extend({
             role: z.enum(['user', 'assistant', 'system']),
+            terminalAttachments: terminalAttachmentSnapshotsSchema.optional(),
             originCrossSession: handoffCrossSessionOriginSchema.optional(),
           }),
           comments,

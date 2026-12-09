@@ -6,6 +6,7 @@ import type {
 } from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
 
+import { MAX_TERMINAL_ATTACHMENTS_PER_MESSAGE } from '@pact/contracts'
 import { IMAGE_REFERENCE_ITEMS } from '@pact/contracts/images'
 
 import type { ComposerDocument } from './composer-document'
@@ -26,6 +27,7 @@ import {
   releasePreparedInput,
   sameDecision,
   shouldClearComposerAfterAck,
+  type ComposerTerminalAttachmentDraft,
   type ConversationComposerDraft,
   type ConversationComposerMention,
   type DecisionAnswerDraft,
@@ -517,6 +519,7 @@ export class ComposerResidencyStore {
           JSON.stringify({
             skills: value.skills,
             imageIds: value.imageIds,
+            terminalAttachments: value.terminalAttachments,
             route: value.route,
             routeIntent: value.routeIntent,
             composerRevision: value.composerRevision,
@@ -546,6 +549,7 @@ export class ComposerResidencyStore {
           JSON.stringify({
             skills: value.skills,
             images: value.images,
+            terminalAttachments: value.terminalAttachments,
             mention: value.mention,
             route: value.route,
             returnedInputOperationId: value.returnedInputOperationId,
@@ -565,6 +569,12 @@ export class ComposerResidencyStore {
       if (answers) bytes += JSON.stringify(answers).length * 3
       const declaration = JSON.stringify(drafts[textCandidate.sessionId]?.userInformation ?? null)
       bytes += bodyTextEncoder.encode(declaration).byteLength + declaration.length * 2
+      const terminalDrafts = drafts[textCandidate.sessionId]?.terminalAttachments
+      if (terminalDrafts?.length) {
+        const serializedTerminals = JSON.stringify(terminalDrafts)
+        bytes +=
+          bodyTextEncoder.encode(serializedTerminals).byteLength + serializedTerminals.length * 2
+      }
     }
     const imageIdentities = new Set(
       [...documents].flatMap((value) =>
@@ -799,7 +809,8 @@ export class ComposerResidencyStore {
       (existing.text.trim().length > 0 ||
         (existing.skills?.length ?? 0) > 0 ||
         Boolean(existing.mention) ||
-        (existing.images?.length ?? 0) > 0),
+        (existing.images?.length ?? 0) > 0 ||
+        (existing.terminalAttachments?.length ?? 0) > 0),
     )
     if (hasExistingContent && existing) {
       const existingSkills = existing.skills ?? []
@@ -815,7 +826,15 @@ export class ComposerResidencyStore {
         JSON.stringify(existing.mention ?? null) === JSON.stringify(value.mention ?? null)
       const sameRoute = JSON.stringify(existing.route ?? null) === JSON.stringify(nextRoute ?? null)
       const hasImages = (existing.images?.length ?? 0) > 0
-      if (hasImages || existing.text !== value.text || !sameSkills || !sameMention || !sameRoute) {
+      const hasTerminals = (existing.terminalAttachments?.length ?? 0) > 0
+      if (
+        hasImages ||
+        hasTerminals ||
+        existing.text !== value.text ||
+        !sameSkills ||
+        !sameMention ||
+        !sameRoute
+      ) {
         options?.onConflict?.()
         return false
       }
@@ -1089,6 +1108,125 @@ export class ComposerResidencyStore {
     }
   }
 
+  addComposerTerminalAttachment(
+    ownerSessionId: string | undefined,
+    attachment: ComposerTerminalAttachmentDraft,
+  ): 'added' | 'updated' | 'limit' | 'locked' {
+    if (
+      !ownerSessionId ||
+      this.disposed ||
+      this.returnOperation?.sessionId === ownerSessionId ||
+      Boolean(this.operationsBySession[ownerSessionId]?.sendingOperationId)
+    ) {
+      return 'locked'
+    }
+    const previous = this.draftsBySession[ownerSessionId] ?? { text: '' }
+    const current = previous.terminalAttachments ?? []
+    const nextAttachmentId = attachment.attachmentId ?? this.randomUUID()
+    const existingIndex = current.findIndex((item) => item.terminalId === attachment.terminalId)
+    if (existingIndex >= 0) {
+      const existing = current[existingIndex]!
+      const preserveSameEpochSnapshot =
+        attachment.capturedText === undefined &&
+        existing.capturedText !== undefined &&
+        existing.inputEpoch !== undefined &&
+        existing.inputEpoch === attachment.inputEpoch
+      const replacement: ComposerTerminalAttachmentDraft = {
+        ...attachment,
+        attachmentId: nextAttachmentId,
+        ...(preserveSameEpochSnapshot
+          ? {
+              capturedText: existing.capturedText,
+              ...(existing.capturedTruncated !== undefined
+                ? { capturedTruncated: existing.capturedTruncated }
+                : {}),
+              ...(existing.capturedAt !== undefined ? { capturedAt: existing.capturedAt } : {}),
+            }
+          : {}),
+      }
+      const nextList = current.map((item, idx) => (idx === existingIndex ? replacement : item))
+      return this.putDraft(ownerSessionId, {
+        ...previous,
+        terminalAttachments: nextList,
+        revision: undefined,
+      })
+        ? 'updated'
+        : 'locked'
+    }
+    if (current.length >= MAX_TERMINAL_ATTACHMENTS_PER_MESSAGE) {
+      return 'limit'
+    }
+    return this.putDraft(ownerSessionId, {
+      ...previous,
+      terminalAttachments: [...current, { ...attachment, attachmentId: nextAttachmentId }],
+      revision: undefined,
+    })
+      ? 'added'
+      : 'locked'
+  }
+
+  updateComposerTerminalAttachment(
+    ownerSessionId: string | undefined,
+    terminalId: string,
+    updater: (current: ComposerTerminalAttachmentDraft) => ComposerTerminalAttachmentDraft,
+    expectedAttachmentId?: string,
+  ): void {
+    if (!ownerSessionId || this.disposed || this.returnOperation?.sessionId === ownerSessionId) {
+      return
+    }
+    const previous = this.draftsBySession[ownerSessionId]
+    const current = previous?.terminalAttachments
+    const matchesTarget = (item: ComposerTerminalAttachmentDraft): boolean =>
+      item.terminalId === terminalId &&
+      (expectedAttachmentId === undefined || item.attachmentId === expectedAttachmentId)
+    if (!previous || !current?.some(matchesTarget)) return
+    const prevRevision = previous.revision ?? 0
+    const pending = this.pendingBySession.get(ownerSessionId)
+    const nextList: ComposerTerminalAttachmentDraft[] = []
+    for (const item of current) {
+      if (!matchesTarget(item)) {
+        nextList.push(item)
+        continue
+      }
+      const updated = updater(item)
+      nextList.push(
+        item.attachmentId && updated.attachmentId !== item.attachmentId
+          ? { ...updated, attachmentId: item.attachmentId }
+          : updated,
+      )
+    }
+    const updatedOk = this.putDraft(ownerSessionId, {
+      ...previous,
+      terminalAttachments: nextList,
+      revision: undefined,
+    })
+    // Background tail hydration does not count as a user edit to the submitted draft.
+    if (updatedOk && pending && (pending.composerRevision ?? 0) === prevRevision) {
+      const nextRevision = this.draftsBySession[ownerSessionId]?.revision
+      if (nextRevision !== undefined) pending.composerRevision = nextRevision
+    }
+  }
+
+  removeComposerTerminalAttachment(ownerSessionId: string | undefined, terminalId: string): void {
+    if (
+      !ownerSessionId ||
+      this.disposed ||
+      this.returnOperation?.sessionId === ownerSessionId ||
+      Boolean(this.operationsBySession[ownerSessionId]?.sendingOperationId)
+    ) {
+      return
+    }
+    const previous = this.draftsBySession[ownerSessionId]
+    const current = previous?.terminalAttachments
+    if (!previous || !current?.some((item) => item.terminalId === terminalId)) return
+    const nextList = current.filter((item) => item.terminalId !== terminalId)
+    this.putDraft(ownerSessionId, {
+      ...previous,
+      terminalAttachments: nextList.length > 0 ? nextList : undefined,
+      revision: undefined,
+    })
+  }
+
   updateSessionOperations(
     ownerSessionId: string,
     update: (current: SessionOperationState) => SessionOperationState,
@@ -1120,15 +1258,34 @@ export class ComposerResidencyStore {
           ? { ...draft, decisionAnswers: undefined, revision: this.nextRevision(draft.revision) }
           : draft
       }
+      const pendingSourceTerminals = pending.sourceDocument.terminalAttachments ?? []
+      const pendingAttachmentIds = new Set(
+        pendingSourceTerminals
+          .map((item) => item.attachmentId)
+          .filter((id): id is string => Boolean(id)),
+      )
+      const pendingFallbackTerminalIds = new Set(
+        pendingSourceTerminals.filter((item) => !item.attachmentId).map((item) => item.terminalId),
+      )
+      const hasConsumedTerminalTargets =
+        pendingAttachmentIds.size > 0 || pendingFallbackTerminalIds.size > 0
+      const isConsumedTerminal = (entry: ComposerTerminalAttachmentDraft): boolean =>
+        entry.attachmentId
+          ? pendingAttachmentIds.has(entry.attachmentId)
+          : pendingFallbackTerminalIds.has(entry.terminalId)
       if (
         (draft?.revision ?? 0) === (pending.composerRevision ?? 0) &&
         shouldClearComposerAfterAck(draft?.text ?? '', pending)
       ) {
+        const remainingTerminals = draft?.terminalAttachments?.filter(
+          (entry) => !isConsumedTerminal(entry),
+        )
         return {
           text: '',
           images: draft?.images?.filter(
             (entry) => !entry.image || !pending.imageIds.includes(entry.image.id),
           ),
+          ...(remainingTerminals?.length ? { terminalAttachments: remainingTerminals } : {}),
           revision: this.nextRevision(draft?.revision),
         }
       }
@@ -1137,6 +1294,9 @@ export class ComposerResidencyStore {
         draft?.returnedInputOperationId === pending.returnedInputOperationId
       ) {
         const { returnedInputOperationId: _consumed, ...kept } = draft
+        const remainingTerminals = kept.terminalAttachments?.filter(
+          (entry) => !isConsumedTerminal(entry),
+        )
         // Fixed targets belong to that receipt. Keep the selected route kind in the newer
         // draft; the context change clears old Undo facts even when the text is unchanged.
         return {
@@ -1144,6 +1304,7 @@ export class ComposerResidencyStore {
           images: kept.images?.filter(
             (entry) => !entry.image || !pending.imageIds.includes(entry.image.id),
           ),
+          terminalAttachments: remainingTerminals?.length ? remainingTerminals : undefined,
           route: releaseComposerRoute(kept.route),
           revision: this.nextRevision(kept.revision),
         }
@@ -1153,23 +1314,33 @@ export class ComposerResidencyStore {
         draft?.queueReturnOperationId === pending.queueReturnOperationId
       ) {
         const { queueReturnOperationId: _consumed, ...kept } = draft
+        const remainingTerminals = kept.terminalAttachments?.filter(
+          (entry) => !isConsumedTerminal(entry),
+        )
         return {
           ...kept,
           images: kept.images?.filter(
             (entry) => !entry.image || !pending.imageIds.includes(entry.image.id),
           ),
+          terminalAttachments: remainingTerminals?.length ? remainingTerminals : undefined,
           route: releaseComposerRoute(kept.route),
           revision: this.nextRevision(kept.revision),
         }
       }
       if (
-        draft?.images?.some((entry) => entry.image && pending.imageIds.includes(entry.image.id))
+        draft?.images?.some((entry) => entry.image && pending.imageIds.includes(entry.image.id)) ||
+        (hasConsumedTerminalTargets &&
+          draft?.terminalAttachments?.some((entry) => isConsumedTerminal(entry)))
       ) {
+        const remainingTerminals = draft.terminalAttachments?.filter(
+          (entry) => !isConsumedTerminal(entry),
+        )
         return {
           ...draft,
-          images: draft.images.filter(
+          images: draft.images?.filter(
             (entry) => !entry.image || !pending.imageIds.includes(entry.image.id),
           ),
+          terminalAttachments: remainingTerminals?.length ? remainingTerminals : undefined,
           revision: this.nextRevision(draft.revision),
         }
       }

@@ -35,6 +35,7 @@ import type {
   RuntimeAgentId,
   SessionForkOperation,
   SessionPermissionMode,
+  TerminalAttachmentSnapshot,
   UserInformationDeclaration,
 } from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
@@ -284,6 +285,7 @@ export interface ConversationRepositoryHost {
       | 'replyToDecision'
       | 'freezeDrafts'
       | 'imageIds'
+      | 'terminalAttachments'
       | 'commentIds'
       | 'skills'
       | 'route'
@@ -308,6 +310,7 @@ export interface ConversationRepositoryHost {
       syncMainOperationId?: string
       targetRoleId?: string
       targetRoleSlug?: string
+      terminalAttachments?: TerminalAttachmentSnapshot[]
     },
   ): ConversationPatch
   readReceivedInput(
@@ -391,7 +394,10 @@ export interface ConversationRepositoryHost {
       | 'replyToDecision'
       | 'replaceTask'
       | 'userInformation'
-    >,
+    > & {
+      terminalAttachments?: ReadonlyArray<{ readonly terminalId: string }> | undefined
+      terminalAttachmentSnapshots?: ReadonlyArray<{ readonly terminalId: string }> | undefined
+    },
   ): BeginRunResult | undefined
   actionReceiptBasis(
     task: CollaborationTask,

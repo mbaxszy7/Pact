@@ -20,6 +20,8 @@ import type {
   RuntimeAgentId,
   SessionRole,
   SessionSettings,
+  TerminalAttachmentDraft,
+  TerminalAttachmentSnapshot,
 } from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
 
@@ -37,6 +39,8 @@ import {
   deriveRolePersistence,
   isCollaborationOpenMode,
   LEAD_ROLE_ID,
+  MAX_TERMINAL_ATTACHMENT_TAIL_BYTES,
+  MAX_TERMINAL_ATTACHMENTS_JSON_BYTES,
   pactCommandRouteAllowed,
   parseComposerCommandPrefix,
   permissionModePrivilegeRank,
@@ -46,6 +50,7 @@ import {
   resolveConfiguredAgents,
   resolveRoleById,
   resolveRoleBySlug,
+  terminalAttachmentSnapshotsSchema,
 } from '@pact/contracts'
 import { RunOperationConflictError } from '@pact/persistence'
 
@@ -63,8 +68,39 @@ import {
   MAX_AGENT_OPERATIONS,
   resolveSessionLeadAndAdvisor,
   resolveSessionRoleConfig,
+  sliceTerminalTailUtf8,
+  stripTerminalAnsiAndControl,
 } from '../conversation-types'
 import { loadCollaborationBasis } from './collaboration-and-handoff-coordinator'
+
+function fitTerminalSnapshotsJsonBudget(
+  snapshots: TerminalAttachmentSnapshot[],
+): TerminalAttachmentSnapshot[] {
+  if (Buffer.byteLength(JSON.stringify(snapshots), 'utf8') <= MAX_TERMINAL_ATTACHMENTS_JSON_BYTES) {
+    return terminalAttachmentSnapshotsSchema.parse(snapshots)
+  }
+  // Shrink excerpts proportionally when heavy JSON escaping inflates serialized payload over 36 KiB.
+  const adjusted = snapshots.map((item) => ({ ...item }))
+  for (let pass = 0; pass < 8; pass += 1) {
+    const currentBytes = Buffer.byteLength(JSON.stringify(adjusted), 'utf8')
+    if (currentBytes <= MAX_TERMINAL_ATTACHMENTS_JSON_BYTES) break
+    const overage = currentBytes - MAX_TERMINAL_ATTACHMENTS_JSON_BYTES + 256
+    const totalExcerptBytes = adjusted.reduce(
+      (sum, item) => sum + Buffer.byteLength(item.excerpt, 'utf8'),
+      0,
+    )
+    if (totalExcerptBytes <= 0) break
+    for (const item of adjusted) {
+      const itemBytes = Buffer.byteLength(item.excerpt, 'utf8')
+      if (itemBytes <= 0) continue
+      const trim = Math.max(64, Math.ceil((overage * itemBytes) / totalExcerptBytes))
+      const sliced = sliceTerminalTailUtf8(item.excerpt, Math.max(0, itemBytes - trim))
+      item.excerpt = sliced.text
+      if (sliced.clamped) item.truncated = true
+    }
+  }
+  return terminalAttachmentSnapshotsSchema.parse(adjusted)
+}
 
 function resolveComposerRoleOrThrow(
   settings: SessionSettings,
@@ -155,6 +191,7 @@ export class SendAndSteerCoordinator {
           input.replyToDecision ||
           input.skills?.length ||
           input.imageIds?.length ||
+          input.terminalAttachments?.length ||
           input.route?.type === 'all')
       )
         throw new RunOperationConflictError(
@@ -238,6 +275,12 @@ export class SendAndSteerCoordinator {
           '/build has been retired; historical /build tasks are read-only. Start a new /plan or /review to replace it.',
         )
       }
+      const resolvedTerminalAttachments = input.terminalAttachments?.length
+        ? await this.resolveTerminalAttachments(input.sessionId, input.terminalAttachments, {
+            returnedInputOperationId: input.returnedInputOperationId,
+            queueReturnOperationId: input.queueReturnOperationId,
+          })
+        : undefined
       if (!preparing && (task || waitingForWork)) {
         if (task && (!prefix.pact || inTaskReview) && (input.route ?? prefix.route)?.type === 'all')
           throw new RunOperationConflictError(
@@ -417,6 +460,9 @@ export class SendAndSteerCoordinator {
               : {}),
             ...(queuedTargetRoleId ? { targetRoleId: queuedTargetRoleId } : {}),
             ...(queuedTargetRoleSlug ? { targetRoleSlug: queuedTargetRoleSlug } : {}),
+            ...(resolvedTerminalAttachments?.length
+              ? { terminalAttachments: resolvedTerminalAttachments }
+              : {}),
           },
         )
         this.core.publish(patch)
@@ -443,6 +489,7 @@ export class SendAndSteerCoordinator {
           ...(syncOptions?.syncMainOperationId
             ? { syncMainOperationId: syncOptions.syncMainOperationId }
             : {}),
+          ...(resolvedTerminalAttachments?.length ? { resolvedTerminalAttachments } : {}),
         },
       ).then((result) => {
         if (result.ok && inputId)
@@ -669,6 +716,11 @@ export class SendAndSteerCoordinator {
         if (queued.metadata.originCrossSession) {
           envelope.originCrossSession = queued.metadata.originCrossSession
         }
+        if (queued.metadata.terminalAttachments?.length) {
+          envelope.terminalAttachments = queued.metadata.terminalAttachments
+          envelope.sessionWorktreeBranch =
+            this.core.sessions.find(sessionId)?.worktree?.branchName ?? null
+        }
         if (queued.inputBatchRef)
           envelope.inputBatchRef = {
             id: queued.inputBatchRef.id,
@@ -886,6 +938,7 @@ export class SendAndSteerCoordinator {
         prior.content === input.content &&
         JSON.stringify(prior.imageIds ?? []) === JSON.stringify(input.imageIds ?? []) &&
         JSON.stringify(prior.skills ?? []) === JSON.stringify(input.skills ?? []) &&
+        isDeepStrictEqual(prior.terminalAttachments ?? [], input.terminalAttachments ?? []) &&
         JSON.stringify(prior.route) === JSON.stringify(input.route) &&
         prior.inputId === input.inputId &&
         prior.routeIntent === input.routeIntent &&
@@ -1464,6 +1517,14 @@ export class SendAndSteerCoordinator {
       // The Repository freezes every draft member atomically at the expected revision.
       // The prompt carries only the resulting Batch reference; no mounted-page IDs limit delivery.
       const drafts: AnchoredComment[] = []
+      const effectiveTerminalAttachments = options.resolvedTerminalAttachments?.length
+        ? options.resolvedTerminalAttachments
+        : input.terminalAttachments?.length
+          ? await this.resolveTerminalAttachments(input.sessionId, input.terminalAttachments, {
+              returnedInputOperationId: input.returnedInputOperationId,
+              queueReturnOperationId: input.queueReturnOperationId,
+            })
+          : undefined
       const prompt = this.promptEnvelope(
         input.sessionId,
         { id: input.clientMessageId, content: input.content },
@@ -1478,6 +1539,10 @@ export class SendAndSteerCoordinator {
       )
       if (options.originCrossSession) {
         prompt.originCrossSession = options.originCrossSession
+      }
+      if (effectiveTerminalAttachments?.length) {
+        prompt.terminalAttachments = effectiveTerminalAttachments
+        prompt.sessionWorktreeBranch = context.value.session.worktree?.branchName ?? null
       }
       let collaboration = options.collaboration
       if (!collaboration && commandPrefix.pact) {
@@ -1753,6 +1818,9 @@ export class SendAndSteerCoordinator {
         ...(input.replaceTask ? { replaceTask: input.replaceTask } : {}),
         ...(input.imageIds?.length ? { imageIds: input.imageIds } : {}),
         ...(options.imageOwnerKey ? { imageOwnerKey: options.imageOwnerKey } : {}),
+        ...(effectiveTerminalAttachments?.length
+          ? { terminalAttachmentSnapshots: effectiveTerminalAttachments }
+          : {}),
         ...(input.skills ? { skills: input.skills } : {}),
         ...(input.returnedInputOperationId
           ? { returnedInputOperationId: input.returnedInputOperationId }
@@ -1831,6 +1899,165 @@ export class SendAndSteerCoordinator {
       const entry = this.core.preparingSends.get(input.clientMessageId)
       if (entry?.controller === controller) this.core.preparingSends.delete(input.clientMessageId)
     }
+  }
+
+  private async resolveTerminalAttachments(
+    sessionId: string,
+    drafts: ReadonlyArray<TerminalAttachmentDraft>,
+    returnContext?: {
+      returnedInputOperationId?: string | undefined
+      queueReturnOperationId?: string | undefined
+    },
+  ): Promise<TerminalAttachmentSnapshot[]> {
+    const session = this.core.sessions.find(sessionId)
+    if (!session || session.status === 'archived') {
+      throw new RunOperationConflictError('The Session is unavailable.')
+    }
+    const project = this.core.projects.find(session.projectId)
+    const defaultCwd = session.worktree?.canonicalPath ?? project?.directoryPath ?? '/'
+    const verifiedReturnedByTerminalId = new Map<string, TerminalAttachmentSnapshot>()
+    if (returnContext?.returnedInputOperationId || returnContext?.queueReturnOperationId) {
+      const verified = this.core.conversations.verifiedReturnedTerminalAttachments(
+        sessionId,
+        returnContext,
+      )
+      for (const snapshot of verified) {
+        if (!verifiedReturnedByTerminalId.has(snapshot.terminalId)) {
+          verifiedReturnedByTerminalId.set(snapshot.terminalId, snapshot)
+        }
+      }
+    }
+    const snapshots: TerminalAttachmentSnapshot[] = []
+    const nowIso = new Date().toISOString()
+
+    for (const draft of drafts) {
+      const live = this.core.terminalCoordinator?.findTerminalSummary?.(draft.terminalId)
+      const ownership =
+        this.core.terminalCoordinator?.findTerminalOwnership?.(draft.terminalId) ??
+        (live
+          ? {
+              terminalId: live.id,
+              projectId: live.projectId,
+              title: live.title,
+              ...(live.defaultTitleIndex ? { defaultTitleIndex: live.defaultTitleIndex } : {}),
+              cwd: live.cwd,
+              ...(live.worktreeBranch !== undefined ? { worktreeBranch: live.worktreeBranch } : {}),
+            }
+          : undefined)
+      if (ownership && ownership.projectId !== session.projectId) {
+        throw new RunOperationConflictError(
+          'Attached terminal does not belong to the active project. Remove it and try again.',
+        )
+      }
+      const canReadLive = Boolean(
+        live &&
+        this.core.terminalCoordinator?.readPlainTailForContext &&
+        (draft.inputEpoch === undefined || live.inputEpoch === draft.inputEpoch),
+      )
+
+      let liveTail: { text: string; truncated: boolean; exitCode: number | null } | undefined
+      let resolvedLive = live
+      if (canReadLive && live) {
+        // oxlint-disable-next-line no-await-in-loop -- Bounded at <= 3 attached terminals per message.
+        const readResult = await this.core.terminalCoordinator!.readPlainTailForContext!(
+          draft.terminalId,
+          MAX_TERMINAL_ATTACHMENT_TAIL_BYTES,
+        )
+        const postLive = this.core.terminalCoordinator?.findTerminalSummary?.(draft.terminalId)
+        if (postLive && postLive.projectId !== session.projectId) {
+          throw new RunOperationConflictError(
+            'Attached terminal does not belong to the active project. Remove it and try again.',
+          )
+        }
+        const epochStillMatches =
+          draft.inputEpoch === undefined ||
+          (postLive !== undefined && postLive.inputEpoch === draft.inputEpoch)
+        if (readResult.ok && epochStillMatches) {
+          liveTail = readResult.value
+          resolvedLive = postLive ?? live
+        }
+      }
+
+      if (liveTail && resolvedLive) {
+        const sanitized = stripTerminalAnsiAndControl(liveTail.text)
+        const sliced = sliceTerminalTailUtf8(sanitized, MAX_TERMINAL_ATTACHMENT_TAIL_BYTES)
+        const resolvedFg = resolvedLive.foregroundCommand?.trim()
+        const resolvedLast = resolvedLive.lastCommand?.trim()
+        const liveCommand =
+          resolvedLast && resolvedFg && resolvedLast !== resolvedFg && resolvedLast.includes(' ')
+            ? resolvedLast
+            : resolvedFg || resolvedLast || undefined
+        snapshots.push({
+          terminalId: resolvedLive.id,
+          title: resolvedLive.title,
+          ...(resolvedLive.defaultTitleIndex
+            ? { defaultTitleIndex: resolvedLive.defaultTitleIndex }
+            : {}),
+          cwd: resolvedLive.cwd,
+          ...(resolvedLive.worktreeBranch !== undefined
+            ? { worktreeBranch: resolvedLive.worktreeBranch }
+            : {}),
+          ...(liveCommand
+            ? { command: liveCommand }
+            : draft.command
+              ? { command: draft.command }
+              : {}),
+          state: resolvedLive.state,
+          exitCode: liveTail.exitCode ?? resolvedLive.exitCode ?? null,
+          truncated: liveTail.truncated || sliced.clamped,
+          capturedAt: nowIso,
+          excerpt: sliced.text,
+        })
+        continue
+      }
+
+      const verifiedSnapshot = verifiedReturnedByTerminalId.get(draft.terminalId)
+      if (!ownership && verifiedSnapshot) {
+        snapshots.push({ ...verifiedSnapshot })
+        continue
+      }
+
+      if (!ownership) {
+        throw new RunOperationConflictError(
+          `Terminal "${draft.title}" does not belong to this project or is no longer verifiable. Remove the attachment and try again.`,
+        )
+      }
+
+      if (draft.capturedText !== undefined) {
+        const sanitized = stripTerminalAnsiAndControl(draft.capturedText)
+        const sliced = sliceTerminalTailUtf8(sanitized, MAX_TERMINAL_ATTACHMENT_TAIL_BYTES)
+        const authoritativeCwd = resolvedLive?.cwd ?? ownership.cwd ?? defaultCwd
+        const authoritativeWorktreeBranch = resolvedLive
+          ? resolvedLive.worktreeBranch
+          : ownership.worktreeBranch
+        const authoritativeDefaultTitleIndex =
+          resolvedLive?.defaultTitleIndex ?? ownership.defaultTitleIndex
+        snapshots.push({
+          terminalId: draft.terminalId,
+          title: resolvedLive?.title ?? ownership.title,
+          ...(authoritativeDefaultTitleIndex
+            ? { defaultTitleIndex: authoritativeDefaultTitleIndex }
+            : {}),
+          cwd: authoritativeCwd,
+          ...(authoritativeWorktreeBranch !== undefined
+            ? { worktreeBranch: authoritativeWorktreeBranch }
+            : {}),
+          ...(draft.command !== undefined ? { command: draft.command } : {}),
+          state: draft.state ?? resolvedLive?.state ?? 'exited',
+          exitCode: draft.exitCode ?? null,
+          truncated: Boolean(draft.capturedTruncated) || sliced.clamped,
+          capturedAt: draft.capturedAt ?? nowIso,
+          excerpt: sliced.text,
+        })
+        continue
+      }
+
+      throw new RunOperationConflictError(
+        `Terminal "${draft.title}" is no longer available and has no captured output snapshot. Remove the attachment and try again.`,
+      )
+    }
+
+    return fitTerminalSnapshotsJsonBudget(snapshots)
   }
 
   promptEnvelope(

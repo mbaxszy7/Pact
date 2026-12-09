@@ -18,10 +18,12 @@ import {
   EMPTY_ACTIVITY_META,
   EMPTY_COMPOSER_IMAGES,
   EMPTY_COMPOSER_SKILLS,
+  EMPTY_COMPOSER_TERMINALS,
   hasDecisionAnswers,
   sameDecision,
   shouldClearComposerAfterAck,
   type CommentDraftSaveOutcome,
+  type ComposerTerminalAttachmentDraft,
   type ConversationComposerMention,
   type ConversationFlow,
   type ConversationHistoryControls,
@@ -41,6 +43,7 @@ export {
   sameDecision,
   shouldClearComposerAfterAck,
   type CommentDraftSaveOutcome,
+  type ComposerTerminalAttachmentDraft,
   type ConversationComposerMention,
   type ConversationFlow,
   type ConversationHistoryControls,
@@ -278,6 +281,34 @@ export function useConversation(
       composerStore.setComposerMention(sessionId, value),
     [composerStore, sessionId],
   )
+  const addComposerTerminalAttachment = useCallback(
+    (
+      attachment: ComposerTerminalAttachmentDraft,
+      targetSessionId?: string,
+    ): 'added' | 'updated' | 'limit' | 'locked' =>
+      composerStore.addComposerTerminalAttachment(targetSessionId ?? sessionId, attachment),
+    [composerStore, sessionId],
+  )
+  const updateComposerTerminalAttachment = useCallback(
+    (
+      terminalId: string,
+      updater: (current: ComposerTerminalAttachmentDraft) => ComposerTerminalAttachmentDraft,
+      targetSessionId?: string,
+      expectedAttachmentId?: string,
+    ): void =>
+      composerStore.updateComposerTerminalAttachment(
+        targetSessionId ?? sessionId,
+        terminalId,
+        updater,
+        expectedAttachmentId,
+      ),
+    [composerStore, sessionId],
+  )
+  const removeComposerTerminalAttachment = useCallback(
+    (terminalId: string, targetSessionId?: string): void =>
+      composerStore.removeComposerTerminalAttachment(targetSessionId ?? sessionId, terminalId),
+    [composerStore, sessionId],
+  )
   const seedComposerDraft = useCallback(
     (
       targetSessionId: string,
@@ -359,6 +390,10 @@ export function useConversation(
     addComposerImages: (files) => composerStore.addComposerImages(sessionId, files),
     chooseComposerImages: () => composerStore.chooseComposerImages(sessionId),
     removeComposerImage: (id) => composerStore.removeComposerImage(sessionId, id),
+    composerTerminals: composerDraft?.terminalAttachments ?? EMPTY_COMPOSER_TERMINALS,
+    addComposerTerminalAttachment,
+    updateComposerTerminalAttachment,
+    removeComposerTerminalAttachment,
     setComposer,
     setComposerDocument: (document) => composerStore.setComposerDocument(sessionId, document),
     composerRoute: composerDraft?.route,

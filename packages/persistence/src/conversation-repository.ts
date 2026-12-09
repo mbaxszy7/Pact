@@ -51,6 +51,7 @@ import type {
   SessionUsageSnapshot,
   SideChatSyncMainInput,
   SideChatSyncMainReceipt,
+  TerminalAttachmentSnapshot,
   WorkspaceArchiveScope,
   WorkspaceChangeSet,
 } from '@pact/contracts'
@@ -245,6 +246,34 @@ export class ConversationRepository {
 
   imagesForMessage(messageId: string, sessionId?: string): ConversationImage[] {
     return mediaAndBodyQueries.imagesForMessage(this.host, messageId, sessionId)
+  }
+
+  verifiedReturnedTerminalAttachments(
+    sessionId: string,
+    options: {
+      returnedInputOperationId?: string | undefined
+      queueReturnOperationId?: string | undefined
+    },
+  ): TerminalAttachmentSnapshot[] {
+    const snapshots: TerminalAttachmentSnapshot[] = []
+    if (options.returnedInputOperationId) {
+      const verified = nativeRebuildQueries.verifyReturnedInput(
+        this.host,
+        options.returnedInputOperationId,
+        sessionId,
+      )
+      snapshots.push(...verified.terminalAttachments)
+    }
+    if (options.queueReturnOperationId) {
+      snapshots.push(
+        ...queueAndSteerQueries.verifiedQueuedReturnTerminalAttachments(
+          this.host,
+          sessionId,
+          options.queueReturnOperationId,
+        ),
+      )
+    }
+    return snapshots
   }
 
   imageAccessible(sessionId: string, id: string, ownerKey?: string): boolean {
@@ -862,6 +891,7 @@ export class ConversationRepository {
       syncMainOperationId?: string
       targetRoleId?: string
       targetRoleSlug?: string
+      terminalAttachments?: TerminalAttachmentSnapshot[]
     },
   ): ConversationPatch {
     return queueAndSteerQueries.receiveQueuedInput(
@@ -1017,6 +1047,7 @@ export class ConversationRepository {
       | 'replyToDecision'
       | 'freezeDrafts'
       | 'imageIds'
+      | 'terminalAttachments'
       | 'commentIds'
       | 'skills'
       | 'route'
@@ -1047,6 +1078,7 @@ export class ConversationRepository {
       syncMainOperationId?: string
       targetRoleId?: string
       targetRoleSlug?: string
+      terminalAttachments?: TerminalAttachmentSnapshot[]
     },
   ): ConversationPatch {
     return collaborationQueries.receiveCollaborationInput(
@@ -1227,7 +1259,10 @@ export class ConversationRepository {
       | 'replyToDecision'
       | 'replaceTask'
       | 'userInformation'
-    >,
+    > & {
+      terminalAttachments?: ReadonlyArray<{ readonly terminalId: string }> | undefined
+      terminalAttachmentSnapshots?: ReadonlyArray<{ readonly terminalId: string }> | undefined
+    },
   ): BeginRunResult | undefined {
     return messageWindowQueries.submittedRunReceipt(this.host, input)
   }

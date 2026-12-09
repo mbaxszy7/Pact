@@ -295,6 +295,7 @@ export class ConversationRuntimeCore {
       projects,
       defaultSettings,
       sessionWorktrees,
+      terminals: terminalCoordinator,
       readDiagnosticLogs,
       publishPatch: (patch) => this.publish(patch),
       publishCatalogPush: (event) => this.publishSessionCatalogPush(event),

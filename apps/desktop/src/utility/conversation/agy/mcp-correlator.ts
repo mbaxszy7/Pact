@@ -41,6 +41,8 @@ const IMMEDIATE_READ_MCP_TOOLS = new Set<string>([
   'list_sessions',
   'read_session',
   'read_pact_logs',
+  'list_terminals',
+  'read_terminal',
 ])
 
 const SESSION_CONTROL_WRITE_MCP_TOOLS = new Set<string>([

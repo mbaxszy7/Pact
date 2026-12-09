@@ -6,6 +6,7 @@ import { Worker } from 'node:worker_threads'
 import type { ProjectCatalogRepository } from '@pact/persistence'
 
 import {
+  MAX_MCP_TERMINAL_TAIL_BYTES,
   MAX_TERMINAL_COLS,
   MAX_TERMINAL_OUTPUT_CHUNK_BYTES,
   MAX_TERMINAL_ROWS,
@@ -81,6 +82,7 @@ const DEFAULT_ROWS = 24
 const WORKER_REQUEST_TIMEOUT_MS = 4_000
 const CREATE_DEDUPE_TTL_MS = 30_000
 const MAX_RECENT_CREATES = 32
+const MAX_CLOSED_TERMINAL_TOMBSTONES = 256
 const MAX_IN_FLIGHT_FEEDS_PER_TERMINAL = 2
 const MAX_INPUT_STREAMS_PER_TERMINAL = 32
 const DEFAULT_DIRECT_SUBSCRIPTION_STALL_MS = 10_000
@@ -144,6 +146,7 @@ interface ManagedTerminalEntry {
   cwdPotentiallyChanged: boolean
   scriptDispatchInFlight: boolean
   scriptDispatchCooldownUntilMs: number
+  activeScriptCommand?: string | undefined
   inputStreams: Map<string, number>
   workerCreated: boolean
   workerFaulted: boolean
@@ -171,6 +174,15 @@ export interface TerminalManagerOptions {
 
 export interface TerminalDisposeSummary {
   unconfirmedCount: number
+}
+
+export interface TerminalOwnershipRecord {
+  terminalId: string
+  projectId: string
+  title: string
+  defaultTitleIndex?: number | undefined
+  cwd: string
+  worktreeBranch?: string | null | undefined
 }
 
 function closeAllTerminalDirectPorts(list?: readonly TerminalDirectPortLike[]): void {
@@ -249,6 +261,7 @@ function chunkUtf16ByUtf8Limit(text: string, maxUtf8Bytes: number): QueuedOutput
  */
 export class TerminalManager {
   private readonly terminals = new Map<string, ManagedTerminalEntry>()
+  private readonly closedTerminalTombstones = new Map<string, TerminalOwnershipRecord>()
   private readonly directSubscriptionToTerminal = new Map<string, string>()
   private readonly activeByProject = new Map<string, string>()
   private readonly projectArchiveLockCounts = new Map<string, number>()
@@ -469,14 +482,19 @@ export class TerminalManager {
         const entry = this.terminals.get(terminalId)
         if (!entry) return
         const wasActive = entry.summary.hasActiveChild
+        const observedCommand = activity.foregroundCommand?.trim().slice(0, 128) || null
+        const nextLastCommand =
+          entry.activeScriptCommand ?? observedCommand ?? entry.summary.lastCommand ?? null
+        if (wasActive && !activity.hasActiveChild) {
+          entry.scriptDispatchCooldownUntilMs = 0
+          entry.activeScriptCommand = undefined
+        }
         entry.summary = {
           ...entry.summary,
           hasActiveChild: activity.hasActiveChild,
           childCount: activity.childCount,
           foregroundCommand: activity.foregroundCommand,
-        }
-        if (wasActive && !activity.hasActiveChild) {
-          entry.scriptDispatchCooldownUntilMs = 0
+          ...(nextLastCommand ? { lastCommand: nextLastCommand } : {}),
         }
         this.emitStateUpsert(entry.summary)
       },
@@ -1065,6 +1083,7 @@ export class TerminalManager {
     }
     entry.inputStreams.set(input.streamId, input.chunkSeq + 1)
     entry.interactiveTouched = true
+    entry.activeScriptCommand = undefined
     this.activeByProject.set(entry.summary.projectId, entry.summary.id)
     return { ok: true, value: { written: true, acceptedSeq: input.chunkSeq } }
   }
@@ -1200,6 +1219,7 @@ export class TerminalManager {
       workerRequestTimeoutMs: WORKER_REQUEST_TIMEOUT_MS,
       createForScript: (createInput) =>
         this.createInternal(createInput, { reserveForScript: true }),
+      emitStateUpsert: (summary) => this.emitStateUpsert(summary),
       shutdownEntry: (entry, shutdownOptions) => this.shutdownEntry(entry, shutdownOptions),
       requestWorkerTail: (terminalId, maxBytes) =>
         this.requestWorker('tail', {
@@ -1223,6 +1243,54 @@ export class TerminalManager {
 
   async readPlainTail(input: TerminalTailReadInput): Promise<RpcResult<TerminalTailReadResult>> {
     return readTerminalPlainTail(this.scriptExecutionHost(), input)
+  }
+
+  async readPlainTailForContext(
+    terminalId: string,
+    maxBytes: number,
+  ): Promise<RpcResult<TerminalTailReadResult>> {
+    return readTerminalPlainTail(
+      this.scriptExecutionHost(),
+      { terminalId, maxBytes },
+      MAX_MCP_TERMINAL_TAIL_BYTES,
+    )
+  }
+
+  findTerminalSummary(terminalId: string): TerminalSummary | undefined {
+    const entry = this.terminals.get(terminalId)
+    return entry ? { ...entry.summary } : undefined
+  }
+
+  findTerminalOwnership(terminalId: string): TerminalOwnershipRecord | undefined {
+    const entry = this.terminals.get(terminalId)
+    if (entry) {
+      return {
+        terminalId: entry.summary.id,
+        projectId: entry.summary.projectId,
+        title: entry.summary.title,
+        ...(entry.summary.defaultTitleIndex
+          ? { defaultTitleIndex: entry.summary.defaultTitleIndex }
+          : {}),
+        cwd: entry.summary.cwd,
+        ...(entry.summary.worktreeBranch !== undefined
+          ? { worktreeBranch: entry.summary.worktreeBranch }
+          : {}),
+      }
+    }
+    const tombstone = this.closedTerminalTombstones.get(terminalId)
+    return tombstone ? { ...tombstone } : undefined
+  }
+
+  listProjectTerminalSummaries(projectId: string): TerminalSummary[] {
+    const matching = [...this.terminals.values()]
+      .filter((entry) => entry.summary.projectId === projectId)
+      .toSorted((left, right) => left.summary.index - right.summary.index)
+      .slice(0, MAX_TERMINALS_PER_PROJECT)
+    const summaries: TerminalSummary[] = []
+    for (const entry of matching) {
+      summaries.push({ ...entry.summary })
+    }
+    return summaries
   }
 
   listBlockingProjectSummaries(projectId: string): TerminalQuitSummaryRow[] {
@@ -1348,6 +1416,7 @@ export class TerminalManager {
     }
 
     await this.terminateWorkerNow()
+    this.closedTerminalTombstones.clear()
     return { unconfirmedCount }
   }
 
@@ -1477,12 +1546,29 @@ export class TerminalManager {
     }
   }
 
+  private recordClosedTerminalTombstone(summary: TerminalSummary): void {
+    this.closedTerminalTombstones.delete(summary.id)
+    if (this.closedTerminalTombstones.size >= MAX_CLOSED_TERMINAL_TOMBSTONES) {
+      const oldestKey = this.closedTerminalTombstones.keys().next().value
+      if (oldestKey !== undefined) this.closedTerminalTombstones.delete(oldestKey)
+    }
+    this.closedTerminalTombstones.set(summary.id, {
+      terminalId: summary.id,
+      projectId: summary.projectId,
+      title: summary.title,
+      ...(summary.defaultTitleIndex ? { defaultTitleIndex: summary.defaultTitleIndex } : {}),
+      cwd: summary.cwd,
+      ...(summary.worktreeBranch !== undefined ? { worktreeBranch: summary.worktreeBranch } : {}),
+    })
+  }
+
   private removeEntryFromRegistry(
     entry: ManagedTerminalEntry,
     reason: 'closed' | 'exited_cleaned',
   ): void {
     this.resolveTailWaiters(entry, true)
     this.closeEntryDirectSubscriptions(entry)
+    this.recordClosedTerminalTombstone(entry.summary)
     this.terminals.delete(entry.summary.id)
     if (this.activeByProject.get(entry.summary.projectId) === entry.summary.id) {
       const next = [...this.terminals.values()].find(

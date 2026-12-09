@@ -661,8 +661,8 @@ export const zhHansWorkspaceCatalog: LocaleCatalog<WorkspaceCatalog> = {
   // Project Quick Scripts (Module 4C)
   'scripts.empty_action': '添加命令',
   'scripts.manage': '管理命令…',
-  'scripts.fix_error': '修复错误',
-  'scripts.fix_error_aria': '将终端输出填入输入框草稿',
+  'scripts.fix_error': '修复报错',
+  'scripts.fix_error_aria': '将终端报错上下文附加到输入框',
   'scripts.prefill_pkg': '从 package.json 导入',
   'scripts.click_only_note': '仅在点击时运行',
   'scripts.menu_aria': '项目命令',
