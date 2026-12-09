@@ -1177,4 +1177,12 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.linked_worktree.merged_ready_note': '已安全合并，随时可归档清理分支。',
   'conversation.linked_worktree.archived_note': '该分支 Worktree 已归档清理。',
   'conversation.linked_worktree.reply_delivered': '已回报主会话',
+
+  // Lead run live & archived progress checklist
+  'conversation.progress.aria': '执行进度清单',
+  'conversation.progress.heading': '执行步骤',
+  'conversation.progress.all_done': '全部步骤已完成',
+  'conversation.progress.incomplete': '部分步骤未完成',
+  'conversation.progress.toggle_aria': '展开或收起执行进度清单',
+  'conversation.progress.log_summary': '执行步骤 · {completed}/{total}',
 }

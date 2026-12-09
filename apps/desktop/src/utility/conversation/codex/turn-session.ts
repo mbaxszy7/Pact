@@ -22,6 +22,8 @@ import {
   collaborationInputOutcomeAllowed,
   collaborationOpenPlanPublishAllowed,
   collaborationPlanRetentionAllowed,
+  isLeadProgressEligible,
+  normalizeRunProgressSteps,
   resolvePactMcpServerName,
 } from '@pact/contracts'
 import { diagnosticEventSchema } from '@pact/contracts/diagnostics'
@@ -229,6 +231,7 @@ export class CodexTurnSession {
     } = { phase: 'before_dispatch' }
     let inputWithheldError: NativeInputWithheldError | undefined
     let lastSuggestedTitle: string | undefined
+    let lastProgressStepsJson: string | undefined
     let peerReceipt: string | undefined
     let retryNotifications = 0
     let foreignErrorNotifications = 0
@@ -1291,6 +1294,40 @@ export class CodexTurnSession {
           if (eventThreadId === threadId && title && title !== lastSuggestedTitle) {
             lastSuggestedTitle = title
             yield { agentId: 'codex', type: 'session.title.updated', title }
+          }
+        } else if (method === 'turn/plan/updated') {
+          if (
+            isLeadProgressEligible(input) &&
+            !signal.aborted &&
+            notificationThreadId === threadId &&
+            Boolean(turnId) &&
+            notificationTurnId === turnId
+          ) {
+            const rawPlan = Reflect.get(params, 'plan')
+            if (Array.isArray(rawPlan)) {
+              const steps = normalizeRunProgressSteps(
+                rawPlan.map((entry: unknown) =>
+                  entry && typeof entry === 'object'
+                    ? {
+                        title: Reflect.get(entry, 'step'),
+                        status: Reflect.get(entry, 'status'),
+                      }
+                    : {},
+                ),
+              )
+              if (rawPlan.length === 0 || steps.length > 0) {
+                const serialized = JSON.stringify(steps)
+                if (serialized !== lastProgressStepsJson) {
+                  lastProgressStepsJson = serialized
+                  yield {
+                    agentId: 'codex',
+                    type: 'run.steps.updated',
+                    turnId: turnId!,
+                    steps,
+                  }
+                }
+              }
+            }
           }
         } else if (method === 'thread/tokenUsage/updated') {
           if (notificationThreadId === threadId && turnId) {

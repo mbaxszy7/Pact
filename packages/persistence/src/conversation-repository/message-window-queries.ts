@@ -39,6 +39,7 @@ import {
   LEAD_ROLE_ID,
   MAX_DELEGATION_PATCH_ITEMS,
   MAX_NATIVE_CONTEXT_PATCH_ITEMS,
+  stripOversizedPatchRunFields,
   workspaceChangeSetSchema,
   writeApprovalGrantSchema,
   type AgentRun,
@@ -110,6 +111,7 @@ import {
   fitsPage,
   liveOriginSideChatTitles,
   liveProtectiveCheckpointIds,
+  readProgressStepRunsForUsers,
   storedReceivedMetadata,
   toActivity,
   toComment,
@@ -118,6 +120,7 @@ import {
   toNativeContext,
   toOriginCrossSession,
   toOriginSideChat,
+  toProgressSteps,
   toTerminalAttachments,
   toWorkspaceRestore,
 } from './helpers.js'
@@ -1163,9 +1166,19 @@ export function readPage(
             .all()
       ).map((run) => [run.id, run]),
     )
-    const candidateArtifacts = repo.readRunArtifacts(input.sessionId, [
+    const pageUserIds = [
       ...new Set(candidates.map((candidate) => candidate.replyToMessageId ?? candidate.id)),
-    ])
+    ]
+    const candidateArtifacts = repo.readRunArtifacts(input.sessionId, pageUserIds)
+    const progressStepRunsByUser = new Map<
+      string,
+      (typeof candidateRuns extends Map<string, infer V> ? V : never)[]
+    >()
+    for (const runRow of readProgressStepRunsForUsers(repo, input.sessionId, pageUserIds)) {
+      const list = progressStepRunsByUser.get(runRow.userMessageId) ?? []
+      list.push(runRow)
+      progressStepRunsByUser.set(runRow.userMessageId, list)
+    }
     const artifactRuns = new Map(
       candidateArtifacts.map((group) => {
         const row = repo.database
@@ -1278,6 +1291,13 @@ export function readPage(
           page.runs.push(summary)
           runIds.add(latest.id)
         }
+      }
+      for (const stepRun of progressStepRunsByUser.get(userId) ?? []) {
+        if (runIds.has(stepRun.id)) continue
+        const summary = toRun(repo, stepRun)
+        delete summary.failureMessage
+        page.runs.push(summary)
+        runIds.add(stepRun.id)
       }
       if (page.runs.length > CONVERSATION_PAGE_ITEMS || !fitsPage(page)) {
         // A rejected candidate is not passed by the cursor. The caller can retry it on
@@ -1904,24 +1924,7 @@ export function createPatch(
   const fits = (): boolean =>
     Buffer.byteLength(JSON.stringify(bounded), 'utf8') <= CONVERSATION_PATCH_BYTES
 
-  if (!fits() && bounded.runs.length > 0) {
-    bounded.runs = bounded.runs.map((run) => {
-      const { workspaceChanges: _workspaceChanges, ...rest } = run
-      return rest
-    })
-    bounded.resync!.messages = true
-  }
-  if (!fits() && bounded.runs.length > 0) {
-    const trimmedRuns: ConversationPatch['runs'] = []
-    for (const run of bounded.runs) {
-      const next = { ...run }
-      if (next.nativeSessionId && next.nativeSessionId.length > 256) delete next.nativeSessionId
-      if (next.nativeTurnId && next.nativeTurnId.length > 256) delete next.nativeTurnId
-      trimmedRuns.push(next)
-    }
-    bounded.runs = trimmedRuns
-    bounded.resync!.messages = true
-  }
+  stripOversizedPatchRunFields(bounded, fits)
 
   const sheddableKeys = [
     'runContexts',
@@ -2448,6 +2451,10 @@ export function toRun(
     ...(row.workspaceChangesJson
       ? { workspaceChanges: workspaceChangeSetSchema.parse(JSON.parse(row.workspaceChangesJson)) }
       : {}),
+    ...(() => {
+      const progressSteps = toProgressSteps(row.progressStepsJson)
+      return progressSteps ? { progressSteps } : {}
+    })(),
     ...(() => {
       const proposal = parseStoredLeadHandoffProposal(row.leadHandoffProposalJson)
       if (!proposal || !row.leadHandoffState) return {}

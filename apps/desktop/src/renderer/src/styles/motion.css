@@ -364,6 +364,53 @@
     background: color-mix(in srgb, var(--pact-focus) 7%, transparent);
     animation: pact-composer-handoff-iris 220ms var(--ease-silk-out) forwards;
   }
+
+  .pact-iris-dots {
+    display: grid;
+    width: 0.75rem;
+    height: 0.75rem;
+    grid-template-columns: repeat(2, 0.25rem);
+    grid-template-rows: repeat(2, 0.25rem);
+    gap: 0.1875rem;
+    place-content: center;
+    flex-shrink: 0;
+  }
+
+  .pact-iris-dots > span {
+    width: 0.25rem;
+    height: 0.25rem;
+    border-radius: 9999px;
+    background: var(--pact-focus);
+    opacity: 0.85;
+  }
+
+  .pact-iris-dots[data-animated='true'] > span {
+    animation: pact-iris-dot-pulse 1.3s ease-in-out infinite;
+  }
+
+  .pact-iris-dots[data-animated='true'] > span:nth-child(2) {
+    animation-delay: 180ms;
+  }
+
+  .pact-iris-dots[data-animated='true'] > span:nth-child(4) {
+    animation-delay: 360ms;
+  }
+
+  .pact-iris-dots[data-animated='true'] > span:nth-child(3) {
+    animation-delay: 540ms;
+  }
+
+  @keyframes pact-iris-dot-pulse {
+    0%,
+    100% {
+      opacity: 0.32;
+      transform: scale(0.84);
+    }
+    45% {
+      opacity: 1;
+      transform: scale(1.06);
+    }
+  }
 }
 
 /* Gentle displacement-free reduced motion: 80–120ms opacity fades while zeroing transforms/scale */
@@ -522,5 +569,11 @@
 
   .pact-composer-handoff-arrive::after {
     animation-duration: 100ms !important;
+  }
+
+  .pact-iris-dots[data-animated='true'] > span {
+    animation: none !important;
+    opacity: 0.85;
+    transform: none;
   }
 }

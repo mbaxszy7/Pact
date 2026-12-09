@@ -402,6 +402,7 @@ export interface AgyToolState {
   reservedBytes: number
   startedEmitted: boolean
   completedEmitted: boolean
+  suppressToolActivity?: boolean | undefined
 }
 
 export interface AgySteerEntry {
@@ -447,6 +448,7 @@ export interface ActiveAgyRun {
   rootReleasing: boolean
   rootTerminal: boolean
   cancellationPending: boolean
+  lastProgressStepsDigest?: string | undefined
   steeringInFlight: boolean
   readonly steeredInputs: Map<string, AgySteerEntry>
   readonly pendingSteerOperations: Set<Promise<void>>

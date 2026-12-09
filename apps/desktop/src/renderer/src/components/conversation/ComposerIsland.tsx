@@ -89,6 +89,7 @@ import {
   formatReviewRepairSendLabel,
   type ReviewRepairSelection,
 } from './ReviewFindingsCard'
+import { RunProgressChecklistDock } from './RunProgressChecklist'
 import { SessionUsageControl } from './SessionUsageControl'
 import { SessionWarningCard } from './SessionWarningCard'
 import { SpeedMenu } from './SpeedMenu'
@@ -1102,6 +1103,20 @@ export function ComposerIsland({
             }
           >
             <div className="pact-ordinary-input-stack flex flex-col gap-2">
+              {!isSideChat && !planPanelExpanded && !inputTakeover && activeRun ? (
+                <RunProgressChecklistDock
+                  run={activeRun}
+                  hasPrioritySibling={Boolean(
+                    commentEditorView ||
+                    activeReviewDock ||
+                    delegationProposalBar ||
+                    collaborationActionBar ||
+                    leadHandoffBar ||
+                    (loopBreaker && loopBreaker.status !== 'healthy'),
+                  )}
+                />
+              ) : null}
+
               {!planPanelExpanded ? commentEditorView : null}
 
               {!planPanelExpanded ? activeReviewDock : null}

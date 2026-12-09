@@ -1296,6 +1296,11 @@ export class ClaudeTurnSession {
               allowAskUserQuestion: this.allowLeadInteractiveQuestions,
               allowReadOnlySubagents: this.allowReadOnlySubagents,
               allowDeferredToolSearch: hasDeferredMcpTools,
+              allowLeadProgressTools:
+                this.isLeadRoot &&
+                !this.input.delegationId &&
+                !this.input.isSideChat &&
+                !this.effectiveReadOnly,
               isTurnEnded: () => this.terminalKnown || this.transportReleased,
               requestPermission: this.input.host?.interactions?.requestPermission,
               requestUserInput: this.input.host?.interactions?.requestUserInput,

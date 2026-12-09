@@ -16,7 +16,9 @@ import {
   LEAD_ROLE_ID,
   NATIVE_PERMISSION_REQUESTS,
   buildBoundedNativePlanId,
+  isLeadProgressEligible,
   nativeBackgroundReportIdentitySchema,
+  normalizeRunProgressSteps,
   sessionTitleInputSchema,
 } from '@pact/contracts'
 
@@ -829,6 +831,39 @@ export class AgyNotificationProjector {
         return
       }
 
+      const isLeadRoot = isLeadProgressEligible(input)
+
+      const maybeEmitProgressSteps = (rawSteps: unknown): void => {
+        if (!isLeadRoot || !Array.isArray(rawSteps)) return
+        const steps = normalizeRunProgressSteps(
+          rawSteps.map((entry: unknown) =>
+            entry && typeof entry === 'object'
+              ? {
+                  title: Reflect.get(entry, 'title') ?? Reflect.get(entry, 'content'),
+                  status: Reflect.get(entry, 'status'),
+                }
+              : {},
+          ),
+        )
+        if (rawSteps.length > 0 && steps.length === 0) return
+        const digest = JSON.stringify(steps)
+        if (digest === activeRun.lastProgressStepsDigest) return
+        activeRun.lastProgressStepsDigest = digest
+        emitted.push({
+          agentId: 'agy',
+          type: 'run.steps.updated',
+          turnId: input.runId,
+          steps,
+        })
+      }
+
+      if (sessionUpdate === 'plan') {
+        if (isLeadRoot && !context.receivedAfterPromptReply && !frameRootContradictsPinned) {
+          maybeEmitProgressSteps(Reflect.get(update, 'entries') ?? Reflect.get(update, 'steps'))
+        }
+        return
+      }
+
       if (sessionUpdate === 'available_commands_update') {
         this.runtime.skillCatalogListener?.()
         return
@@ -1405,26 +1440,56 @@ export class AgyNotificationProjector {
           }
         }
 
+        const isSuppressedLeadProgressSteps =
+          isLeadRoot &&
+          !isAuthorizedPactTool &&
+          !state.toolIdentityConflicted &&
+          state.explicitToolName === 'update_steps'
+
+        const canEmitLeadProgressSteps =
+          isSuppressedLeadProgressSteps &&
+          state.suppressToolActivity !== false &&
+          !state.completedEmitted &&
+          !state.invalidStatus &&
+          !incomingStatusInvalid &&
+          !state.invalidProgressToken &&
+          !state.argsConflicted &&
+          !context.receivedAfterPromptReply &&
+          !frameRootContradictsPinned &&
+          state.status !== 'failed' &&
+          state.status !== 'cancelled'
+
+        if (canEmitLeadProgressSteps) {
+          const stepPayloadSource =
+            state.mergedArgs ?? state.rawInput ?? frameRawInput ?? state.args
+          if (stepPayloadSource && typeof stepPayloadSource === 'object') {
+            maybeEmitProgressSteps(Reflect.get(stepPayloadSource, 'steps'))
+          }
+        }
+
         if (!state.startedEmitted) {
           state.startedEmitted = true
-          const invocationArgs = state.mergedArgs ?? state.rawInput ?? frameRawInput
-          const canSignInvocation =
-            !state.argsConflicted &&
-            typeof state.explicitToolName === 'string' &&
-            state.explicitToolName.length > 0 &&
-            invocationArgs !== undefined
-          emitted.push({
-            agentId: 'agy',
-            type: 'tool.started',
-            turnId: input.runId,
-            toolCallId: state.toolCallId,
-            toolName: state.name,
-            title: state.title,
-            ...(state.detail ? { detail: state.detail } : {}),
-            ...(canSignInvocation
-              ? { argSignature: canonicalToolKey(state.explicitToolName!, invocationArgs) }
-              : {}),
-          })
+          state.suppressToolActivity = isSuppressedLeadProgressSteps
+          if (!state.suppressToolActivity) {
+            const invocationArgs = state.mergedArgs ?? state.rawInput ?? frameRawInput
+            const canSignInvocation =
+              !state.argsConflicted &&
+              typeof state.explicitToolName === 'string' &&
+              state.explicitToolName.length > 0 &&
+              invocationArgs !== undefined
+            emitted.push({
+              agentId: 'agy',
+              type: 'tool.started',
+              turnId: input.runId,
+              toolCallId: state.toolCallId,
+              toolName: state.name,
+              title: state.title,
+              ...(state.detail ? { detail: state.detail } : {}),
+              ...(canSignInvocation
+                ? { argSignature: canonicalToolKey(state.explicitToolName!, invocationArgs) }
+                : {}),
+            })
+          }
         }
 
         const isTerminalToolStatus =
@@ -1531,21 +1596,23 @@ export class AgyNotificationProjector {
           state.progressToken = undefined
           context.resizeToolStateBytes(state, computeCompactToolStateBytes())
 
-          emitted.push({
-            agentId: 'agy',
-            type: 'tool.completed',
-            turnId: input.runId,
-            toolCallId: state.toolCallId,
-            toolName: state.name,
-            title: state.title,
-            ...(state.detail ? { detail: state.detail } : {}),
-            outcome:
-              state.status === 'completed'
-                ? 'completed'
-                : context.activeRun.cancellationPending || context.signal.aborted
-                  ? 'interrupted'
-                  : 'failed',
-          })
+          if (!state.suppressToolActivity) {
+            emitted.push({
+              agentId: 'agy',
+              type: 'tool.completed',
+              turnId: input.runId,
+              toolCallId: state.toolCallId,
+              toolName: state.name,
+              title: state.title,
+              ...(state.detail ? { detail: state.detail } : {}),
+              outcome:
+                state.status === 'completed'
+                  ? 'completed'
+                  : context.activeRun.cancellationPending || context.signal.aborted
+                    ? 'interrupted'
+                    : 'failed',
+            })
+          }
         }
         return
       }

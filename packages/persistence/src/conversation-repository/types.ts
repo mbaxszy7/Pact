@@ -123,6 +123,7 @@ export const publicRunColumns = {
   leadHandoffProposalJson: agentRuns.leadHandoffProposalJson,
   leadHandoffState: agentRuns.leadHandoffState,
   workspaceChangesJson: agentRuns.workspaceChangesJson,
+  progressStepsJson: agentRuns.progressStepsJson,
   inputTokens: agentRuns.inputTokens,
   outputTokens: agentRuns.outputTokens,
   cacheReadTokens: agentRuns.cacheReadTokens,

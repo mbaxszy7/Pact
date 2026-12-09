@@ -971,6 +971,7 @@ export function ConversationView({
   } = useConversationTranscriptVirtualizer({
     visible,
     loading,
+    isSideChat,
     snapshot,
     history,
     activeRun,

@@ -21,6 +21,7 @@ import {
   CONVERSATION_STREAM_BATCH_BYTES,
   CONVERSATION_STREAM_BATCH_ITEMS,
   conversationStreamDeltaKey,
+  isLeadProgressEligible,
   LEAD_ROLE_ID,
   type AgentRun,
   type ConversationActivityChange,
@@ -792,7 +793,12 @@ function applyEventWithinTransaction(
   const activityStates: ConversationPatch['activityStates'] = []
 
   let eventSequence: number | undefined
-  if (!sealedBody && event.type !== 'text.delta' && event.type !== 'reasoning.summary.delta') {
+  if (
+    !sealedBody &&
+    event.type !== 'text.delta' &&
+    event.type !== 'reasoning.summary.delta' &&
+    event.type !== 'run.steps.updated'
+  ) {
     eventSequence = appendAgentEvent(transaction, {
       sessionId,
       runId,
@@ -919,6 +925,37 @@ function applyEventWithinTransaction(
     if (u.contextWindowTokens !== undefined) updates.contextWindowTokens = u.contextWindowTokens
     if (u.durationMs !== undefined) updates.durationMs = u.durationMs
     transaction.update(agentRuns).set(updates).where(eq(agentRuns.id, runId)).run()
+  } else if (event.type === 'run.steps.updated') {
+    if (archive) return { activityStates, removedMessageIds }
+    const existing = transaction
+      .select({
+        roleId: agentRuns.roleId,
+        delegationId: agentRuns.delegationId,
+        progressStepsJson: agentRuns.progressStepsJson,
+        parentSessionId: sessions.parentSessionId,
+      })
+      .from(agentRuns)
+      .innerJoin(sessions, eq(sessions.id, agentRuns.sessionId))
+      .where(eq(agentRuns.id, runId))
+      .get()
+    if (
+      !existing ||
+      !isLeadProgressEligible({
+        roleId: existing.roleId,
+        delegationId: existing.delegationId,
+        isSideChat: Boolean(existing.parentSessionId),
+      })
+    ) {
+      return { activityStates, removedMessageIds }
+    }
+    const nextJson = event.steps.length > 0 ? JSON.stringify(event.steps) : null
+    if (nextJson !== (existing.progressStepsJson ?? null)) {
+      transaction
+        .update(agentRuns)
+        .set({ progressStepsJson: nextJson, updatedAt: now })
+        .where(eq(agentRuns.id, runId))
+        .run()
+    }
   } else if (event.type === 'run.compaction') {
     // Transient compaction phase notification; observed in-memory by the loop circuit breaker.
   } else if (event.type === 'session.title.updated') {

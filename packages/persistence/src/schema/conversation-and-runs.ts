@@ -207,6 +207,7 @@ export const agentRuns = sqliteTable(
       enum: ['pending', 'handed_off', 'dismissed', 'superseded'],
     }),
     workspaceChangesJson: text('workspace_changes_json'),
+    progressStepsJson: text('progress_steps_json'),
     inputTokens: integer('input_tokens'),
     outputTokens: integer('output_tokens'),
     cacheReadTokens: integer('cache_read_tokens'),
