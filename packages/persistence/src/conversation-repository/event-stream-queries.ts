@@ -678,12 +678,12 @@ export function commitEvents(
           .set({ updatedAt: new Date().toISOString() })
           .where(eq(sessions.id, sessionId))
           .run()
-      const messageChanges = changes.flatMap((change) => [
-        ...(change.snapshotMessageId
-          ? [{ id: change.snapshotMessageId, mode: 'metadata' as const }]
-          : []),
-        ...(change.message ? [change.message] : []),
-      ])
+      const messageChanges: Array<NonNullable<EventChanges['message']>> = changes.flatMap(
+        (change) => [
+          ...(change.snapshotMessageIds ?? []).map((id) => ({ id, mode: 'metadata' as const })),
+          ...(change.message ? [change.message] : []),
+        ],
+      )
       if (
         events.some((event) => event.type === 'turn.completed' && event.outcome !== 'completed')
       ) {
@@ -781,7 +781,7 @@ function applyEventWithinTransaction(
         previousRevision?: number
       }
     | undefined
-  let snapshotMessageId: string | undefined
+  const snapshotMessageIds: string[] = []
   let activityChange:
     | {
         id: string
@@ -1309,6 +1309,7 @@ function applyEventWithinTransaction(
           .select({
             id: conversationMessages.id,
             runId: conversationMessages.runId,
+            state: conversationMessages.state,
             hasBody: sql<number>`length(trim(${conversationMessages.content}, char(9) || char(10) || char(13) || ' ')) > 0`,
           })
           .from(conversationMessages)
@@ -1326,6 +1327,7 @@ function applyEventWithinTransaction(
               .select({
                 id: conversationMessages.id,
                 runId: conversationMessages.runId,
+                state: conversationMessages.state,
                 hasBody: sql<number>`length(trim(${conversationMessages.content}, char(9) || char(10) || char(13) || ' ')) > 0`,
               })
               .from(conversationMessages)
@@ -1358,12 +1360,17 @@ function applyEventWithinTransaction(
         preserveMessagesBeforeCutoffMutation(transaction, [visible.id])
         transaction
           .update(conversationMessages)
-          .set({ isVisible: false })
+          .set({
+            isVisible: false,
+            ...(visible.state === 'streaming'
+              ? { state: 'incomplete' as const, updatedAt: now }
+              : {}),
+          })
           .where(eq(conversationMessages.id, visible.id))
           .run()
         deleteMessageSearchDocTx(transaction, visible.id)
         if (replacesSnapshot && outputSnapshotMetadata(repo.database, visible.id)?.frozen)
-          snapshotMessageId = visible.id
+          snapshotMessageIds.push(visible.id)
         else removedMessageIds.push(visible.id)
       }
       const messageSequence = allocateSessionMessageSequence(transaction, sessionId)
@@ -1608,12 +1615,17 @@ function applyEventWithinTransaction(
           preserveMessagesBeforeCutoffMutation(transaction, [previous.id])
           transaction
             .update(conversationMessages)
-            .set({ isVisible: false })
+            .set({
+              isVisible: false,
+              ...(previous.state === 'streaming'
+                ? { state: 'incomplete' as const, updatedAt: now }
+                : {}),
+            })
             .where(eq(conversationMessages.id, previous.id))
             .run()
           deleteMessageSearchDocTx(transaction, previous.id)
           if (outputSnapshotMetadata(repo.database, previous.id)?.frozen)
-            snapshotMessageId = previous.id
+            snapshotMessageIds.push(previous.id)
           else removedMessageIds.push(previous.id)
         }
         if (!archive || replacesArchivedSource) {
@@ -1662,6 +1674,30 @@ function applyEventWithinTransaction(
         .where(eq(conversationMessages.id, assistantMessage.id))
         .run()
       syncMessageSearchDocTx(transaction, assistantMessage.id)
+      const staleStreamingRows = transaction
+        .select({ id: conversationMessages.id })
+        .from(conversationMessages)
+        .where(
+          and(
+            eq(conversationMessages.runId, runId),
+            eq(conversationMessages.role, 'assistant'),
+            eq(conversationMessages.state, 'streaming'),
+            ne(conversationMessages.id, assistantMessage.id),
+          ),
+        )
+        .all()
+      if (staleStreamingRows.length > 0) {
+        const staleIds = staleStreamingRows.map((row) => row.id)
+        preserveMessagesBeforeCutoffMutation(transaction, staleIds)
+        transaction
+          .update(conversationMessages)
+          .set({ state: 'incomplete', updatedAt: now })
+          .where(inArray(conversationMessages.id, staleIds))
+          .run()
+        for (const id of staleIds) {
+          if (outputSnapshotMetadata(repo.database, id)?.frozen) snapshotMessageIds.push(id)
+        }
+      }
       messageChange = {
         id: assistantMessage.id,
         mode: assistantMessage.visible ? 'metadata' : 'replace',
@@ -1731,7 +1767,7 @@ function applyEventWithinTransaction(
   }
   return {
     message: messageChange,
-    snapshotMessageId,
+    ...(snapshotMessageIds.length > 0 ? { snapshotMessageIds } : {}),
     activity: activityChange,
     activityStates,
     removedMessageIds,

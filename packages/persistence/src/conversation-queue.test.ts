@@ -1,4 +1,4 @@
-import { eq } from 'drizzle-orm'
+import { and, eq } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -20,6 +20,7 @@ import {
 import {
   anchoredComments,
   conversationInputBatchMembers,
+  conversationMessages,
   conversationQueueOperations,
 } from './schema/index.js'
 
@@ -569,5 +570,84 @@ describe('settled snapshot projection and independent live preservation', () => 
         snapshotView: { runId: root.id, mode: 'expanded' },
       }),
     ).toThrow(/unavailable/)
+  })
+
+  it('settles hidden pre-steer output snapshot rows out of streaming on replacement and turn completion', async () => {
+    const value = await fixture(),
+      root = value.root()
+
+    // First steer freezes the initial streaming row; post-steer delta replaces it.
+    value.consume(root, 'First steer')
+    const delta1Patch = value.repo.applyEvent(value.sessionId, root.id, {
+      type: 'text.delta',
+      agentId: 'codex',
+      turnId: root.nativeTurnId,
+      outputId: 'answer',
+      text: '\n\nAfter first steer.',
+    })
+
+    const rowsAfterFirstSteer = value.db.drizzle
+      .select({
+        id: conversationMessages.id,
+        isVisible: conversationMessages.isVisible,
+        state: conversationMessages.state,
+        sequence: conversationMessages.sequence,
+      })
+      .from(conversationMessages)
+      .where(
+        and(eq(conversationMessages.runId, root.id), eq(conversationMessages.role, 'assistant')),
+      )
+      .all()
+      .toSorted((a, b) => a.sequence - b.sequence)
+
+    expect(rowsAfterFirstSteer).toHaveLength(2)
+    expect(rowsAfterFirstSteer[0]).toMatchObject({ isVisible: false, state: 'incomplete' })
+    expect(rowsAfterFirstSteer[1]).toMatchObject({ isVisible: true, state: 'streaming' })
+    expect(
+      delta1Patch.messages.find((change) => change.message.id === rowsAfterFirstSteer[0]!.id)
+        ?.message,
+    ).toMatchObject({
+      state: 'incomplete',
+      outputSnapshot: expect.objectContaining({ frozen: true, canonical: false }),
+    })
+
+    // Second steer freezes the second streaming row; simulate a legacy lingering hidden streaming row too.
+    value.consume(root, 'Second steer')
+    value.repo.applyEvent(value.sessionId, root.id, {
+      type: 'text.delta',
+      agentId: 'codex',
+      turnId: root.nativeTurnId,
+      outputId: 'answer',
+      text: '\n\nAfter second steer.',
+    })
+    value.db.drizzle
+      .update(conversationMessages)
+      .set({ state: 'streaming' })
+      .where(eq(conversationMessages.id, rowsAfterFirstSteer[0]!.id))
+      .run()
+
+    value.finish(root)
+    value.repo.recordNativeEffects(root.id, 'settled')
+
+    const rowsAfterCompletion = value.db.drizzle
+      .select({
+        id: conversationMessages.id,
+        isVisible: conversationMessages.isVisible,
+        state: conversationMessages.state,
+        sequence: conversationMessages.sequence,
+      })
+      .from(conversationMessages)
+      .where(
+        and(eq(conversationMessages.runId, root.id), eq(conversationMessages.role, 'assistant')),
+      )
+      .all()
+      .toSorted((a, b) => a.sequence - b.sequence)
+
+    expect(rowsAfterCompletion).toHaveLength(3)
+    expect(rowsAfterCompletion[0]).toMatchObject({ isVisible: false, state: 'incomplete' })
+    expect(rowsAfterCompletion[1]).toMatchObject({ isVisible: false, state: 'incomplete' })
+    expect(rowsAfterCompletion[2]).toMatchObject({ isVisible: true, state: 'complete' })
+    expect(rowsAfterCompletion.some((row) => row.state === 'streaming')).toBe(false)
+    expect(value.repo.findRun(root.id)?.outputSnapshots?.settled).toBe(true)
   })
 })

@@ -878,6 +878,27 @@ export class AgyNotificationProjector {
         return
       }
 
+      const sealCurrentSegments = (): void => {
+        if (context.answer.text.length > 0) {
+          context.bumpMessageIndex()
+        }
+        const currentThoughtKey = String(context.getThoughtIndex())
+        const priorThought = context.reasoningItems.get(currentThoughtKey)
+        if (priorThought) {
+          if (!context.receivedAfterPromptReply && context.canAdmitForegroundDelta()) {
+            emitted.push({
+              agentId: 'agy',
+              type: 'reasoning.summary.completed',
+              turnId: input.runId,
+              activityId: `${input.runId}:thought:${currentThoughtKey}`,
+              text: priorThought,
+            })
+          }
+          context.reasoningItems.delete(currentThoughtKey)
+          context.bumpThoughtIndex()
+        }
+      }
+
       if (sessionUpdate === 'user_message_chunk') {
         // Correlate in-Turn steer consumption receipt if echoed on the live stream!
         if (
@@ -901,6 +922,14 @@ export class AgyNotificationProjector {
               }
             }
           }
+        }
+        // Separate pre-steer and post-steer assistant text/thoughts even when no tool_call intervenes.
+        if (
+          activeRun.steeredInputs.size > 0 &&
+          !context.receivedAfterPromptReply &&
+          update.outOfTurn !== true
+        ) {
+          sealCurrentSegments()
         }
         return
       }
@@ -1003,23 +1032,7 @@ export class AgyNotificationProjector {
       if (sessionUpdate === 'tool_call' || sessionUpdate === 'tool_call_update') {
         // Bump message & thought item indices across tool boundaries so multi-segment answers separate cleanly.
         if (sessionUpdate === 'tool_call') {
-          const currentMsgKey = `msg:${context.getMessageIndex()}`
-          if (context.answer.text.length > 0 && currentMsgKey) {
-            context.bumpMessageIndex()
-          }
-          const currentThoughtKey = String(context.getThoughtIndex())
-          const priorThought = context.reasoningItems.get(currentThoughtKey)
-          if (priorThought) {
-            emitted.push({
-              agentId: 'agy',
-              type: 'reasoning.summary.completed',
-              turnId: input.runId,
-              activityId: `${input.runId}:thought:${currentThoughtKey}`,
-              text: priorThought,
-            })
-            context.reasoningItems.delete(currentThoughtKey)
-            context.bumpThoughtIndex()
-          }
+          sealCurrentSegments()
         }
 
         const disputedTokens = validated.tokens.allCanonicalTokens
