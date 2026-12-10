@@ -921,6 +921,15 @@ export function supportsReasoningSummaries(model: string | null): boolean {
   return model === null || /claude|opus|sonnet|haiku/iu.test(model)
 }
 
+/**
+ * Matches the Claude Agent SDK `Query.initialize()` rejection emitted when a
+ * legacy Claude Code CLI (such as the documented minimum 2.1.272) does not
+ * advertise `hook_on_failure_supported: true` in its `initialize` reply.
+ */
+export function isClaudeHookOnFailureUnsupportedError(error: unknown): boolean {
+  return error instanceof Error && /does not honor onFailure on hook matchers/iu.test(error.message)
+}
+
 export function describeTool(
   toolName: string,
   input: unknown,

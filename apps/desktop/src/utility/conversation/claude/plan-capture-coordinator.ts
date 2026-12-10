@@ -79,6 +79,7 @@ export interface ClaudePlanCaptureHost {
   readonly effectiveReadOnly: boolean
   readonly allowLeadInteractiveQuestions: boolean
   readonly allowReadOnlySubagents: boolean
+  readonly allowHookOnFailureBlock?: (() => boolean) | undefined
   readonly delegateRoleAllowed: boolean
   readonly sessionControlReadAllowed?: boolean | undefined
   readonly sessionControlCreateOrMessageAllowed?: boolean | undefined
@@ -1257,280 +1258,295 @@ export class ClaudePlanCaptureCoordinator {
       resolvedSessionId,
     } = this.host
 
+    const enableBlockOnFailure =
+      this.host.allowHookOnFailureBlock?.() !== false &&
+      (effectiveReadOnly ||
+        delegateRoleAllowed ||
+        sessionControlReadAllowed ||
+        sessionControlCreateOrMessageAllowed ||
+        sessionControlOrganizeAllowed ||
+        sessionControlProposeLeadHandoffAllowed)
+
     return {
       PreToolUse: [
         {
-          ...(effectiveReadOnly ||
-          delegateRoleAllowed ||
-          sessionControlReadAllowed ||
-          sessionControlCreateOrMessageAllowed ||
-          sessionControlOrganizeAllowed ||
-          sessionControlProposeLeadHandoffAllowed
-            ? { onFailure: 'block' as const }
-            : {}),
+          ...(enableBlockOnFailure ? { onFailure: 'block' as const } : {}),
           hooks: [
             async (hook, _toolUseId, hookOptions) => {
               if (hook.hook_event_name !== 'PreToolUse') return {}
-              // Invariant I5: strictly deny subagent or unauthorized delegate_role invocations even in full mode.
-              const isDelegateRoleTool =
-                hook.tool_name === `mcp__${peerServerName}__delegate_role` ||
-                /^mcp__pact_[^_]+__delegate_role$/u.test(hook.tool_name)
-              if (isDelegateRoleTool && (Boolean(hook.agent_id) || !delegateRoleAllowed)) {
-                return {
-                  hookSpecificOutput: {
-                    hookEventName: 'PreToolUse' as const,
-                    permissionDecision: 'deny' as const,
-                    permissionDecisionReason: hook.agent_id
-                      ? 'Subagents are not permitted to invoke delegate_role.'
-                      : 'delegate_role is not enabled for this turn.',
-                  },
-                }
-              }
-              const sessionControlMatch =
-                /^mcp__(pact_[a-z0-9_]+)__(list_sessions|read_session|read_pact_logs|list_terminals|read_terminal|create_session|send_session_message|organize_session|propose_lead_session_action)$/u.exec(
-                  hook.tool_name,
-                )
-              if (sessionControlMatch) {
-                const matchedServer = sessionControlMatch[1]!
-                const matchedTool = sessionControlMatch[2]!
-                const isWriteTool =
-                  matchedTool === 'create_session' ||
-                  matchedTool === 'send_session_message' ||
-                  matchedTool === 'organize_session'
-                const isProposeLeadHandoff = matchedTool === 'propose_lead_session_action'
-                const toolEnabled =
-                  matchedTool === 'list_sessions' ||
-                  matchedTool === 'read_session' ||
-                  matchedTool === 'read_pact_logs' ||
-                  matchedTool === 'list_terminals' ||
-                  matchedTool === 'read_terminal'
-                    ? Boolean(sessionControlReadAllowed)
-                    : isProposeLeadHandoff
-                      ? Boolean(sessionControlProposeLeadHandoffAllowed)
-                      : matchedTool === 'organize_session'
-                        ? Boolean(sessionControlOrganizeAllowed)
-                        : Boolean(sessionControlCreateOrMessageAllowed)
-                const tierMatches = isWriteTool
-                  ? peerServerName === PACT_MCP_SERVER_NAMES.lead &&
-                    matchedServer === PACT_MCP_SERVER_NAMES.lead
-                  : isProposeLeadHandoff
-                    ? peerServerName === PACT_MCP_SERVER_NAMES.specialistDirect &&
-                      matchedServer === PACT_MCP_SERVER_NAMES.specialistDirect
-                    : matchedServer === peerServerName
-                const toolUseId =
-                  typeof hook.tool_use_id === 'string' && hook.tool_use_id.trim().length > 0
-                    ? hook.tool_use_id.trim().slice(0, 200)
-                    : undefined
-                if (
-                  Boolean(hook.agent_id) ||
-                  !toolEnabled ||
-                  !tierMatches ||
-                  hook.session_id !== resolvedSessionId ||
-                  this.host.signal.aborted ||
-                  hookOptions.signal.aborted ||
-                  this.host.isTerminalOrReleased() ||
-                  !toolUseId
-                ) {
+              try {
+                // Invariant I5: strictly deny subagent or unauthorized delegate_role invocations even in full mode.
+                const isDelegateRoleTool =
+                  hook.tool_name === `mcp__${peerServerName}__delegate_role` ||
+                  /^mcp__pact_[^_]+__delegate_role$/u.test(hook.tool_name)
+                if (isDelegateRoleTool && (Boolean(hook.agent_id) || !delegateRoleAllowed)) {
                   return {
                     hookSpecificOutput: {
                       hookEventName: 'PreToolUse' as const,
                       permissionDecision: 'deny' as const,
                       permissionDecisionReason: hook.agent_id
-                        ? 'Subagents are not permitted to invoke Pact session control tools.'
-                        : 'This Pact session control tool is not enabled for this turn.',
+                        ? 'Subagents are not permitted to invoke delegate_role.'
+                        : 'delegate_role is not enabled for this turn.',
                     },
                   }
                 }
-                if (
-                  !this.recordAdmittedSessionControlCall(toolUseId, matchedTool, hook.tool_input)
-                ) {
-                  return {
-                    hookSpecificOutput: {
-                      hookEventName: 'PreToolUse' as const,
-                      permissionDecision: 'deny' as const,
-                      permissionDecisionReason:
-                        'Too many concurrent Pact session control calls are active in this turn.',
-                    },
-                  }
-                }
-              }
-              if (!workflow) {
-                if (!effectiveReadOnly) return {}
-                if (hook.agent_id) {
-                  if (isClaudeReadOnlyTool(hook.tool_name)) return {}
-                  return {
-                    hookSpecificOutput: {
-                      hookEventName: 'PreToolUse' as const,
-                      permissionDecision: 'deny' as const,
-                      permissionDecisionReason:
-                        'Read-only subagents may only use built-in read-only inspection tools (Read, Grep, Glob, LS, WebSearch, WebFetch) and cannot spawn nested subagents or invoke Pact/MCP tools.',
-                    },
-                  }
-                }
-                if (allowReadOnlySubagents && hook.tool_name === 'Agent') {
+                const sessionControlMatch =
+                  /^mcp__(pact_[a-z0-9_]+)__(list_sessions|read_session|read_pact_logs|list_terminals|read_terminal|create_session|send_session_message|organize_session|propose_lead_session_action)$/u.exec(
+                    hook.tool_name,
+                  )
+                if (sessionControlMatch) {
+                  const matchedServer = sessionControlMatch[1]!
+                  const matchedTool = sessionControlMatch[2]!
+                  const isWriteTool =
+                    matchedTool === 'create_session' ||
+                    matchedTool === 'send_session_message' ||
+                    matchedTool === 'organize_session'
+                  const isProposeLeadHandoff = matchedTool === 'propose_lead_session_action'
+                  const toolEnabled =
+                    matchedTool === 'list_sessions' ||
+                    matchedTool === 'read_session' ||
+                    matchedTool === 'read_pact_logs' ||
+                    matchedTool === 'list_terminals' ||
+                    matchedTool === 'read_terminal'
+                      ? Boolean(sessionControlReadAllowed)
+                      : isProposeLeadHandoff
+                        ? Boolean(sessionControlProposeLeadHandoffAllowed)
+                        : matchedTool === 'organize_session'
+                          ? Boolean(sessionControlOrganizeAllowed)
+                          : Boolean(sessionControlCreateOrMessageAllowed)
+                  const tierMatches = isWriteTool
+                    ? peerServerName === PACT_MCP_SERVER_NAMES.lead &&
+                      matchedServer === PACT_MCP_SERVER_NAMES.lead
+                    : isProposeLeadHandoff
+                      ? peerServerName === PACT_MCP_SERVER_NAMES.specialistDirect &&
+                        matchedServer === PACT_MCP_SERVER_NAMES.specialistDirect
+                      : matchedServer === peerServerName
+                  const toolUseId =
+                    typeof hook.tool_use_id === 'string' && hook.tool_use_id.trim().length > 0
+                      ? hook.tool_use_id.trim().slice(0, 200)
+                      : undefined
                   if (
+                    Boolean(hook.agent_id) ||
+                    !toolEnabled ||
+                    !tierMatches ||
+                    hook.session_id !== resolvedSessionId ||
                     this.host.signal.aborted ||
                     hookOptions.signal.aborted ||
                     this.host.isTerminalOrReleased() ||
-                    hook.session_id !== resolvedSessionId
+                    !toolUseId
+                  ) {
+                    return {
+                      hookSpecificOutput: {
+                        hookEventName: 'PreToolUse' as const,
+                        permissionDecision: 'deny' as const,
+                        permissionDecisionReason: hook.agent_id
+                          ? 'Subagents are not permitted to invoke Pact session control tools.'
+                          : 'This Pact session control tool is not enabled for this turn.',
+                      },
+                    }
+                  }
+                  if (
+                    !this.recordAdmittedSessionControlCall(toolUseId, matchedTool, hook.tool_input)
                   ) {
                     return {
                       hookSpecificOutput: {
                         hookEventName: 'PreToolUse' as const,
                         permissionDecision: 'deny' as const,
                         permissionDecisionReason:
-                          'Cannot spawn read-only subagents after the active root turn has stopped or ended.',
+                          'Too many concurrent Pact session control calls are active in this turn.',
                       },
                     }
                   }
-                  const validation = validateReadOnlyClaudeAgentInput(hook.tool_input)
-                  if (validation.ok) {
+                }
+                if (!workflow) {
+                  if (!effectiveReadOnly) return {}
+                  if (hook.agent_id) {
+                    if (isClaudeReadOnlyTool(hook.tool_name)) return {}
                     return {
                       hookSpecificOutput: {
                         hookEventName: 'PreToolUse' as const,
-                        permissionDecision: 'allow' as const,
-                        updatedInput: validation.normalizedInput,
+                        permissionDecision: 'deny' as const,
+                        permissionDecisionReason:
+                          'Read-only subagents may only use built-in read-only inspection tools (Read, Grep, Glob, LS, WebSearch, WebFetch) and cannot spawn nested subagents or invoke Pact/MCP tools.',
                       },
                     }
                   }
+                  if (allowReadOnlySubagents && hook.tool_name === 'Agent') {
+                    if (
+                      this.host.signal.aborted ||
+                      hookOptions.signal.aborted ||
+                      this.host.isTerminalOrReleased() ||
+                      hook.session_id !== resolvedSessionId
+                    ) {
+                      return {
+                        hookSpecificOutput: {
+                          hookEventName: 'PreToolUse' as const,
+                          permissionDecision: 'deny' as const,
+                          permissionDecisionReason:
+                            'Cannot spawn read-only subagents after the active root turn has stopped or ended.',
+                        },
+                      }
+                    }
+                    const validation = validateReadOnlyClaudeAgentInput(hook.tool_input)
+                    if (validation.ok) {
+                      return {
+                        hookSpecificOutput: {
+                          hookEventName: 'PreToolUse' as const,
+                          permissionDecision: 'allow' as const,
+                          updatedInput: validation.normalizedInput,
+                        },
+                      }
+                    }
+                    return {
+                      hookSpecificOutput: {
+                        hookEventName: 'PreToolUse' as const,
+                        permissionDecision: 'deny' as const,
+                        permissionDecisionReason: validation.reason,
+                      },
+                    }
+                  }
+                  const allowed =
+                    !['Agent', 'Task', 'EnterPlanMode', 'ExitPlanMode'].includes(hook.tool_name) &&
+                    collaborationToolAllowed(hook.tool_name, peerServerName, {
+                      allowDelegateRole: delegateRoleAllowed,
+                      allowWorkflowInteraction: allowLeadInteractiveQuestions,
+                      allowSessionControlRead: Boolean(sessionControlReadAllowed) && !hook.agent_id,
+                      allowSessionControlCreateOrMessage:
+                        Boolean(sessionControlCreateOrMessageAllowed) && !hook.agent_id,
+                      allowSessionControlOrganize:
+                        Boolean(sessionControlOrganizeAllowed) && !hook.agent_id,
+                      allowSessionControlProposeLeadHandoff:
+                        Boolean(sessionControlProposeLeadHandoffAllowed) && !hook.agent_id,
+                    })
+                  if (allowed) return {}
                   return {
                     hookSpecificOutput: {
                       hookEventName: 'PreToolUse' as const,
                       permissionDecision: 'deny' as const,
-                      permissionDecisionReason: validation.reason,
+                      permissionDecisionReason:
+                        'This turn is physically read-only. Only read-only inspection and authorized Pact tools are permitted.',
                     },
                   }
                 }
+                if (hook.agent_id && (readOnlyStage || effectiveReadOnly)) {
+                  return {
+                    hookSpecificOutput: {
+                      hookEventName: 'PreToolUse' as const,
+                      permissionDecision: 'deny' as const,
+                      permissionDecisionReason:
+                        'Subagent tool execution is not permitted during this read-only workflow stage.',
+                    },
+                  }
+                }
+                if (nativePlanning && hook.tool_name === 'AskUserQuestion') {
+                  this.invalidateTerminalPlanIntent()
+                  if (!hook.agent_id && hook.session_id === resolvedSessionId)
+                    this.invalidateRetentionForQuestion()
+                }
+                if (hook.tool_name === retentionToolName) {
+                  const allowed = this.observeRetentionIntent(hook)
+                  return allowed
+                    ? {}
+                    : {
+                        hookSpecificOutput: {
+                          hookEventName: 'PreToolUse' as const,
+                          permissionDecision: 'deny' as const,
+                          permissionDecisionReason:
+                            'This root cannot retain an unchanged frozen plan.',
+                        },
+                      }
+                }
+                let verifiedPlanWrite = false
+                let deferredPlanWriteFlush = false
+                if (nativePlanning && ['Write', 'Edit', 'ExitPlanMode'].includes(hook.tool_name)) {
+                  try {
+                    verifiedPlanWrite = await this.observePlanHook(hook, 'begin')
+                  } catch {
+                    return {
+                      hookSpecificOutput: {
+                        hookEventName: 'PreToolUse' as const,
+                        permissionDecision: 'deny' as const,
+                        permissionDecisionReason:
+                          'Plan write verification failed; denying unverified write.',
+                      },
+                    }
+                  }
+                  // Real Claude CLI can fire PreToolUse before flushing the in-flight Write/Edit
+                  // tool_use entry into its .jsonl transcript (history_operation_missing). When
+                  // the target matches an authenticated plan binding (or no binding exists yet),
+                  // let native permissionMode:'plan' + canUseTool(readOnly) enforce plan-file-only
+                  // writes and capture the flushed operation in PostToolUse.
+                  const targetFilePath =
+                    hook.tool_input && typeof hook.tool_input === 'object'
+                      ? Reflect.get(hook.tool_input, 'file_path')
+                      : undefined
+                  const targetOutsideWorkspace =
+                    typeof targetFilePath === 'string' &&
+                    workspaceRelativePath(
+                      resolvePath(this.host.input.cwd, targetFilePath),
+                      this.host.input.cwd,
+                    ) === undefined
+                  const matchesKnownBindingOrUnbound =
+                    typeof targetFilePath === 'string' &&
+                    targetOutsideWorkspace &&
+                    (!this.nativePlan || this.nativePlan.binding.path === targetFilePath)
+                  deferredPlanWriteFlush =
+                    !verifiedPlanWrite &&
+                    (hook.tool_name === 'Write' || hook.tool_name === 'Edit') &&
+                    !hook.agent_id &&
+                    hook.session_id === resolvedSessionId &&
+                    matchesKnownBindingOrUnbound &&
+                    this.planCaptureFailure?.operationId === hook.tool_use_id &&
+                    this.planCaptureFailure.tool === hook.tool_name &&
+                    this.planCaptureFailure.phase === 'begin' &&
+                    (this.planCaptureFailure.code === 'history_operation_missing' ||
+                      this.planCaptureFailure.code === 'history_lookup_failed' ||
+                      this.planCaptureFailure.code === 'history_binding_missing')
+                }
+                if (nativePlanning && hook.tool_name === 'ExitPlanMode')
+                  return {
+                    hookSpecificOutput: {
+                      hookEventName: 'PreToolUse' as const,
+                      permissionDecision: 'ask' as const,
+                    },
+                  }
                 const allowed =
                   !['Agent', 'Task', 'EnterPlanMode', 'ExitPlanMode'].includes(hook.tool_name) &&
-                  collaborationToolAllowed(hook.tool_name, peerServerName, {
-                    allowDelegateRole: delegateRoleAllowed,
-                    allowWorkflowInteraction: allowLeadInteractiveQuestions,
-                    allowSessionControlRead: Boolean(sessionControlReadAllowed) && !hook.agent_id,
-                    allowSessionControlCreateOrMessage:
-                      Boolean(sessionControlCreateOrMessageAllowed) && !hook.agent_id,
-                    allowSessionControlOrganize:
-                      Boolean(sessionControlOrganizeAllowed) && !hook.agent_id,
-                    allowSessionControlProposeLeadHandoff:
-                      Boolean(sessionControlProposeLeadHandoffAllowed) && !hook.agent_id,
-                  })
+                  (!(readOnlyStage || effectiveReadOnly) ||
+                    (nativePlanning &&
+                      (hook.tool_name === 'Write' || hook.tool_name === 'Edit') &&
+                      (verifiedPlanWrite || deferredPlanWriteFlush)) ||
+                    collaborationToolAllowed(hook.tool_name, peerServerName, {
+                      allowDelegateRole: delegateRoleAllowed,
+                      allowWorkflowInteraction: allowLeadInteractiveQuestions,
+                      allowSessionControlRead: Boolean(sessionControlReadAllowed) && !hook.agent_id,
+                      allowSessionControlCreateOrMessage:
+                        Boolean(sessionControlCreateOrMessageAllowed) && !hook.agent_id,
+                      allowSessionControlOrganize:
+                        Boolean(sessionControlOrganizeAllowed) && !hook.agent_id,
+                      allowSessionControlProposeLeadHandoff:
+                        Boolean(sessionControlProposeLeadHandoffAllowed) && !hook.agent_id,
+                    }))
                 if (allowed) return {}
                 return {
                   hookSpecificOutput: {
                     hookEventName: 'PreToolUse' as const,
                     permissionDecision: 'deny' as const,
                     permissionDecisionReason:
-                      'This turn is physically read-only. Only read-only inspection and authorized Pact tools are permitted.',
+                      'Stay within this root responsibility. Use native questions for user decisions; Pact schedules independent review and implementation.',
                   },
                 }
-              }
-              if (hook.agent_id && (readOnlyStage || effectiveReadOnly)) {
+              } catch {
+                // Fail closed in-process too so legacy CLIs that predate `onFailure: "block"`
+                // still deny the tool call if any unexpected error occurs inside the guard.
                 return {
                   hookSpecificOutput: {
                     hookEventName: 'PreToolUse' as const,
                     permissionDecision: 'deny' as const,
                     permissionDecisionReason:
-                      'Subagent tool execution is not permitted during this read-only workflow stage.',
+                      'Pact PreToolUse guard failed closed due to an unexpected internal error.',
                   },
                 }
-              }
-              if (nativePlanning && hook.tool_name === 'AskUserQuestion') {
-                this.invalidateTerminalPlanIntent()
-                if (!hook.agent_id && hook.session_id === resolvedSessionId)
-                  this.invalidateRetentionForQuestion()
-              }
-              if (hook.tool_name === retentionToolName) {
-                const allowed = this.observeRetentionIntent(hook)
-                return allowed
-                  ? {}
-                  : {
-                      hookSpecificOutput: {
-                        hookEventName: 'PreToolUse' as const,
-                        permissionDecision: 'deny' as const,
-                        permissionDecisionReason:
-                          'This root cannot retain an unchanged frozen plan.',
-                      },
-                    }
-              }
-              let verifiedPlanWrite = false
-              let deferredPlanWriteFlush = false
-              if (nativePlanning && ['Write', 'Edit', 'ExitPlanMode'].includes(hook.tool_name)) {
-                try {
-                  verifiedPlanWrite = await this.observePlanHook(hook, 'begin')
-                } catch {
-                  return {
-                    hookSpecificOutput: {
-                      hookEventName: 'PreToolUse' as const,
-                      permissionDecision: 'deny' as const,
-                      permissionDecisionReason:
-                        'Plan write verification failed; denying unverified write.',
-                    },
-                  }
-                }
-                // Real Claude CLI can fire PreToolUse before flushing the in-flight Write/Edit
-                // tool_use entry into its .jsonl transcript (history_operation_missing). When
-                // the target matches an authenticated plan binding (or no binding exists yet),
-                // let native permissionMode:'plan' + canUseTool(readOnly) enforce plan-file-only
-                // writes and capture the flushed operation in PostToolUse.
-                const targetFilePath =
-                  hook.tool_input && typeof hook.tool_input === 'object'
-                    ? Reflect.get(hook.tool_input, 'file_path')
-                    : undefined
-                const targetOutsideWorkspace =
-                  typeof targetFilePath === 'string' &&
-                  workspaceRelativePath(
-                    resolvePath(this.host.input.cwd, targetFilePath),
-                    this.host.input.cwd,
-                  ) === undefined
-                const matchesKnownBindingOrUnbound =
-                  typeof targetFilePath === 'string' &&
-                  targetOutsideWorkspace &&
-                  (!this.nativePlan || this.nativePlan.binding.path === targetFilePath)
-                deferredPlanWriteFlush =
-                  !verifiedPlanWrite &&
-                  (hook.tool_name === 'Write' || hook.tool_name === 'Edit') &&
-                  !hook.agent_id &&
-                  hook.session_id === resolvedSessionId &&
-                  matchesKnownBindingOrUnbound &&
-                  this.planCaptureFailure?.operationId === hook.tool_use_id &&
-                  this.planCaptureFailure.tool === hook.tool_name &&
-                  this.planCaptureFailure.phase === 'begin' &&
-                  (this.planCaptureFailure.code === 'history_operation_missing' ||
-                    this.planCaptureFailure.code === 'history_lookup_failed' ||
-                    this.planCaptureFailure.code === 'history_binding_missing')
-              }
-              if (nativePlanning && hook.tool_name === 'ExitPlanMode')
-                return {
-                  hookSpecificOutput: {
-                    hookEventName: 'PreToolUse' as const,
-                    permissionDecision: 'ask' as const,
-                  },
-                }
-              const allowed =
-                !['Agent', 'Task', 'EnterPlanMode', 'ExitPlanMode'].includes(hook.tool_name) &&
-                (!(readOnlyStage || effectiveReadOnly) ||
-                  (nativePlanning &&
-                    (hook.tool_name === 'Write' || hook.tool_name === 'Edit') &&
-                    (verifiedPlanWrite || deferredPlanWriteFlush)) ||
-                  collaborationToolAllowed(hook.tool_name, peerServerName, {
-                    allowDelegateRole: delegateRoleAllowed,
-                    allowWorkflowInteraction: allowLeadInteractiveQuestions,
-                    allowSessionControlRead: Boolean(sessionControlReadAllowed) && !hook.agent_id,
-                    allowSessionControlCreateOrMessage:
-                      Boolean(sessionControlCreateOrMessageAllowed) && !hook.agent_id,
-                    allowSessionControlOrganize:
-                      Boolean(sessionControlOrganizeAllowed) && !hook.agent_id,
-                    allowSessionControlProposeLeadHandoff:
-                      Boolean(sessionControlProposeLeadHandoffAllowed) && !hook.agent_id,
-                  }))
-              if (allowed) return {}
-              return {
-                hookSpecificOutput: {
-                  hookEventName: 'PreToolUse' as const,
-                  permissionDecision: 'deny' as const,
-                  permissionDecisionReason:
-                    'Stay within this root responsibility. Use native questions for user decisions; Pact schedules independent review and implementation.',
-                },
               }
             },
           ],

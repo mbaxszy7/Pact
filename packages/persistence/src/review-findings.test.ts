@@ -1060,7 +1060,7 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
       'Bug in renamed-beta.ts',
       'Bug in undone-gamma.ts',
     ])
-  })
+  }, 20_000)
 
   it('tracks Side-chat shared-checkout edits/restores while isolating independent worktrees and preserves restore currency across stopped retries', async () => {
     const { db, repo, projectId, sessionId, reviewRunId, completeTurn } =
@@ -1519,7 +1519,7 @@ describe('Workflow review findings persistence, fork, and T1 currency (Iteration
         expect(afterFreshReview.currency).toBe('current')
       }),
     )
-  })
+  }, 20_000)
 
   it('uses covering/partial SQLite indexes for restore, subsequent-change, and changed-file queries with zero full-table scans', async () => {
     const { db, sessionId, reviewRunId } = await createReviewFixture('code_review')

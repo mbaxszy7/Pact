@@ -119,6 +119,7 @@ export interface ClaudeAdapterRuntime {
   readonly forkInitializing: Set<string>
   latestExecutorId: string
   disposed: boolean
+  hookOnFailureSupported: boolean | undefined
   skillCatalogChanged: (() => void) | undefined
   hasActiveBackgroundWork(runId?: string): boolean
   admitEvidenceCache(): void
