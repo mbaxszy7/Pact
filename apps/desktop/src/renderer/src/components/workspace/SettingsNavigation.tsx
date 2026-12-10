@@ -1,11 +1,12 @@
-import { ArrowLeft, Info, Palette, SlidersHorizontal } from 'lucide-react'
+import { ArrowLeft, Globe, Info, Palette, SlidersHorizontal } from 'lucide-react'
 
 import { useI18n } from '../../i18n/LocaleProvider'
 
-export type SettingsPage = 'session-defaults' | 'appearance' | 'updates' | null
+export type SettingsPage = 'session-defaults' | 'appearance' | 'remote-control' | 'updates' | null
 
 interface SettingsNavigationProps {
   updateAvailable?: boolean
+  remoteControlActive?: boolean
   settingsPage: Exclude<SettingsPage, null>
   onBackToApp: () => void
   onOpenSettings: (page: Exclude<SettingsPage, null>) => void
@@ -14,6 +15,7 @@ interface SettingsNavigationProps {
 export function SettingsNavigation({
   settingsPage,
   updateAvailable,
+  remoteControlActive,
   onBackToApp,
   onOpenSettings,
 }: SettingsNavigationProps): React.JSX.Element {
@@ -68,6 +70,28 @@ export function SettingsNavigation({
               />
               <span className="truncate">{t('settings.nav.appearance')}</span>
             </span>
+          </button>
+          <button
+            className={navItemClass}
+            data-active={settingsPage === 'remote-control'}
+            aria-current={settingsPage === 'remote-control' ? 'page' : undefined}
+            type="button"
+            onClick={() => onOpenSettings('remote-control')}
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <Globe
+                aria-hidden="true"
+                className="size-[15px] shrink-0 text-tertiary group-data-[active=true]:text-focus"
+                strokeWidth={1.75}
+              />
+              <span className="truncate">{t('settings.nav.remote_control')}</span>
+            </span>
+            {remoteControlActive ? (
+              <span
+                aria-hidden="true"
+                className="size-1.5 shrink-0 rounded-full bg-status-ready-foreground"
+              />
+            ) : null}
           </button>
           <button
             type="button"

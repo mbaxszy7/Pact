@@ -74,9 +74,12 @@ export function handleWorktreeRpcRequest(
     }
 
     case 'session-worktree.recreate.request': {
-      const { input, requestId } = request
+      const { input, requestId, remoteRestricted } = request
       context.replyAsync('session-worktree.recreate.response', requestId, async () => {
-        const result = await context.sessionWorktrees.recreateMissingWorktree(input)
+        const result = await context.sessionWorktrees.recreateMissingWorktree(
+          input,
+          remoteRestricted ? { remoteRestricted: true } : undefined,
+        )
         if (result.ok) context.onNativeMetadataChanged()
         return result
       })
@@ -92,9 +95,12 @@ export function handleWorktreeRpcRequest(
     }
 
     case 'worktree-delivery.commit.request': {
-      const { input, requestId } = request
+      const { input, requestId, remoteRestricted } = request
       context.replyAsync('worktree-delivery.commit.response', requestId, async () => {
-        const result = await context.worktreeDelivery.commitWorktree(input)
+        const result = await context.worktreeDelivery.commitWorktree(
+          input,
+          remoteRestricted ? { remoteRestricted: true } : undefined,
+        )
         if (result.ok) context.onNativeMetadataChanged()
         return result
       })
@@ -102,9 +108,12 @@ export function handleWorktreeRpcRequest(
     }
 
     case 'worktree-delivery.squash-merge.request': {
-      const { input, requestId } = request
+      const { input, requestId, remoteRestricted } = request
       context.replyAsync('worktree-delivery.squash-merge.response', requestId, async () => {
-        const result = await context.worktreeDelivery.squashMergeWorktree(input)
+        const result = await context.worktreeDelivery.squashMergeWorktree(
+          input,
+          remoteRestricted ? { remoteRestricted: true } : undefined,
+        )
         if (result.ok) context.onNativeMetadataChanged()
         return result
       })
@@ -112,9 +121,12 @@ export function handleWorktreeRpcRequest(
     }
 
     case 'worktree-delivery.undo-merge.request': {
-      const { input, requestId } = request
+      const { input, requestId, remoteRestricted } = request
       context.replyAsync('worktree-delivery.undo-merge.response', requestId, async () => {
-        const result = await context.worktreeDelivery.undoWorktreeMerge(input)
+        const result = await context.worktreeDelivery.undoWorktreeMerge(
+          input,
+          remoteRestricted ? { remoteRestricted: true } : undefined,
+        )
         if (result.ok) context.onNativeMetadataChanged()
         return result
       })

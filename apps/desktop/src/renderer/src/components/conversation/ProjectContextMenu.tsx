@@ -29,6 +29,7 @@ import type {
   WorktreeDeliveryStatus,
 } from '@pact/contracts'
 
+import { useIsRemoteHost } from '../../app/remote-host-scope'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { useInstalledEditors } from '../project-file/OpenInSplitButton'
 import {
@@ -80,6 +81,7 @@ export function ProjectContextMenu({
   platform?: string | undefined
 }): React.JSX.Element {
   const { t } = useI18n()
+  const isRemoteHost = useIsRemoteHost()
   const tRef = useRef(t)
   useLayoutEffect(() => {
     tRef.current = t
@@ -94,7 +96,7 @@ export function ProjectContextMenu({
   const [loadingWorktrees, setLoadingWorktrees] = useState(false)
   const [newBaseRef, setNewBaseRef] = useState('')
   const [newBranchName, setNewBranchName] = useState('')
-  const installedEditors = useInstalledEditors(open === 'folder', platform)
+  const installedEditors = useInstalledEditors(!isRemoteHost && open === 'folder', platform)
   const folderTrigger = useRef<HTMLButtonElement>(null)
   const branchTrigger = useRef<HTMLButtonElement>(null)
   const folderMenu = useRef<HTMLDivElement>(null)
@@ -686,7 +688,9 @@ export function ProjectContextMenu({
             {context?.folderName ?? t('conversation.project_menu.folder_title')}
           </p>
         )}
-        {installedEditors.supported && installedEditors.availableIdes.length > 0 ? (
+        {!isRemoteHost &&
+        installedEditors.supported &&
+        installedEditors.availableIdes.length > 0 ? (
           <>
             {[
               ...(installedEditors.primaryEditor ? [installedEditors.primaryEditor] : []),
@@ -725,31 +729,33 @@ export function ProjectContextMenu({
             <div className="my-1 border-t border-border" />
           </>
         ) : null}
-        <button
-          type="button"
-          role="menuitem"
-          className={itemClass}
-          disabled={!context || acting}
-          onClick={() => void showFolder()}
-        >
-          <FolderOpen aria-hidden="true" className="size-4" strokeWidth={1.75} />
-          <span className="font-medium">
-            {worktree
-              ? platform === 'darwin'
-                ? t('conversation.project_menu.open_worktree_finder')
-                : platform === 'win32'
-                  ? t('conversation.project_menu.open_worktree_explorer')
-                  : t('conversation.project_menu.open_worktree_folder')
-              : platform === 'darwin'
-                ? t('conversation.project_menu.open_finder')
-                : platform === 'win32'
-                  ? t('conversation.project_menu.open_explorer')
-                  : t('conversation.project_menu.open_folder')}
-          </span>
-          {acting ? (
-            <LoaderCircle aria-hidden="true" className="ml-auto size-3.5 animate-spin" />
-          ) : null}
-        </button>
+        {!isRemoteHost ? (
+          <button
+            type="button"
+            role="menuitem"
+            className={itemClass}
+            disabled={!context || acting}
+            onClick={() => void showFolder()}
+          >
+            <FolderOpen aria-hidden="true" className="size-4" strokeWidth={1.75} />
+            <span className="font-medium">
+              {worktree
+                ? platform === 'darwin'
+                  ? t('conversation.project_menu.open_worktree_finder')
+                  : platform === 'win32'
+                    ? t('conversation.project_menu.open_worktree_explorer')
+                    : t('conversation.project_menu.open_worktree_folder')
+                : platform === 'darwin'
+                  ? t('conversation.project_menu.open_finder')
+                  : platform === 'win32'
+                    ? t('conversation.project_menu.open_explorer')
+                    : t('conversation.project_menu.open_folder')}
+            </span>
+            {acting ? (
+              <LoaderCircle aria-hidden="true" className="ml-auto size-3.5 animate-spin" />
+            ) : null}
+          </button>
+        ) : null}
         <button
           type="button"
           role="menuitem"

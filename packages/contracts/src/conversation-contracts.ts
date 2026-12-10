@@ -1938,6 +1938,7 @@ export const projectFileReadInputSchema = z
     path: z.string().min(1).max(4096),
     lineStart: z.number().int().positive().optional(),
     lineEnd: z.number().int().positive().optional(),
+    workspaceOnly: z.boolean().optional(),
   })
   .refine(
     (input) =>

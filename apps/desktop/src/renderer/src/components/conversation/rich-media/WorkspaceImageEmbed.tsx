@@ -87,6 +87,10 @@ export function getWorkspaceImageSchedulerStatsForTests(): {
   }
 }
 
+export function clearWorkspaceImageCache(): void {
+  resetWorkspaceImageCacheForTests()
+}
+
 export function resetWorkspaceImageCacheForTests(): void {
   cacheGeneration += 1
   for (const waiter of pendingQueue.splice(0)) waiter.cancel()

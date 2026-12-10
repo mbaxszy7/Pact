@@ -269,6 +269,7 @@ export class ForkCoordinator {
 
   async restoreAndForkCheckpoint(
     rawInput: SessionCheckpointRestoreAndForkInput,
+    options?: { readonly remoteRestricted?: boolean | undefined },
   ): Promise<RpcResult<SessionCheckpointRestoreAndForkResult>> {
     if (this.core.disposed) return this.core.shuttingDown()
     if (this.core.gate.nativeQuitSealed()) return this.core.quitPrepared()
@@ -500,6 +501,7 @@ export class ForkCoordinator {
         (projectId, canonicalRoot) =>
           this.core.gate.workspaceRootHasNativeWork(projectId, canonicalRoot, owner),
         {
+          ...(options?.remoteRestricted ? { remoteRestricted: true } : {}),
           onCommittedInTransaction: (_transaction, outcome) => {
             if (outcome.appliedFileCount > 0) {
               invalidatedRunIds = this.core.conversations.invalidateAcceptedCodeReviewInTx(

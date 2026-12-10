@@ -1,5 +1,5 @@
-import { lstat, realpath } from 'node:fs/promises'
-import { isAbsolute, parse, relative, resolve, sep } from 'node:path'
+import { lstat, readlink, realpath } from 'node:fs/promises'
+import { dirname, isAbsolute, parse, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import type {
@@ -15,7 +15,11 @@ import type {
   RpcResult,
 } from '@pact/contracts'
 
-import { extractFileCommentQuote, PROJECT_FILE_PREVIEW_TIMEOUT_MS } from '@pact/contracts'
+import {
+  extractFileCommentQuote,
+  PROJECT_FILE_PREVIEW_TIMEOUT_MS,
+  validateRemoteWorkspaceRelativePath,
+} from '@pact/contracts'
 import { ProjectCatalogRepository, SessionRepository } from '@pact/persistence'
 
 import {
@@ -25,8 +29,63 @@ import {
 import { ProjectImageReader } from './read-project-image'
 
 const MAX_FILE_BYTES = 1024 * 1024
+const MAX_WORKSPACE_SYMLINK_HOPS = 8
 
 class ProjectFileError extends Error {}
+
+/**
+ * Resolves a workspace-relative path step-by-step using `lstat` + `readlink` so an
+ * external symlink inside the workspace is rejected BEFORE the kernel ever traverses
+ * outside `projectRoot` (no `realpath` probe on external targets).
+ */
+async function resolveContainedWorkspacePath(
+  projectRoot: string,
+  rawPath: string,
+  signal: AbortSignal,
+): Promise<{ readonly canonicalPath: string; readonly relativePath: string }> {
+  const initial = validateRemoteWorkspaceRelativePath(rawPath)
+  if (!initial.ok) throw new ProjectFileError(initial.reason)
+
+  const walk = async (
+    cur: string,
+    segments: readonly string[],
+    index: number,
+    hops: number,
+  ): Promise<{ readonly canonicalPath: string; readonly relativePath: string }> => {
+    if (index >= segments.length) {
+      const finalCheck = validateRemoteWorkspaceRelativePath(segments.join('/'))
+      if (!finalCheck.ok) throw new ProjectFileError(finalCheck.reason)
+      return { canonicalPath: cur, relativePath: relative(projectRoot, cur) }
+    }
+    signal.throwIfAborted()
+    const candidate = resolve(cur, segments[index]!)
+    const stat = await lstat(candidate)
+    if (stat.isSymbolicLink()) {
+      if (hops >= MAX_WORKSPACE_SYMLINK_HOPS) {
+        throw new ProjectFileError('Too many symbolic links while resolving workspace path.')
+      }
+      const linkTarget = await readlink(candidate)
+      const resolvedTarget = resolve(dirname(candidate), linkTarget)
+      const rest = segments.slice(index + 1)
+      const combinedTarget = rest.length > 0 ? resolve(resolvedTarget, ...rest) : resolvedTarget
+      const targetRel = relative(projectRoot, combinedTarget)
+      if (
+        targetRel === '' ||
+        targetRel === '..' ||
+        targetRel.startsWith(`..${sep}`) ||
+        isAbsolute(targetRel)
+      ) {
+        throw new ProjectFileError('Access to files outside this Project is blocked remotely.')
+      }
+      const rechecked = validateRemoteWorkspaceRelativePath(targetRel.replaceAll(sep, '/'))
+      if (!rechecked.ok) throw new ProjectFileError(rechecked.reason)
+      return walk(projectRoot, rechecked.normalized.split('/'), 0, hops + 1)
+    }
+    return walk(candidate, segments, index + 1, hops)
+  }
+
+  return walk(projectRoot, initial.normalized.split('/'), 0, 0)
+}
 
 export class ProjectFileReader {
   private active:
@@ -53,11 +112,14 @@ export class ProjectFileReader {
   }
 
   read(input: ProjectFileReadInput): Promise<RpcResult<ProjectFile>> {
-    return this.readWithOptions(input, true)
+    return this.readWithOptions(input, !input.workspaceOnly)
   }
 
-  readImage(input: ProjectImageReadInput): Promise<RpcResult<ProjectImage>> {
-    return this.images.read(input)
+  readImage(
+    input: ProjectImageReadInput,
+    options?: { readonly remoteRestricted?: boolean | undefined },
+  ): Promise<RpcResult<ProjectImage>> {
+    return this.images.read(input, options)
   }
 
   private readWithOptions(
@@ -109,8 +171,26 @@ export class ProjectFileReader {
       }
 
       const effectiveCwd = this.resolveSessionWorkspaceRoot(session, project).effectiveCwd
-      const projectRoot = await realpath(effectiveCwd)
-      signal.throwIfAborted()
+      let projectRoot: string
+      let workspaceRootStat: Awaited<ReturnType<typeof lstat>> | undefined
+      if (input.workspaceOnly) {
+        const registeredRoot = resolve(effectiveCwd)
+        const rootStat = await lstat(registeredRoot, { bigint: true })
+        signal.throwIfAborted()
+        if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+          throw new ProjectFileError('The workspace root is unavailable.')
+        }
+        const canonicalRoot = await realpath(registeredRoot)
+        signal.throwIfAborted()
+        if (canonicalRoot !== registeredRoot) {
+          throw new ProjectFileError('The workspace root is unavailable.')
+        }
+        projectRoot = registeredRoot
+        workspaceRootStat = rootStat
+      } else {
+        projectRoot = await realpath(effectiveCwd)
+        signal.throwIfAborted()
+      }
       if (!allowFileUrl) {
         if (/^file:\/\//iu.test(input.path) || isAbsolute(input.path)) {
           throw new ProjectFileError('File Comments must refer to a file inside this Project.')
@@ -122,10 +202,18 @@ export class ProjectFileReader {
       if (!allowFileUrl && isAbsolute(localPath)) {
         throw new ProjectFileError('File Comments must refer to a file inside this Project.')
       }
-      const requestedPath = isAbsolute(localPath) ? localPath : resolve(projectRoot, localPath)
-      const canonicalPath = await realpath(requestedPath)
-      signal.throwIfAborted()
-      const relativePath = relative(projectRoot, canonicalPath)
+      let canonicalPath: string
+      let relativePath: string
+      if (input.workspaceOnly) {
+        const contained = await resolveContainedWorkspacePath(projectRoot, localPath, signal)
+        canonicalPath = contained.canonicalPath
+        relativePath = contained.relativePath
+      } else {
+        const requestedPath = isAbsolute(localPath) ? localPath : resolve(projectRoot, localPath)
+        canonicalPath = await realpath(requestedPath)
+        signal.throwIfAborted()
+        relativePath = relative(projectRoot, canonicalPath)
+      }
       const isExternal =
         relativePath === '..' || relativePath.startsWith(`..${sep}`) || isAbsolute(relativePath)
       if (isExternal) {
@@ -137,8 +225,8 @@ export class ProjectFileReader {
         }
       }
 
-      const rootPath = parse(canonicalPath).root
-      const root = await lstat(rootPath, { bigint: true })
+      const rootPath = workspaceRootStat ? projectRoot : parse(canonicalPath).root
+      const root = workspaceRootStat ?? (await lstat(rootPath, { bigint: true }))
       signal.throwIfAborted()
       if (!root.isDirectory() || root.isSymbolicLink())
         throw new ProjectFileError('The file root is unavailable.')
@@ -240,6 +328,7 @@ export class ProjectFileReader {
   async resolveCommentSource(
     sessionId: string,
     comment: AnchoredComment,
+    options?: { readonly remoteRestricted?: boolean | undefined },
   ): Promise<RpcResult<CommentSourceResolution>> {
     if (comment.anchor.type !== 'file') {
       return {
@@ -247,7 +336,14 @@ export class ProjectFileReader {
         error: { code: 'VALIDATION', message: 'Comment is not attached to a file.' },
       }
     }
-    const source = await this.readWithOptions({ sessionId, path: comment.anchor.path }, false)
+    const source = await this.readWithOptions(
+      {
+        sessionId,
+        path: comment.anchor.path,
+        ...(options?.remoteRestricted ? { workspaceOnly: true } : {}),
+      },
+      false,
+    )
     if (!source.ok || source.value.isExternal) {
       return {
         ok: true,

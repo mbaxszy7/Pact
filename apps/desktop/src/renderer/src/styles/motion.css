@@ -411,6 +411,24 @@
       transform: scale(1.06);
     }
   }
+
+  @keyframes pact-globe-breathe {
+    0%,
+    100% {
+      opacity: 0.35;
+      transform: scale(0.94);
+      filter: drop-shadow(0 0 0 transparent);
+    }
+    50% {
+      opacity: 1;
+      transform: scale(1.04);
+      filter: drop-shadow(0 0 6px color-mix(in srgb, var(--pact-focus) 55%, transparent));
+    }
+  }
+
+  .pact-globe-breathe {
+    animation: pact-globe-breathe 1.8s ease-in-out infinite;
+  }
 }
 
 /* Gentle displacement-free reduced motion: 80–120ms opacity fades while zeroing transforms/scale */
@@ -575,5 +593,12 @@
     animation: none !important;
     opacity: 0.85;
     transform: none;
+  }
+
+  .pact-globe-breathe {
+    animation: none !important;
+    opacity: 0.85;
+    transform: none;
+    filter: none;
   }
 }

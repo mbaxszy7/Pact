@@ -10,6 +10,7 @@ import {
   type ExternalEditorOpenResult,
 } from '@pact/contracts'
 
+import { WorkspaceHostScope } from '../../app/remote-host-scope'
 import { OpenInSplitButton } from './OpenInSplitButton'
 
 type ListInstalledEditorsFn = NonNullable<DesktopBridge['listInstalledEditors']>
@@ -225,5 +226,20 @@ describe('OpenInSplitButton', () => {
     fireEvent.click(trigger)
     fireEvent.click(screen.getByRole('menuitem', { name: 'Zed' }))
     await waitFor(() => expect(onNotice).toHaveBeenCalledWith('Zed binary not found.'))
+  })
+
+  it('hides local external editor controls and skips editor detection on remote hosts', () => {
+    const listInstalledEditors = vi.fn<ListInstalledEditorsFn>()
+    const openInEditor = vi.fn<OpenInEditorFn>()
+    vi.stubGlobal('pact', { listInstalledEditors, openInEditor })
+
+    const { container } = render(
+      <WorkspaceHostScope hostKey="remote:host-mac-studio">
+        <OpenInSplitButton projectId={PROJECT_ID} targetKind="file" relativePath="src/a.ts" />
+      </WorkspaceHostScope>,
+    )
+
+    expect(container.querySelector('button')).toBeNull()
+    expect(listInstalledEditors).not.toHaveBeenCalled()
   })
 })

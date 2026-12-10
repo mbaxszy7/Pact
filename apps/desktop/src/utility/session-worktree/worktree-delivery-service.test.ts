@@ -992,4 +992,39 @@ describe('WorktreeDeliveryService — admission guards, crash reconciliation, an
     expect(afterRecoveredUndo.mergedAt).toBeNull()
     expect(afterRecoveredUndo.lastMainDeliveryAt).toBe(crashUndoAt)
   })
+
+  it('blocks remoteRestricted worktree commit and squash merge when sensitive files (.env) are touched', async () => {
+    const f = await createDeliveryFixture({ branchName: 'feat/remote-env-block' })
+    const wtPath = f.worktree.canonicalPath
+    writeFileSync(join(wtPath, '.env'), 'API_KEY=secret\n', 'utf8')
+
+    // 1. Remote commit refuses to stage/commit restricted .env file
+    const remoteCommit = await f.service.commitWorktree(
+      {
+        sessionId: f.sessionId,
+        message: 'Should be blocked remotely',
+        expectedWorktreeId: f.worktree.id,
+      },
+      { remoteRestricted: true },
+    )
+    expect(remoteCommit).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+
+    // 2. Local commit succeeds, then remote squash merge refuses because diff touches .env
+    unwrapOk(
+      await f.service.commitWorktree({
+        sessionId: f.sessionId,
+        message: 'Local commit with env',
+        expectedWorktreeId: f.worktree.id,
+      }),
+    )
+    const remoteSquash = await f.service.squashMergeWorktree(
+      {
+        sessionId: f.sessionId,
+        message: 'Should block remote squash',
+        expectedWorktreeId: f.worktree.id,
+      },
+      { remoteRestricted: true },
+    )
+    expect(remoteSquash).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+  })
 })

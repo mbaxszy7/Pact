@@ -5,6 +5,7 @@ export const enSettingsShellCatalog = {
   'settings.nav.aria_label': 'Settings navigation',
   'settings.nav.default_session': 'Default session',
   'settings.nav.appearance': 'Appearance',
+  'settings.nav.remote_control': 'Remote control',
   'settings.nav.about_updates': 'About & updates',
   'settings.nav.update_badge': 'Update',
 
@@ -433,6 +434,138 @@ export const enSettingsShellCatalog = {
   'native_ui.quit.progress_exiting': 'Exiting…',
   'native_ui.quit.error_confirm': 'Couldn’t confirm your choice. Try again.',
   'native_ui.toast.dismiss_aria': 'Dismiss notification',
+
+  // Remote control settings
+  'remote_control.title': 'Remote control',
+  'remote_control.subtitle':
+    'Collaborate on Pact workspaces across your computers using your own end-to-end encrypted relay server.',
+  'remote_control.loading': 'Loading remote control settings…',
+  'remote_control.load_error': 'Couldn’t load remote control settings.',
+  'remote_control.retry': 'Retry',
+  'remote_control.relay.title': 'Relay server',
+  'remote_control.relay.status_unconfigured': 'Not configured',
+  'remote_control.relay.status_connected': 'Connected',
+  'remote_control.relay.status_saved': 'Saved',
+  'remote_control.relay.url_label': 'Relay URL (required)',
+  'remote_control.relay.url_placeholder': 'wss://relay.example.com/v1',
+  'remote_control.relay.token_label': 'Access token (optional)',
+  'remote_control.relay.token_placeholder': 'Matches PACT_RELAY_TOKEN',
+  'remote_control.relay.token_saved_placeholder': 'Saved (leave blank to keep current)',
+  'remote_control.relay.test_save': 'Test & save',
+  'remote_control.relay.testing': 'Testing…',
+  'remote_control.relay.edit': 'Edit',
+  'remote_control.relay.cancel': 'Cancel',
+  'remote_control.relay.clear': 'Clear',
+  'remote_control.relay.url_error':
+    'Enter a relay URL starting with wss:// (ws://localhost allowed for local development).',
+  'remote_control.gate_hint': 'Configure your relay server above first.',
+  'remote_control.host.title': 'Allow remote connections to this computer',
+  'remote_control.host.description':
+    'Authorized Pact Desktop devices can collaborate on your projects and sessions. Turning this off or quitting disconnects immediately.',
+  'remote_control.host.status_off': 'Off',
+  'remote_control.host.status_connecting': 'Connecting…',
+  'remote_control.host.status_ready': 'On',
+  'remote_control.host.status_online_count': {
+    one: 'On · {count} online',
+    other: 'On · {count} online',
+  },
+  'remote_control.host.e2ee_badge': 'End-to-end encrypted',
+  'remote_control.host.pair_title': 'Authorize another computer',
+  'remote_control.host.pair_desc':
+    'Generate a single-use pairing code and enter it in “Add remote device” on the other computer.',
+  'remote_control.host.show_code': 'Show pairing code',
+  'remote_control.host.device_connected': 'Connected',
+  'remote_control.host.device_connected_rtt': 'Connected · {ms} ms',
+  'remote_control.host.device_offline': 'Offline',
+  'remote_control.host.disconnect': 'Disconnect',
+  'remote_control.host.remove': 'Remove',
+  'remote_control.devices.title': 'Remote devices',
+  'remote_control.devices.description':
+    'Added computers appear in your sidebar as “Remote control - Name”.',
+  'remote_control.devices.add_button': 'Add remote device',
+  'remote_control.devices.empty':
+    'No remote devices added yet. Click “Add remote device” to connect with a pairing code.',
+  'remote_control.devices.remote_prefix': 'Remote control - {name}',
+  'remote_control.devices.state_connected': 'Online',
+  'remote_control.devices.state_connected_rtt': 'Online · {ms} ms',
+  'remote_control.devices.state_reconnecting': 'Reconnecting…',
+  'remote_control.devices.state_offline': 'Offline',
+  'remote_control.pair_modal.title': 'Pairing code for this computer',
+  'remote_control.pair_modal.close_aria': 'Close pairing dialog',
+  'remote_control.pair_modal.code_tip':
+    'On your other computer, click “Add remote device” and enter this code (single-use, 5 min):',
+  'remote_control.pair_modal.copy_code': 'Copy code',
+  'remote_control.pair_modal.copied': 'Copied',
+  'remote_control.pair_modal.remaining': '{time} remaining',
+  'remote_control.pair_modal.waiting': 'Waiting for the other computer to enter this code…',
+  'remote_control.pair_modal.sas_prompt':
+    '“{name}” wants to pair. Click the 6-digit code matching its screen:',
+  'remote_control.pair_modal.sas_warning':
+    'Picking a different code immediately cancels this pairing for safety.',
+  'remote_control.pair_modal.verified': 'Verified! Authorized “{name}”.',
+  'remote_control.pair_modal.failed': 'Security code mismatch. Pairing cancelled for safety.',
+  'remote_control.pair_modal.expired': 'Pairing code expired. Generate a new code to try again.',
+  'remote_control.pair_modal.done': 'Done',
+  'remote_control.pair_modal.regenerate': 'Generate new code',
+  'remote_control.add_modal.title': 'Add remote device',
+  'remote_control.add_modal.close_aria': 'Close add remote device dialog',
+  'remote_control.add_modal.description':
+    'Enter the pairing code from “Settings → Remote control → Show pairing code” on the other computer:',
+  'remote_control.add_modal.placeholder': 'K7M9-482913',
+  'remote_control.add_modal.cancel': 'Cancel',
+  'remote_control.add_modal.connect': 'Connect',
+  'remote_control.add_modal.connecting': 'Connecting…',
+  'remote_control.add_modal.sas_title': 'Confirm this 6-digit code on “{name}”:',
+  'remote_control.add_modal.sas_waiting':
+    'Select the matching code on the other computer to finish pairing.',
+  'remote_control.add_modal.completed': 'Added “{name}” to your remote devices.',
+  'remote_control.add_modal.invalid_code': 'Enter a valid pairing code in XXXX-NNNNNN format.',
+  'remote_control.relay.token_error':
+    'Access token cannot contain spaces or exceed 256 characters.',
+  'remote_control.relay.error.host_not_allowed':
+    'This computer is not listed in the relay server’s allowed host IDs.',
+  'remote_control.relay.error.unauthorized':
+    'Relay access token was rejected. Check your token and try again.',
+  'remote_control.relay.error.monthly_limit': 'Relay monthly bandwidth limit has been reached.',
+  'remote_control.relay.error.connection_failed':
+    'Could not connect to the relay server. Check your network and relay URL.',
+  'remote_control.storage_warning.unavailable':
+    'System credential encryption is unavailable; remote keys stay in memory for this session only.',
+  'remote_control.storage_warning.insecure_keychain':
+    'Secure system keyring is unavailable; remote keys stay in memory for this session only.',
+  'remote_control.storage_warning.encryption_failed':
+    'Could not encrypt remote keys with system storage; keys stay in memory for this session only.',
+  'remote_control.pair_error.mismatch': 'Security code mismatch. Pairing cancelled for safety.',
+  'remote_control.pair_error.expired': 'Pairing code expired. Generate a new code to try again.',
+  'remote_control.pair_error.invalid_code':
+    'Pairing code did not match. Check the code and generate a new one.',
+  'remote_control.pair_error.relay_disconnected':
+    'Connection closed before pairing finished. Please try again.',
+  'remote_control.pair_error.device_limit': 'Maximum paired device limit reached.',
+  'remote_control.pair_error.self_pairing': 'Cannot pair a computer with itself.',
+  'remote_control.pair_error.signature_failed':
+    'Device identity verification failed. Please generate a new pairing code.',
+  'remote_control.pair_error.timeout':
+    'Pairing timed out. Generate a new pairing code on the host computer.',
+  'remote_control.pair_error.connection_failed':
+    'Could not connect to the relay server. Check your relay settings.',
+  'remote_control.pair_error.rejected': 'Pairing was rejected by the relay or host computer.',
+  'remote_control.pair_error.protocol_error':
+    'Unexpected pairing response. Make sure both computers run compatible Pact versions.',
+  'remote_control.sidebar.loading': 'Connecting to {name}…',
+  'remote_control.sidebar.empty': 'No projects on this computer yet.',
+  'remote_control.sidebar.offline': 'Unable to reach {name}.',
+  'remote_control.sidebar.retry': 'Retry',
+  'remote_control.sidebar.status_online': 'Online',
+  'remote_control.sidebar.status_reconnecting': 'Reconnecting…',
+  'remote_control.sidebar.status_disconnected': 'Disconnected',
+  'remote_control.sidebar.status_offline': 'Offline',
+  'remote_control.sidebar.reconnect': 'Reconnect',
+  'remote_control.composer.reconnecting': 'Reconnecting to {name}…',
+  'remote_control.composer.connecting': 'Connecting to {name}…',
+  'remote_control.composer.disconnected': 'Remote device {name} is disconnected',
+  'remote_control.error.switched_host':
+    'Switched away from the remote computer before confirming the saved state.',
 } as const
 
 export type SettingsShellCatalog = typeof enSettingsShellCatalog

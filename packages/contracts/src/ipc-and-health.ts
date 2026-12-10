@@ -172,6 +172,23 @@ export const IPC_CHANNELS = {
   projectScriptRun: 'pact:project-scripts:run',
   workspaceSearch: 'pact:workspace-search:query',
   workspaceSearchFiles: 'pact:workspace-search:files',
+  remoteControlGetStatus: 'pact:remote-control:get-status',
+  remoteControlChanged: 'pact:remote-control:changed',
+  remoteControlSaveRelay: 'pact:remote-control:save-relay',
+  remoteControlClearRelay: 'pact:remote-control:clear-relay',
+  remoteControlSetHostEnabled: 'pact:remote-control:set-host-enabled',
+  remoteControlStartPairing: 'pact:remote-control:start-pairing',
+  remoteControlCancelPairing: 'pact:remote-control:cancel-pairing',
+  remoteControlConfirmPairingSas: 'pact:remote-control:confirm-pairing-sas',
+  remoteControlDisconnectClient: 'pact:remote-control:disconnect-client',
+  remoteControlRevokeClient: 'pact:remote-control:revoke-client',
+  remoteControlPairWithHost: 'pact:remote-control:pair-with-host',
+  remoteControlCancelClientPairing: 'pact:remote-control:cancel-client-pairing',
+  remoteControlDisconnectHost: 'pact:remote-control:disconnect-host',
+  remoteControlRemoveHost: 'pact:remote-control:remove-host',
+  remoteControlActivateHost: 'pact:remote-control:activate-host',
+  remoteControlSetSidebarOrder: 'pact:remote-control:set-sidebar-order',
+  remoteControlReadHostCatalog: 'pact:remote-control:read-host-catalog',
 } as const
 
 export const appErrorSchema = z.object({

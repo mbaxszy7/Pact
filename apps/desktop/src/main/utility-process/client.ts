@@ -262,8 +262,12 @@ export interface UtilityProcessClient {
   readWorkspaceChanges(input: WorkspaceChangesReadInput): Promise<RpcResult<WorkspaceChangesPage>>
   readWorkspaceChangeFile(
     input: WorkspaceChangeFileReadInput,
+    remoteRestricted?: boolean,
   ): Promise<RpcResult<WorkspaceChangeFilePreview>>
-  undoWorkspaceChanges(input: WorkspaceChangesUndoInput): Promise<RpcResult<ConversationPatch>>
+  undoWorkspaceChanges(
+    input: WorkspaceChangesUndoInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<ConversationPatch>>
   listSessionCheckpoints?(
     input: SessionCheckpointsListInput,
   ): Promise<RpcResult<SessionCheckpointsList>>
@@ -272,17 +276,21 @@ export interface UtilityProcessClient {
   ): Promise<RpcResult<SessionCheckpointRestorePreview>>
   restoreSessionCheckpoint?(
     input: SessionCheckpointRestoreInput,
+    remoteRestricted?: boolean,
   ): Promise<RpcResult<SessionCheckpointRestoreResult>>
   restoreAndForkSessionCheckpoint?(
     input: SessionCheckpointRestoreAndForkInput,
+    remoteRestricted?: boolean,
   ): Promise<RpcResult<SessionCheckpointRestoreAndForkResult>>
   readSessionDiff?(input: SessionDiffReadInput): Promise<RpcResult<SessionDiffPage>>
   readSessionDiffFile?(
     input: SessionDiffFileReadInput,
+    remoteRestricted?: boolean,
   ): Promise<RpcResult<WorkspaceChangeFilePreview>>
   readWorkingTreeDiff?(input: WorkingTreeDiffReadInput): Promise<RpcResult<WorkingTreeDiffPage>>
   readWorkingTreeDiffFile?(
     input: WorkingTreeDiffFileReadInput,
+    remoteRestricted?: boolean,
   ): Promise<RpcResult<WorkspaceChangeFilePreview>>
   getPreferredEditor?(): Promise<RpcResult<PersistableExternalEditorId | null>>
   setPreferredEditor?(
@@ -299,15 +307,23 @@ export interface UtilityProcessClient {
   ): Promise<RpcResult<SessionWorktreeMutationResult>>
   recreateSessionWorktree?(
     input: SessionWorktreeRecreateInput,
+    remoteRestricted?: boolean,
   ): Promise<RpcResult<SessionWorktreeMutationResult>>
   inspectWorktreeDelivery?(
     input: WorktreeDeliveryInspectInput,
   ): Promise<RpcResult<WorktreeDeliveryStatus>>
-  commitWorktree?(input: WorktreeCommitInput): Promise<RpcResult<WorktreeCommitResult>>
+  commitWorktree?(
+    input: WorktreeCommitInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<WorktreeCommitResult>>
   squashMergeWorktree?(
     input: WorktreeSquashMergeInput,
+    remoteRestricted?: boolean,
   ): Promise<RpcResult<WorktreeSquashMergeResult>>
-  undoWorktreeMerge?(input: WorktreeUndoMergeInput): Promise<RpcResult<WorktreeUndoMergeResult>>
+  undoWorktreeMerge?(
+    input: WorktreeUndoMergeInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<WorktreeUndoMergeResult>>
 
   getNativePresence(): Promise<RpcResult<NativePresenceSnapshot>>
   readNativeAttention(input: NativeAttentionReadInput): Promise<RpcResult<NativeAttentionPage>>
@@ -415,7 +431,10 @@ export interface UtilityProcessClient {
     input: SessionSettingsSaveInput,
   ): Promise<RpcResult<SessionSettingsSaveResult>>
   cancelSkillCatalog(sessionId: string): Promise<RpcResult<{ ready: true }>>
-  readSkillDocument(input: SkillDocumentRead): Promise<RpcResult<SkillDocument>>
+  readSkillDocument(
+    input: SkillDocumentRead,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<SkillDocument>>
   cancelSkillDocument(requestId: string): Promise<RpcResult<{ ready: true }>>
   readSkillCatalog(input: SkillCatalogRead): Promise<RpcResult<SkillCatalogPage>>
   actOnCollaboration(input: CollaborationActionInput): Promise<RpcResult<ConversationPatch>>
@@ -467,6 +486,7 @@ export interface UtilityProcessClient {
   resolveCommentSource(
     sessionId: string,
     commentId: string,
+    remoteRestricted?: boolean,
   ): Promise<RpcResult<CommentSourceResolution>>
   retryConversationRun(input: ConversationRetryInput): Promise<RpcResult<ConversationPatch>>
   rebuildNativeContext(input: NativeContextRebuildInput): Promise<RpcResult<ConversationPatch>>
@@ -493,7 +513,10 @@ export interface UtilityProcessClient {
   subscribeSessionNotifications?(listener: (event: SessionNotificationEvent) => void): () => void
   subscribeSessionCatalogPush?(listener: (event: SessionCatalogPushEvent) => void): () => void
   readProjectFile(input: ProjectFileReadInput): Promise<RpcResult<ProjectFile>>
-  readProjectImage(input: ProjectImageReadInput): Promise<RpcResult<ProjectImage>>
+  readProjectImage(
+    input: ProjectImageReadInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<ProjectImage>>
   listTerminals(input: TerminalListInput): Promise<RpcResult<TerminalListResult>>
   createTerminal(input: TerminalCreateInput): Promise<RpcResult<TerminalSummary>>
   setTerminalVisibility(
@@ -883,9 +906,16 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
       'Unexpected Project file response.',
     )
   }
-  readProjectImage(input: ProjectImageReadInput): Promise<RpcResult<ProjectImage>> {
+  readProjectImage(
+    input: ProjectImageReadInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<ProjectImage>> {
     return this.transport.callResult(
-      { type: 'project-image.read.request', input },
+      {
+        type: 'project-image.read.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
       'project-image.response',
       WORKSPACE_OPERATION_TIMEOUT_MS,
       'Unexpected Project image response.',
@@ -1214,9 +1244,16 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
       'Unexpected Skill catalog reply.',
     )
   }
-  readSkillDocument(input: SkillDocumentRead): Promise<RpcResult<SkillDocument>> {
+  readSkillDocument(
+    input: SkillDocumentRead,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<SkillDocument>> {
     return this.transport.callResult(
-      { type: 'skill-document.read.request', input },
+      {
+        type: 'skill-document.read.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
       'skill-document.read.response',
       SKILL_OPERATION_TIMEOUT_MS,
       'Unexpected Skill document reply.',
@@ -1445,9 +1482,15 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
   resolveCommentSource(
     sessionId: string,
     commentId: string,
+    remoteRestricted?: boolean,
   ): Promise<RpcResult<CommentSourceResolution>> {
     return this.transport.callResult(
-      { type: 'comment-source.resolve.request', sessionId, commentId },
+      {
+        type: 'comment-source.resolve.request',
+        sessionId,
+        commentId,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
       'comment-source.response',
       WORKSPACE_OPERATION_TIMEOUT_MS,
       'Unexpected Comment response.',
@@ -1535,17 +1578,29 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
   }
   readWorkspaceChangeFile(
     input: WorkspaceChangeFileReadInput,
+    remoteRestricted?: boolean,
   ): Promise<RpcResult<WorkspaceChangeFilePreview>> {
     return this.transport.callResult(
-      { type: 'workspace-changes.file-read.request', input },
+      {
+        type: 'workspace-changes.file-read.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
       'workspace-changes.file-response',
       WORKSPACE_IPC_READ_TIMEOUT_MS,
       'Unexpected saved preview response.',
     )
   }
-  undoWorkspaceChanges(input: WorkspaceChangesUndoInput): Promise<RpcResult<ConversationPatch>> {
+  undoWorkspaceChanges(
+    input: WorkspaceChangesUndoInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<ConversationPatch>> {
     return this.transport.callPatch(
-      { type: 'workspace-changes.undo.request', input },
+      {
+        type: 'workspace-changes.undo.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
       WORKSPACE_UNDO_TIMEOUT_MS,
     )
   }
@@ -1571,9 +1626,14 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
   }
   restoreSessionCheckpoint(
     input: SessionCheckpointRestoreInput,
+    remoteRestricted?: boolean,
   ): Promise<RpcResult<SessionCheckpointRestoreResult>> {
     return this.transport.callUncertain(
-      { type: 'session-checkpoints.restore.request', input },
+      {
+        type: 'session-checkpoints.restore.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
       'session-checkpoints.restore.response',
       WORKSPACE_IPC_RESTORE_TIMEOUT_MS,
       'Unexpected checkpoint restore response.',
@@ -1582,9 +1642,14 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
   }
   restoreAndForkSessionCheckpoint(
     input: SessionCheckpointRestoreAndForkInput,
+    remoteRestricted?: boolean,
   ): Promise<RpcResult<SessionCheckpointRestoreAndForkResult>> {
     return this.transport.callUncertain(
-      { type: 'session-checkpoints.restore-and-fork.request', input },
+      {
+        type: 'session-checkpoints.restore-and-fork.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
       'session-checkpoints.restore-and-fork.response',
       WORKSPACE_IPC_RESTORE_AND_FORK_TIMEOUT_MS,
       'Unexpected restore-and-fork response.',
@@ -1601,9 +1666,14 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
   }
   readSessionDiffFile(
     input: SessionDiffFileReadInput,
+    remoteRestricted?: boolean,
   ): Promise<RpcResult<WorkspaceChangeFilePreview>> {
     return this.transport.callResult(
-      { type: 'session-diff.file-read.request', input },
+      {
+        type: 'session-diff.file-read.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
       'workspace-changes.file-response',
       WORKSPACE_IPC_READ_TIMEOUT_MS,
       'Unexpected session diff file response.',
@@ -1619,9 +1689,14 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
   }
   readWorkingTreeDiffFile(
     input: WorkingTreeDiffFileReadInput,
+    remoteRestricted?: boolean,
   ): Promise<RpcResult<WorkspaceChangeFilePreview>> {
     return this.transport.callResult(
-      { type: 'working-tree-diff.file-read.request', input },
+      {
+        type: 'working-tree-diff.file-read.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
       'workspace-changes.file-response',
       WORKSPACE_IPC_READ_TIMEOUT_MS,
       'Unexpected working tree diff file response.',
@@ -1678,9 +1753,14 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
   }
   recreateSessionWorktree(
     input: SessionWorktreeRecreateInput,
+    remoteRestricted?: boolean,
   ): Promise<RpcResult<SessionWorktreeMutationResult>> {
     return this.transport.callUncertain(
-      { type: 'session-worktree.recreate.request', input },
+      {
+        type: 'session-worktree.recreate.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
       'session-worktree.recreate.response',
       WORKTREE_IPC_TIMEOUT_MS,
       'Unexpected worktree recreate response.',
@@ -1697,9 +1777,16 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
       'Unexpected worktree delivery response.',
     )
   }
-  commitWorktree(input: WorktreeCommitInput): Promise<RpcResult<WorktreeCommitResult>> {
+  commitWorktree(
+    input: WorktreeCommitInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<WorktreeCommitResult>> {
     return this.transport.callUncertain(
-      { type: 'worktree-delivery.commit.request', input },
+      {
+        type: 'worktree-delivery.commit.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
       'worktree-delivery.commit.response',
       WORKTREE_IPC_TIMEOUT_MS,
       'Unexpected worktree commit response.',
@@ -1708,18 +1795,30 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
   }
   squashMergeWorktree(
     input: WorktreeSquashMergeInput,
+    remoteRestricted?: boolean,
   ): Promise<RpcResult<WorktreeSquashMergeResult>> {
     return this.transport.callUncertain(
-      { type: 'worktree-delivery.squash-merge.request', input },
+      {
+        type: 'worktree-delivery.squash-merge.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
       'worktree-delivery.squash-merge.response',
       WORKTREE_IPC_TIMEOUT_MS,
       'Unexpected squash merge response.',
       'Squash merge timed out before confirmation. Recheck status before retrying.',
     )
   }
-  undoWorktreeMerge(input: WorktreeUndoMergeInput): Promise<RpcResult<WorktreeUndoMergeResult>> {
+  undoWorktreeMerge(
+    input: WorktreeUndoMergeInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<WorktreeUndoMergeResult>> {
     return this.transport.callUncertain(
-      { type: 'worktree-delivery.undo-merge.request', input },
+      {
+        type: 'worktree-delivery.undo-merge.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
       'worktree-delivery.undo-merge.response',
       WORKTREE_IPC_TIMEOUT_MS,
       'Unexpected undo merge response.',

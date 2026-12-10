@@ -268,6 +268,7 @@ async function bootstrap(): Promise<void> {
     (event) => diagnostics?.record(event),
     lastExitNotice,
     localeSettings,
+    app.getPath('userData'),
   )
 
   app.on('browser-window-created', (_, window) => {

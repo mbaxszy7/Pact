@@ -238,6 +238,9 @@ importers:
       '@pact/persistence':
         specifier: workspace:*
         version: link:../../packages/persistence
+      '@pact/remote-relay':
+        specifier: workspace:*
+        version: link:../../packages/remote-relay
       '@tanstack/react-query':
         specifier: 5.102.8
         version: 5.102.8(react@19.3.0)
@@ -394,6 +397,8 @@ importers:
       tsx:
         specifier: 4.23.13
         version: 4.23.13
+
+  packages/remote-relay: {}
 
 packages:
 

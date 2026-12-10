@@ -24,6 +24,7 @@ export interface WorkspaceSearchNavigationDeps {
   selectedSessionId: string | undefined
   selectedSessionIdRef: React.RefObject<string | undefined>
   catalogSessions: readonly CollaborationSession[]
+  isRemoteActive?: boolean | undefined
   residentMessages?: readonly ConversationMessageSummary[] | undefined
   userSelectionEpochRef: React.RefObject<number>
   inspectorNavigationEpochRef?: React.RefObject<number> | undefined
@@ -108,6 +109,7 @@ export function useWorkspaceSearchNavigation(
         deps.selectSession(cached.id, {
           projectId: cached.projectId,
           sidebarHidden: cached.sidebarHidden,
+          ...(deps.isRemoteActive ? { skipOpenedRecord: true } : {}),
         })
         const epoch = deps.userSelectionEpochRef.current
         const inspectorEpoch = deps.inspectorNavigationEpochRef?.current
@@ -119,6 +121,15 @@ export function useWorkspaceSearchNavigation(
         })
         return
       }
+      if (deps.isRemoteActive) {
+        deps.showWarning(t('search.nav.session_unavailable'))
+        return
+      }
+    }
+
+    if (deps.isRemoteActive) {
+      deps.showWarning(t('search.nav.side_chat_unavailable'))
+      return
     }
 
     const epoch = deps.beginUserSelection()

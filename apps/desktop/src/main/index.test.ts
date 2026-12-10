@@ -14,6 +14,7 @@ const harness = vi.hoisted(() => {
     isPackaged: false,
     dock: undefined as { setIcon: (icon: unknown) => void } | undefined,
     getPreferredSystemLanguages: vi.fn<() => string[]>(() => ['en-US']),
+    getPath: vi.fn<(name: string) => string>(() => '/tmp/pact-index-test-userdata'),
     setName: vi.fn<(name: string) => void>(),
     setAppUserModelId: vi.fn<(id: string) => void>(),
     requestSingleInstanceLock: vi.fn<(launch?: unknown) => boolean>(() => true),

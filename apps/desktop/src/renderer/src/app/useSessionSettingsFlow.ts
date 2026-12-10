@@ -4,8 +4,10 @@ import { useRef, useState } from 'react'
 import {
   resolveConfiguredAgents,
   type AppInfo,
+  type CollaborationSession,
   type DefaultSessionSettings,
   type DefaultSessionSettingsEditorState,
+  type Project,
   type ProjectCatalogState,
   type RuntimeAgentId,
   type RuntimePreparation,
@@ -200,6 +202,7 @@ export function useSessionSettingsFlow({
   onPrepareCreation,
   onPrepareSessionSettings,
   onNotice,
+  remoteContext,
 }: {
   sessionWorkspace: SessionWorkspaceFlow
   userSelectionEpochRef: React.RefObject<number>
@@ -213,6 +216,11 @@ export function useSessionSettingsFlow({
   onPrepareCreation: () => void
   onPrepareSessionSettings: () => void
   onNotice?: (message: string) => void
+  remoteContext?: {
+    readonly isRemoteActive: boolean
+    readonly remoteProjects: readonly Project[]
+    readonly onRemoteSessionCreated: (session: CollaborationSession) => void
+  }
 }): SessionSettingsFlow {
   const queryClient = useQueryClient()
   const [creatingProjectId, setCreatingProjectId] = useState<string | undefined>()
@@ -260,14 +268,22 @@ export function useSessionSettingsFlow({
       options,
     )
     if (!created || created.status === 'archived') return false
-    const currentProjects = queryClient.getQueryData<ProjectCatalogState>(
-      projectCatalogQueryKeys.catalog,
-    )
-    if (!currentProjects?.projects.some((project) => project.id === projectId)) return false
+    const isRemote = Boolean(remoteContext?.isRemoteActive)
+    if (isRemote) {
+      if (!remoteContext?.remoteProjects.some((project) => project.id === projectId)) return false
+      remoteContext.onRemoteSessionCreated(created)
+    } else {
+      const currentProjects = queryClient.getQueryData<ProjectCatalogState>(
+        projectCatalogQueryKeys.catalog,
+      )
+      if (!currentProjects?.projects.some((project) => project.id === projectId)) return false
+    }
     if (selectionEpoch !== userSelectionEpochRef.current) {
-      void sessionWorkspace
-        .loadPage({ projectId, scope: sessionScope(created) })
-        .catch(() => undefined)
+      if (!isRemote) {
+        void sessionWorkspace
+          .loadPage({ projectId, scope: sessionScope(created) })
+          .catch(() => undefined)
+      }
       return true
     }
     setNativeAttentionOpen(false)
@@ -280,8 +296,10 @@ export function useSessionSettingsFlow({
     setSelectedProjectId(projectId)
     sessionWorkspace.retainSelected(created.id)
     setSelectedSessionId(created.id)
-    requestSessionLocation(projectId, created.id)
-    recordSessionOpened(created.id, openingId)
+    if (!isRemote) {
+      requestSessionLocation(projectId, created.id)
+      recordSessionOpened(created.id, openingId)
+    }
     return true
   }
 
@@ -308,9 +326,11 @@ export function useSessionSettingsFlow({
   ): Promise<void> => {
     if (quickCreatingRef.current) return
     const selectionEpoch = beginUserSelection()
-    const project = queryClient
-      .getQueryData<ProjectCatalogState>(projectCatalogQueryKeys.catalog)
-      ?.projects.find((item) => item.id === projectId)
+    const project = remoteContext?.isRemoteActive
+      ? remoteContext.remoteProjects.find((item) => item.id === projectId)
+      : queryClient
+          .getQueryData<ProjectCatalogState>(projectCatalogQueryKeys.catalog)
+          ?.projects.find((item) => item.id === projectId)
 
     // Projects with saved custom session defaults create a session directly in one click;
     // any load/validation error falls back cleanly to the SessionCreationView form.

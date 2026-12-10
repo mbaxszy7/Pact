@@ -39,6 +39,7 @@ import {
   type SkillSelection,
 } from '@pact/contracts'
 
+import type { RemoteControlFlow } from '../../app/useRemoteControl'
 import type {
   CreateFileCommentOptions,
   WorkspaceChangesNavigationGuard,
@@ -60,6 +61,7 @@ import type {
 import type { NavigationIntent } from './ProjectNavigation'
 import type { SessionCreateOptions, SessionWorkspaceFlow } from './useSessionWorkspace'
 
+import { WorkspaceHostScope } from '../../app/remote-host-scope'
 import { useI18n } from '../../i18n/LocaleProvider'
 import {
   CheckpointRestoreModal,
@@ -85,6 +87,7 @@ import {
   type WorktreeDeliveryController,
 } from '../project-file/WorktreeDeliveryModals'
 import { WorkspaceSearchModal } from '../search/WorkspaceSearchModal'
+import { AddRemoteDeviceModal } from '../settings/remote-control/PairingModals'
 import { SessionSettingsPanel } from '../settings/session/SessionSettingsPanel'
 import {
   ProjectScriptsModal,
@@ -101,6 +104,7 @@ import {
 import { ContextInspector, type ContextInspectorTab } from './ContextInspector'
 import { ConversationErrorBoundary } from './ConversationErrorBoundary'
 import { ProjectNavigation } from './ProjectNavigation'
+import { RemoteComposerConnectionNotice } from './RemoteWorkspaceBanner'
 import { SessionCreationView } from './SessionCreationView'
 import { SessionHeader } from './SessionHeader'
 import { SettingsNavigation, type SettingsPage } from './SettingsNavigation'
@@ -150,6 +154,13 @@ interface WorkspaceViewProps {
   error?: string | undefined
   sessionError?: string | undefined
   updateAvailable?: boolean
+  remoteControlActive?: boolean
+  remoteControl?: RemoteControlFlow | undefined
+  onSelectRemoteSession?:
+    | ((hostId: string, projectId: string, sessionId: string) => void)
+    | undefined
+  onStartRemoteSession?: ((hostId: string, projectId: string) => void) | undefined
+  onSwitchToLocalHost?: (() => void) | undefined
   settingsPage: SettingsPage
   settingsView?: ReactNode
   projectDefaultsView?: ReactNode
@@ -364,17 +375,31 @@ interface InspectorSyncSignals {
 
 export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   const { t } = useI18n()
-  const selectedSession = props.sessions.find(
-    (session) => session.id === props.selectedSessionId && session.status !== 'archived',
-  )
-  const selectedProject = props.projects.find(
-    (project) => project.id === selectedSession?.projectId,
-  )
-  const creatingProject = props.projects.find((project) => project.id === props.creatingProjectId)
-  const activeProject =
-    props.projects.find((project) => project.id === props.selectedProjectId) ??
-    selectedProject ??
-    props.projects.at(0)
+  const [sidebarAddRemoteOpen, setSidebarAddRemoteOpen] = useState(false)
+  const remoteActive = Boolean(props.remoteControl?.isRemoteActive)
+  const remoteSessions = props.remoteControl?.remoteCatalog?.sessions ?? []
+  const remoteProjects = props.remoteControl?.remoteCatalog?.projects ?? []
+  const selectedSession =
+    (remoteActive
+      ? remoteSessions.find(
+          (session) => session.id === props.selectedSessionId && session.status !== 'archived',
+        )
+      : undefined) ??
+    props.sessions.find(
+      (session) => session.id === props.selectedSessionId && session.status !== 'archived',
+    )
+  const selectedProject =
+    (remoteActive
+      ? remoteProjects.find((project) => project.id === selectedSession?.projectId)
+      : undefined) ?? props.projects.find((project) => project.id === selectedSession?.projectId)
+  const creatingProject = remoteActive
+    ? remoteProjects.find((project) => project.id === props.creatingProjectId)
+    : props.projects.find((project) => project.id === props.creatingProjectId)
+  const activeProject = remoteActive
+    ? (remoteProjects.find((project) => project.id === props.selectedProjectId) ?? selectedProject)
+    : (props.projects.find((project) => project.id === props.selectedProjectId) ??
+      selectedProject ??
+      props.projects.at(0))
 
   const [planPane, setPlanPane] = useState<{
     sessionId: string
@@ -774,15 +799,16 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     })
   }, [])
 
+  const localScopedProjectId = remoteActive ? undefined : activeProject?.id
   const workspaceTerminals = useWorkspaceTerminals(
-    activeProject?.id,
+    localScopedProjectId,
     restoreFocusAfterTerminalCollapse,
   )
   const terminalsByProjectRef = useRef(workspaceTerminals.terminalsByProject)
   useLayoutEffect(() => {
     terminalsByProjectRef.current = workspaceTerminals.terminalsByProject
   }, [workspaceTerminals.terminalsByProject])
-  const projectScripts = useProjectScripts(activeProject?.id)
+  const projectScripts = useProjectScripts(localScopedProjectId)
   const runningScriptRef = useRef(false)
   const fixingErrorRef = useRef(false)
   const selectedSessionIdRef = useRef(selectedSession?.id)
@@ -942,7 +968,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     }
   }, [props.projects, workspaceTerminals])
 
-  const activeTerminalProjectId = activeProject?.id
+  const activeTerminalProjectId = remoteActive ? undefined : activeProject?.id
   const activeTerminalList = activeTerminalProjectId
     ? (workspaceTerminals.terminalsByProject[activeTerminalProjectId] ?? [])
     : []
@@ -1276,7 +1302,12 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     ],
   )
 
-  const navigationAvailable = Boolean(props.settingsPage || props.projects.length > 0)
+  const navigationAvailable = Boolean(
+    props.settingsPage ||
+    props.projects.length > 0 ||
+    (props.remoteControl?.status?.relayConfigured &&
+      props.remoteControl.status.addedHosts.length > 0),
+  )
   const [navigationVisible, setNavigationVisible] = useState(navigationAvailable)
 
   const isSessionNativeRecoveryLocked = (ownerSessionId: string | undefined): boolean => {
@@ -1491,6 +1522,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
           props.settingsPage ? (
             <SettingsNavigation
               updateAvailable={props.updateAvailable ?? false}
+              remoteControlActive={props.remoteControlActive ?? false}
               settingsPage={props.settingsPage}
               onBackToApp={props.onBackToApp}
               onOpenSettings={props.onOpenSettings}
@@ -1533,6 +1565,10 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
               onSelectSession={props.onSelectSession}
               onArchiveSession={props.onArchiveSession}
               onDeleteSession={props.onDeleteSession}
+              remoteControl={props.remoteControl}
+              onOpenAddRemoteDevice={() => setSidebarAddRemoteOpen(true)}
+              onSelectRemoteSession={props.onSelectRemoteSession}
+              onStartRemoteSession={props.onStartRemoteSession}
             />
           )
         }
@@ -1547,6 +1583,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
                   session={selectedSession}
                   collaborationTask={props.collaborationTask}
                   projectName={selectedProject?.name}
+                  remoteHost={remoteActive ? props.remoteControl?.activeHost : undefined}
                   saving={props.renamingSessionId === selectedSession.id}
                   onSave={(title) => props.onRenameSession(selectedSession.id, title)}
                   settingsOpen={isInspectorOpen && effectiveActiveTab === 'settings'}
@@ -1651,27 +1688,33 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
                   {activeProject.name}
                 </span>
               </div>
-              <button
-                ref={terminalButtonRef}
-                type="button"
-                aria-label={t('workspace.shell.terminal')}
-                aria-expanded={activeTerminalOpen}
-                title={t('workspace.shell.terminal_tooltip')}
-                onClick={handleToggleActiveProjectTerminal}
-                data-titlebar-interactive
-                className={`pact-pressable relative inline-flex h-8 shrink-0 items-center justify-center rounded-xl border text-caption font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus ${
-                  activeTerminalOpen
-                    ? 'border-border bg-surface text-primary shadow-sheet'
-                    : 'border-transparent text-secondary hover:bg-row-hover hover:text-primary'
-                } ${activeTerminalList.length > 0 ? 'gap-1.5 px-2' : 'w-8'}`}
-              >
-                <SquareTerminal aria-hidden="true" className="size-4 shrink-0" strokeWidth={1.75} />
-                {activeTerminalList.length > 0 ? (
-                  <span className="text-caption font-medium text-secondary">
-                    {activeTerminalList.length}
-                  </span>
-                ) : null}
-              </button>
+              {activeTerminalProjectId ? (
+                <button
+                  ref={terminalButtonRef}
+                  type="button"
+                  aria-label={t('workspace.shell.terminal')}
+                  aria-expanded={activeTerminalOpen}
+                  title={t('workspace.shell.terminal_tooltip')}
+                  onClick={handleToggleActiveProjectTerminal}
+                  data-titlebar-interactive
+                  className={`pact-pressable relative inline-flex h-8 shrink-0 items-center justify-center rounded-xl border text-caption font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus ${
+                    activeTerminalOpen
+                      ? 'border-border bg-surface text-primary shadow-sheet'
+                      : 'border-transparent text-secondary hover:bg-row-hover hover:text-primary'
+                  } ${activeTerminalList.length > 0 ? 'gap-1.5 px-2' : 'w-8'}`}
+                >
+                  <SquareTerminal
+                    aria-hidden="true"
+                    className="size-4 shrink-0"
+                    strokeWidth={1.75}
+                  />
+                  {activeTerminalList.length > 0 ? (
+                    <span className="text-caption font-medium text-secondary">
+                      {activeTerminalList.length}
+                    </span>
+                  ) : null}
+                </button>
+              ) : null}
             </div>
           ) : undefined
         }
@@ -1714,6 +1757,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
         contextPanel={
           canRenderInspector ? (
             <ContextInspector
+              key={props.remoteControl?.activeHostKey ?? 'local'}
               activeTab={effectiveActiveTab}
               planAvailable={planAvailable}
               onPlanHostRef={setPlanHost}
@@ -1808,7 +1852,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
       />
       {selectedSession && restoreRequest?.sessionId === selectedSession.id ? (
         <CheckpointRestoreModal
-          key={`${restoreRequest.sessionId}:${restoreRequest.checkpointId}`}
+          key={`${props.remoteControl?.activeHostKey ?? 'local'}:${restoreRequest.sessionId}:${restoreRequest.checkpointId}`}
           request={restoreRequest}
           suspended={props.nativePresentationSuspended}
           onClose={() => setRestoreRequest(undefined)}
@@ -1823,7 +1867,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
       ) : null}
       {activeWorktreeSession && worktreeDelivery.modalMode ? (
         <WorktreeDeliveryModal
-          key={`${activeWorktreeSession.id}:${worktreeDelivery.modalMode}`}
+          key={`${props.remoteControl?.activeHostKey ?? 'local'}:${activeWorktreeSession.id}:${worktreeDelivery.modalMode}`}
           sessionId={activeWorktreeSession.id}
           mode={worktreeDelivery.modalMode}
           status={worktreeDelivery.status}
@@ -1836,28 +1880,46 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
             setSessionDiffRefreshToken((value) => value + 1)
             props.sessionWorkspace.retry()
           }}
-          onOpenTerminal={() => {
-            const targetMain =
-              worktreeDelivery.status?.mergeBlockCode === 'main_dirty' ||
-              worktreeDelivery.status?.mergeBlockCode === 'main_wrong_branch'
-            if (targetMain) {
-              void workspaceTerminals.openProjectTerminal(activeWorktreeSession.projectId)
-            } else {
-              void workspaceTerminals.openProjectTerminal(activeWorktreeSession.projectId, {
-                sessionId: activeWorktreeSession.id,
-              })
-            }
-          }}
+          onOpenTerminal={
+            remoteActive
+              ? undefined
+              : () => {
+                  const targetMain =
+                    worktreeDelivery.status?.mergeBlockCode === 'main_dirty' ||
+                    worktreeDelivery.status?.mergeBlockCode === 'main_wrong_branch'
+                  if (targetMain) {
+                    void workspaceTerminals.openProjectTerminal(activeWorktreeSession.projectId)
+                  } else {
+                    void workspaceTerminals.openProjectTerminal(activeWorktreeSession.projectId, {
+                      sessionId: activeWorktreeSession.id,
+                    })
+                  }
+                }
+          }
         />
       ) : null}
       <WorkspaceSearchModal
+        key={props.remoteControl?.activeHostKey ?? 'local'}
         open={searchOpen && !props.nativePresentationSuspended && !props.settingsPage}
         projectId={activeProject?.id}
         activeSessionId={selectedSession?.id}
-        sessions={props.sessions}
+        sessions={remoteActive ? remoteSessions : props.sessions}
         onClose={() => setSearchOpen(false)}
         onSelectHit={handleSelectSearchHit}
       />
+      {sidebarAddRemoteOpen && props.remoteControl ? (
+        <AddRemoteDeviceModal
+          clientPairing={props.remoteControl.status?.clientPairing}
+          actionError={props.remoteControl.actionError}
+          busy={props.remoteControl.busy}
+          onSubmitCode={(code) => void props.remoteControl!.pairWithHost(code)}
+          onClose={() => {
+            setSidebarAddRemoteOpen(false)
+            props.remoteControl!.clearActionError()
+            void props.remoteControl!.cancelClientPairing()
+          }}
+        />
+      ) : null}
       {manageScriptsOpen && activeProject ? (
         <ProjectScriptsModal
           key={activeProject.id}
@@ -2239,120 +2301,135 @@ function WorkspaceContent({
           style={{ opacity: overlayView ? 0 : 1 }}
           inert={Boolean(overlayView)}
         >
-          <ConversationErrorBoundary key={selectedSession.id}>
-            <ConversationViewWithDiff
-              planPanelHost={planPane.host}
-              planPanelOpen={planPane.open}
-              planPanelExpanded={planPane.expanded}
-              onPlanPanelExpandedChange={planPane.onExpandedChange}
-              planAvailable={planPane.available}
-              planRestoreFocusRef={planPane.restoreFocusRef}
-              showPlanHeaderButton={false}
-              onRegisterShowCurrentPlan={onRegisterShowCurrentPlan}
-              onRegisterCanAttachTerminal={onRegisterCanAttachTerminal}
-              onPlanAvailable={planPane.onAvailable}
-              onOpenPlan={planPane.onOpen}
-              onClosePlan={planPane.onClose}
-              onForkSessionCreated={props.onForkSessionCreated}
-              onForkSessionStarted={props.onForkSessionStarted}
-              nativePresentationSuspended={props.nativePresentationSuspended}
-              platform={props.platform}
-              onSaveSessionPermission={props.onSaveSessionPermission}
-              onSaveSessionSpeed={props.onSaveSessionSpeed}
-              sessionSettingsSaving={props.savingSessionSettings}
-              session={selectedSession}
-              onOpenSessionSettings={() => props.onOpenSessionSettings(selectedSession.id)}
-              visible={props.conversationVisible && !terminalMaximized}
-              snapshot={props.conversation}
-              history={props.conversationHistory}
-              composer={props.conversationComposer}
-              composerImages={props.conversationComposerImages}
-              choosingImages={props.choosingConversationImages}
-              onAddComposerImages={props.onAddConversationImages}
-              onChooseComposerImages={props.onChooseConversationImages}
-              onRemoveComposerImage={props.onRemoveConversationImage}
-              composerTerminals={props.conversationComposerTerminals}
-              onAddComposerTerminalAttachment={props.onAddConversationTerminalAttachment}
-              onUpdateComposerTerminalAttachment={props.onUpdateConversationTerminalAttachment}
-              onRemoveComposerTerminalAttachment={props.onRemoveConversationTerminalAttachment}
-              projectTerminals={projectTerminals}
-              onFocusTerminal={onFocusTerminal}
-              onComposerChange={props.onConversationComposerChange}
-              onComposerDocumentChange={props.onConversationComposerDocumentChange}
-              onOpenSkillDocument={props.onOpenSkillDocument}
-              composerSkills={props.conversationComposerSkills}
-              onComposerSkillsChange={props.onConversationComposerSkillsChange}
-              composerMention={props.conversationComposerMention}
-              composerRoute={props.conversationComposerRoute}
-              composerReturnedInputOperationId={props.conversationComposerReturnedInputOperationId}
-              composerUserInformation={props.conversationComposerUserInformation}
-              composerRevision={props.conversationComposerRevision}
-              onClearSubmittedDraft={props.onClearSubmittedConversationDraft}
-              onOpenBtwSideChat={props.onOpenBtwSideChat}
-              onAskInSideChat={props.onAskInSideChat}
-              onOpenSideChat={props.onOpenSideChat}
-              onOpenSession={props.onOpenSession}
-              resolveSideChatTitle={props.resolveSideChatTitle}
-              onComposerMentionChange={props.onConversationComposerMentionChange}
-              loading={props.conversationLoading}
-              sending={props.sendingMessage}
-              stopping={props.stoppingMessage}
-              agentActionsEnabled={props.agentActionsEnabled}
-              error={props.conversationError}
-              onSend={props.onSendMessage}
-              onSaveCommentDraft={props.onSaveCommentDraft}
-              onRemoveCommentDraft={props.onRemoveCommentDraft}
-              onStop={props.onStopRun}
-              onStopSpecialistRun={props.onStopSpecialistRun}
-              selectedSpecialistRunId={selectedSpecialistRunId}
-              onSelectSpecialistRun={onSelectSpecialistRun}
-              selectedLinkedActionId={selectedLinkedActionId}
-              onInspectLinkedWorktree={onInspectLinkedWorktree}
-              onRebuildNativeContext={props.onRebuildNativeContext}
-              onCheckNativeContext={props.onCheckNativeContext}
-              onUndoWorkspaceChanges={onUndoWorkspaceChanges}
-              onUndoWorkspaceFile={onUndoWorkspaceFile}
-              onRequestRestoreCheckpoint={onRequestRestoreCheckpoint}
-              activeWorkspaceDiff={resolvedActiveWorkspaceDiff}
-              activeWorkspaceFilePath={
-                isChangesActive
-                  ? (props.activeWorkspaceFilePath ??
-                    (props.workspaceChangesPanel?.sessionId === selectedSession.id
-                      ? props.workspaceChangesPanel.path
-                      : undefined))
-                  : undefined
-              }
-              onRespondNativePermission={props.onRespondNativePermission}
-              onRespondNativeInput={props.onRespondNativeInput}
-              onRespondRoleDelegation={props.onRespondRoleDelegation}
-              nativeInputDrafts={props.nativeInputDrafts}
-              onNativeInputDraftChange={props.onNativeInputDraftChange}
-              onOpenWorkspaceChanges={props.onOpenWorkspaceChanges}
-              onPrepareWorkspaceChanges={props.onPrepareWorkspaceChanges}
-              onOpenProjectFile={props.onOpenProjectFile}
-              onExpandPreview={props.onOpenRichPreview}
-              onOpenComment={props.onOpenComment}
-              onNotice={props.onNotice}
-              projectName={
-                props.projects.find((item) => item.id === selectedSession.projectId)?.name
-              }
-              onBindWorktree={props.onBindSessionWorktree}
-              onRecreateWorktree={props.onRecreateSessionWorktree}
-              onArchiveSession={props.onArchiveSession}
-              onJumpToSession={props.onSelectSession}
-              worktreeDelivery={
-                worktreeDelivery
-                  ? {
-                      status: worktreeDelivery.status,
-                      onRefresh: worktreeDelivery.refresh,
-                      onOpenModal: worktreeDelivery.openModal,
-                      onArchiveAndClean: onArchiveAndCleanWorktree,
-                    }
-                  : undefined
-              }
-              messageNavigation={props.messageNavigation}
-            />
-          </ConversationErrorBoundary>
+          <WorkspaceHostScope hostKey={props.remoteControl?.activeHostKey ?? 'local'}>
+            <ConversationErrorBoundary
+              key={`${props.remoteControl?.activeHostKey ?? 'local'}:${selectedSession.id}`}
+            >
+              <ConversationViewWithDiff
+                planPanelHost={planPane.host}
+                planPanelOpen={planPane.open}
+                planPanelExpanded={planPane.expanded}
+                onPlanPanelExpandedChange={planPane.onExpandedChange}
+                planAvailable={planPane.available}
+                planRestoreFocusRef={planPane.restoreFocusRef}
+                showPlanHeaderButton={false}
+                onRegisterShowCurrentPlan={onRegisterShowCurrentPlan}
+                onRegisterCanAttachTerminal={onRegisterCanAttachTerminal}
+                onPlanAvailable={planPane.onAvailable}
+                onOpenPlan={planPane.onOpen}
+                onClosePlan={planPane.onClose}
+                onForkSessionCreated={props.onForkSessionCreated}
+                onForkSessionStarted={props.onForkSessionStarted}
+                nativePresentationSuspended={props.nativePresentationSuspended}
+                platform={props.platform}
+                onSaveSessionPermission={props.onSaveSessionPermission}
+                onSaveSessionSpeed={props.onSaveSessionSpeed}
+                sessionSettingsSaving={props.savingSessionSettings}
+                session={selectedSession}
+                onOpenSessionSettings={() => props.onOpenSessionSettings(selectedSession.id)}
+                visible={props.conversationVisible && !terminalMaximized}
+                snapshot={props.conversation}
+                history={props.conversationHistory}
+                composer={props.conversationComposer}
+                composerImages={props.conversationComposerImages}
+                choosingImages={props.choosingConversationImages}
+                onAddComposerImages={props.onAddConversationImages}
+                onChooseComposerImages={props.onChooseConversationImages}
+                onRemoveComposerImage={props.onRemoveConversationImage}
+                composerTerminals={props.conversationComposerTerminals}
+                onAddComposerTerminalAttachment={props.onAddConversationTerminalAttachment}
+                onUpdateComposerTerminalAttachment={props.onUpdateConversationTerminalAttachment}
+                onRemoveComposerTerminalAttachment={props.onRemoveConversationTerminalAttachment}
+                projectTerminals={projectTerminals}
+                onFocusTerminal={onFocusTerminal}
+                onComposerChange={props.onConversationComposerChange}
+                onComposerDocumentChange={props.onConversationComposerDocumentChange}
+                onOpenSkillDocument={props.onOpenSkillDocument}
+                composerSkills={props.conversationComposerSkills}
+                onComposerSkillsChange={props.onConversationComposerSkillsChange}
+                composerMention={props.conversationComposerMention}
+                composerRoute={props.conversationComposerRoute}
+                composerReturnedInputOperationId={
+                  props.conversationComposerReturnedInputOperationId
+                }
+                composerUserInformation={props.conversationComposerUserInformation}
+                composerRevision={props.conversationComposerRevision}
+                onClearSubmittedDraft={props.onClearSubmittedConversationDraft}
+                onOpenBtwSideChat={props.onOpenBtwSideChat}
+                onAskInSideChat={props.onAskInSideChat}
+                onOpenSideChat={props.onOpenSideChat}
+                onOpenSession={props.onOpenSession}
+                resolveSideChatTitle={props.resolveSideChatTitle}
+                onComposerMentionChange={props.onConversationComposerMentionChange}
+                loading={props.conversationLoading}
+                sending={props.sendingMessage}
+                stopping={props.stoppingMessage}
+                agentActionsEnabled={props.agentActionsEnabled}
+                error={props.conversationError}
+                onSend={props.onSendMessage}
+                onSaveCommentDraft={props.onSaveCommentDraft}
+                onRemoveCommentDraft={props.onRemoveCommentDraft}
+                onStop={props.onStopRun}
+                onStopSpecialistRun={props.onStopSpecialistRun}
+                selectedSpecialistRunId={selectedSpecialistRunId}
+                onSelectSpecialistRun={onSelectSpecialistRun}
+                selectedLinkedActionId={selectedLinkedActionId}
+                onInspectLinkedWorktree={onInspectLinkedWorktree}
+                onRebuildNativeContext={props.onRebuildNativeContext}
+                onCheckNativeContext={props.onCheckNativeContext}
+                onUndoWorkspaceChanges={onUndoWorkspaceChanges}
+                onUndoWorkspaceFile={onUndoWorkspaceFile}
+                onRequestRestoreCheckpoint={onRequestRestoreCheckpoint}
+                activeWorkspaceDiff={resolvedActiveWorkspaceDiff}
+                activeWorkspaceFilePath={
+                  isChangesActive
+                    ? (props.activeWorkspaceFilePath ??
+                      (props.workspaceChangesPanel?.sessionId === selectedSession.id
+                        ? props.workspaceChangesPanel.path
+                        : undefined))
+                    : undefined
+                }
+                onRespondNativePermission={props.onRespondNativePermission}
+                onRespondNativeInput={props.onRespondNativeInput}
+                onRespondRoleDelegation={props.onRespondRoleDelegation}
+                nativeInputDrafts={props.nativeInputDrafts}
+                onNativeInputDraftChange={props.onNativeInputDraftChange}
+                onOpenWorkspaceChanges={props.onOpenWorkspaceChanges}
+                onPrepareWorkspaceChanges={props.onPrepareWorkspaceChanges}
+                onOpenProjectFile={props.onOpenProjectFile}
+                onExpandPreview={props.onOpenRichPreview}
+                onOpenComment={props.onOpenComment}
+                onNotice={props.onNotice}
+                projectName={
+                  activeProject?.name ??
+                  props.projects.find((item) => item.id === selectedSession.projectId)?.name
+                }
+                onBindWorktree={props.onBindSessionWorktree}
+                onRecreateWorktree={props.onRecreateSessionWorktree}
+                onArchiveSession={props.onArchiveSession}
+                onJumpToSession={props.onSelectSession}
+                remoteConnectionNotice={
+                  props.remoteControl?.isRemoteActive ? (
+                    <RemoteComposerConnectionNotice
+                      activeHost={props.remoteControl.activeHost}
+                      onReconnect={(hostId) => void props.remoteControl?.reconnectHost(hostId)}
+                    />
+                  ) : undefined
+                }
+                worktreeDelivery={
+                  worktreeDelivery
+                    ? {
+                        status: worktreeDelivery.status,
+                        onRefresh: worktreeDelivery.refresh,
+                        onOpenModal: worktreeDelivery.openModal,
+                        onArchiveAndClean: onArchiveAndCleanWorktree,
+                      }
+                    : undefined
+                }
+                messageNavigation={props.messageNavigation}
+              />
+            </ConversationErrorBoundary>
+          </WorkspaceHostScope>
         </div>
       </div>
     )

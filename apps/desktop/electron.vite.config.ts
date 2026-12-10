@@ -192,6 +192,8 @@ export default defineConfig(({ command }) => ({
           '@pact/i18n',
           '@pact/i18n/native',
           '@pact/persistence',
+          '@pact/remote-relay',
+          '@pact/remote-relay/crypto',
         ],
       }),
     ],

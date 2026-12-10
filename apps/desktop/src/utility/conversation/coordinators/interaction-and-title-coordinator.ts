@@ -779,6 +779,7 @@ export class InteractionAndTitleCoordinator {
   async resolveCommentSource(
     sessionId: string,
     commentId: string,
+    options?: { readonly remoteRestricted?: boolean | undefined },
   ): Promise<RpcResult<CommentSourceResolution>> {
     const comment = this.core.conversations.comment(commentId)
     if (!comment || comment.sessionId !== sessionId) {
@@ -791,7 +792,7 @@ export class InteractionAndTitleCoordinator {
         value: { status: 'unavailable', commentId, quote: anchor.quote, reason: anchor.reason },
       }
     if (anchor.type === 'file')
-      return this.core.projectFiles.resolveCommentSource(sessionId, comment)
+      return this.core.projectFiles.resolveCommentSource(sessionId, comment, options)
     if (anchor.type === 'cutoff_message') {
       const textBasis = anchor.textBasis ?? MESSAGE_ANCHOR_TEXT_BASIS
       if (textBasis !== MESSAGE_ANCHOR_TEXT_BASIS && textBasis !== 'markdown-visible-v1') {

@@ -1,5 +1,6 @@
 import {
   gitOidSchema,
+  validateRemoteWorkspaceRelativePath,
   workingTreeDiffPageSchema,
   type WorkingTreeDiffPage,
   type WorkspaceChangeFilePreview,
@@ -173,8 +174,18 @@ export async function readWorkingTreeDiffFilePreview(input: {
   storageRoot: string
   protectedDb: ProtectedLiveDbScope
   signal: AbortSignal
+  remoteRestricted?: boolean | undefined
 }): Promise<WorkspaceChangeFilePreview> {
-  const { sessionId, safePath, side, verifiedRoot, storageRoot, protectedDb, signal } = input
+  const {
+    sessionId,
+    safePath,
+    side,
+    verifiedRoot,
+    storageRoot,
+    protectedDb,
+    signal,
+    remoteRestricted,
+  } = input
   const live = await captureTreeSnapshot(verifiedRoot.topLevel, storageRoot, signal, {
     gitDir: verifiedRoot.gitDir,
     gitCommonDir: verifiedRoot.gitCommonDir,
@@ -210,6 +221,18 @@ export async function readWorkingTreeDiffFilePreview(input: {
         'VALIDATION',
         'The requested file has no uncommitted changes against HEAD.',
       )
+    }
+    if (remoteRestricted) {
+      const checkedPath = validateRemoteWorkspaceRelativePath(match.path)
+      if (!checkedPath.ok) {
+        throw new WorkspaceChangeError('PERMISSION_DENIED', checkedPath.reason)
+      }
+      if (side === 'before' && match.previousPath) {
+        const checkedPrev = validateRemoteWorkspaceRelativePath(match.previousPath)
+        if (!checkedPrev.ok) {
+          throw new WorkspaceChangeError('PERMISSION_DENIED', checkedPrev.reason)
+        }
+      }
     }
     if (side === 'after' && match.afterBlobOid === null && live.incomplete) {
       return unavailableFilePreview(sessionId, sessionId, match.path, side, 'too_large')

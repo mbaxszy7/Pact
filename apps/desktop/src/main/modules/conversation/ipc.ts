@@ -53,13 +53,20 @@ import type { UtilityProcessClient } from '../../utility-process/client'
 export type ConversationIpcRegistration = (() => void) & {
   isSessionVisible: (sessionId: string) => boolean
   subscribeVisibilityChanges: (listener: () => void) => () => void
+  setRemoteInterests: (sessionIds: string[]) => Promise<RpcResult<{ ready: true }>>
+  resyncInterests: () => Promise<RpcResult<{ ready: true }>>
 }
 
 export function registerConversationIpcHandlers(
   trust: RendererTrust,
   utilityClient: UtilityProcessClient,
   getLocale: () => SupportedUiLocale = () => 'en',
+  routing?: {
+    readonly localUtilityClient?: UtilityProcessClient | undefined
+    readonly isRemoteActive?: (() => boolean) | undefined
+  },
 ): ConversationIpcRegistration {
+  const localUtilityClient = routing?.localUtilityClient ?? utilityClient
   // Each trusted renderer document owns only its unsubmitted input parts.
   // A new UUID on navigation/restart prevents recycled WebContents IDs from taking ownership.
   const inputOwners = new Map<WebContents, { key: string; release: () => void }>()
@@ -73,7 +80,7 @@ export function registerConversationIpcHandlers(
       sender.removeListener('render-process-gone', release)
       sender.removeListener('did-start-navigation', navigate)
       inputOwners.delete(sender)
-      void utilityClient.releaseConversationInputs(key)
+      void localUtilityClient.releaseConversationInputs(key)
     }
     const navigate = (
       _event: unknown,
@@ -265,6 +272,7 @@ export function registerConversationIpcHandlers(
   let revision = 0,
     appliedRevision = 0,
     disposed = false
+  let remoteSessionIds: string[] = []
   let syncing: Promise<RpcResult<{ ready: true }>> | undefined
   const syncInterests = (): Promise<RpcResult<{ ready: true }>> => {
     syncing ??= (async () => {
@@ -276,16 +284,40 @@ export function registerConversationIpcHandlers(
             error: { code: 'TIMEOUT' as const, message: 'Session interest update timed out.' },
           }
         const target = revision
-        const sessionIds = [
+        const windowIds = [
           ...new Set(
             [...interests.values()].flatMap((entry) => (entry.visible() ? entry.sessionIds : [])),
           ),
         ]
-        // oxlint-disable-next-line no-await-in-loop -- One ordered latest-state propagation owner.
-        const result = await utilityClient.setConversationInterests(
-          sessionIds,
-          deadline - performance.now(),
-        )
+        const remoteMode = Boolean(routing?.isRemoteActive?.())
+        let result: RpcResult<{ ready: true }>
+        if (remoteMode) {
+          // Local window is viewing a remote host: forward window session IDs to remote host and
+          // keep any inbound remote-host peer interests strictly on local Utility.
+          // oxlint-disable-next-line no-await-in-loop -- One ordered latest-state propagation owner.
+          const [remoteRes] = await Promise.all([
+            utilityClient.setConversationInterests(windowIds, deadline - performance.now()),
+            localUtilityClient !== utilityClient
+              ? localUtilityClient.setConversationInterests(
+                  remoteSessionIds,
+                  deadline - performance.now(),
+                )
+              : Promise.resolve({ ok: true as const, value: { ready: true as const } }),
+          ])
+          result = remoteRes
+        } else {
+          // Local visible sessions ALWAYS take priority inside CONVERSATION_INTEREST_ITEMS = 8.
+          const sessionIds = [...windowIds]
+          for (const remoteId of remoteSessionIds) {
+            if (sessionIds.length >= CONVERSATION_INTEREST_ITEMS) break
+            if (!sessionIds.includes(remoteId)) sessionIds.push(remoteId)
+          }
+          // oxlint-disable-next-line no-await-in-loop -- One ordered latest-state propagation owner.
+          result = await localUtilityClient.setConversationInterests(
+            sessionIds,
+            deadline - performance.now(),
+          )
+        }
         if (!result.ok) {
           // A failed obsolete update must not swallow replacement or release.
           // Send the latest state within this deadline; never retry unchanged state.
@@ -689,6 +721,7 @@ export function registerConversationIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.conversationImageChoose)
     ipcMain.removeHandler(IPC_CHANNELS.conversationInput)
     interests.clear()
+    remoteSessionIds = []
     revision += 1
     void syncInterests()
     ipcMain.removeHandler(IPC_CHANNELS.conversationInterest)
@@ -734,5 +767,20 @@ export function registerConversationIpcHandlers(
       visibilityListeners.delete(listener)
     }
   }
-  return Object.assign(dispose, { isSessionVisible, subscribeVisibilityChanges })
+  const setRemoteInterests = (nextIds: string[]): Promise<RpcResult<{ ready: true }>> => {
+    remoteSessionIds = [...new Set(nextIds)].slice(0, CONVERSATION_INTEREST_ITEMS)
+    revision += 1
+    return syncInterests()
+  }
+  const resyncInterests = (): Promise<RpcResult<{ ready: true }>> => {
+    if (disposed) return Promise.resolve({ ok: true, value: { ready: true } })
+    revision += 1
+    return syncInterests()
+  }
+  return Object.assign(dispose, {
+    isSessionVisible,
+    subscribeVisibilityChanges,
+    setRemoteInterests,
+    resyncInterests,
+  })
 }

@@ -1,0 +1,482 @@
+import type { IncomingMessage } from 'node:http'
+import type { Duplex } from 'node:stream'
+
+import { createHash } from 'node:crypto'
+
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+const SEC_WEBSOCKET_KEY_RE = /^[A-Za-z0-9+/]{22}==$/u
+const MAX_CLOSE_REASON_BYTES = 123
+const SLAB_COPY_THRESHOLD_BYTES = 16_384
+const MAX_FRAGMENTS_PER_MESSAGE = 64
+const FRAGMENT_ASSEMBLY_TIMEOUT_MS = 10_000
+const SOCKET_CLOSE_GRACE_MS = 2_000
+
+const OP_CONT = 0x0
+const OP_TEXT = 0x1
+const OP_BINARY = 0x2
+const OP_CLOSE = 0x8
+const OP_PING = 0x9
+const OP_PONG = 0xa
+
+const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true })
+
+export interface MinimalWebSocketOptions {
+  readonly maxMessageBytes: number
+  readonly maxBackpressureBytes: number
+  readonly onEnqueueBytes?: ((wireBytes: number) => boolean) | undefined
+}
+
+export interface MinimalWebSocketHandlers {
+  onText?: ((text: string, rawBytes: number) => void) | undefined
+  onPong?: (() => void) | undefined
+  onClose?: ((code: number, reason: string) => void) | undefined
+  onSocketClosed?: (() => void) | undefined
+}
+
+function isValidWireCloseCode(code: number): boolean {
+  if (!Number.isInteger(code)) return false
+  if (code >= 1000 && code <= 1014) {
+    return code !== 1004 && code !== 1005 && code !== 1006
+  }
+  return code >= 3000 && code <= 4999
+}
+
+export function truncateUtf8Bytes(text: string, maxBytes: number): Buffer {
+  const raw = Buffer.from(text, 'utf8')
+  if (raw.length <= maxBytes) return raw
+  let end = maxBytes
+  // Back off UTF-8 continuation bytes (10xxxxxx) so `end` lands on the leading byte of the split code point
+  while (end > 0 && (raw[end]! & 0xc0) === 0x80) {
+    end -= 1
+  }
+  return raw.subarray(0, end)
+}
+
+/**
+ * Minimal, zero-dependency RFC 6455 WebSocket connection over Node's HTTP upgrade socket.
+ * Enforces masked client frames, minimal length encoding, fatal UTF-8 validation, bounded
+ * single/fragmented payloads (<= 64 chunks, 10s assembly deadline), bounded control frames
+ * (<= 125B), slab release, unified outbound backpressure/billing, and bounded half-open teardown.
+ */
+export class MinimalWebSocket {
+  private readonly socket: Duplex
+  private readonly maxMessageBytes: number
+  private readonly maxBackpressureBytes: number
+  private readonly onEnqueueBytes: ((wireBytes: number) => boolean) | undefined
+  private readonly handlers: MinimalWebSocketHandlers = {}
+  private buffer: Buffer = Buffer.alloc(0)
+  private fragOpcode: number | undefined
+  private fragChunks: Buffer[] = []
+  private fragBytes = 0
+  private fragWireBytes = 0
+  private fragTimer: ReturnType<typeof setTimeout> | undefined
+  private closeGraceTimer: ReturnType<typeof setTimeout> | undefined
+  private closed = false
+  private closeSent = false
+  private physicalReleased = false
+
+  constructor(socket: Duplex, initialHead: Buffer, options: MinimalWebSocketOptions) {
+    this.socket = socket
+    this.maxMessageBytes = options.maxMessageBytes
+    this.maxBackpressureBytes = options.maxBackpressureBytes
+    this.onEnqueueBytes = options.onEnqueueBytes
+    if (initialHead.length > 0) {
+      this.buffer = Buffer.from(initialHead)
+    }
+    socket.on('data', (chunk: Buffer) => {
+      if (this.closed) return
+      if (this.buffer.length + chunk.length > this.maxMessageBytes * 2 + 16_384) {
+        this.close(1009, 'Frame exceeds limit')
+        return
+      }
+      this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk])
+      this.drainFrames()
+    })
+    socket.on('error', () => {
+      this.finishClose(1006, 'Socket error')
+    })
+    socket.on('close', () => {
+      this.clearCloseGraceTimer()
+      this.finishClose(1006, 'Socket closed')
+      this.releasePhysical()
+    })
+  }
+
+  get isOpen(): boolean {
+    return !this.closed && !this.socket.destroyed
+  }
+
+  get bufferedAmount(): number {
+    return this.socket.writableLength
+  }
+
+  setHandlers(handlers: MinimalWebSocketHandlers): void {
+    this.handlers.onText = handlers.onText
+    this.handlers.onPong = handlers.onPong
+    this.handlers.onClose = handlers.onClose
+    this.handlers.onSocketClosed = handlers.onSocketClosed
+    if (this.socket.destroyed) {
+      this.releasePhysical()
+      return
+    }
+    if (this.buffer.length > 0 && !this.closed) {
+      this.drainFrames()
+    }
+  }
+
+  sendText(text: string): { readonly ok: boolean; readonly wireBytes: number } {
+    const payload = Buffer.from(text, 'utf8')
+    if (payload.length > this.maxMessageBytes) {
+      return { ok: false, wireBytes: 0 }
+    }
+    return this.enqueueServerFrame(OP_TEXT, payload, true)
+  }
+
+  /** One-shot unbilled notification used solely for terminal breaker shutdown frames. */
+  sendUnbilledControlText(text: string): boolean {
+    const payload = Buffer.from(text, 'utf8')
+    if (payload.length > 1024) return false
+    return this.enqueueServerFrame(OP_TEXT, payload, false).ok
+  }
+
+  ping(): { readonly ok: boolean; readonly wireBytes: number } {
+    return this.enqueueServerFrame(OP_PING, Buffer.alloc(0), true)
+  }
+
+  close(code = 1000, reason = ''): void {
+    if (this.closed) return
+    const safeCode = isValidWireCloseCode(code) ? code : 1000
+    if (!this.closeSent && !this.socket.destroyed) {
+      this.closeSent = true
+      const reasonBuf = truncateUtf8Bytes(reason, MAX_CLOSE_REASON_BYTES)
+      const payload = Buffer.allocUnsafe(2 + reasonBuf.length)
+      payload.writeUInt16BE(safeCode, 0)
+      reasonBuf.copy(payload, 2)
+      try {
+        this.socket.end(encodeServerFrame(OP_CLOSE, payload))
+        this.armCloseGraceTimer()
+      } catch {
+        this.socket.destroy()
+      }
+    }
+    this.finishClose(safeCode, reason)
+  }
+
+  terminate(): void {
+    this.clearCloseGraceTimer()
+    this.socket.destroy()
+    this.finishClose(1006, 'Terminated')
+  }
+
+  private enqueueServerFrame(
+    opcode: number,
+    payload: Buffer,
+    billBytes: boolean,
+  ): { readonly ok: boolean; readonly wireBytes: number } {
+    if (!this.isOpen) return { ok: false, wireBytes: 0 }
+    const frame = encodeServerFrame(opcode, payload)
+    if (this.socket.writableLength + frame.length > this.maxBackpressureBytes) {
+      return { ok: false, wireBytes: 0 }
+    }
+    if (billBytes && this.onEnqueueBytes && !this.onEnqueueBytes(frame.length)) {
+      return { ok: false, wireBytes: 0 }
+    }
+    try {
+      this.socket.write(frame)
+      return { ok: true, wireBytes: frame.length }
+    } catch {
+      return { ok: false, wireBytes: 0 }
+    }
+  }
+
+  private armCloseGraceTimer(): void {
+    if (this.closeGraceTimer || this.socket.destroyed) return
+    this.closeGraceTimer = setTimeout(() => {
+      this.closeGraceTimer = undefined
+      if (!this.socket.destroyed) this.socket.destroy()
+    }, SOCKET_CLOSE_GRACE_MS)
+    this.closeGraceTimer.unref()
+  }
+
+  private clearCloseGraceTimer(): void {
+    if (this.closeGraceTimer) {
+      clearTimeout(this.closeGraceTimer)
+      this.closeGraceTimer = undefined
+    }
+  }
+
+  private clearFragState(): void {
+    if (this.fragTimer) {
+      clearTimeout(this.fragTimer)
+      this.fragTimer = undefined
+    }
+    this.fragOpcode = undefined
+    this.fragChunks = []
+    this.fragBytes = 0
+    this.fragWireBytes = 0
+  }
+
+  private armFragTimer(): void {
+    if (this.fragTimer) clearTimeout(this.fragTimer)
+    this.fragTimer = setTimeout(() => {
+      this.fragTimer = undefined
+      if (!this.closed && this.fragOpcode !== undefined) {
+        this.close(1008, 'Fragmented message timed out')
+      }
+    }, FRAGMENT_ASSEMBLY_TIMEOUT_MS)
+    this.fragTimer.unref()
+  }
+
+  private finishClose(code: number, reason: string): void {
+    if (this.closed) return
+    this.closed = true
+    this.buffer = Buffer.alloc(0)
+    this.clearFragState()
+    this.handlers.onClose?.(code, reason)
+  }
+
+  private releasePhysical(): void {
+    if (this.physicalReleased) return
+    this.physicalReleased = true
+    this.handlers.onSocketClosed?.()
+  }
+
+  private advanceBuffer(consumedBytes: number): void {
+    if (consumedBytes >= this.buffer.length) {
+      this.buffer = Buffer.alloc(0)
+      return
+    }
+    const remaining = this.buffer.subarray(consumedBytes)
+    // Detach small trailing slice from oversized slabs (e.g. 520 KiB) to avoid memory pinning
+    this.buffer =
+      this.buffer.buffer.byteLength > SLAB_COPY_THRESHOLD_BYTES &&
+      remaining.length <= SLAB_COPY_THRESHOLD_BYTES
+        ? Buffer.from(remaining)
+        : remaining
+  }
+
+  private decodeUtf8Fatal(bytes: Buffer): string | undefined {
+    try {
+      return utf8FatalDecoder.decode(bytes)
+    } catch {
+      this.close(1007, 'Invalid UTF-8 payload')
+      return undefined
+    }
+  }
+
+  private drainFrames(): void {
+    while (!this.closed && this.buffer.length >= 2) {
+      const b0 = this.buffer[0]!
+      const b1 = this.buffer[1]!
+      const fin = (b0 & 0x80) !== 0
+      const rsv = b0 & 0x70
+      const opcode = b0 & 0x0f
+      const masked = (b1 & 0x80) !== 0
+      const rawLen = b1 & 0x7f
+      let payloadLen = rawLen
+      let offset = 2
+
+      if (rsv !== 0) {
+        this.close(1002, 'Non-zero RSV bits')
+        return
+      }
+      // RFC 6455 §5.1: every client->server frame MUST be masked
+      if (!masked) {
+        this.close(1002, 'Unmasked client frame')
+        return
+      }
+
+      if (rawLen === 126) {
+        if (this.buffer.length < 4) return
+        payloadLen = this.buffer.readUInt16BE(2)
+        if (payloadLen < 126) {
+          this.close(1002, 'Non-minimal 16-bit frame length')
+          return
+        }
+        offset = 4
+      } else if (rawLen === 127) {
+        if (this.buffer.length < 10) return
+        const bigLen = this.buffer.readBigUInt64BE(2)
+        if (bigLen < 65536n) {
+          this.close(1002, 'Non-minimal 64-bit frame length')
+          return
+        }
+        if (bigLen > BigInt(this.maxMessageBytes)) {
+          this.close(1009, 'Frame exceeds max size')
+          return
+        }
+        payloadLen = Number(bigLen)
+        offset = 10
+      }
+
+      if (payloadLen > this.maxMessageBytes) {
+        this.close(1009, 'Frame exceeds max size')
+        return
+      }
+      const isControl = (opcode & 0x08) !== 0
+      if (isControl && (!fin || payloadLen > 125)) {
+        this.close(1002, 'Invalid control frame')
+        return
+      }
+
+      const frameTotal = offset + 4 + payloadLen
+      if (this.buffer.length < frameTotal) return
+
+      const maskKey = this.buffer.subarray(offset, offset + 4)
+      const maskedData = this.buffer.subarray(offset + 4, frameTotal)
+      const payload = Buffer.allocUnsafe(payloadLen)
+      for (let i = 0; i < payloadLen; i += 1) {
+        payload[i] = maskedData[i]! ^ maskKey[i & 3]!
+      }
+      this.advanceBuffer(frameTotal)
+
+      if (opcode === OP_CLOSE) {
+        if (payload.length === 1) {
+          this.close(1002, 'Invalid close payload length')
+          return
+        }
+        if (payload.length === 0) {
+          this.close(1000, '')
+          return
+        }
+        const closeCode = payload.readUInt16BE(0)
+        if (!isValidWireCloseCode(closeCode)) {
+          this.close(1002, 'Invalid close code')
+          return
+        }
+        const closeReason = payload.length > 2 ? this.decodeUtf8Fatal(payload.subarray(2)) : ''
+        if (closeReason === undefined) return
+        this.close(closeCode, closeReason)
+        return
+      }
+      if (opcode === OP_PING) {
+        this.enqueueServerFrame(OP_PONG, payload, true)
+        continue
+      }
+      if (opcode === OP_PONG) {
+        this.handlers.onPong?.()
+        continue
+      }
+
+      if (opcode === OP_TEXT || opcode === OP_BINARY) {
+        if (this.fragOpcode !== undefined) {
+          this.close(1002, 'Unexpected new data frame mid-fragment')
+          return
+        }
+        if (opcode === OP_BINARY) {
+          this.close(1003, 'Relay expects UTF-8 JSON envelope frames')
+          return
+        }
+        if (fin) {
+          const text = this.decodeUtf8Fatal(payload)
+          if (text === undefined) return
+          this.handlers.onText?.(text, frameTotal)
+        } else {
+          this.fragOpcode = opcode
+          this.fragChunks = [payload]
+          this.fragBytes = payload.length
+          this.fragWireBytes = frameTotal
+          this.armFragTimer()
+        }
+        continue
+      }
+
+      if (opcode === OP_CONT) {
+        if (this.fragOpcode === undefined) {
+          this.close(1002, 'Unexpected continuation frame')
+          return
+        }
+        if (
+          this.fragChunks.length >= MAX_FRAGMENTS_PER_MESSAGE ||
+          this.fragBytes + payload.length > this.maxMessageBytes ||
+          this.fragWireBytes + frameTotal > this.maxMessageBytes * 2
+        ) {
+          this.close(1009, 'Fragmented message exceeds max size or fragment limit')
+          return
+        }
+        this.fragChunks.push(payload)
+        this.fragBytes += payload.length
+        this.fragWireBytes += frameTotal
+        if (fin) {
+          const assembled = Buffer.concat(this.fragChunks, this.fragBytes)
+          const totalWireBytes = this.fragWireBytes
+          this.clearFragState()
+          const text = this.decodeUtf8Fatal(assembled)
+          if (text === undefined) return
+          this.handlers.onText?.(text, totalWireBytes)
+        }
+        continue
+      }
+
+      this.close(1002, 'Unsupported WebSocket opcode')
+      return
+    }
+  }
+}
+
+function encodeServerFrame(opcode: number, payload: Buffer): Buffer {
+  const len = payload.length
+  let header: Buffer
+  if (len < 126) {
+    header = Buffer.allocUnsafe(2)
+    header[0] = 0x80 | (opcode & 0x0f)
+    header[1] = len
+  } else if (len < 65536) {
+    header = Buffer.allocUnsafe(4)
+    header[0] = 0x80 | (opcode & 0x0f)
+    header[1] = 126
+    header.writeUInt16BE(len, 2)
+  } else {
+    header = Buffer.allocUnsafe(10)
+    header[0] = 0x80 | (opcode & 0x0f)
+    header[1] = 127
+    header.writeBigUInt64BE(BigInt(len), 2)
+  }
+  return Buffer.concat([header, payload])
+}
+
+export function rejectHttpUpgrade(socket: Duplex, statusCode: number, statusText: string): void {
+  try {
+    socket.end(
+      `HTTP/1.1 ${String(statusCode)} ${statusText}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
+    )
+    const timer = setTimeout(() => {
+      if (!socket.destroyed) socket.destroy()
+    }, SOCKET_CLOSE_GRACE_MS)
+    timer.unref()
+    socket.once('close', () => clearTimeout(timer))
+  } catch {
+    socket.destroy()
+  }
+}
+
+export function acceptWebSocketUpgrade(
+  req: IncomingMessage,
+  socket: Duplex,
+  head: Buffer,
+  options: MinimalWebSocketOptions,
+): MinimalWebSocket | undefined {
+  if (req.method !== 'GET') {
+    rejectHttpUpgrade(socket, 405, 'Method Not Allowed')
+    return undefined
+  }
+  const upgrade = req.headers.upgrade?.toLowerCase()
+  const version = req.headers['sec-websocket-version']
+  const key = req.headers['sec-websocket-key']
+  const trimmedKey = typeof key === 'string' ? key.trim() : ''
+  if (upgrade !== 'websocket' || version !== '13' || !SEC_WEBSOCKET_KEY_RE.test(trimmedKey)) {
+    rejectHttpUpgrade(socket, 400, 'Bad Request')
+    return undefined
+  }
+  const acceptKey = createHash('sha1').update(`${trimmedKey}${WS_GUID}`).digest('base64')
+  socket.write(
+    [
+      'HTTP/1.1 101 Switching Protocols',
+      'Upgrade: websocket',
+      'Connection: Upgrade',
+      `Sec-WebSocket-Accept: ${acceptKey}`,
+      '\r\n',
+    ].join('\r\n'),
+  )
+  return new MinimalWebSocket(socket, head, options)
+}

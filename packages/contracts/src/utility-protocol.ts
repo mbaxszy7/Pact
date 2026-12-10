@@ -1,6 +1,17 @@
 import { z } from 'zod'
 
 import type { DiagnosticStatus, RendererFault } from './diagnostics.js'
+import type {
+  RemoteControlActivateHostInput,
+  RemoteControlDeviceIdInput,
+  RemoteControlHostEnabledInput,
+  RemoteControlPairWithHostInput,
+  RemoteControlSasConfirmInput,
+  RemoteControlSidebarOrderInput,
+  RemoteControlStatus,
+  RemoteHostCatalogSnapshot,
+  RemoteRelaySettingsInput,
+} from './remote-control.js'
 
 import {
   commentDraftRemoveInputSchema,
@@ -497,6 +508,7 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     type: z.literal('skill-document.read.request'),
     requestId: z.string().uuid(),
     input: skillDocumentReadSchema,
+    remoteRestricted: z.boolean().optional(),
   }),
   z.object({
     type: z.literal('skill-document.cancel.request'),
@@ -568,6 +580,7 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     requestId: z.string().uuid(),
     sessionId: z.string().uuid(),
     commentId: z.string().uuid(),
+    remoteRestricted: z.boolean().optional(),
   }),
   z.object({
     type: z.literal('appearance.get.request'),
@@ -946,6 +959,7 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     type: z.literal('project-image.read.request'),
     requestId: z.string().uuid(),
     input: projectImageReadInputSchema,
+    remoteRestricted: z.boolean().optional(),
   }),
   z.object({
     type: z.literal('workspace-changes.read.request'),
@@ -956,11 +970,13 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     type: z.literal('workspace-changes.file-read.request'),
     requestId: z.string().uuid(),
     input: workspaceChangeFileReadInputSchema,
+    remoteRestricted: z.boolean().optional(),
   }),
   z.object({
     type: z.literal('workspace-changes.undo.request'),
     requestId: z.string().uuid(),
     input: workspaceChangesUndoInputSchema,
+    remoteRestricted: z.boolean().optional(),
   }),
   z.strictObject({
     type: z.literal('session-checkpoints.list.request'),
@@ -976,11 +992,13 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     type: z.literal('session-checkpoints.restore.request'),
     requestId: z.string().uuid(),
     input: sessionCheckpointRestoreInputSchema,
+    remoteRestricted: z.boolean().optional(),
   }),
   z.strictObject({
     type: z.literal('session-checkpoints.restore-and-fork.request'),
     requestId: z.string().uuid(),
     input: sessionCheckpointRestoreAndForkInputSchema,
+    remoteRestricted: z.boolean().optional(),
   }),
   z.strictObject({
     type: z.literal('session-diff.read.request'),
@@ -991,6 +1009,7 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     type: z.literal('session-diff.file-read.request'),
     requestId: z.string().uuid(),
     input: sessionDiffFileReadInputSchema,
+    remoteRestricted: z.boolean().optional(),
   }),
   z.strictObject({
     type: z.literal('working-tree-diff.read.request'),
@@ -1001,6 +1020,7 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     type: z.literal('working-tree-diff.file-read.request'),
     requestId: z.string().uuid(),
     input: workingTreeDiffFileReadInputSchema,
+    remoteRestricted: z.boolean().optional(),
   }),
   z.strictObject({
     type: z.literal('preferred-editor.get.request'),
@@ -1030,6 +1050,7 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     type: z.literal('session-worktree.recreate.request'),
     requestId: z.string().uuid(),
     input: sessionWorktreeRecreateInputSchema,
+    remoteRestricted: z.boolean().optional(),
   }),
   z.strictObject({
     type: z.literal('worktree-delivery.inspect.request'),
@@ -1040,16 +1061,19 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     type: z.literal('worktree-delivery.commit.request'),
     requestId: z.string().uuid(),
     input: worktreeCommitInputSchema,
+    remoteRestricted: z.boolean().optional(),
   }),
   z.strictObject({
     type: z.literal('worktree-delivery.squash-merge.request'),
     requestId: z.string().uuid(),
     input: worktreeSquashMergeInputSchema,
+    remoteRestricted: z.boolean().optional(),
   }),
   z.strictObject({
     type: z.literal('worktree-delivery.undo-merge.request'),
     requestId: z.string().uuid(),
     input: worktreeUndoMergeInputSchema,
+    remoteRestricted: z.boolean().optional(),
   }),
   z.strictObject({
     type: z.literal('side-chat.create.request'),
@@ -2048,4 +2072,35 @@ export interface DesktopBridge {
     input: ProjectScriptPackageJsonPreviewInput,
   ): Promise<RpcResult<ProjectScriptPackageJsonPreviewResult>>
   runProjectScript?(input: ProjectScriptRunInput): Promise<RpcResult<ProjectScriptRunResult>>
+  getRemoteControlStatus?(): Promise<RpcResult<RemoteControlStatus>>
+  onRemoteControlChanged?(listener: (status: RemoteControlStatus) => void): () => void
+  saveRemoteRelaySettings?(input: RemoteRelaySettingsInput): Promise<RpcResult<RemoteControlStatus>>
+  clearRemoteRelaySettings?(): Promise<RpcResult<RemoteControlStatus>>
+  setRemoteHostEnabled?(
+    input: RemoteControlHostEnabledInput,
+  ): Promise<RpcResult<RemoteControlStatus>>
+  startRemotePairing?(): Promise<RpcResult<RemoteControlStatus>>
+  cancelRemotePairing?(): Promise<RpcResult<RemoteControlStatus>>
+  confirmRemotePairingSas?(
+    input: RemoteControlSasConfirmInput,
+  ): Promise<RpcResult<RemoteControlStatus>>
+  disconnectRemoteClient?(
+    input: RemoteControlDeviceIdInput,
+  ): Promise<RpcResult<RemoteControlStatus>>
+  revokeRemoteClient?(input: RemoteControlDeviceIdInput): Promise<RpcResult<RemoteControlStatus>>
+  pairWithRemoteHost?(
+    input: RemoteControlPairWithHostInput,
+  ): Promise<RpcResult<RemoteControlStatus>>
+  cancelRemoteClientPairing?(): Promise<RpcResult<RemoteControlStatus>>
+  disconnectRemoteHost?(input: RemoteControlDeviceIdInput): Promise<RpcResult<RemoteControlStatus>>
+  removeRemoteHost?(input: RemoteControlDeviceIdInput): Promise<RpcResult<RemoteControlStatus>>
+  activateRemoteHost?(
+    input: RemoteControlActivateHostInput,
+  ): Promise<RpcResult<RemoteControlStatus>>
+  setRemoteSidebarOrder?(
+    input: RemoteControlSidebarOrderInput,
+  ): Promise<RpcResult<RemoteControlStatus>>
+  readRemoteHostCatalog?(
+    input: RemoteControlDeviceIdInput,
+  ): Promise<RpcResult<RemoteHostCatalogSnapshot>>
 }

@@ -66,6 +66,17 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary)
 }
 
+export function clearConversationImageCaches(): void {
+  for (const entry of thumbnailCache.values()) {
+    if (entry.url) {
+      URL.revokeObjectURL(entry.url)
+      entry.url = undefined
+    }
+  }
+  thumbnailCache.clear()
+  thumbnailBytes = 0
+}
+
 export function releaseDraftImage(sessionId: string, imageId: string): void {
   if (typeof window === 'undefined' || typeof window.pact?.writeConversationImage !== 'function') {
     return
