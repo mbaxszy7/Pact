@@ -411,7 +411,7 @@ export interface PatchInput {
 }
 
 export interface EventChanges {
-  snapshotMessageId?: string | undefined
+  snapshotMessageIds?: string[] | undefined
   removedMessageIds?: string[]
   supersededHandoffRunIds?: string[] | undefined
   message?:

@@ -4564,4 +4564,226 @@ describe('Final Astra Audit Antigravity regressions (B-F1..B-F12)', () => {
       }
     }
   })
+
+  it('separates pre-steer and post-steer text with a blank line even without an intervening tool_call', async () => {
+    const { cwd, appDataDir } = await createEnv()
+    for (const mode of ['stream_meta', 'rpc_promoted_plain_echo'] as const) {
+      const harness = createAcpHarness()
+      const sid = randomUUID()
+      const runId = randomUUID()
+      const steerInputId = randomUUID()
+      let promptFrameId: unknown
+      let preSteerTextSent!: () => void
+      const preSteerReady = new Promise<void>((resolveReady) => {
+        preSteerTextSent = resolveReady
+      })
+
+      harness.onClientFrame((frame) => {
+        if (frame.method === 'initialize') {
+          harness.sendToClient({ jsonrpc: '2.0', id: frame.id, result: { protocolVersion: 1 } })
+        } else if (frame.method === 'session/new') {
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: { sessionId: sid, configOptions: defaultConfigOptions() },
+          })
+        } else if (
+          frame.method === 'session/set_mode' ||
+          frame.method === 'session/set_config_option' ||
+          frame.method === 'session/close'
+        ) {
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: { configOptions: defaultConfigOptions() },
+          })
+        } else if (frame.method === 'session/prompt') {
+          const params = frame.params as Record<string, unknown>
+          const meta = Reflect.get(params, '_meta') as Record<string, unknown> | undefined
+          if (!meta?.pactSteerInputId) {
+            promptFrameId = frame.id
+            harness.sendToClient({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: 'agent_thought_chunk',
+                  execution_id: 'exec-steer-sep',
+                  step_idx: 1,
+                  content: { type: 'text', text: 'Pre-steer thought.' },
+                },
+              },
+            })
+            harness.sendToClient({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  execution_id: 'exec-steer-sep',
+                  step_idx: 2,
+                  content: { type: 'text', text: 'Before steer.' },
+                },
+              },
+            })
+            preSteerTextSent()
+            return
+          }
+
+          const sendSteerEcho = () => {
+            harness.sendToClient({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: 'user_message_chunk',
+                  execution_id: 'exec-steer-sep',
+                  step_idx: 3,
+                  ...(mode === 'stream_meta' ? { _meta: { pactSteerInputId: steerInputId } } : {}),
+                  content: { type: 'text', text: 'Steer now' },
+                },
+              },
+            })
+          }
+          const sendPostSteerFrames = () => {
+            harness.sendToClient({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: 'agent_thought_chunk',
+                  execution_id: 'exec-steer-sep',
+                  step_idx: 4,
+                  content: { type: 'text', text: 'Post-steer thought.' },
+                },
+              },
+            })
+            harness.sendToClient({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  execution_id: 'exec-steer-sep',
+                  step_idx: 5,
+                  content: { type: 'text', text: 'After steer.' },
+                },
+              },
+            })
+            harness.sendToClient({
+              jsonrpc: '2.0',
+              id: promptFrameId,
+              result: { stopReason: 'end_turn', execution_id: 'exec-steer-sep' },
+            })
+          }
+
+          if (mode === 'rpc_promoted_plain_echo') {
+            harness.sendToClient({
+              jsonrpc: '2.0',
+              id: frame.id,
+              result: { stopReason: 'end_turn', execution_id: 'exec-steer-sep', step_idx: 3 },
+            })
+            setTimeout(() => {
+              sendSteerEcho()
+              sendPostSteerFrames()
+            }, 10)
+          } else {
+            sendSteerEcho()
+            harness.sendToClient({
+              jsonrpc: '2.0',
+              id: frame.id,
+              result: { stopReason: 'end_turn' },
+            })
+            sendPostSteerFrames()
+          }
+        }
+      })
+
+      const adapter = new AgyAgentAdapter({ appDataDir, processFactory: () => harness.child })
+      const consumedIds: string[] = []
+      const events: NormalizedAgentEvent[] = []
+      let runPromise: Promise<void> | undefined
+      try {
+        runPromise = (async () => {
+          for await (const event of adapter.run(
+            makeRunInput(cwd, {
+              runId,
+              host: {
+                lifecycle: {
+                  recordDispatch: () => undefined,
+                  recordInputConsumption: (id) => {
+                    consumedIds.push(id)
+                  },
+                },
+              },
+            }),
+            new AbortController().signal,
+          )) {
+            events.push(event)
+          }
+        })()
+
+        await preSteerReady
+        // Wait until pre-steer text delta has been projected into the answer assembler.
+        await vi.waitFor(() => {
+          expect(events.some((e) => e.type === 'text.delta' && e.text === 'Before steer.')).toBe(
+            true,
+          )
+        })
+
+        const steerResult = await adapter.steer(
+          {
+            runId,
+            inputId: steerInputId,
+            nativeSessionId: sid,
+            nativeTurnId: runId,
+            bindingGeneration: 1,
+            nativeGeneration: runId,
+            promptEnvelope: {
+              version: 'pact-agent-prompt-v1',
+              sessionId: randomUUID(),
+              message: { id: steerInputId, content: 'Steer now' },
+              comments: [],
+            },
+            recordDispatch: () => undefined,
+            recordConsumption: () => undefined,
+          },
+          new AbortController().signal,
+        )
+        expect(steerResult).toEqual({ status: 'accepted' })
+        await runPromise
+
+        const textDeltas = events
+          .filter(
+            (e): e is Extract<NormalizedAgentEvent, { type: 'text.delta' }> =>
+              e.type === 'text.delta',
+          )
+          .map((e) => e.text)
+        expect(textDeltas).toEqual(['Before steer.', '\n\nAfter steer.'])
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            type: 'text.completed',
+            text: 'Before steer.\n\nAfter steer.',
+          }),
+        )
+        const reasoningCompleted = events.filter(
+          (e): e is Extract<NormalizedAgentEvent, { type: 'reasoning.summary.completed' }> =>
+            e.type === 'reasoning.summary.completed',
+        )
+        expect(reasoningCompleted.map((e) => [e.activityId, e.text])).toEqual([
+          [`${runId}:thought:0`, 'Pre-steer thought.'],
+          [`${runId}:thought:1`, 'Post-steer thought.'],
+        ])
+        expect(consumedIds).toEqual(mode === 'stream_meta' ? [steerInputId] : [])
+      } finally {
+        await adapter.dispose()
+        await runPromise?.catch(() => undefined)
+      }
+    }
+  })
 })
