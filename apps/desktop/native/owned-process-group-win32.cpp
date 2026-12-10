@@ -20,7 +20,7 @@
 
 namespace {
 constexpr DWORD kProtocol = 1, kFrameBytes = 128 * 1024, kReceiptBytes = 256;
-constexpr ULONGLONG kPrepareMs = 15000, kCleanupMs = 4000, kGraceMs = 250;
+constexpr ULONGLONG kPrepareMs = 15000, kClockJitterMs = 250, kCleanupMs = 4000, kGraceMs = 250;
 constexpr DWORD kReceiptFlags = 31; // atomic, no-breakaway, closed gate, root signaled, job empty
 struct Failure { DWORD code; };
 [[noreturn]] void fail(DWORD code = ERROR_INVALID_DATA) { throw Failure{code}; }
@@ -34,6 +34,25 @@ struct Handle {
   ~Handle() { close(); }
   void close() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); value = nullptr; }
   void set(HANDLE h) { close(); value = h; }
+};
+struct FileLock {
+  HANDLE file = nullptr;
+  FileLock() = default;
+  FileLock(const FileLock&) = delete;
+  FileLock& operator=(const FileLock&) = delete;
+  ~FileLock() { unlock(); }
+  void acquire(HANDLE target) {
+    OVERLAPPED range{};
+    if (!LockFileEx(target, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD, 0, &range))
+      fail(GetLastError());
+    file = target;
+  }
+  void unlock() {
+    if (!file) return;
+    OVERLAPPED range{};
+    UnlockFileEx(file, 0, MAXDWORD, 0, &range);
+    file = nullptr;
+  }
 };
 struct Birth { DWORD pid = 0; ULONGLONG time = 0; };
 struct FileIdentity { ULONGLONG volume = 0; std::array<BYTE, 16> id{}; };
@@ -264,6 +283,13 @@ void quote(std::wstring_view argument, size_t& length) {
   for (size_t index = 0; index < slashes * 2; ++index) append(L"\\", length);
   append(L"\"", length);
 }
+void claimReceipt(HANDLE file) {
+  static constexpr char kInProgress[8] = {'P', 'A', 'C', 'T', 'R', 'U', 'N', '1'};
+  LARGE_INTEGER zero{}; check(SetFilePointerEx(file, zero, nullptr, FILE_BEGIN));
+  DWORD written = 0; check(WriteFile(file, kInProgress, sizeof(kInProgress), &written, nullptr));
+  if (written != sizeof(kInProgress)) fail(ERROR_WRITE_FAULT);
+  check(SetEndOfFile(file)); check(FlushFileBuffers(file));
+}
 void seal(HANDLE file, const Request& request, Birth bridge, Birth root, DWORD exitCode) {
   workspace.receipt.fill(0);
   Writer record{workspace.receipt.data(), 0, kReceiptBytes};
@@ -281,47 +307,20 @@ void seal(HANDLE file, const Request& request, Birth bridge, Birth root, DWORD e
 }
 DWORD run(Control& control, HANDLE receipt, Reader& reader, ULONGLONG initialDeadline) {
   Request request; request.base(reader); request.bound(reader);
-  const ULONGLONG lifetimeAt = reader.u64(), preparationAt = reader.u64();
-  const BYTE verbatim = reader.byte();
-  FILETIME systemTime{}; GetSystemTimeAsFileTime(&systemTime);
-  const ULONGLONG epochMs = ((ULONGLONG(systemTime.dwHighDateTime) << 32) | systemTime.dwLowDateTime) / 10000 - 11644473600000ULL;
-  if (preparationAt <= epochMs || preparationAt - epochMs > kPrepareMs ||
-      (lifetimeAt && (lifetimeAt <= epochMs || lifetimeAt - epochMs > kPrepareMs)) || verbatim > 1) fail();
-  const ULONGLONG now = GetTickCount64();
-  const ULONGLONG prepDeadline = std::min(initialDeadline, now + preparationAt - epochMs);
-  const ULONGLONG lifetimeDeadline = lifetimeAt ? now + lifetimeAt - epochMs : ~ULONGLONG(0);
   Handle owner; openOwner(owner, request.owner, true);
   PinnedFile file; file.validate(receipt, request.path);
   if (!same(file.identity, request.file)) fail();
-  auto executable = reader.text();
-  if (executable.empty() || executable.size() >= workspace.path.size()) fail();
-  std::copy(executable.begin(), executable.end(), workspace.path.begin());
-  workspace.path[executable.size()] = 0;
-  // SDKs may request "node". Resolve that target once using its inherited search
-  // environment, then supply an explicit lpApplicationName. The bridge itself
-  // always has a fixed application resource path; neither launch uses a shell.
-  DWORD resolved = SearchPathW(nullptr, workspace.path.data(), L".exe",
-      static_cast<DWORD>(workspace.command.size()), workspace.command.data(), nullptr);
-  if (!resolved || resolved >= workspace.command.size()) fail();
-  std::copy_n(workspace.command.begin(), resolved + 1, workspace.path.begin());
-  size_t length = 0; quote(std::wstring_view(workspace.path.data(), resolved), length);
-  DWORD argc = reader.u32(); if (argc > 4096) fail();
-  for (DWORD index = 0; index < argc; ++index) {
-    auto argument = reader.text(); append(L" ", length);
-    if (verbatim) append(argument, length); else quote(argument, length);
-  }
-  reader.end(); workspace.command[length] = 0;
-  Handle job(CreateJobObjectW(nullptr, nullptr));
-  if (!job.value) fail(GetLastError());
-  check(SetHandleInformation(job.value, HANDLE_FLAG_INHERIT, 0));
-  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-  limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
-  limits.BasicLimitInformation.ActiveProcessLimit = 256;
-  check(SetInformationJobObject(job.value, JobObjectExtendedLimitInformation, &limits, sizeof(limits)));
-  Handle root, thread; Birth rootBirth{}, bridgeBirth = identity(GetCurrentProcess());
+  FileLock receiptLock; receiptLock.acquire(receipt);
+  LARGE_INTEGER receiptSize{}; check(GetFileSizeEx(receipt, &receiptSize));
+  if (receiptSize.QuadPart != 0) fail();
+  // Persist a non-empty, unprovable marker before entering the launch/seal scope so
+  // a crash before seal() cannot allow the same allocated receipt to be replayed.
+  claimReceipt(receipt);
+  Handle job, root, thread; Birth rootBirth{}, bridgeBirth = identity(GetCurrentProcess());
   bool created = false, resumed = false, signaled = false, rootObserved = false, terminated = false;
   bool attributesReady = false, failed = false;
   DWORD exitCode = 1; ULONGLONG stoppingAt = 0, terminateDeadline = 0, cleanupDeadline = 0;
+  ULONGLONG lifetimeDeadline = ~ULONGLONG(0);
   auto stopping = [&](ULONGLONG remaining = kCleanupMs) {
     if (!stoppingAt) {
       stoppingAt = GetTickCount64();
@@ -333,6 +332,51 @@ DWORD run(Control& control, HANDLE receipt, Reader& reader, ULONGLONG initialDea
     }
   };
   try {
+    const ULONGLONG lifetimeAt = reader.u64(), preparationAt = reader.u64();
+    const BYTE verbatim = reader.byte();
+    // Bracket the high-resolution wall-clock sample between two monotonic reads and retry
+    // on scheduling pauses so neither deadline extension nor premature expiry can occur.
+    ULONGLONG now = 0, epochMs = 0;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+      const ULONGLONG before = GetTickCount64();
+      FILETIME systemTime{}; GetSystemTimePreciseAsFileTime(&systemTime);
+      const ULONGLONG after = GetTickCount64();
+      const ULONGLONG fileTimeMs = ((ULONGLONG(systemTime.dwHighDateTime) << 32) | systemTime.dwLowDateTime) / 10000;
+      if (fileTimeMs < 11644473600000ULL) fail();
+      now = before;
+      epochMs = fileTimeMs - 11644473600000ULL;
+      if (after - before <= 5 || after >= initialDeadline) break;
+    }
+    if (preparationAt <= epochMs || preparationAt - epochMs > kPrepareMs + kClockJitterMs ||
+        (lifetimeAt && (lifetimeAt <= epochMs || lifetimeAt - epochMs > kPrepareMs + kClockJitterMs)) ||
+        verbatim > 1) fail();
+    const ULONGLONG prepDeadline = std::min(initialDeadline, now + std::min(preparationAt - epochMs, kPrepareMs));
+    lifetimeDeadline = lifetimeAt ? now + std::min(lifetimeAt - epochMs, kPrepareMs) : ~ULONGLONG(0);
+    auto executable = reader.text();
+    if (executable.empty() || executable.size() >= workspace.path.size()) fail();
+    std::copy(executable.begin(), executable.end(), workspace.path.begin());
+    workspace.path[executable.size()] = 0;
+    // SDKs may request "node". Resolve that target once using its inherited search
+    // environment, then supply an explicit lpApplicationName. The bridge itself
+    // always has a fixed application resource path; neither launch uses a shell.
+    DWORD resolved = SearchPathW(nullptr, workspace.path.data(), L".exe",
+        static_cast<DWORD>(workspace.command.size()), workspace.command.data(), nullptr);
+    if (!resolved || resolved >= workspace.command.size()) fail();
+    std::copy_n(workspace.command.begin(), resolved + 1, workspace.path.begin());
+    size_t length = 0; quote(std::wstring_view(workspace.path.data(), resolved), length);
+    DWORD argc = reader.u32(); if (argc > 4096) fail();
+    for (DWORD index = 0; index < argc; ++index) {
+      auto argument = reader.text(); append(L" ", length);
+      if (verbatim) append(argument, length); else quote(argument, length);
+    }
+    reader.end(); workspace.command[length] = 0;
+    job.set(CreateJobObjectW(nullptr, nullptr));
+    if (!job.value) fail(GetLastError());
+    check(SetHandleInformation(job.value, HANDLE_FLAG_INHERIT, 0));
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+    limits.BasicLimitInformation.ActiveProcessLimit = 256;
+    check(SetInformationJobObject(job.value, JobObjectExtendedLimitInformation, &limits, sizeof(limits)));
     SIZE_T attributeBytes = 0;
     InitializeProcThreadAttributeList(nullptr, 2, 0, &attributeBytes);
     if (attributeBytes > workspace.attributes.size()) fail(ERROR_BUFFER_OVERFLOW);
@@ -401,25 +445,26 @@ DWORD run(Control& control, HANDLE receipt, Reader& reader, ULONGLONG initialDea
         if (operation.byte() != 3) fail();
         const DWORD remaining = operation.u32(); operation.end(); stopping(remaining);
       }
-      const DWORD count = active(job.value);
+      const DWORD count = job.value ? active(job.value) : 0;
       if (stoppingAt && signaled && count == 0) {
         // Birth failure after creation is never converted into a no-child receipt.
         if (created && !rootBirth.time) fail();
         thread.close(); root.close();
         seal(receipt, request, bridgeBirth, rootBirth, exitCode);
+        receiptLock.unlock();
         BYTE bytes[5]; Writer empty{bytes, 0, sizeof(bytes)};
         empty.byte(13); empty.u32(exitCode); control.emit(empty);
         job.close();
         return exitCode;
       }
       if (stoppingAt && !terminated && (!resumed || tick >= terminateDeadline)) {
-        terminated = true; check(TerminateJobObject(job.value, 1));
+        terminated = true; if (job.value) check(TerminateJobObject(job.value, 1));
       }
       if (stoppingAt && tick >= cleanupDeadline) return 1; // No receipt => unconfirmed.
     } catch (const Failure& error) {
       if (!failed) control.error(error.code);
       failed = true; stopping();
-      if (!terminated) { terminated = true; TerminateJobObject(job.value, 1); }
+      if (!terminated) { terminated = true; if (job.value) TerminateJobObject(job.value, 1); }
       if (GetTickCount64() >= cleanupDeadline) return 1;
     }
     Sleep(5);

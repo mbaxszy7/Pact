@@ -167,6 +167,10 @@ async function bootstrap(): Promise<void> {
       /* An unproved fixture stays disabled and cannot satisfy the measurement gate. */
     }
   }
+  const exclusiveDiagnosticsDirectory =
+    paths.databaseFile !== ':memory:' &&
+    !process.env.PACT_E2E_ROOT &&
+    (app.isPackaged || process.env.NODE_ENV !== 'test')
   diagnostics = new DiagnosticLogs(
     join(
       paths.databaseFile === ':memory:'
@@ -178,6 +182,7 @@ async function bootstrap(): Promise<void> {
     rendererTrust,
     traffic?.collector('main-utility'),
     traffic?.collector('main-diagnostic-log'),
+    { exclusiveDirectory: exclusiveDiagnosticsDirectory },
   )
   lastExitNotice = createNativeLastExitNoticeStore(paths.databaseFile)
   utilityClient.start({
