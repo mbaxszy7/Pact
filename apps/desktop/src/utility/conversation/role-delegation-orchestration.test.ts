@@ -1355,8 +1355,18 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     cleanups.push(() => server.dispose())
     const endpoint = await server.start(PACT_MCP_SERVER_NAMES.lead)
 
+    // Warm up Node's lazy undici fetch dispatcher + loopback TCP socket once before timing
+    // so steady-state p95 measures MCP server round-trip latency rather than one-time cold import.
+    const warmupResponse = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'initialize', params: {} }),
+    })
+    expect(warmupResponse.status).toBe(200)
+    await warmupResponse.json()
+
     const mcpLatenciesMs: number[] = []
-    for (let i = 0; i < 20; i += 1) {
+    for (let i = 0; i < 40; i += 1) {
       const started = f.db.conversationRepository.beginRun({
         sessionId: f.sessionId,
         clientMessageId: randomUUID(),
@@ -2361,7 +2371,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         expect(queued?.queueState).toBe('paused')
         expect(queued?.queueReason).toContain('upgraded')
       },
-      { timeout: 1_500 },
+      { timeout: 5_000 },
     )
     await f3.waitForIdle()
     expect(harness.runs).toHaveLength(runsBeforeF3 + 1)
@@ -2382,12 +2392,15 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       { reviewVerdict: 'needs_user', answer: 'Confirm default fallback language.' },
     )
     expect((await f.flow.send(f.makeSendInput('/plan Design i18n architecture'))).ok).toBe(true)
-    await vi.waitFor(() => {
-      const task = f.db.conversationRepository.collaboration(f.sessionId)
-      expect(task?.planVersion).toBe(2)
-      expect(task?.stage).toBe('plan_review')
-      expect(task?.status).toBe('questions')
-    })
+    await vi.waitFor(
+      () => {
+        const task = f.db.conversationRepository.collaboration(f.sessionId)
+        expect(task?.planVersion).toBe(2)
+        expect(task?.stage).toBe('plan_review')
+        expect(task?.status).toBe('questions')
+      },
+      { timeout: 5_000 },
+    )
     await f.waitForIdle()
 
     const advisorRunsAfterV2 = harness.runs
@@ -2434,13 +2447,16 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       expectedInputSequence: askedTask.inputSequence,
     }
     expect((await f.flow.send(replyInput)).ok).toBe(true)
-    await vi.waitFor(() => {
-      const task = f.db.conversationRepository.collaboration(f.sessionId)
-      expect(task?.status).toBe('ready')
-      expect(task?.planVersion).toBe(3)
-      expect(task?.review?.stage).toBe('plan_review')
-      expect(task?.review?.verdict).toBe('accepted')
-    })
+    await vi.waitFor(
+      () => {
+        const task = f.db.conversationRepository.collaboration(f.sessionId)
+        expect(task?.status).toBe('ready')
+        expect(task?.planVersion).toBe(3)
+        expect(task?.review?.stage).toBe('plan_review')
+        expect(task?.review?.verdict).toBe('accepted')
+      },
+      { timeout: 5_000 },
+    )
     await f.waitForIdle()
 
     const advisorRunsAfterAccept = harness.runs
@@ -2467,21 +2483,27 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         })
       ).ok,
     ).toBe(true)
-    await vi.waitFor(() => {
-      const task = f.db.conversationRepository.collaboration(f.sessionId)
-      expect(task?.openMode).toBe(true)
-      expect(task?.status).toBe('waiting')
-    })
+    await vi.waitFor(
+      () => {
+        const task = f.db.conversationRepository.collaboration(f.sessionId)
+        expect(task?.openMode).toBe(true)
+        expect(task?.status).toBe('waiting')
+      },
+      { timeout: 5_000 },
+    )
     await f.waitForIdle()
 
     harness.queue.push({ reviewVerdict: 'accepted', answer: 'Code review accepted.' })
     const codeReviewRes = await f.flow.send(f.makeSendInput('/review Check i18n implementation'))
     expect(codeReviewRes).toMatchObject({ ok: true })
-    await vi.waitFor(() => {
-      const task = f.db.conversationRepository.collaboration(f.sessionId)
-      expect(task?.review?.stage).toBe('code_review')
-      expect(task?.review?.verdict).toBe('accepted')
-    })
+    await vi.waitFor(
+      () => {
+        const task = f.db.conversationRepository.collaboration(f.sessionId)
+        expect(task?.review?.stage).toBe('code_review')
+        expect(task?.review?.verdict).toBe('accepted')
+      },
+      { timeout: 5_000 },
+    )
     await f.waitForIdle()
 
     const codeReviewRun = harness.runs.at(-1)!

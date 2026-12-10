@@ -98,6 +98,7 @@ export class ClaudeAgentAdapter implements AgentAdapter {
       set disposed(value: boolean) {
         disposed = value
       },
+      hookOnFailureSupported: undefined,
       skillCatalogChanged: undefined,
       hasActiveBackgroundWork: (runId?: string) => this.hasActiveBackgroundWork(runId),
       admitEvidenceCache: () => this.admitEvidenceCache(),

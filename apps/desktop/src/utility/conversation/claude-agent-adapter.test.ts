@@ -6487,4 +6487,296 @@ describe('Claude structured review findings settlement', () => {
       ],
     })
   })
+
+  it('retries once without onFailure:block and caches compatibility when legacy Claude CLI (e.g. 2.1.272) rejects hook_on_failure_supported', async () => {
+    const observedOnFailures: Array<string | undefined> = []
+    const closedHandles = vi.fn()
+    const query = vi.fn((params: Parameters<typeof sdkQuery>[0]) => {
+      const preMatcher = params.options?.hooks?.PreToolUse?.[0]
+      const onFailure = preMatcher?.onFailure
+      observedOnFailures.push(onFailure)
+      const shouldRejectInitialize = onFailure === 'block'
+      const rejectError = new Error(
+        'The process answering initialize does not honor onFailure on hook matchers, so a hook that fails would not block. Update Claude Code if it is old, or remove onFailure: "block" from your hooks.',
+      )
+      return {
+        async *[Symbol.asyncIterator](): AsyncGenerator<SDKMessage, void, void> {
+          if (shouldRejectInitialize) {
+            throw rejectError
+          }
+          let userUuid = ''
+          if (typeof params.prompt !== 'string') {
+            for await (const raw of params.prompt) {
+              userUuid = typeof raw.uuid === 'string' ? raw.uuid : ''
+              break
+            }
+          }
+          const nativeSessionId =
+            typeof params.options?.sessionId === 'string'
+              ? params.options.sessionId
+              : typeof params.options?.resume === 'string'
+                ? params.options.resume
+                : randomUUID()
+          yield {
+            type: 'system',
+            subtype: 'init',
+            session_id: nativeSessionId,
+          } as unknown as SDKMessage
+          yield {
+            type: 'assistant',
+            session_id: nativeSessionId,
+            uuid: randomUUID(),
+            message: {
+              id: randomUUID(),
+              role: 'assistant',
+              content: [{ type: 'text', text: 'Legacy CLI completed.' }],
+            },
+          } as unknown as SDKMessage
+          yield {
+            type: 'result',
+            subtype: 'success',
+            is_error: false,
+            user_message_uuid: userUuid,
+            session_id: nativeSessionId,
+            result: 'Legacy CLI completed.',
+          } as SDKMessage
+        },
+        initializationResult: vi.fn(async () => {
+          if (shouldRejectInitialize) throw rejectError
+          return { current_permission_mode: params.options?.permissionMode ?? 'default' }
+        }),
+        setPermissionMode: vi.fn(async () => undefined),
+        close: closedHandles,
+        return: vi.fn(async () => ({ done: true, value: undefined })),
+      }
+    }) as unknown as typeof sdkQuery
+
+    const adapter = new ClaudeAgentAdapter('/fake/claude-2.1.272', {
+      query,
+      getSessionInfo: vi.fn() as never,
+    })
+    try {
+      // Turn 1: /plan (nativePlanning + effectiveReadOnly) fails initialize on Attempt 1,
+      // retries cleanly without onFailure:'block', and completes with a single session.started.
+      const planInput = planRunInput('claude')
+      const planEvents: import('@pact/contracts').NormalizedAgentEvent[] = []
+      for await (const event of adapter.run(planInput, new AbortController().signal)) {
+        planEvents.push(event)
+      }
+      expect(observedOnFailures).toEqual(['block', undefined])
+      expect(closedHandles).toHaveBeenCalledTimes(1)
+      expect(planEvents.filter((event) => event.type === 'session.started')).toHaveLength(1)
+      expect(planEvents).toContainEqual(
+        expect.objectContaining({ type: 'text.completed', text: 'Legacy CLI completed.' }),
+      )
+      expect(planEvents).toContainEqual(
+        expect.objectContaining({ type: 'turn.completed', outcome: 'completed' }),
+      )
+
+      // Turn 2: normal Lead turn with sessionControl uses cached capability absence on first try.
+      const leadInput: AgentRunInput = {
+        ...runInput(),
+        permissionMode: 'full',
+        host: {
+          sessionControl: {
+            listSessions: async () => ({
+              ok: false as const,
+              code: 'unavailable' as const,
+              message: 'stub',
+            }),
+            readSession: async () => ({
+              ok: false as const,
+              code: 'unavailable' as const,
+              message: 'stub',
+            }),
+            readPactLogs: async () => ({
+              ok: false as const,
+              code: 'unavailable' as const,
+              message: 'stub',
+            }),
+            listTerminals: async () => ({
+              ok: false as const,
+              code: 'unavailable' as const,
+              message: 'stub',
+            }),
+            readTerminal: async () => ({
+              ok: false as const,
+              code: 'unavailable' as const,
+              message: 'stub',
+            }),
+          },
+        },
+      }
+      const leadEvents: import('@pact/contracts').NormalizedAgentEvent[] = []
+      for await (const event of adapter.run(leadInput, new AbortController().signal)) {
+        leadEvents.push(event)
+      }
+      expect(observedOnFailures).toEqual(['block', undefined, undefined])
+      expect(leadEvents.filter((event) => event.type === 'session.started')).toHaveLength(1)
+      expect(leadEvents).toContainEqual(
+        expect.objectContaining({ type: 'turn.completed', outcome: 'completed' }),
+      )
+    } finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('retries without duplicate session.started or false unknown_delivery when normal Lead turn hits legacy onFailure rejection', async () => {
+    const observedOnFailures: Array<string | undefined> = []
+    const query = vi.fn((params: Parameters<typeof sdkQuery>[0]) => {
+      const preMatcher = params.options?.hooks?.PreToolUse?.[0]
+      const onFailure = preMatcher?.onFailure
+      observedOnFailures.push(onFailure)
+      const rejectError = new Error(
+        'The process answering initialize does not honor onFailure on hook matchers, so a hook that fails would not block. Update Claude Code if it is old, or remove onFailure: "block" from your hooks.',
+      )
+      return {
+        async *[Symbol.asyncIterator](): AsyncGenerator<SDKMessage, void, void> {
+          if (typeof params.prompt !== 'string') {
+            for await (const raw of params.prompt) {
+              if (onFailure === 'block') {
+                // Simulate SDK promptHold: prompt stream was read into hold, then initialize failed.
+                throw rejectError
+              }
+              const userUuid = typeof raw.uuid === 'string' ? raw.uuid : ''
+              const nativeSessionId =
+                typeof params.options?.sessionId === 'string'
+                  ? params.options.sessionId
+                  : typeof params.options?.resume === 'string'
+                    ? params.options.resume
+                    : randomUUID()
+              yield {
+                type: 'system',
+                subtype: 'init',
+                session_id: nativeSessionId,
+              } as unknown as SDKMessage
+              yield {
+                type: 'result',
+                subtype: 'success',
+                is_error: false,
+                user_message_uuid: userUuid,
+                session_id: nativeSessionId,
+                result: 'Lead legacy turn ok.',
+              } as SDKMessage
+              break
+            }
+          }
+        },
+        initializationResult: vi.fn(async () => ({ current_permission_mode: 'bypassPermissions' })),
+        setPermissionMode: vi.fn(async () => undefined),
+        close: vi.fn(),
+        return: vi.fn(async () => ({ done: true, value: undefined })),
+      }
+    }) as unknown as typeof sdkQuery
+
+    const adapter = new ClaudeAgentAdapter('/fake/claude-2.1.272', {
+      query,
+      getSessionInfo: vi.fn() as never,
+    })
+    try {
+      const leadInput: AgentRunInput = {
+        ...runInput(),
+        permissionMode: 'full',
+        host: {
+          sessionControl: {
+            listSessions: async () => ({
+              ok: false as const,
+              code: 'unavailable' as const,
+              message: 'stub',
+            }),
+            readSession: async () => ({
+              ok: false as const,
+              code: 'unavailable' as const,
+              message: 'stub',
+            }),
+            readPactLogs: async () => ({
+              ok: false as const,
+              code: 'unavailable' as const,
+              message: 'stub',
+            }),
+            listTerminals: async () => ({
+              ok: false as const,
+              code: 'unavailable' as const,
+              message: 'stub',
+            }),
+            readTerminal: async () => ({
+              ok: false as const,
+              code: 'unavailable' as const,
+              message: 'stub',
+            }),
+          },
+        },
+      }
+      const events: import('@pact/contracts').NormalizedAgentEvent[] = []
+      for await (const event of adapter.run(leadInput, new AbortController().signal)) {
+        events.push(event)
+      }
+      expect(observedOnFailures).toEqual(['block', undefined])
+      expect(events.filter((event) => event.type === 'session.started')).toHaveLength(1)
+      expect(events).toContainEqual(
+        expect.objectContaining({ type: 'turn.completed', outcome: 'completed' }),
+      )
+    } finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('fails closed in-process inside PreToolUse hook when an unexpected internal error occurs', async () => {
+    let capturedPreHook:
+      | ((
+          hook: Record<string, unknown>,
+          toolUseId: string | undefined,
+          options: { signal: AbortSignal },
+        ) => Promise<unknown>)
+      | undefined
+    const readOnlyInput: AgentRunInput & { nativeSessionId: string } = {
+      ...runInput(),
+      turnWriteAccess: 'read_only',
+    }
+    const query = vi.fn((params: Parameters<typeof sdkQuery>[0]) => {
+      capturedPreHook = params.options?.hooks?.PreToolUse?.[0]?.hooks?.[0] as typeof capturedPreHook
+      return fakeQuery([
+        {
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          session_id: readOnlyInput.nativeSessionId,
+          user_message_uuid: readOnlyInput.runId,
+          result: 'ok',
+        } as SDKMessage,
+      ])(params)
+    }) as unknown as typeof sdkQuery
+
+    const adapter = new ClaudeAgentAdapter('/fake/claude', {
+      query,
+      getSessionInfo: vi.fn() as never,
+    })
+    try {
+      for await (const event of adapter.run(readOnlyInput, new AbortController().signal)) {
+        void event
+      }
+      expect(capturedPreHook).toBeDefined()
+      // Passing a throwing getter for tool_name simulates an unexpected internal exception
+      // inside PreToolUse; the hook must return an explicit deny decision rather than throw.
+      const poisonedHook: Record<string, unknown> = { hook_event_name: 'PreToolUse' }
+      Object.defineProperty(poisonedHook, 'tool_name', {
+        get() {
+          throw new Error('unexpected internal failure')
+        },
+      })
+      const decision = await capturedPreHook!(poisonedHook, 'tu-poison', {
+        signal: new AbortController().signal,
+      })
+      expect(decision).toEqual({
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason:
+            'Pact PreToolUse guard failed closed due to an unexpected internal error.',
+        },
+      })
+    } finally {
+      await adapter.dispose()
+    }
+  })
 })

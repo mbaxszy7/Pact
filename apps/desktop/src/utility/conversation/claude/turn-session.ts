@@ -65,6 +65,7 @@ import {
   confirmNativeExecutionMode,
   drainStderr,
   elicitationHandler,
+  isClaudeHookOnFailureUnsupportedError,
   isRequestUuid,
   nextWithCancellation,
   permissionHandler,
@@ -421,6 +422,7 @@ export class ClaudeTurnSession {
       effectiveReadOnly: this.effectiveReadOnly,
       allowLeadInteractiveQuestions: this.allowLeadInteractiveQuestions,
       allowReadOnlySubagents: this.allowReadOnlySubagents,
+      allowHookOnFailureBlock: () => this.runtime.hookOnFailureSupported !== false,
       delegateRoleAllowed: this.delegateRoleAllowed,
       sessionControlReadAllowed: this.sessionControlReadAllowed,
       sessionControlCreateOrMessageAllowed: this.sessionControlCreateOrMessageAllowed,
@@ -1122,8 +1124,24 @@ export class ClaudeTurnSession {
     return drain
   }
 
-  private async *createRootPromptStream(): AsyncIterable<SDKUserMessage> {
+  private usesHookOnFailureBlock(): boolean {
+    return (
+      this.runtime.hookOnFailureSupported !== false &&
+      (this.effectiveReadOnly ||
+        this.delegateRoleAllowed ||
+        this.sessionControlReadAllowed ||
+        this.sessionControlCreateOrMessageAllowed ||
+        this.sessionControlOrganizeAllowed ||
+        this.sessionControlProposeLeadHandoffAllowed)
+    )
+  }
+
+  private async *createRootPromptStream(
+    attemptSignal?: AbortSignal,
+    suppressConfirmedUnsent?: () => boolean,
+  ): AsyncIterable<SDKUserMessage> {
     let rootYielded = false
+    const streamSignal = attemptSignal ? AbortSignal.any([this.signal, attemptSignal]) : this.signal
     try {
       for await (const message of promptMessages(
         this.input,
@@ -1154,7 +1172,7 @@ export class ClaudeTurnSession {
           return true
         },
         this.permissionInput,
-        this.signal,
+        streamSignal,
         this.speedInput || this.recoveryInput
           ? Promise.all([
               this.speedInput?.promise ?? true,
@@ -1178,7 +1196,7 @@ export class ClaudeTurnSession {
       }
       if (this.deliveryAttempted) yield* this.steeringMessages()
     } finally {
-      if (!rootYielded)
+      if (!rootYielded && !suppressConfirmedUnsent?.())
         this.kernel.recordConfirmedUnsent(
           { kind: 'claude_root_not_yielded' },
           {
@@ -1189,77 +1207,39 @@ export class ClaudeTurnSession {
     }
   }
 
-  async *run(): AsyncIterable<NormalizedAgentEvent> {
-    this.signal.addEventListener('abort', this.onAbort, { once: true })
-    this.removeAbortListener = this.sessionScope.add('abort_listener', () => {
-      this.signal.removeEventListener('abort', this.onAbort)
+  /**
+   * Executes one SDK Query attempt. Returns `true` strictly when a legacy Claude Code CLI
+   * (e.g. 2.1.272) rejected `onFailure: "block"` during `initialize` before any turn was
+   * delivered, after tearing down the failed attempt and caching capability absence so the
+   * caller can perform a single fallback attempt without `onFailure: "block"`.
+   */
+  private async *runSessionAttempt(
+    peerServer: ReturnType<typeof createClaudeTurnMcpServer>,
+    hasDeferredMcpTools: boolean,
+    attempt: 0 | 1,
+  ): AsyncGenerator<NormalizedAgentEvent, boolean, void> {
+    const attemptedHookBlock = this.usesHookOnFailureBlock()
+    const attemptAbort = new AbortController()
+    const forwardAbort = (): void => {
+      if (!attemptAbort.signal.aborted) attemptAbort.abort(this.abortController.signal.reason)
+    }
+    if (this.abortController.signal.aborted) {
+      forwardAbort()
+    } else {
+      this.abortController.signal.addEventListener('abort', forwardAbort, { once: true })
+    }
+    const removeForwardAbort = this.sessionScope.add(`attempt_abort:${attempt}`, () => {
+      this.abortController.signal.removeEventListener('abort', forwardAbort)
+      if (!attemptAbort.signal.aborted) attemptAbort.abort()
     })
-    const peerServer = createClaudeTurnMcpServer({
-      serverName: this.mcpServerName,
-      input: this.input,
-      workflow: this.workflow,
-      authorization: this.authorization,
-      hasSourceReader: this.hasSourceReader,
-      sourceReader: this.sourceReader,
-      sourceGrant: this.sourceGrant,
-      nativeInputResult: this.nativeInputResult,
-      nativeReview: this.nativeReview,
-      nativeOpenPlanPublish: this.nativeOpenPlanPublish,
-      nativeRetention: this.nativeRetention,
-      leadReadOnly: this.effectiveReadOnly && this.isLeadRoot,
-      delegateRoleAllowed: this.delegateRoleAllowed,
-      sessionControlReadAllowed: this.sessionControlReadAllowed,
-      sessionControlCreateOrMessageAllowed: this.sessionControlCreateOrMessageAllowed,
-      sessionControlOrganizeAllowed: this.sessionControlOrganizeAllowed,
-      sessionControlProposeLeadHandoffAllowed: this.sessionControlProposeLeadHandoffAllowed,
-      consumeAdmittedSessionControlCall: (toolUseId, toolName, rawInput) =>
-        this.planCapture.consumeAdmittedSessionControlCall(toolUseId, toolName, rawInput),
-      sessionControlSignal: this.sessionControlAbort.signal,
-      openPlanPublish: this.planCapture.openPlanPublish,
-      permissionWait: this.permissionWait,
-      isRetired: () =>
-        this.runtime.disposed ||
-        this.transportReleased ||
-        this.terminalKnown ||
-        this.foregroundReleased ||
-        this.signal.aborted,
-      canRetainPlan: () =>
-        !this.runtime.disposed &&
-        !this.transportReleased &&
-        !this.terminalKnown &&
-        !this.signal.aborted &&
-        !this.planCapture.retentionBlocked &&
-        !this.planCapture.planPublication.plan &&
-        !this.planCapture.inputResult &&
-        !this.permissionWait.waiting,
-      isDelegationSlotTaken: (capability) => this.planCapture.isDelegationSlotTaken(capability),
-      recordValidatedDelegation: (args, toolUseId, capability) =>
-        this.planCapture.recordValidatedDelegation(args, toolUseId, capability),
-      recordValidatedInputResult: (outcome, toolUseId) =>
-        this.planCapture.recordValidatedInputResult(outcome, toolUseId),
-      stageOpenPlanChunk: (raw, toolUseId) => this.planCapture.stageOpenPlanChunk(raw, toolUseId),
-    })
-
+    let removeActiveSession: (() => void) | undefined
+    let retryingHookCompatibility = false
+    const actorClose = Promise.withResolvers<void>()
     try {
-      this.planCapture.initializeMetadataBudget()
-      this.kernel.bindExecutor(this.nativeExecutorId)
-      if (!this.permissionInput && !this.speedInput) {
-        this.sessionStarted = true
-        yield {
-          agentId: 'claude',
-          type: 'session.started',
-          nativeSessionId: this.resolvedSessionId,
-        }
-      }
-      const hasDeferredMcpTools =
-        this.sessionControlReadAllowed ||
-        this.sessionControlCreateOrMessageAllowed ||
-        this.sessionControlOrganizeAllowed ||
-        this.sessionControlProposeLeadHandoffAllowed
       this.session = this.runtime.dependencies.query({
-        prompt: this.createRootPromptStream(),
+        prompt: this.createRootPromptStream(attemptAbort.signal, () => retryingHookCompatibility),
         options: {
-          abortController: this.abortController,
+          abortController: attemptAbort,
           cwd: this.input.cwd,
           pathToClaudeCodeExecutable: this.runtime.executablePath,
           spawnClaudeCodeProcess: (options) => {
@@ -1279,6 +1259,8 @@ export class ClaudeTurnSession {
             drainStderr(child)
             this.actorObserved = true
             child.once('close', (code, sig) => {
+              actorClose.resolve()
+              if (this.nativeActor !== child) return
               this.actorExitCode = code
               this.actorExitSignal = sig
               this.actorExited = true
@@ -1444,7 +1426,7 @@ export class ClaudeTurnSession {
       })
       const createdSession = this.session
       this.runtime.activeSessions.add(createdSession)
-      this.sessionScope.add('active_session', () => {
+      removeActiveSession = this.sessionScope.add(`active_session:${attempt}`, () => {
         this.runtime.activeSessions.delete(createdSession)
       })
 
@@ -1599,7 +1581,12 @@ export class ClaudeTurnSession {
           }
           this.recoveryInput.resolve(true)
         } catch (error) {
-          if (this.input.host?.recovery?.expected || this.signal.aborted) throw error
+          if (
+            this.input.host?.recovery?.expected ||
+            this.signal.aborted ||
+            (attemptedHookBlock && isClaudeHookOnFailureUnsupportedError(error))
+          )
+            throw error
           this.recoveryInput.resolve(true)
         } finally {
           recoveryController.abort()
@@ -1649,6 +1636,135 @@ export class ClaudeTurnSession {
         if (this.terminalKnown) {
           break
         }
+      }
+      return false
+    } catch (error) {
+      if (
+        attemptedHookBlock &&
+        attempt === 0 &&
+        !this.turnStarted &&
+        !this.terminalKnown &&
+        !this.signal.aborted &&
+        !this.runtime.disposed &&
+        isClaudeHookOnFailureUnsupportedError(error)
+      ) {
+        // Legacy Claude Code CLIs (such as the documented minimum 2.1.272) do not
+        // advertise `hook_on_failure_supported: true` in `initialize`. The SDK held
+        // the user prompt behind `promptHold`, so no turn was delivered; cache the
+        // capability absence and retry once without `onFailure: "block"` while keeping
+        // the in-process fail-closed PreToolUse guard active.
+        retryingHookCompatibility = true
+        this.runtime.hookOnFailureSupported = false
+        const failedSession = this.session
+        const hadActor = this.actorObserved
+        const actorWasExited = this.actorExited
+        this.session = undefined
+        this.iterator = undefined
+        this.pendingRead = undefined
+        this.iteratorDone = false
+        this.nativeActor = undefined
+        this.actorObserved = false
+        this.actorExited = false
+        this.actorExitCode = null
+        this.actorExitSignal = null
+        this.deliveryAttempted = false
+        this.inputReservation?.release()
+        this.inputReservation = undefined
+        removeActiveSession?.()
+        removeForwardAbort()
+        this.abortController.signal.removeEventListener('abort', forwardAbort)
+        if (!attemptAbort.signal.aborted) attemptAbort.abort()
+        if (failedSession) {
+          this.runtime.activeSessions.delete(failedSession)
+          failedSession.close()
+        }
+        if (hadActor && !actorWasExited) {
+          await withDeadline(
+            actorClose.promise,
+            Math.max(1, Math.min(NATIVE_INTERRUPT_TIMEOUT_MS, this.startupDeadline - Date.now())),
+            this.signal,
+          ).catch(() => undefined)
+        }
+        return true
+      }
+      throw error
+    }
+  }
+
+  async *run(): AsyncIterable<NormalizedAgentEvent> {
+    this.signal.addEventListener('abort', this.onAbort, { once: true })
+    this.removeAbortListener = this.sessionScope.add('abort_listener', () => {
+      this.signal.removeEventListener('abort', this.onAbort)
+    })
+    const peerServer = createClaudeTurnMcpServer({
+      serverName: this.mcpServerName,
+      input: this.input,
+      workflow: this.workflow,
+      authorization: this.authorization,
+      hasSourceReader: this.hasSourceReader,
+      sourceReader: this.sourceReader,
+      sourceGrant: this.sourceGrant,
+      nativeInputResult: this.nativeInputResult,
+      nativeReview: this.nativeReview,
+      nativeOpenPlanPublish: this.nativeOpenPlanPublish,
+      nativeRetention: this.nativeRetention,
+      leadReadOnly: this.effectiveReadOnly && this.isLeadRoot,
+      delegateRoleAllowed: this.delegateRoleAllowed,
+      sessionControlReadAllowed: this.sessionControlReadAllowed,
+      sessionControlCreateOrMessageAllowed: this.sessionControlCreateOrMessageAllowed,
+      sessionControlOrganizeAllowed: this.sessionControlOrganizeAllowed,
+      sessionControlProposeLeadHandoffAllowed: this.sessionControlProposeLeadHandoffAllowed,
+      consumeAdmittedSessionControlCall: (toolUseId, toolName, rawInput) =>
+        this.planCapture.consumeAdmittedSessionControlCall(toolUseId, toolName, rawInput),
+      sessionControlSignal: this.sessionControlAbort.signal,
+      openPlanPublish: this.planCapture.openPlanPublish,
+      permissionWait: this.permissionWait,
+      isRetired: () =>
+        this.runtime.disposed ||
+        this.transportReleased ||
+        this.terminalKnown ||
+        this.foregroundReleased ||
+        this.signal.aborted,
+      canRetainPlan: () =>
+        !this.runtime.disposed &&
+        !this.transportReleased &&
+        !this.terminalKnown &&
+        !this.signal.aborted &&
+        !this.planCapture.retentionBlocked &&
+        !this.planCapture.planPublication.plan &&
+        !this.planCapture.inputResult &&
+        !this.permissionWait.waiting,
+      isDelegationSlotTaken: (capability) => this.planCapture.isDelegationSlotTaken(capability),
+      recordValidatedDelegation: (args, toolUseId, capability) =>
+        this.planCapture.recordValidatedDelegation(args, toolUseId, capability),
+      recordValidatedInputResult: (outcome, toolUseId) =>
+        this.planCapture.recordValidatedInputResult(outcome, toolUseId),
+      stageOpenPlanChunk: (raw, toolUseId) => this.planCapture.stageOpenPlanChunk(raw, toolUseId),
+    })
+
+    try {
+      this.planCapture.initializeMetadataBudget()
+      this.kernel.bindExecutor(this.nativeExecutorId)
+      if (!this.permissionInput && !this.speedInput) {
+        this.sessionStarted = true
+        yield {
+          agentId: 'claude',
+          type: 'session.started',
+          nativeSessionId: this.resolvedSessionId,
+        }
+      }
+      const hasDeferredMcpTools =
+        this.sessionControlReadAllowed ||
+        this.sessionControlCreateOrMessageAllowed ||
+        this.sessionControlOrganizeAllowed ||
+        this.sessionControlProposeLeadHandoffAllowed
+      const retryWithoutHookBlock = yield* this.runSessionAttempt(
+        peerServer,
+        hasDeferredMcpTools,
+        0,
+      )
+      if (retryWithoutHookBlock) {
+        yield* this.runSessionAttempt(peerServer, hasDeferredMcpTools, 1)
       }
       if (this.terminalKnown) {
         const stopAbort = readRunStopAbortReason(this.signal)

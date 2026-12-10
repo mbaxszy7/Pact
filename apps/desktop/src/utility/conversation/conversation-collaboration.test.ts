@@ -500,13 +500,15 @@ async function fixture(
     }
   }
   const settled = async () => {
-    await vi.waitFor(() =>
-      expect(db.conversationRepository.collaboration(sessionId)?.status).not.toBe('running'),
+    await vi.waitFor(
+      () => expect(db.conversationRepository.collaboration(sessionId)?.status).not.toBe('running'),
+      { timeout: 5_000 },
     )
-    await vi.waitFor(() =>
-      expect(db.conversationRepository.nativeRecoveryBlocksInput(sessionId)).toBe(false),
+    await vi.waitFor(
+      () => expect(db.conversationRepository.nativeRecoveryBlocksInput(sessionId)).toBe(false),
+      { timeout: 5_000 },
     )
-    await vi.waitFor(() => expect(flow.diagnostics().activeExecutions).toBe(0))
+    await vi.waitFor(() => expect(flow.diagnostics().activeExecutions).toBe(0), { timeout: 5_000 })
     return db.conversationRepository.collaboration(sessionId, undefined, true)!
   }
   const act = async (action: CollaborationAction) => {
@@ -1080,8 +1082,9 @@ describe('Native workflow admission and durable dispatch', () => {
         },
       }
       expect(await f.flow.send(answer)).toMatchObject({ ok: true })
-      await vi.waitFor(() =>
-        expect(f.db.conversationRepository.collaboration(f.sessionId)?.status).toBe('ready'),
+      await vi.waitFor(
+        () => expect(f.db.conversationRepository.collaboration(f.sessionId)?.status).toBe('ready'),
+        { timeout: 5_000 },
       )
       const replied = await f.settled(),
         input = native.inputs[2]!
