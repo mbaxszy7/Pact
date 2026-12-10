@@ -1,8 +1,9 @@
 import type { QueryClient } from '@tanstack/react-query'
 
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import type {
+  Project,
   SessionDeletePreview,
   SessionWorktreeArchiveDisposition,
   WorkspaceArchivePreview,
@@ -74,6 +75,7 @@ export function useArchiveFlow({
   onSessionArchived,
   onProjectArchived,
   onProjectRestored,
+  remoteContext,
 }: {
   queryClient: QueryClient
   projectCatalog: ReturnType<typeof useProjectCatalog>
@@ -89,10 +91,27 @@ export function useArchiveFlow({
   onSessionArchived: (sessionId: string, projectId: string) => void
   onProjectArchived: (projectId: string) => void
   onProjectRestored: (projectId: string) => void
+  remoteContext?: {
+    readonly activeHostKey: string
+    readonly isRemoteActive: boolean
+    readonly remoteProjects: readonly Project[]
+    readonly onRemoteSessionDeleted: (sessionId: string) => void
+  }
 }): ArchiveFlow {
   const { t, tKey } = useI18n()
   const [archiveResults, setArchiveResults] = useState<ArchiveResult[]>([])
   const archiveResultsRef = useRef<ArchiveResult[]>([])
+  const lastArchiveHostKeyRef = useRef(remoteContext?.activeHostKey ?? 'local')
+  useEffect(() => {
+    const nextHostKey = remoteContext?.activeHostKey ?? 'local'
+    if (lastArchiveHostKeyRef.current !== nextHostKey) {
+      lastArchiveHostKeyRef.current = nextHostKey
+      archiveResultsRef.current = archiveResultsRef.current.filter(
+        (entry) => entry.state === 'unresolved',
+      )
+      setArchiveResults(archiveResultsRef.current)
+    }
+  }, [remoteContext?.activeHostKey])
   const [archiveAction, setArchiveAction] = useState<ArchiveAction>()
   const [archiveResultId, setArchiveResultId] = useState<string>()
   const [archivePreview, setArchivePreview] = useState<WorkspaceArchivePreview>()
@@ -515,9 +534,12 @@ export function useArchiveFlow({
     const restoreError = result.sidebarRemoved
       ? 'Could not confirm that the Session is back in the sidebar. Try Undo again.'
       : 'Could not confirm the restore. Try Undo again to check its saved state.'
+    const activeProjects = remoteContext?.isRemoteActive
+      ? remoteContext.remoteProjects
+      : (projectCatalog.catalog?.projects ?? [])
     if (
       item.kind === 'session' &&
-      !projectCatalog.catalog?.projects.some((project) => project.id === item.projectId)
+      !activeProjects.some((project) => project.id === item.projectId)
     ) {
       setArchiveActionError(result.id, 'Restore or re-add its Project first, then try Undo again.')
       return
@@ -548,7 +570,9 @@ export function useArchiveFlow({
       )
       if (selectionEpoch !== userSelectionEpochRef.current) return
       if (item.kind === 'session') {
-        requestSessionLocation(item.projectId, item.id)
+        if (!remoteContext?.isRemoteActive) {
+          requestSessionLocation(item.projectId, item.id)
+        }
       } else {
         onProjectRestored(item.id)
       }
@@ -628,14 +652,18 @@ export function useArchiveFlow({
         return
       }
       const receipt = result.value
-      removeDeletedSession(queryClient, {
-        sessionId: receipt.sessionId,
-        projectId: receipt.projectId,
-        groupId: receipt.groupId,
-        dissolvedGroupId: receipt.dissolvedGroupId,
-        groupRevision: receipt.groupRevision,
-        revision: receipt.revision,
-      })
+      if (remoteContext?.isRemoteActive) {
+        remoteContext.onRemoteSessionDeleted(receipt.sessionId)
+      } else {
+        removeDeletedSession(queryClient, {
+          sessionId: receipt.sessionId,
+          projectId: receipt.projectId,
+          groupId: receipt.groupId,
+          dissolvedGroupId: receipt.dissolvedGroupId,
+          groupRevision: receipt.groupRevision,
+          revision: receipt.revision,
+        })
+      }
       queryClient.removeQueries({ queryKey: conversationQueryKeys.session(receipt.sessionId) })
       queryClient.removeQueries({ queryKey: sessionWorkspaceQueryKeys.settings(receipt.sessionId) })
       purgeSideChatCaches({ sessionId: receipt.sessionId })

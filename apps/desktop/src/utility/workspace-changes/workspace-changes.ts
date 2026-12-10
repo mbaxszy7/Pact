@@ -14,6 +14,7 @@ import {
   sessionDiffFileReadInputSchema,
   sessionDiffPageSchema,
   sessionDiffReadInputSchema,
+  validateRemoteWorkspaceRelativePath,
   workingTreeDiffFileReadInputSchema,
   workingTreeDiffReadInputSchema,
   workspaceChangeFileReadInputSchema,
@@ -730,7 +731,10 @@ export class WorkspaceChanges {
     )
   }
 
-  async readFile(input: WorkspaceChangeFileReadInput): Promise<WorkspaceChangeFilePreview> {
+  async readFile(
+    input: WorkspaceChangeFileReadInput,
+    options?: { readonly remoteRestricted?: boolean | undefined },
+  ): Promise<WorkspaceChangeFilePreview> {
     const parsed = workspaceChangeFileReadInputSchema.parse(input)
     const { record } = this.requireAccessibleChangeSet(parsed.changeSetId)
     const side = parsed.side
@@ -756,6 +760,7 @@ export class WorkspaceChanges {
         side,
         updatedAt: record.finalizedAt ?? record.createdAt,
         signal,
+        ...(options?.remoteRestricted ? { remoteRestricted: true } : {}),
       }),
     )
   }
@@ -764,6 +769,7 @@ export class WorkspaceChanges {
     changeSetId: string,
     workspaceBusy?: WorkspaceBusyChecker,
     targetPath?: string,
+    options?: { readonly remoteRestricted?: boolean | undefined },
   ): Promise<WorkspaceChangeSet> {
     const { record, project } = this.requireAccessibleChangeSet(changeSetId)
     this.assertUndoEligible(record)
@@ -818,6 +824,16 @@ export class WorkspaceChanges {
           targets = [match]
         } else {
           targets = allFiles.filter((file) => !file.hidden && !file.undone)
+        }
+        if (options?.remoteRestricted) {
+          for (const target of targets) {
+            const checkedPath = validateRemoteWorkspaceRelativePath(target.path)
+            if (!checkedPath.ok) fail('PERMISSION_DENIED', checkedPath.reason)
+            if (target.previousPath) {
+              const checkedPrev = validateRemoteWorkspaceRelativePath(target.previousPath)
+              if (!checkedPrev.ok) fail('PERMISSION_DENIED', checkedPrev.reason)
+            }
+          }
         }
 
         const outcome = await executeRoundUndo({
@@ -985,6 +1001,7 @@ export class WorkspaceChanges {
         },
       ) => void
       afterCommitLocked?: (result: SessionCheckpointRestoreResult) => Promise<void> | void
+      readonly remoteRestricted?: boolean | undefined
     },
   ): Promise<SessionCheckpointRestoreResult> {
     const parsed = sessionCheckpointRestoreInputSchema.parse(input)
@@ -1022,6 +1039,16 @@ export class WorkspaceChanges {
             : {}),
           signal,
           deadlineAt,
+          ...(options?.remoteRestricted
+            ? {
+                validatePlannedPaths: (plannedPaths) => {
+                  for (const plannedPath of plannedPaths) {
+                    const checked = validateRemoteWorkspaceRelativePath(plannedPath)
+                    if (!checked.ok) fail('PERMISSION_DENIED', checked.reason)
+                  }
+                },
+              }
+            : {}),
           captureProtectiveCheckpoint: async (liveSnapshot) => {
             const created = await this.createCheckpointLocked(verifiedRoot, {
               sessionId: parsed.sessionId,
@@ -1036,13 +1063,20 @@ export class WorkspaceChanges {
             onProtectiveCreated()
             return created
           },
-          onBeforeFirstWrite: (plannedPaths, protectiveCheckpointId) =>
-            beginOp({
+          onBeforeFirstWrite: (plannedPaths, protectiveCheckpointId) => {
+            if (options?.remoteRestricted) {
+              for (const plannedPath of plannedPaths) {
+                const checked = validateRemoteWorkspaceRelativePath(plannedPath)
+                if (!checked.ok) fail('PERMISSION_DENIED', checked.reason)
+              }
+            }
+            return beginOp({
               kind: 'checkpoint_restore',
               protectiveCheckpointId,
               targetCheckpointId: checkpoint.id,
               targets: plannedPaths,
-            }),
+            })
+          },
           onDiskMutated: markDiskMutated,
         })
 
@@ -1176,7 +1210,10 @@ export class WorkspaceChanges {
     )
   }
 
-  async readSessionDiffFile(input: SessionDiffFileReadInput): Promise<WorkspaceChangeFilePreview> {
+  async readSessionDiffFile(
+    input: SessionDiffFileReadInput,
+    options?: { readonly remoteRestricted?: boolean | undefined },
+  ): Promise<WorkspaceChangeFilePreview> {
     const parsed = sessionDiffFileReadInputSchema.parse(input)
     const safePath = validateSafeRelativePath(parsed.path)
     const target = parsed.target ?? 'latest_checkpoint'
@@ -1241,6 +1278,7 @@ export class WorkspaceChanges {
           updatedAt: ctx.baseline.createdAt,
           signal: ctx.signal,
           ...(ctx.objectEnv ? { objectEnv: ctx.objectEnv } : {}),
+          ...(options?.remoteRestricted ? { remoteRestricted: true } : {}),
         })
       },
     )
@@ -1274,6 +1312,7 @@ export class WorkspaceChanges {
 
   async readWorkingTreeDiffFile(
     input: WorkingTreeDiffFileReadInput,
+    options?: { readonly remoteRestricted?: boolean | undefined },
   ): Promise<WorkspaceChangeFilePreview> {
     const parsed = workingTreeDiffFileReadInputSchema.parse(input)
     const safePath = validateSafeRelativePath(parsed.path)
@@ -1291,6 +1330,7 @@ export class WorkspaceChanges {
           storageRoot: this.storageRoot,
           protectedDb,
           signal,
+          ...(options?.remoteRestricted ? { remoteRestricted: true } : {}),
         })
       },
     )
@@ -1818,8 +1858,27 @@ export class WorkspaceChanges {
     updatedAt: string
     signal: AbortSignal
     objectEnv?: Record<string, string>
+    remoteRestricted?: boolean | undefined
   }): Promise<WorkspaceChangeFilePreview> {
-    const { cwd, changeSetId, sessionId, entry, side, updatedAt, signal, objectEnv } = input
+    const {
+      cwd,
+      changeSetId,
+      sessionId,
+      entry,
+      side,
+      updatedAt,
+      signal,
+      objectEnv,
+      remoteRestricted,
+    } = input
+    if (remoteRestricted) {
+      const checkedPath = validateRemoteWorkspaceRelativePath(entry.path)
+      if (!checkedPath.ok) fail('PERMISSION_DENIED', checkedPath.reason)
+      if (side === 'before' && entry.previousPath) {
+        const checkedPrev = validateRemoteWorkspaceRelativePath(entry.previousPath)
+        if (!checkedPrev.ok) fail('PERMISSION_DENIED', checkedPrev.reason)
+      }
+    }
     if (entry.reason !== null && !entry.reason.includes('Binary')) {
       const reason = entry.reason.includes('64 MiB')
         ? 'too_large'

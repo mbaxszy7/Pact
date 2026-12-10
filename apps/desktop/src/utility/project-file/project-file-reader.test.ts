@@ -646,4 +646,120 @@ describe('Session-bound local file preview', () => {
       expect(spyOp).not.toHaveBeenCalled()
     },
   )
+
+  it('enforces workspaceOnly by blocking external paths, intra-workspace symlinks to sensitive files, and symlinked project roots', async () => {
+    const canonicalProjectDir = await fs.realpath(project)
+    const canonicalProjectId = randomUUID()
+    const canonicalSessionId = randomUUID()
+    const createdAt = new Date().toISOString()
+    database.projectCatalogRepository.add({
+      id: canonicalProjectId,
+      name: 'Canonical Workspace',
+      directoryPath: canonicalProjectDir,
+      kind: 'directory',
+      createdAt,
+    })
+    database.sessionRepository.create(
+      { id: canonicalSessionId, projectId: canonicalProjectId, title: 'Canonical', createdAt },
+      {
+        lead: { agentId: 'codex', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('claude')],
+      },
+    )
+
+    await fs.writeFile(join(canonicalProjectDir, '.env'), 'SECRET=123\n', 'utf8')
+    await fs.writeFile(join(canonicalProjectDir, 'safe-note.txt'), 'ok\n', 'utf8')
+    await fs.symlink(join(canonicalProjectDir, '.env'), join(canonicalProjectDir, 'docs-link.txt'))
+    await fs.symlink(external, join(canonicalProjectDir, 'external-link.txt'))
+
+    const externalRes = await reader.read({
+      sessionId: canonicalSessionId,
+      path: external,
+      workspaceOnly: true,
+    })
+    expect(externalRes.ok).toBe(false)
+
+    const externalLinkRes = await reader.read({
+      sessionId: canonicalSessionId,
+      path: 'external-link.txt',
+      workspaceOnly: true,
+    })
+    expect(externalLinkRes.ok).toBe(false)
+
+    const envSymlinkRes = await reader.read({
+      sessionId: canonicalSessionId,
+      path: 'docs-link.txt',
+      workspaceOnly: true,
+    })
+    expect(envSymlinkRes.ok).toBe(false)
+
+    const normalRes = await reader.read({
+      sessionId: canonicalSessionId,
+      path: 'safe-note.txt',
+      workspaceOnly: true,
+    })
+    expect(normalRes.ok).toBe(true)
+
+    // Remote comment anchor resolution MUST block sensitive files (.env) while still resolving normal files
+    const envComment: AnchoredComment = {
+      id: randomUUID(),
+      sessionId: canonicalSessionId,
+      anchor: {
+        type: 'file',
+        path: '.env',
+        startLine: 1,
+        startColumn: 1,
+        endLine: 1,
+        endColumn: 9,
+        quote: 'SECRET=1',
+        contentHash: '0'.repeat(64),
+      },
+      body: 'check',
+      status: 'draft',
+      position: 0,
+      createdAt,
+      updatedAt: createdAt,
+    }
+    const remoteEnvCommentRes = await reader.resolveCommentSource(canonicalSessionId, envComment, {
+      remoteRestricted: true,
+    })
+    expect(remoteEnvCommentRes).toMatchObject({
+      ok: true,
+      value: { status: 'outdated' },
+    })
+
+    // Replacing registered project root with a symlink pointing outside MUST be rejected
+    const outsideRoot = await fs.realpath(
+      await fs.mkdtemp(join(tmpdir(), 'pact-outside-symlink-root-')),
+    )
+    try {
+      await fs.writeFile(join(outsideRoot, 'secret-outside.txt'), 'nope\n', 'utf8')
+      const swappedPath = join(await fs.realpath(directory), 'swapped-root')
+      await fs.symlink(outsideRoot, swappedPath)
+      const swappedProjectId = randomUUID()
+      const swappedSessionId = randomUUID()
+      database.projectCatalogRepository.add({
+        id: swappedProjectId,
+        name: 'Swapped Root',
+        directoryPath: swappedPath,
+        kind: 'directory',
+        createdAt,
+      })
+      database.sessionRepository.create(
+        { id: swappedSessionId, projectId: swappedProjectId, title: 'Swapped', createdAt },
+        {
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('claude')],
+        },
+      )
+      const swappedRes = await reader.read({
+        sessionId: swappedSessionId,
+        path: 'secret-outside.txt',
+        workspaceOnly: true,
+      })
+      expect(swappedRes.ok).toBe(false)
+    } finally {
+      await fs.rm(outsideRoot, { recursive: true, force: true })
+    }
+  })
 })

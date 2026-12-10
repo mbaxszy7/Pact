@@ -105,6 +105,15 @@ import {
   workspaceFileSearchResultSchema,
   workspaceSearchInputSchema,
   workspaceSearchResultSchema,
+  remoteControlActivateHostInputSchema,
+  remoteControlDeviceIdInputSchema,
+  remoteControlHostEnabledInputSchema,
+  remoteControlPairWithHostInputSchema,
+  remoteControlSasConfirmInputSchema,
+  remoteControlSidebarOrderInputSchema,
+  remoteControlStatusSchema,
+  remoteHostCatalogSnapshotSchema,
+  remoteRelaySettingsInputSchema,
 } from '@pact/contracts'
 
 import {
@@ -228,6 +237,11 @@ const onAppearanceSettingsChanged = eventSubscription(
 const onLocaleChanged = eventSubscription(
   IPC_CHANNELS.localeChanged,
   localeSnapshotSchema,
+  'business',
+)
+const onRemoteControlChanged = eventSubscription(
+  IPC_CHANNELS.remoteControlChanged,
+  remoteControlStatusSchema,
   'business',
 )
 
@@ -833,6 +847,104 @@ const bridge: DesktopBridge = {
   searchWorkspaceFiles: async (input) =>
     rpcResultSchema(workspaceFileSearchResultSchema).parse(
       await invoke(IPC_CHANNELS.workspaceSearchFiles, workspaceFileSearchInputSchema.parse(input)),
+    ),
+  getRemoteControlStatus: async () =>
+    rpcResultSchema(remoteControlStatusSchema).parse(
+      await invoke(IPC_CHANNELS.remoteControlGetStatus),
+    ),
+  onRemoteControlChanged,
+  saveRemoteRelaySettings: async (input) =>
+    rpcResultSchema(remoteControlStatusSchema).parse(
+      await invoke(
+        IPC_CHANNELS.remoteControlSaveRelay,
+        remoteRelaySettingsInputSchema.parse(input),
+      ),
+    ),
+  clearRemoteRelaySettings: async () =>
+    rpcResultSchema(remoteControlStatusSchema).parse(
+      await invoke(IPC_CHANNELS.remoteControlClearRelay),
+    ),
+  setRemoteHostEnabled: async (input) =>
+    rpcResultSchema(remoteControlStatusSchema).parse(
+      await invoke(
+        IPC_CHANNELS.remoteControlSetHostEnabled,
+        remoteControlHostEnabledInputSchema.parse(input),
+      ),
+    ),
+  startRemotePairing: async () =>
+    rpcResultSchema(remoteControlStatusSchema).parse(
+      await invoke(IPC_CHANNELS.remoteControlStartPairing),
+    ),
+  cancelRemotePairing: async () =>
+    rpcResultSchema(remoteControlStatusSchema).parse(
+      await invoke(IPC_CHANNELS.remoteControlCancelPairing),
+    ),
+  confirmRemotePairingSas: async (input) =>
+    rpcResultSchema(remoteControlStatusSchema).parse(
+      await invoke(
+        IPC_CHANNELS.remoteControlConfirmPairingSas,
+        remoteControlSasConfirmInputSchema.parse(input),
+      ),
+    ),
+  disconnectRemoteClient: async (input) =>
+    rpcResultSchema(remoteControlStatusSchema).parse(
+      await invoke(
+        IPC_CHANNELS.remoteControlDisconnectClient,
+        remoteControlDeviceIdInputSchema.parse(input),
+      ),
+    ),
+  revokeRemoteClient: async (input) =>
+    rpcResultSchema(remoteControlStatusSchema).parse(
+      await invoke(
+        IPC_CHANNELS.remoteControlRevokeClient,
+        remoteControlDeviceIdInputSchema.parse(input),
+      ),
+    ),
+  pairWithRemoteHost: async (input) =>
+    rpcResultSchema(remoteControlStatusSchema).parse(
+      await invoke(
+        IPC_CHANNELS.remoteControlPairWithHost,
+        remoteControlPairWithHostInputSchema.parse(input),
+      ),
+    ),
+  cancelRemoteClientPairing: async () =>
+    rpcResultSchema(remoteControlStatusSchema).parse(
+      await invoke(IPC_CHANNELS.remoteControlCancelClientPairing),
+    ),
+  disconnectRemoteHost: async (input) =>
+    rpcResultSchema(remoteControlStatusSchema).parse(
+      await invoke(
+        IPC_CHANNELS.remoteControlDisconnectHost,
+        remoteControlDeviceIdInputSchema.parse(input),
+      ),
+    ),
+  removeRemoteHost: async (input) =>
+    rpcResultSchema(remoteControlStatusSchema).parse(
+      await invoke(
+        IPC_CHANNELS.remoteControlRemoveHost,
+        remoteControlDeviceIdInputSchema.parse(input),
+      ),
+    ),
+  activateRemoteHost: async (input) =>
+    rpcResultSchema(remoteControlStatusSchema).parse(
+      await invoke(
+        IPC_CHANNELS.remoteControlActivateHost,
+        remoteControlActivateHostInputSchema.parse(input),
+      ),
+    ),
+  setRemoteSidebarOrder: async (input) =>
+    rpcResultSchema(remoteControlStatusSchema).parse(
+      await invoke(
+        IPC_CHANNELS.remoteControlSetSidebarOrder,
+        remoteControlSidebarOrderInputSchema.parse(input),
+      ),
+    ),
+  readRemoteHostCatalog: async (input) =>
+    rpcResultSchema(remoteHostCatalogSnapshotSchema).parse(
+      await invoke(
+        IPC_CHANNELS.remoteControlReadHostCatalog,
+        remoteControlDeviceIdInputSchema.parse(input),
+      ),
     ),
 }
 

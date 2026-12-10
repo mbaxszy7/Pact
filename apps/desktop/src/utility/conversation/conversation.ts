@@ -423,12 +423,16 @@ export class Conversation {
 
   readWorkspaceChangeFile(
     input: WorkspaceChangeFileReadInput,
+    options?: { readonly remoteRestricted?: boolean | undefined },
   ): Promise<RpcResult<WorkspaceChangeFilePreview>> {
-    return this.core.readWorkspaceChangeFile(input)
+    return this.core.readWorkspaceChangeFile(input, options)
   }
 
-  undoWorkspaceChanges(input: WorkspaceChangesUndoInput): Promise<RpcResult<ConversationPatch>> {
-    return this.core.undoWorkspaceChanges(input)
+  undoWorkspaceChanges(
+    input: WorkspaceChangesUndoInput,
+    options?: { readonly remoteRestricted?: boolean | undefined },
+  ): Promise<RpcResult<ConversationPatch>> {
+    return this.core.undoWorkspaceChanges(input, options)
   }
 
   listSessionCheckpoints(input: SessionCheckpointsListInput): RpcResult<SessionCheckpointsList> {
@@ -443,14 +447,16 @@ export class Conversation {
 
   restoreSessionCheckpoint(
     input: SessionCheckpointRestoreInput,
+    options?: { readonly remoteRestricted?: boolean | undefined },
   ): Promise<RpcResult<SessionCheckpointRestoreResult>> {
-    return this.core.restoreSessionCheckpoint(input)
+    return this.core.restoreSessionCheckpoint(input, options)
   }
 
   restoreAndForkSessionCheckpoint(
     input: SessionCheckpointRestoreAndForkInput,
+    options?: { readonly remoteRestricted?: boolean | undefined },
   ): Promise<RpcResult<SessionCheckpointRestoreAndForkResult>> {
-    return this.fork.restoreAndForkCheckpoint(input)
+    return this.fork.restoreAndForkCheckpoint(input, options)
   }
 
   readSessionDiff(input: SessionDiffReadInput): Promise<RpcResult<SessionDiffPage>> {
@@ -459,8 +465,9 @@ export class Conversation {
 
   readSessionDiffFile(
     input: SessionDiffFileReadInput,
+    options?: { readonly remoteRestricted?: boolean | undefined },
   ): Promise<RpcResult<WorkspaceChangeFilePreview>> {
-    return this.core.readSessionDiffFile(input)
+    return this.core.readSessionDiffFile(input, options)
   }
 
   readWorkingTreeDiff(input: WorkingTreeDiffReadInput): Promise<RpcResult<WorkingTreeDiffPage>> {
@@ -469,8 +476,9 @@ export class Conversation {
 
   readWorkingTreeDiffFile(
     input: WorkingTreeDiffFileReadInput,
+    options?: { readonly remoteRestricted?: boolean | undefined },
   ): Promise<RpcResult<WorkspaceChangeFilePreview>> {
-    return this.core.readWorkingTreeDiffFile(input)
+    return this.core.readWorkingTreeDiffFile(input, options)
   }
 
   actOnCollaboration(input: CollaborationActionInput): Promise<RpcResult<ConversationPatch>> {
@@ -503,8 +511,11 @@ export class Conversation {
     this.skills.cancelSkillDocument(requestId)
   }
 
-  readSkillDocument(input: SkillDocumentRead): Promise<RpcResult<SkillDocument>> {
-    return this.skills.readSkillDocument(input)
+  readSkillDocument(
+    input: SkillDocumentRead,
+    options?: { readonly remoteRestricted?: boolean | undefined },
+  ): Promise<RpcResult<SkillDocument>> {
+    return this.skills.readSkillDocument(input, options)
   }
 
   readSkillCatalog(input: SkillCatalogRead): Promise<RpcResult<SkillCatalogPage>> {
@@ -534,8 +545,9 @@ export class Conversation {
   resolveCommentSource(
     sessionId: string,
     commentId: string,
+    options?: { readonly remoteRestricted?: boolean | undefined },
   ): Promise<RpcResult<CommentSourceResolution>> {
-    return this.interactions.resolveCommentSource(sessionId, commentId)
+    return this.interactions.resolveCommentSource(sessionId, commentId, options)
   }
 
   setInterests(sessionIds: string[]): RpcResult<{ ready: true }> {

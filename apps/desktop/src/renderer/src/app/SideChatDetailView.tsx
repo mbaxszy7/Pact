@@ -48,6 +48,8 @@ export interface SideChatDetailViewProps {
   mainActionsEnabled: boolean
   preparation: RuntimePreparation | undefined
   readyAgentSet: Set<RuntimeAgentId>
+  remoteAgentReadinessKnown?: boolean | undefined
+  isRemoteActive?: boolean | undefined
   nativePresentationSuspended: boolean
   platform: string | undefined
   messageNavigation: MessageNavigationState | undefined
@@ -90,6 +92,8 @@ export function SideChatDetailView({
   mainActionsEnabled,
   preparation,
   readyAgentSet,
+  remoteAgentReadinessKnown,
+  isRemoteActive,
   nativePresentationSuspended,
   platform,
   messageNavigation,
@@ -140,10 +144,15 @@ export function SideChatDetailView({
   const sideChatAgentActionsEnabled =
     lockedSettingsLoaded &&
     !sideChatSettingsLoading &&
-    Boolean(preparation) &&
-    requiredAgentsForSession(sideSession, sideSnapshot?.sessionIssues).every((agentId) =>
-      readyAgentSet.has(agentId),
-    ) &&
+    (isRemoteActive
+      ? !remoteAgentReadinessKnown ||
+        requiredAgentsForSession(sideSession, sideSnapshot?.sessionIssues).every((agentId) =>
+          readyAgentSet.has(agentId),
+        )
+      : Boolean(preparation) &&
+        requiredAgentsForSession(sideSession, sideSnapshot?.sessionIssues).every((agentId) =>
+          readyAgentSet.has(agentId),
+        )) &&
     sideSession.status !== 'archived'
   const effectiveSideWorktree = sideSnapshot?.session.worktree ?? sideSession.worktree
   const sideChatMainSyncEnabled =

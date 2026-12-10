@@ -36,6 +36,7 @@ import type {
 
 import { MAX_PINNED_SESSIONS_PER_PROJECT, SESSION_CATALOG_PAGE_ITEMS } from '@pact/contracts'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import {
   conversationQueryKeys,
   projectCatalogQueryKeys,
@@ -196,17 +197,41 @@ export interface SessionWorkspaceFlow {
   ): Promise<SessionSettingsEditorState | undefined>
 }
 
+export interface SessionWorkspaceRemoteRouting {
+  readonly isRemoteActive: boolean
+  readonly activeHostKey: string
+  readonly onRemoteSessionChange: (session: CollaborationSession) => void
+  readonly onRemoteSessionDeleted: (sessionId: string) => void
+}
+
 export function useSessionWorkspace(
   enabled: boolean,
   projects: Project[] | undefined,
   onUtilityRecovered: () => void,
   onSessionDeleted?: (event: Extract<SessionCatalogPushEvent, { kind: 'session-deleted' }>) => void,
+  remoteRouting?: SessionWorkspaceRemoteRouting,
 ): SessionWorkspaceFlow {
+  const { t } = useI18n()
   const queryClient = useQueryClient()
   const onSessionDeletedRef = useRef(onSessionDeleted)
   useLayoutEffect(() => {
     onSessionDeletedRef.current = onSessionDeleted
   }, [onSessionDeleted])
+  const remoteRoutingRef = useRef(remoteRouting)
+  useLayoutEffect(() => {
+    remoteRoutingRef.current = remoteRouting
+  }, [remoteRouting])
+  const currentHostKey = (): string => remoteRoutingRef.current?.activeHostKey ?? 'local'
+  const applyCatalogChange = (change: SessionCatalogChange, originHostKey?: string): void => {
+    const targetHostKey = originHostKey ?? currentHostKey()
+    if (targetHostKey.startsWith('remote:')) {
+      if (remoteRoutingRef.current?.activeHostKey === targetHostKey) {
+        remoteRoutingRef.current.onRemoteSessionChange(change.session)
+      }
+      return
+    }
+    acceptSessionCatalogChange(queryClient, change)
+  }
   const [creating, setCreating] = useState(false)
   const [savingSettings, setSavingSettings] = useState(false)
   const settingsMutationPending = useRef(false)
@@ -582,15 +607,29 @@ export function useSessionWorkspace(
     })
   }
 
-  const waitForReadback = <T>(readback: () => Promise<T | undefined>): Promise<T> =>
-    new Promise<T>((resolve) => {
+  const waitForReadback = <T>(
+    readback: () => Promise<T | undefined>,
+    originHostKey?: string,
+  ): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const startedHostKey = originHostKey ?? currentHostKey()
+      const startedRemote = startedHostKey.startsWith('remote:')
       let checking = false
       let recoverRuntime = false
       const check = (): void => {
         if (checking) return
+        // A write's readback MUST NEVER query a different host or trigger local recovery for a remote write.
+        const activeKey = currentHostKey()
+        if ((startedRemote || originHostKey !== undefined) && activeKey !== startedHostKey) {
+          checkWrite.current = undefined
+          setCheckingWrite(false)
+          setActionError(undefined)
+          reject(new Error(t('remote_control.error.switched_host')))
+          return
+        }
         checking = true
         const inspect = async (): Promise<T | undefined> => {
-          if (recoverRuntime) {
+          if (recoverRuntime && !startedRemote) {
             unwrapRpcResult(await window.pact.recoverSessionOrganization())
             onUtilityRecovered()
           }
@@ -615,7 +654,10 @@ export function useSessionWorkspace(
             },
             (failure: unknown) => {
               setCheckingWrite(true)
-              recoverRuntime = failure instanceof RpcError && failure.code === 'RUNTIME_UNAVAILABLE'
+              recoverRuntime =
+                !startedRemote &&
+                failure instanceof RpcError &&
+                failure.code === 'RUNTIME_UNAVAILABLE'
               setActionError(
                 recoverRuntime
                   ? 'Pact’s local runtime stopped. Check saved state to recover it and inspect the write.'
@@ -659,6 +701,7 @@ export function useSessionWorkspace(
     writePending.current = true
     setCreating(true)
     setActionError(undefined)
+    const originHostKey = currentHostKey()
     const sessionId = crypto.randomUUID()
     try {
       const expectedGroupRevision = groupId
@@ -686,7 +729,7 @@ export function useSessionWorkspace(
             await window.pact.getSessionCreationState({ projectId, sessionId }),
           )
           return value.state === 'pending' ? undefined : value
-        })
+        }, originHostKey)
         if (state.state !== 'present') {
           if (groupId && result.error.code === 'CONFLICT')
             await loadGroups({ projectId, aroundGroupId: groupId }).catch(() => false)
@@ -701,9 +744,11 @@ export function useSessionWorkspace(
           session: state.session,
         }
       }
-      acceptSessionCatalogChange(queryClient, change)
+      applyCatalogChange(change, originHostKey)
       if (options?.saveAsProjectDefaults) {
-        void queryClient.invalidateQueries({ queryKey: projectCatalogQueryKeys.catalog })
+        if (!originHostKey.startsWith('remote:')) {
+          void queryClient.invalidateQueries({ queryKey: projectCatalogQueryKeys.catalog })
+        }
         void queryClient.invalidateQueries({
           queryKey: sessionWorkspaceQueryKeys.creation(projectId),
         })
@@ -955,6 +1000,7 @@ export function useSessionWorkspace(
         : UNGROUPED
       const previousWindow =
         getCache()?.navigation?.projects[projectId]?.windows[scopeKey(previousScope)]
+      // Pinning is always local-sidebar bound in ActiveHostRouter.
       acceptSessionCatalogChange(queryClient, change)
       if (pinned) {
         await loadAllPinned(projectId).catch(() => undefined)
@@ -985,11 +1031,12 @@ export function useSessionWorkspace(
 
   const rename = async (sessionId: string, title: string): Promise<boolean> => {
     if (renamingSessionId) return false
+    const originHostKey = currentHostKey()
     setRenamingSessionId(sessionId)
     setActionError(undefined)
     try {
       const change = unwrapRpcResult(await window.pact.renameSession({ sessionId, title }))
-      acceptSessionCatalogChange(queryClient, change)
+      applyCatalogChange(change, originHostKey)
       return true
     } catch (error) {
       setActionError(error instanceof Error ? error.message : 'Session could not be renamed.')
@@ -1005,6 +1052,7 @@ export function useSessionWorkspace(
     worktreeDisposition?: SessionWorktreeArchiveDisposition,
   ): Promise<boolean> => {
     if (archivingSessionId) return false
+    const originHostKey = currentHostKey()
     setArchivingSessionId(sessionId)
     setActionError(undefined)
     try {
@@ -1020,7 +1068,7 @@ export function useSessionWorkspace(
             : window.pact.archiveSession(sessionId, operationId))
       }
       const change = unwrapRpcResult(result)
-      acceptSessionCatalogChange(queryClient, change)
+      applyCatalogChange(change, originHostKey)
       queryClient.removeQueries({ queryKey: sessionWorkspaceQueryKeys.settings(sessionId) })
       return true
     } catch (error) {
@@ -1036,10 +1084,11 @@ export function useSessionWorkspace(
     onError?: (message: string) => void,
   ): Promise<SessionWorktreeMutationResult | undefined> => {
     if (typeof window.pact?.bindSessionWorktree !== 'function') return undefined
+    const originHostKey = currentHostKey()
     setActionError(undefined)
     try {
       const result = unwrapRpcResult(await window.pact.bindSessionWorktree(input))
-      acceptSessionCatalogChange(queryClient, result.change)
+      applyCatalogChange(result.change, originHostKey)
       return result
     } catch (error) {
       const message =
@@ -1055,10 +1104,11 @@ export function useSessionWorkspace(
     onError?: (message: string) => void,
   ): Promise<SessionWorktreeMutationResult | undefined> => {
     if (typeof window.pact?.recreateSessionWorktree !== 'function') return undefined
+    const originHostKey = currentHostKey()
     setActionError(undefined)
     try {
       const result = unwrapRpcResult(await window.pact.recreateSessionWorktree({ sessionId }))
-      acceptSessionCatalogChange(queryClient, result.change)
+      applyCatalogChange(result.change, originHostKey)
       return result
     } catch (error) {
       const message =
@@ -1071,11 +1121,12 @@ export function useSessionWorkspace(
 
   const restore = async (sessionId: string): Promise<CollaborationSession | undefined> => {
     if (restoringSessionId) return undefined
+    const originHostKey = currentHostKey()
     setRestoringSessionId(sessionId)
     setActionError(undefined)
     try {
       const change = unwrapRpcResult(await window.pact.restoreSession(sessionId))
-      acceptSessionCatalogChange(queryClient, change)
+      applyCatalogChange(change, originHostKey)
       return change.session
     } catch (error) {
       setActionError(error instanceof Error ? error.message : 'Session could not be restored.')
@@ -1090,6 +1141,7 @@ export function useSessionWorkspace(
     hidden: boolean,
   ): Promise<CollaborationSession> => {
     if (writePending.current) throw new Error('Another Session organization change is pending.')
+    const originHostKey = currentHostKey()
     writePending.current = true
     setWritingOrganization(true)
     const read = async (): Promise<SessionCatalogChange> =>
@@ -1122,7 +1174,7 @@ export function useSessionWorkspace(
           throw new Error('The saved Session group could not be verified.')
         if (!prior.exists) change = { ...change, dissolvedGroupId: priorGroupId }
       }
-      acceptSessionCatalogChange(queryClient, change)
+      applyCatalogChange(change, originHostKey)
       return change.session
     } finally {
       writePending.current = false
@@ -1136,6 +1188,7 @@ export function useSessionWorkspace(
     expectedRevision?: number,
   ): Promise<SessionSettingsEditorState | undefined> => {
     if (settingsMutationPending.current) return undefined
+    const originHostKey = currentHostKey()
     settingsMutationPending.current = true
     setSavingSettings(true)
     setActionError(undefined)
@@ -1207,7 +1260,7 @@ export function useSessionWorkspace(
         modelCatalogs: saved.modelCatalogs,
       }
       queryClient.setQueryData(sessionWorkspaceQueryKeys.settings(sessionId), editor)
-      acceptSessionCatalogChange(queryClient, saved.catalogChange)
+      applyCatalogChange(saved.catalogChange, originHostKey)
       return editor
     } catch (error) {
       setActionError(
@@ -1224,6 +1277,7 @@ export function useSessionWorkspace(
     input: SessionPermissionSaveInput | SessionSpeedSaveInput,
   ): Promise<boolean> => {
     if (settingsMutationPending.current) return false
+    const originHostKey = currentHostKey()
     settingsMutationPending.current = true
     setSavingSettings(true)
     setActionError(undefined)
@@ -1233,7 +1287,7 @@ export function useSessionWorkspace(
           ? window.pact.saveSessionSpeed(input)
           : window.pact.saveSessionPermission(input)),
       )
-      acceptSessionCatalogChange(queryClient, saved)
+      applyCatalogChange(saved, originHostKey)
       queryClient.setQueryData<SessionSettingsEditorState>(
         sessionWorkspaceQueryKeys.settings(input.sessionId),
         (previous) => (previous ? { ...previous, session: saved.session } : undefined),
@@ -1241,21 +1295,28 @@ export function useSessionWorkspace(
       return true
     } catch (error) {
       setActionError(error instanceof Error ? error.message : 'Agent settings could not be saved.')
-      // A lost reply may follow a committed setting. Read this exact Session back;
-      // initial Catalog loading skips loaded Projects and can omit the affected Session.
-      try {
-        const editor = unwrapRpcResult(await window.pact.getSessionSettings(input.sessionId))
-        if (editor.session.id !== input.sessionId)
-          throw new Error('Agent settings readback returned another Session.', { cause: error })
-        patchCatalogSession(queryClient, {
-          id: editor.session.id,
-          settings: editor.session.settings,
-          settingsRevision: editor.session.settingsRevision,
-          updatedAt: editor.session.updatedAt,
-        })
-        queryClient.setQueryData(sessionWorkspaceQueryKeys.settings(input.sessionId), editor)
-      } catch {
-        // Keep the original failure visible; never resend an uncertain mutation.
+      // A lost reply may follow a committed setting. Read this exact Session back ONLY if still on originHostKey.
+      if (currentHostKey() === originHostKey) {
+        try {
+          const editor = unwrapRpcResult(await window.pact.getSessionSettings(input.sessionId))
+          if (editor.session.id !== input.sessionId)
+            throw new Error('Agent settings readback returned another Session.', { cause: error })
+          if (originHostKey.startsWith('remote:')) {
+            if (currentHostKey() === originHostKey) {
+              remoteRoutingRef.current?.onRemoteSessionChange(editor.session)
+            }
+          } else {
+            patchCatalogSession(queryClient, {
+              id: editor.session.id,
+              settings: editor.session.settings,
+              settingsRevision: editor.session.settingsRevision,
+              updatedAt: editor.session.updatedAt,
+            })
+          }
+          queryClient.setQueryData(sessionWorkspaceQueryKeys.settings(input.sessionId), editor)
+        } catch {
+          // Keep the original failure visible; never resend an uncertain mutation.
+        }
       }
       return false
     } finally {
@@ -1267,6 +1328,8 @@ export function useSessionWorkspace(
   const catalogPushHandlerRef = useRef<(event: SessionCatalogPushEvent) => void>(() => undefined)
   useLayoutEffect(() => {
     catalogPushHandlerRef.current = (event: SessionCatalogPushEvent): void => {
+      // `onSessionCatalogChanged` exclusively carries local Utility push events (remote catalog
+      // pushes are isolated in ActiveHostRouter), so ALWAYS apply them to the local catalog.
       if (event.kind === 'session-change') {
         acceptSessionCatalogChange(queryClient, event.change)
         if (writePending.current) return

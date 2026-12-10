@@ -97,7 +97,14 @@ export interface PrepareMainSyncBackResult {
   existingReceipt?: SideChatSyncMainReceipt
 }
 
-export class SideChatPersistenceError extends Error {}
+export class SideChatPersistenceError extends Error {
+  readonly code?: 'CONFLICT' | 'PERMISSION_DENIED' | undefined
+
+  constructor(message: string, code?: 'CONFLICT' | 'PERMISSION_DENIED') {
+    super(message)
+    this.code = code
+  }
+}
 
 /**
  * Atomically allocate a strictly monotonic canonical conversationMessages sequence for a Session.

@@ -875,6 +875,7 @@ export class SessionWorktreeManager {
   /** Recreates a missing managed worktree directory on disk when its Git branch still exists. */
   async recreateMissingWorktree(
     input: SessionWorktreeRecreateInput,
+    options?: { readonly remoteRestricted?: boolean | undefined },
   ): Promise<RpcResult<SessionWorktreeMutationResult>> {
     if (this.disposed) {
       return {
@@ -999,6 +1000,12 @@ export class SessionWorktreeManager {
                   { allowedExitCodes: [0, 128], timeoutMs: 5_000 },
                 )
                 if (await pathExistsAsDirectory(record.canonicalPath)) {
+                  if (options?.remoteRestricted && !wasCreatingStub) {
+                    throw new SessionWorktreeError(
+                      'PERMISSION_DENIED',
+                      'Refusing to delete an existing worktree directory with a missing .git pointer remotely.',
+                    )
+                  }
                   await workspaceGitBuffer(
                     ['worktree', 'remove', '--force', '--', record.canonicalPath],
                     verifiedRoot.topLevel,

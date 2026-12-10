@@ -429,17 +429,18 @@ export class ConversationRuntimeCore {
         code:
           error instanceof WorkspaceChangeError || error instanceof SessionWorktreeError
             ? error.code
-            : error instanceof RunOperationConflictError ||
-                error instanceof SideChatPersistenceError ||
-                error instanceof WorkspaceArchiveConflictError
-              ? 'CONFLICT'
-              : error instanceof HandoffTooLargeError ||
-                  error instanceof OversizedConversationEntityError ||
-                  (error instanceof AgentExecutionError && error.kind === 'response_too_large')
-                ? 'CONTEXT_TOO_LARGE'
-                : error instanceof HandoffSourceUnavailableError
-                  ? 'CONTEXT_UNAVAILABLE'
-                  : 'INTERNAL',
+            : error instanceof SideChatPersistenceError
+              ? (error.code ?? 'CONFLICT')
+              : error instanceof RunOperationConflictError ||
+                  error instanceof WorkspaceArchiveConflictError
+                ? 'CONFLICT'
+                : error instanceof HandoffTooLargeError ||
+                    error instanceof OversizedConversationEntityError ||
+                    (error instanceof AgentExecutionError && error.kind === 'response_too_large')
+                  ? 'CONTEXT_TOO_LARGE'
+                  : error instanceof HandoffSourceUnavailableError
+                    ? 'CONTEXT_UNAVAILABLE'
+                    : 'INTERNAL',
         message: error instanceof Error ? error.message : 'The Run could not be started.',
       },
     }
@@ -1587,10 +1588,11 @@ export class ConversationRuntimeCore {
 
   async readWorkspaceChangeFile(
     input: WorkspaceChangeFileReadInput,
+    options?: { readonly remoteRestricted?: boolean | undefined },
   ): Promise<RpcResult<WorkspaceChangeFilePreview>> {
     try {
       if (!this.workspaceChanges) throw new Error('Protected file changes are unavailable.')
-      return { ok: true, value: await this.workspaceChanges.readFile(input) }
+      return { ok: true, value: await this.workspaceChanges.readFile(input, options) }
     } catch (error) {
       return this.sendFailure(error)
     }
@@ -1598,6 +1600,7 @@ export class ConversationRuntimeCore {
 
   async undoWorkspaceChanges(
     input: WorkspaceChangesUndoInput,
+    options?: { readonly remoteRestricted?: boolean | undefined },
   ): Promise<RpcResult<ConversationPatch>> {
     if (this.gate.nativeQuitSealed()) return this.quitPrepared()
     try {
@@ -1621,6 +1624,7 @@ export class ConversationRuntimeCore {
         (projectId, canonicalRoot) =>
           this.gate.workspaceRootHasNativeWork(projectId, canonicalRoot),
         targetPath,
+        options,
       )
       const patch = this.conversations.recordWorkspaceChanges(summary)
       this.publish(patch)
@@ -1689,6 +1693,7 @@ export class ConversationRuntimeCore {
 
   async restoreSessionCheckpoint(
     input: SessionCheckpointRestoreInput,
+    options?: { readonly remoteRestricted?: boolean | undefined },
   ): Promise<RpcResult<SessionCheckpointRestoreResult>> {
     if (this.gate.nativeQuitSealed()) return this.quitPrepared()
     try {
@@ -1713,6 +1718,7 @@ export class ConversationRuntimeCore {
         (projectId, canonicalRoot) =>
           this.gate.workspaceRootHasNativeWork(projectId, canonicalRoot),
         {
+          ...(options?.remoteRestricted ? { remoteRestricted: true } : {}),
           onCommittedInTransaction: (transaction, outcome) => {
             recordedOutcome = this.conversations.recordWorkspaceRestoreOutcomeInTx(transaction, {
               sessionId: input.sessionId,
@@ -1747,10 +1753,11 @@ export class ConversationRuntimeCore {
 
   async readSessionDiffFile(
     input: SessionDiffFileReadInput,
+    options?: { readonly remoteRestricted?: boolean | undefined },
   ): Promise<RpcResult<WorkspaceChangeFilePreview>> {
     try {
       if (!this.workspaceChanges) throw new Error('Session Diff is unavailable.')
-      return { ok: true, value: await this.workspaceChanges.readSessionDiffFile(input) }
+      return { ok: true, value: await this.workspaceChanges.readSessionDiffFile(input, options) }
     } catch (error) {
       return this.sendFailure(error)
     }
@@ -1769,10 +1776,14 @@ export class ConversationRuntimeCore {
 
   async readWorkingTreeDiffFile(
     input: WorkingTreeDiffFileReadInput,
+    options?: { readonly remoteRestricted?: boolean | undefined },
   ): Promise<RpcResult<WorkspaceChangeFilePreview>> {
     try {
       if (!this.workspaceChanges) throw new Error('Working tree diff is unavailable.')
-      return { ok: true, value: await this.workspaceChanges.readWorkingTreeDiffFile(input) }
+      return {
+        ok: true,
+        value: await this.workspaceChanges.readWorkingTreeDiffFile(input, options),
+      }
     } catch (error) {
       return this.sendFailure(error)
     }

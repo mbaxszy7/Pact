@@ -1243,4 +1243,26 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
     expect(writableSummary?.undoUnavailableReason).toBeNull()
     expect(f.module.summary(siblingReadOnlyRun.id)).toBeUndefined()
   }, 20_000)
+
+  it('rejects remoteRestricted checkpoint restore touching .env BEFORE creating any protective checkpoint', async () => {
+    const f = await createFixture()
+    const run = await f.startRun('codex', 'Touch env')
+    await writeFile(join(f.projectRoot, '.env'), 'TOKEN=abc\n')
+    await f.module.finish(run.run.id)
+
+    const beforeCheckpoints = f.module.listCheckpoints({ sessionId: f.sessionId }).checkpoints
+    const target = beforeCheckpoints.find((cp) => cp.kind === 'task_baseline')
+    expect(target).toBeDefined()
+
+    await expect(
+      f.module.restoreCheckpoint({ sessionId: f.sessionId, checkpointId: target!.id }, undefined, {
+        remoteRestricted: true,
+      }),
+    ).rejects.toThrow(/sensitive|blocked|env/iu)
+
+    // No protective_restore checkpoint may be created when remote preflight rejects restricted paths
+    const afterCheckpoints = f.module.listCheckpoints({ sessionId: f.sessionId }).checkpoints
+    expect(afterCheckpoints.map((cp) => cp.id)).toEqual(beforeCheckpoints.map((cp) => cp.id))
+    expect(afterCheckpoints.some((cp) => cp.kind === 'protective_restore')).toBe(false)
+  }, 20_000)
 })

@@ -219,10 +219,10 @@ installer or restart should be invoked by release checks.
 ## Documentation policy
 
 The reviewed Markdown allowlist is `README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `CHANGELOG.md`, the product and
-architecture specifications under `docs/`, and desktop `PRODUCT.md`/`DESIGN.md`. `scripts/check-publication.mjs` enforces exact paths, English text, local
+architecture specifications under `docs/`, desktop `PRODUCT.md`/`DESIGN.md`, and `packages/remote-relay/README.md`. `scripts/check-publication.mjs` enforces exact paths, English text, local
 links, and absence of private/generated material.
 
-Publication inspection owns at most 4096 paths (1 MiB total, 1 KiB per path), reads only the eight
+Publication inspection owns at most 4096 paths (1 MiB total, 1 KiB per path), reads only the nine
 reviewed documents (128 KiB each, 512 KiB total), and emits at most 128 diagnostics/64 KiB. Overflow
 fails visibly. Binary/source content is inspected by the secret scanner, not retained by this policy
 checker. Local documentation links must stay inside the repository.

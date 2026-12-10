@@ -38,6 +38,7 @@ export const publicDocuments = new Set([
   'docs/technical-foundation.md',
   'apps/desktop/PRODUCT.md',
   'apps/desktop/DESIGN.md',
+  'packages/remote-relay/README.md',
 ])
 const designReferences = new Set(
   ['opaque-light', 'opaque-dark', 'translucent-light', 'translucent-dark'].map(
@@ -69,7 +70,7 @@ export function publicationProblems(files) {
       ) ||
       /^docs\/(?:plans|deliveries|delivery-evidence)\//u.test(path) ||
       path.startsWith('tests/e2e/env/') ||
-      /(?:^|\/)(?:auth\.json|credentials(?:\.json)?|\.gitleaksignore|\.env(?:\..*)?)$/u.test(
+      /(?:^|\/)(?:auth\.json|credentials(?:\.json)?|\.gitleaksignore|\.env(?:\.(?!example$)[^/]+)?)$/iu.test(
         path,
       ) ||
       /\.(?:pem|key|p12|pfx|cer|mobileprovision|sqlite(?:-(?:wal|shm))?|db(?:-(?:wal|shm))?|log|tsbuildinfo)$/iu.test(

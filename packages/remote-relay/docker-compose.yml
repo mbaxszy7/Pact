@@ -1,0 +1,41 @@
+services:
+  relay:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8787
+      TRUST_PROXY: 'true'
+      RELAY_ORIGIN: wss://${RELAY_DOMAIN}/v1
+      PACT_RELAY_TOKEN: ${PACT_RELAY_TOKEN:-}
+      PACT_ALLOWED_HOST_IDS: ${PACT_ALLOWED_HOST_IDS:-}
+      PACT_RELAY_MAX_MONTHLY_BYTES: ${PACT_RELAY_MAX_MONTHLY_BYTES:-20GiB}
+    expose:
+      - '8787'
+    mem_limit: 256m
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      relay:
+        condition: service_healthy
+    ports:
+      - '80:80'
+      - '443:443'
+    environment:
+      RELAY_DOMAIN: ${RELAY_DOMAIN:?Set RELAY_DOMAIN in .env (e.g. relay.example.com or 34.126.1.2.sslip.io)}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    mem_limit: 128m
+
+volumes:
+  caddy_data:
+  caddy_config:

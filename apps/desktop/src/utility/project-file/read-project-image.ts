@@ -7,6 +7,7 @@ import type { ProjectCatalogRepository, SessionRepository } from '@pact/persiste
 import {
   MAX_DIRECTORY_DEPTH,
   PROJECT_FILE_PREVIEW_TIMEOUT_MS,
+  validateRemoteWorkspaceRelativePath,
   type DirectoryFileOperationInput,
   type DirectoryFileOperationResult,
   type ProjectImage,
@@ -96,7 +97,10 @@ export class ProjectImageReader {
     await Promise.all(current.map((item) => item.promise))
   }
 
-  read(input: ProjectImageReadInput): Promise<RpcResult<ProjectImage>> {
+  read(
+    input: ProjectImageReadInput,
+    options?: { readonly remoteRestricted?: boolean | undefined },
+  ): Promise<RpcResult<ProjectImage>> {
     if (this.disposed || this.active.size >= MAX_CONCURRENT_IMAGE_READS) {
       return Promise.resolve({
         ok: false,
@@ -116,7 +120,12 @@ export class ProjectImageReader {
         error: { code: 'INTERNAL', message: 'Could not read this workspace image.' },
       }),
     }
-    const promise = this.readContainedImage(input, controller.signal, deadlineAt).finally(() => {
+    const promise = this.readContainedImage(
+      input,
+      controller.signal,
+      deadlineAt,
+      options?.remoteRestricted === true,
+    ).finally(() => {
       clearTimeout(timer)
       this.active.delete(entry)
     })
@@ -129,6 +138,7 @@ export class ProjectImageReader {
     input: ProjectImageReadInput,
     signal: AbortSignal,
     deadlineAt: number,
+    remoteRestricted: boolean,
   ): Promise<RpcResult<ProjectImage>> {
     try {
       const localPath = normalizeRequestedImagePath(input.path)
@@ -257,6 +267,15 @@ export class ProjectImageReader {
         }
       }
       const { relativePath, mimeType, dataBase64 } = read.imagePreview
+      if (remoteRestricted) {
+        const checked = validateRemoteWorkspaceRelativePath(relativePath)
+        if (!checked.ok) {
+          return {
+            ok: false,
+            error: { code: 'PERMISSION_DENIED', message: checked.reason },
+          }
+        }
+      }
       return {
         ok: true,
         value: {

@@ -500,6 +500,7 @@ export interface ComposerIslandProps {
   onToggleCleanBrief?: (() => void) | undefined
   quoteChip?: ComposerQuoteChip | undefined
   onRemoveQuoteChip?: (() => void) | undefined
+  remoteConnectionNotice?: React.ReactNode | undefined
 }
 
 const EMPTY_FILE_MENTION_HITS: readonly WorkspaceFileSearchHit[] = []
@@ -657,6 +658,7 @@ export function ComposerIsland({
   onToggleCleanBrief,
   quoteChip,
   onRemoveQuoteChip,
+  remoteConnectionNotice,
 }: ComposerIslandProps): React.JSX.Element {
   const { t } = useI18n()
   const [imageDropActive, setImageDropActive] = useState(false)
@@ -796,6 +798,7 @@ export function ComposerIsland({
         className="pact-composer-dock-fade pointer-events-none absolute inset-x-0 -top-5 h-5"
       />
       <div className={`pact-input-dock-inner mx-auto flex ${CONVERSATION_WIDTH} flex-col gap-2`}>
+        {remoteConnectionNotice}
         {worktreeMissing && effectiveWorktree ? (
           <section
             aria-label={t('conversation.composer.worktree_recovery_aria')}

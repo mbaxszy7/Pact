@@ -10,6 +10,7 @@ import type {
 } from '@pact/contracts'
 import type { I18nRuntime } from '@pact/i18n'
 
+import { useIsRemoteHost } from '../../app/remote-host-scope'
 import { useI18n } from '../../i18n/LocaleProvider'
 
 const EDITOR_LIST_STALE_MS = 60_000
@@ -226,8 +227,9 @@ export function OpenInSplitButton({
   onNotice,
 }: OpenInSplitButtonProps): React.JSX.Element | null {
   const { t } = useI18n()
+  const isRemoteHost = useIsRemoteHost()
   const { availableIdes, primaryEditor, platform, opening, supported, refresh, openTarget } =
-    useInstalledEditors(true, fallbackPlatform)
+    useInstalledEditors(!isRemoteHost, fallbackPlatform)
   const [menuOpen, setMenuOpen] = useState(false)
   const containerRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
@@ -283,7 +285,7 @@ export function OpenInSplitButton({
     }
   }, [menuOpen])
 
-  if (!supported) return null
+  if (isRemoteHost || !supported) return null
   if (targetKind === 'file' && !relativePath) return null
 
   const fileManagerLabel = fileManagerActionLabel(targetKind, platform, t)

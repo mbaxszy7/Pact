@@ -15,6 +15,9 @@ import {
   type NativeLastExitNoticeStore,
 } from './native-last-exit-notice'
 import { registerProviderUsageIpcHandlers } from './provider-usage/ipc'
+import { ActiveHostRouter } from './remote-client/active-host-router'
+import { registerRemoteControlIpcHandlers } from './remote-host/ipc'
+import { RemoteHostService } from './remote-host/remote-host-service'
 import { createRuntimePreparationController } from './runtime-preparation/controller'
 import { registerRuntimePreparationIpcHandlers } from './runtime-preparation/ipc'
 import { registerSearchIpcHandlers } from './search/ipc'
@@ -37,6 +40,7 @@ export function registerDesktopModules(
   recordDiagnostic?: (event: DiagnosticEvent) => void,
   lastExitNotice: NativeLastExitNoticeStore = createNativeLastExitNoticeStore(':memory:'),
   locale?: LocaleController,
+  userDataDir?: string,
 ): () => void {
   const getLocale = (): 'en' | 'zh-Hans' => locale?.getEffectiveLocale() ?? 'en'
   const runtimePreparation = createRuntimePreparationController(
@@ -55,7 +59,37 @@ export function registerDesktopModules(
   const externalEditors = createExternalEditorLauncher(utilityClient, {
     launchSlot: nativeLaunchSlot,
   })
-  const conversation = registerConversationIpcHandlers(trust, utilityClient, getLocale)
+  let activeHostRouter: ActiveHostRouter | undefined
+  let conversationRef: ReturnType<typeof registerConversationIpcHandlers> | undefined
+  const remoteHostService = userDataDir
+    ? new RemoteHostService({
+        userDataDir,
+        utilityClient,
+        onRemoteInterestsChanged: (sessionIds) =>
+          conversationRef?.setRemoteInterests(sessionIds) ??
+          Promise.resolve({ ok: true, value: { ready: true } }),
+        onActiveHostChangeRequested: (hostId) =>
+          activeHostRouter ? activeHostRouter.activateHost(hostId) : Promise.resolve(false),
+        onHostDisconnectRequested: (hostId) => {
+          activeHostRouter?.disconnectHost(hostId)
+        },
+      })
+    : undefined
+  activeHostRouter = remoteHostService
+    ? new ActiveHostRouter(utilityClient, remoteHostService, {
+        onInterestsResyncNeeded: () => {
+          void conversationRef?.resyncInterests()
+        },
+      })
+    : undefined
+  const workspaceClient = activeHostRouter
+    ? activeHostRouter.createRoutedWorkspaceClient()
+    : utilityClient
+  const conversation = registerConversationIpcHandlers(trust, workspaceClient, getLocale, {
+    localUtilityClient: utilityClient,
+    isRemoteActive: () => activeHostRouter?.isRemoteActive() ?? false,
+  })
+  conversationRef = conversation
   const sessionNotifications = nativePresence
     ? new SessionNotificationController(
         trust,
@@ -74,19 +108,24 @@ export function registerDesktopModules(
     registerAppearanceIpcHandlers(trust, appearance),
     ...(locale ? [registerLocaleIpcHandlers(trust, locale)] : []),
     conversation,
+    ...(remoteHostService
+      ? [registerRemoteControlIpcHandlers(trust, remoteHostService, activeHostRouter)]
+      : []),
     ...(sessionNotifications
       ? [registerSessionNotificationIpcHandlers(trust, sessionNotifications)]
       : []),
     registerRuntimePreparationIpcHandlers(trust, runtimePreparation),
-    registerProviderUsageIpcHandlers(trust, utilityClient),
+    registerProviderUsageIpcHandlers(trust, workspaceClient, utilityClient),
     registerSettingsIpcHandlers(trust, utilityClient),
-    registerSearchIpcHandlers(trust, utilityClient),
+    registerSearchIpcHandlers(trust, workspaceClient),
     registerTerminalIpcHandlers(trust, utilityClient, lastExitNotice),
-    registerWorkspaceIpcHandlers(trust, utilityClient, projectCatalog, externalEditors),
+    registerWorkspaceIpcHandlers(trust, workspaceClient, projectCatalog, externalEditors),
   ]
 
   return () => {
     for (const dispose of disposers.toReversed()) dispose()
+    activeHostRouter?.dispose()
+    remoteHostService?.dispose()
     sessionNotifications?.dispose()
   }
 }

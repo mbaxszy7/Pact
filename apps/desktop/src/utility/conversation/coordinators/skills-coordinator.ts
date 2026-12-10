@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { realpath, stat } from 'node:fs/promises'
-import { basename, isAbsolute } from 'node:path'
+import { basename, isAbsolute, relative, sep } from 'node:path'
 
 import type {
   ConversationSendInput,
@@ -23,6 +23,7 @@ import {
   skillArguments,
   skillCatalogPageSchema,
   skillDocumentSchema,
+  validateRemoteWorkspaceRelativePath,
 } from '@pact/contracts'
 import { RunOperationConflictError } from '@pact/persistence'
 
@@ -50,7 +51,10 @@ export class SkillsCoordinator {
       this.core.skillDocumentOwner.controller.abort()
   }
 
-  async readSkillDocument(input: SkillDocumentRead): Promise<RpcResult<SkillDocument>> {
+  async readSkillDocument(
+    input: SkillDocumentRead,
+    options?: { readonly remoteRestricted?: boolean | undefined },
+  ): Promise<RpcResult<SkillDocument>> {
     if (this.core.gate.nativeQuitSealed()) return this.core.quitPrepared()
     if (this.core.disposed || this.core.skillDocumentOwner)
       return {
@@ -112,9 +116,48 @@ export class SkillsCoordinator {
             message: 'The native runtime did not provide a valid SKILL.md path.',
           },
         }
+      let readPath = binding.path
+      let workspaceOnly = false
+      if (options?.remoteRestricted) {
+        if (binding.source !== 'project') {
+          return {
+            ok: false,
+            error: {
+              code: 'PERMISSION_DENIED',
+              message: 'Only project-scoped Skill documents can be read remotely.',
+            },
+          }
+        }
+        const session = this.core.sessions.find(input.sessionId)
+        const project = session && this.core.projects.find(session.projectId)
+        if (!session || !project) {
+          return {
+            ok: false,
+            error: { code: 'VALIDATION', message: 'Session workspace is unavailable.' },
+          }
+        }
+        const effectiveCwd = this.core.resolveSessionWorkspaceRoot(session, project).effectiveCwd
+        const canonicalRoot = await realpath(effectiveCwd)
+        const canonicalDoc = await realpath(binding.path)
+        controller.signal.throwIfAborted()
+        const rel = relative(canonicalRoot, canonicalDoc).replaceAll(sep, '/')
+        const checked = validateRemoteWorkspaceRelativePath(rel)
+        if (!checked.ok) {
+          return {
+            ok: false,
+            error: {
+              code: 'PERMISSION_DENIED',
+              message: 'Skill document outside the project workspace cannot be read remotely.',
+            },
+          }
+        }
+        readPath = checked.normalized
+        workspaceOnly = true
+      }
       const file = await this.core.projectFiles.read({
         sessionId: input.sessionId,
-        path: binding.path,
+        path: readPath,
+        ...(workspaceOnly ? { workspaceOnly: true } : {}),
       })
       controller.signal.throwIfAborted()
       if (!file.ok) return file

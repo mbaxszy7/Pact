@@ -5,6 +5,7 @@ import {
   SESSION_WORKTREE_BRANCH_LIMIT,
   SESSION_WORKTREE_OPERATION_TIMEOUT_MS,
   SESSION_WORKTREE_PATH_LIMIT,
+  validateRemoteWorkspaceRelativePath,
   WORKTREE_DELIVERY_CONFLICT_PATH_LIMIT,
   WORKTREE_DELIVERY_STATUS_BYTES,
   worktreeCommitInputSchema,
@@ -888,7 +889,10 @@ export class WorktreeDeliveryService {
     }
   }
 
-  async commitWorktree(rawInput: WorktreeCommitInput): Promise<RpcResult<WorktreeCommitResult>> {
+  async commitWorktree(
+    rawInput: WorktreeCommitInput,
+    options?: { readonly remoteRestricted?: boolean | undefined },
+  ): Promise<RpcResult<WorktreeCommitResult>> {
     try {
       this.assertNotDisposed()
       const input = worktreeCommitInputSchema.parse(rawInput)
@@ -942,6 +946,12 @@ export class WorktreeDeliveryService {
               throw new SessionWorktreeError(
                 'CONFLICT',
                 `${inspected.status.branchName} changed since preflight. Recheck before committing.`,
+              )
+            }
+            if (options?.remoteRestricted) {
+              await this.assertRemoteAllowedWorktreeStatus(
+                inspected.worktreeRoot,
+                controller.signal,
               )
             }
 
@@ -999,6 +1009,7 @@ export class WorktreeDeliveryService {
 
   async squashMergeWorktree(
     rawInput: WorktreeSquashMergeInput,
+    options?: { readonly remoteRestricted?: boolean | undefined },
   ): Promise<RpcResult<WorktreeSquashMergeResult>> {
     try {
       this.assertNotDisposed()
@@ -1122,6 +1133,14 @@ export class WorktreeDeliveryService {
                   throw new SessionWorktreeError(
                     'CONFLICT',
                     `Commits on ${inspected.status.branchName} produce no file changes relative to ${inspected.status.baseRef}.`,
+                  )
+                }
+                if (options?.remoteRestricted && baseTreeOid) {
+                  await this.assertRemoteAllowedTreeDiff(
+                    inspected.mainRoot,
+                    baseTreeOid,
+                    targetTreeOid,
+                    controller.signal,
                   )
                 }
 
@@ -1249,6 +1268,7 @@ export class WorktreeDeliveryService {
 
   async undoWorktreeMerge(
     rawInput: WorktreeUndoMergeInput,
+    options?: { readonly remoteRestricted?: boolean | undefined },
   ): Promise<RpcResult<WorktreeUndoMergeResult>> {
     try {
       this.assertNotDisposed()
@@ -1313,6 +1333,14 @@ export class WorktreeDeliveryService {
                   throw new SessionWorktreeError(
                     'CONFLICT',
                     'The recorded merge commit changed. Recheck before undoing.',
+                  )
+                }
+                if (options?.remoteRestricted) {
+                  await this.assertRemoteAllowedTreeDiff(
+                    inspected.mainRoot,
+                    preMergeBaseOid,
+                    mergedCommitOid,
+                    controller.signal,
                   )
                 }
 
@@ -1390,6 +1418,54 @@ export class WorktreeDeliveryService {
       }
     } catch (error) {
       return { ok: false, error: toAppError(error, 'Could not undo squash merge.') }
+    }
+  }
+
+  private async assertRemoteAllowedWorktreeStatus(
+    worktreeRoot: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const res = await workspaceGitBuffer(
+      ['status', '--porcelain=v1', '-z', '-uall'],
+      worktreeRoot,
+      signal,
+      { maxOutputBytes: 4 * 1024 * 1024, timeoutMs: SESSION_WORKTREE_OPERATION_TIMEOUT_MS },
+    )
+    const tokens = res.stdout.toString('utf8').split('\0')
+    for (let i = 0; i < tokens.length; i += 1) {
+      const entry = tokens[i]
+      if (!entry || entry.length < 4) continue
+      const x = entry[0]
+      const y = entry[1]
+      const pathA = entry.slice(3)
+      const checkA = validateRemoteWorkspaceRelativePath(pathA)
+      if (!checkA.ok) throw new SessionWorktreeError('PERMISSION_DENIED', checkA.reason)
+      if (x === 'R' || x === 'C' || y === 'R' || y === 'C') {
+        const pathB = tokens[++i]
+        if (pathB) {
+          const checkB = validateRemoteWorkspaceRelativePath(pathB)
+          if (!checkB.ok) throw new SessionWorktreeError('PERMISSION_DENIED', checkB.reason)
+        }
+      }
+    }
+  }
+
+  private async assertRemoteAllowedTreeDiff(
+    cwd: string,
+    fromRef: string,
+    toRef: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const res = await workspaceGitBuffer(
+      ['diff-tree', '--no-commit-id', '-r', '--name-only', '-z', fromRef, toRef],
+      cwd,
+      signal,
+      { maxOutputBytes: 4 * 1024 * 1024, timeoutMs: SESSION_WORKTREE_OPERATION_TIMEOUT_MS },
+    )
+    for (const relPath of res.stdout.toString('utf8').split('\0')) {
+      if (!relPath) continue
+      const checked = validateRemoteWorkspaceRelativePath(relPath)
+      if (!checked.ok) throw new SessionWorktreeError('PERMISSION_DENIED', checked.reason)
     }
   }
 }

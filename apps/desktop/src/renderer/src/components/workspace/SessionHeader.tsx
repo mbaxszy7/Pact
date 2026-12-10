@@ -5,6 +5,7 @@ import {
   FileText,
   FolderClosed,
   GitBranch,
+  Globe,
   MessagesSquare,
   Pencil,
   SlidersHorizontal,
@@ -17,6 +18,7 @@ import type {
   CollaborationSession,
   CollaborationTask,
   ProjectScript,
+  RemoteActiveHostContext,
   SessionActivity,
 } from '@pact/contracts'
 import type { I18nRuntime } from '@pact/i18n'
@@ -29,6 +31,7 @@ interface SessionHeaderProps {
   session: CollaborationSession
   collaborationTask?: CollaborationTask | null | undefined
   projectName?: string | undefined
+  remoteHost?: RemoteActiveHostContext | undefined
   saving: boolean
   onSave: (title: string) => Promise<boolean>
   onOpenSettings: () => void
@@ -140,6 +143,7 @@ export function SessionHeader({
   session,
   collaborationTask,
   projectName,
+  remoteHost,
   saving,
   onSave,
   onOpenSettings,
@@ -189,24 +193,57 @@ export function SessionHeader({
   const resolvedFileLabel = fileLabel ?? t('workspace.shell.tab_file')
   const hasSideChatCount = sideChatAttentionCount > 0 || sideChatActiveCount > 0
 
+  const isRemote = remoteHost?.kind === 'remote'
+  const remoteOnline = isRemote && remoteHost.connectionState === 'connected'
+  const remoteReconnecting =
+    isRemote &&
+    (remoteHost.connectionState === 'reconnecting' || remoteHost.connectionState === 'connecting')
+  const remoteCrumbLabel = isRemote
+    ? [remoteHost.hostName, projectName].filter(Boolean).join(' / ')
+    : projectName
+  const remoteIconTooltip = isRemote
+    ? `${remoteHost.hostName ?? ''} · ${
+        remoteOnline
+          ? t('remote_control.sidebar.status_online')
+          : remoteReconnecting
+            ? t('remote_control.sidebar.status_reconnecting')
+            : t('remote_control.sidebar.status_disconnected')
+      }`
+    : projectName
+      ? t('session_header.project_tooltip', { name: projectName })
+      : undefined
+
   return (
     <div className="flex h-full min-w-0 items-center justify-between gap-group">
       <div className="flex min-w-0 flex-1 items-center gap-2">
         <span
-          className="grid size-7 shrink-0 place-items-center text-secondary"
-          title={
-            projectName ? t('session_header.project_tooltip', { name: projectName }) : undefined
-          }
+          className={`grid size-7 shrink-0 place-items-center ${
+            isRemote
+              ? remoteOnline || remoteReconnecting
+                ? 'text-focus'
+                : 'text-tertiary opacity-65'
+              : 'text-secondary'
+          }`}
+          title={remoteIconTooltip}
+          data-testid={isRemote ? 'remote-session-host-icon' : undefined}
         >
-          <FolderClosed aria-hidden="true" className="size-4" strokeWidth={1.75} />
+          {isRemote ? (
+            <Globe
+              aria-hidden="true"
+              className={`size-4 ${remoteReconnecting ? 'pact-globe-breathe' : ''}`}
+              strokeWidth={1.85}
+            />
+          ) : (
+            <FolderClosed aria-hidden="true" className="size-4" strokeWidth={1.75} />
+          )}
         </span>
-        {projectName ? (
+        {remoteCrumbLabel ? (
           <>
             <span
-              className="max-w-40 shrink-0 truncate text-body text-secondary"
-              title={projectName}
+              className="max-w-52 shrink-0 truncate text-body text-secondary"
+              title={remoteCrumbLabel}
             >
-              {projectName}
+              {remoteCrumbLabel}
             </span>
             <span aria-hidden="true" className="shrink-0 text-body text-tertiary select-none">
               /
@@ -215,33 +252,56 @@ export function SessionHeader({
         ) : null}
         <EditableSessionTitle session={session} saving={saving} onSave={onSave} />
         {session.worktree ? (
-          <button
-            type="button"
-            data-session-worktree-pill={session.worktree.status}
-            title={t('session_header.worktree_tooltip', {
-              branch: session.worktree.branchName,
-              baseRef: session.worktree.baseRef,
-              path: session.worktree.canonicalPath,
-            })}
-            onClick={() => {
-              void window.pact.openProjectDirectory({
-                projectId: session.projectId,
-                sessionId: session.id,
-              })
-            }}
-            className={`hidden max-w-44 shrink-0 cursor-pointer items-center gap-1 rounded-pill border px-2 py-0.5 font-mono text-caption transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus sm:inline-flex ${
-              session.worktree.status === 'missing'
-                ? 'border-status-warning/40 bg-status-warning-muted text-status-warning-foreground'
-                : 'border-border bg-surface-muted text-secondary'
-            }`}
-          >
-            <GitBranch
-              aria-hidden="true"
-              className={`size-3 shrink-0 ${session.worktree.status === 'missing' ? '' : 'text-focus'}`}
-              strokeWidth={1.9}
-            />
-            <span className="truncate">{session.worktree.branchName}</span>
-          </button>
+          isRemote ? (
+            <span
+              data-session-worktree-pill={session.worktree.status}
+              title={t('session_header.worktree_tooltip', {
+                branch: session.worktree.branchName,
+                baseRef: session.worktree.baseRef,
+                path: session.worktree.canonicalPath,
+              })}
+              className={`hidden max-w-44 shrink-0 items-center gap-1 rounded-pill border px-2 py-0.5 font-mono text-caption sm:inline-flex ${
+                session.worktree.status === 'missing'
+                  ? 'border-status-warning/40 bg-status-warning-muted text-status-warning-foreground'
+                  : 'border-border bg-surface-muted text-secondary'
+              }`}
+            >
+              <GitBranch
+                aria-hidden="true"
+                className={`size-3 shrink-0 ${session.worktree.status === 'missing' ? '' : 'text-focus'}`}
+                strokeWidth={1.9}
+              />
+              <span className="truncate">{session.worktree.branchName}</span>
+            </span>
+          ) : (
+            <button
+              type="button"
+              data-session-worktree-pill={session.worktree.status}
+              title={t('session_header.worktree_tooltip', {
+                branch: session.worktree.branchName,
+                baseRef: session.worktree.baseRef,
+                path: session.worktree.canonicalPath,
+              })}
+              onClick={() => {
+                void window.pact.openProjectDirectory({
+                  projectId: session.projectId,
+                  sessionId: session.id,
+                })
+              }}
+              className={`hidden max-w-44 shrink-0 cursor-pointer items-center gap-1 rounded-pill border px-2 py-0.5 font-mono text-caption transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus sm:inline-flex ${
+                session.worktree.status === 'missing'
+                  ? 'border-status-warning/40 bg-status-warning-muted text-status-warning-foreground'
+                  : 'border-border bg-surface-muted text-secondary'
+              }`}
+            >
+              <GitBranch
+                aria-hidden="true"
+                className={`size-3 shrink-0 ${session.worktree.status === 'missing' ? '' : 'text-focus'}`}
+                strokeWidth={1.9}
+              />
+              <span className="truncate">{session.worktree.branchName}</span>
+            </button>
+          )
         ) : null}
         {statusPill ? (
           <span

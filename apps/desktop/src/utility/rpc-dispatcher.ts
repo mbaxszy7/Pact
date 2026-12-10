@@ -405,7 +405,10 @@ export function dispatchUtilityRpcRequest(
       return
     case 'project-image.read.request':
       replyAsync('project-image.response', request.requestId, () =>
-        projectFileReader.readImage(request.input),
+        projectFileReader.readImage(
+          request.input,
+          request.remoteRestricted ? { remoteRestricted: true } : undefined,
+        ),
       )
       return
 
@@ -608,7 +611,10 @@ export function dispatchUtilityRpcRequest(
       return
     case 'skill-document.read.request':
       replyAsync('skill-document.read.response', request.requestId, () =>
-        conversation.readSkillDocument(request.input),
+        conversation.readSkillDocument(
+          request.input,
+          request.remoteRestricted ? { remoteRestricted: true } : undefined,
+        ),
       )
       return
     case 'conversation.get.request': {
@@ -745,7 +751,11 @@ export function dispatchUtilityRpcRequest(
       return
     case 'comment-source.resolve.request':
       replyAsync('comment-source.response', request.requestId, () =>
-        conversation.resolveCommentSource(request.sessionId, request.commentId),
+        conversation.resolveCommentSource(
+          request.sessionId,
+          request.commentId,
+          request.remoteRestricted ? { remoteRestricted: true } : undefined,
+        ),
       )
       return
 
@@ -757,12 +767,18 @@ export function dispatchUtilityRpcRequest(
       return
     case 'workspace-changes.file-read.request':
       replyAsync('workspace-changes.file-response', request.requestId, () =>
-        conversation.readWorkspaceChangeFile(request.input),
+        conversation.readWorkspaceChangeFile(
+          request.input,
+          request.remoteRestricted ? { remoteRestricted: true } : undefined,
+        ),
       )
       return
     case 'workspace-changes.undo.request':
       replyAsync('conversation.patch.response', request.requestId, async () => {
-        const result = await conversation.undoWorkspaceChanges(request.input)
+        const result = await conversation.undoWorkspaceChanges(
+          request.input,
+          request.remoteRestricted ? { remoteRestricted: true } : undefined,
+        )
         workspaceFileSearch?.invalidateAll()
         return result
       })
@@ -779,14 +795,20 @@ export function dispatchUtilityRpcRequest(
       return
     case 'session-checkpoints.restore.request':
       replyAsync('session-checkpoints.restore.response', request.requestId, async () => {
-        const result = await conversation.restoreSessionCheckpoint(request.input)
+        const result = await conversation.restoreSessionCheckpoint(
+          request.input,
+          request.remoteRestricted ? { remoteRestricted: true } : undefined,
+        )
         workspaceFileSearch?.invalidateAll()
         return result
       })
       return
     case 'session-checkpoints.restore-and-fork.request':
       replyAsync('session-checkpoints.restore-and-fork.response', request.requestId, async () => {
-        const result = await conversation.restoreAndForkSessionCheckpoint(request.input)
+        const result = await conversation.restoreAndForkSessionCheckpoint(
+          request.input,
+          request.remoteRestricted ? { remoteRestricted: true } : undefined,
+        )
         workspaceFileSearch?.invalidateAll()
         if (result.ok) searchBackfill?.trigger()
         return result
@@ -799,7 +821,10 @@ export function dispatchUtilityRpcRequest(
       return
     case 'session-diff.file-read.request':
       replyAsync('workspace-changes.file-response', request.requestId, () =>
-        conversation.readSessionDiffFile(request.input),
+        conversation.readSessionDiffFile(
+          request.input,
+          request.remoteRestricted ? { remoteRestricted: true } : undefined,
+        ),
       )
       return
     case 'working-tree-diff.read.request':
@@ -809,7 +834,10 @@ export function dispatchUtilityRpcRequest(
       return
     case 'working-tree-diff.file-read.request':
       replyAsync('workspace-changes.file-response', request.requestId, () =>
-        conversation.readWorkingTreeDiffFile(request.input),
+        conversation.readWorkingTreeDiffFile(
+          request.input,
+          request.remoteRestricted ? { remoteRestricted: true } : undefined,
+        ),
       )
       return
     case 'preferred-editor.get.request':

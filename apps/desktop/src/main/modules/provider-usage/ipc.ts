@@ -23,6 +23,7 @@ interface DocumentUsageOwner {
 export function registerProviderUsageIpcHandlers(
   trust: RendererTrust,
   utilityClient: UtilityProcessClient,
+  localUtilityClient: UtilityProcessClient = utilityClient,
 ): () => void {
   const owners = new Map<WebContents, DocumentUsageOwner>()
 
@@ -68,7 +69,7 @@ export function registerProviderUsageIpcHandlers(
         hostWindow.removeListener('unresponsive', cancelActive)
         hostWindow.removeListener('closed', release)
       }
-      void utilityClient.releaseProviderUsageOwner(ownerId).catch(() => undefined)
+      void localUtilityClient.releaseProviderUsageOwner(ownerId).catch(() => undefined)
     }
 
     const entry: DocumentUsageOwner = {

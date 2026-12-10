@@ -743,6 +743,7 @@ async function commitAndApplyDiskPlan(input: {
   extraVerifyChecks?: ReadonlyArray<Pick<DiskAction, 'path' | 'expectedLive'>>
   signal: AbortSignal
   deadlineAt: number
+  validatePlannedPaths?: ((plannedPaths: string[]) => void) | undefined
   captureProtectiveCheckpoint: () => Promise<SessionCheckpointRecord | null>
   onBeforeFirstWrite: (
     plannedPaths: string[],
@@ -755,6 +756,9 @@ async function commitAndApplyDiskPlan(input: {
   protectiveCheckpoint: SessionCheckpointRecord | null
 }> {
   const { label, ctx, actions, extraVerifyChecks = [], signal, deadlineAt } = input
+
+  // Validate restricted target paths BEFORE creating any protective checkpoint or pruning refs.
+  input.validatePlannedPaths?.(actions.map((a) => a.path))
 
   const protectiveCheckpoint = await input.captureProtectiveCheckpoint()
   if (
@@ -1404,6 +1408,7 @@ export async function executeCheckpointRestore(
   input: CheckpointRestoreBaseInput & {
     expectedLiveTreeOid?: string
     deadlineAt: number
+    validatePlannedPaths?: ((plannedPaths: string[]) => void) | undefined
     captureProtectiveCheckpoint: (
       liveSnapshot: SnapshotMetadata,
     ) => Promise<SessionCheckpointRecord>
@@ -1549,6 +1554,7 @@ export async function executeCheckpointRestore(
     actions: plan.actions,
     signal: input.signal,
     deadlineAt: input.deadlineAt,
+    ...(input.validatePlannedPaths ? { validatePlannedPaths: input.validatePlannedPaths } : {}),
     captureProtectiveCheckpoint: () => input.captureProtectiveCheckpoint(liveSnapshot),
     onBeforeFirstWrite: input.onBeforeFirstWrite,
     ...(input.onDiskMutated ? { onDiskMutated: input.onDiskMutated } : {}),

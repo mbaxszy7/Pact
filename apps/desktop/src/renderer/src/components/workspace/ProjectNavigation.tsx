@@ -61,11 +61,21 @@ import {
   sessionGroupNameSchema,
 } from '@pact/contracts'
 
+import type { RemoteControlFlow } from '../../app/useRemoteControl'
 import type { SettingsPage } from './SettingsNavigation'
 import type { SessionWorkspaceFlow } from './useSessionWorkspace'
 
 import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
 import { ProviderUsagePanel } from './ProviderUsagePanel'
+import {
+  appendRemoteHostRows,
+  localPeerKey,
+  orderTopLevelPeers,
+  RemoteAddHeaderButton,
+  RemoteSidebarListItem,
+  usePeerReorderDrag,
+  type RemoteSidebarNavRow,
+} from './RemoteSidebarPeers'
 import { PINNED, scopeKey, UNGROUPED } from './session-catalog-cache'
 import {
   useNavigationRowMotion,
@@ -118,6 +128,12 @@ interface ProjectNavigationProps {
   onSelectSession: (sessionId: string) => void
   onArchiveSession: (sessionId: string) => void
   onDeleteSession?: ((sessionId: string) => void) | undefined
+  remoteControl?: RemoteControlFlow | undefined
+  onOpenAddRemoteDevice?: (() => void) | undefined
+  onSelectRemoteSession?:
+    | ((hostId: string, projectId: string, sessionId: string) => void)
+    | undefined
+  onStartRemoteSession?: ((hostId: string, projectId: string) => void) | undefined
 }
 
 type ReadRow =
@@ -156,6 +172,7 @@ type NavigationRow =
       bodyTail?: boolean
     }
   | { key: string; kind: 'group'; group: SessionGroup; collapsed: boolean }
+  | RemoteSidebarNavRow
 
 interface GroupEditorState {
   anchor: HTMLButtonElement
@@ -242,6 +259,10 @@ export function ProjectNavigation({
   onSelectSession,
   onArchiveSession,
   onDeleteSession,
+  remoteControl,
+  onOpenAddRemoteDevice,
+  onSelectRemoteSession,
+  onStartRemoteSession,
 }: ProjectNavigationProps): React.JSX.Element {
   const { t, tKey } = useI18n()
   const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(() => new Set())
@@ -486,10 +507,35 @@ export function ProjectNavigation({
     recordDrop(`session:${sessionId}`, origin)
   })
 
+  const relayConfigured = Boolean(remoteControl?.status?.relayConfigured)
+  const visibleRemoteHosts = useMemo(
+    () => (relayConfigured ? (remoteControl?.status?.addedHosts ?? []) : []),
+    [relayConfigured, remoteControl?.status?.addedHosts],
+  )
+  const orderedPeers = useMemo(
+    () => orderTopLevelPeers(projects, visibleRemoteHosts, remoteControl?.status?.sidebarPeerOrder),
+    [projects, visibleRemoteHosts, remoteControl?.status?.sidebarPeerOrder],
+  )
+  const peerDrag = usePeerReorderDrag(
+    useMemo(() => orderedPeers.map((p) => p.peerKey), [orderedPeers]),
+    orderedPeers.length > 1 && visibleRemoteHosts.length > 0,
+    remoteControl ? (next) => void remoteControl.setSidebarOrder(next) : undefined,
+  )
+
+  const expandedRemoteHostId = remoteControl?.expandedRemoteHostId
+  const remoteCatalog = remoteControl?.remoteCatalog
+
   const rows = useMemo(() => {
     const entities = new Map(sessions.map((session) => [session.id, session]))
     const result: NavigationRow[] = []
-    for (const project of projects) {
+    for (const peer of orderedPeers) {
+      if (peer.kind === 'remote') {
+        const remoteRows: RemoteSidebarNavRow[] = []
+        appendRemoteHostRows(remoteRows, peer.host, expandedRemoteHostId, remoteCatalog)
+        result.push(...remoteRows)
+        continue
+      }
+      const project = peer.project
       const id = project.id
       const state = navigation?.projects[id]
       const previous = result.at(-1)
@@ -712,7 +758,9 @@ export function ProjectNavigation({
     return result
   }, [
     sessions,
-    projects,
+    orderedPeers,
+    expandedRemoteHostId,
+    remoteCatalog,
     navigation,
     loading,
     collapsedProjects,
@@ -733,6 +781,9 @@ export function ProjectNavigation({
     estimateSize: (index) => {
       const row = rows[index]
       if (row?.kind === 'project') return row.afterGroups ? 48 : 40
+      if (row?.kind === 'remote-host') return 40
+      if (row?.kind === 'remote-project') return 30
+      if (row?.kind === 'remote-session' || row?.kind === 'remote-status') return 34
       if (row?.kind === 'group') return 44
       if (row?.kind === 'pin-divider') return 9
       return row && 'group' in row && row.group ? 32 : 34
@@ -1417,20 +1468,29 @@ export function ProjectNavigation({
       )}
       <div className="flex h-8 items-center justify-between gap-group px-1">
         <h2 className="text-caption font-medium text-secondary">{t('nav.projects_heading')}</h2>
-        <button
-          className={ACTION}
-          type="button"
-          aria-label={t('nav.add_project')}
-          title={t('nav.add_project')}
-          disabled={adding}
-          onClick={onAddProject}
-        >
-          {adding ? (
-            <LoaderCircle aria-hidden="true" className="size-4 animate-spin" />
-          ) : (
-            <FolderPlus aria-hidden="true" className="size-4" strokeWidth={1.75} />
-          )}
-        </button>
+        <div className="flex items-center gap-0.5">
+          <button
+            className={ACTION}
+            type="button"
+            aria-label={t('nav.add_project')}
+            title={t('nav.add_project')}
+            disabled={adding}
+            onClick={onAddProject}
+          >
+            {adding ? (
+              <LoaderCircle aria-hidden="true" className="size-4 animate-spin" />
+            ) : (
+              <FolderPlus aria-hidden="true" className="size-4" strokeWidth={1.75} />
+            )}
+          </button>
+          {onOpenAddRemoteDevice ? (
+            <RemoteAddHeaderButton
+              relayConfigured={relayConfigured}
+              onClick={onOpenAddRemoteDevice}
+              className={ACTION}
+            />
+          ) : null}
+        </div>
       </div>
       {dissolving && (
         <dialog
@@ -1525,17 +1585,46 @@ export function ProjectNavigation({
             const row = rows[index]
             if (!row) return null
             const attributes = { 'data-nav-index': index, 'data-nav-key': row.key }
+            if (
+              row.kind === 'remote-host' ||
+              row.kind === 'remote-project' ||
+              row.kind === 'remote-session' ||
+              row.kind === 'remote-status'
+            ) {
+              return (
+                <RemoteSidebarListItem
+                  key={row.key}
+                  row={row}
+                  attributes={attributes}
+                  remoteControl={remoteControl}
+                  selectedSessionId={selectedSessionId}
+                  peerDrag={peerDrag}
+                  onSelectRemoteSession={onSelectRemoteSession}
+                  onStartRemoteSession={onStartRemoteSession}
+                />
+              )
+            }
             if (row.kind === 'project') {
               const { project } = row
               const collapsed = collapsedProjects.has(project.id)
+              const peerKey = localPeerKey(project.id)
+              const peerDragProps = peerDrag.bindDrag(peerKey)
               return (
                 <li
                   key={row.key}
                   {...attributes}
-                  className={`pb-1 ${row.afterGroups ? 'pt-2' : ''}`}
+                  className={`pb-1 ${row.afterGroups ? 'pt-2' : ''} ${
+                    peerDrag.dropTargetKey === peerKey
+                      ? peerDrag.dropPlacement === 'before'
+                        ? 'border-t-2 border-focus'
+                        : 'border-b-2 border-focus'
+                      : ''
+                  }`}
+                  data-peer-key={peerKey}
                   data-project-menu={project.id}
                   data-drop-project={project.id}
                   data-drop-group=""
+                  {...peerDragProps}
                 >
                   <ProjectNavigationHeader
                     project={project}

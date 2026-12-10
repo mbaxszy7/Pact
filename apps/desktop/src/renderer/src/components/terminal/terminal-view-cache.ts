@@ -1029,6 +1029,13 @@ export function disposeTerminalView(terminalId: string): void {
   view.hostElement.remove()
 }
 
+export function disposeAllTerminalViews(): void {
+  desiredAttachments.clear()
+  for (const id of Array.from(views.keys())) {
+    disposeTerminalView(id)
+  }
+}
+
 export function disposeProjectTerminalViews(projectId: string): void {
   for (const [id, desired] of desiredAttachments) {
     if (desired.summary.projectId === projectId) {

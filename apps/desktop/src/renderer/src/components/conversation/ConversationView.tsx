@@ -239,6 +239,7 @@ export interface ConversationViewProps {
       }
     | undefined
   messageNavigation?: ConversationMessageNavigation | undefined
+  remoteConnectionNotice?: React.ReactNode | undefined
 }
 
 export function ConversationView({
@@ -340,6 +341,7 @@ export function ConversationView({
   onJumpToSession,
   worktreeDelivery,
   messageNavigation,
+  remoteConnectionNotice,
 }: ConversationViewProps): React.JSX.Element {
   const { t } = useI18n()
   const [prevSessionId, setPrevSessionId] = useState(session.id)
@@ -1766,6 +1768,7 @@ export function ConversationView({
           onSaveSessionSpeed={onSaveSessionSpeed}
           onOpenSessionSettings={onOpenSessionSettings}
           onInputHeightDelta={handleInputHeightDelta}
+          remoteConnectionNotice={remoteConnectionNotice}
           activeReviewDock={
             reviewRepair.showActiveReviewDock &&
             reviewRepair.activeTaskForReview &&
