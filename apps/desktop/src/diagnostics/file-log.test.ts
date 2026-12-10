@@ -143,6 +143,162 @@ describe('Fixed shared file-log ownership', () => {
     expect(await readFile(join(directory, '.pact-0.owner'), 'utf8')).toBe('')
   })
 
+  it('reclaims orphan dead-owner .lock files without touching live-owner, corrupt-owner, or symlink locks', async () => {
+    const { root, directory, writer } = await fixture()
+    const child = spawn(process.execPath, ['-e', 'process.exit(0)'], {
+      shell: false,
+      stdio: 'ignore',
+    })
+    if (!child.pid) throw new Error('Owned process has no PID')
+    await once(child, 'exit')
+
+    // All ten slots hold orphan dead-PID .lock files with no .owner files (exact stall pattern).
+    for (let index = 0; index < LOG_FILE_SLOTS; index += 1) {
+      // oxlint-disable-next-line no-await-in-loop -- Populate each fixed slot deterministically.
+      await writeFile(
+        join(directory, `.pact-${index}.lock`),
+        JSON.stringify({ pid: child.pid, token: randomUUID() }),
+      )
+    }
+    const record = line()
+    await writer.append(record)
+    await writer.close()
+    const files = (await readdir(directory)).filter((name) => name.endsWith('.jsonl'))
+    expect(files).toHaveLength(1)
+    expect(await readFile(join(directory, files[0]!), 'utf8')).toBe(record)
+
+    // Remaining slots: orphan live-PID .lock must stay intact.
+    const liveLock = join(directory, '.pact-0.lock')
+    const livePayload = JSON.stringify({ pid: process.pid, token: randomUUID() })
+    await writeFile(liveLock, livePayload)
+    // Corrupt .owner paired with a dead-PID .lock must still fail closed.
+    await writeFile(join(directory, '.pact-1.owner'), '')
+    await writeFile(
+      join(directory, '.pact-1.lock'),
+      JSON.stringify({ pid: child.pid, token: randomUUID() }),
+    )
+    // Symlink .lock targeting a dead-PID JSON file must never be unlinked or followed.
+    const external = join(root, 'external-owner.json')
+    const deadPayload = JSON.stringify({ pid: child.pid, token: randomUUID() })
+    await writeFile(external, deadPayload)
+    await rm(join(directory, '.pact-2.lock'), { force: true })
+    await symlink(external, join(directory, '.pact-2.lock'))
+
+    const second = new FileLog(directory, process.pid)
+    writers.add(second)
+    await second.append(line())
+    await second.close()
+
+    expect(await readFile(liveLock, 'utf8')).toBe(livePayload)
+    expect(await readFile(join(directory, '.pact-1.owner'), 'utf8')).toBe('')
+    expect(await readFile(external, 'utf8')).toBe(deadPayload)
+    expect((await stat(join(directory, '.pact-2.lock'))).isFile()).toBe(true)
+  })
+
+  it('recovers mismatched dead markers, skips slots held by another reaper, and clears stale .reap only under exclusiveDirectory', async () => {
+    const { root, directory, writer } = await fixture()
+    const child = spawn(process.execPath, ['-e', 'process.exit(0)'], {
+      shell: false,
+      stdio: 'ignore',
+    })
+    if (!child.pid) throw new Error('Owned process has no PID')
+    await once(child, 'exit')
+
+    // Slot 0 has mismatched dead .owner (B) and dead .lock (A) with distinct tokens.
+    await writeFile(
+      join(directory, '.pact-0.owner'),
+      JSON.stringify({ pid: child.pid, token: randomUUID() }),
+    )
+    await writeFile(
+      join(directory, '.pact-0.lock'),
+      JSON.stringify({ pid: child.pid, token: randomUUID() }),
+    )
+    // Slot 1 has a live reaper holding .reap next to a dead .lock; competing claim must skip without creating .owner.
+    const liveReapPayload = JSON.stringify({ pid: process.pid, token: randomUUID() })
+    await writeFile(join(directory, '.pact-1.reap'), liveReapPayload)
+    await writeFile(
+      join(directory, '.pact-1.lock'),
+      JSON.stringify({ pid: child.pid, token: randomUUID() }),
+    )
+    // Slot 2 has a legacy 0-byte .reap + dead .lock; non-exclusive writer must leave it untouched.
+    await writeFile(join(directory, '.pact-2.reap'), '')
+    const slot2DeadLock = JSON.stringify({ pid: child.pid, token: randomUUID() })
+    await writeFile(join(directory, '.pact-2.lock'), slot2DeadLock)
+
+    const record = line()
+    await writer.append(record)
+    await writer.close()
+    expect(await readFile(join(directory, 'pact-0.jsonl'), 'utf8')).toBe(record)
+    // Slot 1 must NOT have a competing .owner created while live .reap is held.
+    await expect(stat(join(directory, '.pact-1.owner'))).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(await readFile(join(directory, '.pact-1.reap'), 'utf8')).toBe(liveReapPayload)
+    // Slot 2 legacy 0-byte .reap stays intact for non-exclusive writer.
+    expect(await readFile(join(directory, '.pact-2.reap'), 'utf8')).toBe('')
+
+    // Exclusive single-instance recovery clears legacy 0-byte .reap and dead-PID .reap across all slots,
+    // while preserving live-PID, corrupt non-empty, symlink, and hardlinked .reap files.
+    const slot3DeadReap = JSON.stringify({ pid: child.pid, token: randomUUID() })
+    await writeFile(join(directory, '.pact-3.reap'), slot3DeadReap)
+    await writeFile(
+      join(directory, '.pact-3.lock'),
+      JSON.stringify({ pid: child.pid, token: randomUUID() }),
+    )
+    await writeFile(join(directory, '.pact-4.reap'), 'not-json')
+    await writeFile(
+      join(directory, '.pact-4.lock'),
+      JSON.stringify({ pid: child.pid, token: randomUUID() }),
+    )
+    const externalReap = join(root, 'external-reap.txt')
+    await writeFile(externalReap, '')
+    await symlink(externalReap, join(directory, '.pact-5.reap'))
+    const linkedReap = join(root, 'linked-reap.txt')
+    await writeFile(linkedReap, '')
+    await link(linkedReap, join(directory, '.pact-6.reap'))
+
+    const exclusive = new FileLog(directory, process.pid, { exclusiveDirectory: true })
+    writers.add(exclusive)
+    await exclusive.initialize()
+    await expect(stat(join(directory, '.pact-2.reap'))).rejects.toMatchObject({ code: 'ENOENT' })
+    await expect(stat(join(directory, '.pact-3.reap'))).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(await readFile(join(directory, '.pact-1.reap'), 'utf8')).toBe(liveReapPayload)
+    expect(await readFile(join(directory, '.pact-4.reap'), 'utf8')).toBe('not-json')
+    expect(await readFile(externalReap, 'utf8')).toBe('')
+    expect((await stat(join(directory, '.pact-5.reap'))).isFile()).toBe(true)
+    expect((await stat(join(directory, '.pact-6.reap'))).isFile()).toBe(true)
+
+    // With all other slots occupied or blocked, exclusive writer can now reclaim slot 2 (legacy 0-byte .reap cleared).
+    await writeFile(join(directory, 'pact-2.jsonl'), '')
+    const exclusiveRecord = line()
+    for (let index = 0; index < LOG_FILE_SLOTS; index += 1) {
+      if (index === 2) continue
+      // oxlint-disable-next-line no-await-in-loop -- Block every slot except slot 2 to force slot 2 reclamation.
+      await writeFile(
+        join(directory, `.pact-${index}.lock`),
+        JSON.stringify({ pid: process.pid, token: randomUUID() }),
+      )
+    }
+    await exclusive.append(exclusiveRecord)
+    await exclusive.close()
+    expect(await readFile(join(directory, 'pact-2.jsonl'), 'utf8')).toBe(exclusiveRecord)
+
+    // Distinct .owner and .lock files carrying the same dead token, each with an extra external hardlink,
+    // must fail closed without unlinking either marker.
+    const sameToken = JSON.stringify({ pid: child.pid, token: randomUUID() })
+    const extOwner = join(root, 'ext-owner-alias')
+    const extLock = join(root, 'ext-lock-alias')
+    await writeFile(extOwner, sameToken)
+    await writeFile(extLock, sameToken)
+    await rm(join(directory, '.pact-2.owner'), { force: true })
+    await rm(join(directory, '.pact-2.lock'), { force: true })
+    await link(extOwner, join(directory, '.pact-2.owner'))
+    await link(extLock, join(directory, '.pact-2.lock'))
+    const blocked = new FileLog(directory, process.pid, { exclusiveDirectory: true })
+    writers.add(blocked)
+    await expect(blocked.append(line())).rejects.toThrow('NO_SLOT')
+    expect((await stat(join(directory, '.pact-2.owner'))).nlink).toBe(2)
+    expect((await stat(join(directory, '.pact-2.lock'))).nlink).toBe(2)
+  })
+
   it('refuses a symlink or hardlink before mutating its external target', async () => {
     const { root, directory, writer } = await fixture()
     const target = join(root, 'original.txt')

@@ -15,6 +15,14 @@ interface Owner {
   pid: number
   token: string
 }
+type MarkerState =
+  | { kind: 'missing' }
+  | { kind: 'invalid' }
+  | { kind: 'owner'; owner: Owner; nlink: number; dev: bigint; ino: bigint }
+export interface FileLogOptions {
+  /** Caller already holds a process-exit-released exclusive lock over the log directory. */
+  exclusiveDirectory?: boolean | undefined
+}
 interface Slot {
   index: number
   handle: FileHandle
@@ -34,13 +42,16 @@ function alive(pid: number): boolean {
 /** Fixed slots reserve capacity across instances, including active files. */
 export class FileLog {
   private readonly owner: Owner
+  private readonly exclusiveDirectory: boolean
   private slot: Slot | undefined
 
   constructor(
     private readonly directory: string,
     pid: number,
+    options?: FileLogOptions,
   ) {
     this.owner = { pid, token: randomUUID() }
+    this.exclusiveDirectory = Boolean(options?.exclusiveDirectory)
   }
 
   async initialize(): Promise<number> {
@@ -56,6 +67,10 @@ export class FileLog {
     await chmod(this.directory, 0o700)
     // Inspect only the ten owned names; unrelated files never enter retention.
     for (let index = 0; index < LOG_FILE_SLOTS; index += 1) {
+      if (this.exclusiveDirectory) {
+        // oxlint-disable-next-line no-await-in-loop -- Exclusive single-instance recovery clears orphaned reap markers before slot claims.
+        await this.cleanupStaleReap(index)
+      }
       // oxlint-disable-next-line no-await-in-loop -- Fixed ten slots require sequential ownership claims.
       const info = await this.fileInfo(index)
       if (!info) continue
@@ -187,59 +202,83 @@ export class FileLog {
     }
   }
 
-  private async readOwner(path: string): Promise<Owner | undefined> {
+  private async inspectMarker(path: string): Promise<MarkerState> {
+    let linkInfo
     try {
-      const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
-      try {
-        const info = await handle.stat()
-        if (!info.isFile() || info.size > 256) return undefined
-        const parsed: unknown = JSON.parse(await handle.readFile('utf8'))
-        if (!parsed || typeof parsed !== 'object') return undefined
-        const pid = Reflect.get(parsed, 'pid')
-        const token = Reflect.get(parsed, 'token')
-        return Number.isInteger(pid) &&
-          pid > 0 &&
-          pid <= 0x7fffffff &&
-          typeof token === 'string' &&
-          /^[a-f\d-]{36}$/u.test(token)
-          ? { pid, token }
-          : undefined
-      } finally {
-        await handle.close()
-      }
+      linkInfo = await lstat(path)
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT')
+        return { kind: 'missing' }
+      return { kind: 'invalid' }
+    }
+    if (!linkInfo.isFile() || linkInfo.isSymbolicLink() || linkInfo.size > 256)
+      return { kind: 'invalid' }
+    let handle: FileHandle | undefined
+    try {
+      handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+      const info = await handle.stat({ bigint: true })
+      if (!info.isFile() || info.size > 256n) return { kind: 'invalid' }
+      const parsed: unknown = JSON.parse(await handle.readFile('utf8'))
+      if (!parsed || typeof parsed !== 'object') return { kind: 'invalid' }
+      const pid = Reflect.get(parsed, 'pid')
+      const token = Reflect.get(parsed, 'token')
+      return Number.isInteger(pid) &&
+        pid > 0 &&
+        pid <= 0x7fffffff &&
+        typeof token === 'string' &&
+        /^[a-f\d-]{36}$/u.test(token)
+        ? {
+            kind: 'owner',
+            owner: { pid, token },
+            nlink: Number(info.nlink),
+            dev: info.dev,
+            ino: info.ino,
+          }
+        : { kind: 'invalid' }
     } catch {
-      return undefined
+      return { kind: 'invalid' }
+    } finally {
+      await handle?.close().catch(() => undefined)
     }
   }
 
-  private async claim(index: number): Promise<boolean> {
-    const prepared = this.path(index, 'owner')
-    const lock = this.path(index, 'lock')
-    const existing = await this.readOwner(prepared)
-    if (existing && !alive(existing.pid)) {
-      // Serialize reapers. Unknown/partial ownership fails closed, never age-reclaims a live owner.
-      let reaper: FileHandle | undefined
-      try {
-        reaper = await open(this.path(index, 'reap'), 'wx', 0o600)
-        const current = await this.readOwner(prepared)
-        const locked = await this.readOwner(lock)
-        if (
-          current?.token === existing.token &&
-          !alive(current.pid) &&
-          (!locked || locked.token === current.token)
-        ) {
-          await unlink(prepared)
-          if (locked) await unlink(lock)
-        }
-      } catch {
-        /* Another reaper, or ownership cannot be proved. */
-      } finally {
-        if (reaper) {
-          await reaper.close()
-          await unlink(this.path(index, 'reap')).catch(() => undefined)
-        }
-      }
+  private async readOwner(path: string): Promise<Owner | undefined> {
+    const state = await this.inspectMarker(path)
+    return state.kind === 'owner' ? state.owner : undefined
+  }
+
+  private async cleanupStaleReap(index: number): Promise<void> {
+    const reapPath = this.path(index, 'reap')
+    let info
+    try {
+      info = await lstat(reapPath)
+    } catch {
+      return
     }
+    if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.size > 256) return
+    if (info.size === 0) {
+      // Legacy versions created empty .reap markers that survived hard kills; clean only under proven directory exclusivity.
+      await unlink(reapPath).catch(() => undefined)
+      return
+    }
+    const state = await this.inspectMarker(reapPath)
+    if (state.kind === 'owner' && !alive(state.owner.pid))
+      await unlink(reapPath).catch(() => undefined)
+  }
+
+  private async unlinkRegularMarker(path: string, maxLinks: number): Promise<boolean> {
+    try {
+      const info = await lstat(path)
+      if (!info.isFile() || info.isSymbolicLink() || info.nlink < 1 || info.nlink > maxLinks)
+        return false
+      await unlink(path)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  private async publishOwner(prepared: string, lock: string): Promise<boolean> {
     let handle: FileHandle | undefined
     let installed = false
     try {
@@ -258,6 +297,72 @@ export class FileLog {
       if (handle) await handle.close().catch(() => undefined)
       if (!installed && (await this.readOwner(prepared))?.token === this.owner.token)
         await unlink(prepared).catch(() => undefined)
+    }
+  }
+
+  private async claim(index: number): Promise<boolean> {
+    const prepared = this.path(index, 'owner')
+    const lock = this.path(index, 'lock')
+    const ownerState = await this.inspectMarker(prepared)
+    const lockState = await this.inspectMarker(lock)
+    if (ownerState.kind === 'invalid' || lockState.kind === 'invalid') return false
+    if (
+      (ownerState.kind === 'owner' && alive(ownerState.owner.pid)) ||
+      (lockState.kind === 'owner' && alive(lockState.owner.pid))
+    )
+      return false
+    if (ownerState.kind === 'missing' && lockState.kind === 'missing')
+      return this.publishOwner(prepared, lock)
+
+    // At least one marker exists and every present marker proves a dead PID.
+    // Serialize reap + claim; never fall through to create .owner if another reaper owns this slot.
+    const reapPath = this.path(index, 'reap')
+    let reapOwned = false
+    if (!this.exclusiveDirectory) {
+      let reaper: FileHandle | undefined
+      try {
+        reaper = await open(reapPath, 'wx', 0o600)
+        reapOwned = true
+        await reaper.writeFile(JSON.stringify(this.owner))
+        await reaper.close()
+        reaper = undefined
+      } catch {
+        if (reaper) await reaper.close().catch(() => undefined)
+        if (reapOwned) await unlink(reapPath).catch(() => undefined)
+        return false
+      }
+    }
+    try {
+      const current = await this.inspectMarker(prepared)
+      const locked = await this.inspectMarker(lock)
+      if (current.kind === 'invalid' || locked.kind === 'invalid') return false
+      if (
+        (current.kind === 'owner' && alive(current.owner.pid)) ||
+        (locked.kind === 'owner' && alive(locked.owner.pid))
+      )
+        return false
+      const pairedSameFile =
+        current.kind === 'owner' &&
+        locked.kind === 'owner' &&
+        current.owner.token === locked.owner.token &&
+        current.dev === locked.dev &&
+        current.ino === locked.ino &&
+        current.ino !== 0n
+      const maxPairedLinks = pairedSameFile ? 2 : 1
+      if (current.kind === 'owner' && current.nlink > maxPairedLinks) return false
+      if (locked.kind === 'owner' && locked.nlink > maxPairedLinks) return false
+      if (locked.kind === 'owner') {
+        if (!(await this.unlinkRegularMarker(lock, maxPairedLinks))) return false
+      }
+      if (current.kind === 'owner') {
+        if (!(await this.unlinkRegularMarker(prepared, 1))) return false
+      }
+      return await this.publishOwner(prepared, lock)
+    } catch {
+      return false
+    } finally {
+      if (reapOwned && (await this.readOwner(reapPath))?.token === this.owner.token)
+        await unlink(reapPath).catch(() => undefined)
     }
   }
 

@@ -18,6 +18,7 @@ import {
   open,
   readFile,
   readdir,
+  realpath,
   rename,
   rm,
   stat,
@@ -241,6 +242,101 @@ const grandchild = 'setInterval(()=>{},1000)'
 const descendant = `const{spawn}=require('node:child_process');const child=spawn(process.execPath,['-e',${JSON.stringify(grandchild)}],{stdio:'ignore',shell:false});console.log(child.pid);process.stdout.end();setInterval(()=>{},1000)`
 const orphanRoot = `const{spawn}=require('node:child_process');const child=spawn(process.execPath,['-e',${JSON.stringify(descendant)}],{stdio:['ignore','pipe','ignore'],shell:false});child.stdout.once('data',chunk=>{console.log(child.pid+' '+String(chunk).trim());process.stdin.once('data',()=>process.exit(0))});setInterval(()=>{},1000)`
 
+function requireControlPipe(child: ChildProcess): Duplex {
+  const pipe = child.stdio[3]
+  if (!(pipe instanceof Duplex)) throw Error('Missing bridge control pipe')
+  return pipe
+}
+function parseBridgeFrames(raw: Buffer): Array<{ kind: number; payload: Buffer }> {
+  const frames: Array<{ kind: number; payload: Buffer }> = []
+  let offset = 0
+  while (offset + 4 <= raw.length) {
+    const len = raw.readUInt32LE(offset)
+    offset += 4
+    if (offset + len > raw.length || len < 1) break
+    const payload = raw.subarray(offset, offset + len)
+    frames.push({ kind: payload[0]!, payload })
+    offset += len
+  }
+  return frames
+}
+function encodeFrameText(buf: Buffer, offset: number, text: string): number {
+  let cursor = offset
+  buf.writeUInt32LE(text.length, cursor)
+  cursor += 4
+  if (cursor % 2) {
+    buf.writeUInt8(0, cursor)
+    cursor += 1
+  }
+  buf.write(text, cursor, text.length * 2, 'utf16le')
+  return cursor + text.length * 2
+}
+function encodePrepareFrame(
+  ownerId: string,
+  generation: string,
+  receiptId: string,
+  path: string,
+  ownerPid: number,
+): Buffer {
+  const buf = Buffer.alloc(4 + 64 + path.length * 2)
+  let offset = 4
+  buf.writeUInt8(1, offset)
+  offset += 1
+  buf.writeUInt32LE(ownerPid, offset)
+  offset += 4
+  buf.write(ownerId.replaceAll('-', ''), offset, 16, 'hex')
+  offset += 16
+  buf.write(generation.replaceAll('-', ''), offset, 16, 'hex')
+  offset += 16
+  buf.write(receiptId.replaceAll('-', ''), offset, 16, 'hex')
+  offset += 16
+  offset = encodeFrameText(buf, offset, path)
+  buf.writeUInt32LE(offset - 4, 0)
+  return buf.subarray(0, offset)
+}
+function encodeRunFrame(
+  witness: DecisionWindowsPhysicalWitness,
+  path: string,
+  preparationAt: number,
+  command: string,
+  args: readonly string[],
+): Buffer {
+  const textBytes =
+    (path.length + command.length + args.reduce((sum, entry) => sum + entry.length, 0)) * 2 +
+    (args.length + 2) * 8
+  const buf = Buffer.alloc(256 + textBytes)
+  let offset = 4
+  buf.writeUInt8(1, offset)
+  offset += 1
+  buf.writeUInt32LE(witness.owner.pid, offset)
+  offset += 4
+  buf.write(witness.ownerId.replaceAll('-', ''), offset, 16, 'hex')
+  offset += 16
+  buf.write(witness.generation.replaceAll('-', ''), offset, 16, 'hex')
+  offset += 16
+  buf.write(witness.receipt.id.replaceAll('-', ''), offset, 16, 'hex')
+  offset += 16
+  offset = encodeFrameText(buf, offset, path)
+  buf.writeBigUInt64LE(BigInt(witness.owner.creationFileTime), offset)
+  offset += 8
+  buf.writeBigUInt64LE(BigInt(`0x${witness.receipt.volumeSerial}`), offset)
+  offset += 8
+  buf.write(witness.receipt.fileId, offset, 16, 'hex')
+  offset += 16
+  buf.writeBigUInt64LE(0n, offset)
+  offset += 8
+  buf.writeBigUInt64LE(BigInt(preparationAt), offset)
+  offset += 8
+  buf.writeUInt8(0, offset)
+  offset += 1
+  offset = encodeFrameText(buf, offset, command)
+  buf.writeUInt32LE(args.length, offset)
+  offset += 4
+  for (const arg of args) offset = encodeFrameText(buf, offset, arg)
+  buf.writeUInt32LE(offset - 4, 0)
+  return buf.subarray(0, offset)
+}
+
 function latch() {
   let release!: () => void
   const settled = new Promise<void>((done) => {
@@ -302,7 +398,7 @@ async function operationFixture() {
     root,
     path,
     witness,
-    config: { windowsBridgeExecutable: process.execPath, receiptDirectory },
+    config: { windowsBridgeExecutable: await realpath(process.execPath), receiptDirectory },
   }
 }
 
@@ -1207,5 +1303,294 @@ child.stderr.resume();
     } finally {
       await owner.whenReleased().catch(() => undefined)
     }
+  })
+
+  it('survives rapid repeated spawns with full 15s preparation deadlines without clock-skew rejections', async () => {
+    const root = await scratch(),
+      receipts = join(root, 'receipts'),
+      memory = new NativeWorkingMemory('business')
+    for (let index = 0; index < 20; index += 1) {
+      const owner = new OwnedProcessGroup({
+        windows: windows(receipts),
+        deadlineAt: Date.now() + 15_000,
+        memory,
+      })
+      const child = owner.spawn(process.execPath, ['-e', 'process.exit(0)'])
+      child.stdout.resume()
+      child.stderr.resume()
+      const closed = once(child, 'close')
+      try {
+        const [code] = await deadline(closed, 10_000)
+        expect(code).toBe(0)
+        await owner.close()
+        expect(owner.released).toBe(true)
+        expect(memory.bytes).toBe(0)
+        expect(await readdir(receipts)).toEqual([])
+      } finally {
+        await owner.close().catch(() => undefined)
+      }
+    }
+  }, 30_000)
+
+  it('seals and retires a zero-root receipt on pre-CreateProcessW executable lookup failure without leaking unconfirmed state', async () => {
+    const root = await scratch(),
+      receipts = join(root, 'receipts'),
+      memory = new NativeWorkingMemory('business')
+    const owner = new OwnedProcessGroup({ windows: windows(receipts), memory })
+    const child = owner.spawn(join(root, 'definitely-missing-executable.exe'), ['--version'])
+    child.stdout.resume()
+    child.stderr.resume()
+    try {
+      await deadline(once(child, 'error'), 10_000)
+      await owner.close()
+      await owner.whenReleased()
+      expect(owner.released).toBe(true)
+      expect(memory.bytes).toBe(0)
+      expect(await readdir(receipts)).toEqual([])
+    } finally {
+      await owner.close().catch(() => undefined)
+    }
+  })
+
+  it('refuses duplicate run against an already-sealed receipt and enforces exclusive write ownership across concurrent runs', async () => {
+    const root = await scratch(),
+      receipts = join(root, 'receipts')
+    await mkdir(receipts, { recursive: true })
+
+    // Part 1: Re-invoking run on an already-sealed receipt fails before try (both expired and valid deadlines)
+    // and preserves the sealed 256-byte receipt byte-for-byte.
+    let sealedWitness: DecisionWindowsPhysicalWitness | undefined
+    const owner = new OwnedProcessGroup({
+      windows: windows(receipts),
+      ownerId: randomUUID(),
+      deadlineAt: Date.now() + 15_000,
+      memory: new NativeWorkingMemory('decision'),
+      physicalPrepared: (witness) => {
+        if (witness.platform === 'win32' && witness.phase === 'contained') sealedWitness = witness
+      },
+    })
+    const child = owner.spawn(process.execPath, ['-e', 'process.exit(0)'])
+    child.stdout.resume()
+    child.stderr.resume()
+    await deadline(once(child, 'close'), 10_000)
+    await owner.close()
+    if (!sealedWitness) throw Error('Expected contained witness')
+    const sealedPath = join(receipts, `${sealedWitness.receipt.id}.receipt`)
+    const sealedBytesBefore = await readFile(sealedPath)
+    expect(sealedBytesBefore).toHaveLength(256)
+
+    for (const preparationAt of [Date.now() - 1000, Date.now() + 15_000]) {
+      const sealedHandle = await open(sealedPath, 'r+')
+      try {
+        const dupHelper = spawn(bridgeExecutable, ['run'], {
+          stdio: ['pipe', 'pipe', 'pipe', 'pipe', sealedHandle.fd],
+          shell: false,
+          windowsHide: true,
+        })
+        const chunks: Buffer[] = []
+        const control = requireControlPipe(dupHelper)
+        control.on('data', (chunk: Buffer) => chunks.push(chunk))
+        control.write(
+          encodeRunFrame(sealedWitness, sealedPath, preparationAt, process.execPath, [
+            '-e',
+            'process.exit(0)',
+          ]),
+        )
+        const [exitCode] = await deadline(once(dupHelper, 'close'), 10_000)
+        const frames = parseBridgeFrames(Buffer.concat(chunks))
+        expect(exitCode).toBe(1)
+        expect(frames.some((frame) => frame.kind === 16)).toBe(true)
+        expect(frames.some((frame) => frame.kind === 12)).toBe(false)
+        expect(frames.some((frame) => frame.kind === 13)).toBe(false)
+      } finally {
+        await sealedHandle.close()
+      }
+      expect(await readFile(sealedPath)).toEqual(sealedBytesBefore)
+    }
+    expect(await OwnedProcessGroup.cleanupPhysicalReceipt(sealedWitness, windows(receipts))).toBe(
+      'removed',
+    )
+
+    // Part 2: Two concurrent run helpers sharing one 0-byte receipt allow at most one write owner.
+    const ownerId = randomUUID(),
+      generation = randomUUID(),
+      receiptId = randomUUID()
+    const racePath = join(receipts, `${receiptId}.receipt`)
+    const raceHandle = await open(racePath, 'wx+')
+    try {
+      const prepHelper = spawn(bridgeExecutable, ['prepare'], {
+        stdio: ['ignore', 'ignore', 'ignore', 'pipe', raceHandle.fd],
+        shell: false,
+        windowsHide: true,
+      })
+      const prepChunks: Buffer[] = []
+      const prepControl = requireControlPipe(prepHelper)
+      prepControl.on('data', (chunk: Buffer) => prepChunks.push(chunk))
+      prepControl.write(encodePrepareFrame(ownerId, generation, receiptId, racePath, process.pid))
+      const [prepCode] = await deadline(once(prepHelper, 'close'), 10_000)
+      expect(prepCode).toBe(0)
+      const prepReply = parseBridgeFrames(Buffer.concat(prepChunks))[0]!.payload
+      const raceWitness: DecisionWindowsPhysicalWitness = {
+        version: 2,
+        platform: 'win32',
+        ownerId,
+        generation,
+        protocolVersion: 1,
+        phase: 'allocated',
+        receipt: {
+          id: receiptId,
+          volumeSerial: prepReply.readBigUInt64LE(13).toString(16).padStart(16, '0'),
+          fileId: prepReply.subarray(21, 37).toString('hex'),
+        },
+        owner: {
+          pid: prepReply.readUInt32LE(1),
+          creationFileTime: prepReply.readBigUInt64LE(5).toString(),
+        },
+      }
+
+      const first = spawn(bridgeExecutable, ['run'], {
+        stdio: ['pipe', 'pipe', 'pipe', 'pipe', raceHandle.fd],
+        shell: false,
+        windowsHide: true,
+      })
+      const firstControl = requireControlPipe(first)
+      const firstChunks: Buffer[] = []
+      const firstContained = latch()
+      firstControl.on('data', (chunk: Buffer) => {
+        firstChunks.push(chunk)
+        if (parseBridgeFrames(Buffer.concat(firstChunks)).some((frame) => frame.kind === 12))
+          firstContained.release()
+      })
+      firstControl.write(
+        encodeRunFrame(raceWitness, racePath, Date.now() + 15_000, process.execPath, [
+          '-e',
+          'process.exit(0)',
+        ]),
+      )
+      await deadline(firstContained.settled, 10_000)
+
+      // While first holds the receipt exclusive lock, a second concurrent run must fail with ERROR_LOCK_VIOLATION (33).
+      const second = spawn(bridgeExecutable, ['run'], {
+        stdio: ['pipe', 'pipe', 'pipe', 'pipe', raceHandle.fd],
+        shell: false,
+        windowsHide: true,
+      })
+      const secondControl = requireControlPipe(second)
+      const secondChunks: Buffer[] = []
+      secondControl.on('data', (chunk: Buffer) => secondChunks.push(chunk))
+      secondControl.write(
+        encodeRunFrame(raceWitness, racePath, Date.now() + 15_000, process.execPath, [
+          '-e',
+          'process.exit(0)',
+        ]),
+      )
+      const [secondCode] = await deadline(once(second, 'close'), 10_000)
+      const secondFrames = parseBridgeFrames(Buffer.concat(secondChunks))
+      expect(secondCode).toBe(1)
+      expect(secondFrames.find((frame) => frame.kind === 16)?.payload.readUInt32LE(1)).toBe(33)
+      expect(secondFrames.some((frame) => frame.kind === 13)).toBe(false)
+
+      // Resume first so it completes and seals cleanly.
+      firstControl.write(Buffer.from([1, 0, 0, 0, 2]))
+      const [firstCode] = await deadline(once(first, 'close'), 10_000)
+      expect(firstCode).toBe(0)
+      expect(parseBridgeFrames(Buffer.concat(firstChunks)).some((frame) => frame.kind === 13)).toBe(
+        true,
+      )
+      expect((await stat(racePath)).size).toBe(256)
+    } finally {
+      await raceHandle.close()
+    }
+    await unlink(racePath)
+
+    // Part 3: If a bridge crashes before seal(), the persisted PACTRUN1 marker blocks replay of that receipt.
+    const crashOwnerId = randomUUID(),
+      crashGen = randomUUID(),
+      crashReceiptId = randomUUID()
+    const crashPath = join(receipts, `${crashReceiptId}.receipt`)
+    const crashHandle = await open(crashPath, 'wx+')
+    try {
+      const prepHelper = spawn(bridgeExecutable, ['prepare'], {
+        stdio: ['ignore', 'ignore', 'ignore', 'pipe', crashHandle.fd],
+        shell: false,
+        windowsHide: true,
+      })
+      const prepChunks: Buffer[] = []
+      const prepControl = requireControlPipe(prepHelper)
+      prepControl.on('data', (chunk: Buffer) => prepChunks.push(chunk))
+      prepControl.write(
+        encodePrepareFrame(crashOwnerId, crashGen, crashReceiptId, crashPath, process.pid),
+      )
+      expect((await deadline(once(prepHelper, 'close'), 10_000))[0]).toBe(0)
+      const prepReply = parseBridgeFrames(Buffer.concat(prepChunks))[0]!.payload
+      const crashWitness: DecisionWindowsPhysicalWitness = {
+        version: 2,
+        platform: 'win32',
+        ownerId: crashOwnerId,
+        generation: crashGen,
+        protocolVersion: 1,
+        phase: 'allocated',
+        receipt: {
+          id: crashReceiptId,
+          volumeSerial: prepReply.readBigUInt64LE(13).toString(16).padStart(16, '0'),
+          fileId: prepReply.subarray(21, 37).toString('hex'),
+        },
+        owner: {
+          pid: prepReply.readUInt32LE(1),
+          creationFileTime: prepReply.readBigUInt64LE(5).toString(),
+        },
+      }
+      const crashed = spawn(bridgeExecutable, ['run'], {
+        stdio: ['pipe', 'pipe', 'pipe', 'pipe', crashHandle.fd],
+        shell: false,
+        windowsHide: true,
+      })
+      const crashedControl = requireControlPipe(crashed)
+      const crashedChunks: Buffer[] = []
+      const contained = latch()
+      crashedControl.on('data', (chunk: Buffer) => {
+        crashedChunks.push(chunk)
+        if (parseBridgeFrames(Buffer.concat(crashedChunks)).some((frame) => frame.kind === 12))
+          contained.release()
+      })
+      crashedControl.write(
+        encodeRunFrame(crashWitness, crashPath, Date.now() + 15_000, process.execPath, [
+          '-e',
+          'setInterval(()=>{},1000)',
+        ]),
+      )
+      await deadline(contained.settled, 10_000)
+      crashed.kill('SIGKILL')
+      await deadline(once(crashed, 'close'), 10_000)
+      expect(await readFile(crashPath, 'utf8')).toBe('PACTRUN1')
+
+      // Replaying run on the crashed receipt must fail before try and keep the unprovable marker intact.
+      const replay = spawn(bridgeExecutable, ['run'], {
+        stdio: ['pipe', 'pipe', 'pipe', 'pipe', crashHandle.fd],
+        shell: false,
+        windowsHide: true,
+      })
+      const replayControl = requireControlPipe(replay)
+      const replayChunks: Buffer[] = []
+      replayControl.on('data', (chunk: Buffer) => replayChunks.push(chunk))
+      replayControl.write(
+        encodeRunFrame(crashWitness, crashPath, Date.now() + 15_000, process.execPath, [
+          '-e',
+          'process.exit(0)',
+        ]),
+      )
+      const [replayCode] = await deadline(once(replay, 'close'), 10_000)
+      const replayFrames = parseBridgeFrames(Buffer.concat(replayChunks))
+      expect(replayCode).toBe(1)
+      expect(replayFrames.some((frame) => frame.kind === 16)).toBe(true)
+      expect(replayFrames.some((frame) => frame.kind === 13)).toBe(false)
+      expect(await readFile(crashPath, 'utf8')).toBe('PACTRUN1')
+      expect(await OwnedProcessGroup.provePhysicalRelease(crashWitness, windows(receipts))).toBe(
+        false,
+      )
+    } finally {
+      await crashHandle.close()
+    }
+    await unlink(crashPath)
   })
 })

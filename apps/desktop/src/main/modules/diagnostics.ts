@@ -60,6 +60,7 @@ export class DiagnosticLogs {
     private readonly trust: RendererTrust,
     private readonly utilityTraffic?: LogicalIpcTrafficCollector,
     workerTraffic?: LogicalIpcTrafficCollector,
+    options?: { exclusiveDirectory?: boolean },
   ) {
     const version = app.getVersion().match(/^\d+\.\d+\.\d+/u)?.[0] ?? '0.0.0'
     this.identity = {
@@ -69,11 +70,14 @@ export class DiagnosticLogs {
       pid: process.pid,
     }
     try {
+      const workerData = options?.exclusiveDirectory
+        ? { directory, pid: process.pid, exclusiveDirectory: true }
+        : { directory, pid: process.pid }
       this.worker = new Worker(join(__dirname, 'diagnostics/log-worker.js'), {
-        workerData: { directory, pid: process.pid },
+        workerData,
         resourceLimits: { maxOldGenerationSizeMb: 16, maxYoungGenerationSizeMb: 4 },
       })
-      workerTraffic?.record('main-diagnostic-log.init', 'control', { directory, pid: process.pid })
+      workerTraffic?.record('main-diagnostic-log.init', 'control', workerData)
       observeWorkerTraffic(
         this.worker,
         workerTraffic,

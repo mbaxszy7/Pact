@@ -37,6 +37,9 @@ export const windowsOwnerNativeCases = Object.freeze(
     'keeps cleanup unconfirmed when the bridge crashes before its empty receipt even after independent handles show kernel cleanup',
     'deletes an allocated zero-byte receipt via abort-allocated on pre-witness failure and rejects non-empty, mismatched, or junction paths',
     'notifies whenReleased() and frees working memory once after a tight close deadline converges late on Windows',
+    'survives rapid repeated spawns with full 15s preparation deadlines without clock-skew rejections',
+    'seals and retires a zero-root receipt on pre-CreateProcessW executable lookup failure without leaking unconfirmed state',
+    'refuses duplicate run against an already-sealed receipt and enforces exclusive write ownership across concurrent runs',
   ].map((title) => `Windows product OwnedProcessGroup ${title}`),
 )
 export const agyNativeFiles = Object.freeze(['tests/native/agy-native.test.ts'])

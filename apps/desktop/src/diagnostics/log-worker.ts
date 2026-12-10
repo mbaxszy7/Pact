@@ -18,11 +18,15 @@ if (
   !workerData ||
   typeof workerData.directory !== 'string' ||
   !isAbsolute(workerData.directory) ||
-  !Number.isInteger(workerData.pid)
+  !Number.isInteger(workerData.pid) ||
+  (workerData.exclusiveDirectory !== undefined &&
+    typeof workerData.exclusiveDirectory !== 'boolean')
 )
   throw new Error('Invalid diagnostic worker configuration.')
 const port = parentPort
-const file = new FileLog(workerData.directory, workerData.pid)
+const file = new FileLog(workerData.directory, workerData.pid, {
+  exclusiveDirectory: workerData.exclusiveDirectory === true,
+})
 const queue: Extract<DiagnosticPacket, { type: 'diagnostic.record' }>[] = []
 let running = false
 let closing = false
