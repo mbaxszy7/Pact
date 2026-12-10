@@ -57,6 +57,8 @@ const harness = vi.hoisted(() => {
     settlement: Promise.withResolvers<void>(),
     running: false,
     startOptions: undefined as StartCallbacks | undefined,
+    databaseFile: ':memory:',
+    diagnosticOptions: undefined as { exclusiveDirectory?: boolean } | undefined,
   }
   const client = {
     start: vi.fn<(options: StartCallbacks) => void>((options) => {
@@ -177,7 +179,14 @@ vi.mock('./modules/application-menu', () => ({
   },
 }))
 vi.mock('./modules/diagnostics', () => ({
-  DiagnosticLogs: function () {
+  DiagnosticLogs: function (
+    _dir: unknown,
+    _trust: unknown,
+    _utilityTraffic: unknown,
+    _logTraffic: unknown,
+    options?: { exclusiveDirectory?: boolean },
+  ) {
+    harness.state.diagnosticOptions = options
     return harness.diagnostics
   },
 }))
@@ -202,7 +211,7 @@ vi.mock('./utility-process/client', () => ({
 vi.mock('./utility-process/runtime-paths', () => ({
   configureApplicationProfile: vi.fn<() => void>(),
   resolveRuntimePaths: () => ({
-    databaseFile: ':memory:',
+    databaseFile: harness.state.databaseFile,
     migrationsFolder: '/tmp/pact-index-test',
     workspaceStorageRoot: '/tmp/pact-index-test-ws',
   }),
@@ -222,12 +231,15 @@ async function boot(): Promise<void> {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  harness.app.isPackaged = false
   harness.app.removeAllListeners()
   harness.state.requestQuit = Promise.withResolvers<boolean>()
   harness.state.shutdown = Promise.withResolvers<unknown>()
   harness.state.settlement = Promise.withResolvers<void>()
   harness.state.running = false
   harness.state.startOptions = undefined
+  harness.state.databaseFile = ':memory:'
+  harness.state.diagnosticOptions = undefined
 })
 
 afterEach(() => {
@@ -367,5 +379,67 @@ describe('Main quit composition', () => {
     expect(presence.shutdownUnconfirmed).not.toHaveBeenCalled()
     expect(diagnostics.close).not.toHaveBeenCalled()
     expect(app.quit).not.toHaveBeenCalled()
+  })
+})
+
+describe('Main diagnostic directory exclusivity', () => {
+  it.each([
+    {
+      name: 'disables exclusiveDirectory for :memory: databases',
+      databaseFile: ':memory:',
+      isPackaged: false,
+      nodeEnv: 'test',
+      e2eRoot: undefined,
+      expected: false,
+    },
+    {
+      name: 'disables exclusiveDirectory for unpackaged NODE_ENV=test profiles',
+      databaseFile: '/tmp/pact-index-test/pact.sqlite',
+      isPackaged: false,
+      nodeEnv: 'test',
+      e2eRoot: undefined,
+      expected: false,
+    },
+    {
+      name: 'enables exclusiveDirectory for packaged single-instance profiles',
+      databaseFile: '/tmp/pact-index-test/pact.sqlite',
+      isPackaged: true,
+      nodeEnv: 'test',
+      e2eRoot: undefined,
+      expected: true,
+    },
+    {
+      name: 'disables exclusiveDirectory when PACT_E2E_ROOT is set',
+      databaseFile: '/tmp/pact-index-test/pact.sqlite',
+      isPackaged: true,
+      nodeEnv: 'production',
+      e2eRoot: '/tmp/pact-e2e',
+      expected: false,
+    },
+    {
+      name: 'enables exclusiveDirectory for non-test development profiles',
+      databaseFile: '/tmp/pact-index-test/pact.sqlite',
+      isPackaged: false,
+      nodeEnv: 'development',
+      e2eRoot: undefined,
+      expected: true,
+    },
+  ])('$name', async ({ databaseFile, isPackaged, nodeEnv, e2eRoot, expected }) => {
+    const previousNodeEnv = process.env.NODE_ENV
+    const previousE2eRoot = process.env.PACT_E2E_ROOT
+    try {
+      if (e2eRoot === undefined) delete process.env.PACT_E2E_ROOT
+      else process.env.PACT_E2E_ROOT = e2eRoot
+      process.env.NODE_ENV = nodeEnv
+      harness.app.isPackaged = isPackaged
+      harness.state.databaseFile = databaseFile
+      await boot()
+      expect(harness.state.diagnosticOptions).toEqual({ exclusiveDirectory: expected })
+    } finally {
+      if (previousNodeEnv === undefined) delete process.env.NODE_ENV
+      else process.env.NODE_ENV = previousNodeEnv
+      if (previousE2eRoot === undefined) delete process.env.PACT_E2E_ROOT
+      else process.env.PACT_E2E_ROOT = previousE2eRoot
+    }
   })
 })
