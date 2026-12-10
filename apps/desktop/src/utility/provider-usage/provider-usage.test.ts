@@ -1,3 +1,4 @@
+import { chmodSync, readdirSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -46,6 +47,7 @@ interface UsageFixtureOptions {
     | 'command_envelope'
     | 'command_envelope_partner_only'
     | 'command_envelope_cloud_billing'
+    | 'lock_probe_dir'
   codexEmail?: string
   claudeEmail?: string
   agyEmail?: string
@@ -343,7 +345,8 @@ for await (const line of rl) {
   await writeFile(
     agyPath,
     `#!${process.execPath}
-import { appendFileSync, existsSync, readFileSync, statSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, readFileSync, statSync } from 'node:fs'
+import { dirname } from 'node:path'
 
 const statePath = ${JSON.stringify(agyStatePath)}
 const factsPath = ${JSON.stringify(agyFactsPath)}
@@ -359,6 +362,9 @@ recordConcurrency('start')
 process.on('exit', () => recordConcurrency('end'))
 
 const finish = () => {
+  if (state.agyBehavior === 'lock_probe_dir') {
+    chmodSync(dirname(process.cwd()), 0o500)
+  }
   if (state.agyBehavior === 'overflow_64k') {
     process.stdout.write('x'.repeat(70 * 1024))
     process.exit(0)
@@ -1503,5 +1509,155 @@ describe.skipIf(process.platform === 'win32')('ProviderUsage utility owner', () 
         message: 'Cloud billing',
       },
     })
+  })
+
+  it('retains settled Antigravity usage windows when temp dir deletion hits a transient lock and cleans up on subsequent read()', async () => {
+    const f = await createUsageFixture({
+      agyBehavior: 'lock_probe_dir',
+      agyEmail: 'win@example.test',
+    })
+    const ownerId = crypto.randomUUID()
+    const probeRoot = join(f.storageRoot, 'provider-usage-probe')
+    let lockedDir: string | undefined
+
+    try {
+      const res = await f.usage.refresh({
+        ownerId,
+        provider: 'agy',
+        requestId: crypto.randomUUID(),
+      })
+      // Settled probe with 1 locked temp dir MUST still return the fetched usage windows (not close_unconfirmed).
+      expect(res).toMatchObject({
+        ok: true,
+        value: {
+          provider: 'agy',
+          status: 'ready',
+          fiveHour: { usedPercent: 12.5 },
+          sevenDay: { usedPercent: 66.7 },
+          identityConfirmed: true,
+        },
+      })
+
+      const entriesBefore = (await readdir(probeRoot)).filter((name) => name.startsWith('agy-'))
+      expect(entriesBefore).toHaveLength(1)
+      lockedDir = join(probeRoot, entriesBefore[0]!)
+
+      // Release the transient lock; calling read('agy') must reconcile and delete the settled dir.
+      await chmod(lockedDir, 0o700)
+      lockedDir = undefined
+      expect(f.usage.read('agy')).toMatchObject({
+        ok: true,
+        value: { provider: 'agy', status: 'ready', fiveHour: { usedPercent: 12.5 } },
+      })
+
+      await vi.waitFor(
+        async () => {
+          const entriesAfter = (await readdir(probeRoot)).filter((name) => name.startsWith('agy-'))
+          expect(entriesAfter).toEqual([])
+        },
+        { timeout: 5_000 },
+      )
+    } finally {
+      if (lockedDir) {
+        await chmod(lockedDir, 0o700).catch(() => undefined)
+      }
+    }
+  })
+
+  it('tracks pre-ownProbe Antigravity temp dir failures so read() cleans them once unlocked and dispose() fails while locked', async () => {
+    const f = await createUsageFixture({
+      agyBehavior: 'multi_pool',
+      agyEmail: 'pre-own@example.test',
+    })
+    const ownerId = crypto.randomUUID()
+    const probeRoot = join(f.storageRoot, 'provider-usage-probe')
+    let lockedDir: string | undefined
+
+    Reflect.set(f.usage, 'ownProbe', () => {
+      const dirs = readdirSync(probeRoot).filter((name) => name.startsWith('agy-'))
+      expect(dirs).toHaveLength(1)
+      lockedDir = join(probeRoot, dirs[0]!)
+      // Lock the directory BEFORE ownProbe returns a probe so the !probe cleanup path fails rm().
+      chmodSync(lockedDir, 0o500)
+      throw new Error('Simulated setup abort before ownProbe.')
+    })
+
+    try {
+      const res = await f.usage.refresh({
+        ownerId,
+        provider: 'agy',
+        requestId: crypto.randomUUID(),
+      })
+      expect(res).toMatchObject({ ok: true, value: { provider: 'agy', status: 'unavailable' } })
+      expect(lockedDir).toBeDefined()
+      expect(readdirSync(probeRoot).filter((name) => name.startsWith('agy-'))).toHaveLength(1)
+
+      // Unlocking the tracked pre-ownProbe dir allows read('agy') reconciliation to delete it cleanly.
+      chmodSync(lockedDir!, 0o700)
+      lockedDir = undefined
+      expect(f.usage.read('agy')).toMatchObject({ ok: true })
+
+      await vi.waitFor(
+        async () => {
+          const remaining = (await readdir(probeRoot)).filter((name) => name.startsWith('agy-'))
+          expect(remaining).toEqual([])
+        },
+        { timeout: 5_000 },
+      )
+    } finally {
+      Reflect.deleteProperty(f.usage, 'ownProbe')
+      if (lockedDir) {
+        await chmod(lockedDir, 0o700).catch(() => undefined)
+      }
+    }
+
+    // Separate ProviderUsage instance verifies dispose() fails closed while a pre-ownProbe dir stays locked.
+    const dedicatedStorage = await mkdtemp(join(tmpdir(), 'pact-usage-preown-dispose-'))
+    const dedicatedProbeRoot = join(dedicatedStorage, 'provider-usage-probe')
+    await mkdir(dedicatedProbeRoot, { recursive: true })
+    const dedicatedUsage = new ProviderUsage(f.runtime, dedicatedStorage)
+    let lockedDisposeDir: string | undefined
+    Reflect.set(dedicatedUsage, 'ownProbe', () => {
+      const dirs = readdirSync(dedicatedProbeRoot).filter((name) => name.startsWith('agy-'))
+      expect(dirs).toHaveLength(1)
+      lockedDisposeDir = join(dedicatedProbeRoot, dirs[0]!)
+      chmodSync(lockedDisposeDir, 0o500)
+      throw new Error('Simulated pre-ownProbe abort.')
+    })
+    try {
+      await dedicatedUsage.refresh({
+        ownerId,
+        provider: 'agy',
+        requestId: crypto.randomUUID(),
+      })
+      await expect(dedicatedUsage.dispose(Date.now() + 150)).rejects.toThrow(
+        /did not finish closing/i,
+      )
+
+      // Next instance adopts and cleans up leftover agy-* dirs from a crashed/timed-out predecessor once unlocked.
+      chmodSync(lockedDisposeDir!, 0o700)
+      lockedDisposeDir = undefined
+      const restartedUsage = new ProviderUsage(f.runtime, dedicatedStorage)
+      try {
+        expect(restartedUsage.read('agy')).toMatchObject({ ok: true })
+        await vi.waitFor(
+          async () => {
+            const leftover = (await readdir(dedicatedProbeRoot)).filter((name) =>
+              name.startsWith('agy-'),
+            )
+            expect(leftover).toEqual([])
+          },
+          { timeout: 5_000 },
+        )
+      } finally {
+        await restartedUsage.dispose()
+      }
+    } finally {
+      Reflect.deleteProperty(dedicatedUsage, 'ownProbe')
+      if (lockedDisposeDir) {
+        await chmod(lockedDisposeDir, 0o700).catch(() => undefined)
+      }
+      await rm(dedicatedStorage, { recursive: true, force: true }).catch(() => undefined)
+    }
   })
 })
