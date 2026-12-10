@@ -25,6 +25,8 @@ import { OwnedProcessGroup } from '../owned-process-group.js'
 import { isSafeAgyProbeSessionId, isUnsafeWindowsCmdPath, runAgyAcpProbe } from './agy-acp-probe.js'
 import { type AgyReadinessSessionHook, RuntimePreparation } from './runtime-preparation.js'
 
+await import('../../../../../tests/native/windows-process-owner-setup.js')
+
 const temporaryDirectories: string[] = []
 const activePreparations: RuntimePreparation[] = []
 

@@ -205,19 +205,25 @@ export class FileLog {
   private async inspectMarker(path: string): Promise<MarkerState> {
     let linkInfo
     try {
-      linkInfo = await lstat(path)
+      linkInfo = await lstat(path, { bigint: true })
     } catch (error) {
       if (error instanceof Error && 'code' in error && error.code === 'ENOENT')
         return { kind: 'missing' }
       return { kind: 'invalid' }
     }
-    if (!linkInfo.isFile() || linkInfo.isSymbolicLink() || linkInfo.size > 256)
+    if (!linkInfo.isFile() || linkInfo.isSymbolicLink() || linkInfo.size > 256n)
       return { kind: 'invalid' }
     let handle: FileHandle | undefined
     try {
       handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
       const info = await handle.stat({ bigint: true })
-      if (!info.isFile() || info.size > 256n) return { kind: 'invalid' }
+      if (
+        !info.isFile() ||
+        info.size > 256n ||
+        info.dev !== linkInfo.dev ||
+        info.ino !== linkInfo.ino
+      )
+        return { kind: 'invalid' }
       const parsed: unknown = JSON.parse(await handle.readFile('utf8'))
       if (!parsed || typeof parsed !== 'object') return { kind: 'invalid' }
       const pid = Reflect.get(parsed, 'pid')
