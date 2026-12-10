@@ -207,7 +207,9 @@ export function isSafeAgyProbeSessionId(sessionId: string): boolean {
 }
 
 export async function removeDirConfirmed(dirPath: string): Promise<boolean> {
-  await rm(dirPath, { recursive: true, force: true }).catch(() => undefined)
+  await rm(dirPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 }).catch(
+    () => undefined,
+  )
   try {
     await lstat(dirPath)
     return false

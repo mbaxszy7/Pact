@@ -388,7 +388,7 @@ export function ProviderUsagePanel({
   onInteract?: () => void
 }): React.JSX.Element {
   const { t } = useI18n()
-  const { snapshots, refreshing, nowMs, refresh } = useProviderUsage(visible)
+  const { snapshots, refreshing, nowMs, refresh, sync } = useProviderUsage(visible)
   const [pinned, setPinned] = useState(false)
   const [hovered, setHovered] = useState(false)
   const [focusPreview, setFocusPreview] = useState(false)
@@ -398,6 +398,11 @@ export function ProviderUsagePanel({
   const popoverRef = useRef<HTMLDialogElement>(null)
   const openTimerRef = useRef<number | undefined>(undefined)
   const closeTimerRef = useRef<number | undefined>(undefined)
+  const prevStatusesRef = useRef<Record<ProviderUsageProvider, ProviderUsageStatus>>({
+    codex: snapshots.codex.status,
+    claude: snapshots.claude.status,
+    agy: snapshots.agy.status,
+  })
 
   const mode: PopoverMode = !visible
     ? 'closed'
@@ -494,6 +499,10 @@ export function ProviderUsagePanel({
       const status = effectiveStatus(snapshot, now)
       const cooldownMs = snapshot.cooldownUntil ? Date.parse(snapshot.cooldownUntil) : 0
       const inCooldown = Number.isFinite(cooldownMs) && cooldownMs > now
+      if (status === 'close_unconfirmed') {
+        sync(id)
+        continue
+      }
       const eligible =
         status === 'idle' || status === 'stale' || (includeUnavailable && status === 'unavailable')
       if (eligible && !inCooldown) {
@@ -501,6 +510,27 @@ export function ProviderUsagePanel({
       }
     }
   })
+
+  useEffect(() => {
+    const prev = prevStatusesRef.current
+    const now = Date.now()
+    for (const { id } of PROVIDERS) {
+      const prevStatus = prev[id]
+      const snapshot = snapshots[id]
+      const nextStatus = snapshot.status
+      prev[id] = nextStatus
+      if (!isOpen) continue
+      const recoveredToIdle =
+        nextStatus === 'idle' &&
+        (prevStatus === 'close_unconfirmed' || prevStatus === 'busy' || prevStatus === 'cancelling')
+      if (!recoveredToIdle) continue
+      const cooldownMs = snapshot.cooldownUntil ? Date.parse(snapshot.cooldownUntil) : 0
+      const inCooldown = Number.isFinite(cooldownMs) && cooldownMs > now
+      if (!inCooldown) {
+        refresh(id)
+      }
+    }
+  }, [isOpen, refresh, snapshots])
 
   const handlePointerEnter = useEffectEvent((): void => {
     if (!visible) return

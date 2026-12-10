@@ -1,6 +1,7 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 
 import { createHash } from 'node:crypto'
+import { lstatSync, readdirSync } from 'node:fs'
 import { chmod, lstat, mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 
@@ -46,6 +47,9 @@ const FRESHNESS_MS = 5 * 60 * 1000
 const MAX_RAW_BYTES = 1024 * 1024
 const MAX_FRAME_BYTES = 256 * 1024
 const AGY_MAX_RAW_BYTES = 64 * 1024
+const MAX_UNCONFIRMED_AGY_DIRS = 16
+const REMOVE_DIR_MAX_RETRIES = 5
+const REMOVE_DIR_RETRY_DELAY_MS = 80
 
 interface ConfirmedUsageWindows {
   readonly configKey: string
@@ -293,9 +297,16 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-async function removeDirConfirmed(dir: string): Promise<boolean> {
+async function removeDirConfirmed(dir: string, deadlineAt?: number): Promise<boolean> {
   try {
-    await rm(dir, { recursive: true, force: true })
+    const remainingMs = deadlineAt === undefined ? Infinity : deadlineAt - Date.now()
+    const maxRetries = remainingMs <= 0 ? 0 : remainingMs < 600 ? 1 : REMOVE_DIR_MAX_RETRIES
+    await rm(dir, {
+      recursive: true,
+      force: true,
+      maxRetries,
+      retryDelay: REMOVE_DIR_RETRY_DELAY_MS,
+    })
     try {
       await lstat(dir)
       return false
@@ -338,12 +349,19 @@ async function awaitAllWithinDeadline(
  * Owns per-provider single-slot execution, App-wide <= 2 concurrent probe admission, PII-free
  * normalization, bounded cache, cooldown/freshness, cancellation, and physical cleanup confirmation.
  */
+type AgyDirEntry =
+  | { readonly state: 'active'; readonly probe?: OwnedProcessGroup }
+  | { readonly state: 'settled' }
+  | { readonly state: 'unsettled'; readonly probe: OwnedProcessGroup }
+
 export class ProviderUsage {
   private readonly probeRoot: string
   private readonly probes = new Set<OwnedProcessGroup>()
-  private readonly unconfirmedAgyDirs = new Map<OwnedProcessGroup, string>()
-  private readonly cleaningAgyDirProbes = new Set<OwnedProcessGroup>()
+  private readonly unconfirmedAgyDirs = new Map<string, AgyDirEntry>()
+  private readonly cleaningAgyDirs = new Set<string>()
+  private readonly retryAgyDirs = new Set<string>()
   private readonly pendingAgyDirCleanups = new Set<Promise<void>>()
+  private staleAgyDirsAdopted = false
   private readonly slots: Record<ProviderUsageProvider, ProviderSlot> = {
     codex: createEmptySlot(),
     claude: createEmptySlot(),
@@ -509,13 +527,18 @@ export class ProviderUsage {
         waiter.cleanup()
         waiter.resolve(false)
       }
-      await Promise.allSettled(pending)
+      const activeSettled = await awaitAllWithinDeadline(pending, flushDeadlineAt)
       const closeResults = await Promise.allSettled(
         [...this.probes].map((probe) => probe.close(flushDeadlineAt)),
       )
-      for (const [probe, dir] of this.unconfirmedAgyDirs.entries()) {
-        if (isProbeSettled(probe)) {
-          this.scheduleSettledAgyDirRemoval(probe, dir)
+      this.adoptStaleAgyDirsIfNeeded()
+      for (const [dir, entry] of this.unconfirmedAgyDirs.entries()) {
+        if (entry.state === 'unsettled' && isProbeSettled(entry.probe)) {
+          this.unconfirmedAgyDirs.set(dir, { state: 'settled' })
+        }
+        const current = this.unconfirmedAgyDirs.get(dir)
+        if (current?.state === 'settled') {
+          this.scheduleSettledAgyDirRemoval(dir, flushDeadlineAt)
         }
       }
       const cleanupsSettled = await awaitAllWithinDeadline(
@@ -531,6 +554,7 @@ export class ProviderUsage {
         flushDeadlineAt,
       )
       if (
+        !activeSettled ||
         closeResults.some((result) => result.status === 'rejected') ||
         !cleanupsSettled ||
         !cleanupsSettledAfter ||
@@ -545,20 +569,57 @@ export class ProviderUsage {
     return this.disposal
   }
 
-  private scheduleSettledAgyDirRemoval(probe: OwnedProcessGroup, dir: string): void {
-    if (this.cleaningAgyDirProbes.has(probe)) return
-    this.cleaningAgyDirProbes.add(probe)
-    const task = removeDirConfirmed(dir)
+  private adoptStaleAgyDirsIfNeeded(): void {
+    if (this.staleAgyDirsAdopted) return
+    this.staleAgyDirsAdopted = true
+    try {
+      const entries = readdirSync(this.probeRoot)
+      let adopted = 0
+      for (const name of entries) {
+        if (adopted >= MAX_UNCONFIRMED_AGY_DIRS) break
+        if (!name.startsWith('agy-')) continue
+        const fullDir = join(this.probeRoot, name)
+        if (this.unconfirmedAgyDirs.has(fullDir)) continue
+        try {
+          const info = lstatSync(fullDir)
+          if (info.isSymbolicLink() || !info.isDirectory()) continue
+          this.unconfirmedAgyDirs.set(fullDir, { state: 'settled' })
+          adopted += 1
+        } catch {
+          // Skip vanished or unreadable entries.
+        }
+      }
+    } catch {
+      // Probe root does not exist yet on first run.
+    }
+  }
+
+  private scheduleSettledAgyDirRemoval(dir: string, deadlineAt?: number): void {
+    if (this.cleaningAgyDirs.has(dir)) {
+      if (!this.disposed && this.retryAgyDirs.size < MAX_UNCONFIRMED_AGY_DIRS) {
+        this.retryAgyDirs.add(dir)
+      }
+      return
+    }
+    this.cleaningAgyDirs.add(dir)
+    const task = removeDirConfirmed(dir, deadlineAt)
       .then((removed) => {
-        if (removed && this.unconfirmedAgyDirs.get(probe) === dir) {
-          this.unconfirmedAgyDirs.delete(probe)
+        if (removed && this.unconfirmedAgyDirs.get(dir)?.state === 'settled') {
+          this.unconfirmedAgyDirs.delete(dir)
         }
         return undefined
       })
       .catch(() => undefined)
       .finally(() => {
-        this.cleaningAgyDirProbes.delete(probe)
+        this.cleaningAgyDirs.delete(dir)
         this.pendingAgyDirCleanups.delete(task)
+        if (
+          this.retryAgyDirs.delete(dir) &&
+          !this.disposed &&
+          this.unconfirmedAgyDirs.get(dir)?.state === 'settled'
+        ) {
+          this.scheduleSettledAgyDirRemoval(dir)
+        }
       })
     this.pendingAgyDirCleanups.add(task)
   }
@@ -568,11 +629,6 @@ export class ProviderUsage {
     for (const provider of ALL_USAGE_PROVIDERS) {
       this.reconcileUnconfirmedProbes(this.slots[provider])
       count += this.slots[provider].unconfirmedProbes.size
-    }
-    for (const [probe, dir] of this.unconfirmedAgyDirs.entries()) {
-      if (isProbeSettled(probe)) {
-        this.scheduleSettledAgyDirRemoval(probe, dir)
-      }
     }
     return count
   }
@@ -806,7 +862,7 @@ export class ProviderUsage {
                 slot,
               )
 
-      if (this.reconcileUnconfirmedProbes(slot)) {
+      if (this.reconcileUnconfirmedProbes(slot, { scheduleSettledAgyDirs: false })) {
         slot.windows = undefined
         slot.nonWindow = undefined
         return {
@@ -1329,6 +1385,7 @@ export class ProviderUsage {
     slot: ProviderSlot,
   ): Promise<ProbeOutcome> {
     const agyProbeRoot = await mkdtemp(join(this.probeRoot, 'agy-'))
+    this.unconfirmedAgyDirs.set(agyProbeRoot, { state: 'active' })
     const agyProbeCwd = join(agyProbeRoot, 'cwd')
     const agyLogFile = join(agyProbeRoot, 'usage.log')
     let child: ChildProcessWithoutNullStreams | undefined
@@ -1354,6 +1411,7 @@ export class ProviderUsage {
       probe = this.ownProbe(signal, () => {
         if (child && !child.stdin.destroyed) child.stdin.end()
       })
+      this.unconfirmedAgyDirs.set(agyProbeRoot, { state: 'active', probe })
 
       const effectiveTimeoutMs = Math.min(AGY_QUERY_TIMEOUT_MS, timeoutMs)
       const isWindowsCommand = process.platform === 'win32' && /\.cmd$/iu.test(executablePath)
@@ -1465,9 +1523,9 @@ export class ProviderUsage {
         this.probes.delete(currentProbe)
         const dirRemoved = await removeDirConfirmed(agyProbeRoot)
         if (dirRemoved) {
-          this.unconfirmedAgyDirs.delete(currentProbe)
+          this.unconfirmedAgyDirs.delete(agyProbeRoot)
         } else {
-          this.unconfirmedAgyDirs.set(currentProbe, agyProbeRoot)
+          this.unconfirmedAgyDirs.set(agyProbeRoot, { state: 'settled' })
         }
         if (closeThrew) {
           slot.windows = undefined
@@ -1477,7 +1535,7 @@ export class ProviderUsage {
         }
       } else {
         slot.unconfirmedProbes.add(currentProbe)
-        this.unconfirmedAgyDirs.set(currentProbe, agyProbeRoot)
+        this.unconfirmedAgyDirs.set(agyProbeRoot, { state: 'unsettled', probe: currentProbe })
         slot.windows = undefined
         slot.nonWindow = undefined
         hasCloseFailure = true
@@ -1486,7 +1544,12 @@ export class ProviderUsage {
           : new Error('Antigravity usage probe did not confirm settlement.')
       }
     } else {
-      await removeDirConfirmed(agyProbeRoot)
+      const dirRemoved = await removeDirConfirmed(agyProbeRoot)
+      if (dirRemoved) {
+        this.unconfirmedAgyDirs.delete(agyProbeRoot)
+      } else {
+        this.unconfirmedAgyDirs.set(agyProbeRoot, { state: 'settled' })
+      }
     }
 
     if (hasCloseFailure) {
@@ -1917,20 +1980,35 @@ export class ProviderUsage {
     return buckets
   }
 
-  private reconcileUnconfirmedProbes(slot: ProviderSlot): boolean {
+  private reconcileUnconfirmedProbes(
+    slot: ProviderSlot,
+    options?: { readonly scheduleSettledAgyDirs?: boolean },
+  ): boolean {
     for (const probe of slot.unconfirmedProbes) {
       if (isProbeSettled(probe)) {
         slot.unconfirmedProbes.delete(probe)
         this.probes.delete(probe)
-        const dir = this.unconfirmedAgyDirs.get(probe)
-        if (dir) {
-          this.scheduleSettledAgyDirRemoval(probe, dir)
+      }
+    }
+    let unconfirmedAgyDirCount = 0
+    if (slot === this.slots.agy) {
+      this.adoptStaleAgyDirsIfNeeded()
+      for (const [dir, entry] of this.unconfirmedAgyDirs.entries()) {
+        if (entry.state === 'active') continue
+        unconfirmedAgyDirCount += 1
+        if (entry.state === 'unsettled' && isProbeSettled(entry.probe)) {
+          this.unconfirmedAgyDirs.set(dir, { state: 'settled' })
+          if (options?.scheduleSettledAgyDirs !== false) {
+            this.scheduleSettledAgyDirRemoval(dir)
+          }
+        } else if (entry.state === 'settled' && options?.scheduleSettledAgyDirs !== false) {
+          this.scheduleSettledAgyDirRemoval(dir)
         }
       }
     }
     return (
       slot.unconfirmedProbes.size > 0 ||
-      (slot === this.slots.agy && this.unconfirmedAgyDirs.size > 0)
+      (slot === this.slots.agy && unconfirmedAgyDirCount >= MAX_UNCONFIRMED_AGY_DIRS)
     )
   }
 

@@ -652,4 +652,232 @@ describe('ProviderUsagePanel & useProviderUsage', () => {
     })
     expect(isUsageSnapshotStale(expiredSecondary, now.getTime())).toBe(true)
   })
+
+  it('recovers from close_unconfirmed via realistic idle transition while open, on popover reopen, without looping on cancel, and fences stale sync replies', async () => {
+    vi.useFakeTimers()
+    const readyAgy = makeSnapshot('agy', {
+      status: 'ready',
+      fiveHour: { usedPercent: 4, resetsAt: new Date(Date.now() + 3_600_000).toISOString() },
+      sevenDay: { usedPercent: 50, resetsAt: new Date(Date.now() + 86_400_000).toISOString() },
+      checkedAt: new Date().toISOString(),
+      identityConfirmed: true,
+    })
+
+    // 1. Open popover: refresh -> close_unconfirmed -> poll returns close_unconfirmed -> poll returns realistic 'idle' -> auto-triggers refresh -> ready.
+    const agyGetQueue: ProviderUsageSnapshot[] = [
+      makeSnapshot('agy', { status: 'idle' }),
+      makeSnapshot('agy', { status: 'close_unconfirmed', message: 'Wait to retry' }),
+      makeSnapshot('agy', { status: 'idle' }),
+    ]
+    const agyRefreshQueue: ProviderUsageSnapshot[] = [
+      makeSnapshot('agy', { status: 'close_unconfirmed', message: 'Wait to retry' }),
+      readyAgy,
+    ]
+    const getProviderUsage = vi.fn<DesktopBridge['getProviderUsage']>(async ({ provider }) => ({
+      ok: true,
+      value:
+        provider === 'agy'
+          ? (agyGetQueue.shift() ?? makeSnapshot('agy', { status: 'idle' }))
+          : makeSnapshot(provider, {
+              status: 'ready',
+              fiveHour: { usedPercent: 10, resetsAt: null },
+            }),
+    }))
+    const refreshProviderUsage = vi.fn<DesktopBridge['refreshProviderUsage']>(
+      async ({ provider }) => ({
+        ok: true,
+        value:
+          provider === 'agy'
+            ? (agyRefreshQueue.shift() ?? readyAgy)
+            : makeSnapshot(provider, {
+                status: 'ready',
+                fiveHour: { usedPercent: 10, resetsAt: null },
+              }),
+      }),
+    )
+    vi.stubGlobal('pact', {
+      getProviderUsage,
+      refreshProviderUsage,
+      cancelProviderUsage: vi.fn<DesktopBridge['cancelProviderUsage']>(async () => ({
+        ok: true,
+        value: { cancelled: true, settled: true },
+      })),
+    })
+
+    render(<ProviderUsagePanel visible />)
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    const trigger = screen.getByRole('button', { name: 'Usage' })
+    fireEvent.click(trigger)
+    await act(async () => {
+      await Promise.resolve()
+    })
+    const detailed = screen.getByRole('dialog', { name: 'Usage' })
+    const agySection = detailed.querySelector<HTMLElement>('[data-provider-usage="agy"]')!
+    expect(within(agySection).getByText('Wait to retry')).not.toBeNull()
+
+    await act(async () => {
+      vi.advanceTimersByTime(355)
+      await Promise.resolve()
+    })
+    expect(within(agySection).getByText('Wait to retry')).not.toBeNull()
+
+    // Realistic backend returns 'idle' once cleared; open panel must auto-refresh to 'ready' instead of hanging in skeleton.
+    await act(async () => {
+      vi.advanceTimersByTime(705)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(within(agySection).getByText('96% left')).not.toBeNull()
+    expect(refreshProviderUsage.mock.calls.filter(([arg]) => arg.provider === 'agy')).toHaveLength(
+      2,
+    )
+
+    // 2. Exhausted close_unconfirmed -> close popover -> reopen triggers single-flight sync -> idle -> refresh -> ready,
+    // and rapid repeated hover/click does not stack concurrent getProviderUsage calls.
+    cleanup()
+    let resolveDelayedAgyGet!: (res: RpcResult<ProviderUsageSnapshot>) => void
+    let agyGetCalls = 0
+    let agyRefreshCalls = 0
+    const getReopen = vi.fn<DesktopBridge['getProviderUsage']>(({ provider }) => {
+      if (provider !== 'agy') {
+        return Promise.resolve({
+          ok: true as const,
+          value: makeSnapshot(provider, {
+            status: 'ready',
+            fiveHour: { usedPercent: 10, resetsAt: null },
+          }),
+        })
+      }
+      agyGetCalls += 1
+      if (agyGetCalls <= 11) {
+        return Promise.resolve({
+          ok: true as const,
+          value: makeSnapshot('agy', { status: 'close_unconfirmed', message: 'Wait to retry' }),
+        })
+      }
+      return new Promise<RpcResult<ProviderUsageSnapshot>>((resolve) => {
+        resolveDelayedAgyGet = resolve
+      })
+    })
+    const refreshReopen = vi.fn<DesktopBridge['refreshProviderUsage']>(async ({ provider }) => {
+      if (provider === 'agy') {
+        agyRefreshCalls += 1
+        // First refresh after reopen returns 'idle' (simulating cancellation) — must NOT loop!
+        if (agyRefreshCalls === 1) {
+          return { ok: true, value: makeSnapshot('agy', { status: 'idle' }) }
+        }
+        return { ok: true, value: readyAgy }
+      }
+      return {
+        ok: true,
+        value: makeSnapshot(provider, {
+          status: 'ready',
+          fiveHour: { usedPercent: 10, resetsAt: null },
+        }),
+      }
+    })
+    vi.stubGlobal('pact', {
+      getProviderUsage: getReopen,
+      refreshProviderUsage: refreshReopen,
+      cancelProviderUsage: vi.fn<DesktopBridge['cancelProviderUsage']>(async () => ({
+        ok: true,
+        value: { cancelled: true, settled: true },
+      })),
+    })
+
+    render(<ProviderUsagePanel visible />)
+    await act(async () => {
+      await Promise.resolve()
+    })
+    // Exhaust all 10 backoff polls while panel is closed.
+    for (let i = 0; i < 10; i += 1) {
+      // oxlint-disable-next-line no-await-in-loop -- Stepping fake backoff timers sequentially.
+      await act(async () => {
+        vi.advanceTimersByTime(5_100)
+        await Promise.resolve()
+      })
+    }
+    expect(agyGetCalls).toBe(11)
+
+    // Reopen popover (hover + immediate click): must issue only ONE in-flight sync for agy (deduped).
+    const trigger2 = screen.getByRole('button', { name: 'Usage' })
+    fireEvent.mouseEnter(trigger2)
+    act(() => {
+      vi.advanceTimersByTime(75)
+    })
+    fireEvent.click(trigger2)
+    expect(agyGetCalls).toBe(12)
+
+    // Resolve delayed sync to 'idle': panel triggers ONE refresh (which returns 'idle' simulating cancel) and MUST NOT loop!
+    await act(async () => {
+      resolveDelayedAgyGet({ ok: true, value: makeSnapshot('agy', { status: 'idle' }) })
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(agyRefreshCalls).toBe(1)
+
+    // 3. Stale in-flight getProviderUsage cannot overwrite a fresher refreshProviderUsage snapshot.
+    cleanup()
+    let resolveStaleGet!: (res: RpcResult<ProviderUsageSnapshot>) => void
+    let agyGetCount3 = 0
+    vi.stubGlobal('pact', {
+      getProviderUsage: vi.fn<DesktopBridge['getProviderUsage']>(({ provider }) => {
+        if (provider !== 'agy') {
+          return Promise.resolve({
+            ok: true as const,
+            value: makeSnapshot(provider, {
+              status: 'ready',
+              fiveHour: { usedPercent: 10, resetsAt: null },
+            }),
+          })
+        }
+        agyGetCount3 += 1
+        if (agyGetCount3 === 1) {
+          return new Promise<RpcResult<ProviderUsageSnapshot>>((resolve) => {
+            resolveStaleGet = resolve
+          })
+        }
+        return Promise.resolve({ ok: true as const, value: readyAgy })
+      }),
+      refreshProviderUsage: vi.fn<DesktopBridge['refreshProviderUsage']>(async ({ provider }) => ({
+        ok: true,
+        value: provider === 'agy' ? readyAgy : makeSnapshot(provider, { status: 'ready' }),
+      })),
+      cancelProviderUsage: vi.fn<DesktopBridge['cancelProviderUsage']>(async () => ({
+        ok: true,
+        value: { cancelled: true, settled: true },
+      })),
+    })
+
+    render(<ProviderUsagePanel visible />)
+    const trigger3 = screen.getByRole('button', { name: 'Usage' })
+    fireEvent.click(trigger3)
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    const dialog3 = screen.getByRole('dialog', { name: 'Usage' })
+    expect(
+      within(dialog3.querySelector<HTMLElement>('[data-provider-usage="agy"]')!).getByText(
+        '96% left',
+      ),
+    ).not.toBeNull()
+
+    // Now resolve the older in-flight getProviderUsage with stale close_unconfirmed -> must be ignored!
+    await act(async () => {
+      resolveStaleGet({
+        ok: true,
+        value: makeSnapshot('agy', { status: 'close_unconfirmed', message: 'Wait to retry' }),
+      })
+      await Promise.resolve()
+    })
+    expect(
+      within(dialog3.querySelector<HTMLElement>('[data-provider-usage="agy"]')!).getByText(
+        '96% left',
+      ),
+    ).not.toBeNull()
+  })
 })

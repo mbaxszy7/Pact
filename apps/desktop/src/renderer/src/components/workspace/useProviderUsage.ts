@@ -44,6 +44,7 @@ export interface ProviderUsageViewState {
   refreshing: Record<ProviderUsageProvider, boolean>
   nowMs: number
   refresh: (provider: ProviderUsageProvider) => void
+  sync: (provider: ProviderUsageProvider) => void
 }
 
 export function useProviderUsage(visible: boolean): ProviderUsageViewState {
@@ -65,6 +66,12 @@ export function useProviderUsage(visible: boolean): ProviderUsageViewState {
   const [nowMs, setNowMs] = useState<number>(() => Date.now())
 
   const inFlightRef = useRef<Partial<Record<ProviderUsageProvider, string>>>({})
+  const syncInFlightRef = useRef<Partial<Record<ProviderUsageProvider, number>>>({})
+  const syncGenerationRef = useRef<Record<ProviderUsageProvider, number>>({
+    codex: 0,
+    claude: 0,
+    agy: 0,
+  })
   const syncTimersRef = useRef<Partial<Record<ProviderUsageProvider, number>>>({})
   const closeUnconfirmedAttemptsRef = useRef<Partial<Record<ProviderUsageProvider, number>>>({})
   const syncFnRef = useRef<(provider: ProviderUsageProvider) => void>(() => undefined)
@@ -105,6 +112,10 @@ export function useProviderUsage(visible: boolean): ProviderUsageViewState {
 
   const cancelAllInFlight = useCallback((): void => {
     clearSyncTimers()
+    for (const provider of PROVIDERS) {
+      syncGenerationRef.current[provider] += 1
+    }
+    syncInFlightRef.current = {}
     const activeEntries: { provider: ProviderUsageProvider; requestId: string }[] = []
     for (const provider of PROVIDERS) {
       const requestId = inFlightRef.current[provider]
@@ -138,6 +149,8 @@ export function useProviderUsage(visible: boolean): ProviderUsageViewState {
       if (inFlightRef.current[provider]) return
 
       clearSyncTimer(provider)
+      syncGenerationRef.current[provider] += 1
+      delete syncInFlightRef.current[provider]
       closeUnconfirmedAttemptsRef.current[provider] = 0
       const requestId = crypto.randomUUID()
       inFlightRef.current[provider] = requestId
@@ -176,7 +189,8 @@ export function useProviderUsage(visible: boolean): ProviderUsageViewState {
             if (
               snapshot.status === 'loading' ||
               snapshot.status === 'busy' ||
-              snapshot.status === 'cancelling'
+              snapshot.status === 'cancelling' ||
+              snapshot.status === 'close_unconfirmed'
             ) {
               scheduleSync(provider, 350)
             }
@@ -225,11 +239,22 @@ export function useProviderUsage(visible: boolean): ProviderUsageViewState {
   const syncProvider = useEffectEvent((provider: ProviderUsageProvider): void => {
     clearSyncTimer(provider)
     if (!mountedRef.current || !effectiveVisible || inFlightRef.current[provider]) return
+    if (syncInFlightRef.current[provider] !== undefined) return
     if (typeof window.pact?.getProviderUsage !== 'function') return
+    const token = (syncGenerationRef.current[provider] += 1)
+    syncInFlightRef.current[provider] = token
     void window.pact
       .getProviderUsage({ provider })
       .then((result) => {
-        if (!mountedRef.current || !effectiveVisible || inFlightRef.current[provider]) {
+        if (syncInFlightRef.current[provider] === token) {
+          delete syncInFlightRef.current[provider]
+        }
+        if (
+          !mountedRef.current ||
+          !effectiveVisible ||
+          inFlightRef.current[provider] ||
+          syncGenerationRef.current[provider] !== token
+        ) {
           return undefined
         }
         if (!result.ok) return undefined
@@ -257,7 +282,12 @@ export function useProviderUsage(visible: boolean): ProviderUsageViewState {
         closeUnconfirmedAttemptsRef.current[provider] = 0
         return undefined
       })
-      .catch(() => undefined)
+      .catch(() => {
+        if (syncInFlightRef.current[provider] === token) {
+          delete syncInFlightRef.current[provider]
+        }
+        return undefined
+      })
   })
 
   useEffect(() => {
@@ -312,5 +342,10 @@ export function useProviderUsage(visible: boolean): ProviderUsageViewState {
     startRefresh(provider)
   }
 
-  return { snapshots, refreshing, nowMs, refresh }
+  const sync = (provider: ProviderUsageProvider): void => {
+    closeUnconfirmedAttemptsRef.current[provider] = 0
+    syncProvider(provider)
+  }
+
+  return { snapshots, refreshing, nowMs, refresh, sync }
 }
