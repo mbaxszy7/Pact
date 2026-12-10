@@ -30,6 +30,7 @@ import {
   defaultBuiltInSessionAdvisorRole,
 } from '@pact/contracts'
 
+import { LocaleProvider } from '../../i18n/LocaleProvider'
 import { collaborationFixture, reportPage, markdownPage } from './collaboration.test-helper'
 import { composerBridgeFixture } from './composer.test-helper'
 import { resolveSessionRoleLabel } from './conversation-view-helpers'
@@ -1532,6 +1533,45 @@ it('shows an unavailable recording warning without inventing a zero-file card or
   expect(screen.queryByRole('button', { name: 'Rebuild' })).toBeNull()
   expect(screen.queryByRole('button', { name: 'Retry check' })).toBeNull()
   expect(props.snapshot!.nativeContexts).toEqual(nativeState)
+})
+
+it('localizes known non-Git recording warning sentinel in zh-Hans locale', async () => {
+  const { props, run } = recordingFixture()
+  run.workspaceChanges = undefined
+  run.workspaceRecordingUnavailableReason =
+    'Checkpoints, Diff, and Undo require a Git repository. Initialize Git in this Project (and re-add it if needed) to enable them.'
+  const rawPact: unknown = Reflect.get(window, 'pact')
+  const existingPact = typeof rawPact === 'object' && rawPact !== null ? rawPact : {}
+  vi.stubGlobal('pact', {
+    ...existingPact,
+    getLocaleSettings: vi.fn<() => Promise<unknown>>(async () => ({
+      ok: true as const,
+      value: {
+        requested: { preference: 'zh-Hans' as const, revision: 1 },
+        effective: {
+          locale: 'zh-Hans' as const,
+          systemLocale: 'en' as const,
+          direction: 'ltr' as const,
+          revision: 1,
+        },
+      },
+    })),
+    updateLocaleSettings: vi.fn<() => Promise<unknown>>(async () => ({
+      ok: true as const,
+      value: {},
+    })),
+    onLocaleChanged: vi.fn<() => () => void>(() => () => undefined),
+  })
+  render(
+    <LocaleProvider>
+      <ConversationView {...props} />
+    </LocaleProvider>,
+  )
+  expect(
+    await screen.findByText(
+      '检查点、差异对比和撤销需要 Git 仓库。请在此项目中初始化 Git（如有需要请重新添加该项目）以启用这些功能。',
+    ),
+  ).toBeDefined()
 })
 
 it('reuses the same recorded revision, but reloads a newer revision from its first page while keeping expansion', async () => {

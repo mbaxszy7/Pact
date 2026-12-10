@@ -287,6 +287,7 @@ async function bootstrap(
     resolveSessionWorkspaceRoot,
     openedDatabase.sessionWorktreeRepository,
   )
+  await projectCatalog.reconcileProjectKinds()
   const projectFileReader = new ProjectFileReader(
     openedDatabase.sessionRepository,
     openedDatabase.projectCatalogRepository,
@@ -338,11 +339,12 @@ async function bootstrap(
       }
     },
     onMissingWorktree: (worktreeId) => {
-      openedDatabase.sessionWorktreeRepository.updateStatus(worktreeId, 'missing', {
-        bumpCatalog: true,
+      void sessionWorktrees.handleReportedMissingWorktree(worktreeId).then((markedMissing) => {
+        if (!markedMissing) return undefined
+        const owner = openedDatabase.sessionWorktreeRepository.findActiveOwnerSession(worktreeId)
+        if (owner) conversation?.refreshSessionWorktreeMetadata(owner.sessionId)
+        return undefined
       })
-      const owner = openedDatabase.sessionWorktreeRepository.findActiveOwnerSession(worktreeId)
-      if (owner) conversation?.refreshSessionWorktreeMetadata(owner.sessionId)
     },
     isSessionOrWorktreeBusy: (sessionId, worktreeId) =>
       Boolean(

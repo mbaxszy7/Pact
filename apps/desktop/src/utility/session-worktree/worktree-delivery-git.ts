@@ -39,6 +39,8 @@ import {
 import { SessionWorktreeError } from './session-worktree-manager'
 
 const GIT_OID_PATTERN = /^[a-f0-9]{40,64}$/u
+const EMPTY_TREE_OID_SHA1 = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
+const EMPTY_TREE_OID_SHA256 = '6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321'
 const INSPECT_TIMEOUT_MS = 8_000
 const RECOVERY_TIMEOUT_MS = 5_000
 const GIT_IN_PROGRESS_REFS = [
@@ -567,6 +569,31 @@ async function isFilterConfiguredInScope(
     (processRes.found && processRes.value.length > 0) ||
     (requiredRes.found && requiredRes.value.toLowerCase() === 'true')
   )
+}
+
+export const SPARSE_OUT_OF_CONE_COMMIT_BLOCK_REASON =
+  'Some changed files lie outside this worktree’s sparse-checkout scope. Clean them up, commit in Terminal, or run git sparse-checkout add first.'
+
+/**
+ * Zero-write preflight checking whether `git add -A --` would be rejected due to modified or
+ * untracked files lying outside the worktree's active sparse-checkout definition.
+ */
+export async function detectOutOfConeSparseAddRejection(
+  worktreeRoot: string,
+  driverDisableArgs: readonly string[],
+  signal: AbortSignal,
+): Promise<boolean> {
+  const res = await workspaceGitBuffer(
+    [...driverDisableArgs, 'add', '--dry-run', '-A', '--'],
+    worktreeRoot,
+    signal,
+    {
+      allowedExitCodes: [0, 1],
+      maxOutputBytes: 2 * 1024 * 1024,
+      timeoutMs: INSPECT_TIMEOUT_MS,
+    },
+  )
+  return res.code !== 0
 }
 
 /**
@@ -1183,10 +1210,45 @@ async function replaceExistingEntryAtomic(
   }
 }
 
+interface ProtectedDirMatcher {
+  readonly exact: ReadonlySet<string>
+  readonly lower: ReadonlySet<string>
+}
+
+function buildProtectedDirMatcher(
+  repoPrefixes: readonly string[] | undefined,
+): ProtectedDirMatcher {
+  const exact = new Set<string>()
+  const lower = new Set<string>()
+  if (!repoPrefixes) return { exact, lower }
+  for (const repoPrefix of repoPrefixes) {
+    if (!repoPrefix) continue
+    const trimmed = repoPrefix.endsWith('/') ? repoPrefix.slice(0, -1) : repoPrefix
+    if (!trimmed) continue
+    let acc = ''
+    for (const part of trimmed.split('/').filter(Boolean)) {
+      acc = acc ? `${acc}/${part}` : part
+      exact.add(acc)
+      lower.add(acc.toLowerCase())
+    }
+  }
+  return { exact, lower }
+}
+
+function isProtectedProjectDir(relDir: string, matcher: ProtectedDirMatcher): boolean {
+  if (matcher.exact.size === 0) return false
+  if (matcher.exact.has(relDir)) return true
+  if (process.platform === 'darwin' || process.platform === 'win32') {
+    return matcher.lower.has(relDir.toLowerCase())
+  }
+  return false
+}
+
 async function pruneEmptyParentsUnderRoot(
   mainRoot: string,
   relDirs: Iterable<string>,
   signal?: AbortSignal,
+  protectedDirs?: ProtectedDirMatcher,
 ): Promise<void> {
   const sorted = [...new Set(relDirs)]
     .filter((d) => d && d !== '.')
@@ -1194,6 +1256,9 @@ async function pruneEmptyParentsUnderRoot(
   for (const dir of sorted) {
     let current = dir
     while (current && current !== '.') {
+      if (protectedDirs && isProtectedProjectDir(current, protectedDirs)) {
+        break
+      }
       signal?.throwIfAborted()
       try {
         // oxlint-disable-next-line no-await-in-loop -- Deepest-first empty-dir cleanup; ENOTEMPTY safely preserves local/ignored files.
@@ -1223,6 +1288,7 @@ interface AppliedDiskRecord {
  */
 export async function applySafeMainCheckoutTransition(input: {
   mainRoot: string
+  protectedRepoPrefixes?: readonly string[]
   baseRef: string
   oldOid: string
   newOid: string
@@ -1233,6 +1299,7 @@ export async function applySafeMainCheckoutTransition(input: {
 }): Promise<{ outcome: 'landed' }> {
   const {
     mainRoot,
+    protectedRepoPrefixes,
     baseRef,
     oldOid,
     newOid,
@@ -1242,12 +1309,24 @@ export async function applySafeMainCheckoutTransition(input: {
     onRecoveryClearPending,
   } = input
   const targetRef = `refs/heads/${baseRef}`
+  const protectedDirs = buildProtectedDirMatcher(protectedRepoPrefixes)
 
-  // 1. Re-verify Main branch binding, HEAD OID, and zero uncommitted changes immediately before preflight.
-  const [headBefore, statusBefore] = await Promise.all([
+  // 1. Re-verify Main branch binding, HEAD OID, sparse-checkout mode, and zero uncommitted changes.
+  const [headBefore, statusBefore, mainSparseRes] = await Promise.all([
     readHeadAndBranch(mainRoot, signal),
     readPorcelainStatus(mainRoot, driverDisableArgs, signal, 'none'),
+    workspaceGitBuffer(['config', '--bool', 'core.sparseCheckout'], mainRoot, signal, {
+      allowedExitCodes: [0, 1],
+      maxOutputBytes: 1024,
+      timeoutMs: INSPECT_TIMEOUT_MS,
+    }),
   ])
+  if (mainSparseRes.code === 0 && mainSparseRes.stdout.toString('utf8').trim() === 'true') {
+    throw new SessionWorktreeError(
+      'CONFLICT',
+      'Main directory uses Git sparse-checkout. Merge or undo in Terminal so Git applies your sparse-checkout rules safely.',
+    )
+  }
   if (headBefore.symbolicRef !== targetRef || headBefore.headOid !== oldOid) {
     throw new SessionWorktreeError(
       'CONFLICT',
@@ -1261,8 +1340,18 @@ export async function applySafeMainCheckoutTransition(input: {
     )
   }
 
-  // 2. Compute exact tree diff and run zero-write encoding + collision guards.
+  // 2. Compute exact tree diff and run zero-write encoding, anchor, and collision guards.
   const entries = await readTreeDiffEntries(mainRoot, oldOid, newOid, signal)
+  if (protectedDirs.exact.size > 0) {
+    for (const entry of entries) {
+      if (entry.status !== 'D' && isProtectedProjectDir(entry.path, protectedDirs)) {
+        throw new SessionWorktreeError(
+          'CONFLICT',
+          `Delivery cannot replace the registered Project directory “${entry.path}” with a file or symbolic link.`,
+        )
+      }
+    }
+  }
   const writtenPaths = entries.filter((e) => e.status !== 'D').map((e) => e.path)
   const customEncoding = await detectWorkingTreeEncodingAttribute(mainRoot, writtenPaths, signal)
   if (customEncoding) {
@@ -1314,7 +1403,7 @@ export async function applySafeMainCheckoutTransition(input: {
     }
 
     if (candidateEmptyDirs.size > 0) {
-      await pruneEmptyParentsUnderRoot(mainRoot, candidateEmptyDirs, signal)
+      await pruneEmptyParentsUnderRoot(mainRoot, candidateEmptyDirs, signal, protectedDirs)
     }
 
     // Phase B: Kernel-atomic no-overwrite install for A entries and new targets of T entries.
@@ -1350,12 +1439,15 @@ export async function applySafeMainCheckoutTransition(input: {
         `Main directory switched branches while applying checkout update.`,
       )
     }
+    // Use `--reset` without `-u` so sparse-checkout SKIP_WORKTREE bits are preserved cleanly
+    // while never touching working-tree or gitignored files on disk.
     await workspaceGitBuffer(
       [
         ...DURABLE_GIT_WRITE_ARGS,
         ...SAFE_WRITE_CONFIG_ARGS,
         ...driverDisableArgs,
         'read-tree',
+        '--reset',
         newOid,
       ],
       mainRoot,
@@ -1447,7 +1539,12 @@ export async function applySafeMainCheckoutTransition(input: {
           }
         }
         if (dirsToPrune.size > 0) {
-          await pruneEmptyParentsUnderRoot(mainRoot, dirsToPrune, recoveryController.signal)
+          await pruneEmptyParentsUnderRoot(
+            mainRoot,
+            dirsToPrune,
+            recoveryController.signal,
+            protectedDirs,
+          )
         }
         for (let i = applied.length - 1; i >= 0; i -= 1) {
           recoveryController.signal.throwIfAborted()
@@ -1490,6 +1587,7 @@ export async function applySafeMainCheckoutTransition(input: {
             ...SAFE_WRITE_CONFIG_ARGS,
             ...driverDisableArgs,
             'read-tree',
+            '--reset',
             oldOid,
           ],
           mainRoot,
@@ -1569,6 +1667,7 @@ export async function publishIsolatedWorktreeCommit(input: {
   author: ResolvedGitAuthor
   wtDriverDisableArgs: readonly string[]
   signal: AbortSignal
+  validatePublishedTree?: (oldTreeOid: string, newTreeOid: string) => Promise<void>
   withSharedGitCommonDirLock: <T>(
     gitCommonDir: string,
     task: () => Promise<T>,
@@ -1585,6 +1684,7 @@ export async function publishIsolatedWorktreeCommit(input: {
     author,
     wtDriverDisableArgs,
     signal,
+    validatePublishedTree,
     withSharedGitCommonDirLock,
   } = input
   const targetRef = `refs/heads/${branchName}`
@@ -1603,15 +1703,22 @@ export async function publishIsolatedWorktreeCommit(input: {
       await utimes(tempIndexPath, atimeSec, mtimeSec)
     }
 
-    await workspaceGitBuffer(
+    const addRes = await workspaceGitBuffer(
       [...SAFE_WRITE_CONFIG_ARGS, ...wtDriverDisableArgs, 'add', '-A', '--'],
       worktreeRoot,
       signal,
       {
         env: { GIT_INDEX_FILE: tempIndexPath },
+        allowedExitCodes: [0, 1],
         timeoutMs: SESSION_WORKTREE_OPERATION_TIMEOUT_MS,
       },
     )
+    if (addRes.code !== 0) {
+      if (/sparse-checkout|outside of your sparse/iu.test(addRes.stderr)) {
+        throw new SessionWorktreeError('CONFLICT', SPARSE_OUT_OF_CONE_COMMIT_BLOCK_REASON)
+      }
+      throw new Error(addRes.stderr || `Git command exited with code ${addRes.code}.`)
+    }
 
     const writeTreeRes = await workspaceGitBuffer(
       [...DURABLE_GIT_WRITE_ARGS, ...SAFE_WRITE_CONFIG_ARGS, ...wtDriverDisableArgs, 'write-tree'],
@@ -1628,14 +1735,28 @@ export async function publishIsolatedWorktreeCommit(input: {
       throw new SessionWorktreeError('INTERNAL', 'Could not write staged tree snapshot.')
     }
 
+    let oldTreeOid: string
     if (headOid) {
-      const headTreeOid = await readTreeOid(worktreeRoot, headOid, signal)
-      if (headTreeOid && headTreeOid === newTreeOid) {
+      const resolvedHeadTreeOid = await readTreeOid(worktreeRoot, headOid, signal)
+      if (!resolvedHeadTreeOid) {
+        throw new SessionWorktreeError(
+          'CONFLICT',
+          'Could not resolve the current worktree HEAD tree before committing.',
+        )
+      }
+      if (resolvedHeadTreeOid === newTreeOid) {
         throw new SessionWorktreeError(
           'CONFLICT',
           'No stageable changes found. Nested Git repositories or submodule working-tree changes must be committed in Terminal.',
         )
       }
+      oldTreeOid = resolvedHeadTreeOid
+    } else {
+      oldTreeOid = newTreeOid.length === 64 ? EMPTY_TREE_OID_SHA256 : EMPTY_TREE_OID_SHA1
+    }
+
+    if (validatePublishedTree) {
+      await validatePublishedTree(oldTreeOid, newTreeOid)
     }
 
     const authorEnv = {
@@ -1731,12 +1852,14 @@ export async function publishIsolatedWorktreeCommit(input: {
         const syncController = new AbortController()
         const syncTimer = setTimeout(() => syncController.abort(), RECOVERY_TIMEOUT_MS)
         try {
+          // `--reset` (without `-u`) preserves sparse-checkout SKIP_WORKTREE entries cleanly.
           await workspaceGitBuffer(
             [
               ...DURABLE_GIT_WRITE_ARGS,
               ...SAFE_WRITE_CONFIG_ARGS,
               ...wtDriverDisableArgs,
               'read-tree',
+              '--reset',
               newCommitOid,
             ],
             worktreeRoot,

@@ -1,6 +1,4 @@
 import {
-  gitOidSchema,
-  validateRemoteWorkspaceRelativePath,
   workingTreeDiffPageSchema,
   type WorkingTreeDiffPage,
   type WorkspaceChangeFilePreview,
@@ -13,7 +11,9 @@ import {
   diffTrees,
   GitObjectMissingError,
   readBlobPreview,
+  resolveHeadSubtreeOid,
   unavailableFilePreview,
+  validateRemoteScopedRelativePath,
   type ProtectedLiveDbScope,
   type VerifiedGitRoot,
 } from './git-checkpoint-store'
@@ -68,25 +68,21 @@ async function resolveCurrentBranchName(cwd: string, signal: AbortSignal): Promi
 }
 
 async function resolveHeadTreeOid(
-  cwd: string,
+  topLevel: string,
   headCommitOid: string | null,
+  repoPrefix: string,
   liveTreeOid: string,
   signal: AbortSignal,
+  knownHeadSubtreeOid?: string | null,
 ): Promise<string> {
-  if (headCommitOid === null) {
+  const subtreeOid =
+    knownHeadSubtreeOid !== undefined
+      ? knownHeadSubtreeOid
+      : await resolveHeadSubtreeOid(topLevel, headCommitOid, repoPrefix, signal)
+  if (subtreeOid === null) {
     return liveTreeOid.length === 64 ? GIT_EMPTY_TREE_OID_SHA256 : GIT_EMPTY_TREE_OID_SHA1
   }
-  const result = await workspaceGitBuffer(
-    ['rev-parse', '--verify', '--quiet', `${headCommitOid}^{tree}`],
-    cwd,
-    signal,
-    { allowNonZero: true, maxOutputBytes: 4 * 1024 },
-  )
-  const raw = result.code === 0 ? result.stdout.toString('utf8').trim() : ''
-  if (!raw) {
-    throw new GitObjectMissingError('The Git tree object for HEAD is no longer available.')
-  }
-  return gitOidSchema.parse(raw)
+  return subtreeOid
 }
 
 export async function readWorkingTreeDiffPage(input: {
@@ -102,7 +98,9 @@ export async function readWorkingTreeDiffPage(input: {
     input
   const [branchName, live] = await Promise.all([
     resolveCurrentBranchName(verifiedRoot.topLevel, signal),
-    captureTreeSnapshot(verifiedRoot.topLevel, storageRoot, signal, {
+    captureTreeSnapshot(verifiedRoot.scopeRoot, storageRoot, signal, {
+      topLevel: verifiedRoot.topLevel,
+      repoPrefix: verifiedRoot.repoPrefix,
       gitDir: verifiedRoot.gitDir,
       gitCommonDir: verifiedRoot.gitCommonDir,
       gitObjectsDir: verifiedRoot.gitObjectsDir,
@@ -117,8 +115,10 @@ export async function readWorkingTreeDiffPage(input: {
       headTreeOid = await resolveHeadTreeOid(
         verifiedRoot.topLevel,
         live.headCommitOid,
+        verifiedRoot.repoPrefix,
         live.treeOid,
         signal,
+        live.headSubtreeOid,
       )
       diff = await diffTrees(verifiedRoot.topLevel, headTreeOid, live.treeOid, signal, {
         ...(ignoreWhitespace !== undefined ? { ignoreWhitespace } : {}),
@@ -186,7 +186,9 @@ export async function readWorkingTreeDiffFilePreview(input: {
     signal,
     remoteRestricted,
   } = input
-  const live = await captureTreeSnapshot(verifiedRoot.topLevel, storageRoot, signal, {
+  const live = await captureTreeSnapshot(verifiedRoot.scopeRoot, storageRoot, signal, {
+    topLevel: verifiedRoot.topLevel,
+    repoPrefix: verifiedRoot.repoPrefix,
     gitDir: verifiedRoot.gitDir,
     gitCommonDir: verifiedRoot.gitCommonDir,
     gitObjectsDir: verifiedRoot.gitObjectsDir,
@@ -199,8 +201,10 @@ export async function readWorkingTreeDiffFilePreview(input: {
       const headTreeOid = await resolveHeadTreeOid(
         verifiedRoot.topLevel,
         live.headCommitOid,
+        verifiedRoot.repoPrefix,
         live.treeOid,
         signal,
+        live.headSubtreeOid,
       )
       diff = await diffTrees(verifiedRoot.topLevel, headTreeOid, live.treeOid, signal, {
         postSkippedPaths: live.skippedPaths,
@@ -223,12 +227,15 @@ export async function readWorkingTreeDiffFilePreview(input: {
       )
     }
     if (remoteRestricted) {
-      const checkedPath = validateRemoteWorkspaceRelativePath(match.path)
+      const checkedPath = validateRemoteScopedRelativePath(match.path, verifiedRoot.repoPrefix)
       if (!checkedPath.ok) {
         throw new WorkspaceChangeError('PERMISSION_DENIED', checkedPath.reason)
       }
       if (side === 'before' && match.previousPath) {
-        const checkedPrev = validateRemoteWorkspaceRelativePath(match.previousPath)
+        const checkedPrev = validateRemoteScopedRelativePath(
+          match.previousPath,
+          verifiedRoot.repoPrefix,
+        )
         if (!checkedPrev.ok) {
           throw new WorkspaceChangeError('PERMISSION_DENIED', checkedPrev.reason)
         }
@@ -247,6 +254,7 @@ export async function readWorkingTreeDiffFilePreview(input: {
     }
     return await readBlobPreview({
       cwd: verifiedRoot.topLevel,
+      scopeRoot: verifiedRoot.scopeRoot,
       changeSetId: sessionId,
       sessionId,
       relativePath: match.path,

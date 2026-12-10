@@ -132,6 +132,9 @@ export const enConversationCatalog = {
   },
   'conversation.run.loading_earlier': 'Loading earlier attempts…',
   'conversation.run.load_earlier': 'Load earlier attempts',
+  'conversation.run.recording.non_git_unavailable':
+    'Checkpoints, Diff, and Undo require a Git repository. Initialize Git in this Project (and re-add it if needed) to enable them.',
+  'conversation.run.recording.legacy_unavailable': 'Recorded before upgrading to Git Checkpoints.',
   'conversation.context_receipt.included': {
     one: 'Included {count} earlier message',
     other: 'Included {count} earlier messages',

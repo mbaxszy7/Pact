@@ -101,9 +101,13 @@ interface DiskAction {
 
 interface RestoreContext {
   root: string
+  /** Git worktree top-level directory used for object/tree/ref commands (equals `root` at repo root). */
+  gitRoot: string
   rootDevice: string | null
   rootInode: string | null
   protectedDb: ProtectedLiveDbScope
+  /** Registered Project directories (and their ancestors up to `root`) that empty-dir cleanup must never remove or replace. */
+  protectedDirs?: ReadonlySet<string> | undefined
   plannedDeletes: ReadonlySet<string>
   plannedEmptyDirs?: Set<string> | undefined
   signal?: AbortSignal | undefined
@@ -641,6 +645,7 @@ async function deleteFileAndPruneEmptyParents(
   }
   let current = dirname(leafPath)
   while (current !== ctx.root && isWithinRoot(ctx.root, current)) {
+    if (ctx.protectedDirs?.has(current)) break
     try {
       await verifyRootIdentity(ctx.root, ctx.rootDevice, ctx.rootInode)
       const info = await lstat(current)
@@ -670,6 +675,12 @@ async function removePlannedEmptyDirs(
     signal.throwIfAborted()
     await verifyRootIdentity(ctx.root, ctx.rootDevice, ctx.rootInode)
     const dirAbs = join(ctx.root, dirRel)
+    if (ctx.protectedDirs?.has(dirAbs)) {
+      fail(
+        'CONFLICT',
+        `Restore cannot replace registered Project directory “${dirRel}” with a file or symbolic link.`,
+      )
+    }
     try {
       const info = await lstat(dirAbs)
       if (info.isSymbolicLink() || !info.isDirectory()) continue
@@ -775,7 +786,7 @@ async function commitAndApplyDiskPlan(input: {
   // (closes equal-length external edits, chmod drift, and newly ignored files before first write).
   if (protectiveCheckpoint) {
     const protectiveEntries = await readTreeEntriesForPaths(
-      ctx.root,
+      ctx.gitRoot,
       protectiveCheckpoint.treeOid,
       actions.map((a) => a.path),
       signal,
@@ -890,7 +901,7 @@ async function commitAndApplyDiskPlan(input: {
       const bytes =
         item.source!.kind === 'bytes'
           ? item.source!.bytes
-          : await readBlobBytes(ctx.root, item.source!.oid, applyController.signal)
+          : await readBlobBytes(ctx.gitRoot, item.source!.oid, applyController.signal)
       if (item.source!.kind === 'blob' && bytes.length !== item.source!.expectedBytes) {
         fail(
           'CONFLICT',
@@ -932,10 +943,12 @@ async function commitAndApplyDiskPlan(input: {
 
 export async function executeRoundUndo(input: {
   canonicalRoot: string
+  topLevel?: string
   rootDevice: string | null
   rootInode: string | null
   storageRoot: string
   protectedLiveDbScope: ProtectedLiveDbScope
+  protectedDirs?: ReadonlySet<string> | undefined
   targets: PersistedWorkspaceFileChange[]
   signal: AbortSignal
   deadlineAt: number
@@ -948,6 +961,7 @@ export async function executeRoundUndo(input: {
 }): Promise<{ appliedCount: number; appliedPaths: string[]; opId: string | null }> {
   if (input.targets.length === 0) fail('VALIDATION', 'No remaining files are eligible for Undo.')
   await verifyRootIdentity(input.canonicalRoot, input.rootDevice, input.rootInode)
+  const gitRoot = input.topLevel ?? input.canonicalRoot
 
   const plannedDeletes = new Set<string>()
   const plannedEmptyDirs = new Set<string>()
@@ -958,9 +972,11 @@ export async function executeRoundUndo(input: {
   }
   const ctx: RestoreContext = {
     root: input.canonicalRoot,
+    gitRoot,
     rootDevice: input.rootDevice,
     rootInode: input.rootInode,
     protectedDb: input.protectedLiveDbScope,
+    protectedDirs: input.protectedDirs,
     plannedDeletes,
     plannedEmptyDirs,
     signal: input.signal,
@@ -982,7 +998,7 @@ export async function executeRoundUndo(input: {
     const readBlob = async (oid: string | null): Promise<Buffer | null> => {
       if (oid === null) return null
       try {
-        return await readBlobBytes(ctx.root, oid, input.signal)
+        return await readBlobBytes(ctx.gitRoot, oid, input.signal)
       } catch (error) {
         if (error instanceof GitObjectMissingError)
           fail('WORKSPACE_UNDO_UNAVAILABLE', error.message)
@@ -1036,7 +1052,7 @@ export async function executeRoundUndo(input: {
     const execChanged = ((file.before.mode & 0o111) !== 0) !== ((file.after.mode & 0o111) !== 0)
     const resolveSource = (liveBytes: Buffer) =>
       resolveUndoSource(
-        ctx.root,
+        ctx.gitRoot,
         input.storageRoot,
         file.path,
         liveBytes,
@@ -1182,6 +1198,8 @@ function assertLiveMatchesSnapshot(
 
 interface CheckpointRestoreBaseInput {
   canonicalRoot: string
+  topLevel?: string | undefined
+  repoPrefix?: string | undefined
   gitDir: string
   gitCommonDir?: string | undefined
   rootDevice: string | null
@@ -1202,8 +1220,9 @@ export async function previewCheckpointRestore(
     targetAnchor?: SessionCheckpointTargetAnchor | null | undefined
   },
 ): Promise<SessionCheckpointRestorePreview> {
+  const gitRoot = input.topLevel ?? input.canonicalRoot
   const { refValid, blockers } = await checkCheckpointPreconditions(
-    input.canonicalRoot,
+    gitRoot,
     input.rootDevice,
     input.rootInode,
     input.checkpoint,
@@ -1218,6 +1237,8 @@ export async function previewCheckpointRestore(
     input.storageRoot,
     input.signal,
     {
+      topLevel: gitRoot,
+      ...(input.repoPrefix ? { repoPrefix: input.repoPrefix } : {}),
       gitDir: input.gitDir,
       ...(input.gitCommonDir ? { gitCommonDir: input.gitCommonDir } : {}),
       gitObjectsDir: input.gitObjectsDir,
@@ -1232,24 +1253,19 @@ export async function previewCheckpointRestore(
       )
     }
     const delta = refValid
-      ? await diffTrees(
-          input.canonicalRoot,
-          liveSnapshot.treeOid,
-          input.checkpoint.treeOid,
-          input.signal,
-          {
-            preSkippedPaths: liveSnapshot.skippedPaths,
-            postSkippedPaths: input.checkpoint.skippedPaths,
-            computeSha256: false,
-            allowBinaryUndo: true,
-            ...(liveSnapshot.objectEnv ? { objectEnv: liveSnapshot.objectEnv } : {}),
-          },
-        )
+      ? await diffTrees(gitRoot, liveSnapshot.treeOid, input.checkpoint.treeOid, input.signal, {
+          preSkippedPaths: liveSnapshot.skippedPaths,
+          postSkippedPaths: input.checkpoint.skippedPaths,
+          computeSha256: false,
+          allowBinaryUndo: true,
+          ...(liveSnapshot.objectEnv ? { objectEnv: liveSnapshot.objectEnv } : {}),
+        })
       : { files: [], truncated: false }
 
     const plannedDeletes = collectPlannedDeletes(delta.files)
     const ctx: RestoreContext = {
       root: input.canonicalRoot,
+      gitRoot,
       rootDevice: input.rootDevice,
       rootInode: input.rootInode,
       protectedDb: input.protectedLiveDbScope,
@@ -1408,6 +1424,7 @@ export async function executeCheckpointRestore(
   input: CheckpointRestoreBaseInput & {
     expectedLiveTreeOid?: string
     deadlineAt: number
+    protectedDirs?: ReadonlySet<string> | undefined
     validatePlannedPaths?: ((plannedPaths: string[]) => void) | undefined
     captureProtectiveCheckpoint: (
       liveSnapshot: SnapshotMetadata,
@@ -1425,9 +1442,10 @@ export async function executeCheckpointRestore(
   appliedFiles: Array<{ path: string; action: 'modify' | 'restore' | 'delete' }>
   opId: string | null
 }> {
+  const gitRoot = input.topLevel ?? input.canonicalRoot
   await verifyRootIdentity(input.canonicalRoot, input.rootDevice, input.rootInode)
   const { blockers } = await checkCheckpointPreconditions(
-    input.canonicalRoot,
+    gitRoot,
     input.rootDevice,
     input.rootInode,
     input.checkpoint,
@@ -1440,6 +1458,8 @@ export async function executeCheckpointRestore(
     input.storageRoot,
     input.signal,
     {
+      topLevel: gitRoot,
+      ...(input.repoPrefix ? { repoPrefix: input.repoPrefix } : {}),
       gitDir: input.gitDir,
       ...(input.gitCommonDir ? { gitCommonDir: input.gitCommonDir } : {}),
       protectedLiveDbScope: input.protectedLiveDbScope,
@@ -1471,7 +1491,7 @@ export async function executeCheckpointRestore(
   }
 
   const delta = await diffTrees(
-    input.canonicalRoot,
+    gitRoot,
     liveSnapshot.treeOid,
     input.checkpoint.treeOid,
     input.signal,
@@ -1489,9 +1509,11 @@ export async function executeCheckpointRestore(
   const plannedDeletes = collectPlannedDeletes(delta.files)
   const ctx: RestoreContext = {
     root: input.canonicalRoot,
+    gitRoot,
     rootDevice: input.rootDevice,
     rootInode: input.rootInode,
     protectedDb: input.protectedLiveDbScope,
+    protectedDirs: input.protectedDirs,
     plannedDeletes,
     plannedEmptyDirs: new Set(),
     signal: input.signal,

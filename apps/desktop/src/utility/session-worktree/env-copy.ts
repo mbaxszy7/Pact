@@ -1,5 +1,5 @@
 import { constants as fsConstants } from 'node:fs'
-import { copyFile, lstat, readdir, realpath } from 'node:fs/promises'
+import { lstat, open, readdir, realpath, unlink, type FileHandle } from 'node:fs/promises'
 import { join } from 'node:path'
 
 import {
@@ -13,6 +13,20 @@ import { isPathInsideRoot, workspaceGitBuffer } from '../workspace-changes/works
 export interface EnvCopyResult {
   copiedEnvFiles: string[]
   skippedEnvSymlinks: string[]
+}
+
+export interface EnvCopyBudget {
+  remainingFiles: number
+  remainingBytes: number
+  remainingSkippedSymlinks: number
+}
+
+export function createEnvCopyBudget(): EnvCopyBudget {
+  return {
+    remainingFiles: SESSION_WORKTREE_ENV_MAX_FILES,
+    remainingBytes: SESSION_WORKTREE_ENV_TOTAL_MAX_BYTES,
+    remainingSkippedSymlinks: SESSION_WORKTREE_ENV_MAX_FILES,
+  }
 }
 
 /**
@@ -43,8 +57,12 @@ export async function copyGitignoredEnvFiles(
   sourceProjectRoot: string,
   targetWorktreeRoot: string,
   signal: AbortSignal,
+  budget: EnvCopyBudget = createEnvCopyBudget(),
 ): Promise<EnvCopyResult> {
   signal.throwIfAborted()
+  if (budget.remainingFiles <= 0 && budget.remainingSkippedSymlinks <= 0) {
+    return { copiedEnvFiles: [], skippedEnvSymlinks: [] }
+  }
   const canonicalSource = await realpath(sourceProjectRoot)
   const canonicalTarget = await realpath(targetWorktreeRoot)
   if (canonicalSource === canonicalTarget) {
@@ -80,15 +98,20 @@ export async function copyGitignoredEnvFiles(
       continue
     }
     if (metadata.isSymbolicLink()) {
-      skippedEnvSymlinks.push(name)
+      if (budget.remainingSkippedSymlinks > 0) {
+        budget.remainingSkippedSymlinks -= 1
+        skippedEnvSymlinks.push(name)
+      }
       continue
     }
     if (!metadata.isFile()) continue
     if (metadata.size > SESSION_WORKTREE_ENV_FILE_MAX_BYTES) continue
-    regularCandidates.push({ name, size: metadata.size, fullPath: candidatePath })
+    if (budget.remainingFiles > 0) {
+      regularCandidates.push({ name, size: metadata.size, fullPath: candidatePath })
+    }
   }
 
-  if (regularCandidates.length === 0) {
+  if (regularCandidates.length === 0 || budget.remainingFiles <= 0 || budget.remainingBytes <= 0) {
     return { copiedEnvFiles: [], skippedEnvSymlinks }
   }
 
@@ -117,30 +140,102 @@ export async function copyGitignoredEnvFiles(
   )
 
   const copiedEnvFiles: string[] = []
-  let totalCopiedBytes = 0
   for (const candidate of regularCandidates) {
     signal.throwIfAborted()
     if (!ignoredSet.has(candidate.name)) continue
-    if (totalCopiedBytes + candidate.size > SESSION_WORKTREE_ENV_TOTAL_MAX_BYTES) continue
+    if (budget.remainingFiles <= 0 || candidate.size > budget.remainingBytes) continue
 
     const destPath = join(canonicalTarget, candidate.name)
     if (!isPathInsideRoot(candidate.fullPath, canonicalSource)) continue
     if (!isPathInsideRoot(destPath, canonicalTarget)) continue
 
+    let srcHandle: FileHandle | undefined
+    let dstHandle: FileHandle | undefined
+    let dstCreated = false
     try {
-      // Re-verify non-symlink right before copy and refuse overwriting any existing destination file.
+      // Open source without following symlinks and enforce exact size/budget on the open fd itself.
+      const noFollow = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0
       // oxlint-disable-next-line no-await-in-loop -- Bounded <= 32 small dotfiles (<15ms total).
-      const freshStat = await lstat(candidate.fullPath)
-      if (freshStat.isSymbolicLink() || !freshStat.isFile()) {
-        if (freshStat.isSymbolicLink()) skippedEnvSymlinks.push(candidate.name)
+      srcHandle = await open(candidate.fullPath, fsConstants.O_RDONLY | noFollow)
+      // oxlint-disable-next-line no-await-in-loop
+      const [linkStat, fdStat] = await Promise.all([lstat(candidate.fullPath), srcHandle.stat()])
+      if (
+        linkStat.isSymbolicLink() ||
+        !fdStat.isFile() ||
+        linkStat.dev !== fdStat.dev ||
+        linkStat.ino !== fdStat.ino
+      ) {
+        if (linkStat.isSymbolicLink() && budget.remainingSkippedSymlinks > 0) {
+          budget.remainingSkippedSymlinks -= 1
+          skippedEnvSymlinks.push(candidate.name)
+        }
         continue
       }
-      // oxlint-disable-next-line no-await-in-loop -- Sequential bounded copy avoids FD spikes.
-      await copyFile(candidate.fullPath, destPath, fsConstants.COPYFILE_EXCL)
+      const maxAllowed = Math.min(SESSION_WORKTREE_ENV_FILE_MAX_BYTES, budget.remainingBytes)
+      if (maxAllowed <= 0 || fdStat.size > maxAllowed) {
+        continue
+      }
+      const buf = Buffer.allocUnsafe(maxAllowed + 1)
+      let totalRead = 0
+      while (totalRead <= maxAllowed) {
+        signal.throwIfAborted()
+        // oxlint-disable-next-line no-await-in-loop -- Bounded read up to <= 1 MiB + 1 byte.
+        const { bytesRead } = await srcHandle.read(buf, totalRead, buf.length - totalRead, null)
+        if (bytesRead === 0) break
+        totalRead += bytesRead
+      }
+      if (totalRead > maxAllowed) {
+        continue
+      }
+      // Exclusive non-following create refuses overwriting any existing tracked or symlinked file.
+      // oxlint-disable-next-line no-await-in-loop
+      dstHandle = await open(
+        destPath,
+        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow,
+        0o600,
+      )
+      dstCreated = true
+      let written = 0
+      while (written < totalRead) {
+        signal.throwIfAborted()
+        // oxlint-disable-next-line no-await-in-loop -- Bounded write up to <= 1 MiB.
+        const { bytesWritten } = await dstHandle.write(buf, written, totalRead - written)
+        if (bytesWritten <= 0) throw new Error('Short write while copying env file.')
+        written += bytesWritten
+      }
+      // oxlint-disable-next-line no-await-in-loop
+      await dstHandle.close()
+      dstHandle = undefined
       copiedEnvFiles.push(candidate.name)
-      totalCopiedBytes += freshStat.size
-    } catch {
-      // Skip if destination already exists (e.g. tracked file) or vanished concurrently.
+      budget.remainingFiles -= 1
+      budget.remainingBytes -= totalRead
+    } catch (error) {
+      if (dstHandle) {
+        // oxlint-disable-next-line no-await-in-loop
+        await dstHandle.close().catch(() => undefined)
+        dstHandle = undefined
+      }
+      if (dstCreated) {
+        // oxlint-disable-next-line no-await-in-loop
+        await unlink(destPath).catch(() => undefined)
+      }
+      const code =
+        error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
+          ? error.code
+          : undefined
+      if (code === 'ELOOP' && budget.remainingSkippedSymlinks > 0) {
+        budget.remainingSkippedSymlinks -= 1
+        skippedEnvSymlinks.push(candidate.name)
+      }
+    } finally {
+      if (srcHandle) {
+        // oxlint-disable-next-line no-await-in-loop
+        await srcHandle.close().catch(() => undefined)
+      }
+      if (dstHandle) {
+        // oxlint-disable-next-line no-await-in-loop
+        await dstHandle.close().catch(() => undefined)
+      }
     }
   }
 

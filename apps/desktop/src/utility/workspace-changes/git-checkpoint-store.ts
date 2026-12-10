@@ -11,6 +11,7 @@ import {
   WORKSPACE_ROUND_BYTES,
   checkpointRefNameSchema,
   gitOidSchema,
+  validateRemoteWorkspaceRelativePath,
   workspaceChangeFilePreviewSchema,
   workspaceFileChangeSchema,
   type WorkspaceChangeFilePreview,
@@ -73,10 +74,16 @@ function setRepoRawBlobCacheEntry(
   cache.set(relPath, entry)
 }
 
-/** Clears bounded in-process stat→rawBlobOid cache entries (all repos or one canonical CWD). */
+/** Clears bounded in-process stat→rawBlobOid cache entries (all repos or entries overlapping `cwd`). */
 export function clearRawBlobCache(cwd?: string): void {
   if (cwd === undefined) rawBlobCacheByRepo.clear()
-  else rawBlobCacheByRepo.delete(cwd)
+  else {
+    for (const cachedRoot of rawBlobCacheByRepo.keys()) {
+      if (isPathInsideRoot(cachedRoot, cwd) || isPathInsideRoot(cwd, cachedRoot)) {
+        rawBlobCacheByRepo.delete(cachedRoot)
+      }
+    }
+  }
 }
 const DURABLE_GIT_WRITE_ARGS = [
   '-c',
@@ -110,11 +117,18 @@ function isBinaryContent(bytes: Buffer): boolean {
 }
 
 export interface VerifiedGitRoot {
+  /** Canonical directory of the user-selected Project or Session checkout (equals `topLevel` at repo root or a subdirectory inside it). */
+  scopeRoot: string
+  /** Canonical Git worktree top-level directory (`git rev-parse --show-toplevel`). */
   topLevel: string
+  /** Normalized POSIX prefix from `topLevel` to `scopeRoot` with trailing `/` (e.g. `apps/web/`), or `''` at repo root. */
+  repoPrefix: string
   gitDir: string
   gitCommonDir: string
   gitObjectsDir: string
+  /** Physical device of `scopeRoot`. */
   rootDevice: string
+  /** Physical inode of `scopeRoot`. */
   rootInode: string
 }
 
@@ -129,6 +143,8 @@ export interface ProtectedLiveDbScope {
 export interface CapturedTreeSnapshot {
   treeOid: string
   headCommitOid: string | null
+  /** Git tree OID of `scopeRoot` in `HEAD` (`null` if unborn or subdirectory absent in `HEAD`). */
+  headSubtreeOid?: string | null
   skippedPaths: string[]
   skippedPathStats?: Record<string, string>
   incomplete: boolean
@@ -180,13 +196,61 @@ function emptyProtectedLiveDbScope(): ProtectedLiveDbScope {
   }
 }
 
-/** Verifies `cwd` is the canonical root of its own Git worktree and captures its `(dev, ino)` identity. */
+function computeRepoPrefix(canonicalTopLevel: string, canonicalScopeRoot: string): string {
+  if (!isPathInsideRoot(canonicalScopeRoot, canonicalTopLevel)) {
+    throw new Error('Project directory resolved outside its Git worktree root.')
+  }
+  const rel = relative(canonicalTopLevel, canonicalScopeRoot)
+  if (!rel) return ''
+  const segments = rel.split(process.platform === 'win32' ? /[/\\]/u : '/')
+  for (const segment of segments) {
+    if (!segment || segment === '.' || segment === '..' || segment.toLowerCase() === '.git') {
+      throw new Error('Project directory is not a valid Git worktree subdirectory.')
+    }
+  }
+  return `${segments.join('/')}/`
+}
+
+/**
+ * Validates a Project-relative path for remote-restricted operations against BOTH the projected
+ * Project-relative path AND the full repository-relative path (`repoPrefix + relPath`) so sensitive
+ * ancestor directory segments inside `repoPrefix` are never dropped by subdirectory projection.
+ */
+export function validateRemoteScopedRelativePath(
+  relPath: string,
+  repoPrefix: string,
+): { ok: true } | { ok: false; reason: string } {
+  const localCheck = validateRemoteWorkspaceRelativePath(relPath)
+  if (!localCheck.ok) return localCheck
+  if (!repoPrefix) return { ok: true }
+  return validateRemoteWorkspaceRelativePath(`${repoPrefix}${relPath}`)
+}
+
+/**
+ * Verifies `cwd` is inside a Git worktree and captures `scopeRoot`'s `(dev, ino)` identity
+ * alongside the enclosing `topLevel` and `repoPrefix`.
+ * By default (`allowSubdirectory: false`), fails closed unless `cwd` is the Git worktree top-level;
+ * callers that have been explicitly updated for Subtree-Scoped Git pass `{ allowSubdirectory: true }`.
+ */
 export async function verifyGitWorktreeRoot(
   cwd: string,
   signal: AbortSignal,
+  options?: { allowSubdirectory?: boolean; requireCanonicalMatch?: boolean },
 ): Promise<VerifiedGitRoot> {
+  if (options?.requireCanonicalMatch) {
+    const canonicalBeforeGit = await realpath(cwd)
+    if (canonicalBeforeGit !== cwd) {
+      throw new Error('Project directory was redirected away from its persisted canonical path.')
+    }
+  }
   const result = await workspaceGitBuffer(
-    ['rev-parse', '--show-toplevel', '--absolute-git-dir', '--git-common-dir'],
+    [
+      'rev-parse',
+      '--is-inside-work-tree',
+      '--show-toplevel',
+      '--absolute-git-dir',
+      '--git-common-dir',
+    ],
     cwd,
     signal,
     { allowedExitCodes: [0, 128], maxOutputBytes: 64 * 1024 },
@@ -199,27 +263,30 @@ export async function verifyGitWorktreeRoot(
     .split(/\r?\n/u)
     .map((line) => line.trim())
     .filter(Boolean)
-  if (lines.length < 3) {
-    throw new Error('Could not resolve Git worktree paths for this Project.')
+  if (lines.length !== 4 || lines[0] !== 'true') {
+    throw new Error('This Project directory is not inside a Git working tree.')
   }
-  const rawCommonDir = isAbsolute(lines[2]!) ? lines[2]! : resolve(cwd, lines[2]!)
-  const [canonicalCwd, canonicalTopLevel, canonicalCommonDir, rootStats] = await Promise.all([
+  const rawCommonDir = isAbsolute(lines[3]!) ? lines[3]! : resolve(cwd, lines[3]!)
+  const [canonicalCwd, canonicalTopLevel, canonicalCommonDir] = await Promise.all([
     realpath(cwd),
-    realpath(lines[0]!),
+    realpath(lines[1]!),
     realpath(rawCommonDir),
-    stat(cwd, { bigint: true }),
   ])
-  if (canonicalCwd !== canonicalTopLevel) {
+  const repoPrefix = computeRepoPrefix(canonicalTopLevel, canonicalCwd)
+  if (!options?.allowSubdirectory && repoPrefix !== '') {
     throw new Error(
-      'Checkpoints require opening the Git repository root directory rather than a subdirectory.',
+      'This Git operation requires opening the Git repository root directory rather than a subdirectory.',
     )
   }
+  const rootStats = await stat(canonicalCwd, { bigint: true })
   if (!rootStats.isDirectory()) {
     throw new Error('Project root is not a directory.')
   }
   return {
+    scopeRoot: canonicalCwd,
     topLevel: canonicalTopLevel,
-    gitDir: lines[1]!,
+    repoPrefix,
+    gitDir: lines[2]!,
     gitCommonDir: canonicalCommonDir,
     gitObjectsDir: join(canonicalCommonDir, 'objects'),
     rootDevice: rootStats.dev.toString(),
@@ -315,15 +382,67 @@ async function revParseQuiet(
 }
 
 /**
- * Captures the complete working tree (tracked + untracked, honoring `.gitignore`) into a Git tree OID
- * WITHOUT modifying `.git/index`, `HEAD`, branches, stash, or reflog, WITHOUT invoking repo-local
- * `filter.*`/`diff.*` external commands, and preserving exact raw worktree bytes (`--no-filters`).
+ * Resolves the Git tree OID corresponding to `repoPrefix` inside `headCommitOid`.
+ * Returns `null` when `headCommitOid` is `null` or when a subdirectory does not yet exist as a tree
+ * in `headCommitOid` (for example, a brand-new untracked subdirectory inside an existing repo).
+ * Throws `GitObjectMissingError` if `headCommitOid` itself cannot be read from the object store.
+ */
+export async function resolveHeadSubtreeOid(
+  topLevel: string,
+  headCommitOid: string | null,
+  repoPrefix: string,
+  signal: AbortSignal,
+): Promise<string | null> {
+  if (headCommitOid === null) return null
+  const validHead = gitOidSchema.parse(headCommitOid)
+  if (!repoPrefix) {
+    const raw = await revParseQuiet(topLevel, `${validHead}^{tree}`, signal)
+    if (!raw) {
+      throw new GitObjectMissingError('The Git tree object for HEAD is no longer available.')
+    }
+    return gitOidSchema.parse(raw)
+  }
+  const repoPrefixNoSlash = repoPrefix.endsWith('/') ? repoPrefix.slice(0, -1) : repoPrefix
+  let res: Awaited<ReturnType<typeof workspaceGitBuffer>>
+  try {
+    res = await workspaceGitBuffer(
+      ['--literal-pathspecs', 'ls-tree', '-d', '-z', validHead, '--', repoPrefixNoSlash],
+      topLevel,
+      signal,
+      { maxOutputBytes: 64 * 1024 },
+    )
+  } catch (error) {
+    if (isMissingGitObjectError(error)) {
+      throw new GitObjectMissingError('The Git tree object for HEAD is no longer available.')
+    }
+    throw error
+  }
+  for (const token of parseNullDelimitedStrings(res.stdout)) {
+    const tab = token.indexOf('\t')
+    if (tab <= 0) continue
+    const [mode, type, oid] = token.slice(0, tab).split(' ')
+    const relPath = token.slice(tab + 1)
+    if (mode === '040000' && type === 'tree' && oid && relPath === repoPrefixNoSlash) {
+      return gitOidSchema.parse(oid)
+    }
+  }
+  return null
+}
+
+/**
+ * Captures the working tree rooted at `scopeRoot` (tracked + untracked, honoring `.gitignore`) into
+ * a self-contained Git tree OID WITHOUT modifying `.git/index`, `HEAD`, branches, stash, or reflog,
+ * WITHOUT invoking repo-local `filter.*`/`diff.*` external commands, and preserving exact raw bytes.
+ * When `scopeRoot` is a subdirectory inside a larger repository (`repoPrefix !== ''`), all disk and
+ * status queries stay scoped to `scopeRoot` while Git object/index operations run from `topLevel`.
  */
 export async function captureTreeSnapshot(
-  cwd: string,
+  scopeRoot: string,
   storageRoot: string,
   signal: AbortSignal,
   options: {
+    topLevel?: string
+    repoPrefix?: string
     gitDir?: string
     gitCommonDir?: string
     gitObjectsDir?: string
@@ -332,14 +451,17 @@ export async function captureTreeSnapshot(
     maxRoundBytes?: number
   } = {},
 ): Promise<CapturedTreeSnapshot> {
+  const topLevel = options.topLevel ?? scopeRoot
+  const repoPrefix = options.repoPrefix ?? ''
   const protectedDb = options.protectedLiveDbScope ?? emptyProtectedLiveDbScope()
   const maxRoundBytes = options.maxRoundBytes ?? WORKSPACE_ROUND_BYTES
-  const driverDisableArgs = await readRepoDriverDisableArgs(cwd, signal)
+  const driverDisableArgs = await readRepoDriverDisableArgs(topLevel, signal)
   const hasProtectedDbInsideWorktree = [...protectedDb.paths].some((dbPath) =>
-    isPathInsideRoot(dbPath, cwd),
+    isPathInsideRoot(dbPath, scopeRoot),
   )
 
   let headCommitOid: string | null = null
+  let headSubtreeOid: string | null = null
   let liveCandidatePaths: string[] = []
   let usedFullRawScan = false
   const removePathsSet = new Set<string>()
@@ -348,13 +470,19 @@ export async function captureTreeSnapshot(
   for (let attempt = 0; attempt < 2; attempt += 1) {
     removePathsSet.clear()
     // oxlint-disable-next-line no-await-in-loop -- Bounded 2-attempt HEAD-consistency retry.
-    const rawHead = await revParseQuiet(cwd, 'HEAD^{commit}', signal)
+    const rawHead = await revParseQuiet(topLevel, 'HEAD^{commit}', signal)
     headCommitOid = rawHead ? gitOidSchema.parse(rawHead) : null
+    headSubtreeOid =
+      headCommitOid !== null
+        ? // oxlint-disable-next-line no-await-in-loop -- Resolve HEAD subtree corresponding to scopeRoot.
+          await resolveHeadSubtreeOid(topLevel, headCommitOid, repoPrefix, signal)
+        : null
 
     // On Windows (where global core.autocrlf=true is default), always use raw-byte snapshots
     // backed by the bounded stat→rawBlobOid cache so HEAD LF vs worktree CRLF never drift.
-    let requiresFullRawScan = hasProtectedDbInsideWorktree || process.platform === 'win32'
-    if (headCommitOid !== null && !requiresFullRawScan) {
+    let requiresFullRawScan =
+      hasProtectedDbInsideWorktree || process.platform === 'win32' || headSubtreeOid === null
+    if (headSubtreeOid !== null && !requiresFullRawScan) {
       const infoAttrDirs = [
         ...(options.gitDir ? [options.gitDir] : []),
         ...(options.gitCommonDir && options.gitCommonDir !== options.gitDir
@@ -370,42 +498,80 @@ export async function captureTreeSnapshot(
         }
       }
     }
-    if (headCommitOid !== null && !requiresFullRawScan) {
-      // oxlint-disable-next-line no-await-in-loop
-      const [attrCheck, lsFlagsCheck, effectiveAutocrlf] = await Promise.all([
-        workspaceGitBuffer(
-          [
-            ...driverDisableArgs,
-            'ls-files',
-            '--cached',
-            '--others',
-            '--exclude-standard',
-            '-z',
-            '--',
-            '.gitattributes',
-            '**/.gitattributes',
-          ],
-          cwd,
-          signal,
-          { maxOutputBytes: 64 * 1024 },
-        ),
-        workspaceGitBuffer([...driverDisableArgs, 'ls-files', '-v', '-z'], cwd, signal, {
-          maxOutputBytes: METADATA_OUTPUT_BYTES,
-        }),
-        workspaceGitBuffer(
-          ['config', '--includes', '--show-scope', '-z', '--get-all', 'core.autocrlf'],
-          cwd,
-          signal,
-          {
-            allowedExitCodes: [0, 1],
-            maxOutputBytes: 16 * 1024,
-          },
-        ),
-      ])
+    const ancestorAttrRepoPaths: string[] = []
+    if (headSubtreeOid !== null && !requiresFullRawScan && repoPrefix !== '') {
+      // Ancestor `.gitattributes` files above `scopeRoot` (on disk OR still in the index after disk
+      // deletion per gitattributes(5)) also apply to files in `scopeRoot`.
+      let ancestorDir = topLevel
+      let ancestorRel = ''
+      const prefixSegments = repoPrefix.slice(0, -1).split('/')
+      for (const segment of prefixSegments) {
+        ancestorAttrRepoPaths.push(ancestorRel ? `${ancestorRel}/.gitattributes` : '.gitattributes')
+        // oxlint-disable-next-line no-await-in-loop -- Bounded by repoPrefix directory depth.
+        const ancestorAttr = await stat(join(ancestorDir, '.gitattributes')).catch(() => null)
+        if (ancestorAttr && ancestorAttr.size > 0) {
+          requiresFullRawScan = true
+          break
+        }
+        ancestorDir = join(ancestorDir, segment)
+        ancestorRel = ancestorRel ? `${ancestorRel}/${segment}` : segment
+      }
+    }
+    if (headSubtreeOid !== null && !requiresFullRawScan) {
+      const [attrCheck, ancestorIndexAttrCheck, lsFlagsCheck, effectiveAutocrlf] =
+        // oxlint-disable-next-line no-await-in-loop -- Bounded per-attempt raw-mode preflight.
+        await Promise.all([
+          workspaceGitBuffer(
+            [
+              ...driverDisableArgs,
+              'ls-files',
+              '--cached',
+              '--others',
+              '--exclude-standard',
+              '-z',
+              '--',
+              '.gitattributes',
+              '**/.gitattributes',
+            ],
+            scopeRoot,
+            signal,
+            { maxOutputBytes: 64 * 1024, trustRoot: topLevel },
+          ),
+          ancestorAttrRepoPaths.length > 0
+            ? workspaceGitBuffer(
+                [
+                  '--literal-pathspecs',
+                  ...driverDisableArgs,
+                  'ls-files',
+                  '--cached',
+                  '-z',
+                  '--',
+                  ...ancestorAttrRepoPaths,
+                ],
+                topLevel,
+                signal,
+                { maxOutputBytes: 64 * 1024 },
+              )
+            : Promise.resolve({ code: 0, stdout: Buffer.alloc(0), stderr: '' }),
+          workspaceGitBuffer([...driverDisableArgs, 'ls-files', '-v', '-z'], scopeRoot, signal, {
+            maxOutputBytes: METADATA_OUTPUT_BYTES,
+            trustRoot: topLevel,
+          }),
+          workspaceGitBuffer(
+            ['config', '--includes', '--show-scope', '-z', '--get-all', 'core.autocrlf'],
+            topLevel,
+            signal,
+            {
+              allowedExitCodes: [0, 1],
+              maxOutputBytes: 16 * 1024,
+            },
+          ),
+        ])
       const autocrlfVal =
         effectiveAutocrlf.code === 0 ? readEffectiveScopedConfigValue(effectiveAutocrlf.stdout) : ''
       if (
         attrCheck.stdout.length > 0 ||
+        ancestorIndexAttrCheck.stdout.length > 0 ||
         hasHiddenIndexFlags(lsFlagsCheck.stdout) ||
         autocrlfVal === 'true' ||
         autocrlfVal === 'input'
@@ -413,9 +579,9 @@ export async function captureTreeSnapshot(
         requiresFullRawScan = true
       }
     }
-    usedFullRawScan = headCommitOid === null || requiresFullRawScan
+    usedFullRawScan = headSubtreeOid === null || requiresFullRawScan
 
-    if (headCommitOid !== null && !requiresFullRawScan) {
+    if (headSubtreeOid !== null && !requiresFullRawScan) {
       // oxlint-disable-next-line no-await-in-loop
       const status = await workspaceGitBuffer(
         [
@@ -426,30 +592,30 @@ export async function captureTreeSnapshot(
           '-z',
           '--untracked-files=all',
           '--no-renames',
+          '--',
+          '.',
         ],
-        cwd,
+        scopeRoot,
         signal,
-        { maxOutputBytes: METADATA_OUTPUT_BYTES },
+        { maxOutputBytes: METADATA_OUTPUT_BYTES, trustRoot: topLevel },
       )
       // oxlint-disable-next-line no-await-in-loop
-      if ((await revParseQuiet(cwd, 'HEAD^{commit}', signal)) !== headCommitOid) {
+      if ((await revParseQuiet(topLevel, 'HEAD^{commit}', signal)) !== headCommitOid) {
         if (attempt === 0) continue
         throw new Error('Git HEAD moved concurrently while capturing a workspace snapshot.')
       }
       if (status.stdout.length === 0) {
-        // oxlint-disable-next-line no-await-in-loop
-        const treeOid = await revParseQuiet(cwd, `${headCommitOid}^{tree}`, signal)
-        if (!treeOid) throw new Error('Could not resolve HEAD tree OID.')
         return {
-          treeOid: gitOidSchema.parse(treeOid),
+          treeOid: headSubtreeOid,
           headCommitOid,
+          headSubtreeOid,
           skippedPaths: [],
           skippedPathStats: {},
           incomplete: false,
           cleanup: async () => undefined,
         }
       }
-      const parsed = parseStatusZEntries(status.stdout)
+      const parsed = parseStatusZEntries(status.stdout, repoPrefix)
       for (const removed of parsed.removedOnly) removePathsSet.add(removed)
       liveCandidatePaths = [...parsed.livePaths]
       break
@@ -458,21 +624,21 @@ export async function captureTreeSnapshot(
     // oxlint-disable-next-line no-await-in-loop
     const listed = await workspaceGitBuffer(
       [...driverDisableArgs, 'ls-files', '--cached', '--others', '--exclude-standard', '-z'],
-      cwd,
+      scopeRoot,
       signal,
-      { maxOutputBytes: METADATA_OUTPUT_BYTES },
+      { maxOutputBytes: METADATA_OUTPUT_BYTES, trustRoot: topLevel },
     )
     // oxlint-disable-next-line no-await-in-loop
-    if ((await revParseQuiet(cwd, 'HEAD^{commit}', signal)) !== headCommitOid) {
+    if ((await revParseQuiet(topLevel, 'HEAD^{commit}', signal)) !== headCommitOid) {
       if (attempt === 0) continue
       throw new Error('Git HEAD moved concurrently while capturing a workspace snapshot.')
     }
     const liveSet = new Set(parseNullDelimitedStrings(listed.stdout))
-    if (headCommitOid !== null) {
+    if (headSubtreeOid !== null) {
       // oxlint-disable-next-line no-await-in-loop
       const headFiles = await workspaceGitBuffer(
-        ['ls-tree', '-r', '--name-only', '-z', headCommitOid],
-        cwd,
+        ['ls-tree', '-r', '--name-only', '-z', headSubtreeOid],
+        topLevel,
         signal,
         { maxOutputBytes: METADATA_OUTPUT_BYTES },
       )
@@ -503,12 +669,12 @@ export async function captureTreeSnapshot(
   let driftedDuringHash = false
 
   await runBoundedPool(liveCandidatePaths, STAT_CONCURRENCY, signal, async (relPath) => {
-    const absPath = join(cwd, relPath)
+    const absPath = join(scopeRoot, relPath)
     if (isProtectedLiveDbPath(absPath, protectedDb)) {
       removePathsSet.add(relPath)
       return
     }
-    if (await hasSymlinkAncestor(cwd, relPath, ancestorCache)) {
+    if (await hasSymlinkAncestor(scopeRoot, relPath, ancestorCache)) {
       // Tracked directory was swapped to a symlink: never follow it into external files.
       removePathsSet.add(relPath)
       return
@@ -525,7 +691,7 @@ export async function captureTreeSnapshot(
         return
       }
       if (info.isDirectory()) {
-        if (headCommitOid !== null) diskDirsToCheckInHead.push(relPath)
+        if (headSubtreeOid !== null) diskDirsToCheckInHead.push(relPath)
         return
       }
       if (!info.isFile()) {
@@ -572,14 +738,14 @@ export async function captureTreeSnapshot(
   signal.throwIfAborted()
 
   // Handle HEAD-committed file → disk directory swaps AND submodule (160000) commit changes.
-  if (headCommitOid !== null && diskDirsToCheckInHead.length > 0) {
+  if (headSubtreeOid !== null && diskDirsToCheckInHead.length > 0) {
     const CHUNK = 128
     for (let offset = 0; offset < diskDirsToCheckInHead.length; offset += CHUNK) {
       const chunk = diskDirsToCheckInHead.slice(offset, offset + CHUNK)
       // oxlint-disable-next-line no-await-in-loop -- Bounded chunks checking rare D/F swaps & gitlinks.
       const res = await workspaceGitBuffer(
-        ['ls-tree', '-z', headCommitOid, '--', ...chunk],
-        cwd,
+        ['--literal-pathspecs', 'ls-tree', '-z', headSubtreeOid, '--', ...chunk],
+        topLevel,
         signal,
         { maxOutputBytes: METADATA_OUTPUT_BYTES },
       )
@@ -593,9 +759,12 @@ export async function captureTreeSnapshot(
           removePathsSet.add(path)
         } else if (meta[0] === '160000' && meta[1] === 'commit') {
           // oxlint-disable-next-line no-await-in-loop -- Submodule gitlink changes are rare.
-          const subHead = await revParseQuiet(join(cwd, path), 'HEAD^{commit}', signal, cwd).catch(
-            () => null,
-          )
+          const subHead = await revParseQuiet(
+            join(scopeRoot, path),
+            'HEAD^{commit}',
+            signal,
+            topLevel,
+          ).catch(() => null)
           if (subHead && subHead !== meta[2]) {
             gitlinkEntries.push({ path, commitOid: gitOidSchema.parse(subHead) })
           }
@@ -626,18 +795,23 @@ export async function captureTreeSnapshot(
 
   const splitIndexOffArgs = ['-c', 'core.splitIndex=false']
   try {
-    if (headCommitOid !== null) {
-      await workspaceGitBuffer([...splitIndexOffArgs, 'read-tree', headCommitOid], cwd, signal, {
-        env: indexEnv,
-        maxOutputBytes: 64 * 1024,
-      })
+    if (headSubtreeOid !== null) {
+      await workspaceGitBuffer(
+        [...splitIndexOffArgs, 'read-tree', headSubtreeOid],
+        topLevel,
+        signal,
+        {
+          env: indexEnv,
+          maxOutputBytes: 64 * 1024,
+        },
+      )
     }
 
     const removePaths = [...removePathsSet]
     if (removePaths.length > 0) {
       await workspaceGitBuffer(
         [...splitIndexOffArgs, 'update-index', '--force-remove', '-z', '--stdin'],
-        cwd,
+        topLevel,
         signal,
         {
           env: indexEnv,
@@ -653,7 +827,7 @@ export async function captureTreeSnapshot(
     const indexInfoRecords: string[] = []
     const durableArgs = options.ephemeralPreview ? [] : [...DURABLE_GIT_WRITE_ARGS]
     if (regularEntries.length > 0) {
-      const repoCache = getRepoRawBlobCache(cwd)
+      const repoCache = getRepoRawBlobCache(scopeRoot)
       const nowMs = performance.now()
       const resolvedOids: Array<string | undefined> = Array.from({ length: regularEntries.length })
       const candidateCacheHits: Array<{ idx: number; path: string; oid: string }> = []
@@ -671,7 +845,7 @@ export async function captureTreeSnapshot(
       }
       if (candidateCacheHits.length > 0) {
         const presentOids = await verifyLiveBlobOids(
-          cwd,
+          topLevel,
           candidateCacheHits.map((h) => h.oid),
           objectEnv,
           signal,
@@ -688,13 +862,31 @@ export async function captureTreeSnapshot(
       const drifted = new Set<number>()
       if (missIndices.length > 0) {
         const missEntries = missIndices.map((idx) => regularEntries[idx]!)
+        const scopeBeforeHash = repoPrefix !== '' ? await lstat(scopeRoot, { bigint: true }) : null
         const hashedOids = await hashRegularWorktreeFiles(
-          cwd,
+          topLevel,
           missEntries,
           objectEnv,
           durableArgs,
           signal,
+          repoPrefix,
         )
+        let scopeRedirectedDuringHash = false
+        if (scopeBeforeHash !== null) {
+          const [scopeRealAfter, scopeStatAfter] = await Promise.all([
+            realpath(scopeRoot).catch(() => null),
+            lstat(scopeRoot, { bigint: true }).catch(() => null),
+          ])
+          if (
+            scopeRealAfter !== scopeRoot ||
+            !scopeStatAfter ||
+            !scopeStatAfter.isDirectory() ||
+            scopeStatAfter.dev !== scopeBeforeHash.dev ||
+            scopeStatAfter.ino !== scopeBeforeHash.ino
+          ) {
+            scopeRedirectedDuringHash = true
+          }
+        }
         // Lightweight post-hash lstat verification: catch file swaps/edits during hashing without
         // duplicating large files through Node buffers.
         await runBoundedPool(
@@ -706,7 +898,11 @@ export async function captureTreeSnapshot(
           STAT_CONCURRENCY,
           signal,
           async ({ entry, origIdx, oid }) => {
-            const absPath = join(cwd, entry.path)
+            if (scopeRedirectedDuringHash) {
+              drifted.add(origIdx)
+              return
+            }
+            const absPath = join(scopeRoot, entry.path)
             const post = await lstat(absPath, { bigint: true }).catch(() => null)
             if (
               !post ||
@@ -747,7 +943,7 @@ export async function captureTreeSnapshot(
       // oxlint-disable-next-line no-await-in-loop -- Symlinks are rare and tiny.
       const hashed = await workspaceGitBuffer(
         [...durableArgs, 'hash-object', '-w', '--stdin'],
-        cwd,
+        topLevel,
         signal,
         {
           env: objectEnv,
@@ -767,7 +963,7 @@ export async function captureTreeSnapshot(
     if (indexInfoRecords.length > 0) {
       await workspaceGitBuffer(
         [...splitIndexOffArgs, 'update-index', '-z', '--index-info'],
-        cwd,
+        topLevel,
         signal,
         {
           env: indexEnv,
@@ -779,7 +975,7 @@ export async function captureTreeSnapshot(
 
     const treeResult = await workspaceGitBuffer(
       [...splitIndexOffArgs, ...durableArgs, 'write-tree'],
-      cwd,
+      topLevel,
       signal,
       {
         env: indexEnv,
@@ -789,6 +985,7 @@ export async function captureTreeSnapshot(
     return {
       treeOid: gitOidSchema.parse(treeResult.stdout.toString('utf8').trim()),
       headCommitOid,
+      headSubtreeOid,
       skippedPaths,
       skippedPathStats,
       incomplete: driftedDuringHash || skippedPaths.length > WORKSPACE_CHANGE_FILES,
@@ -1338,7 +1535,7 @@ export async function readTreeEntriesForPaths(
     const chunk = uniquePaths.slice(offset, offset + CHUNK)
     // oxlint-disable-next-line no-await-in-loop -- Bounded chunks keep argv compact.
     const res = await workspaceGitBuffer(
-      ['ls-tree', '-z', validTree, '--', ...chunk],
+      ['--literal-pathspecs', 'ls-tree', '-z', validTree, '--', ...chunk],
       cwd,
       signal,
       { ...envOpt, maxOutputBytes: METADATA_OUTPUT_BYTES },
@@ -1402,6 +1599,8 @@ export function unavailableFilePreview(
 
 export async function readBlobPreview(input: {
   cwd: string
+  /** Disk directory used to compute `file.absolutePath` (defaults to `cwd`). */
+  scopeRoot?: string
   changeSetId: string
   sessionId: string
   relativePath: string
@@ -1438,7 +1637,7 @@ export async function readBlobPreview(input: {
         sessionId: input.sessionId,
         relativePath: input.relativePath,
         ...(anchorPath ? { anchorPath } : {}),
-        absolutePath: join(input.cwd, input.relativePath),
+        absolutePath: join(input.scopeRoot ?? input.cwd, input.relativePath),
         content: text,
         contentHash: createHash('sha256').update(rawBytes).digest('hex'),
         lineCount: text.length === 0 ? 0 : text.split('\n').length,
@@ -1591,17 +1790,19 @@ async function verifyLiveBlobOids(
 }
 
 async function hashRegularWorktreeFiles(
-  cwd: string,
+  topLevel: string,
   entries: ReadonlyArray<{ path: string }>,
   objectEnv: Record<string, string>,
   durableArgs: readonly string[],
   signal: AbortSignal,
+  repoPrefix = '',
 ): Promise<string[]> {
   const results: string[] = Array.from({ length: entries.length })
   const batchIndices: number[] = []
   const individualIndices: number[] = []
-  for (let i = 0; i < entries.length; i += 1) {
-    const path = entries[i]!.path
+  const prefixedPaths = entries.map((entry) => `${repoPrefix}${entry.path}`)
+  for (let i = 0; i < prefixedPaths.length; i += 1) {
+    const path = prefixedPaths[i]!
     if (path.includes('\n') || path.includes('\r') || path.startsWith('"')) {
       individualIndices.push(i)
     } else {
@@ -1612,11 +1813,11 @@ async function hashRegularWorktreeFiles(
   const CHUNK_SIZE = 256
   for (let offset = 0; offset < batchIndices.length; offset += CHUNK_SIZE) {
     const chunk = batchIndices.slice(offset, offset + CHUNK_SIZE)
-    const stdin = `${chunk.map((idx) => entries[idx]!.path).join('\n')}\n`
+    const stdin = `${chunk.map((idx) => prefixedPaths[idx]!).join('\n')}\n`
     // oxlint-disable-next-line no-await-in-loop -- Bounded chunks keep stdin & stdout sizes predictable.
     const hashed = await workspaceGitBuffer(
       [...durableArgs, 'hash-object', '-w', '--no-filters', '--stdin-paths'],
-      cwd,
+      topLevel,
       signal,
       { ...envOpt, stdin, maxOutputBytes: METADATA_OUTPUT_BYTES },
     )
@@ -1635,8 +1836,8 @@ async function hashRegularWorktreeFiles(
   for (const idx of individualIndices) {
     // oxlint-disable-next-line no-await-in-loop -- Exotic filenames containing newlines/quotes are rare.
     const hashed = await workspaceGitBuffer(
-      [...durableArgs, 'hash-object', '-w', '--no-filters', '--', entries[idx]!.path],
-      cwd,
+      [...durableArgs, 'hash-object', '-w', '--no-filters', '--', prefixedPaths[idx]!],
+      topLevel,
       signal,
       { ...envOpt, maxOutputBytes: 4096 },
     )
@@ -1705,7 +1906,17 @@ function parseNullDelimitedStrings(buffer: Buffer): string[] {
     .filter((entry) => entry.length > 0)
 }
 
-function parseStatusZEntries(buffer: Buffer): { livePaths: Set<string>; removedOnly: Set<string> } {
+function stripRepoPrefix(rawPath: string, repoPrefix: string): string | null {
+  if (!repoPrefix) return rawPath
+  if (!rawPath.startsWith(repoPrefix)) return null
+  const stripped = rawPath.slice(repoPrefix.length)
+  return stripped.length > 0 ? stripped : null
+}
+
+function parseStatusZEntries(
+  buffer: Buffer,
+  repoPrefix = '',
+): { livePaths: Set<string>; removedOnly: Set<string> } {
   const tokens = buffer.toString('utf8').split('\0')
   const livePaths = new Set<string>()
   const removedOnly = new Set<string>()
@@ -1714,7 +1925,7 @@ function parseStatusZEntries(buffer: Buffer): { livePaths: Set<string>; removedO
     if (!token || token.length < 4) continue
     const x = token[0]!
     const y = token[1]!
-    const path = token.slice(3)
+    const path = stripRepoPrefix(token.slice(3), repoPrefix)
     if (path) {
       // `D ` (staged delete / `git rm --cached`) or ` D` (deleted from disk): remove from temp index
       // unless another entry explicitly marks it live (e.g., untracked non-ignored `??`).
@@ -1726,7 +1937,7 @@ function parseStatusZEntries(buffer: Buffer): { livePaths: Set<string>; removedO
     }
     if (x === 'R' || x === 'C') {
       index += 1
-      const original = tokens[index]
+      const original = tokens[index] ? stripRepoPrefix(tokens[index]!, repoPrefix) : null
       if (original) removedOnly.add(original)
     }
   }

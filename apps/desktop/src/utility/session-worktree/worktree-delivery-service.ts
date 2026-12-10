@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { realpath } from 'node:fs/promises'
+import { relative } from 'node:path'
 
 import {
   SESSION_WORKTREE_BRANCH_LIMIT,
@@ -38,11 +39,20 @@ import {
 
 import { clearRawBlobCache, verifyGitWorktreeRoot } from '../workspace-changes/git-checkpoint-store'
 import { GitLockPool } from '../workspace-changes/git-lock-pool'
-import { workspaceGitBuffer, WorkspaceGitTimeoutError } from '../workspace-changes/workspace-git'
-import { SessionWorktreeError, type SessionWorktreeManager } from './session-worktree-manager'
+import {
+  isPathInsideRoot,
+  workspaceGitBuffer,
+  WorkspaceGitTimeoutError,
+} from '../workspace-changes/workspace-git'
+import {
+  SessionWorktreeError,
+  verifyWorktreeBidirectionalOwnership,
+  type SessionWorktreeManager,
+} from './session-worktree-manager'
 import {
   applySafeMainCheckoutTransition,
   detectInProgressGitOperation,
+  detectOutOfConeSparseAddRejection,
   detectRequiredContentFilter,
   DURABLE_GIT_WRITE_ARGS,
   isCommitAncestorStrict,
@@ -64,6 +74,7 @@ import {
   SAFE_WRITE_CONFIG_ARGS,
   sanitizeCommitDefault,
   shortOid,
+  SPARSE_OUT_OF_CONE_COMMIT_BLOCK_REASON,
   supportsMergeTreeMergeBase,
   supportsModernMergeTree,
   toAppError,
@@ -88,19 +99,35 @@ export interface WorktreeDeliveryServiceOptions {
   readonly onWorktreeChanged?: (rootSessionId: string) => void
 }
 
+interface ResolvedCheckoutLockIdentity {
+  readonly scopeRoot: string
+  readonly topLevel: string
+  readonly gitDir: string
+  readonly gitCommonDir: string
+  readonly repoPrefix: string
+  readonly rootDevice: string | null
+  readonly rootInode: string | null
+  readonly lockRoots: readonly string[]
+}
+
 interface LockedTargetIdentity {
   readonly rootSessionId: string
   readonly projectId: string
   readonly worktreeId: string
+  readonly persistedProjectPath: string
   readonly persistedCanonicalPath: string
   readonly operationToken: symbol
   readonly holdsMainCheckoutLock: boolean
+  readonly mainLockIdentity?: ResolvedCheckoutLockIdentity
+  readonly worktreeLockIdentity?: ResolvedCheckoutLockIdentity
+  readonly lockedRoots: ReadonlySet<string>
 }
 
 interface InspectedDeliveryContext {
   status: WorktreeDeliveryStatus
   rawWorktreeBranch: string
   rawBaseRef: string
+  repoPrefix: string
   mainRoot: string
   mainGitDir: string
   worktreeRoot: string
@@ -115,6 +142,60 @@ interface InspectedDeliveryContext {
   rootSessionId: string
   gitVersion: GitVersionInfo | null
   baseIsAncestorOfWorktree: boolean
+}
+
+function matchesLockedCheckoutIdentity(
+  verified: {
+    readonly scopeRoot: string
+    readonly topLevel: string
+    readonly gitDir: string
+    readonly gitCommonDir: string
+    readonly repoPrefix: string
+    readonly rootDevice: string | null
+    readonly rootInode: string | null
+  },
+  expected: ResolvedCheckoutLockIdentity,
+  lockedRoots: ReadonlySet<string>,
+): boolean {
+  return (
+    verified.scopeRoot === expected.scopeRoot &&
+    verified.topLevel === expected.topLevel &&
+    verified.gitDir === expected.gitDir &&
+    verified.gitCommonDir === expected.gitCommonDir &&
+    verified.repoPrefix === expected.repoPrefix &&
+    verified.rootDevice === expected.rootDevice &&
+    verified.rootInode === expected.rootInode &&
+    lockedRoots.has(verified.topLevel) &&
+    lockedRoots.has(verified.scopeRoot)
+  )
+}
+
+function isWithinInitialSparseCone(relPath: string, repoPrefix: string): boolean {
+  if (!repoPrefix) return true
+  if (relPath.startsWith(repoPrefix)) return true
+  const lastSlash = relPath.lastIndexOf('/')
+  if (lastSlash < 0) return true
+  const parentPrefix = relPath.slice(0, lastSlash + 1)
+  return repoPrefix.startsWith(parentPrefix)
+}
+
+function assertRemotePathWithinRepoPrefix(relPath: string, repoPrefix: string): void {
+  const fullCheck = validateRemoteWorkspaceRelativePath(relPath)
+  if (!fullCheck.ok) {
+    throw new SessionWorktreeError('PERMISSION_DENIED', fullCheck.reason)
+  }
+  if (!repoPrefix) return
+  if (!relPath.startsWith(repoPrefix)) {
+    throw new SessionWorktreeError(
+      'PERMISSION_DENIED',
+      `Remote Git operations cannot modify “${relPath}” outside this Project’s registered subdirectory.`,
+    )
+  }
+  const subPath = relPath.slice(repoPrefix.length)
+  const subCheck = validateRemoteWorkspaceRelativePath(subPath)
+  if (!subCheck.ok) {
+    throw new SessionWorktreeError('PERMISSION_DENIED', subCheck.reason)
+  }
 }
 
 function buildMergeReceipt(record: SessionWorktreeRecord): SessionWorktreeMergeReceipt | null {
@@ -361,7 +442,8 @@ export class WorktreeDeliveryService {
       lockedTarget &&
       (wt.id !== lockedTarget.worktreeId ||
         wt.canonicalPath !== lockedTarget.persistedCanonicalPath ||
-        ctx.projectId !== lockedTarget.projectId)
+        ctx.projectId !== lockedTarget.projectId ||
+        ctx.projectDirectory !== lockedTarget.persistedProjectPath)
     ) {
       throw new SessionWorktreeError(
         'CONFLICT',
@@ -369,14 +451,41 @@ export class WorktreeDeliveryService {
       )
     }
 
-    const [canonicalProjectPath, mainVerified] = await Promise.all([
-      realpath(ctx.projectDirectory),
-      verifyGitWorktreeRoot(ctx.projectDirectory, signal),
-    ])
-    if (canonicalProjectPath !== mainVerified.topLevel) {
+    let canonicalProjectPath: string
+    try {
+      canonicalProjectPath = await realpath(ctx.projectDirectory)
+    } catch {
+      throw new SessionWorktreeError(
+        'CONTEXT_UNAVAILABLE',
+        'Project directory is no longer available on disk.',
+      )
+    }
+    if (canonicalProjectPath !== ctx.projectDirectory) {
+      throw new SessionWorktreeError(
+        'PERMISSION_DENIED',
+        'Project directory was redirected away from its persisted canonical path.',
+      )
+    }
+    const mainVerified = await verifyGitWorktreeRoot(canonicalProjectPath, signal, {
+      allowSubdirectory: true,
+    })
+    if (canonicalProjectPath !== mainVerified.scopeRoot) {
       throw new SessionWorktreeError(
         'PERMISSION_DENIED',
         'Project directory does not match its verified Git checkout root.',
+      )
+    }
+    if (
+      lockedTarget?.mainLockIdentity &&
+      !matchesLockedCheckoutIdentity(
+        mainVerified,
+        lockedTarget.mainLockIdentity,
+        lockedTarget.lockedRoots,
+      )
+    ) {
+      throw new SessionWorktreeError(
+        'CONFLICT',
+        'Main checkout identity changed while acquiring locks. Refresh and try again.',
       )
     }
     const mainRoot = mainVerified.topLevel
@@ -386,6 +495,12 @@ export class WorktreeDeliveryService {
 
     const wtExists = wt.status === 'active' && (await isDirectory(wt.canonicalPath))
     if (!wtExists) {
+      if (lockedTarget?.worktreeLockIdentity) {
+        throw new SessionWorktreeError(
+          'CONFLICT',
+          'Worktree checkout became unavailable while acquiring locks. Refresh and try again.',
+        )
+      }
       const status = buildBoundedWorktreeDeliveryStatus({
         sessionId: ctx.rootSessionId,
         worktreeId: wt.id,
@@ -425,6 +540,7 @@ export class WorktreeDeliveryService {
         status,
         rawWorktreeBranch: wt.branchName,
         rawBaseRef: wt.baseRef,
+        repoPrefix: mainVerified.repoPrefix,
         mainRoot,
         mainGitDir: mainVerified.gitDir,
         worktreeRoot: wt.canonicalPath,
@@ -442,14 +558,29 @@ export class WorktreeDeliveryService {
       }
     }
 
-    const [canonicalWorktreePath, wtVerified] = await Promise.all([
-      realpath(wt.canonicalPath),
-      verifyGitWorktreeRoot(wt.canonicalPath, signal),
-    ])
-    if (canonicalWorktreePath !== wtVerified.topLevel || wtVerified.topLevel !== wt.canonicalPath) {
+    const canonicalWorktreePath = await realpath(wt.canonicalPath)
+    if (canonicalWorktreePath !== wt.canonicalPath) {
+      throw new SessionWorktreeError(
+        'PERMISSION_DENIED',
+        'Worktree path was redirected away from its persisted canonical path.',
+      )
+    }
+    const wtVerified = await verifyGitWorktreeRoot(canonicalWorktreePath, signal, {
+      allowSubdirectory: true,
+    })
+    if (
+      canonicalWorktreePath !== wtVerified.scopeRoot ||
+      wtVerified.scopeRoot !== wt.canonicalPath
+    ) {
       throw new SessionWorktreeError(
         'PERMISSION_DENIED',
         'Worktree path was redirected away from its verified Git checkout root.',
+      )
+    }
+    if (wtVerified.repoPrefix !== mainVerified.repoPrefix) {
+      throw new SessionWorktreeError(
+        'PERMISSION_DENIED',
+        'Worktree subdirectory scope does not match this Project’s repository path.',
       )
     }
     if (wtVerified.gitCommonDir !== mainVerified.gitCommonDir) {
@@ -460,11 +591,25 @@ export class WorktreeDeliveryService {
     }
     if (
       wtVerified.topLevel === mainVerified.topLevel ||
-      wtVerified.gitDir === mainVerified.gitDir
+      wtVerified.gitDir === mainVerified.gitDir ||
+      !(await verifyWorktreeBidirectionalOwnership(wtVerified.topLevel, wtVerified.gitDir))
     ) {
       throw new SessionWorktreeError(
         'PERMISSION_DENIED',
-        'Worktree path resolves to the Main checkout rather than an isolated linked worktree.',
+        'Worktree path does not match an isolated linked worktree owned by this directory.',
+      )
+    }
+    if (
+      lockedTarget?.worktreeLockIdentity &&
+      !matchesLockedCheckoutIdentity(
+        wtVerified,
+        lockedTarget.worktreeLockIdentity,
+        lockedTarget.lockedRoots,
+      )
+    ) {
+      throw new SessionWorktreeError(
+        'CONFLICT',
+        'Worktree checkout identity changed while acquiring locks. Refresh and try again.',
       )
     }
     const worktreeRoot = wtVerified.topLevel
@@ -519,13 +664,19 @@ export class WorktreeDeliveryService {
       this.getGitVersion(mainRoot, signal),
     ])
 
-    const [wtStageableStatus, requiredFilterName] =
+    const maybeOutOfCone =
+      wtVerified.repoPrefix !== '' &&
+      wtStatus.paths.some((path) => !isWithinInitialSparseCone(path, wtVerified.repoPrefix))
+    const [wtStageableStatus, requiredFilterName, outOfConeSparseBlocked] =
       wtStatus.total > 0
         ? await Promise.all([
             readPorcelainStatus(worktreeRoot, wtDriverDisableArgs, signal, 'dirty'),
             detectRequiredContentFilter(worktreeRoot, wtStatus.paths, signal),
+            maybeOutOfCone
+              ? detectOutOfConeSparseAddRejection(worktreeRoot, wtDriverDisableArgs, signal)
+              : Promise.resolve(false),
           ])
-        : [wtStatus, null]
+        : [wtStatus, null, false]
 
     const quitSealed = Boolean(this.options.isQuitSealed?.())
     const archiveBlocked = Boolean(this.options.isSessionBlockedByArchive?.(ctx.rootSessionId))
@@ -647,6 +798,9 @@ export class WorktreeDeliveryService {
     } else if (requiredFilterName) {
       canCommit = false
       commitBlockReason = `Changed files require Git filter “${truncateContractText(requiredFilterName, 128)}” (such as Git LFS or git-crypt). Commit them in Terminal so configured filters can run.`
+    } else if (outOfConeSparseBlocked) {
+      canCommit = false
+      commitBlockReason = SPARSE_OUT_OF_CONE_COMMIT_BLOCK_REASON
     } else if (!commitAuthor) {
       canCommit = false
       commitBlockReason = 'Configure Git user.name and user.email before committing.'
@@ -789,7 +943,7 @@ export class WorktreeDeliveryService {
       worktreeId: wt.id,
       branchName: rawWorktreeBranch,
       baseRef: rawBaseRef,
-      worktreePath: worktreeRoot,
+      worktreePath: wtVerified.scopeRoot,
       worktreeStatus: wt.status,
       dirtyFileCount: wtStatus.total,
       modifiedCount: wtStatus.modified,
@@ -824,6 +978,7 @@ export class WorktreeDeliveryService {
       status,
       rawWorktreeBranch,
       rawBaseRef,
+      repoPrefix: mainVerified.repoPrefix,
       mainRoot,
       mainGitDir: mainVerified.gitDir,
       worktreeRoot,
@@ -904,27 +1059,33 @@ export class WorktreeDeliveryService {
         () => controller.abort(new WorkspaceGitTimeoutError()),
         SESSION_WORKTREE_OPERATION_TIMEOUT_MS,
       )
-      const writeHandle = this.beginWriteRegistration({
-        rootSessionId: ctx.rootSessionId,
-        projectId: ctx.projectId,
-        worktreeId: ctx.worktree.id,
-        affectedRoots: [ctx.worktree.canonicalPath],
-      })
-      const lockedTarget: LockedTargetIdentity = {
-        rootSessionId: ctx.rootSessionId,
-        projectId: ctx.projectId,
-        worktreeId: ctx.worktree.id,
-        persistedCanonicalPath: ctx.worktree.canonicalPath,
-        operationToken: writeHandle.token,
-        holdsMainCheckoutLock: false,
-      }
+      let writeHandle: { token: symbol; release: () => void } | undefined
 
       try {
-        const worktreeRoot = await realpath(ctx.worktree.canonicalPath).catch(
-          () => ctx.worktree.canonicalPath,
+        const wtLockIdentity = await this.resolveDeliveryCheckoutIdentity(
+          ctx.worktree.canonicalPath,
+          controller.signal,
         )
-        return await this.options.lockPool.withCheckoutLock(
-          worktreeRoot,
+        writeHandle = this.beginWriteRegistration({
+          rootSessionId: ctx.rootSessionId,
+          projectId: ctx.projectId,
+          worktreeId: ctx.worktree.id,
+          affectedRoots: wtLockIdentity.lockRoots,
+        })
+        const lockedTarget: LockedTargetIdentity = {
+          rootSessionId: ctx.rootSessionId,
+          projectId: ctx.projectId,
+          worktreeId: ctx.worktree.id,
+          persistedProjectPath: ctx.projectDirectory,
+          persistedCanonicalPath: ctx.worktree.canonicalPath,
+          operationToken: writeHandle.token,
+          holdsMainCheckoutLock: false,
+          worktreeLockIdentity: wtLockIdentity,
+          lockedRoots: new Set(wtLockIdentity.lockRoots),
+        }
+        return await this.withOrderedCheckoutLocks(
+          wtLockIdentity.lockRoots,
+          controller.signal,
           async () => {
             this.assertWriteAdmitted(ctx.rootSessionId)
             const inspected = await this.inspectDeliveryUnlocked(
@@ -951,6 +1112,8 @@ export class WorktreeDeliveryService {
             if (options?.remoteRestricted) {
               await this.assertRemoteAllowedWorktreeStatus(
                 inspected.worktreeRoot,
+                inspected.repoPrefix,
+                inspected.wtDriverDisableArgs,
                 controller.signal,
               )
             }
@@ -965,6 +1128,18 @@ export class WorktreeDeliveryService {
               author: inspected.commitAuthor,
               wtDriverDisableArgs: inspected.wtDriverDisableArgs,
               signal: controller.signal,
+              ...(options?.remoteRestricted
+                ? {
+                    validatePublishedTree: (oldTreeOid: string, newTreeOid: string) =>
+                      this.assertRemoteAllowedTreeDiff(
+                        inspected.worktreeRoot,
+                        oldTreeOid,
+                        newTreeOid,
+                        inspected.repoPrefix,
+                        controller.signal,
+                      ),
+                  }
+                : {}),
               withSharedGitCommonDirLock: (commonDir, task, sig) =>
                 this.options.lockPool.withSharedGitCommonDirLock(commonDir, task, sig),
             })
@@ -996,11 +1171,10 @@ export class WorktreeDeliveryService {
               }),
             }
           },
-          controller.signal,
         )
       } finally {
         clearTimeout(timer)
-        writeHandle.release()
+        writeHandle?.release()
       }
     } catch (error) {
       return { ok: false, error: toAppError(error, 'Could not commit worktree changes.') }
@@ -1022,244 +1196,265 @@ export class WorktreeDeliveryService {
         () => controller.abort(new WorkspaceGitTimeoutError()),
         SESSION_WORKTREE_OPERATION_TIMEOUT_MS,
       )
-      const writeHandle = this.beginWriteRegistration({
-        rootSessionId: ctx.rootSessionId,
-        projectId: ctx.projectId,
-        worktreeId: ctx.worktree.id,
-        affectedRoots: [ctx.projectDirectory, ctx.worktree.canonicalPath],
-      })
-      const lockedTarget: LockedTargetIdentity = {
-        rootSessionId: ctx.rootSessionId,
-        projectId: ctx.projectId,
-        worktreeId: ctx.worktree.id,
-        persistedCanonicalPath: ctx.worktree.canonicalPath,
-        operationToken: writeHandle.token,
-        holdsMainCheckoutLock: true,
-      }
+      let writeHandle: { token: symbol; release: () => void } | undefined
 
       try {
-        const [mainRoot, worktreeRoot] = await Promise.all([
-          realpath(ctx.projectDirectory).catch(() => ctx.projectDirectory),
-          realpath(ctx.worktree.canonicalPath).catch(() => ctx.worktree.canonicalPath),
+        const [mainLockIdentity, wtLockIdentity] = await Promise.all([
+          this.resolveDeliveryCheckoutIdentity(ctx.projectDirectory, controller.signal),
+          this.resolveDeliveryCheckoutIdentity(ctx.worktree.canonicalPath, controller.signal),
         ])
-        return await this.withOrderedCheckoutLocks(
-          [mainRoot, worktreeRoot],
-          controller.signal,
-          async () => {
-            this.assertWriteAdmitted(ctx.rootSessionId)
-            const initial = await this.inspectDeliveryUnlocked(
-              ctx.rootSessionId,
-              controller.signal,
-              lockedTarget,
-            )
-            return this.options.lockPool.withSharedGitCommonDirLock(
-              initial.gitCommonDir,
-              async () => {
-                this.assertWriteAdmitted(ctx.rootSessionId)
-                const inspected = await this.inspectDeliveryUnlocked(
-                  ctx.rootSessionId,
-                  controller.signal,
-                  lockedTarget,
+        if (
+          wtLockIdentity.gitCommonDir !== mainLockIdentity.gitCommonDir ||
+          wtLockIdentity.repoPrefix !== mainLockIdentity.repoPrefix ||
+          wtLockIdentity.topLevel === mainLockIdentity.topLevel ||
+          wtLockIdentity.gitDir === mainLockIdentity.gitDir
+        ) {
+          throw new SessionWorktreeError(
+            'PERMISSION_DENIED',
+            'Worktree checkout identity does not match this Project’s isolated Git repository.',
+          )
+        }
+        const allLockRoots = [...mainLockIdentity.lockRoots, ...wtLockIdentity.lockRoots]
+        writeHandle = this.beginWriteRegistration({
+          rootSessionId: ctx.rootSessionId,
+          projectId: ctx.projectId,
+          worktreeId: ctx.worktree.id,
+          affectedRoots: allLockRoots,
+        })
+        const lockedTarget: LockedTargetIdentity = {
+          rootSessionId: ctx.rootSessionId,
+          projectId: ctx.projectId,
+          worktreeId: ctx.worktree.id,
+          persistedProjectPath: ctx.projectDirectory,
+          persistedCanonicalPath: ctx.worktree.canonicalPath,
+          operationToken: writeHandle.token,
+          holdsMainCheckoutLock: true,
+          mainLockIdentity,
+          worktreeLockIdentity: wtLockIdentity,
+          lockedRoots: new Set(allLockRoots),
+        }
+        return await this.withOrderedCheckoutLocks(allLockRoots, controller.signal, async () => {
+          this.assertWriteAdmitted(ctx.rootSessionId)
+          const initial = await this.inspectDeliveryUnlocked(
+            ctx.rootSessionId,
+            controller.signal,
+            lockedTarget,
+          )
+          return this.options.lockPool.withSharedGitCommonDirLock(
+            initial.gitCommonDir,
+            async () => {
+              this.assertWriteAdmitted(ctx.rootSessionId)
+              const inspected = await this.inspectDeliveryUnlocked(
+                ctx.rootSessionId,
+                controller.signal,
+                lockedTarget,
+              )
+              if (!inspected.status.canSquashMerge || !inspected.mergeAuthor) {
+                throw new SessionWorktreeError(
+                  inspected.status.mergeBlockCode === 'recovery_required'
+                    ? 'WORKSPACE_RECOVERY_REQUIRED'
+                    : 'CONFLICT',
+                  inspected.status.mergeBlockReason ??
+                    'Cannot squash merge this worktree right now.',
                 )
-                if (!inspected.status.canSquashMerge || !inspected.mergeAuthor) {
-                  throw new SessionWorktreeError(
-                    inspected.status.mergeBlockCode === 'recovery_required'
-                      ? 'WORKSPACE_RECOVERY_REQUIRED'
-                      : 'CONFLICT',
-                    inspected.status.mergeBlockReason ??
-                      'Cannot squash merge this worktree right now.',
-                  )
-                }
-                const preMergeBaseOid = inspected.status.baseHeadOid
-                const worktreeHeadOid = inspected.status.worktreeHeadOid
-                if (!preMergeBaseOid || !worktreeHeadOid) {
-                  throw new SessionWorktreeError(
-                    'CONFLICT',
-                    'Could not resolve base or worktree commit OID.',
-                  )
-                }
-                if (input.expectedBaseOid && input.expectedBaseOid !== preMergeBaseOid) {
-                  throw new SessionWorktreeError(
-                    'CONFLICT',
-                    `${inspected.status.baseRef} changed since preflight. Recheck before merging.`,
-                  )
-                }
-                if (
-                  input.expectedWorktreeHeadOid &&
-                  input.expectedWorktreeHeadOid !== worktreeHeadOid
-                ) {
-                  throw new SessionWorktreeError(
-                    'CONFLICT',
-                    `${inspected.status.branchName} changed since preflight. Recheck before merging.`,
-                  )
-                }
+              }
+              const preMergeBaseOid = inspected.status.baseHeadOid
+              const worktreeHeadOid = inspected.status.worktreeHeadOid
+              if (!preMergeBaseOid || !worktreeHeadOid) {
+                throw new SessionWorktreeError(
+                  'CONFLICT',
+                  'Could not resolve base or worktree commit OID.',
+                )
+              }
+              if (input.expectedBaseOid && input.expectedBaseOid !== preMergeBaseOid) {
+                throw new SessionWorktreeError(
+                  'CONFLICT',
+                  `${inspected.status.baseRef} changed since preflight. Recheck before merging.`,
+                )
+              }
+              if (
+                input.expectedWorktreeHeadOid &&
+                input.expectedWorktreeHeadOid !== worktreeHeadOid
+              ) {
+                throw new SessionWorktreeError(
+                  'CONFLICT',
+                  `${inspected.status.branchName} changed since preflight. Recheck before merging.`,
+                )
+              }
 
-                // Produce durable merged tree object in the real object store ONLY now that write is approved.
-                let targetTreeOid: string | null = null
-                if (
-                  inspected.baseIsAncestorOfWorktree ||
-                  !supportsModernMergeTree(inspected.gitVersion)
-                ) {
-                  targetTreeOid = await readTreeOid(
-                    inspected.worktreeRoot,
-                    worktreeHeadOid,
-                    controller.signal,
-                  )
-                } else {
-                  const writePreflight = await runMergeTreePreflight({
-                    mainRoot: inspected.mainRoot,
-                    gitCommonDir: inspected.gitCommonDir,
-                    baseOid: preMergeBaseOid,
-                    worktreeHeadOid,
-                    driverDisableArgs: inspected.mainDriverDisableArgs,
-                    signal: controller.signal,
-                    readOnlyPreview: false,
-                    mergeBaseOid: inspected.followupMergeBaseOid,
-                  })
-                  if (!writePreflight.ok) {
-                    throw new SessionWorktreeError(
-                      'CONFLICT',
-                      'Merge conflicts detected during write preflight. No files were modified.',
-                    )
-                  }
-                  targetTreeOid = writePreflight.treeOid
-                }
-                const baseTreeOid = await readTreeOid(
-                  inspected.mainRoot,
-                  preMergeBaseOid,
+              // Produce durable merged tree object in the real object store ONLY now that write is approved.
+              let targetTreeOid: string | null = null
+              if (
+                inspected.baseIsAncestorOfWorktree ||
+                !supportsModernMergeTree(inspected.gitVersion)
+              ) {
+                targetTreeOid = await readTreeOid(
+                  inspected.worktreeRoot,
+                  worktreeHeadOid,
                   controller.signal,
                 )
-                if (!targetTreeOid || (baseTreeOid && targetTreeOid === baseTreeOid)) {
-                  throw new SessionWorktreeError(
-                    'CONFLICT',
-                    `Commits on ${inspected.status.branchName} produce no file changes relative to ${inspected.status.baseRef}.`,
-                  )
-                }
-                if (options?.remoteRestricted && baseTreeOid) {
-                  await this.assertRemoteAllowedTreeDiff(
-                    inspected.mainRoot,
-                    baseTreeOid,
-                    targetTreeOid,
-                    controller.signal,
-                  )
-                }
-
-                const authorEnv = {
-                  GIT_AUTHOR_NAME: inspected.mergeAuthor.name,
-                  GIT_AUTHOR_EMAIL: inspected.mergeAuthor.email,
-                  GIT_COMMITTER_NAME: inspected.mergeAuthor.name,
-                  GIT_COMMITTER_EMAIL: inspected.mergeAuthor.email,
-                }
-
-                const commitTreeRes = await workspaceGitBuffer(
-                  [
-                    ...DURABLE_GIT_WRITE_ARGS,
-                    ...SAFE_WRITE_CONFIG_ARGS,
-                    ...inspected.mainDriverDisableArgs,
-                    'commit-tree',
-                    targetTreeOid,
-                    '-p',
-                    preMergeBaseOid,
-                    '-F',
-                    '-',
-                  ],
-                  inspected.mainRoot,
-                  controller.signal,
-                  {
-                    env: authorEnv,
-                    stdin: `${input.message}\n`,
-                    maxOutputBytes: 4096,
-                    timeoutMs: SESSION_WORKTREE_OPERATION_TIMEOUT_MS,
-                  },
-                )
-                const mergedCommitOid = commitTreeRes.stdout.toString('utf8').trim()
-                if (!isValidOid(mergedCommitOid)) {
-                  throw new SessionWorktreeError(
-                    'INTERNAL',
-                    'Failed to create squash merge commit.',
-                  )
-                }
-
-                const operationId = randomUUID()
-                const mergedAt = new Date().toISOString()
-                const previousMerge = buildMergeReceipt(inspected.worktreeRecord)
-                await applySafeMainCheckoutTransition({
+              } else {
+                const writePreflight = await runMergeTreePreflight({
                   mainRoot: inspected.mainRoot,
-                  baseRef: inspected.rawBaseRef,
-                  oldOid: preMergeBaseOid,
-                  newOid: mergedCommitOid,
+                  gitCommonDir: inspected.gitCommonDir,
+                  baseOid: preMergeBaseOid,
+                  worktreeHeadOid,
                   driverDisableArgs: inspected.mainDriverDisableArgs,
                   signal: controller.signal,
-                  onBeforeFirstWrite: () => {
-                    this.options.worktrees.setPendingDelivery(inspected.worktreeRecord.id, {
-                      operationId,
-                      kind: 'squash',
-                      targetRef: `refs/heads/${inspected.rawBaseRef}`,
-                      baseRef: inspected.rawBaseRef,
-                      oldOid: preMergeBaseOid,
-                      newOid: mergedCommitOid,
-                      mainRoot: inspected.mainRoot,
-                      mainGitDir: inspected.mainGitDir,
-                      worktreeHeadOid,
-                      previousMerge,
-                      startedAt: mergedAt,
-                    })
-                  },
-                  onRecoveryClearPending: () => {
-                    this.options.worktrees.setPendingDelivery(
-                      inspected.worktreeRecord.id,
-                      null,
-                      operationId,
-                    )
-                  },
+                  readOnlyPreview: false,
+                  mergeBaseOid: inspected.followupMergeBaseOid,
                 })
+                if (!writePreflight.ok) {
+                  throw new SessionWorktreeError(
+                    'CONFLICT',
+                    'Merge conflicts detected during write preflight. No files were modified.',
+                  )
+                }
+                targetTreeOid = writePreflight.treeOid
+              }
+              const baseTreeOid = await readTreeOid(
+                inspected.mainRoot,
+                preMergeBaseOid,
+                controller.signal,
+              )
+              if (!baseTreeOid) {
+                throw new SessionWorktreeError(
+                  'CONFLICT',
+                  `Could not resolve the base tree for ${inspected.status.baseRef} before merging.`,
+                )
+              }
+              if (!targetTreeOid || targetTreeOid === baseTreeOid) {
+                throw new SessionWorktreeError(
+                  'CONFLICT',
+                  `Commits on ${inspected.status.branchName} produce no file changes relative to ${inspected.status.baseRef}.`,
+                )
+              }
+              if (options?.remoteRestricted) {
+                await this.assertRemoteAllowedTreeDiff(
+                  inspected.mainRoot,
+                  baseTreeOid,
+                  targetTreeOid,
+                  inspected.repoPrefix,
+                  controller.signal,
+                )
+              }
 
-                this.options.worktrees.recordMergeResult(inspected.worktreeRecord.id, {
+              const authorEnv = {
+                GIT_AUTHOR_NAME: inspected.mergeAuthor.name,
+                GIT_AUTHOR_EMAIL: inspected.mergeAuthor.email,
+                GIT_COMMITTER_NAME: inspected.mergeAuthor.name,
+                GIT_COMMITTER_EMAIL: inspected.mergeAuthor.email,
+              }
+
+              const commitTreeRes = await workspaceGitBuffer(
+                [
+                  ...DURABLE_GIT_WRITE_ARGS,
+                  ...SAFE_WRITE_CONFIG_ARGS,
+                  ...inspected.mainDriverDisableArgs,
+                  'commit-tree',
+                  targetTreeOid,
+                  '-p',
+                  preMergeBaseOid,
+                  '-F',
+                  '-',
+                ],
+                inspected.mainRoot,
+                controller.signal,
+                {
+                  env: authorEnv,
+                  stdin: `${input.message}\n`,
+                  maxOutputBytes: 4096,
+                  timeoutMs: SESSION_WORKTREE_OPERATION_TIMEOUT_MS,
+                },
+              )
+              const mergedCommitOid = commitTreeRes.stdout.toString('utf8').trim()
+              if (!isValidOid(mergedCommitOid)) {
+                throw new SessionWorktreeError('INTERNAL', 'Failed to create squash merge commit.')
+              }
+
+              const operationId = randomUUID()
+              const mergedAt = new Date().toISOString()
+              const previousMerge = buildMergeReceipt(inspected.worktreeRecord)
+              await applySafeMainCheckoutTransition({
+                mainRoot: inspected.mainRoot,
+                protectedRepoPrefixes: this.collectProtectedRepoPrefixes(
+                  inspected.mainRoot,
+                  inspected.repoPrefix,
+                ),
+                baseRef: inspected.rawBaseRef,
+                oldOid: preMergeBaseOid,
+                newOid: mergedCommitOid,
+                driverDisableArgs: inspected.mainDriverDisableArgs,
+                signal: controller.signal,
+                onBeforeFirstWrite: () => {
+                  this.options.worktrees.setPendingDelivery(inspected.worktreeRecord.id, {
+                    operationId,
+                    kind: 'squash',
+                    targetRef: `refs/heads/${inspected.rawBaseRef}`,
+                    baseRef: inspected.rawBaseRef,
+                    oldOid: preMergeBaseOid,
+                    newOid: mergedCommitOid,
+                    mainRoot: inspected.mainRoot,
+                    mainGitDir: inspected.mainGitDir,
+                    worktreeHeadOid,
+                    previousMerge,
+                    startedAt: mergedAt,
+                  })
+                },
+                onRecoveryClearPending: () => {
+                  this.options.worktrees.setPendingDelivery(
+                    inspected.worktreeRecord.id,
+                    null,
+                    operationId,
+                  )
+                },
+              })
+
+              this.options.worktrees.recordMergeResult(inspected.worktreeRecord.id, {
+                preMergeBaseOid,
+                mergedCommitOid,
+                mergedWorktreeHeadOid: worktreeHeadOid,
+                mergedAt,
+                previousMerge,
+                expectedPendingOperationId: operationId,
+              })
+              clearRawBlobCache(inspected.mainRoot)
+              this.options.onWorktreeChanged?.(ctx.rootSessionId)
+
+              const refreshedStatus = await this.refreshStatusBestEffort(
+                ctx.rootSessionId,
+                lockedTarget,
+                {
+                  ...inspected.status,
+                  baseHeadOid: mergedCommitOid,
+                  mergeState: 'merged_undoable',
                   preMergeBaseOid,
                   mergedCommitOid,
-                  mergedWorktreeHeadOid: worktreeHeadOid,
                   mergedAt,
-                  previousMerge,
-                  expectedPendingOperationId: operationId,
-                })
-                clearRawBlobCache(inspected.mainRoot)
-                this.options.onWorktreeChanged?.(ctx.rootSessionId)
-
-                const refreshedStatus = await this.refreshStatusBestEffort(
-                  ctx.rootSessionId,
-                  lockedTarget,
-                  {
-                    ...inspected.status,
-                    baseHeadOid: mergedCommitOid,
-                    mergeState: 'merged_undoable',
-                    preMergeBaseOid,
-                    mergedCommitOid,
-                    mergedAt,
-                    canSquashMerge: false,
-                    mergeBlockCode: 'nothing_to_merge',
-                    mergeBlockReason: `Already merged into ${inspected.status.baseRef}.`,
-                    canUndoMerge: true,
-                    undoBlockReason: null,
-                  },
-                )
-                return {
-                  ok: true as const,
-                  value: worktreeSquashMergeResultSchema.parse({
-                    preMergeBaseOid,
-                    mergedCommitOid,
-                    baseRef: inspected.status.baseRef,
-                    branchName: inspected.status.branchName,
-                    status: refreshedStatus,
-                  }),
-                }
-              },
-              controller.signal,
-            )
-          },
-        )
+                  canSquashMerge: false,
+                  mergeBlockCode: 'nothing_to_merge',
+                  mergeBlockReason: `Already merged into ${inspected.status.baseRef}.`,
+                  canUndoMerge: true,
+                  undoBlockReason: null,
+                },
+              )
+              return {
+                ok: true as const,
+                value: worktreeSquashMergeResultSchema.parse({
+                  preMergeBaseOid,
+                  mergedCommitOid,
+                  baseRef: inspected.status.baseRef,
+                  branchName: inspected.status.branchName,
+                  status: refreshedStatus,
+                }),
+              }
+            },
+            controller.signal,
+          )
+        })
       } finally {
         clearTimeout(timer)
-        writeHandle.release()
+        writeHandle?.release()
       }
     } catch (error) {
       return { ok: false, error: toAppError(error, 'Could not squash merge worktree.') }
@@ -1281,25 +1476,33 @@ export class WorktreeDeliveryService {
         () => controller.abort(new WorkspaceGitTimeoutError()),
         SESSION_WORKTREE_OPERATION_TIMEOUT_MS,
       )
-      const writeHandle = this.beginWriteRegistration({
-        rootSessionId: ctx.rootSessionId,
-        projectId: ctx.projectId,
-        worktreeId: ctx.worktree.id,
-        affectedRoots: [ctx.projectDirectory],
-      })
-      const lockedTarget: LockedTargetIdentity = {
-        rootSessionId: ctx.rootSessionId,
-        projectId: ctx.projectId,
-        worktreeId: ctx.worktree.id,
-        persistedCanonicalPath: ctx.worktree.canonicalPath,
-        operationToken: writeHandle.token,
-        holdsMainCheckoutLock: true,
-      }
+      let writeHandle: { token: symbol; release: () => void } | undefined
 
       try {
-        const mainRoot = await realpath(ctx.projectDirectory).catch(() => ctx.projectDirectory)
-        return await this.options.lockPool.withCheckoutLock(
-          mainRoot,
+        const mainLockIdentity = await this.resolveDeliveryCheckoutIdentity(
+          ctx.projectDirectory,
+          controller.signal,
+        )
+        writeHandle = this.beginWriteRegistration({
+          rootSessionId: ctx.rootSessionId,
+          projectId: ctx.projectId,
+          worktreeId: ctx.worktree.id,
+          affectedRoots: mainLockIdentity.lockRoots,
+        })
+        const lockedTarget: LockedTargetIdentity = {
+          rootSessionId: ctx.rootSessionId,
+          projectId: ctx.projectId,
+          worktreeId: ctx.worktree.id,
+          persistedProjectPath: ctx.projectDirectory,
+          persistedCanonicalPath: ctx.worktree.canonicalPath,
+          operationToken: writeHandle.token,
+          holdsMainCheckoutLock: true,
+          mainLockIdentity,
+          lockedRoots: new Set(mainLockIdentity.lockRoots),
+        }
+        return await this.withOrderedCheckoutLocks(
+          mainLockIdentity.lockRoots,
+          controller.signal,
           async () => {
             this.assertWriteAdmitted(ctx.rootSessionId)
             const initial = await this.inspectDeliveryUnlocked(
@@ -1336,10 +1539,21 @@ export class WorktreeDeliveryService {
                   )
                 }
                 if (options?.remoteRestricted) {
+                  const [preMergeTreeOid, mergedTreeOid] = await Promise.all([
+                    readTreeOid(inspected.mainRoot, preMergeBaseOid, controller.signal),
+                    readTreeOid(inspected.mainRoot, mergedCommitOid, controller.signal),
+                  ])
+                  if (!preMergeTreeOid || !mergedTreeOid) {
+                    throw new SessionWorktreeError(
+                      'CONFLICT',
+                      'Could not resolve commit trees before undoing this squash merge remotely.',
+                    )
+                  }
                   await this.assertRemoteAllowedTreeDiff(
                     inspected.mainRoot,
-                    preMergeBaseOid,
-                    mergedCommitOid,
+                    mergedTreeOid,
+                    preMergeTreeOid,
+                    inspected.repoPrefix,
                     controller.signal,
                   )
                 }
@@ -1348,6 +1562,10 @@ export class WorktreeDeliveryService {
                 const priorDeliveredReceipt = inspected.worktreeRecord.previousMerge
                 await applySafeMainCheckoutTransition({
                   mainRoot: inspected.mainRoot,
+                  protectedRepoPrefixes: this.collectProtectedRepoPrefixes(
+                    inspected.mainRoot,
+                    inspected.repoPrefix,
+                  ),
                   baseRef: inspected.rawBaseRef,
                   oldOid: mergedCommitOid,
                   newOid: preMergeBaseOid,
@@ -1410,23 +1628,101 @@ export class WorktreeDeliveryService {
               controller.signal,
             )
           },
-          controller.signal,
         )
       } finally {
         clearTimeout(timer)
-        writeHandle.release()
+        writeHandle?.release()
       }
     } catch (error) {
       return { ok: false, error: toAppError(error, 'Could not undo squash merge.') }
     }
   }
 
+  /**
+   * Resolves and verifies both the checkout scope root AND enclosing Git top-level fail-closed
+   * before acquiring locks or registering busy scopes so writes never proceed with incomplete locks.
+   */
+  private async resolveDeliveryCheckoutIdentity(
+    directoryPath: string,
+    signal: AbortSignal,
+  ): Promise<ResolvedCheckoutLockIdentity> {
+    let canonicalPath: string
+    try {
+      canonicalPath = await realpath(directoryPath)
+    } catch {
+      throw new SessionWorktreeError(
+        'CONTEXT_UNAVAILABLE',
+        'Workspace directory is no longer available on disk.',
+      )
+    }
+    if (canonicalPath !== directoryPath) {
+      throw new SessionWorktreeError(
+        'PERMISSION_DENIED',
+        'Workspace directory was redirected away from its persisted canonical path.',
+      )
+    }
+    let verified
+    try {
+      verified = await verifyGitWorktreeRoot(canonicalPath, signal, { allowSubdirectory: true })
+    } catch (error) {
+      if (error instanceof SessionWorktreeError || error instanceof WorkspaceGitTimeoutError) {
+        throw error
+      }
+      throw new SessionWorktreeError(
+        'CONFLICT',
+        error instanceof Error && error.message
+          ? error.message
+          : 'Could not verify the Git checkout root before acquiring write locks.',
+      )
+    }
+    if (canonicalPath !== verified.scopeRoot) {
+      throw new SessionWorktreeError(
+        'PERMISSION_DENIED',
+        'Workspace directory does not match its persisted canonical Git checkout path.',
+      )
+    }
+    const lockRoots =
+      verified.topLevel === verified.scopeRoot
+        ? [verified.topLevel]
+        : [verified.topLevel, verified.scopeRoot]
+    return {
+      scopeRoot: verified.scopeRoot,
+      topLevel: verified.topLevel,
+      gitDir: verified.gitDir,
+      gitCommonDir: verified.gitCommonDir,
+      repoPrefix: verified.repoPrefix,
+      rootDevice: verified.rootDevice,
+      rootInode: verified.rootInode,
+      lockRoots,
+    }
+  }
+
+  /**
+   * Collects the active Project's `repoPrefix` plus any other registered Project subdirectories
+   * inside `mainRoot` so parent-Project merges/undos never `rmdir` or replace a child Project anchor.
+   */
+  private collectProtectedRepoPrefixes(mainRoot: string, currentRepoPrefix: string): string[] {
+    const prefixes = new Set<string>()
+    if (currentRepoPrefix) prefixes.add(currentRepoPrefix)
+    for (const project of this.options.projects.read().projects) {
+      const candidate = project.directoryPath
+      if (candidate === mainRoot || !isPathInsideRoot(candidate, mainRoot)) continue
+      const rel = relative(mainRoot, candidate).replaceAll('\\', '/')
+      if (rel && !rel.startsWith('..')) {
+        prefixes.add(rel.endsWith('/') ? rel : `${rel}/`)
+      }
+    }
+    return [...prefixes]
+  }
+
   private async assertRemoteAllowedWorktreeStatus(
     worktreeRoot: string,
+    repoPrefix: string,
+    wtDriverDisableArgs: readonly string[],
     signal: AbortSignal,
   ): Promise<void> {
     const res = await workspaceGitBuffer(
-      ['status', '--porcelain=v1', '-z', '-uall'],
+      [...wtDriverDisableArgs, 'status', '--porcelain=v1', '-z', '-uall'],
       worktreeRoot,
       signal,
       { maxOutputBytes: 4 * 1024 * 1024, timeoutMs: SESSION_WORKTREE_OPERATION_TIMEOUT_MS },
@@ -1438,13 +1734,11 @@ export class WorktreeDeliveryService {
       const x = entry[0]
       const y = entry[1]
       const pathA = entry.slice(3)
-      const checkA = validateRemoteWorkspaceRelativePath(pathA)
-      if (!checkA.ok) throw new SessionWorktreeError('PERMISSION_DENIED', checkA.reason)
+      assertRemotePathWithinRepoPrefix(pathA, repoPrefix)
       if (x === 'R' || x === 'C' || y === 'R' || y === 'C') {
         const pathB = tokens[++i]
         if (pathB) {
-          const checkB = validateRemoteWorkspaceRelativePath(pathB)
-          if (!checkB.ok) throw new SessionWorktreeError('PERMISSION_DENIED', checkB.reason)
+          assertRemotePathWithinRepoPrefix(pathB, repoPrefix)
         }
       }
     }
@@ -1454,18 +1748,18 @@ export class WorktreeDeliveryService {
     cwd: string,
     fromRef: string,
     toRef: string,
+    repoPrefix: string,
     signal: AbortSignal,
   ): Promise<void> {
     const res = await workspaceGitBuffer(
-      ['diff-tree', '--no-commit-id', '-r', '--name-only', '-z', fromRef, toRef],
+      ['diff-tree', '--no-commit-id', '--no-renames', '-r', '--name-only', '-z', fromRef, toRef],
       cwd,
       signal,
       { maxOutputBytes: 4 * 1024 * 1024, timeoutMs: SESSION_WORKTREE_OPERATION_TIMEOUT_MS },
     )
     for (const relPath of res.stdout.toString('utf8').split('\0')) {
       if (!relPath) continue
-      const checked = validateRemoteWorkspaceRelativePath(relPath)
-      if (!checked.ok) throw new SessionWorktreeError('PERMISSION_DENIED', checked.reason)
+      assertRemotePathWithinRepoPrefix(relPath, repoPrefix)
     }
   }
 }

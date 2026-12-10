@@ -161,7 +161,10 @@ function mapPorcelainStatus(xy: string): WorkspaceFileMentionStatus {
   return 'M'
 }
 
-export function parseGitPorcelainStatusZ(stdout: Buffer): {
+export function parseGitPorcelainStatusZ(
+  stdout: Buffer,
+  repoPrefix = '',
+): {
   statusByPath: Map<string, WorkspaceFileMentionStatus>
   bytes: number
 } {
@@ -173,10 +176,14 @@ export function parseGitPorcelainStatusZ(stdout: Buffer): {
     const entry = rawEntries[index]
     if (!entry || entry.length < 4 || entry[2] !== ' ') continue
     const xy = entry.slice(0, 2)
-    const rawPath = entry.slice(3)
+    let rawPath = entry.slice(3)
     // In `git status --porcelain=v1 -z`, rename/copy entries emit a second NUL-delimited old path.
     if (xy[0] === 'R' || xy[0] === 'C' || xy[1] === 'R' || xy[1] === 'C') {
       index += 1
+    }
+    if (repoPrefix) {
+      if (!rawPath.startsWith(repoPrefix)) continue
+      rawPath = rawPath.slice(repoPrefix.length)
     }
     const normalized = normalizeRelativePath(rawPath)
     if (!normalized || normalized.startsWith('../') || normalized.includes('\0')) continue
@@ -199,7 +206,7 @@ async function defaultEnumerateWorkspaceRoot(
   signal: AbortSignal,
 ): Promise<WorkspaceFileListingResult> {
   try {
-    const [filesResult, statusResult] = await Promise.all([
+    const [filesResult, statusResult, prefixResult] = await Promise.all([
       workspaceGitBuffer(
         ['ls-files', '-z', '--cached', '--others', '--exclude-standard'],
         root,
@@ -212,7 +219,7 @@ async function defaultEnumerateWorkspaceRoot(
         },
       ),
       workspaceGitBuffer(
-        ['status', '--porcelain=v1', '-z', '--untracked-files=all'],
+        ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--', '.'],
         root,
         signal,
         {
@@ -222,11 +229,19 @@ async function defaultEnumerateWorkspaceRoot(
           priority: 'interactive',
         },
       ).catch(() => undefined),
+      workspaceGitBuffer(['rev-parse', '--show-prefix'], root, signal, {
+        maxOutputBytes: 4 * 1024,
+        timeoutMs: WORKSPACE_FILE_LIST_TIMEOUT_MS,
+        allowNonZero: true,
+        priority: 'interactive',
+      }).catch(() => undefined),
     ])
     if (filesResult.code === 0) {
       const listing = parseNullDelimitedGitPaths(filesResult.stdout)
-      if (statusResult && statusResult.code === 0) {
-        const parsedStatus = parseGitPorcelainStatusZ(statusResult.stdout)
+      if (statusResult && statusResult.code === 0 && prefixResult && prefixResult.code === 0) {
+        const rawPrefix = prefixResult.stdout.toString('utf8').replace(/\r?\n$/u, '')
+        const repoPrefix = rawPrefix === '' || rawPrefix.endsWith('/') ? rawPrefix : `${rawPrefix}/`
+        const parsedStatus = parseGitPorcelainStatusZ(statusResult.stdout, repoPrefix)
         return {
           ...listing,
           changedStatus: parsedStatus.statusByPath,

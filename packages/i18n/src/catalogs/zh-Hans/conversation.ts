@@ -123,6 +123,9 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   },
   'conversation.run.loading_earlier': '正在加载较早的尝试…',
   'conversation.run.load_earlier': '加载较早的尝试',
+  'conversation.run.recording.non_git_unavailable':
+    '检查点、差异对比和撤销需要 Git 仓库。请在此项目中初始化 Git（如有需要请重新添加该项目）以启用这些功能。',
+  'conversation.run.recording.legacy_unavailable': '此记录生成于升级至 Git 检查点之前。',
   'conversation.context_receipt.included': {
     other: '已附带 {count} 条较早消息',
   },
