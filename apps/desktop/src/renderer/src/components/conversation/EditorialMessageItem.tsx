@@ -939,7 +939,7 @@ export function EditorialMessageItem({
               {renderWorkspaceChanges(messageRun.workspaceChanges)}
             </div>
           ) : null}
-          {messageRun ? renderRecordingWarning(messageRun) : null}
+          {messageRun ? renderRecordingWarning(messageRun, t) : null}
         </DelegatedExpertRow>
       </article>
     )
@@ -1324,14 +1324,28 @@ function ChangeMetadata({ target }: { target: AgentRun }): React.JSX.Element {
   )
 }
 
-function renderRecordingWarning(target: AgentRun): React.JSX.Element | null {
+const NON_GIT_RECORDING_UNAVAILABLE_SENTINEL =
+  'Checkpoints, Diff, and Undo require a Git repository. Initialize Git in this Project (and re-add it if needed) to enable them.'
+const LEGACY_0107_RECORDING_UNAVAILABLE_SENTINEL = 'Recorded before upgrading to Git Checkpoints.'
+
+function formatRecordingWarningReason(reason: string | undefined, t: I18nRuntime['t']): string {
+  if (reason === NON_GIT_RECORDING_UNAVAILABLE_SENTINEL) {
+    return t('conversation.run.recording.non_git_unavailable')
+  }
+  if (reason === LEGACY_0107_RECORDING_UNAVAILABLE_SENTINEL) {
+    return t('conversation.run.recording.legacy_unavailable')
+  }
+  return reason ?? ''
+}
+
+function renderRecordingWarning(target: AgentRun, t: I18nRuntime['t']): React.JSX.Element | null {
   return hasRecordingWarning(target) ? (
     <output
       className="flex items-start gap-2 px-1 py-1 text-caption text-status-warning-foreground"
       data-pact-workspace-warning={target.id}
     >
       <TriangleAlert aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" strokeWidth={1.75} />
-      <span>{target.workspaceRecordingUnavailableReason}</span>
+      <span>{formatRecordingWarningReason(target.workspaceRecordingUnavailableReason, t)}</span>
     </output>
   ) : null
 }
@@ -1405,7 +1419,7 @@ function EditorialChangeGroup({
         {hasVisibleChanges(run) && run.workspaceChanges
           ? renderWorkspaceChanges(run.workspaceChanges)
           : null}
-        {renderRecordingWarning(run)}
+        {renderRecordingWarning(run, t)}
         {run.controlDisposition === 'abandoned' ? renderSavedResult(run) : null}
       </div>
       {previousCount > 0 ? (
@@ -1440,7 +1454,7 @@ function EditorialChangeGroup({
                   {hasVisibleChanges(previous) && previous.workspaceChanges
                     ? renderWorkspaceChanges(previous.workspaceChanges)
                     : null}
-                  {renderRecordingWarning(previous)}
+                  {renderRecordingWarning(previous, t)}
                   {renderSavedResult(previous)}
                 </div>
               ))}

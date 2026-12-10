@@ -290,4 +290,50 @@ describe('WorkspaceFileSearch', () => {
       fileSearch.dispose()
     }
   })
+
+  it('scopes git status badges to a Monorepo subdirectory and strips repoPrefix', async () => {
+    const repoDir = await createTempDir('pact-file-mention-monorepo-')
+    const appDir = join(repoDir, 'packages', 'ei-web')
+    const siblingDir = join(repoDir, 'packages', 'other-app')
+    await mkdir(join(appDir, 'src'), { recursive: true })
+    await mkdir(join(siblingDir, 'src'), { recursive: true })
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: repoDir })
+    await writeFile(join(appDir, 'src', 'app.ts'), 'export const app = 1\n', 'utf8')
+    await writeFile(join(appDir, 'src', 'clean.ts'), 'export const clean = 1\n', 'utf8')
+    await writeFile(join(siblingDir, 'src', 'sibling.ts'), 'export const s = 1\n', 'utf8')
+    await execFileAsync('git', ['add', '.'], { cwd: repoDir })
+    await execFileAsync('git', ['commit', '-m', 'init'], {
+      cwd: repoDir,
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 'test@example.com',
+      },
+    })
+
+    // Dirty both the target subdir and a sibling subdir outside the project.
+    await writeFile(join(appDir, 'src', 'app.ts'), 'export const app = 2\n', 'utf8')
+    await writeFile(join(appDir, 'src', 'added.ts'), 'export const added = true\n', 'utf8')
+    await writeFile(join(siblingDir, 'src', 'sibling.ts'), 'export const s = 2\n', 'utf8')
+    await writeFile(join(siblingDir, 'src', 'sibling-new.ts'), 'export const sn = 1\n', 'utf8')
+
+    const fileSearch = new WorkspaceFileSearch()
+    try {
+      const zeroQuery = await fileSearch.searchFilesForMention({
+        effectiveCwd: appDir,
+        query: '',
+        limit: 10,
+        signal: new AbortController().signal,
+      })
+      expect(zeroQuery.hits.map((h) => ({ path: h.path, status: h.gitStatus }))).toEqual([
+        { path: 'src/added.ts', status: 'A' },
+        { path: 'src/app.ts', status: 'M' },
+        { path: 'src/clean.ts', status: undefined },
+      ])
+    } finally {
+      fileSearch.dispose()
+    }
+  })
 })

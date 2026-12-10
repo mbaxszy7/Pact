@@ -95,6 +95,25 @@ export class ProjectCatalogRepository {
     return change
   }
 
+  updateKind(projectId: string, kind: Project['kind']): boolean {
+    const result = this.database
+      .update(projects)
+      .set({ kind })
+      .where(and(eq(projects.id, projectId), liveProjects()))
+      .run()
+    return result.changes > 0
+  }
+
+  listDirectoryProjects(limit = 64): Array<{ id: string; directoryPath: string }> {
+    return this.database
+      .select({ id: projects.id, directoryPath: projects.directoryPath })
+      .from(projects)
+      .where(and(liveProjects(), eq(projects.kind, 'directory')))
+      .orderBy(asc(projects.createdAt))
+      .limit(limit)
+      .all()
+  }
+
   restore(projectId: string): ProjectCatalogState {
     return this.database.transaction(() => {
       if (workspaceArchiveBlocked(this.database, projectId))

@@ -1,7 +1,16 @@
 import { spawn } from 'node:child_process'
 import { createWriteStream } from 'node:fs'
-import { access, realpath, stat } from 'node:fs/promises'
-import { delimiter, isAbsolute, join, relative, resolve as resolvePath } from 'node:path'
+import { access, lstat, readFile, realpath, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import {
+  basename,
+  delimiter,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve as resolvePath,
+} from 'node:path'
 import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 
@@ -209,6 +218,8 @@ export interface WorkspaceGitBufferOptions {
   timeoutMs?: number
   /** Outer trusted project root whose subtree must never supply the Git executable (e.g. for submodule queries). */
   trustRoot?: string
+  /** Additional repository/checkout roots whose internal binaries must never be selected from PATH. */
+  excludeRoots?: readonly string[]
   /** Scheduling tier within the fixed 5-child Git budget (defaults to `'interactive'`). */
   priority?: GitOperationPriority
 }
@@ -310,7 +321,11 @@ export async function workspaceGitBuffer(
   try {
     const operationSignal = controller.signal
     operationSignal.throwIfAborted()
-    const executable = await findGit(options.trustRoot ?? cwd, operationSignal)
+    const executable = await findGit(
+      options.trustRoot ?? cwd,
+      operationSignal,
+      options.excludeRoots,
+    )
     operationSignal.throwIfAborted()
     releaseSlot = await gitChildSemaphore.acquire(
       operationSignal,
@@ -524,16 +539,115 @@ export function isPathInsideRoot(candidate: string, root: string): boolean {
   )
 }
 
-async function findGit(cwd: string, signal: AbortSignal): Promise<string> {
-  const paths = (process.env['PATH'] ?? process.env['Path'] ?? '').split(delimiter).slice(0, 128)
+async function readPlausibleGitMarker(
+  markerPath: string,
+): Promise<{ kind: 'dir' } | { kind: 'file'; gitDirPath: string } | null> {
+  try {
+    const info = await lstat(markerPath)
+    if (info.isSymbolicLink()) return null
+    if (info.isDirectory()) {
+      await access(join(markerPath, 'HEAD'))
+      return { kind: 'dir' }
+    }
+    if (info.isFile() && info.size > 0 && info.size <= 16_384) {
+      const content = await readFile(markerPath, 'utf8')
+      const match = /^\s*gitdir:\s*(.+?)\s*$/mu.exec(content)
+      if (!match?.[1]) return null
+      const rawGitDir = match[1]
+      const resolvedGitDir = isAbsolute(rawGitDir)
+        ? rawGitDir
+        : resolvePath(dirname(markerPath), rawGitDir)
+      return { kind: 'file', gitDirPath: resolvedGitDir }
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+async function resolveLinkedMainRepoRoot(gitDirPath: string): Promise<string | null> {
+  try {
+    const canonicalGitDir = await realpath(gitDirPath)
+    const commonDirRaw = (await readFile(join(canonicalGitDir, 'commondir'), 'utf8')).trim()
+    if (!commonDirRaw) return null
+    const resolvedCommonDir = await realpath(
+      isAbsolute(commonDirRaw) ? commonDirRaw : resolvePath(canonicalGitDir, commonDirRaw),
+    )
+    return basename(resolvedCommonDir) === '.git' ? dirname(resolvedCommonDir) : resolvedCommonDir
+  } catch {
+    return null
+  }
+}
+
+async function findEnclosingGitMarkerRoots(
+  canonicalStart: string,
+  signal: AbortSignal,
+): Promise<string[]> {
+  const roots: string[] = []
+  const canonicalHome = await realpath(homedir()).catch(() => resolvePath(homedir()))
+  let current = canonicalStart
+  for (let depth = 0; depth < 128; depth += 1) {
+    signal.throwIfAborted()
+    if (depth > 0 && current === canonicalHome) {
+      break
+    }
+    // oxlint-disable-next-line no-await-in-loop -- Bounded upward marker scan before spawning Git.
+    const marker = await readPlausibleGitMarker(join(current, '.git'))
+    if (marker) {
+      roots.push(current)
+      if (marker.kind === 'file') {
+        // oxlint-disable-next-line no-await-in-loop -- Resolve linked worktree's main repo root.
+        const linkedMainRoot = await resolveLinkedMainRepoRoot(marker.gitDirPath)
+        if (linkedMainRoot) roots.push(linkedMainRoot)
+      }
+    }
+    const parent = dirname(current)
+    if (parent === current) break
+    current = parent
+  }
+  return roots
+}
+
+/**
+ * Resolves the first trusted Git executable from `explicitCandidates` (or the default platform
+ * candidate list), rejecting any executable located inside `cwd`, any enclosing repository or
+ * linked main repository, or any explicitly excluded root.
+ */
+export async function resolveTrustedGitExecutable(
+  cwd: string,
+  signal: AbortSignal,
+  explicitCandidates?: readonly string[],
+  extraExcludeRoots?: readonly string[],
+): Promise<string> {
   const canonicalCwd = cwd ? await realpath(cwd).catch(() => resolvePath(cwd)) : null
-  const pathCandidates = paths
-    .filter(isAbsolute)
-    .map((path) => join(path, process.platform === 'win32' ? 'git.exe' : 'git'))
-  const candidates =
-    process.platform === 'win32'
-      ? pathCandidates
-      : ['/opt/homebrew/bin/git', '/usr/local/bin/git', ...pathCandidates, '/usr/bin/git']
+  const excludedRoots = new Set<string>()
+  if (canonicalCwd) {
+    excludedRoots.add(canonicalCwd)
+    for (const root of await findEnclosingGitMarkerRoots(canonicalCwd, signal)) {
+      excludedRoots.add(root)
+    }
+  }
+  if (extraExcludeRoots) {
+    for (const extra of extraExcludeRoots) {
+      if (!extra) continue
+      // oxlint-disable-next-line no-await-in-loop -- Tiny explicit exclusion list (<= 4 roots).
+      const canonicalExtra = await realpath(extra).catch(() => resolvePath(extra))
+      excludedRoots.add(canonicalExtra)
+    }
+  }
+  let candidates: readonly string[]
+  if (explicitCandidates) {
+    candidates = explicitCandidates
+  } else {
+    const paths = (process.env['PATH'] ?? process.env['Path'] ?? '').split(delimiter).slice(0, 128)
+    const pathCandidates = paths
+      .filter(isAbsolute)
+      .map((path) => join(path, process.platform === 'win32' ? 'git.exe' : 'git'))
+    candidates =
+      process.platform === 'win32'
+        ? pathCandidates
+        : ['/opt/homebrew/bin/git', '/usr/local/bin/git', ...pathCandidates, '/usr/bin/git']
+  }
   for (const candidate of candidates) {
     signal.throwIfAborted()
     try {
@@ -542,7 +656,14 @@ async function findGit(cwd: string, signal: AbortSignal): Promise<string> {
       await access(candidate)
       // oxlint-disable-next-line no-await-in-loop
       const resolved = await realpath(candidate)
-      if (canonicalCwd && isPathInsideRoot(resolved, canonicalCwd)) continue
+      let insideExcluded = false
+      for (const excluded of excludedRoots) {
+        if (isPathInsideRoot(resolved, excluded)) {
+          insideExcluded = true
+          break
+        }
+      }
+      if (insideExcluded) continue
       // oxlint-disable-next-line no-await-in-loop
       const info = await stat(resolved)
       if (!info.isFile() || (process.platform !== 'win32' && (info.mode & 0o111) === 0)) continue
@@ -552,4 +673,12 @@ async function findGit(cwd: string, signal: AbortSignal): Promise<string> {
     }
   }
   throw new Error('Git is required for protected file changes. Install Git and try again.')
+}
+
+async function findGit(
+  cwd: string,
+  signal: AbortSignal,
+  extraExcludeRoots?: readonly string[],
+): Promise<string> {
+  return resolveTrustedGitExecutable(cwd, signal, undefined, extraExcludeRoots)
 }

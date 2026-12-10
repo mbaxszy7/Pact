@@ -105,6 +105,7 @@ export function ProjectContextMenu({
   const reading = useRef(false)
   const refreshPending = useRef(false)
   const readGeneration = useRef(0)
+  const worktreeReadGeneration = useRef(0)
   const isVisible = useRef(visible)
   const actionPending = useRef(false)
   const feedbackTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
@@ -113,10 +114,18 @@ export function ProjectContextMenu({
 
   const refreshWorktrees = useCallback(async (): Promise<void> => {
     if (!canSwitchWorkspace || typeof window.pact?.listProjectWorktrees !== 'function') return
+    const generation = (worktreeReadGeneration.current += 1)
     setLoadingWorktrees(true)
     try {
       const result = await window.pact.listProjectWorktrees({ projectId })
-      if (!mounted.current || !result.ok) return
+      if (
+        !mounted.current ||
+        generation !== worktreeReadGeneration.current ||
+        !result.ok ||
+        result.value.projectId !== projectId
+      ) {
+        return
+      }
       setWorktreeOverview(result.value)
       setNewBaseRef(
         (current) => current || result.value.currentBranch || result.value.branches[0] || '',
@@ -124,7 +133,9 @@ export function ProjectContextMenu({
     } catch {
       // Non-fatal: folder/branch actions remain usable.
     } finally {
-      if (mounted.current) setLoadingWorktrees(false)
+      if (mounted.current && generation === worktreeReadGeneration.current) {
+        setLoadingWorktrees(false)
+      }
     }
   }, [canSwitchWorkspace, projectId])
 
@@ -293,7 +304,8 @@ export function ProjectContextMenu({
   const showWorktreeSwitcher =
     canSwitchWorkspace &&
     Boolean(onBindWorktree) &&
-    (worktreeOverview?.isGitRepo ?? (git !== undefined && git.state !== 'none'))
+    (worktreeOverview?.isGitRepo ??
+      (Boolean(worktree) || git?.state === 'branch' || git?.state === 'detached'))
   const preservedWorktrees = (worktreeOverview?.worktrees ?? []).filter(
     (item) => item.status === 'preserved' && !item.activeSessionId,
   )

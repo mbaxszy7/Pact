@@ -1,4 +1,5 @@
 import { existsSync, lstatSync } from 'node:fs'
+import { lstat } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, relative, resolve as resolvePath } from 'node:path'
 
 import type { AgentDelegationResolution, AgentPromptEnvelope } from '@pact/agent-runtime'
@@ -771,7 +772,9 @@ export class RoleDelegationCoordinator {
     parentSignal?.addEventListener('abort', onAbort, { once: true })
     const timer = setTimeout(() => controller.abort(), GIT_CHECK_TIMEOUT_MS)
     try {
-      await verifyGitWorktreeRoot(cwd, controller.signal)
+      const dirStat = await lstat(cwd)
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return false
+      await verifyGitWorktreeRoot(cwd, controller.signal, { allowSubdirectory: true })
       return true
     } catch {
       return false

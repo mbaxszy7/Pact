@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
@@ -7,6 +7,7 @@ import {
   CancellableSemaphore,
   isPathInsideRoot,
   readRepoDriverDisableArgs,
+  resolveTrustedGitExecutable,
   workspaceGit,
 } from './workspace-git'
 
@@ -84,4 +85,61 @@ it('treats double-dot-prefixed subdirectories as inside root while rejecting par
   expect(isPathInsideRoot('/repo', '/repo')).toBe(true)
   expect(isPathInsideRoot('/repo/../outside/git', '/repo')).toBe(false)
   expect(isPathInsideRoot('/other/git', '/repo')).toBe(false)
+})
+
+it('excludes repo-internal Git candidates outside a Monorepo subdirectory before spawning Git', async () => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'pact-git-trust-')))
+  try {
+    const repoRoot = join(base, 'monorepo')
+    const appDir = join(repoRoot, 'apps', 'web')
+    const repoToolsDir = join(repoRoot, 'tools', 'bin')
+    const externalBinDir = join(base, 'trusted-bin')
+    await mkdir(join(repoRoot, '.git'), { recursive: true })
+    await writeFile(join(repoRoot, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf8')
+    await mkdir(appDir, { recursive: true })
+    await mkdir(repoToolsDir, { recursive: true })
+    await mkdir(externalBinDir, { recursive: true })
+
+    const fakeRepoGit = join(repoToolsDir, process.platform === 'win32' ? 'git.exe' : 'git')
+    const trustedGit = join(externalBinDir, process.platform === 'win32' ? 'git.exe' : 'git')
+    await writeFile(fakeRepoGit, '#!/bin/sh\necho pwned\n', 'utf8')
+    await writeFile(trustedGit, '#!/bin/sh\necho trusted\n', 'utf8')
+    if (process.platform !== 'win32') {
+      await chmod(fakeRepoGit, 0o755)
+      await chmod(trustedGit, 0o755)
+    }
+
+    // Even when the repo-internal sibling candidate precedes the trusted binary, subdir discovery
+    // must climb to the enclosing `.git` marker and reject the repo-internal candidate.
+    const selected = await resolveTrustedGitExecutable(appDir, new AbortController().signal, [
+      fakeRepoGit,
+      trustedGit,
+    ])
+    expect(selected).toBe(await realpath(trustedGit))
+
+    // A decoy empty `.git` file inside the subdir must NOT prevent climbing to the outer repo root.
+    await writeFile(join(appDir, '.git'), 'not-a-gitdir-pointer\n', 'utf8')
+    const selectedWithDecoy = await resolveTrustedGitExecutable(
+      appDir,
+      new AbortController().signal,
+      [fakeRepoGit, trustedGit],
+    )
+    expect(selectedWithDecoy).toBe(await realpath(trustedGit))
+
+    // A linked worktree outside the main repo must STILL exclude executables inside its linked main repo.
+    const linkedWtDir = join(base, 'linked-wt')
+    const wtAdminDir = join(repoRoot, '.git', 'worktrees', 'wt1')
+    await mkdir(linkedWtDir, { recursive: true })
+    await mkdir(wtAdminDir, { recursive: true })
+    await writeFile(join(wtAdminDir, 'commondir'), '../..\n', 'utf8')
+    await writeFile(join(linkedWtDir, '.git'), `gitdir: ${wtAdminDir}\n`, 'utf8')
+    const selectedFromLinkedWt = await resolveTrustedGitExecutable(
+      linkedWtDir,
+      new AbortController().signal,
+      [fakeRepoGit, trustedGit],
+    )
+    expect(selectedFromLinkedWt).toBe(await realpath(trustedGit))
+  } finally {
+    await rm(base, { recursive: true, force: true })
+  }
 })

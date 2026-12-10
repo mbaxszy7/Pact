@@ -1,5 +1,6 @@
-import { and, asc, desc, eq, gt, inArray, lt, ne, or, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, gt, gte, inArray, lt, ne, or, sql } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
+import { dirname, sep } from 'node:path'
 
 import {
   SESSION_CHECKPOINT_PAGE_ITEMS,
@@ -1474,6 +1475,122 @@ export class WorkspaceChangesRepository {
       .where(and(eq(workspaceRestoreOps.root, root), ne(workspaceRestoreOps.status, 'completed')))
       .all()
       .some(matches)
+  }
+
+  /**
+   * Lists bounded distinct persisted recovery entries (`workspace_change_sets.state = 'recovery_required'`
+   * or incomplete `workspace_restore_ops`) at `root`, any strict ancestor of `root`, or any strict
+   * descendant of `root`, using existing `(root, state)` / `(root, status)` indexes.
+   * Sets `truncated: true` if any branch has more distinct roots than the bounded page so callers
+   * can fail closed instead of silently skipping valid recovery barriers behind stale entries.
+   */
+  listOverlappingRecoveryRoots(root: string): {
+    entries: Array<{ root: string; rootDevice: string | null; rootInode: string | null }>
+    truncated: boolean
+  } {
+    const ancestors: string[] = []
+    let cur = root
+    let ancestorsExhausted = false
+    for (let depth = 0; depth < 128; depth += 1) {
+      ancestors.push(cur)
+      const parent = dirname(cur)
+      if (parent === cur) break
+      cur = parent
+      if (depth === 127) {
+        ancestorsExhausted = true
+      }
+    }
+    const descendantPrefix = root.endsWith(sep) ? root : `${root}${sep}`
+    const descendantUpper =
+      descendantPrefix.slice(0, -1) +
+      String.fromCharCode(descendantPrefix.charCodeAt(descendantPrefix.length - 1) + 1)
+
+    const limitPerBranch = 64
+    const probeLimit = limitPerBranch + 1
+    const setFilter = and(
+      sql`NOT EXISTS (SELECT 1 FROM ${agentRuns} r WHERE r.id=${workspaceChangeSets.runId} AND r.fork_source_run_id IS NOT NULL)`,
+      eq(workspaceChangeSets.state, 'recovery_required'),
+    )
+    const setAncestorRows = this.database
+      .selectDistinct({
+        root: workspaceChangeSets.root,
+        rootDevice: workspaceChangeSets.rootDevice,
+        rootInode: workspaceChangeSets.rootInode,
+      })
+      .from(workspaceChangeSets)
+      .where(and(inArray(workspaceChangeSets.root, ancestors), setFilter))
+      .limit(probeLimit)
+      .all()
+    const setDescendantRows = this.database
+      .selectDistinct({
+        root: workspaceChangeSets.root,
+        rootDevice: workspaceChangeSets.rootDevice,
+        rootInode: workspaceChangeSets.rootInode,
+      })
+      .from(workspaceChangeSets)
+      .where(
+        and(
+          gte(workspaceChangeSets.root, descendantPrefix),
+          lt(workspaceChangeSets.root, descendantUpper),
+          setFilter,
+        ),
+      )
+      .limit(probeLimit)
+      .all()
+
+    const opAncestorRows = this.database
+      .selectDistinct({
+        root: workspaceRestoreOps.root,
+        rootDevice: workspaceRestoreOps.rootDevice,
+        rootInode: workspaceRestoreOps.rootInode,
+      })
+      .from(workspaceRestoreOps)
+      .where(
+        and(
+          inArray(workspaceRestoreOps.root, ancestors),
+          ne(workspaceRestoreOps.status, 'completed'),
+        ),
+      )
+      .limit(probeLimit)
+      .all()
+    const opDescendantRows = this.database
+      .selectDistinct({
+        root: workspaceRestoreOps.root,
+        rootDevice: workspaceRestoreOps.rootDevice,
+        rootInode: workspaceRestoreOps.rootInode,
+      })
+      .from(workspaceRestoreOps)
+      .where(
+        and(
+          gte(workspaceRestoreOps.root, descendantPrefix),
+          lt(workspaceRestoreOps.root, descendantUpper),
+          ne(workspaceRestoreOps.status, 'completed'),
+        ),
+      )
+      .limit(probeLimit)
+      .all()
+
+    const truncated =
+      ancestorsExhausted ||
+      setAncestorRows.length > limitPerBranch ||
+      setDescendantRows.length > limitPerBranch ||
+      opAncestorRows.length > limitPerBranch ||
+      opDescendantRows.length > limitPerBranch
+
+    const seen = new Set<string>()
+    const entries: Array<{ root: string; rootDevice: string | null; rootInode: string | null }> = []
+    for (const row of [
+      ...setAncestorRows.slice(0, limitPerBranch),
+      ...setDescendantRows.slice(0, limitPerBranch),
+      ...opAncestorRows.slice(0, limitPerBranch),
+      ...opDescendantRows.slice(0, limitPerBranch),
+    ]) {
+      const key = `${row.root}\0${row.rootDevice ?? ''}\0${row.rootInode ?? ''}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      entries.push(row)
+    }
+    return { entries, truncated }
   }
 
   private assertSessionInProject(sessionId: string, projectId: string, message: string): void {

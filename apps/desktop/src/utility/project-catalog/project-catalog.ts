@@ -32,9 +32,65 @@ import {
   defaultResolveSessionWorkspaceRoot,
   type SessionWorkspaceRootResolver,
 } from '../session-workspace/session-workspace-root'
+import { verifyGitWorktreeRoot } from '../workspace-changes/git-checkpoint-store'
 import { workspaceGit } from '../workspace-changes/workspace-git'
 
+const MAX_GIT_ANCESTOR_DEPTH = 128
+const PROJECT_KIND_DETECT_TIMEOUT_MS = 2_000
+const MAX_RECONCILE_PROJECTS = 64
+const RECONCILE_DEADLINE_MS = 2_000
+const PER_PROJECT_RECONCILE_MS = 500
+
 class ProjectDirectoryError extends Error {}
+
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    promise.catch(() => undefined)
+    return Promise.reject(signal.reason ?? new Error('Operation aborted.'))
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(signal.reason ?? new Error('Operation aborted.'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    void promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+        return undefined
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+        return undefined
+      },
+    )
+  })
+}
+
+async function findNearestGitMarker(
+  directoryPath: string,
+  signal?: AbortSignal,
+): Promise<'found' | 'none' | 'unavailable'> {
+  let ancestor = directoryPath
+  for (let depth = 0; depth < MAX_GIT_ANCESTOR_DEPTH; depth += 1) {
+    signal?.throwIfAborted()
+    try {
+      // oxlint-disable-next-line no-await-in-loop -- Inspect one nearest ancestor at a time; do not enumerate project files.
+      await stat(join(ancestor, '.git'))
+      return 'found'
+    } catch (error) {
+      if (!(error instanceof Error) || !('code' in error) || error.code !== 'ENOENT') {
+        return 'unavailable'
+      }
+    }
+    const parent = dirname(ancestor)
+    if (parent === ancestor) return 'none'
+    ancestor = parent
+    if (depth === MAX_GIT_ANCESTOR_DEPTH - 1) return 'unavailable'
+  }
+  return 'none'
+}
 
 export class ProjectCatalog {
   private contextRead:
@@ -44,6 +100,7 @@ export class ProjectCatalog {
         promise: Promise<RpcResult<ProjectContext>>
       }
     | undefined
+  private reconcileController: AbortController | undefined
   private disposed = false
 
   constructor(
@@ -237,6 +294,62 @@ export class ProjectCatalog {
   dispose(): void {
     this.disposed = true
     this.contextRead?.controller.abort()
+    this.reconcileController?.abort()
+  }
+
+  /**
+   * Bounded startup calibration: upgrades persisted `'directory'` Projects that live inside a Git
+   * working tree (e.g. Monorepo subdirectories added before Subtree-Scoped Git support) to `'git'`.
+   * Best-effort and strictly bounded so slow or offline mounts never block utility startup.
+   */
+  async reconcileProjectKinds(): Promise<number> {
+    if (this.disposed) return 0
+    const candidates = this.repository.listDirectoryProjects(MAX_RECONCILE_PROJECTS)
+    if (candidates.length === 0) return 0
+
+    const controller = new AbortController()
+    this.reconcileController = controller
+    const deadline = setTimeout(() => controller.abort(), RECONCILE_DEADLINE_MS)
+    let upgraded = 0
+    try {
+      for (const project of candidates) {
+        if (this.disposed || controller.signal.aborted) break
+        const itemController = new AbortController()
+        const onOuterAbort = (): void => itemController.abort(controller.signal.reason)
+        controller.signal.addEventListener('abort', onOuterAbort, { once: true })
+        const itemTimer = setTimeout(() => itemController.abort(), PER_PROJECT_RECONCILE_MS)
+        try {
+          // Race against itemController.signal so hung libuv fs calls on offline SMB/NFS mounts
+          // cannot stall utility startup past the bounded per-project or total startup budget.
+          // oxlint-disable-next-line no-await-in-loop -- Bounded sequential startup calibration avoids saturating Git slots.
+          const detected = await raceWithAbort(
+            (async () => {
+              const canonicalPath = await realpath(project.directoryPath)
+              if (canonicalPath !== project.directoryPath) return 'directory' as const
+              return await ProjectCatalog.detectProjectKind(canonicalPath, itemController.signal)
+            })(),
+            itemController.signal,
+          )
+          if (
+            detected === 'git' &&
+            !this.disposed &&
+            !controller.signal.aborted &&
+            !itemController.signal.aborted
+          ) {
+            if (this.repository.updateKind(project.id, 'git')) upgraded += 1
+          }
+        } catch {
+          // Ignore unavailable/offline folders or per-item timeouts during best-effort calibration.
+        } finally {
+          clearTimeout(itemTimer)
+          controller.signal.removeEventListener('abort', onOuterAbort)
+        }
+      }
+    } finally {
+      clearTimeout(deadline)
+      if (this.reconcileController === controller) this.reconcileController = undefined
+    }
+    return upgraded
   }
 
   private async inspectContext(
@@ -264,30 +377,10 @@ export class ProjectCatalog {
         throw new Error('Project directory changed.')
       signal.throwIfAborted()
       let git: ProjectContext['git'] = { state: 'none' }
-      // Branch metadata follows the containing repository, while the registered
-      // Project remains the exact user-selected directory with its original kind.
-      let ancestor = directoryPath
-      let repositoryFound = false
-      for (let depth = 0; depth < 128; depth += 1) {
-        signal.throwIfAborted()
-        try {
-          // oxlint-disable-next-line no-await-in-loop -- Inspect one nearest ancestor at a time; do not enumerate project files.
-          await stat(join(ancestor, '.git'))
-          repositoryFound = true
-          break
-        } catch (error) {
-          if (!(error instanceof Error) || !('code' in error) || error.code !== 'ENOENT') {
-            git = { state: 'unavailable' }
-            break
-          }
-        }
-        const parent = dirname(ancestor)
-        if (parent === ancestor) break
-        ancestor = parent
-        if (depth === 127) git = { state: 'unavailable' }
-      }
+      const marker = await findNearestGitMarker(directoryPath, signal)
+      if (marker === 'unavailable') git = { state: 'unavailable' }
       signal.throwIfAborted()
-      if (repositoryFound) {
+      if (marker === 'found') {
         try {
           const branch = await workspaceGit(
             ['symbolic-ref', '--quiet', '--short', 'HEAD'],
@@ -437,12 +530,26 @@ export class ProjectCatalog {
     }
   }
 
-  private static async detectProjectKind(directoryPath: string): Promise<ProjectKind> {
+  private static async detectProjectKind(
+    directoryPath: string,
+    parentSignal?: AbortSignal,
+  ): Promise<ProjectKind> {
+    const marker = await findNearestGitMarker(directoryPath, parentSignal)
+    if (marker !== 'found') return 'directory'
+
+    const controller = new AbortController()
+    const onParentAbort = (): void => controller.abort(parentSignal?.reason)
+    if (parentSignal?.aborted) return 'directory'
+    parentSignal?.addEventListener('abort', onParentAbort, { once: true })
+    const timer = setTimeout(() => controller.abort(), PROJECT_KIND_DETECT_TIMEOUT_MS)
     try {
-      await stat(join(directoryPath, '.git'))
+      await verifyGitWorktreeRoot(directoryPath, controller.signal, { allowSubdirectory: true })
       return 'git'
     } catch {
       return 'directory'
+    } finally {
+      clearTimeout(timer)
+      parentSignal?.removeEventListener('abort', onParentAbort)
     }
   }
 }
