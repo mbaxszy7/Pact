@@ -362,9 +362,15 @@ export class ConversationAdmissionGate {
     for (const entry of rebuildOperations) {
       if (entry.roleId) roleTargets.set(entry.roleId, entry.agentId)
     }
+    // Short-circuit per-role / per-agent unacknowledged queries when the session has zero
+    // unacknowledged runs (since role/agent predicates only narrow this exact query).
+    const anyUnacknowledged = this.core.conversations.unacknowledgedNativeRun(sessionId)
+    addRun(anyUnacknowledged)
     for (const [roleId, agentId] of roleTargets) {
       const context = contexts.find((item) => (item.roleId ?? LEAD_ROLE_ID) === roleId)
-      addRun(this.core.conversations.unacknowledgedNativeRun(sessionId, agentId, roleId))
+      if (anyUnacknowledged) {
+        addRun(this.core.conversations.unacknowledgedNativeRun(sessionId, agentId, roleId))
+      }
       addRun(
         this.core.conversations.latestAgentRun(
           sessionId,
@@ -376,10 +382,11 @@ export class ConversationAdmissionGate {
     }
     for (const agentId of AGENTS) {
       const context = contexts.find((item) => item.agentId === agentId)
-      addRun(this.core.conversations.unacknowledgedNativeRun(sessionId, agentId))
+      if (anyUnacknowledged) {
+        addRun(this.core.conversations.unacknowledgedNativeRun(sessionId, agentId))
+      }
       addRun(this.core.conversations.latestAgentRun(sessionId, agentId, context?.bindingGeneration))
     }
-    addRun(this.core.conversations.unacknowledgedNativeRun(sessionId))
     addRun(this.core.conversations.unsettledColdNativeRun(sessionId))
     const activeSessionExecutions = this.core.activeExecutions.forSession(sessionId)
     for (const activeExecution of activeSessionExecutions) {

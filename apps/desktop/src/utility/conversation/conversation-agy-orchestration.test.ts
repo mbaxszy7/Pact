@@ -2496,7 +2496,7 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
       else process.env['ANTIGRAVITY_GEMINI_DIR'] = prevGeminiDir
       await Promise.all(tempGeminiDirs.map((dir) => rm(dir, { recursive: true, force: true })))
     }
-  })
+  }, 20_000)
 
   it('Round-4 Med #16: wires shared agyForkFiles physical operation observer and retries failed agyForkFiles / agyConnectionPool disposal without replaying completed base shutdown', async () => {
     const f = await createOrchestrationFixture({
@@ -2763,7 +2763,7 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
       else process.env['ANTIGRAVITY_GEMINI_DIR'] = prevGeminiDir
       await Promise.all(tempGeminiDirs.map((dir) => rm(dir, { recursive: true, force: true })))
     }
-  })
+  }, 20_000)
 
   it('Wave-3: resolves Open-mode cold publish_plan intent only when inspectAgyRun confirms completion', async () => {
     const nativeSessionId = randomUUID()

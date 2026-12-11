@@ -1261,6 +1261,11 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       advisorAgent: 'claude',
       extraRoles,
     })
+    // This benchmark measures SQLite enqueue + loopback MCP round-trip latency directly;
+    // dispose the unused Conversation orchestrator before seeding so its startup
+    // schedulePendingRoutedContinuations() recovery does not auto-dispatch mock specialist
+    // and Lead-resume runs for the 30 synthetic SQLite-bench delegations during the MCP loop.
+    await f.flow.dispose()
 
     // Seed representative history (40 turns = 80 messages)
     const currentCommentsRev = () => {
