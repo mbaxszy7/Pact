@@ -93,7 +93,9 @@ export interface ConversationTranscriptRow {
 export interface EditorialMessageItemProps {
   row: ConversationTranscriptRow
   rows: readonly ConversationTranscriptRow[]
-  compactBottom?: boolean | undefined
+  suppressInlineActions?: boolean | undefined
+  turnFooterMessage?: ConversationViewProjection['messages'][number] | undefined
+  turnActionsVisible?: boolean | undefined
   session: CollaborationSession
   snapshot?: ConversationViewProjection | undefined
   history: ConversationHistoryControls
@@ -297,7 +299,9 @@ function formatExpertRowMeta(
 export function EditorialMessageItem({
   row,
   rows,
-  compactBottom = false,
+  suppressInlineActions = false,
+  turnFooterMessage,
+  turnActionsVisible = false,
   session,
   snapshot,
   history,
@@ -357,9 +361,58 @@ export function EditorialMessageItem({
   const { t } = useI18n()
   const { message } = row
   const placeholderRun = row.run ?? activeRun
+  const forkDisabled =
+    snapshot?.forkBlocked !== false || sending || stopping || responseInProgress || loading
+  const turnFooterElement = turnFooterMessage
+    ? (() => {
+        const footerRun = turnFooterMessage.runId
+          ? runsById.get(turnFooterMessage.runId)
+          : undefined
+        const footerMeta = history.window?.messageMeta[turnFooterMessage.id]
+        const footerIsLastInRun =
+          !turnFooterMessage.runId ||
+          activityOwnerMessageByRun.get(turnFooterMessage.runId) === turnFooterMessage.id
+        const footerSpeaker = resolveDirectRoleCrestLabel(
+          {
+            roleId: turnFooterMessage.roleId ?? footerRun?.roleId ?? LEAD_ROLE_ID,
+            roleDisplayName: turnFooterMessage.roleDisplayName ?? footerRun?.roleDisplayName,
+            roleSlug: turnFooterMessage.roleSlug ?? footerRun?.roleSlug,
+          },
+          t,
+        )
+        return (
+          <MessageHoverActions
+            messageId={turnFooterMessage.id}
+            content={turnFooterMessage.content}
+            longMessage={Boolean(footerMeta?.oversized)}
+            createdAt={turnFooterMessage.createdAt}
+            speaker={footerSpeaker}
+            isUser={false}
+            cardAttached
+            forceVisible={turnActionsVisible}
+            copyResult={
+              copyFeedback?.messageId === turnFooterMessage.id ? copyFeedback.result : undefined
+            }
+            onCopy={onCopyMessage}
+            onFork={
+              isMessageForkEligible({
+                message: turnFooterMessage,
+                messageRun: footerRun,
+                isLastAssistantInRun: footerIsLastInRun,
+                isSideChat,
+                canFork,
+              })
+                ? onRequestFork
+                : undefined
+            }
+            forkDisabled={forkDisabled}
+          />
+        )
+      })()
+    : null
 
   if (row.fanout) {
-    return (
+    const card = (
       <ParallelFanoutCard
         batchId={row.fanout.batchId}
         entries={row.fanout.entries}
@@ -369,10 +422,26 @@ export function EditorialMessageItem({
         onStopSpecialist={onStopSpecialistRun}
       />
     )
+    return turnFooterElement ? (
+      <div className="group/message flex w-full min-w-0 flex-col">
+        {card}
+        {turnFooterElement}
+      </div>
+    ) : (
+      card
+    )
   }
 
   if (row.preStartDelegation) {
-    return <PreStartDelegationRow delegation={row.preStartDelegation} />
+    const card = <PreStartDelegationRow delegation={row.preStartDelegation} />
+    return turnFooterElement ? (
+      <div className="group/message flex w-full min-w-0 flex-col">
+        {card}
+        {turnFooterElement}
+      </div>
+    ) : (
+      card
+    )
   }
 
   if (row.postSteerTailRun) {
@@ -389,12 +458,8 @@ export function EditorialMessageItem({
       : isInterruptedOrFailed
         ? 'interrupted'
         : 'completed'
-    return (
-      <article
-        className="flex w-full min-w-0 flex-col gap-2"
-        data-pact-post-steer-tail={tailRun.id}
-        data-pact-speaker={tailRun.agentId}
-      >
+    const tailBody = (
+      <>
         {tailSummary || tailActivities.length > 0 ? (
           <RunWorkLog
             runId={tailRun.id}
@@ -433,6 +498,20 @@ export function EditorialMessageItem({
             </span>
           </div>
         ) : null}
+      </>
+    )
+    return (
+      <article
+        className={`flex w-full min-w-0 flex-col ${turnFooterElement ? 'group/message' : 'gap-2'}`}
+        data-pact-post-steer-tail={tailRun.id}
+        data-pact-speaker={tailRun.agentId}
+      >
+        {turnFooterElement ? (
+          <div className="flex w-full min-w-0 flex-col gap-2">{tailBody}</div>
+        ) : (
+          tailBody
+        )}
+        {turnFooterElement}
       </article>
     )
   }
@@ -447,7 +526,10 @@ export function EditorialMessageItem({
       ),
     )
     return (
-      <article className="flex w-full min-w-0 flex-col" data-pact-change-run-id={run.id}>
+      <article
+        className={`flex w-full min-w-0 flex-col ${turnFooterElement ? 'group/message' : ''}`}
+        data-pact-change-run-id={run.id}
+      >
         {!changesRunActive && changesProgressSteps && !changesHasAssistantMessage ? (
           <div className="mb-2">
             <RunWorkLog
@@ -495,6 +577,7 @@ export function EditorialMessageItem({
             collaborationRevision={snapshot?.collaborationRevision}
           />
         ) : null}
+        {turnFooterElement}
       </article>
     )
   }
@@ -537,7 +620,7 @@ export function EditorialMessageItem({
       )
       return (
         <article
-          className="flex w-full min-w-0 flex-col"
+          className={`flex w-full min-w-0 flex-col ${turnFooterElement ? 'group/message' : ''}`}
           data-pact-speaker={placeholderRun.agentId}
           data-pact-expert-row={placeholderRun.roleSlug ?? placeholderRun.roleId ?? 'specialist'}
         >
@@ -570,6 +653,7 @@ export function EditorialMessageItem({
               onRead={onBeginDetailRead}
             />
           </DelegatedExpertRow>
+          {turnFooterElement}
         </article>
       )
     }
@@ -582,7 +666,10 @@ export function EditorialMessageItem({
       t,
     )
     return (
-      <article className="flex w-full min-w-0 flex-col" data-pact-speaker={placeholderRun.agentId}>
+      <article
+        className={`flex w-full min-w-0 flex-col ${turnFooterElement ? 'group/message' : ''}`}
+        data-pact-speaker={placeholderRun.agentId}
+      >
         <div className="min-w-0 w-full">
           <div className="rounded-message px-0.5 py-0.5" data-pact-message-bubble>
             <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-caption">
@@ -662,6 +749,7 @@ export function EditorialMessageItem({
             collaborationRevision={snapshot?.collaborationRevision}
           />
         ) : null}
+        {turnFooterElement}
       </article>
     )
   }
@@ -927,7 +1015,7 @@ export function EditorialMessageItem({
     return (
       <article
         tabIndex={-1}
-        className="flex w-full min-w-0 flex-col"
+        className={`flex w-full min-w-0 flex-col ${turnFooterElement ? 'group/message' : ''}`}
         data-pact-speaker={resolvedAgentId ?? 'codex'}
         data-pact-message-id={message.id}
         data-pact-expert-row={message.roleSlug ?? messageRun?.roleSlug ?? resolvedRoleId}
@@ -1003,6 +1091,7 @@ export function EditorialMessageItem({
           ) : null}
           {messageRun ? renderRecordingWarning(messageRun, t) : null}
         </DelegatedExpertRow>
+        {turnFooterElement}
       </article>
     )
   }
@@ -1302,35 +1391,32 @@ export function EditorialMessageItem({
             <MessageResponseIndicator agentId={pendingPeerAgentId} />
           ) : null}
 
-          <MessageHoverActions
-            messageId={message.id}
-            content={visibleContent}
-            longMessage={Boolean(messageMeta?.oversized)}
-            createdAt={message.createdAt}
-            speaker={speaker}
-            isUser={isUser}
-            compact={compactBottom || hasLiveBottomRow}
-            copyResult={copyFeedback?.messageId === message.id ? copyFeedback.result : undefined}
-            onCopy={onCopyMessage}
-            onFork={
-              isMessageForkEligible({
-                message,
-                messageRun,
-                isLastAssistantInRun,
-                isSideChat,
-                canFork,
-              })
-                ? onRequestFork
-                : undefined
-            }
-            forkDisabled={
-              snapshot?.forkBlocked !== false ||
-              sending ||
-              stopping ||
-              responseInProgress ||
-              loading
-            }
-          />
+          {!suppressInlineActions ? (
+            <MessageHoverActions
+              messageId={message.id}
+              content={visibleContent}
+              longMessage={Boolean(messageMeta?.oversized)}
+              createdAt={message.createdAt}
+              speaker={speaker}
+              isUser={isUser}
+              compact={hasLiveBottomRow}
+              forceVisible={!isUser && turnActionsVisible}
+              copyResult={copyFeedback?.messageId === message.id ? copyFeedback.result : undefined}
+              onCopy={onCopyMessage}
+              onFork={
+                isMessageForkEligible({
+                  message,
+                  messageRun,
+                  isLastAssistantInRun,
+                  isSideChat,
+                  canFork,
+                })
+                  ? onRequestFork
+                  : undefined
+              }
+              forkDisabled={forkDisabled}
+            />
+          ) : null}
         </div>
       </div>
 
@@ -1789,6 +1875,8 @@ const MessageHoverActions = memo(function MessageHoverActions({
   speaker,
   isUser,
   compact = false,
+  cardAttached = false,
+  forceVisible = false,
   copyResult,
   onCopy,
   onFork,
@@ -1801,6 +1889,8 @@ const MessageHoverActions = memo(function MessageHoverActions({
   speaker: string
   isUser: boolean
   compact?: boolean | undefined
+  cardAttached?: boolean | undefined
+  forceVisible?: boolean | undefined
   copyResult: 'copying' | 'copied' | 'failed' | undefined
   onCopy: (messageId: string, content: string) => Promise<void>
   onFork?: ((messageId: string) => void) | undefined
@@ -1820,10 +1910,17 @@ const MessageHoverActions = memo(function MessageHoverActions({
           : isUser
             ? t('conversation.message.copy_yours')
             : t('conversation.message.copy_speaker', { speaker })
+  const spacingClass = cardAttached ? 'mt-1.5 h-6 pl-0.5' : compact ? 'mt-0.5 h-5' : 'mt-1 h-6'
+  const focusRevealClass = cardAttached
+    ? 'group-has-[:focus-visible]/message:delay-0 group-has-[:focus-visible]/message:opacity-100'
+    : 'group-focus-within/message:delay-0 group-focus-within/message:opacity-100'
+  const visibilityClass = forceVisible
+    ? 'delay-0 opacity-100'
+    : `delay-150 opacity-0 group-hover/message:delay-0 group-hover/message:opacity-100 ${focusRevealClass}`
 
   return (
     <div
-      className={`pointer-events-none flex shrink-0 items-center gap-1 whitespace-nowrap text-caption text-tertiary opacity-0 transition-opacity delay-150 duration-[160ms] ease-out-pact group-hover/message:delay-0 group-hover/message:opacity-100 group-focus-within/message:delay-0 group-focus-within/message:opacity-100 [@media(hover:none)]:opacity-100 ${compact ? 'mt-0.5 h-5' : 'mt-1 h-6'} ${isUser ? 'self-end' : 'self-start'}`}
+      className={`pointer-events-none flex shrink-0 items-center gap-1 whitespace-nowrap text-caption text-tertiary transition-opacity duration-[160ms] ease-out-pact [@media(hover:none)]:opacity-100 ${visibilityClass} ${spacingClass} ${isUser ? 'self-end' : 'self-start'}`}
       data-pact-message-actions
     >
       <time dateTime={createdAt} title={fullDate} aria-label={fullDate} className="tabular-nums">

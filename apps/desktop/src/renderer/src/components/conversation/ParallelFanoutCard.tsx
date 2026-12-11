@@ -194,7 +194,7 @@ export function ParallelFanoutCard({
       aria-label={t('conversation.fanout.card_aria')}
       data-pact-fanout-card={batchId}
       data-pact-fanout-state={allSettled ? 'settled' : 'running'}
-      className="my-2 overflow-hidden rounded-panel border border-border bg-surface-raised/85 shadow-xs"
+      className="overflow-hidden rounded-panel border border-border bg-surface-raised/85 shadow-xs"
     >
       <div className="flex items-center justify-between gap-2 px-3.5 py-2.5">
         <button
