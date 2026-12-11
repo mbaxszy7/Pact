@@ -1,5 +1,6 @@
 import type { DiagnosticEvent } from '@pact/contracts/diagnostics'
 
+import type { MacSigningKind } from '../application-identity'
 import type { RendererTrust } from '../renderer-trust'
 import type { UtilityProcessClient } from '../utility-process/client'
 import type { AppearanceController } from './appearance/controller'
@@ -41,6 +42,7 @@ export function registerDesktopModules(
   lastExitNotice: NativeLastExitNoticeStore = createNativeLastExitNoticeStore(':memory:'),
   locale?: LocaleController,
   userDataDir?: string,
+  macSigning?: MacSigningKind,
 ): () => void {
   const getLocale = (): 'en' | 'zh-Hans' => locale?.getEffectiveLocale() ?? 'en'
   const runtimePreparation = createRuntimePreparationController(
@@ -64,6 +66,7 @@ export function registerDesktopModules(
   const remoteHostService = userDataDir
     ? new RemoteHostService({
         userDataDir,
+        macSigning,
         utilityClient,
         onRemoteInterestsChanged: (sessionIds) =>
           conversationRef?.setRemoteInterests(sessionIds) ??

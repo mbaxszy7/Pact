@@ -68,6 +68,7 @@ import {
   verifyTranscriptSignature,
 } from '@pact/remote-relay/crypto'
 
+import type { MacSigningKind } from '../../application-identity'
 import type { UtilityProcessClient } from '../../utility-process/client'
 
 import { RemoteControlStore, type SecretStorageAdapter } from './remote-control-store'
@@ -166,6 +167,7 @@ interface ActivePeerSession {
 export interface RemoteHostServiceOptions {
   readonly userDataDir: string
   readonly utilityClient: UtilityProcessClient
+  readonly macSigning?: MacSigningKind | undefined
   readonly secretStorage?: SecretStorageAdapter | undefined
   readonly powerSave?: PowerSaveAdapter | undefined
   readonly hostDeviceName?: string | undefined
@@ -232,6 +234,7 @@ export class RemoteHostService {
   constructor(options: RemoteHostServiceOptions) {
     this.store = new RemoteControlStore({
       userDataDir: options.userDataDir,
+      macSigning: options.macSigning,
       secretStorage: options.secretStorage,
       hostDeviceName: options.hostDeviceName,
       hostPlatform: options.hostPlatform,
@@ -395,7 +398,7 @@ export class RemoteHostService {
       !input.clearRelayToken &&
       input.relayToken === undefined &&
       sameOrigin &&
-      existing.hasEncryptedRelayToken &&
+      existing.hasPersistedRelayToken &&
       !existing.relayToken
     // Never send a previously saved Bearer token to a different Relay origin during probing or reconnect.
     const nextToken = input.clearRelayToken
@@ -741,12 +744,21 @@ export class RemoteHostService {
    * confirmation, verifies Host's signed + MAC-authenticated `pair.decision`, and persists Host.
    */
   pairWithHost(rawCode: string): RpcResult<RemoteControlStatus> {
-    this.store.ensureSecretsUnlocked()
+    const unlocked = this.store.ensureSecretsUnlocked()
     const snap = this.store.getSnapshot()
     if (!snap.relayUrl || !snap.relayOrigin) {
       return {
         ok: false,
         error: { code: 'VALIDATION', message: 'Configure your relay server first.' },
+      }
+    }
+    if (!unlocked) {
+      return {
+        ok: false,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE',
+          message: 'Remote credentials could not be unlocked.',
+        },
       }
     }
     const parsedCode = parsePairingCode(rawCode)
@@ -1236,9 +1248,16 @@ export class RemoteHostService {
 
   private connectHostRelay(): void {
     if (this.disposed) return
-    this.store.ensureSecretsUnlocked()
+    const unlocked = this.store.ensureSecretsUnlocked()
     const snap = this.store.getSnapshot()
     if (!snap.relayUrl || !snap.hostEnabled) return
+    if (!unlocked) {
+      this.relayConnected = false
+      this.relayErrorCode = 'unauthorized'
+      this.haltReconnect = true
+      this.emitStatus()
+      return
+    }
     if (
       this.hostWs &&
       (this.hostWs.readyState === WebSocket.OPEN || this.hostWs.readyState === WebSocket.CONNECTING)

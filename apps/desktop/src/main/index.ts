@@ -274,6 +274,7 @@ async function bootstrap(): Promise<void> {
     lastExitNotice,
     localeSettings,
     app.getPath('userData'),
+    identity.macSigning,
   )
 
   app.on('browser-window-created', (_, window) => {

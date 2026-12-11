@@ -104,6 +104,65 @@ for (const profile of ['development-ci', 'production-ci'] as const) {
   })
 }
 
+it('rejects invalid macSigning in distribution metadata', () => {
+  const value = metadata('production-ci')
+  const identity = identities['production-ci']
+  writeFileSync(
+    join(native.root, 'package.json'),
+    JSON.stringify({
+      ...value,
+      pactDistribution: {
+        channel: 'stable',
+        appId: identity.appId,
+        productName: identity.name,
+        smokeProtocolVersion: 2,
+        platform: process.platform,
+        arch: process.arch,
+        sourceSha: 'b'.repeat(40),
+        buildNumber: '42',
+        macSigning: 'invalid-signing',
+      },
+    }),
+  )
+  expect(() => resolveApplicationIdentity()).toThrow(/signing identity is invalid/iu)
+})
+
+it.skipIf(process.platform !== 'darwin')(
+  'exposes macSigning from distribution metadata on macOS',
+  () => {
+    const value = metadata('production-ci')
+    const identity = identities['production-ci']
+    const baseDistribution = {
+      channel: 'stable',
+      appId: identity.appId,
+      productName: identity.name,
+      smokeProtocolVersion: 2,
+      platform: process.platform,
+      arch: process.arch,
+      sourceSha: 'b'.repeat(40),
+      buildNumber: '42',
+    }
+
+    writeFileSync(
+      join(native.root, 'package.json'),
+      JSON.stringify({
+        ...value,
+        pactDistribution: { ...baseDistribution, macSigning: 'ad-hoc' },
+      }),
+    )
+    expect(resolveApplicationIdentity().macSigning).toBe('ad-hoc')
+
+    writeFileSync(
+      join(native.root, 'package.json'),
+      JSON.stringify({
+        ...value,
+        pactDistribution: { ...baseDistribution, macSigning: 'developer-id' },
+      }),
+    )
+    expect(resolveApplicationIdentity().macSigning).toBe('developer-id')
+  },
+)
+
 it('retains local Production metadata and its existing default paths', () => {
   metadata('production-local')
   const identity = resolveApplicationIdentity()
