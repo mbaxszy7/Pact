@@ -4,7 +4,6 @@ import type {
   ConversationGetInput,
   ConversationPage,
   ConversationPatch,
-  ConversationSnapshotView,
   NativePermissionRequest,
   RpcResult,
   RuntimeAgentId,
@@ -29,6 +28,7 @@ import {
   type NativeInputDraft,
 } from './conversation-draft-helpers'
 import {
+  activitySegmentKey,
   closeRunArtifacts as closeWindowRunArtifacts,
   conversationWindowStartOrder,
   isRunResponseComplete,
@@ -38,11 +38,13 @@ import {
   mergeRunArtifactPage,
   mergeSentComments,
   nativeInputRequests,
+  pruneResidentActivityState,
   windowFromPage,
   withCommentError,
   type ActivityBodySource,
   type ConversationWindow,
   type ExpandedActivityBody,
+  type ResidentActivitySegment,
 } from './conversation-window'
 
 export interface ConversationReadTransport {
@@ -63,7 +65,7 @@ export interface ConversationProjectionSnapshot {
   readonly readingPositionLost: boolean
   readonly readPending: boolean
   readonly loadingPage: boolean
-  readonly loadingActivityRunId: string | undefined
+  readonly loadingActivityKey: string | undefined
   readonly draftLimitExceeded: boolean
   readonly draftPageAfter: number | undefined
   readonly draftHasMore: boolean
@@ -74,7 +76,9 @@ export interface ConversationProjectionSnapshot {
   readonly commentPages: Record<string, { hasMore: boolean; hasEarlier: boolean }>
   readonly loadingCommentsFor: string | undefined
   readonly pageError: string | undefined
-  readonly activityError: { runId: string; message: string } | undefined
+  readonly activityError:
+    | { key: string; runId: string; segmentOrdinal: number; message: string }
+    | undefined
   readonly historyResyncToken: number
   readonly gapRecoveryPending: boolean
   readonly loadingArtifacts:
@@ -123,6 +127,8 @@ interface InitialPatchBuffer {
   readonly sessionId: string
   readonly generation: number
   readonly startedIncarnation: string | undefined
+  readonly startedNavigationGeneration: number
+  readonly aroundMessageId: string | undefined
   patches: ConversationPatch[]
   bytes: number
   overflow: boolean
@@ -182,14 +188,10 @@ export class ConversationProjectionController {
 
   private window: ConversationWindow | undefined
   private readingMessageId: string | undefined
-  private snapshotView: ConversationSnapshotView | undefined
-  private preserveRunId: string | undefined
-  private snapshotViewGeneration = 0
-  private snapshotFoldGuard: (() => boolean) | undefined
   private readingPositionLost = false
   private readPending = true
   private loadingPage = false
-  private loadingActivityRunId: string | undefined
+  private loadingActivityKey: string | undefined
   private draftLimitExceeded = false
   private draftPageAfter: number | undefined
   private draftHasMore = false
@@ -202,7 +204,9 @@ export class ConversationProjectionController {
   private commentPages: Record<string, { hasMore: boolean; hasEarlier: boolean }> = {}
   private loadingCommentsFor: string | undefined
   private pageError: string | undefined
-  private activityError: { runId: string; message: string } | undefined
+  private activityError:
+    | { key: string; runId: string; segmentOrdinal: number; message: string }
+    | undefined
   private historyResyncToken = 0
   private gapRecoveryPending = false
   private gapRecoveryActive = false
@@ -223,6 +227,7 @@ export class ConversationProjectionController {
   private nativeInputDrafts: Record<string, NativeInputDraft> = {}
 
   private requestGeneration = 0
+  private navigationGeneration = 0
   private resyncGeneration = 0
   private interestGeneration = 0
   private bodyRequestGeneration = 0
@@ -232,7 +237,13 @@ export class ConversationProjectionController {
     | { messageId?: string | undefined; historicalSource: boolean }
     | undefined
   private activityInFlight: string | undefined
-  private pendingActivityRun: string | undefined
+  private activityTransportOwnerId = 0
+  private pendingActivityLoads: Array<{
+    readonly key: string
+    readonly runId: string
+    readonly segmentOrdinal: number
+    readonly automatic: boolean
+  }> = []
   private activityRequestId = 0
   private artifactRequest: AbortController | undefined
   private initialPatches: InitialPatchBuffer | undefined
@@ -381,6 +392,7 @@ export class ConversationProjectionController {
       this.clearInitialPatches()
     }
     this.requestGeneration += 1
+    this.navigationGeneration += 1
     this.artifactRequest?.abort()
     this.artifactRequest = undefined
     this.cancelActiveDraftFetch()
@@ -393,13 +405,11 @@ export class ConversationProjectionController {
     this.artifactError = undefined
     this.window = undefined
     this.readingMessageId = undefined
-    this.snapshotView = undefined
-    this.preserveRunId = undefined
     this.readingPositionLost = false
     this.readPending = true
     this.clearNativeInputDraftsInternal()
     this.loadingPage = false
-    this.loadingActivityRunId = undefined
+    this.loadingActivityKey = undefined
     this.draftLimitExceeded = false
     this.draftPageAfter = undefined
     this.draftHasMore = false
@@ -420,8 +430,8 @@ export class ConversationProjectionController {
     this.gapRecoveryBudget = undefined
     this.pageInFlight = false
     this.pendingAroundMessage = undefined
-    this.activityInFlight = undefined
-    this.pendingActivityRun = undefined
+    // Keep physical `activityInFlight` transport slot owned until the in-flight RPC settles in `finally`.
+    this.pendingActivityLoads = []
     this.activityRequestId += 1
     this.emit()
   }
@@ -430,6 +440,7 @@ export class ConversationProjectionController {
     this.cancelActiveInitialRead()
     this.clearInitialPatches()
     this.requestGeneration += 1
+    this.navigationGeneration += 1
     this.artifactRequest?.abort()
     this.artifactRequest = undefined
     this.cancelActiveDraftFetch()
@@ -445,12 +456,12 @@ export class ConversationProjectionController {
     this.gapRecoveryActive = false
     this.gapRecoveryExhausted = false
     this.gapRecoveryBudget = undefined
-    this.activityInFlight = undefined
-    this.pendingActivityRun = undefined
+    // Keep physical `activityInFlight` transport slot owned until the in-flight RPC settles in `finally`.
+    this.pendingActivityLoads = []
     this.pendingAroundMessage = undefined
     this.loadingPage = false
     this.readPending = true
-    this.loadingActivityRunId = undefined
+    this.loadingActivityKey = undefined
     this.emit()
     if (!this.callbacks.disableAutoInterest) {
       void this.transport
@@ -469,11 +480,11 @@ export class ConversationProjectionController {
     this.cancelActiveInitialRead()
     const targetSessionId = this.sessionId
     const generation = ++this.interestGeneration
-    const snapshotViewGeneration = this.snapshotViewGeneration
     const startedIncarnation =
       this.window && this.window.view.sessionId === targetSessionId
         ? this.window.view.observation.incarnation
         : undefined
+    const startedNavigationGeneration = this.navigationGeneration
     const aroundMessageId = this.readingMessageId
     const historicalSource = Boolean(
       aroundMessageId && this.window?.sourceMessageId === aroundMessageId,
@@ -483,6 +494,8 @@ export class ConversationProjectionController {
       sessionId: targetSessionId ?? '',
       generation,
       startedIncarnation,
+      startedNavigationGeneration,
+      aroundMessageId,
       patches: [],
       bytes: 0,
       overflow: false,
@@ -536,8 +549,7 @@ export class ConversationProjectionController {
         cancelled ||
         expired ||
         !this.projectionActive ||
-        this.initialPatches?.generation !== generation ||
-        snapshotViewGeneration !== this.snapshotViewGeneration
+        this.initialPatches?.generation !== generation
       ) {
         throw new DOMException('Conversation read cancelled.', 'AbortError')
       }
@@ -562,8 +574,6 @@ export class ConversationProjectionController {
       let result = await this.transport.getConversation({
         sessionId: targetSessionId ?? '',
         scope: 'messages',
-        ...(this.snapshotView ? { snapshotView: this.snapshotView } : {}),
-        ...(this.preserveRunId ? { preserveRunId: this.preserveRunId } : {}),
         ...(aroundMessageId
           ? {
               aroundMessageId,
@@ -574,6 +584,7 @@ export class ConversationProjectionController {
       checkCurrent()
       if (
         !result.ok &&
+        this.navigationGeneration === startedNavigationGeneration &&
         ConversationProjectionController.canFallbackToLatest(
           aroundMessageId,
           historicalSource,
@@ -588,15 +599,10 @@ export class ConversationProjectionController {
         result = await this.transport.getConversation({
           sessionId: targetSessionId ?? '',
           scope: 'messages',
-          ...(this.snapshotView ? { snapshotView: this.snapshotView } : {}),
-          ...(this.preserveRunId ? { preserveRunId: this.preserveRunId } : {}),
         })
         checkCurrent()
       }
       const page = unwrapRpcResult(result)
-      if (page.scope === 'messages' && aroundMessageId && page.snapshotView) {
-        this.snapshotView = page.snapshotView
-      }
       if (this.initialPatches?.generation === generation) {
         this.initialPatches.receivedAt = this.now()
       }
@@ -658,6 +664,19 @@ export class ConversationProjectionController {
         current.view.observation.incarnation !== pending.startedIncarnation &&
         current.view.observation.incarnation !== page.observation.incarnation
       ) {
+        this.clearInitialPatches()
+        this.readPending = false
+        this.emit()
+        return
+      }
+      if (
+        pending &&
+        current &&
+        current.view.sessionId === this.sessionId &&
+        pending.startedNavigationGeneration !== this.navigationGeneration
+      ) {
+        // A newer explicit navigation (e.g. Jump to latest or Comment jump) superseded this
+        // initial/reconnect read (anchored or unanchored); drop it even if observation matches.
         this.clearInitialPatches()
         this.readPending = false
         this.emit()
@@ -754,16 +773,28 @@ export class ConversationProjectionController {
     const key = `${page.sessionId}:${dataUpdatedAt}:${activeWindow?.view.observation.incarnation ?? page.observation.incarnation}:${activeWindow?.view.observation.sequence ?? page.observation.sequence}:${run?.id ?? ''}`
     if (this.lastActivityRestoreKey === key) return
     this.lastActivityRestoreKey = key
-    const selected = activeWindow?.activityView
+    const manualSegments = Object.values(activeWindow?.activitySegments ?? {}).filter(
+      (segment) => segment.manual,
+    )
     // Selection restores durable progress once, rather than waiting for another
     // Delta to recreate it. Reuse the bounded, generation-fenced Work log reader.
-    if (selected?.manual) void this.loadActivities(selected.runId, true)
-    else if (
-      run &&
-      (['starting', 'running', 'recovering'].includes(run.status) ||
-        activeWindow?.activityView?.runId === run.id)
-    ) {
-      void this.loadActivities(run.id, true)
+    const activeSegmentOrdinal = run?.steerSummary?.activeSegmentOrdinal ?? 0
+    const activeDispatched = Boolean(
+      run && ['starting', 'running', 'recovering'].includes(run.status),
+    )
+    if (activeDispatched && run) {
+      void this.loadActivities(run.id, activeSegmentOrdinal, true)
+    }
+    for (const segment of manualSegments) {
+      if (
+        activeDispatched &&
+        run &&
+        segment.runId === run.id &&
+        segment.segmentOrdinal === activeSegmentOrdinal
+      ) {
+        continue
+      }
+      void this.loadActivities(segment.runId, segment.segmentOrdinal, true)
     }
   }
 
@@ -831,14 +862,7 @@ export class ConversationProjectionController {
     const baselineDraftsReady =
       this.draftsReadyRevision !== undefined &&
       this.draftsReadyRevision === current.view.commentsRevision
-    const merged = mergeConversationPatch(
-      {
-        ...current,
-        snapshotView: this.snapshotView,
-        preserveRunId: this.preserveRunId,
-      },
-      patch,
-    )
+    const merged = mergeConversationPatch(current, patch)
     if (merged.applied) {
       if (patch.comments) {
         this.draftLimitExceeded = false
@@ -858,9 +882,8 @@ export class ConversationProjectionController {
     if (merged.resyncMessages) {
       this.resyncGeneration += 1
       this.activityRequestId += 1
-      this.activityInFlight = undefined
-      this.pendingActivityRun = undefined
-      this.loadingActivityRunId = undefined
+      this.pendingActivityLoads = []
+      this.loadingActivityKey = undefined
       this.bodyRequestGeneration += 1
       this.expandedActivityBody = undefined
       // Only signal the viewport consumer to start a new gap recovery when one is neither
@@ -871,8 +894,11 @@ export class ConversationProjectionController {
       this.gapRecoveryPending = true
       this.emit()
     }
-    for (const runId of merged.resyncActivityRunIds) {
-      if (this.window?.activityView?.runId === runId) void this.loadActivities(runId, true)
+    for (const target of merged.resyncActivitySegments) {
+      const key = activitySegmentKey(target.runId, target.segmentOrdinal)
+      if (this.window?.activitySegments[key]) {
+        void this.loadActivities(target.runId, target.segmentOrdinal, true)
+      }
     }
   }
 
@@ -882,10 +908,6 @@ export class ConversationProjectionController {
       this.readingPositionLost = false
       this.emit()
     }
-  }
-
-  setSnapshotFoldGuard(guard: (() => boolean) | undefined): void {
-    this.snapshotFoldGuard = guard
   }
 
   setDraftsReadyRevision(revision: number | undefined): void {
@@ -987,65 +1009,106 @@ export class ConversationProjectionController {
     this.emit()
   }
 
-  setActivityReading(runId: string, reading: boolean, automatic = false): void {
+  setActivityReading(runId: string, reading: boolean, segmentOrdinal = 0, automatic = false): void {
     const current = this.window
-    if (
-      !current ||
-      !this.visible ||
-      (!reading && !automatic && current.activityView?.runId !== runId)
-    ) {
-      return
+    if (!current || !this.visible) return
+    const key = activitySegmentKey(runId, segmentOrdinal)
+    const existing = current.activitySegments[key]
+    if (!reading && !automatic && !existing) return
+    const activeRun =
+      current.latestRun && ['starting', 'running', 'recovering'].includes(current.latestRun.status)
+        ? current.latestRun
+        : undefined
+    const activeKey = activeRun
+      ? activitySegmentKey(activeRun.id, activeRun.steerSummary?.activeSegmentOrdinal ?? 0)
+      : undefined
+    const nextSegments: Record<string, ResidentActivitySegment> = { ...current.activitySegments }
+    let clock = current.activitySegmentClock
+    if (!reading && !automatic) {
+      this.pendingActivityLoads = this.pendingActivityLoads.filter((entry) => entry.key !== key)
+      if (key === activeKey && existing) {
+        nextSegments[key] = { ...existing, manual: undefined }
+      } else {
+        delete nextSegments[key]
+      }
+      if (this.activityError?.key === key) this.activityError = undefined
+    } else {
+      clock += 1
+      nextSegments[key] = {
+        key,
+        runId,
+        segmentOrdinal,
+        manual: reading || (automatic && existing?.manual) ? true : undefined,
+        truncated: existing?.truncated ?? false,
+        observation: existing?.observation ?? current.view.observation,
+        lastUsedAt: clock,
+      }
     }
+    const pruned = pruneResidentActivityState({
+      activities: current.view.activities,
+      activityMeta: current.activityMeta,
+      activityBodyResync: current.activityBodyResync,
+      activitySegments: nextSegments,
+      retainedRunIds: new Set(current.view.runs.map((run) => run.id)),
+      protectedSegmentKey: activeKey,
+    })
     if (
-      !reading &&
-      !automatic &&
-      current.latestRun &&
-      ['starting', 'running', 'recovering'].includes(current.latestRun.status)
+      this.expandedActivityBody &&
+      !pruned.activities.some((activity) => activity.id === this.expandedActivityBody?.activityId)
     ) {
-      runId = current.latestRun.id
-    }
-    const same = current.activityView?.runId === runId
-    if (!reading && this.pendingActivityRun === runId) this.pendingActivityRun = undefined
-    if (!same) {
       this.bodyRequestGeneration += 1
       this.expandedActivityBody = undefined
-      this.activityError = undefined
     }
     this.commitWindow({
       ...current,
-      view: { ...current.view, activities: same ? current.view.activities : [] },
-      activityMeta: same ? current.activityMeta : {},
-      activityBodyResync: same ? current.activityBodyResync : {},
-      activityView: {
-        runId,
-        manual: reading || (automatic && same && current.activityView?.manual) ? true : undefined,
-        truncated: same ? (current.activityView?.truncated ?? false) : false,
-        observation: current.view.observation,
-      },
+      view: { ...current.view, activities: pruned.activities },
+      activityMeta: pruned.activityMeta,
+      activityBodyResync: pruned.activityBodyResync,
+      activitySegments: pruned.activitySegments,
+      activitySegmentClock: clock,
     })
   }
 
-  selectActivityReading(runId: string, reading: boolean): void {
-    this.setActivityReading(runId, reading)
-    const selected = this.window?.activityView
-    if (!reading && selected) void this.loadActivities(selected.runId, true)
+  selectActivityReading(runId: string, reading: boolean, segmentOrdinal = 0): void {
+    this.setActivityReading(runId, reading, segmentOrdinal)
   }
 
-  async loadActivities(runId: string, automatic = false): Promise<void> {
+  private drainPendingActivityLoads(): void {
+    if (this.activityInFlight || !this.visible || !this.window) return
+    while (this.pendingActivityLoads.length > 0) {
+      const next = this.pendingActivityLoads.shift()!
+      const resident = this.window.activitySegments[next.key]
+      if (!resident) continue
+      if (!this.window.view.runs.some((run) => run.id === next.runId)) continue
+      void this.loadActivities(next.runId, next.segmentOrdinal, !resident.manual)
+      return
+    }
+  }
+
+  async loadActivities(runId: string, segmentOrdinal = 0, automatic = false): Promise<void> {
     const current = this.window
     const targetSessionId = this.sessionId
     if (!this.visible || !targetSessionId || !current) return
-    if (automatic && current.activityView?.manual && current.activityView.runId !== runId) return
-    this.setActivityReading(runId, !automatic, automatic)
+    const key = activitySegmentKey(runId, segmentOrdinal)
+    this.setActivityReading(runId, !automatic, segmentOrdinal, automatic)
     if (this.activityInFlight) {
-      this.pendingActivityRun = runId
+      if (!this.pendingActivityLoads.some((item) => item.key === key)) {
+        if (this.pendingActivityLoads.length >= 8) {
+          const evictIndex = this.pendingActivityLoads.findIndex(
+            (item) => !this.window?.activitySegments[item.key],
+          )
+          this.pendingActivityLoads.splice(evictIndex >= 0 ? evictIndex : 0, 1)
+        }
+        this.pendingActivityLoads.push({ key, runId, segmentOrdinal, automatic })
+      }
       return
     }
     const generation = this.requestGeneration
     const requestId = ++this.activityRequestId
-    this.activityInFlight = runId
-    this.loadingActivityRunId = runId
-    this.activityError = undefined
+    const transportToken = ++this.activityTransportOwnerId
+    this.activityInFlight = key
+    this.loadingActivityKey = key
+    if (this.activityError?.key === key) this.activityError = undefined
     this.emit()
     try {
       const page = unwrapRpcResult(
@@ -1053,6 +1116,7 @@ export class ConversationProjectionController {
           scope: 'activities',
           sessionId: targetSessionId,
           runId,
+          segmentOrdinal,
         }),
       )
       if (page.scope !== 'activities' || page.runId !== runId) {
@@ -1061,42 +1125,49 @@ export class ConversationProjectionController {
       if (generation !== this.requestGeneration || requestId !== this.activityRequestId) return
       const resident = this.window
       if (!resident || resident.view.sessionId !== targetSessionId) return
+      if (!resident.activitySegments[key]) return
       const merged = mergeActivityPage(resident, page)
       if (!merged) {
-        if (
-          resident.activityView?.runId === runId &&
-          resident.view.runs.some((run) => run.id === runId)
-        ) {
+        if (resident.activitySegments[key] && resident.view.runs.some((run) => run.id === runId)) {
           throw new Error('The Work log changed. Open it again.')
         }
         return
       }
       this.commitWindow(merged)
-      if (Object.keys(merged.activityBodyResync).length) {
+      const segmentHasResync = merged.view.activities.some(
+        (activity) =>
+          activity.runId === runId &&
+          (activity.segmentOrdinal ?? 0) === segmentOrdinal &&
+          merged.activityBodyResync[activity.id],
+      )
+      if (segmentHasResync) {
         throw new Error('Work log changed. Try again.')
       }
     } catch (error) {
       if (
         generation === this.requestGeneration &&
         requestId === this.activityRequestId &&
-        this.window?.activityView?.runId === runId
+        this.window?.activitySegments[key]
       ) {
         this.activityError = {
+          key,
           runId,
+          segmentOrdinal,
           message: error instanceof Error ? error.message : 'Work log could not load.',
         }
         this.emit()
       }
     } finally {
-      if (generation === this.requestGeneration && requestId === this.activityRequestId) {
+      const releasedTransport = this.activityTransportOwnerId === transportToken
+      if (releasedTransport) {
         this.activityInFlight = undefined
-        const pending = this.pendingActivityRun
-        this.pendingActivityRun = undefined
-        this.loadingActivityRunId = undefined
+      }
+      if (generation === this.requestGeneration && requestId === this.activityRequestId) {
+        this.loadingActivityKey = undefined
         this.emit()
-        if (pending && this.window?.activityView?.runId === pending) {
-          void this.loadActivities(pending, true)
-        }
+      }
+      if (releasedTransport && !this.disposed) {
+        this.drainPendingActivityLoads()
       }
     }
   }
@@ -1181,24 +1252,23 @@ export class ConversationProjectionController {
     direction: 'older' | 'around' | 'latest',
     messageId?: string,
     historicalSource = false,
-    foldingRunId?: string,
     internalContinuation = false,
   ): Promise<void> {
     const current = this.window
     const targetSessionId = this.sessionId
     if (!this.visible || !targetSessionId || !current) return
-    if (direction === 'latest' && !foldingRunId) this.readingMessageId = undefined
+    if (direction === 'latest') this.readingMessageId = undefined
     const navigationTarget =
       direction === 'around' && messageId
         ? { messageId, historicalSource }
-        : direction === 'latest' && !foldingRunId && !this.pendingAroundMessage?.messageId
+        : direction === 'latest' && !this.pendingAroundMessage?.messageId
           ? (this.pendingAroundMessage ?? { historicalSource: false })
           : undefined
     if (navigationTarget) this.pendingAroundMessage = navigationTarget
     if (this.pageInFlight) {
       // One pending target, newest intent wins. Comment navigation is executed
       // after the current page settles instead of requiring another click.
-      if (direction === 'latest' && !foldingRunId && !this.pendingAroundMessage) {
+      if (direction === 'latest' && !this.pendingAroundMessage) {
         this.pendingAroundMessage = { historicalSource: false }
       }
       return
@@ -1206,11 +1276,9 @@ export class ConversationProjectionController {
     const boundary = conversationWindowStartOrder(current)
     if (direction === 'older' && boundary === undefined) return
     const generation = this.requestGeneration
-    const viewGeneration = this.snapshotViewGeneration
-    const requestedSnapshotView = this.snapshotView
-    const requestedPreserveRunId = foldingRunId ? undefined : this.preserveRunId
+    const startedNavigationGeneration = this.navigationGeneration
     const isGapRecoveryRun = direction !== 'older' && this.gapRecoveryPending
-    const intentKey = `${targetSessionId}:${direction}:${messageId ?? ''}:${historicalSource ? '1' : '0'}:${foldingRunId ?? ''}`
+    const intentKey = `${targetSessionId}:${direction}:${messageId ?? ''}:${historicalSource ? '1' : '0'}`
     if (direction !== 'older' && !internalContinuation) {
       this.gapRecoveryExhausted = false
     }
@@ -1240,7 +1308,7 @@ export class ConversationProjectionController {
     this.emit()
     try {
       let fallbackToLatest = false
-      // A page may race another invalidation or snapshot-view cut. Share one bounded
+      // A page may race another invalidation. Share one bounded
       // 3-attempt / 30s budget across internal re-dispatches for the same gap & intent.
       while (budget.attemptsUsed < 3) {
         if (this.now() >= budget.deadlineAt) {
@@ -1255,13 +1323,16 @@ export class ConversationProjectionController {
           sessionId: targetSessionId,
           incarnation: current.view.observation.incarnation,
           ...(direction === 'older' ? { beforeDisplay: boundary } : {}),
-          ...(requestedSnapshotView ? { snapshotView: requestedSnapshotView } : {}),
-          ...(requestedPreserveRunId ? { preserveRunId: requestedPreserveRunId } : {}),
           ...(direction === 'around' && messageId && !fallbackToLatest
             ? { aroundMessageId: messageId, includeHistoricalSource: historicalSource }
             : {}),
         })
-        if (generation !== this.requestGeneration || !this.visible) return
+        if (
+          generation !== this.requestGeneration ||
+          startedNavigationGeneration !== this.navigationGeneration ||
+          !this.visible
+        )
+          return
         if (!result.ok && result.error.code === 'CONFLICT') {
           effectiveDirection = 'around'
           const anchorId =
@@ -1275,14 +1346,17 @@ export class ConversationProjectionController {
           result = await this.transport.getConversation({
             scope: 'messages',
             sessionId: targetSessionId,
-            ...(requestedSnapshotView ? { snapshotView: requestedSnapshotView } : {}),
-            ...(requestedPreserveRunId ? { preserveRunId: requestedPreserveRunId } : {}),
             ...(anchorId
               ? { aroundMessageId: anchorId, includeHistoricalSource: historicalSource }
               : {}),
           })
         }
-        if (generation !== this.requestGeneration || !this.visible) return
+        if (
+          generation !== this.requestGeneration ||
+          startedNavigationGeneration !== this.navigationGeneration ||
+          !this.visible
+        )
+          return
         if (
           !result.ok &&
           direction === 'around' &&
@@ -1305,17 +1379,24 @@ export class ConversationProjectionController {
           result = await this.transport.getConversation({
             scope: 'messages',
             sessionId: targetSessionId,
-            ...(requestedSnapshotView ? { snapshotView: requestedSnapshotView } : {}),
-            ...(requestedPreserveRunId ? { preserveRunId: requestedPreserveRunId } : {}),
           })
         }
+        if (
+          generation !== this.requestGeneration ||
+          startedNavigationGeneration !== this.navigationGeneration ||
+          !this.visible
+        )
+          return
         if (this.now() > budget.deadlineAt) {
           throw new Error('Conversation recovery timed out. Try again.')
         }
         const page = unwrapRpcResult(result)
         if (page.scope !== 'messages') throw new Error('Unexpected Message page.')
         if (navigationTarget && this.pendingAroundMessage !== navigationTarget) return
-        if (generation !== this.requestGeneration || viewGeneration !== this.snapshotViewGeneration)
+        if (
+          generation !== this.requestGeneration ||
+          startedNavigationGeneration !== this.navigationGeneration
+        )
           return
         const resident = this.window
         if (!resident || resident.view.sessionId !== page.sessionId) return
@@ -1325,18 +1406,6 @@ export class ConversationProjectionController {
         ) {
           return
         }
-        if (foldingRunId) {
-          if (
-            !this.snapshotFoldGuard?.() ||
-            this.readingMessageId ||
-            this.pendingAroundMessage ||
-            this.preserveRunId !== foldingRunId
-          ) {
-            return
-          }
-          this.preserveRunId = undefined
-        }
-        if (historicalSource && page.snapshotView) this.snapshotView = page.snapshotView
         const next = mergeMessagePage(resident, page, effectiveDirection)
         const recovered =
           resyncGeneration === this.resyncGeneration &&
@@ -1347,19 +1416,62 @@ export class ConversationProjectionController {
           this.gapRecoveryBudget = undefined
         }
         if (effectiveDirection === 'around') this.failedCommentBatchKey = undefined
-        if (resident.view.observation.incarnation !== next.view.observation.incarnation) {
+        const incarnationChanged =
+          resident.view.observation.incarnation !== next.view.observation.incarnation
+        if (incarnationChanged) {
           this.resetForIncarnationChange()
-        } else if (resident.activityView?.runId !== next.activityView?.runId) {
-          this.activityRequestId += 1
-          this.activityInFlight = undefined
-          this.pendingActivityRun = undefined
-          this.loadingActivityRunId = undefined
-          this.activityError = undefined
-          this.bodyRequestGeneration += 1
-          this.expandedActivityBody = undefined
+        } else {
+          const nextRunIds = new Set(next.view.runs.map((run) => run.id))
+          const nextActivityIds = new Set(next.view.activities.map((activity) => activity.id))
+          if (this.activityInFlight && !next.activitySegments[this.activityInFlight]) {
+            // Invalidate commit eligibility while keeping single-in-flight IPC ownership until finally.
+            this.activityRequestId += 1
+            this.loadingActivityKey = undefined
+          }
+          this.pendingActivityLoads = this.pendingActivityLoads.filter(
+            (entry) => Boolean(next.activitySegments[entry.key]) && nextRunIds.has(entry.runId),
+          )
+          if (
+            this.activityError &&
+            (!next.activitySegments[this.activityError.key] ||
+              !nextRunIds.has(this.activityError.runId))
+          ) {
+            this.activityError = undefined
+          }
+          if (
+            this.expandedActivityBody &&
+            !nextActivityIds.has(this.expandedActivityBody.activityId)
+          ) {
+            this.bodyRequestGeneration += 1
+            this.expandedActivityBody = undefined
+          }
         }
         this.commitWindow(next)
         this.callbacks.onCatalogSessionPatch?.(next.view.session)
+        if (isGapRecoveryRun || incarnationChanged) {
+          const activeRun = next.latestRun
+          const activeOrdinal = activeRun?.steerSummary?.activeSegmentOrdinal ?? 0
+          const activeDispatched = Boolean(
+            activeRun && ['starting', 'running', 'recovering'].includes(activeRun.status),
+          )
+          if (activeDispatched && activeRun) {
+            void this.loadActivities(activeRun.id, activeOrdinal, true)
+          }
+          for (const segment of Object.values(next.activitySegments)) {
+            if (!segment.manual) continue
+            if (
+              activeDispatched &&
+              activeRun &&
+              segment.runId === activeRun.id &&
+              segment.segmentOrdinal === activeOrdinal
+            ) {
+              continue
+            }
+            void this.loadActivities(segment.runId, segment.segmentOrdinal, true)
+          }
+        } else {
+          this.drainPendingActivityLoads()
+        }
         if (effectiveDirection !== 'around' || recovered) {
           if (this.pendingAroundMessage === navigationTarget) this.pendingAroundMessage = undefined
           return
@@ -1368,11 +1480,18 @@ export class ConversationProjectionController {
       throw new Error('Conversation is changing. Try again.')
     } catch (error) {
       if (this.pendingAroundMessage === navigationTarget) this.pendingAroundMessage = undefined
-      if (isGapRecoveryRun && this.gapRecoveryPending) {
+      if (
+        startedNavigationGeneration === this.navigationGeneration &&
+        isGapRecoveryRun &&
+        this.gapRecoveryPending
+      ) {
         this.gapRecoveryExhausted = true
         this.gapRecoveryBudget = undefined
       }
-      if (generation === this.requestGeneration && viewGeneration === this.snapshotViewGeneration) {
+      if (
+        generation === this.requestGeneration &&
+        startedNavigationGeneration === this.navigationGeneration
+      ) {
         this.pageError =
           error instanceof Error ? error.message : 'Conversation history could not load.'
         this.emit()
@@ -1389,7 +1508,6 @@ export class ConversationProjectionController {
             pendingMessageId.messageId ? 'around' : 'latest',
             pendingMessageId.messageId,
             pendingMessageId.historicalSource,
-            undefined,
             true,
           )
         }
@@ -1402,9 +1520,8 @@ export class ConversationProjectionController {
   }
 
   loadLatest(): Promise<void> {
+    this.navigationGeneration += 1
     this.pendingAroundMessage = { historicalSource: false }
-    this.snapshotView = undefined
-    this.snapshotViewGeneration += 1
     return this.loadHistory('latest')
   }
 
@@ -1412,31 +1529,17 @@ export class ConversationProjectionController {
     return this.loadHistory('latest')
   }
 
-  async collapseEarlierResponses(runId: string): Promise<void> {
-    const current = this.window
-    if (
-      !current ||
-      this.pageInFlight ||
-      this.readingMessageId ||
-      this.pendingAroundMessage ||
-      current.preserveRunId !== runId ||
-      !this.snapshotFoldGuard?.()
-    ) {
-      return
-    }
-    this.snapshotViewGeneration += 1
-    await this.loadHistory('latest', undefined, false, runId)
-  }
-
   async ensureMessage(messageId: string): Promise<void> {
+    this.navigationGeneration += 1
     const current = this.window
     const residentMessage = current?.view.messages.find((message) => message.id === messageId)
-    if (current && residentMessage) {
+    if (
+      current &&
+      residentMessage &&
+      !this.gapRecoveryPending &&
+      !current.messageMeta[messageId]?.bodyResync
+    ) {
       this.pendingAroundMessage = undefined
-      if (residentMessage.outputSnapshot?.canonical === false && residentMessage.runId) {
-        this.snapshotView = { runId: residentMessage.runId, mode: 'expanded' }
-        this.snapshotViewGeneration += 1
-      }
       if (current.sourceMessageId !== messageId) {
         this.commitWindow({ ...current, sourceMessageId: messageId })
       }
@@ -1601,6 +1704,7 @@ export class ConversationProjectionController {
     this.cancelActiveInitialRead()
     this.clearInitialPatches()
     this.requestGeneration += 1
+    this.navigationGeneration += 1
     this.activityRequestId += 1
     this.bodyRequestGeneration += 1
     this.artifactRequest?.abort()
@@ -1618,19 +1722,18 @@ export class ConversationProjectionController {
     this.gapRecoveryBudget = undefined
     this.pendingAroundMessage = undefined
     this.activityInFlight = undefined
-    this.pendingActivityRun = undefined
+    this.pendingActivityLoads = []
+    this.activityError = undefined
     this.commentReadOwner.desired = undefined
     this.commentReadOwner.pending = false
     this.confirmedRead = undefined
     this.markedRead = undefined
     this.window = undefined
     this.readingMessageId = undefined
-    this.snapshotView = undefined
-    this.preserveRunId = undefined
     this.readingPositionLost = false
     this.readPending = true
     this.loadingPage = false
-    this.loadingActivityRunId = undefined
+    this.loadingActivityKey = undefined
     this.draftLimitExceeded = false
     this.draftPageAfter = undefined
     this.draftHasMore = false
@@ -1678,9 +1781,8 @@ export class ConversationProjectionController {
 
   private resetForIncarnationChange(): void {
     this.activityRequestId += 1
-    this.activityInFlight = undefined
-    this.pendingActivityRun = undefined
-    this.loadingActivityRunId = undefined
+    this.pendingActivityLoads = []
+    this.loadingActivityKey = undefined
     this.activityError = undefined
     this.bodyRequestGeneration += 1
     this.expandedActivityBody = undefined
@@ -1707,35 +1809,22 @@ export class ConversationProjectionController {
 
   private commitWindow(next: ConversationWindow | undefined): void {
     const previousWindow = this.window
-    if (next?.activityView && previousWindow?.view.sessionId === next.view.sessionId) {
-      const runId = next.activityView.runId
-      const previousRun = previousWindow.view.runs.find((run) => run.id === runId)
-      const nextRun = next.view.runs.find((run) => run.id === runId)
-      if (previousRun && !isRunResponseComplete(previousRun) && isRunResponseComplete(nextRun)) {
-        // Completion ends this reading intent once. A later explicit expansion
-        // remains selected through ordinary paging and virtualization.
-        next = { ...next, activityView: { ...next.activityView, manual: undefined } }
+    if (next && previousWindow?.view.sessionId === next.view.sessionId) {
+      let updatedSegments: Record<string, ResidentActivitySegment> | undefined
+      for (const [key, seg] of Object.entries(next.activitySegments)) {
+        if (!seg.manual) continue
+        const previousRun = previousWindow.view.runs.find((run) => run.id === seg.runId)
+        const nextRun = next.view.runs.find((run) => run.id === seg.runId)
+        if (previousRun && !isRunResponseComplete(previousRun) && isRunResponseComplete(nextRun)) {
+          // Completion ends live reading intent once; a later explicit expansion stays pinned.
+          updatedSegments ??= { ...next.activitySegments }
+          updatedSegments[key] = { ...seg, manual: undefined }
+        }
+      }
+      if (updatedSegments) {
+        next = { ...next, activitySegments: updatedSegments }
         this.bodyRequestGeneration += 1
         this.expandedActivityBody = undefined
-      }
-    }
-    if (next) {
-      // A live cut remains in place until the View makes one guarded completion
-      // decision. This is disposable selected-window state, never Run state.
-      const running = next.view.runs.findLast(
-        (run) =>
-          run.outputSnapshots &&
-          !run.outputSnapshots.settled &&
-          ['starting', 'running', 'recovering'].includes(run.status),
-      )
-      if (running && this.preserveRunId !== running.id) {
-        this.preserveRunId = running.id
-        this.snapshotViewGeneration += 1
-      }
-      next = {
-        ...next,
-        snapshotView: this.snapshotView,
-        preserveRunId: this.preserveRunId,
       }
     }
     this.window = next
@@ -2092,7 +2181,7 @@ export class ConversationProjectionController {
       readingPositionLost: this.readingPositionLost,
       readPending: this.readPending,
       loadingPage: this.loadingPage,
-      loadingActivityRunId: this.loadingActivityRunId,
+      loadingActivityKey: this.loadingActivityKey,
       draftLimitExceeded: this.draftLimitExceeded,
       draftPageAfter: this.draftPageAfter,
       draftHasMore: this.draftHasMore,

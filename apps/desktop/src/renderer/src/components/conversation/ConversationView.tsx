@@ -51,6 +51,7 @@ import {
 import { CommentDraftChips, CommentEditorCard, ComposerIsland } from './ComposerIsland'
 import {
   agentName,
+  buildLastAssistantMessageIdByRun,
   buildMentionOptions,
   CONVERSATION_WIDTH,
   EMPTY_COMMENTS,
@@ -65,8 +66,8 @@ import {
   type MentionQuery,
 } from './conversation-view-helpers'
 import {
+  activitySegmentKey,
   conversationWindowStartOrder,
-  isRunResponseComplete,
   nativeInputRequests,
 } from './conversation-window'
 import { CurrentPlanPanel } from './CurrentPlanPanel'
@@ -420,28 +421,20 @@ export function ConversationView({
     () => new Map((snapshot?.runs ?? []).map((run) => [run.id, run])),
     [snapshot?.runs],
   )
-  const activitiesByRun = useMemo(() => {
+  const activitiesBySegment = useMemo(() => {
     const grouped = new Map<string, ConversationViewProjection['activities']>()
     for (const activity of snapshot?.activities ?? []) {
-      const current = grouped.get(activity.runId)
+      const key = activitySegmentKey(activity.runId, activity.segmentOrdinal ?? 0)
+      const current = grouped.get(key)
       if (current) current.push(activity)
-      else grouped.set(activity.runId, [activity])
+      else grouped.set(key, [activity])
     }
     return grouped
   }, [snapshot?.activities])
-  const activityOwnerMessageByRun = useMemo(() => {
-    const owners = new Map<string, string>()
-    for (const message of snapshot?.messages ?? []) {
-      if (
-        message.role === 'assistant' &&
-        message.runId &&
-        (!message.outputSnapshot ||
-          (message.outputSnapshot.canonical && isRunResponseComplete(runsById.get(message.runId))))
-      )
-        owners.set(message.runId, message.id)
-    }
-    return owners
-  }, [snapshot?.messages, runsById])
+  const activityOwnerMessageByRun = useMemo(
+    () => buildLastAssistantMessageIdByRun(snapshot?.messages),
+    [snapshot?.messages],
+  )
   const latestRun = history.window?.latestRun
 
   const {
@@ -583,20 +576,28 @@ export function ConversationView({
     inputGate !== 'open' || backgroundWorking || backgroundCheckNeeded || stopping
   const activeRunHasMessage = Boolean(
     activeRun &&
-    snapshot?.messages.some(
-      (message) =>
-        (message.runId === activeRun.id ||
-          (message.outputSnapshot?.canonical !== false &&
-            !activeRun.delegationId &&
-            !message.delegationId &&
-            message.state !== 'complete' &&
-            message.replyToMessageId === activeRun.userMessageId &&
-            message.agentId === activeRun.agentId &&
-            (message.roleId ?? LEAD_ROLE_ID) === (activeRun.roleId ?? LEAD_ROLE_ID) &&
-            history.window?.sourceMessageId !== message.id)) &&
-        message.role === 'assistant' &&
-        (message.content.trim() || history.window?.messageMeta[message.id]?.oversized),
-    ),
+    snapshot?.messages.some((message) => {
+      if (message.role !== 'assistant') return false
+      if (!(message.content.trim() || history.window?.messageMeta[message.id]?.oversized))
+        return false
+      if (activeRun.steerSummary) {
+        return (
+          message.runId === activeRun.id &&
+          message.replyToMessageId === activeRun.steerSummary.lastInputMessageId
+        )
+      }
+      return (
+        message.runId === activeRun.id ||
+        (!message.segmentFrozen &&
+          !activeRun.delegationId &&
+          !message.delegationId &&
+          message.state !== 'complete' &&
+          message.replyToMessageId === activeRun.userMessageId &&
+          message.agentId === activeRun.agentId &&
+          (message.roleId ?? LEAD_ROLE_ID) === (activeRun.roleId ?? LEAD_ROLE_ID) &&
+          history.window?.sourceMessageId !== message.id)
+      )
+    }),
   )
 
   const isSideChat = Boolean(session.parentSessionId)
@@ -1434,9 +1435,7 @@ export function ConversationView({
                 ref={messageListRef}
                 data-pact-virtual-transcript
                 aria-busy={history.loadingPage}
-                data-pact-resident-message-count={
-                  (snapshot?.messages.length ?? 0) + (history.window?.runContexts?.length ?? 0)
-                }
+                data-pact-resident-message-count={snapshot?.messages.length ?? 0}
                 data-pact-oldest-sequence={
                   history.window
                     ? conversationWindowStartOrder(history.window)?.sequence
@@ -1477,7 +1476,7 @@ export function ConversationView({
                           activeRun={activeRun}
                           latestRun={latestRun}
                           runsById={runsById}
-                          activitiesByRun={activitiesByRun}
+                          activitiesBySegment={activitiesBySegment}
                           activityOwnerMessageByRun={activityOwnerMessageByRun}
                           pendingRoutedMessage={pendingRoutedMessage}
                           pendingRoutedAgentId={pendingRoutedAgentId}

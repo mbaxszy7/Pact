@@ -1869,9 +1869,9 @@ describe('clean user stop persistence and issue projection', () => {
             const hiddenAfterSteer = steerMsgs.filter((m) => !m.isVisible)
             expect(visibleAfterSteer).toHaveLength(1)
             expect(visibleAfterSteer[0]?.id).toBe(visibleBeforeSteer.id)
-            expect(visibleAfterSteer[0]?.state).toBe('incomplete')
-            expect(hiddenAfterSteer).toHaveLength(1)
-            expect(hiddenAfterSteer[0]?.content).toBe(bodyText)
+            expect(visibleAfterSteer[0]?.state).toBe('complete')
+            expect(visibleAfterSteer[0]?.content).toBe(bodyText)
+            expect(hiddenAfterSteer).toHaveLength(0)
           } finally {
             fSteer.db.close()
           }

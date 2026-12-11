@@ -145,6 +145,7 @@ test(
       await composer.fill('Return while still responding')
       await composer.press('Enter')
       const activeReply = window.locator('[data-pact-speaker="codex"]').last()
+      await activeReply.locator('[data-pact-live-activity-toggle]').click()
       await expect(
         activeReply.getByText('Reviewing current request.', { exact: true }),
       ).toBeVisible()
@@ -161,11 +162,12 @@ test(
         .poll(async () => (await health()).suppressedProgress)
         .toBeGreaterThan(beforeReturn.suppressedProgress)
       await window.getByRole('button', { name: 'Streaming A', exact: true }).click()
+      await activeReply.locator('[data-pact-live-activity-toggle]').click()
       await expect(
         activeReply.getByText('Reviewing current request.', { exact: true }),
       ).toBeVisible()
       await expect(activeReply.getByText(/Part 1 saved/)).toBeVisible()
-      await expect(activeReply.getByRole('button', { name: /Working ·/ })).toBeVisible()
+      await expect(activeReply.locator('[data-pact-live-activity-toggle]')).toBeVisible()
       await expect(window.getByText(/getting oriented/)).toHaveCount(0)
       const resumedRunId = await window.evaluate(async (sessionId) => {
         const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')

@@ -43,7 +43,7 @@ import {
 
 import type { ConversationRepositoryHost } from './context.js'
 
-import { freezeOutputAtSteer, outputRunContext } from '../conversation-output-snapshots.js'
+import { freezeOutputAtSteer } from '../conversation-output-snapshots.js'
 import {
   agentRuns,
   anchoredComments,
@@ -63,7 +63,10 @@ import {
   sessionSettingsRevisions,
 } from '../schema/index.js'
 import { syncMessageSearchDocTx } from '../search-index-mutations.js'
-import { allocateSessionMessageSequence } from '../side-chat-persistence.js'
+import {
+  allocateSessionMessageSequence,
+  preserveMessagesBeforeCutoffMutation,
+} from '../side-chat-persistence.js'
 import { assertSessionAvailable } from '../workspace-archive-repository.js'
 import { fitsPage, storedReceivedMetadata, toComment } from './helpers.js'
 import {
@@ -1335,7 +1338,16 @@ export function markQueuedSteerAccepted(
       })
       .run()
     syncMessageSearchDocTx(repo.database, row.id)
-    const frozenSourceId = freezeOutputAtSteer(repo.database, run, row.id)
+    const { frozenSourceId, movedActivities } = freezeOutputAtSteer(
+      repo.database,
+      run,
+      row.id,
+      now,
+      {
+        preserveCutoff: (id) => preserveMessagesBeforeCutoffMutation(repo.database, [id]),
+        syncSearchDoc: (id) => syncMessageSearchDocTx(repo.database, id),
+      },
+    )
     repo.database
       .update(conversationInputBatches)
       .set({ runId: run.id, messageId: row.id })
@@ -1400,8 +1412,7 @@ export function markQueuedSteerAccepted(
         repo.messageChange(row.id, 'replace'),
       ],
       runs: [repo.findRun(run.id)!],
-      runContexts: [outputRunContext(repo.database, run.id)!],
-      resync: { messages: false, drafts: true, activityRunIds: [] },
+      resync: { messages: false, drafts: true, activityRunIds: movedActivities ? [run.id] : [] },
     })
   })
 }
@@ -1433,7 +1444,10 @@ export function markQueuedSteerConsumed(
       throw new RunOperationConflictError(
         'This native input is no longer eligible for consumption.',
       )
-    if (op.state !== 'accepted') markQueuedSteerAccepted(repo, operationId, skillInvocation)
+    const acceptedPatch =
+      op.state !== 'accepted'
+        ? markQueuedSteerAccepted(repo, operationId, skillInvocation)
+        : undefined
     repo.database
       .update(conversationQueueOperations)
       .set({ state: 'consumed', updatedAt: new Date().toISOString() })
@@ -1472,10 +1486,10 @@ export function markQueuedSteerConsumed(
       inputRevision: op.inputRevision,
     })
     const updatedRun = repo.findRun(op.targetRunId!)
-    const context = outputRunContext(repo.database, op.targetRunId!)
     return repo.createPatch(op.sessionId, {
+      ...(acceptedPatch?.messages.length ? { messages: acceptedPatch.messages } : {}),
       ...(updatedRun ? { runs: [updatedRun] } : {}),
-      ...(context ? { runContexts: [context] } : {}),
+      ...(acceptedPatch?.resync ? { resync: acceptedPatch.resync } : {}),
     })
   })
 }

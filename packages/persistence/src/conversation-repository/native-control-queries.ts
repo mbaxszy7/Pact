@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, ne, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray, isNull, ne, sql } from 'drizzle-orm'
 
 import {
   LEAD_ROLE_ID,
@@ -19,15 +19,15 @@ import type { PactDrizzleDatabase } from '../drizzle-database.js'
 import type { ConversationRepositoryHost } from './context.js'
 
 import { appendAgentEvent } from '../agent-event-journal.js'
-import { outputSnapshotMetadata } from '../conversation-output-snapshots.js'
+import { hasCompletedRunOutput } from '../conversation-output-snapshots.js'
 import {
   nativeSessionIssueMetadata,
   refreshNativeSessionMetadata,
 } from '../native-presence-metadata.js'
 import {
   agentRuns,
-  conversationBodyInputs,
   conversationMessages,
+  conversationOutputSnapshots,
   nativeAgentContexts,
   nativeForkIntents,
   nativeRebuildOperations,
@@ -35,7 +35,6 @@ import {
   sessionRoles,
   sessions,
   sessionSettingsRevisions,
-  workflowTurns,
 } from '../schema/index.js'
 import { syncMessageSearchDocTx } from '../search-index-mutations.js'
 import { preserveMessagesBeforeCutoffMutation } from '../side-chat-persistence.js'
@@ -677,6 +676,7 @@ export function observationUnavailable(
   const run = repo.findRun(runId)
   if (!run) throw new RunOperationConflictError('The observed Run is unavailable.')
   let retired: string | undefined
+  let affectedVisibleIds: string[] = []
   nativeMetadataTransaction(repo, run.sessionId, () => {
     if (ownsNativeControl(repo, runId))
       retired = repo.retirePendingRoute(run.sessionId, 'native_observation_unavailable')
@@ -695,7 +695,7 @@ export function observationUnavailable(
         .where(eq(agentRuns.id, runId))
         .run()
       const affected = repo.database
-        .select({ id: conversationMessages.id })
+        .select({ id: conversationMessages.id, isVisible: conversationMessages.isVisible })
         .from(conversationMessages)
         .where(
           and(
@@ -705,6 +705,7 @@ export function observationUnavailable(
           ),
         )
         .all()
+      affectedVisibleIds = affected.filter((item) => item.isVisible).map((item) => item.id)
       preserveMessagesBeforeCutoffMutation(
         repo.database,
         affected.map((item) => item.id),
@@ -745,9 +746,12 @@ export function observationUnavailable(
         .run()
     nativeFact(repo, runId, 'pact.observation_unavailable', { reason: reason.slice(0, 240) })
   })
+  const changedMessageIds = [
+    ...new Set([...(retired ? [retired] : []), ...affectedVisibleIds]),
+  ].slice(0, 4)
   return repo.createPatch(run.sessionId, {
     runs: [repo.findRun(runId)!],
-    messages: retired ? [repo.messageChange(retired, 'metadata')] : [],
+    messages: changedMessageIds.map((messageId) => repo.messageChange(messageId, 'metadata')),
   })
 }
 
@@ -760,31 +764,36 @@ export function recordOutputFailure(
   const run = repo.findRun(runId)
   if (!run) throw new RunOperationConflictError('The failed output has no Run owner.')
   return repo.database.transaction(() => {
-    const current = repo.database
-      .select({ id: conversationMessages.id, state: conversationMessages.state })
-      .from(conversationMessages)
-      .where(
-        and(
-          eq(conversationMessages.runId, runId),
-          eq(conversationMessages.role, 'assistant'),
-          eq(conversationMessages.isVisible, true),
-        ),
-      )
-      .orderBy(desc(conversationMessages.sequence))
+    const latestCut = repo.database
+      .select()
+      .from(conversationOutputSnapshots)
+      .where(eq(conversationOutputSnapshots.runId, runId))
+      .orderBy(desc(conversationOutputSnapshots.ordinal))
       .limit(1)
       .get()
-    const frozen = current && outputSnapshotMetadata(repo.database, current.id)?.frozen
-    // A completed current answer is immutable; an earlier frozen snapshot is
-    // not the response to a newer accepted input.
-    const completedRun =
-      run.status === 'completed' &&
-      run.dispatchPhase === 'ended' &&
-      run.nativeOutcome === 'completed'
-    if (
-      current?.state === 'complete' &&
-      (completedRun || !frozen || !mayProjectNativeBody(repo, run))
-    )
-      return repo.runPatch(runId)
+    const current = latestCut
+      ? latestCut.sourceMessageId
+        ? repo.database
+            .select({ id: conversationMessages.id, state: conversationMessages.state })
+            .from(conversationMessages)
+            .where(eq(conversationMessages.id, latestCut.sourceMessageId))
+            .get()
+        : undefined
+      : repo.database
+          .select({ id: conversationMessages.id, state: conversationMessages.state })
+          .from(conversationMessages)
+          .where(
+            and(
+              eq(conversationMessages.runId, runId),
+              eq(conversationMessages.role, 'assistant'),
+              eq(conversationMessages.isVisible, true),
+            ),
+          )
+          .orderBy(desc(conversationMessages.sequence))
+          .limit(1)
+          .get()
+    // Only short-circuit when confirmed complete output already exists (idempotent guard for late errors).
+    if (hasCompletedRunOutput(repo.database, runId)) return repo.runPatch(runId)
     repo.database
       .update(agentRuns)
       .set({ failureKind: failure.kind, failureMessage: failure.message.slice(0, 240) })
@@ -794,7 +803,12 @@ export function recordOutputFailure(
       kind: failure.kind,
       reason: failure.message.slice(0, 240),
     })
-    if ((!current || frozen) && run.nativeTurnId)
+    if (!current && run.nativeTurnId) {
+      if (latestCut || !mayProjectNativeBody(repo, run)) {
+        // Never synthesize a fake empty bubble when post-steer output failed before any text
+        // arrived or after projection authority ended; pact.output_unavailable drives recovery.
+        return repo.runPatch(runId)
+      }
       return repo.commitEvents(
         run.sessionId,
         runId,
@@ -810,7 +824,8 @@ export function recordOutputFailure(
         true,
         'incomplete',
       )
-    if (current && current.state !== 'complete') {
+    }
+    if (current && current.state !== 'complete' && mayProjectNativeBody(repo, run)) {
       preserveMessagesBeforeCutoffMutation(repo.database, [current.id])
       repo.database
         .update(conversationMessages)
@@ -821,7 +836,10 @@ export function recordOutputFailure(
     }
     return repo.createPatch(run.sessionId, {
       runs: [repo.findRun(runId)!],
-      messages: current ? [repo.messageChange(current.id, 'metadata')] : [],
+      messages:
+        current && mayProjectNativeBody(repo, run)
+          ? [repo.messageChange(current.id, 'metadata')]
+          : [],
     })
   })
 }
@@ -930,44 +948,7 @@ export function latestAgentRun(
 }
 
 export function hasCompleteResponse(repo: ConversationRepositoryHost, runId: string): boolean {
-  const message = repo.database
-    .select({
-      id: conversationMessages.id,
-      hasBody: sql<boolean>`length(${conversationMessages.content}) > 0`,
-    })
-    .from(conversationMessages)
-    .where(
-      and(
-        eq(conversationMessages.runId, runId),
-        eq(conversationMessages.role, 'assistant'),
-        eq(conversationMessages.isVisible, true),
-        eq(conversationMessages.state, 'complete'),
-      ),
-    )
-    .limit(1)
-    .get()
-  if (!message) return false
-  if (message.hasBody) return true
-  // A native Plan-only ending has a real empty canonical answer, plus its separate complete artifact.
-  return Boolean(
-    repo.database
-      .select({ id: workflowTurns.runId })
-      .from(workflowTurns)
-      .innerJoin(agentRuns, eq(agentRuns.id, workflowTurns.runId))
-      .innerJoin(conversationBodyInputs, eq(conversationBodyInputs.id, workflowTurns.planBodyId))
-      .where(
-        and(
-          eq(workflowTurns.runId, runId),
-          isNotNull(workflowTurns.planNativeId),
-          eq(agentRuns.dispatchPhase, 'ended'),
-          eq(agentRuns.nativeOutcome, 'completed'),
-          eq(conversationBodyInputs.sealed, true),
-          gt(conversationBodyInputs.chars, 0),
-        ),
-      )
-      .limit(1)
-      .get(),
-  )
+  return hasCompletedRunOutput(repo.database, runId)
 }
 
 export function bindingHasUnsettledWork(

@@ -340,16 +340,12 @@ export function useConversation(
     [projection],
   )
   const loadActivities = useCallback(
-    (runId: string, automatic = false): Promise<void> =>
-      projection.loadActivities(runId, automatic),
+    (runId: string, segmentOrdinal = 0, automatic = false): Promise<void> =>
+      projection.loadActivities(runId, segmentOrdinal, automatic),
     [projection],
   )
   const loadCommentPage = useCallback(
     (messageId: string, first = false): void => projection.loadCommentPage(messageId, first),
-    [projection],
-  )
-  const collapseEarlierResponses = useCallback(
-    (runId: string): Promise<void> => projection.collapseEarlierResponses(runId),
     [projection],
   )
   const ensureMessage = useCallback(
@@ -461,7 +457,7 @@ export function useConversation(
       window: visibleWindow,
       loadingPage: Boolean(visibleWindow && projectionSnapshot.loadingPage),
       gapRecoveryPending: Boolean(visibleWindow && projectionSnapshot.gapRecoveryPending),
-      loadingActivityRunId: visibleWindow ? projectionSnapshot.loadingActivityRunId : undefined,
+      loadingActivityKey: visibleWindow ? projectionSnapshot.loadingActivityKey : undefined,
       draftLimitExceeded: Boolean(visibleWindow && projectionSnapshot.draftLimitExceeded),
       draftPage: {
         hasMore: projectionSnapshot.draftHasMore,
@@ -486,13 +482,12 @@ export function useConversation(
       loadOlder: () => projection.loadOlder(),
       loadLatest: () => projection.loadLatest(),
       recoverLatest: () => projection.recoverLatest(),
-      collapseEarlierResponses,
-      setSnapshotFoldGuard: (guard) => projection.setSnapshotFoldGuard(guard),
       recoverFromGap,
       historyResyncToken: visibleWindow ? projectionSnapshot.historyResyncToken : 0,
       ensureMessage,
       loadActivities,
-      setActivityReading: (runId, reading) => projection.selectActivityReading(runId, reading),
+      setActivityReading: (runId, reading, segmentOrdinal = 0) =>
+        projection.selectActivityReading(runId, reading, segmentOrdinal),
       loadRunArtifacts,
       closeRunArtifacts: () => projection.closeRunArtifacts(),
       loadingArtifacts: visibleWindow ? projectionSnapshot.loadingArtifacts : undefined,

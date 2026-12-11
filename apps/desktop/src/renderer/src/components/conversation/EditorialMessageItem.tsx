@@ -10,6 +10,7 @@ import {
   LoaderCircle,
   Sparkles,
   Split,
+  Square,
   TriangleAlert,
   X,
 } from 'lucide-react'
@@ -20,10 +21,11 @@ import type {
   AgentRun,
   AnchoredComment,
   CollaborationSession,
-  ConversationRunContext,
   MessageCommentAnchor,
+  RoleDelegationSummary,
   RunProgressStep,
   RuntimeAgentId,
+  WorkLogSegmentSummary,
   WorkspaceChangeSet,
 } from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
@@ -43,7 +45,7 @@ import type { ReviewRepairSelection } from './ReviewFindingsCard'
 import type { ConversationHistoryControls } from './useConversation'
 
 import { useI18n } from '../../i18n/LocaleProvider'
-import { AgentActivityList } from './AgentActivityList'
+import { AgentActivityList, LiveActivityBar } from './AgentActivityList'
 import {
   CollaborationReview,
   type PlanTextSelection,
@@ -61,13 +63,13 @@ import {
   resolveSessionRoleLabel,
   speakerCrestClasses,
   speakerForegroundClass,
-  speakerLineClass,
 } from './conversation-view-helpers'
-import { isRunResponseComplete } from './conversation-window'
+import { activitySegmentKey } from './conversation-window'
 import { ConversationImages } from './ConversationImages'
 import { LargeMessagePreview } from './LargeBodyPreview'
 import { MessageMarkdown, type ProjectFileTarget } from './MessageMarkdown'
 import { ParallelFanoutCard, type ParallelFanoutEntry } from './ParallelFanoutCard'
+import { PreStartDelegationRow } from './PreStartDelegationRow'
 import { ArchivedRunProgressSteps } from './RunProgressChecklist'
 import { SentComments } from './SentComments'
 import { SessionControlReceiptList } from './SessionControlReceiptRow'
@@ -78,7 +80,8 @@ export interface ConversationTranscriptRow {
   key: string
   message: ConversationViewProjection['messages'][number] | undefined
   run: AgentRun | undefined
-  context?: ConversationRunContext | undefined
+  postSteerTailRun?: AgentRun | undefined
+  preStartDelegation?: RoleDelegationSummary | undefined
   fanout?:
     | {
         readonly batchId: string
@@ -98,7 +101,7 @@ export interface EditorialMessageItemProps {
   activeRun?: AgentRun | undefined
   latestRun?: AgentRun | undefined
   runsById: ReadonlyMap<string, AgentRun>
-  activitiesByRun: ReadonlyMap<string, ConversationViewProjection['activities']>
+  activitiesBySegment: ReadonlyMap<string, ConversationViewProjection['activities']>
   activityOwnerMessageByRun: ReadonlyMap<string, string>
   pendingRoutedMessage?: ConversationViewProjection['messages'][number] | undefined
   pendingRoutedAgentId?: RuntimeAgentId | undefined
@@ -302,7 +305,7 @@ export function EditorialMessageItem({
   activeRun,
   latestRun,
   runsById,
-  activitiesByRun,
+  activitiesBySegment,
   activityOwnerMessageByRun,
   pendingRoutedMessage,
   pendingRoutedAgentId,
@@ -368,46 +371,68 @@ export function EditorialMessageItem({
     )
   }
 
-  if (row.context && row.run) {
-    const run = row.run
-    const contextCrestLabel = resolveDirectRoleCrestLabel(
-      {
-        roleId: run.roleId,
-        roleDisplayName: run.roleDisplayName,
-        roleSlug: run.roleSlug,
-      },
-      t,
-    )
+  if (row.preStartDelegation) {
+    return <PreStartDelegationRow delegation={row.preStartDelegation} />
+  }
+
+  if (row.postSteerTailRun) {
+    const tailRun = row.postSteerTailRun
+    const segOrd = tailRun.steerSummary?.activeSegmentOrdinal ?? 1
+    const tailActivities = activitiesBySegment.get(activitySegmentKey(tailRun.id, segOrd)) ?? []
+    const tailSummary = tailRun.steerSummary?.workLogSummary
+    const isStopped =
+      tailRun.status === 'interrupted' &&
+      (tailRun.failureKind === 'user_stopped' || tailRun.nativeOutcome === 'interrupted')
+    const isInterruptedOrFailed = tailRun.status === 'interrupted' || tailRun.status === 'failed'
+    const tailOutcome: 'completed' | 'stopped' | 'interrupted' = isStopped
+      ? 'stopped'
+      : isInterruptedOrFailed
+        ? 'interrupted'
+        : 'completed'
     return (
-      <article className="flex w-full min-w-0 flex-col space-y-2" data-pact-run-context-id={run.id}>
-        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-caption">
-          <SpeakerCrest agentId={run.agentId} label={contextCrestLabel} />
-          <RunConfiguration run={run} />
-          {run.contextMode === 'clean_brief' ? (
-            <span
-              data-pact-clean-brief-badge="assistant"
-              className="inline-flex items-center gap-1 rounded-pill border border-focus/30 bg-accent-soft px-2 py-0.5 text-[11px] font-medium leading-none text-focus"
-            >
-              <Sparkles aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.85} />
-              {t('conversation.context_mode.fresh_view_badge')}
+      <article
+        className="flex w-full min-w-0 flex-col gap-2"
+        data-pact-post-steer-tail={tailRun.id}
+        data-pact-speaker={tailRun.agentId}
+      >
+        {tailSummary || tailActivities.length > 0 ? (
+          <RunWorkLog
+            runId={tailRun.id}
+            segmentOrdinal={segOrd}
+            segmentOutcome={tailOutcome}
+            summary={tailSummary}
+            agentId={tailRun.agentId}
+            activities={tailActivities}
+            active={false}
+            history={history}
+            onRead={onBeginDetailRead}
+          />
+        ) : null}
+        {isInterruptedOrFailed ? (
+          <div
+            data-pact-steer-tail-status={isStopped ? 'stopped' : 'interrupted'}
+            className={`flex items-center gap-2 rounded-xl border px-3 py-2 text-caption ${
+              isStopped
+                ? 'border-border bg-surface-muted/75 text-secondary'
+                : 'border-status-warning-foreground/30 bg-status-warning-muted/60 text-status-warning-foreground'
+            }`}
+          >
+            {isStopped ? (
+              <Square
+                aria-hidden="true"
+                className="size-3 shrink-0 text-tertiary"
+                strokeWidth={2}
+              />
+            ) : (
+              <TriangleAlert aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.9} />
+            )}
+            <span className="min-w-0 break-words">
+              {isStopped
+                ? t('conversation.steer_tail.stopped')
+                : t('conversation.steer_tail.interrupted')}
             </span>
-          ) : null}
-          {run.contextMode !== 'clean_brief' &&
-          run.handoffMessageCount &&
-          run.rolePersistence !== 'ephemeral_cold' ? (
-            <ContextReceipt count={run.handoffMessageCount} accepted={Boolean(run.nativeTurnId)} />
-          ) : null}
-        </div>
-        <RunWorkLog
-          runId={run.id}
-          agentId={run.agentId}
-          activities={activitiesByRun.get(run.id) ?? []}
-          active={['starting', 'running', 'recovering'].includes(run.status)}
-          available
-          progressSteps={archivedLeadProgressSteps(run, isSideChat)}
-          history={history}
-          onRead={onBeginDetailRead}
-        />
+          </div>
+        ) : null}
       </article>
     )
   }
@@ -421,20 +446,16 @@ export function EditorialMessageItem({
         (candidate) => candidate.role === 'assistant' && candidate.runId === run.id,
       ),
     )
-    const changesHasContextRow = rows.some((candidate) => candidate.context?.runId === run.id)
     return (
       <article className="flex w-full min-w-0 flex-col" data-pact-change-run-id={run.id}>
-        {!changesRunActive &&
-        changesProgressSteps &&
-        !changesHasAssistantMessage &&
-        !changesHasContextRow ? (
+        {!changesRunActive && changesProgressSteps && !changesHasAssistantMessage ? (
           <div className="mb-2">
             <RunWorkLog
               runId={run.id}
+              segmentOrdinal={0}
               agentId={run.agentId}
-              activities={activitiesByRun.get(run.id) ?? []}
+              activities={activitiesBySegment.get(activitySegmentKey(run.id, 0)) ?? []}
               active={false}
-              available={Boolean(activitiesByRun.get(run.id)?.length)}
               progressSteps={changesProgressSteps}
               history={history}
               onRead={onBeginDetailRead}
@@ -530,10 +551,21 @@ export function EditorialMessageItem({
           >
             <RunWorkLog
               runId={placeholderRun.id}
+              segmentOrdinal={placeholderRun.steerSummary?.activeSegmentOrdinal ?? 0}
+              summary={placeholderRun.steerSummary?.workLogSummary}
+              startedAt={
+                placeholderRun.steerSummary?.workLogSummary?.startedAt ?? placeholderRun.createdAt
+              }
               agentId={placeholderRun.agentId}
-              activities={activitiesByRun.get(placeholderRun.id) ?? []}
+              activities={
+                activitiesBySegment.get(
+                  activitySegmentKey(
+                    placeholderRun.id,
+                    placeholderRun.steerSummary?.activeSegmentOrdinal ?? 0,
+                  ),
+                ) ?? []
+              }
               active={runActive}
-              available={Boolean(activitiesByRun.get(placeholderRun.id)?.length)}
               history={history}
               onRead={onBeginDetailRead}
             />
@@ -576,10 +608,21 @@ export function EditorialMessageItem({
             </div>
             <RunWorkLog
               runId={placeholderRun.id}
+              segmentOrdinal={placeholderRun.steerSummary?.activeSegmentOrdinal ?? 0}
+              summary={placeholderRun.steerSummary?.workLogSummary}
+              startedAt={
+                placeholderRun.steerSummary?.workLogSummary?.startedAt ?? placeholderRun.createdAt
+              }
               agentId={placeholderRun.agentId}
-              activities={activitiesByRun.get(placeholderRun.id) ?? []}
+              activities={
+                activitiesBySegment.get(
+                  activitySegmentKey(
+                    placeholderRun.id,
+                    placeholderRun.steerSummary?.activeSegmentOrdinal ?? 0,
+                  ),
+                ) ?? []
+              }
               active={runActive}
-              available={Boolean(activitiesByRun.get(placeholderRun.id)?.length)}
               progressSteps={archivedLeadProgressSteps(placeholderRun, isSideChat)}
               history={history}
               onRead={onBeginDetailRead}
@@ -593,12 +636,6 @@ export function EditorialMessageItem({
               onOpenSession={onOpenSession}
             />
           </div>
-          {runActive ? (
-            <MessageResponseIndicator
-              agentId={placeholderRun.agentId}
-              label={placeholderRoleLabel}
-            />
-          ) : null}
         </div>
         {placeholderRun.collaboration && !runActive ? (
           <CollaborationReview
@@ -719,9 +756,10 @@ export function EditorialMessageItem({
   const backgroundReport = isConversationBackgroundReport(message)
   const retryInThisSlot =
     activeRun &&
-    message.outputSnapshot?.canonical !== false &&
+    !message.segmentFrozen &&
     (message.runId === activeRun.id || message.state !== 'complete') &&
-    message.replyToMessageId === activeRun.userMessageId &&
+    message.replyToMessageId ===
+      (activeRun.steerSummary?.lastInputMessageId ?? activeRun.userMessageId) &&
     message.agentId === activeRun.agentId &&
     (message.roleId ?? LEAD_ROLE_ID) === (activeRun.roleId ?? LEAD_ROLE_ID) &&
     !message.delegationId &&
@@ -769,17 +807,18 @@ export function EditorialMessageItem({
     !message.content.trim() &&
     !messageMeta?.oversized &&
     Boolean(message.terminalAttachments?.length)
+  const isLastAssistantInRun =
+    !isUser && (!message.runId || activityOwnerMessageByRun.get(message.runId) === message.id)
   const ownsRunActivity = Boolean(
-    (message.outputSnapshot?.canonical && isRunResponseComplete(messageRun)) ||
-    (!messageRun?.outputSnapshots &&
-      !history.window?.runContexts?.some((context) => context.runId === activityRunId) &&
-      (retryInThisSlot ||
-        (message.runId && activityOwnerMessageByRun.get(message.runId) === message.id))),
+    retryInThisSlot ||
+    (message.runId && activityOwnerMessageByRun.get(message.runId) === message.id),
   )
-  const activities =
-    ownsRunActivity && activityRunId ? (activitiesByRun.get(activityRunId) ?? []) : []
+  const segmentOrdinal = message.segmentOrdinal ?? 0
+  const segmentActivities = activityRunId
+    ? (activitiesBySegment.get(activitySegmentKey(activityRunId, segmentOrdinal)) ?? [])
+    : []
   const runActive = Boolean(
-    message.outputSnapshot?.canonical !== false &&
+    !message.segmentFrozen &&
     messageRun &&
     messageRun.controlDisposition !== 'abandoned' &&
     (messageRun.id === activeRun?.id ||
@@ -790,12 +829,20 @@ export function EditorialMessageItem({
             context.continuationState === 'waiting_user'),
       )),
   )
+  const segmentOutcome: 'completed' | 'stopped' | 'interrupted' = message.segmentFrozen
+    ? 'completed'
+    : messageRun?.status === 'interrupted' &&
+        (messageRun.failureKind === 'user_stopped' || messageRun.nativeOutcome === 'interrupted')
+      ? 'stopped'
+      : messageRun?.status === 'failed' || messageRun?.status === 'interrupted'
+        ? 'interrupted'
+        : 'completed'
   const pendingPeerAgentId =
     !activeRun &&
     !recoveryLocked &&
     !isUser &&
     !backgroundReport &&
-    message.outputSnapshot?.canonical !== false &&
+    !message.segmentFrozen &&
     message.replyToMessageId === pendingRoutedMessage?.id &&
     message.agentId !== pendingRoutedAgentId
       ? pendingRoutedAgentId
@@ -894,16 +941,15 @@ export function EditorialMessageItem({
           defaultExpanded={pinnedOpen}
           expandOnSignal={pinnedOpen}
         >
-          {ownsRunActivity && activityRunId ? (
+          {activityRunId && !runActive ? (
             <RunWorkLog
               runId={activityRunId}
+              segmentOrdinal={segmentOrdinal}
+              segmentOutcome={segmentOutcome}
+              summary={messageMeta?.workLogSummary}
               agentId={resolvedAgentId}
-              completed={isRunResponseComplete(messageRun)}
-              activities={activities}
-              active={runActive}
-              available={
-                retryInThisSlot ? activities.length > 0 : Boolean(messageMeta?.hasActivities)
-              }
+              activities={segmentActivities}
+              active={false}
               history={history}
               onRead={onBeginDetailRead}
             />
@@ -932,6 +978,21 @@ export function EditorialMessageItem({
                   ? onIndependentCheck
                   : undefined
               }
+            />
+          ) : null}
+          {activityRunId && runActive ? (
+            <RunWorkLog
+              runId={activityRunId}
+              segmentOrdinal={segmentOrdinal}
+              summary={messageMeta?.workLogSummary}
+              startedAt={
+                messageMeta?.workLogSummary?.startedAt ?? messageRun?.createdAt ?? message.createdAt
+              }
+              agentId={resolvedAgentId}
+              activities={segmentActivities}
+              active
+              history={history}
+              onRead={onBeginDetailRead}
             />
           ) : null}
           {messageRun && hasVisibleChanges(messageRun) && messageRun.workspaceChanges ? (
@@ -1117,17 +1178,18 @@ export function EditorialMessageItem({
               </div>
             )}
 
-            {!isUser && ownsRunActivity && activityRunId ? (
+            {!isUser && activityRunId && !runActive ? (
               <RunWorkLog
                 runId={activityRunId}
+                segmentOrdinal={segmentOrdinal}
+                segmentOutcome={segmentOutcome}
+                summary={messageMeta?.workLogSummary}
                 agentId={resolvedAgentId}
-                completed={isRunResponseComplete(messageRun)}
-                activities={activities}
-                active={runActive}
-                available={
-                  retryInThisSlot ? activities.length > 0 : Boolean(messageMeta?.hasActivities)
+                activities={segmentActivities}
+                active={false}
+                progressSteps={
+                  ownsRunActivity ? archivedLeadProgressSteps(messageRun, isSideChat) : undefined
                 }
-                progressSteps={archivedLeadProgressSteps(messageRun, isSideChat)}
                 history={history}
                 onRead={onBeginDetailRead}
               />
@@ -1233,6 +1295,7 @@ export function EditorialMessageItem({
               isMessageForkEligible({
                 message,
                 messageRun,
+                isLastAssistantInRun,
                 isSideChat,
                 canFork,
               })
@@ -1249,15 +1312,29 @@ export function EditorialMessageItem({
           />
         </div>
 
-        {!isUser && runActive && messageRun ? (
-          <MessageResponseIndicator agentId={messageRun.agentId} label={directRoleCrestLabel} />
+        {!isUser && runActive && activityRunId ? (
+          <RunWorkLog
+            runId={activityRunId}
+            segmentOrdinal={segmentOrdinal}
+            summary={messageMeta?.workLogSummary}
+            startedAt={
+              messageMeta?.workLogSummary?.startedAt ??
+              (segmentOrdinal === 0 ? messageRun?.createdAt : undefined) ??
+              message.createdAt
+            }
+            agentId={resolvedAgentId}
+            activities={segmentActivities}
+            active
+            history={history}
+            onRead={onBeginDetailRead}
+          />
         ) : pendingPeerAgentId ? (
           <MessageResponseIndicator agentId={pendingPeerAgentId} />
         ) : null}
       </div>
 
       {!isUser &&
-      message.outputSnapshot?.canonical !== false &&
+      isLastAssistantInRun &&
       messageRun?.collaboration &&
       !['starting', 'running', 'recovering'].includes(messageRun.status) ? (
         <CollaborationReview
@@ -1559,33 +1636,68 @@ function archivedLeadProgressSteps(
 
 function RunWorkLog({
   runId,
+  segmentOrdinal = 0,
+  segmentOutcome = 'completed',
+  summary,
+  startedAt,
   agentId,
   activities,
   active,
-  completed = false,
-  available,
   progressSteps,
   history,
   onRead,
 }: {
   runId: string
+  segmentOrdinal?: number | undefined
+  segmentOutcome?: 'completed' | 'stopped' | 'interrupted' | undefined
+  summary?: WorkLogSegmentSummary | undefined
+  startedAt?: string | undefined
   agentId?: RuntimeAgentId | undefined
   activities: AgentActivity[]
   active: boolean
-  completed?: boolean
-  available: boolean
   progressSteps?: readonly RunProgressStep[] | undefined
   history: ConversationHistoryControls
   onRead: () => void
 }): React.JSX.Element | null {
   const { t } = useI18n()
-  const detailError =
-    history.activityError?.runId === runId ? history.activityError.message : undefined
-  const guideClass = agentId ? speakerLineClass(agentId) : 'border-border-strong'
+  const key = activitySegmentKey(runId, segmentOrdinal)
+  const residentSegment = history.window?.activitySegments[key]
+  const detailError = history.activityError?.key === key ? history.activityError.message : undefined
+  const truncated = Boolean(residentSegment?.truncated)
+  const loading = history.loadingActivityKey === key
   const archivedProgressSteps =
     !active && progressSteps && progressSteps.length > 0 ? progressSteps : undefined
 
-  if (!available && activities.length === 0 && !detailError) {
+  if (active) {
+    return (
+      <LiveActivityBar
+        activities={activities}
+        agentId={agentId}
+        startedAt={startedAt ?? summary?.startedAt}
+        expanded={Boolean(residentSegment?.manual)}
+        loading={loading}
+        truncated={truncated}
+        totalSteps={summary?.toolSteps}
+        oversizedActivities={history.oversizedActivities}
+        expandedBody={history.expandedActivityBody}
+        onLoadMoreBody={history.loadMoreActivityBody}
+        onToggleExpanded={(next) => {
+          if (next) {
+            onRead()
+            if (activities.length === 0) {
+              void history.loadActivities(runId, segmentOrdinal)
+            } else {
+              history.setActivityReading?.(runId, true, segmentOrdinal)
+            }
+          } else {
+            history.setActivityReading?.(runId, false, segmentOrdinal)
+          }
+        }}
+      />
+    )
+  }
+
+  if (!summary && activities.length === 0 && !detailError && !loading) {
     if (archivedProgressSteps) {
       return (
         <div className="mt-2">
@@ -1593,87 +1705,51 @@ function RunWorkLog({
         </div>
       )
     }
-    return active ? (
-      <output
-        className={`mt-2 flex items-center gap-2 border-l-2 pl-3 text-caption text-secondary ${guideClass}`}
-      >
-        <span className="primary-action-spinner" aria-hidden="true" />
-        {t('conversation.work_log.working')}
-      </output>
-    ) : null
+    return null
   }
-  const viewing = history.window?.activityView?.runId === runId
-  const truncated = viewing && Boolean(history.window?.activityView?.truncated)
-  const loading = history.loadingActivityRunId === runId
-  const showStandaloneArchivedFallback =
-    Boolean(archivedProgressSteps) &&
-    activities.length === 0 &&
-    !loading &&
-    (viewing || Boolean(detailError))
-  const showLoadingRow =
-    !detailError && activities.length === 0 && (loading || (viewing && !archivedProgressSteps))
-  const canLoad =
-    Boolean(detailError) || (available && !viewing && !loading && activities.length === 0)
-  const statusAccentClass = agentId ? speakerForegroundClass(agentId) : 'text-secondary'
 
   return (
     <div className="mt-2">
-      {activities.length > 0 ? (
-        <AgentActivityList
-          key={completed ? 'complete' : 'pending'}
-          activities={activities}
-          active={active}
-          agentId={agentId}
-          defaultExpanded={viewing && (!completed || Boolean(history.window?.activityView?.manual))}
-          preserveExpanded={viewing && Boolean(history.window?.activityView?.manual)}
-          onExpandedChange={(expanded) => {
-            if (expanded) onRead()
-            history.setActivityReading?.(runId, expanded)
-          }}
-          partial={!viewing || truncated}
-          truncationNotice={truncated ? t('conversation.work_log.latest_50') : undefined}
-          oversizedActivities={history.oversizedActivities}
-          expandedBody={history.expandedActivityBody}
-          onLoadMoreBody={history.loadMoreActivityBody}
-          progressSteps={archivedProgressSteps}
-        />
-      ) : null}
-      {showStandaloneArchivedFallback && archivedProgressSteps ? (
-        <div className={canLoad || detailError ? 'mb-1.5' : undefined}>
-          <ArchivedRunProgressSteps steps={archivedProgressSteps} agentId={agentId} />
-        </div>
-      ) : null}
-      {showLoadingRow ? (
-        <div
-          className={`flex min-h-7 items-center gap-2 border-l-2 pl-3 text-caption font-medium text-secondary ${guideClass}`}
-        >
-          <LoaderCircle
-            aria-hidden="true"
-            className={`session-activity-spin size-3.5 shrink-0 ${statusAccentClass}`}
-            strokeWidth={1.9}
-          />
-          <span>{t('conversation.work_log.loading')}</span>
-        </div>
-      ) : canLoad ? (
-        <div className={activities.length > 0 ? 'mt-1 pl-3.5' : `border-l-2 pl-3 ${guideClass}`}>
-          <button
-            className="flex min-h-7 cursor-pointer items-center text-caption font-medium text-secondary transition-colors duration-150 hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-50"
-            type="button"
-            disabled={loading}
-            onClick={() => {
-              onRead()
-              void history.loadActivities(runId)
-            }}
-          >
-            {detailError ? t('conversation.work_log.retry') : t('conversation.work_log.show')}
-          </button>
-        </div>
-      ) : null}
-      {detailError ? (
-        <p className="mt-1 pl-3.5 text-caption text-danger" role="alert">
-          {detailError}
-        </p>
-      ) : null}
+      <AgentActivityList
+        key={`${runId}:${segmentOrdinal}`}
+        activities={activities}
+        summary={summary}
+        segmentOrdinal={segmentOrdinal}
+        segmentOutcome={segmentOutcome}
+        active={false}
+        agentId={agentId}
+        defaultExpanded={Boolean(residentSegment?.manual)}
+        preserveExpanded={Boolean(residentSegment?.manual)}
+        loading={loading}
+        error={detailError}
+        onRetry={() => {
+          onRead()
+          void history.loadActivities(runId, segmentOrdinal)
+        }}
+        onExpandedChange={(expanded) => {
+          if (expanded) {
+            onRead()
+            if (activities.length === 0 || detailError) {
+              void history.loadActivities(runId, segmentOrdinal)
+            } else {
+              history.setActivityReading?.(runId, true, segmentOrdinal)
+            }
+          } else {
+            history.setActivityReading?.(runId, false, segmentOrdinal)
+          }
+        }}
+        truncationNotice={
+          truncated
+            ? summary && summary.toolSteps > activities.filter((a) => a.kind === 'tool').length
+              ? t('conversation.work_log.latest_50_of_total', { total: summary.toolSteps })
+              : t('conversation.work_log.latest_50')
+            : undefined
+        }
+        oversizedActivities={history.oversizedActivities}
+        expandedBody={history.expandedActivityBody}
+        onLoadMoreBody={history.loadMoreActivityBody}
+        progressSteps={archivedProgressSteps}
+      />
     </div>
   )
 }

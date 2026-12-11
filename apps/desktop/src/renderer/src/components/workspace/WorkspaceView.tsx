@@ -1771,11 +1771,10 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
                 activeSpecialistRun ? (
                   <SpecialistDetailPanel
                     run={activeSpecialistRun}
-                    message={props.conversation?.messages.find(
+                    message={props.conversation?.messages.findLast(
                       (candidate) =>
                         candidate.role === 'assistant' &&
-                        candidate.runId === activeSpecialistRun.id &&
-                        candidate.outputSnapshot?.canonical !== false,
+                        candidate.runId === activeSpecialistRun.id,
                     )}
                     delegation={props.conversation?.delegations?.find(
                       (candidate) =>

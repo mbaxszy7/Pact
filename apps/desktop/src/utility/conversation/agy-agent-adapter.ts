@@ -404,6 +404,7 @@ export class AgyAgentAdapter implements AgentAdapter {
         {
           timeoutMs: AGY_PROMPT_ACCEPT_TIMEOUT_MS,
           signal,
+          ...(activeRun.steerReplyStream ? { replyTo: activeRun.steerReplyStream } : {}),
           canDispatch: () =>
             !this.runtime.disposed && !signal.aborted && activeRun.isSteerLeaseOpen(),
           onDispatch: () => {
@@ -414,6 +415,7 @@ export class AgyAgentAdapter implements AgentAdapter {
           },
         },
       )
+      entry.requestId = op.requestId
 
       let rpcResponse: object | undefined
       let rpcFailure: Error | undefined
@@ -490,11 +492,27 @@ export class AgyAgentAdapter implements AgentAdapter {
           signal,
         )
         if (verified.consumed && verified.executionId !== undefined) {
+          if (
+            typeof verified.stepIdx === 'number' &&
+            Number.isSafeInteger(verified.stepIdx) &&
+            verified.stepIdx >= 0 &&
+            (entry.candidateExecutionId === undefined ||
+              entry.candidateExecutionId === verified.executionId)
+          ) {
+            entry.candidateStepIdx ??= verified.stepIdx
+            entry.candidateExecutionId ??= verified.executionId
+          }
           if (!activeRun.providerExecutionId) {
-            activeRun.providerExecutionId = verified.executionId
-            this.projector.notifyRootExecutionWaiters(activeRun)
+            if (activeRun.bindRootExecutionAndDrain) {
+              activeRun.bindRootExecutionAndDrain(verified.executionId)
+            } else {
+              activeRun.providerExecutionId = verified.executionId
+              activeRun.drainStagedPreBind?.()
+              this.projector.notifyRootExecutionWaiters(activeRun)
+            }
           }
           if (
+            !entry.consumed &&
             verified.executionId === activeRun.providerExecutionId &&
             (entry.candidateExecutionId === undefined ||
               entry.candidateExecutionId === activeRun.providerExecutionId) &&
@@ -511,7 +529,7 @@ export class AgyAgentAdapter implements AgentAdapter {
       if (
         !entry.consumed &&
         !activeRun.providerExecutionId &&
-        entry.candidateExecutionId !== undefined &&
+        (entry.candidateExecutionId !== undefined || entry.hasStagedEcho) &&
         !activeRun.rootReleasing &&
         !activeRun.rootTerminal
       ) {
@@ -534,15 +552,45 @@ export class AgyAgentAdapter implements AgentAdapter {
         )
       }
 
+      if (activeRun.scheduleSteerBarrier) {
+        const barrierErrorMessage =
+          'Antigravity steer was cancelled before pre-steer output barrier settled.'
+        if (signal.aborted) {
+          throw new AgentExecutionError('unknown_delivery', barrierErrorMessage, false)
+        }
+        await new Promise<void>((resolveBarrier, rejectBarrier) => {
+          const onAbort = (): void => {
+            rejectBarrier(new AgentExecutionError('unknown_delivery', barrierErrorMessage, false))
+          }
+          const finish = (): void => {
+            signal.removeEventListener('abort', onAbort)
+            resolveBarrier()
+          }
+          signal.addEventListener('abort', onAbort, { once: true })
+          activeRun.scheduleSteerBarrier!(finish, op.requestId)
+        })
+        if (activeRun.barrierFailed) {
+          throw new AgentExecutionError('unknown_delivery', barrierErrorMessage, false)
+        }
+      }
+
       entry.settled = true
       steerInput.recordDispatch('accepted')
       steerInput.recordConsumption(steerInput.inputId)
+      entry.consumptionPersisted = true
       return { status: 'accepted' }
     } finally {
-      reservation?.release()
-      activeRun.steeringInFlight = false
-      activeRun.pendingSteerOperations.delete(steerSettlement)
-      releaseSteerSettlement?.()
+      entry.settled = true
+      try {
+        activeRun.drainStagedPreBind?.()
+      } catch {
+        activeRun.barrierFailed = true
+      } finally {
+        reservation?.release()
+        activeRun.steeringInFlight = false
+        activeRun.pendingSteerOperations.delete(steerSettlement)
+        releaseSteerSettlement?.()
+      }
     }
   }
 

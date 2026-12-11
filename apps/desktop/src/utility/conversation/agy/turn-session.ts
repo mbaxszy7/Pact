@@ -777,7 +777,16 @@ export class AgyTurnSession {
           pendingEventsMemoryReservation = undefined
         },
       )
-      const eventQueue = new AgyPendingEventQueue(() => pendingEventsMemoryReservation)
+      let barrierFailure: Error | undefined
+      const eventQueue = new AgyPendingEventQueue(
+        () => pendingEventsMemoryReservation,
+        (err) => {
+          barrierFailure ??= err instanceof Error ? err : new Error(String(err))
+          if (activeRun) activeRun.barrierFailed = true
+          eventQueue.enableDiscardMode()
+          eventQueue.notifyEventLoop()
+        },
+      )
       enableEventDiscardMode = () => {
         eventQueue.enableDiscardMode()
       }
@@ -1277,6 +1286,8 @@ export class AgyTurnSession {
         reportUnknown,
         observation,
         retireSourceReader,
+        steerReplyStream: sessionStream,
+        scheduleSteerBarrier: (fn) => eventQueue.pushBarrier(fn),
         isSteerLeaseOpen: () =>
           !this.runtime.disposed &&
           !promptRpcCompleted &&
@@ -1535,20 +1546,38 @@ export class AgyTurnSession {
                 (activeRun.providerExecutionId && activeRun.providerExecutionId !== respExecId)),
             )
             if (!hasExecConflict) {
-              if (respExecId && !activeRun.providerExecutionId) {
-                this.runtime.projector.bindRootExecutionId(activeRun, input, respExecId)
+              const boundHere = Boolean(respExecId && !activeRun.providerExecutionId)
+              if (boundHere && respExecId) {
+                this.runtime.projector.bindRootExecutionId(activeRun, input, respExecId, {
+                  deferSteerPromotion: true,
+                })
                 cancelDisownedInteractions()
               }
               // Drain staged pre-bind frames synchronously BEFORE opening post-cutoff background
-              // routing so task aliases and foreground dedup IDs exist before any background frame.
-              // Isolate hard-cap overflow so promptCutoffSeq and liveTerminalOutcome always commit.
+              // routing AND interleave any pre-bind steer replies at their exact ACP seq so M1
+              // always precedes U2 and M2 never gets frozen into M1.
               try {
+                if (boundHere) {
+                  const replySeqs = [...activeRun.steeredInputs.values()]
+                    .filter((entry) => !entry.consumed && entry.replySeq !== undefined)
+                    .map((entry) => entry.replySeq!)
+                    .toSorted((a, b) => a - b)
+                  for (const cutSeq of replySeqs) {
+                    for (const ev of frameAdmitter.drainStagedPreBindNotes(cutSeq)) {
+                      pushPendingEvent(ev)
+                    }
+                    this.runtime.projector.promoteStagedSteerCandidates(activeRun, input)
+                  }
+                }
                 drainStagedPreBindIntoQueue?.()
               } catch {
                 unresolvedPreBindOutput = true
                 reportUnknown(
                   'Antigravity staged pre-bind drain exceeded pending event queue capacity; output completeness cannot be confirmed.',
                 )
+              }
+              if (boundHere) {
+                this.runtime.projector.promoteStagedSteerCandidates(activeRun, input)
               }
               if (acceptRootTurn()) {
                 pushPendingEvent({ agentId: 'agy', type: 'turn.started', turnId: input.runId })
@@ -1788,9 +1817,21 @@ export class AgyTurnSession {
         }
       }
 
+      const seenSteerReplyIds = new Set<number>()
+      const steerReplyBarrierWaiters = new Map<number, () => void>()
+      const flushSteerReplyBarrierWaiters = (): void => {
+        if (steerReplyBarrierWaiters.size === 0) return
+        const pending = [...steerReplyBarrierWaiters.values()]
+        steerReplyBarrierWaiters.clear()
+        for (const fn of pending) {
+          eventQueue.pushBarrier(fn)
+        }
+      }
       const dispatchOrderedIngress = (item: AgyIngress): void => {
         if (item.kind === 'end') {
           streamEnded = true
+          if (activeRun) activeRun.steerReplyStream = undefined
+          flushSteerReplyBarrierWaiters()
           if (promptCutoffSeq === undefined) {
             if (promptRpcResolvedResponse && !promptSettled) {
               settlePromptFromResponse(promptRpcResolvedResponse)
@@ -1813,7 +1854,42 @@ export class AgyTurnSession {
         if (item.kind === 'reply') {
           if (item.requestId === promptOp.requestId && promptCutoffSeq === undefined) {
             promptCutoffSeq = item.seq
+            flushSteerReplyBarrierWaiters()
             settlePromptFromResponse(item.message)
+          } else {
+            if (activeRun) {
+              const rpcResult = Reflect.get(item.message, 'result')
+              const resultStepIdx = isPlainObject(rpcResult)
+                ? (Reflect.get(rpcResult, 'stepIdx') ?? Reflect.get(rpcResult, 'step_idx'))
+                : undefined
+              const resultExecId = isPlainObject(rpcResult)
+                ? asString(
+                    Reflect.get(rpcResult, 'executionId') ?? Reflect.get(rpcResult, 'execution_id'),
+                  )
+                : undefined
+              for (const entry of activeRun.steeredInputs.values()) {
+                if (entry.requestId === item.requestId && entry.replySeq === undefined) {
+                  entry.replySeq = item.seq
+                  if (
+                    typeof resultStepIdx === 'number' &&
+                    Number.isSafeInteger(resultStepIdx) &&
+                    resultStepIdx >= 0 &&
+                    resultExecId
+                  ) {
+                    entry.candidateStepIdx ??= resultStepIdx
+                    entry.candidateExecutionId ??= resultExecId
+                  }
+                  break
+                }
+              }
+            }
+            const waiter = steerReplyBarrierWaiters.get(item.requestId)
+            if (waiter) {
+              steerReplyBarrierWaiters.delete(item.requestId)
+              eventQueue.pushBarrier(waiter)
+            } else {
+              seenSteerReplyIds.add(item.requestId)
+            }
           }
           return
         }
@@ -1878,6 +1954,20 @@ export class AgyTurnSession {
       // Continuous async frame pump over `sessionStream` with bounded backpressure on `pendingEvents`.
       const isPumpActive = (): boolean =>
         !pumpAbort.signal.aborted && !streamEnded && sessionStream !== undefined
+      activeRun.steerReplyStream = sessionStream
+      activeRun.scheduleSteerBarrier = (fn: () => void, requestId?: number): void => {
+        if (
+          requestId !== undefined &&
+          !seenSteerReplyIds.has(requestId) &&
+          isPumpActive() &&
+          promptCutoffSeq === undefined
+        ) {
+          steerReplyBarrierWaiters.set(requestId, fn)
+          return
+        }
+        if (requestId !== undefined) seenSteerReplyIds.delete(requestId)
+        eventQueue.pushBarrier(fn)
+      }
       void (async () => {
         try {
           while (isPumpActive()) {
@@ -1923,34 +2013,83 @@ export class AgyTurnSession {
         } catch (err) {
           pumpError ??= err instanceof Error ? err : new Error(String(err))
           failPromptControl(pumpError)
+        } finally {
+          if (activeRun) activeRun.steerReplyStream = undefined
+          flushSteerReplyBarrierWaiters()
         }
       })()
 
+      const drainStagedIntoEventQueue = (): void => {
+        if (!activeRun || activeRun.stagedPreBindNotifications.length === 0) return
+        for (const ev of frameAdmitter.drainStagedPreBindNotes()) {
+          pushPendingEvent(ev)
+        }
+      }
+      const bindRootExecutionAndDrain = (executionId?: string): void => {
+        if (!activeRun) return
+        if (executionId && !activeRun.providerExecutionId) {
+          this.runtime.projector.bindRootExecutionId(activeRun, input, executionId, {
+            deferSteerPromotion: true,
+          })
+          cancelDisownedInteractions()
+        }
+        if (activeRun.providerExecutionId) {
+          const replySeqs = [...activeRun.steeredInputs.values()]
+            .filter((entry) => !entry.consumed && !entry.settled && entry.replySeq !== undefined)
+            .map((entry) => entry.replySeq!)
+            .toSorted((a, b) => a - b)
+          for (const cutSeq of replySeqs) {
+            for (const ev of frameAdmitter.drainStagedPreBindNotes(cutSeq)) {
+              pushPendingEvent(ev)
+            }
+            this.runtime.projector.promoteStagedSteerCandidates(activeRun, input, cutSeq)
+          }
+          drainStagedIntoEventQueue()
+          this.runtime.projector.promoteStagedSteerCandidates(activeRun, input)
+          this.runtime.projector.notifyRootExecutionWaiters(activeRun)
+        } else {
+          drainStagedIntoEventQueue()
+        }
+      }
+      activeRun.drainStagedPreBind = drainStagedIntoEventQueue
+      activeRun.bindRootExecutionAndDrain = bindRootExecutionAndDrain
+
       try {
         while (true) {
+          if (barrierFailure) throw barrierFailure
+          drainStagedIntoEventQueue()
+          if (barrierFailure) throw barrierFailure
           while (eventQueue.length > 0) {
             const nextEv = shiftPendingEvent()
-            if (nextEv) yield nextEv
-          }
-          if (activeRun.stagedPreBindNotifications.length > 0) {
-            for (const ev of frameAdmitter.drainStagedPreBindNotes()) {
-              yield ev
+            if (barrierFailure) throw barrierFailure
+            if (nextEv) {
+              yield nextEv
+              if (barrierFailure) throw barrierFailure
             }
+            drainStagedIntoEventQueue()
+            if (barrierFailure) throw barrierFailure
           }
           if (promptSettled) {
+            drainStagedIntoEventQueue()
+            if (barrierFailure) throw barrierFailure
             while (eventQueue.length > 0) {
               const nextEv = shiftPendingEvent()
-              if (nextEv) yield nextEv
-            }
-            if (activeRun.stagedPreBindNotifications.length > 0) {
-              for (const ev of frameAdmitter.drainStagedPreBindNotes()) {
-                yield ev
+              if (barrierFailure) throw barrierFailure
+              if (nextEv) {
+                yield nextEv
+                if (barrierFailure) throw barrierFailure
               }
+              drainStagedIntoEventQueue()
+              if (barrierFailure) throw barrierFailure
             }
             break
           }
           // oxlint-disable-next-line no-await-in-loop -- Generator yields events as the independent frame pump pushes them.
           await new Promise<void>((resolveWake) => {
+            if (barrierFailure || promptSettled || eventQueue.length > 0) {
+              resolveWake()
+              return
+            }
             eventQueue.wakeEventLoop = resolveWake
           })
         }
@@ -2058,16 +2197,68 @@ export class AgyTurnSession {
               false,
             )
           }
-          this.runtime.projector.bindRootExecutionId(activeRun, input, respExecId)
-          cancelDisownedInteractions()
+          bindRootExecutionAndDrain(respExecId)
+        } else {
+          this.runtime.projector.notifyRootExecutionWaiters(activeRun)
+          drainStagedIntoEventQueue()
         }
-        this.runtime.projector.notifyRootExecutionWaiters(activeRun)
-
-        if (activeRun.stagedPreBindNotifications.length > 0) {
-          for (const ev of frameAdmitter.drainStagedPreBindNotes()) {
-            yield ev
+        while (eventQueue.length > 0) {
+          const nextEv = shiftPendingEvent()
+          if (barrierFailure) throw barrierFailure
+          if (nextEv) {
+            yield nextEv
+            if (barrierFailure) throw barrierFailure
+          }
+          drainStagedIntoEventQueue()
+          if (barrierFailure) throw barrierFailure
+        }
+        if (activeRun.pendingSteerOperations.size > 0) {
+          while (activeRun.pendingSteerOperations.size > 0) {
+            drainStagedIntoEventQueue()
+            if (barrierFailure) throw barrierFailure
+            while (eventQueue.length > 0) {
+              const nextEv = shiftPendingEvent()
+              if (barrierFailure) throw barrierFailure
+              if (nextEv) {
+                yield nextEv
+                if (barrierFailure) throw barrierFailure
+              }
+              drainStagedIntoEventQueue()
+              if (barrierFailure) throw barrierFailure
+            }
+            if (activeRun.pendingSteerOperations.size === 0) break
+            const pendingSteers = Promise.allSettled(activeRun.pendingSteerOperations).then(
+              () => undefined,
+            )
+            // oxlint-disable-next-line no-await-in-loop -- Yield any staged post-steer events pushed while steer operations settle.
+            await Promise.race([
+              pendingSteers,
+              new Promise<void>((resolveWake) => {
+                if (barrierFailure || eventQueue.length > 0) {
+                  resolveWake()
+                  return
+                }
+                eventQueue.wakeEventLoop = resolveWake
+              }),
+            ])
+          }
+          drainStagedIntoEventQueue()
+          if (barrierFailure) throw barrierFailure
+          while (eventQueue.length > 0) {
+            const nextEv = shiftPendingEvent()
+            if (barrierFailure) throw barrierFailure
+            if (nextEv) {
+              yield nextEv
+              if (barrierFailure) throw barrierFailure
+            }
+            drainStagedIntoEventQueue()
+            if (barrierFailure) throw barrierFailure
           }
         }
+        if (barrierFailure) throw barrierFailure
+        // All staged pre-bind frames and FIFO steer barriers have now been yielded in order;
+        // switch to discard/synchronous-barrier mode before finalizing root release.
+        enableEventDiscardMode()
         if (frameAdmitter.hasUnresolvedSubstantivePreBind()) {
           unresolvedPreBindOutput = true
           reportUnknown(
@@ -2080,10 +2271,6 @@ export class AgyTurnSession {
           activeRun.turnAccepted = true
           this.kernel.recordDispatch('accepted', resolvedSessionId, activeExecutorId)
           yield { agentId: 'agy', type: 'turn.started', turnId: input.runId }
-        }
-
-        if (activeRun.pendingSteerOperations.size > 0) {
-          await Promise.allSettled(activeRun.pendingSteerOperations)
         }
 
         const postReplyCheckSignal = stopReason === 'cancelled' ? signal : observation.signal

@@ -4,6 +4,7 @@ import { LEAD_ROLE_ID } from '@pact/contracts'
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
+import { hasCompletedRunOutput } from './conversation-output-snapshots.js'
 import {
   agentRuns,
   nativeAgentContexts,
@@ -251,11 +252,7 @@ export function nativeSessionIssueMetadata(database: PactDrizzleDatabase, sessio
         ? [run.id]
         : []
     }
-    return !database.get(sql`
-      SELECT id FROM conversation_messages WHERE run_id=${run.id} AND role='assistant' AND is_visible=1 AND state='complete' AND length(content)>0 LIMIT 1
-    `)
-      ? [run.id]
-      : []
+    return !hasCompletedRunOutput(database, run.id) ? [run.id] : []
   })
   return {
     issues: projectSessionIssues(sessionId, contexts, runs, cursors, incomplete, operations, {

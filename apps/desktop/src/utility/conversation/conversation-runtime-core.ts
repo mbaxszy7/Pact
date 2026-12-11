@@ -2458,7 +2458,6 @@ export function boundConversationPatchToBudget(patch: ConversationPatch): Conver
   // re-readable optional fields while preserving tiny explicit clearing sentinels (`null` / `[]`).
   const sheddableKeys = [
     'documentProjection',
-    'runContexts',
     'comments',
     'delegations',
     'collaborationNotification',

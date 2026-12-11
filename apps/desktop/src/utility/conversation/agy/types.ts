@@ -28,6 +28,7 @@ import type { LogicalIpcWorkerTraffic } from '../../../shared/logical-ipc-traffi
 import type {
   AgyAcpConnection,
   AgyAcpConnectionPool,
+  AgyOrderedSessionStream,
   AgyProcessFactory,
   AgyRequestPhysicalCompletion,
   AgySessionCloseFailureReason,
@@ -407,12 +408,17 @@ export interface AgyToolState {
 
 export interface AgySteerEntry {
   request: AgentSteerInput
+  requestId?: number | undefined
+  replySeq?: number | undefined
   dispatched: boolean
   consumed: boolean
+  consumptionBarrierQueued?: boolean | undefined
+  consumptionPersisted?: boolean | undefined
   stepIdx?: number | undefined
   executionId?: string | undefined
   candidateStepIdx?: number | undefined
   candidateExecutionId?: string | undefined
+  hasStagedEcho?: boolean | undefined
   settled: boolean
 }
 
@@ -461,6 +467,11 @@ export interface ActiveAgyRun {
   reportUnknown?: ((reason: string) => void) | undefined
   readonly observation: AbortController
   readonly retireSourceReader: (() => void) | undefined
+  barrierFailed?: boolean | undefined
+  bindRootExecutionAndDrain?: ((executionId?: string) => void) | undefined
+  drainStagedPreBind?: (() => void) | undefined
+  steerReplyStream?: AgyOrderedSessionStream | undefined
+  scheduleSteerBarrier?: ((run: () => void, requestId?: number) => void) | undefined
   isSteerLeaseOpen: () => boolean
 }
 

@@ -261,75 +261,69 @@ it.each(['opening', 'focus-return', 'window-blur', 'close', 'visible-return'] as
   },
 )
 
-it('defers a completed Steer fold while reading history and resumes when scrolling back to latest', async () => {
+it('keeps pre-steer and post-steer segments visible in place with independent work log summaries when steer settles', () => {
   const { props, run } = recordingFixture()
   delete run.workspaceChanges
-  run.status = 'running'
-  run.outputSnapshots = {
-    count: 2,
-    lastInputMessageId: crypto.randomUUID(),
-    lastInputSequence: 1,
-    settled: false,
-  }
-  props.snapshot!.messages.push({
-    id: crypto.randomUUID(),
-    sessionId: props.session.id,
-    runId: run.id,
-    replyToMessageId: run.userMessageId,
-    role: 'assistant',
-    agentId: 'codex',
-    content: 'Canonical response.',
-    contentRevision: 0,
-    state: 'complete',
-    sequence: 2,
-    createdAt: run.createdAt,
-    updatedAt: run.updatedAt,
-    outputSnapshot: {
-      ordinal: 1,
-      frozen: false,
-      canonical: true,
-      order: { sequence: 2, rank: 1, id: run.id },
-    },
-  })
-  props.history.window!.preserveRunId = run.id
-  props.history.collapseEarlierResponses = vi
-    .fn<NonNullable<typeof props.history.collapseEarlierResponses>>()
-    .mockResolvedValue(undefined)
-  const mounted = render(<ConversationView {...props} />)
-  const transcript = screen.getByRole('region', { name: 'Conversation messages' })
-  Object.defineProperties(transcript, {
-    scrollHeight: { configurable: true, value: 1200 },
-    clientHeight: { configurable: true, value: 400 },
-  })
-  fireEvent.wheel(transcript, { deltaY: -100 })
-  transcript.scrollTop = 300
-  fireEvent.scroll(transcript)
+  const steerUserId = crypto.randomUUID()
   run.status = 'completed'
   run.nativeEffectsState = 'settled'
-  run.outputSnapshots = { ...run.outputSnapshots, settled: true }
-  props.snapshot = { ...props.snapshot!, runs: [{ ...run }] }
-  mounted.rerender(<ConversationView {...props} />)
-  expect(props.history.collapseEarlierResponses).not.toHaveBeenCalled()
-  fireEvent.keyDown(transcript, { key: 'End' })
-  transcript.scrollTop = 800
-  fireEvent.scroll(transcript)
-  await waitFor(() => expect(props.history.collapseEarlierResponses).toHaveBeenCalledWith(run.id))
-  expect(props.history.protectReading).toHaveBeenLastCalledWith(undefined)
-})
-
-it('keeps the completion fold guard closed while a historical Message selection is active', () => {
-  const { props } = recordingFixture()
-  let guard: (() => boolean) | undefined
-  props.history.setSnapshotFoldGuard = (value) => {
-    guard = value
+  run.steerSummary = {
+    settled: true,
+    lastInputMessageId: steerUserId,
+    lastInputSequence: 2,
+    activeSegmentOrdinal: 1,
+    hasActiveSegmentBody: true,
   }
-  const mounted = render(<ConversationView {...props} />)
-  expect(guard?.()).toBe(true)
-  const host = mounted.container.querySelector<HTMLElement>('[data-pact-message-content]')!
-  expect(focusProjectionRange(host, 0, 4, { scroll: false, highlight: false })).toBe(true)
-  expect(guard?.()).toBe(false)
-  window.getSelection()?.removeAllRanges()
-  expect(guard?.()).toBe(true)
+  props.snapshot!.messages.push(
+    {
+      id: crypto.randomUUID(),
+      sessionId: props.session.id,
+      runId: run.id,
+      replyToMessageId: run.userMessageId,
+      role: 'assistant',
+      agentId: 'codex',
+      content: 'Pre-steer segment M1.',
+      contentRevision: 0,
+      state: 'complete',
+      sequence: 1,
+      segmentOrdinal: 0,
+      segmentFrozen: true,
+      createdAt: run.createdAt,
+      updatedAt: run.updatedAt,
+    },
+    {
+      id: steerUserId,
+      sessionId: props.session.id,
+      role: 'user',
+      content: 'Steered follow-up U2.',
+      contentRevision: 0,
+      state: 'complete',
+      sequence: 2,
+      createdAt: run.createdAt,
+      updatedAt: run.updatedAt,
+    },
+    {
+      id: crypto.randomUUID(),
+      sessionId: props.session.id,
+      runId: run.id,
+      replyToMessageId: steerUserId,
+      role: 'assistant',
+      agentId: 'codex',
+      content: 'Post-steer segment M2.',
+      contentRevision: 0,
+      state: 'complete',
+      sequence: 3,
+      segmentOrdinal: 1,
+      createdAt: run.createdAt,
+      updatedAt: run.updatedAt,
+    },
+  )
+  props.snapshot = { ...props.snapshot!, runs: [{ ...run }] }
+  render(<ConversationView {...props} />)
+  expect(screen.getByText('Pre-steer segment M1.')).toBeTruthy()
+  expect(screen.getByText('Steered follow-up U2.')).toBeTruthy()
+  expect(screen.getByText('Post-steer segment M2.')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: /Earlier responses/iu })).toBeNull()
 })
 
 it.each(['no-output', 'structured-only', 'changes-only', 'answered-changes'] as const)(
@@ -3592,7 +3586,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     }
     view.rerender(<ConversationView {...base} snapshot={settledSnapshot} />)
     expect(screen.queryByRole('region', { name: 'Session recovery' })).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: /Work log · 1 step/iu }))
+    fireEvent.click(screen.getByRole('button', { name: /Stopped · \d+s · 1 step/iu }))
     expect(screen.getByLabelText('Stopped')).toBeTruthy()
     expect(screen.queryByLabelText('Failed')).toBeNull()
   })

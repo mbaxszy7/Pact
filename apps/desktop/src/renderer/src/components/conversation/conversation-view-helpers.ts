@@ -803,19 +803,35 @@ export function isDelegatedSpecialistMessage(
   return Boolean(resolvedDelegationId) && resolvedRoleId !== LEAD_ROLE_ID
 }
 
+export function buildLastAssistantMessageIdByRun(
+  messages: readonly import('@pact/contracts').ConversationMessage[] | undefined,
+): Map<string, string> {
+  const owners = new Map<string, string>()
+  for (const message of messages ?? []) {
+    if (message.role === 'assistant' && message.runId) {
+      owners.set(message.runId, message.id)
+    }
+  }
+  return owners
+}
+
 export function isMessageForkEligible(input: {
   message: import('@pact/contracts').ConversationMessage
   messageRun?: AgentRun | undefined
+  isLastAssistantInRun?: boolean | undefined
   isSideChat: boolean
   canFork: boolean
 }): boolean {
+  const isFinalSegment = !input.message.segmentFrozen && (input.isLastAssistantInRun ?? true)
+  const runCompleted = !input.messageRun || input.messageRun.status === 'completed'
   return (
     !input.isSideChat &&
     input.canFork &&
     input.message.role === 'assistant' &&
     input.message.state === 'complete' &&
+    runCompleted &&
+    isFinalSegment &&
     !isConversationBackgroundReport(input.message) &&
-    input.message.outputSnapshot?.canonical !== false &&
     !isDelegatedSpecialistMessage(input.message, input.messageRun)
   )
 }
@@ -839,10 +855,12 @@ export function findLatestForkableMessageId(input: {
   ) {
     return undefined
   }
+  const lastAssistantByRun = buildLastAssistantMessageIdByRun(input.messages)
   return [...input.messages].toReversed().find((message) =>
     isMessageForkEligible({
       message,
       messageRun: message.runId ? input.runsById?.get(message.runId) : undefined,
+      isLastAssistantInRun: !message.runId || lastAssistantByRun.get(message.runId) === message.id,
       isSideChat: input.isSideChat,
       canFork: input.canFork,
     }),
@@ -867,7 +885,7 @@ function isDelegatedSpecialistRow(
     const delegationId = message.delegationId ?? run?.delegationId
     return Boolean(delegationId) && roleId !== LEAD_ROLE_ID
   }
-  if (!row.context && !row.key.startsWith('changes:') && run) {
+  if (!row.key.startsWith('changes:') && run) {
     return Boolean(run.delegationId) && (run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID
   }
   return false
@@ -896,6 +914,13 @@ export function transcriptRowSpacing(
   const isSystem = row.message?.role === 'system'
   const nextIsSystem = nextRow.message?.role === 'system'
   const hasHoverSlot = rowHasBottomHoverSlot(row, runsById)
+
+  if (row.preStartDelegation || row.postSteerTailRun) {
+    return {
+      paddingClass: nextIsUser ? 'pb-8' : 'pb-2.5',
+      compactHoverSlot: false,
+    }
+  }
 
   // Clear round boundary: generous breathing room before the next user turn.
   if (nextIsUser) {

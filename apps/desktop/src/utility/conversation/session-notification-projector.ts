@@ -50,7 +50,7 @@ function latestRun(patch: ConversationPatch) {
 function isRunCompletionSettled(run: ConversationPatch['runs'][number]): boolean {
   return (
     run.status === 'completed' &&
-    run.outputSnapshots?.settled !== false &&
+    run.steerSummary?.settled !== false &&
     run.nativeEffectsState !== 'pending' &&
     run.nativeEffectsState !== 'unknown'
   )

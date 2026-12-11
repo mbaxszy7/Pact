@@ -81,7 +81,6 @@ function historyFixture(header: Partial<MessagePage['header']> = {}) {
           createdAt: timestamp,
           updatedAt: timestamp,
         },
-        hasActivities: false,
         hasComments: false,
       },
     ],
@@ -146,7 +145,7 @@ function historyFixture(header: Partial<MessagePage['header']> = {}) {
   }
   const change = (revision: number, mode: 'invalidate' | 'metadata') => {
     const { content: _content, ...message } = page(firstId, 100, 1, revision).messages[0]!.message
-    return { message, mode, hasActivities: false, hasComments: false }
+    return { message, mode, hasComments: false }
   }
   const defer = () => {
     let resolve!: (page: MessagePage) => void
@@ -345,7 +344,7 @@ it.each(['begin', 'append'] as const)(
   },
 )
 
-function snapshotRun(
+function steeredRun(
   f: ReturnType<typeof historyFixture>,
   status: AgentRun['status'] = 'running',
 ): AgentRun {
@@ -360,18 +359,19 @@ function snapshotRun(
     settingsRevision: 1,
     model: null,
     effort: null,
-    outputSnapshots: {
-      count: 1,
+    steerSummary: {
+      settled: status === 'completed',
       lastInputMessageId: crypto.randomUUID(),
       lastInputSequence: 102,
-      settled: status === 'completed',
+      activeSegmentOrdinal: 1,
+      hasActiveSegmentBody: true,
     },
     createdAt: source.header.session.updatedAt,
     updatedAt: source.header.session.updatedAt,
   }
 }
 
-it('preserves a resident historical reading anchor outside latest25 when another Steer Run folds', async () => {
+it('keeps a resident historical reading anchor outside latest25 intact while a newer Steer Run completes', async () => {
   const fixture = await createQueueFixture()
   const client = createRendererQueryClient()
   let unmount: (() => void) | undefined
@@ -392,7 +392,7 @@ it('preserves a resident historical reading anchor outside latest25 when another
       agentId: 'codex',
       turnId: b.nativeTurnId,
       outputId: 'answer',
-      text: 'Current response.',
+      text: '\n\nCurrent response.',
     })
     let listener: ((patch: ConversationPatch) => void) | undefined
     const getConversation = vi.fn<DesktopBridge['getConversation']>(async (input) => ({
@@ -425,14 +425,13 @@ it('preserves a resident historical reading anchor outside latest25 when another
     await act(async () => hook.result.current.history.ensureMessage(sourceId))
     act(() => {
       hook.result.current.history.protectReading(sourceId)
-      hook.result.current.history.setSnapshotFoldGuard?.(() => true)
       listener?.(
         fixture.repo.applyEvent(fixture.sessionId, b.id, {
           type: 'text.completed',
           agentId: 'codex',
           turnId: b.nativeTurnId,
           outputId: 'answer',
-          text: 'Full final response.',
+          text: 'Initial response.\n\nCurrent response.',
         }),
       )
       listener?.(
@@ -454,34 +453,21 @@ it('preserves a resident historical reading anchor outside latest25 when another
       listener?.(fixture.repo.settleKnownNativeEnding(b.id))
       listener?.(fixture.repo.recordNativeEffects(b.id, 'settled'))
     })
-    expect(hook.result.current.history.window?.preserveRunId).toBe(b.id)
     expect(
-      hook.result.current.history.window?.view.runs.find((run) => run.id === b.id)?.outputSnapshots
+      hook.result.current.history.window?.view.runs.find((run) => run.id === b.id)?.steerSummary
         ?.settled,
     ).toBe(true)
     expect(hook.result.current.history.gapRecoveryPending).toBe(false)
     expect(
-      Object.values(hook.result.current.history.window!.messageMeta).some(
-        (meta) => meta.bodyResync,
-      ),
-    ).toBe(false)
-    const readsBeforeFold = getConversation.mock.calls.length
-    await act(async () => hook.result.current.history.collapseEarlierResponses?.(b.id))
-    expect(getConversation.mock.calls).toHaveLength(readsBeforeFold)
-    expect(
       hook.result.current.history.window?.view.messages.some((message) => message.id === sourceId),
     ).toBe(true)
     expect(hook.result.current.history.window?.sourceMessageId).toBe(sourceId)
-    expect(hook.result.current.history.window?.preserveRunId).toBe(b.id)
     await act(async () => hook.result.current.history.loadLatest())
     expect(hook.result.current.history.window?.sourceMessageId).toBeUndefined()
-    await act(async () => hook.result.current.history.collapseEarlierResponses?.(b.id))
-    expect(hook.result.current.history.window?.preserveRunId).toBeUndefined()
-    expect(
-      hook.result.current.history.window?.view.messages.some(
-        (message) => message.runId === b.id && message.outputSnapshot?.canonical === false,
-      ),
-    ).toBe(false)
+    const bSegments = hook.result.current.history.window?.view.messages.filter(
+      (message) => message.runId === b.id && message.role === 'assistant',
+    )
+    expect(bSegments?.map((m) => m.content)).toEqual(['Initial response.', 'Current response.'])
   } finally {
     unmount?.()
     client.clear()
@@ -489,11 +475,11 @@ it('preserves a resident historical reading anchor outside latest25 when another
   }
 })
 
-it('keeps historical A selected while B gets its first cut, then folds only B after its guard passes', async () => {
+it('preserves a historical around-message jump while a live Steer Run completes concurrently', async () => {
   const f = historyFixture()
   await waitFor(() => expect(f.result.current.history.window).toBeDefined())
-  const a = snapshotRun(f, 'completed'),
-    b = snapshotRun(f)
+  const a = steeredRun(f, 'completed'),
+    b = steeredRun(f)
   const sourceId = crypto.randomUUID()
   const release = f.defer()
   let reading!: Promise<void>
@@ -501,11 +487,8 @@ it('keeps historical A selected while B gets its first cut, then folds only B af
     reading = f.result.current.history.ensureMessage(sourceId)
   })
   act(() => f.deliver(2, [], { runs: [a, b], latestRunId: b.id }))
-  expect(f.result.current.history.window?.preserveRunId).toBe(b.id)
   const source = f.page(sourceId, 80, 2)
   source.sourceMessageId = sourceId
-  source.snapshotView = { runId: a.id, mode: 'expanded' }
-  source.preserveRunId = b.id
   source.runs = [a, b]
   f.getConversation.mockResolvedValueOnce({ ok: true, value: source })
   await act(async () => {
@@ -517,42 +500,29 @@ it('keeps historical A selected while B gets its first cut, then folds only B af
     expect.objectContaining({
       aroundMessageId: sourceId,
       includeHistoricalSource: true,
-      preserveRunId: b.id,
     }),
   )
-  expect(f.result.current.history.window?.snapshotView).toEqual(source.snapshotView)
   const done = {
     ...b,
     status: 'completed' as const,
-    outputSnapshots: { ...b.outputSnapshots!, settled: true },
+    steerSummary: { ...b.steerSummary!, settled: true },
   }
   act(() => f.deliver(3, [], { runs: [done] }))
-  act(() => f.result.current.history.setSnapshotFoldGuard?.(() => false))
-  const before = f.getConversation.mock.calls.length
-  await act(async () => f.result.current.history.collapseEarlierResponses?.(b.id))
-  expect(f.getConversation.mock.calls).toHaveLength(before)
-  act(() => f.result.current.history.setSnapshotFoldGuard?.(() => true))
-  const folded = f.page(sourceId, 80, 3)
-  folded.snapshotView = source.snapshotView
-  folded.runs = [a, done]
-  f.getConversation.mockResolvedValueOnce({ ok: true, value: folded })
-  await act(async () => f.result.current.history.collapseEarlierResponses?.(b.id))
-  expect(f.getConversation).toHaveBeenLastCalledWith(
-    expect.objectContaining({ snapshotView: source.snapshotView }),
-  )
-  expect(f.getConversation.mock.calls.at(-1)?.[0]).not.toHaveProperty('preserveRunId')
-  expect(f.result.current.history.window?.preserveRunId).toBeUndefined()
-  expect(f.result.current.history.window?.snapshotView).toEqual(source.snapshotView)
+  expect(f.result.current.history.window?.sourceMessageId).toBe(sourceId)
+  expect(
+    f.result.current.history.window?.view.runs.find((run) => run.id === b.id)?.steerSummary
+      ?.settled,
+  ).toBe(true)
   f.client.clear()
 })
 
 it.each(['resident', 'latest', 'recover-latest'] as const)(
-  'supersedes an in-flight historical target with %s during a new Run cut',
+  'supersedes an in-flight historical target with %s during a new Steer Run',
   async (intent) => {
     const f = historyFixture()
     await waitFor(() => expect(f.result.current.history.window).toBeDefined())
     const oldTarget = crypto.randomUUID(),
-      b = snapshotRun(f)
+      b = steeredRun(f)
     const release = f.defer()
     let reading!: Promise<void>
     act(() => {
@@ -568,7 +538,6 @@ it.each(['resident', 'latest', 'recover-latest'] as const)(
       await act(async () => f.result.current.history.recoverLatest!())
     const latest = f.page(f.firstId, 100, 2)
     latest.runs = [b]
-    latest.preserveRunId = b.id
     f.getConversation.mockResolvedValueOnce({ ok: true, value: latest })
     await act(async () => {
       release(f.page(oldTarget, 50, 1))
@@ -576,7 +545,6 @@ it.each(['resident', 'latest', 'recover-latest'] as const)(
     })
     await waitFor(() => expect(f.result.current.history.loadingPage).toBe(false))
     expect(f.result.current.history.window?.view.messages[0]?.id).toBe(f.firstId)
-    expect(f.result.current.history.window?.preserveRunId).toBe(b.id)
     const around = f.getConversation.mock.calls.filter(
       ([input]) => input.scope === 'messages' && input.aroundMessageId === oldTarget,
     )
@@ -584,23 +552,16 @@ it.each(['resident', 'latest', 'recover-latest'] as const)(
     expect(f.result.current.history.window?.sourceMessageId).toBe(
       intent === 'resident' ? f.firstId : undefined,
     )
-    const latestReads = f.getConversation.mock.calls.filter(
-      ([input]) => input.scope === 'messages' && !input.aroundMessageId,
-    )
-    expect(latestReads).toHaveLength(intent === 'resident' ? 1 : 2)
-    expect(latestReads.at(-1)?.[0]).toMatchObject(
-      intent === 'resident' ? { scope: 'messages' } : { scope: 'messages', preserveRunId: b.id },
-    )
     expect(f.result.current.history.gapRecoveryPending).toBe(false)
     f.client.clear()
   },
 )
 
-it('reissues a no-anchor gap recovery if the first live Steer cut invalidates its page', async () => {
+it('completes no-anchor gap recovery cleanly during a live Steer Run', async () => {
   const f = historyFixture()
   await waitFor(() => expect(f.result.current.history.window).toBeDefined())
   const release = f.defer(),
-    b = snapshotRun(f)
+    b = steeredRun(f)
   let recovery!: Promise<void>
   act(() => {
     recovery = f.result.current.history.recoverLatest!()
@@ -608,46 +569,13 @@ it('reissues a no-anchor gap recovery if the first live Steer cut invalidates it
   act(() => f.deliver(3, [], { runs: [b], latestRunId: b.id }))
   const latest = f.page(f.firstId, 100, 3)
   latest.runs = [b]
-  f.getConversation.mockResolvedValueOnce({ ok: true, value: latest })
   await act(async () => {
-    release(f.page())
+    release(latest)
     await recovery
   })
   await waitFor(() => expect(f.result.current.history.loadingPage).toBe(false))
-  expect(f.getConversation.mock.calls.at(-1)?.[0]).toMatchObject({ preserveRunId: b.id })
   expect(f.result.current.history.gapRecoveryPending).toBe(false)
   expect(f.result.current.history.window?.view.observation.sequence).toBe(3)
-  f.client.clear()
-})
-
-it('cannot let a stale A completion fold release the live preservation of B', async () => {
-  const f = historyFixture()
-  await waitFor(() => expect(f.result.current.history.window).toBeDefined())
-  const a = snapshotRun(f),
-    b = snapshotRun(f)
-  act(() => f.deliver(2, [], { runs: [a], latestRunId: a.id }))
-  const done = {
-    ...a,
-    status: 'completed' as const,
-    outputSnapshots: { ...a.outputSnapshots!, settled: true },
-  }
-  act(() => f.deliver(3, [], { runs: [done] }))
-  act(() => f.result.current.history.setSnapshotFoldGuard?.(() => true))
-  const release = f.defer()
-  let folding!: Promise<void>
-  act(() => {
-    folding = f.result.current.history.collapseEarlierResponses!(a.id)
-  })
-  act(() => f.deliver(4, [], { runs: [b], latestRunId: b.id }))
-  const stale = f.page(f.firstId, 100, 3)
-  stale.runs = [done]
-  await act(async () => {
-    release(stale)
-    await folding
-  })
-  expect(f.result.current.history.window?.preserveRunId).toBe(b.id)
-  expect(f.result.current.history.window?.view.runs.find((run) => run.id === b.id)).toEqual(b)
-  expect(f.result.current.history.window?.view.observation.sequence).toBe(4)
   f.client.clear()
 })
 
@@ -845,7 +773,14 @@ it.each(['new-selection', 'collapse'] as const)(
           {
             message: { ...initial.messages[0]!.message, runId: a.id },
             mode: 'metadata',
-            hasActivities: true,
+            workLogSummary: {
+              segmentOrdinal: 0,
+              toolSteps: 1,
+              failedSteps: 0,
+              interruptedSteps: 0,
+              hasThinking: false,
+              startedAt: now,
+            },
             hasComments: false,
           },
         ],
@@ -899,12 +834,13 @@ it.each(['new-selection', 'collapse'] as const)(
     await waitFor(() => expect(requests).toHaveLength(2))
     expect(requests[1]!.runId).toBe(b.id)
     await act(async () => requests[1]!.resolve(activityPage(b, live)))
-    await waitFor(() => expect(f.result.current.snapshot?.activities).toEqual([live]))
-    expect(f.result.current.history.window?.activityView?.runId).toBe(b.id)
-    expect(f.result.current.history.window?.activityView?.manual).toBe(
-      mode === 'new-selection' ? true : undefined,
+    await waitFor(() =>
+      expect(f.result.current.snapshot?.activities.some((item) => item.id === live.id)).toBe(true),
     )
-    expect(f.result.current.history.loadingActivityRunId).toBeUndefined()
+    const liveSegment = f.result.current.history.window?.activitySegments[`${b.id}:0`]
+    expect(liveSegment?.runId).toBe(b.id)
+    expect(liveSegment?.manual).toBe(mode === 'new-selection' ? true : undefined)
+    expect(f.result.current.history.loadingActivityKey).toBeUndefined()
   },
 )
 
@@ -933,7 +869,14 @@ it('shows an activity read error and permits Retry when the current selection re
         {
           message: { ...initial.messages[0]!.message, runId: run.id },
           mode: 'metadata',
-          hasActivities: true,
+          workLogSummary: {
+            segmentOrdinal: 0,
+            toolSteps: 1,
+            failedSteps: 0,
+            interruptedSteps: 0,
+            hasThinking: false,
+            startedAt: now,
+          },
           hasComments: false,
         },
       ],
@@ -956,7 +899,7 @@ it('shows an activity read error and permits Retry when the current selection re
     runId: run.id,
     message: 'The Work log changed. Open it again.',
   })
-  expect(f.result.current.history.loadingActivityRunId).toBeUndefined()
+  expect(f.result.current.history.loadingActivityKey).toBeUndefined()
 })
 
 it('checks the initialized current binding without routing to an old-generation Run', async () => {
@@ -1312,7 +1255,6 @@ it('does not erase a new interrupted partial reply when an older around-page set
         message: partial,
         mode: 'replace',
         text: 'Partial answer',
-        hasActivities: false,
         hasComments: false,
       },
     ]),
@@ -1322,7 +1264,6 @@ it('does not erase a new interrupted partial reply when an older around-page set
       {
         message: { ...partial, state: 'incomplete' },
         mode: 'metadata',
-        hasActivities: false,
         hasComments: false,
       },
     ]),
@@ -1616,7 +1557,6 @@ it('invokes onSessionRead after markSessionRead succeeds in markSelectedRead and
           createdAt: timestamp,
           updatedAt: timestamp,
         },
-        hasActivities: false,
         hasComments: false,
       },
     ],
@@ -1719,7 +1659,6 @@ it('invokes onSessionRead after markSessionRead succeeds in markSelectedRead and
             createdAt: timestamp,
             updatedAt: timestamp,
           },
-          hasActivities: false,
           hasComments: false,
         },
       ],

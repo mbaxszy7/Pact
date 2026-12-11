@@ -1250,10 +1250,9 @@ it('uses bounded indexed latest, older and around branches with representative a
       [sql`sequence <= ${history / 2}`, false],
       [sql`sequence > ${history / 2}`, true],
     ] as const) {
-      const timeline = outputTimelineSql(f.sessionId, undefined, {
+      const timeline = outputTimelineSql(f.sessionId, {
         filter,
         newer,
-        legacy: false,
         archivedBackground: true,
       })
       const read = sql`${timeline} SELECT * FROM timeline ORDER BY sequence ${newer ? sql`ASC` : sql`DESC`}, rank, id LIMIT 26`

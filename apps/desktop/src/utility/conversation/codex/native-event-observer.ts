@@ -77,6 +77,7 @@ export class CodexTurnNativeObserver {
   readonly approvalItems = new Map<string, ApprovalItem>()
 
   private readonly observed = new WeakSet<object>()
+  private readonly queuedRootForegroundEvents = new WeakSet<object>()
   private replaying = false
   private handledNativeFactSeq = 0
   private rootAcceptedPersisted = false
@@ -261,6 +262,58 @@ export class CodexTurnNativeObserver {
       turnId: background.primaryTurnId!,
       outcome: status,
     })
+  }
+
+  private settleSteerInputConsumption(
+    id: string,
+    threadId: string,
+    turnId: string,
+    executorId: string,
+  ): void {
+    const { background, input } = this.host
+    background.observedSteerConsumptions.delete(id)
+    if (!background.steerInputIds.has(id)) return
+    input.host?.lifecycle?.recordInputConsumption?.(id, {
+      nativeSessionId: threadId,
+      nativeTurnId: turnId,
+      executorId,
+    })
+    background.steerInputIds.delete(id)
+    if (background.steeringInput?.id === id) background.steeringInput.consumed = true
+  }
+
+  flushReadySteerConsumptions(forceAll = false): void {
+    const { background } = this.host
+    if (!background.observedSteerConsumptions.size) return
+    for (const [id, entry] of background.observedSteerConsumptions) {
+      if (forceAll || background.processedRootForegroundSeq >= entry.afterSeq) {
+        this.settleSteerInputConsumption(id, entry.threadId, entry.turnId, entry.executorId)
+      }
+    }
+  }
+
+  markForegroundNotificationProcessed(event: object): void {
+    const { background } = this.host
+    if (this.queuedRootForegroundEvents.delete(event)) {
+      background.processedRootForegroundSeq += 1
+    }
+    this.flushReadySteerConsumptions(false)
+  }
+
+  handoffForegroundToBackground(): boolean {
+    const { background } = this.host
+    const connection = this.host.getConnection()
+    background.foregroundReleased = true
+    const liveConnection = Boolean(connection?.isOpen && !background.closed)
+    if (liveConnection) {
+      connection!.replayBackgroundNotifications()
+      this.drainPendingOwnedFacts(false)
+    }
+    this.flushReadySteerConsumptions(true)
+    if (background.foregroundHandedOffCleanly === undefined) {
+      background.foregroundHandedOffCleanly = liveConnection
+    }
+    return background.foregroundHandedOffCleanly
   }
 
   /**
@@ -621,7 +674,7 @@ export class CodexTurnNativeObserver {
     return true
   }
 
-  handleOwnedNativeEvent(event: object): boolean {
+  handleOwnedNativeEvent(event: object, fromForeground = false): boolean {
     const {
       answer,
       background,
@@ -745,13 +798,25 @@ export class CodexTurnNativeObserver {
           ? Reflect.get(item, 'clientId')
           : undefined
       if (typeof id === 'string' && background.steerInputIds.has(id)) {
-        input.host?.lifecycle?.recordInputConsumption?.(id, {
-          nativeSessionId: eventThread,
-          nativeTurnId: eventTurnId,
-          executorId: nativeConnection.executorId,
-        })
-        background.steerInputIds.delete(id)
-        if (background.steeringInput?.id === id) background.steeringInput.consumed = true
+        if (
+          fromForeground ||
+          background.foregroundReleased ||
+          background.processedRootForegroundSeq >= background.receivedRootForegroundSeq
+        ) {
+          this.settleSteerInputConsumption(
+            id,
+            eventThread,
+            eventTurnId,
+            nativeConnection.executorId,
+          )
+        } else if (!background.observedSteerConsumptions.has(id)) {
+          background.observedSteerConsumptions.set(id, {
+            threadId: eventThread,
+            turnId: eventTurnId,
+            executorId: nativeConnection.executorId,
+            afterSeq: background.receivedRootForegroundSeq,
+          })
+        }
       }
     }
     if (eventMethod === 'turn/started' && !root && typeof eventTurnId === 'string') {
@@ -1174,7 +1239,29 @@ export class CodexTurnNativeObserver {
         input,
         'Native child/background work may include effects outside recorded file operations.',
       )
-    return !root || background.foregroundReleased || detachedRoot
+    const absorbed = !root || background.foregroundReleased || detachedRoot
+    if (
+      !absorbed &&
+      !fromForeground &&
+      !this.replaying &&
+      root &&
+      ownedTurn &&
+      typeof eventMethod === 'string' &&
+      (eventMethod === 'item/agentMessage/delta' ||
+        eventMethod === 'item/reasoning/summaryTextDelta' ||
+        eventMethod === 'item/started' ||
+        (eventMethod === 'item/completed' &&
+          !(
+            Reflect.get(eventParams, 'item') &&
+            typeof Reflect.get(eventParams, 'item') === 'object' &&
+            Reflect.get(Reflect.get(eventParams, 'item'), 'type') === 'userMessage'
+          ))) &&
+      !this.queuedRootForegroundEvents.has(event)
+    ) {
+      this.queuedRootForegroundEvents.add(event)
+      background.receivedRootForegroundSeq += 1
+    }
+    return absorbed
   }
 
   /**

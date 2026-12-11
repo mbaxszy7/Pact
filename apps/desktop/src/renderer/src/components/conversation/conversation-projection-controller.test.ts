@@ -148,7 +148,6 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
         {
           mode: 'replace',
           text: 'Early patch final body',
-          hasActivities: false,
           hasComments: false,
           message: {
             id: msgId,
@@ -211,7 +210,6 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
                   createdAt: timestamp,
                   updatedAt: timestamp,
                 },
-                hasActivities: false,
                 hasComments: false,
               },
             ],
@@ -270,7 +268,6 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
           mode: 'append',
           previousRevision: 0,
           text: ' missed chunk',
-          hasActivities: false,
           hasComments: false,
           message: {
             id: assistantMsgId,
@@ -346,7 +343,6 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
                   createdAt: timestamp,
                   updatedAt: timestamp,
                 },
-                hasActivities: false,
                 hasComments: false,
               },
             ],
@@ -527,7 +523,6 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
                   createdAt: timestamp,
                   updatedAt: timestamp,
                 },
-                hasActivities: false,
                 hasComments: false,
               },
             ],
@@ -556,7 +551,6 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
                 createdAt: timestamp,
                 updatedAt: timestamp,
               },
-              hasActivities: false,
               hasComments: false,
             },
           ],
@@ -644,7 +638,6 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
                   createdAt: timestamp,
                   updatedAt: timestamp,
                 },
-                hasActivities: false,
                 hasComments: false,
               },
             ],
@@ -779,7 +772,6 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
                 createdAt: timestamp,
                 updatedAt: timestamp,
               },
-              hasActivities: false,
               hasComments: true,
             },
           ],
@@ -815,7 +807,6 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
         {
           mode: 'replace',
           text: 'a'.repeat(16_000),
-          hasActivities: false,
           hasComments: false,
           message: {
             id: crypto.randomUUID(),
@@ -832,7 +823,6 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
         {
           mode: 'replace',
           text: 'b'.repeat(16_000),
-          hasActivities: false,
           hasComments: false,
           message: {
             id: crypto.randomUUID(),
@@ -849,7 +839,6 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
         {
           mode: 'replace',
           text: 'c'.repeat(8_000),
-          hasActivities: false,
           hasComments: false,
           message: {
             id: crypto.randomUUID(),
@@ -889,7 +878,6 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
               createdAt: timestamp,
               updatedAt: timestamp,
             },
-            hasActivities: false,
             hasComments: true,
           },
         ],
@@ -998,7 +986,6 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
                 createdAt: timestamp,
                 updatedAt: timestamp,
               },
-              hasActivities: false,
               hasComments: true,
             },
           ],
@@ -1236,7 +1223,6 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
             createdAt: timestamp,
             updatedAt: timestamp,
           },
-          hasActivities: false,
           hasComments: false,
         },
       ],
@@ -1310,11 +1296,12 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
             runs: [
               {
                 ...createRun(sessionId, crypto.randomUUID(), triggerMsgId, 'running'),
-                outputSnapshots: {
+                steerSummary: {
                   settled: false,
-                  count: 1,
                   lastInputMessageId: crypto.randomUUID(),
                   lastInputSequence: 12,
+                  activeSegmentOrdinal: 1,
+                  hasActiveSegmentBody: false,
                 },
               },
             ],
@@ -1371,7 +1358,6 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
             createdAt: timestamp,
             updatedAt: timestamp,
           },
-          hasActivities: false,
           hasComments: false,
         },
       ],
