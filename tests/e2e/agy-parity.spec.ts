@@ -1247,7 +1247,7 @@ async function addProjectViaDialog(
   }, projectDirectory)
   await window.getByRole('button', { name: 'Add project', exact: true }).click()
   await expect(
-    window.getByRole('button', { name: `Rename Project ${projectName}`, exact: true }),
+    window.getByRole('button', { name: `Collapse Project ${projectName}`, exact: true }),
   ).toBeVisible()
 
   return window.evaluate(async (expectedDir) => {

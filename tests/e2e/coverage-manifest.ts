@@ -505,18 +505,30 @@ function journey(
             ...projectNameContracts.map(([originalLine, name, state]) => ({
               originalLine,
               reason:
-                'ProjectNavigation exposes the exact Project name through the Rename Project action. Preserve visibility or archive removal and additionally verify its complete displayed name; pagination, DOM, focus, restart and Undo obligations remain unchanged.',
+                'ProjectNavigation exposes the exact Project name through the unified Collapse/Expand Project row button (Rename and Archive live in the Project actions menu). Preserve visibility or archive removal and additionally verify its complete displayed name; pagination, DOM, focus, restart and Undo obligations remain unchanged.',
               replacementAssertions:
                 state === 'visible'
                   ? [
-                      `expect(window.getByRole('button', { name: 'Rename Project ${name}', exact: true })).toBeVisible()`,
-                      `expect(window.getByRole('button', { name: 'Rename Project ${name}', exact: true })).toHaveText('${name}')`,
+                      `expect(window.getByRole('button', { name: 'Collapse Project ${name}', exact: true })).toBeVisible()`,
+                      `expect(window.getByRole('button', { name: 'Collapse Project ${name}', exact: true })).toHaveText('${name}')`,
                     ]
                   : [
-                      `expect(window.getByRole('button', { name: 'Rename Project ${name}', exact: true })).toHaveCount(0)`,
+                      `expect(window.getByRole('button', { name: 'Collapse Project ${name}', exact: true })).toHaveCount(0)`,
                       `expect(navigation.getByText('${name}', { exact: true })).toHaveCount(0)`,
                     ],
             })),
+            ...(file === 'session-catalog-performance.spec.ts' &&
+            title ===
+              'bounds Project DOM and preserves keyboard focus after scrolling a large Catalog'
+              ? [
+                  {
+                    originalLine: 242,
+                    reason:
+                      'Archive Project moved into the Project actions menu under the accepted two-icon sidebar hover tray. Preserve keyboard focus, viewport visibility, and Enter-driven archive + Undo verification via the Project actions trigger.',
+                    replacementAssertions: ['expect(projectActions).toBeInViewport()'],
+                  },
+                ]
+              : []),
             ...(file === 'session-catalog-performance.spec.ts' &&
             title ===
               'loads five Sessions at a time and preserves activity and unread state after restart'
@@ -571,10 +583,10 @@ function journey(
             {
               originalLine: 39,
               reason:
-                'The existing ProjectNavigation exposes Rename Project plus the Project name as its accessible action label. Retain the original visible Project obligation and additionally require its exact displayed name; no layout or focus assertion is waived.',
+                'ProjectNavigation exposes Collapse Project plus the Project name as its unified row button. Retain the original visible Project obligation and additionally require its exact displayed name; no layout or focus assertion is waived.',
               replacementAssertions: [
-                "expect(window.getByRole('button', { name: 'Rename Project layout-project', exact: true })).toBeVisible()",
-                "expect(window.getByRole('button', { name: 'Rename Project layout-project', exact: true })).toHaveText('layout-project')",
+                "expect(window.getByRole('button', { name: 'Collapse Project layout-project', exact: true })).toBeVisible()",
+                "expect(window.getByRole('button', { name: 'Collapse Project layout-project', exact: true })).toHaveText('layout-project')",
               ],
             },
           ],
@@ -619,11 +631,29 @@ function journey(
                   {
                     originalLine: 19,
                     reason:
-                      'The existing addProject helper retains its exact owner and checks the named Rename Project action plus the complete displayed Project name. Both selected-Project Session ownership assertions remain unchanged.',
+                      'The existing addProject helper retains its exact owner and checks the unified Collapse Project row button plus the complete displayed Project name. Both selected-Project Session ownership assertions remain unchanged.',
                     replacementAssertions: [
-                      "expect(window.getByRole('button', { name: `Rename Project ${name}`, exact: true })).toBeVisible()",
-                      "expect(window.getByRole('button', { name: `Rename Project ${name}`, exact: true })).toHaveText(name)",
+                      "expect(window.getByRole('button', { name: `Collapse Project ${name}`, exact: true })).toBeVisible()",
+                      "expect(window.getByRole('button', { name: `Collapse Project ${name}`, exact: true })).toHaveText(name)",
                     ],
+                  },
+                ]
+              : []),
+            ...(file === 'project-catalog.spec.ts'
+              ? [
+                  {
+                    originalLine: 43,
+                    reason:
+                      'Archive Project moved into the Project actions menu under the accepted two-icon sidebar hover tray. Preserve icon size verification on the Project actions trigger.',
+                    replacementAssertions: [
+                      "expect(projectMenuTrigger.locator('svg')).toHaveCSS('width', '16px')",
+                    ],
+                  },
+                  {
+                    originalLine: 45,
+                    reason:
+                      'Archive Project moved into the Project actions menu under the accepted two-icon sidebar hover tray. Preserve keyboard focus verification on the Project actions trigger before opening the menu and archiving.',
+                    replacementAssertions: ['expect(projectMenuTrigger).toBeFocused()'],
                   },
                 ]
               : []),
@@ -645,10 +675,10 @@ function journey(
             {
               originalLine: 39,
               reason:
-                'The accepted Project name control now exposes its rename action in its accessible name. The same Project must remain visible with the exact original display text.',
+                'The accepted Project row unifies expand/collapse and display text into one button. The same Project must remain visible with the exact original display text.',
               replacementAssertions: [
-                `expect(window.getByRole('button', { name: 'Rename Project layout-project', exact: true })).toBeVisible()`,
-                `expect(window.getByRole('button', { name: 'Rename Project layout-project', exact: true })).toHaveText('layout-project')`,
+                `expect(window.getByRole('button', { name: 'Collapse Project layout-project', exact: true })).toBeVisible()`,
+                `expect(window.getByRole('button', { name: 'Collapse Project layout-project', exact: true })).toHaveText('layout-project')`,
               ],
             },
           ],

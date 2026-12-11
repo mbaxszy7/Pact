@@ -397,7 +397,7 @@ it('renders Add project and preserves keyboard focus across ProjectNavigation vi
     Object.defineProperty(nav, 'scrollHeight', { value: 2400, configurable: true })
 
     const firstProjectButton = screen.getByRole('button', {
-      name: /^Rename Project Project 00$/u,
+      name: /^Collapse Project Project 00$/u,
     })
     firstProjectButton.focus()
     expect(nav.contains(document.activeElement)).toBe(true)
@@ -405,7 +405,7 @@ it('renders Add project and preserves keyboard focus across ProjectNavigation vi
     nav.scrollTop = 1400
     fireEvent.scroll(nav)
     await waitFor(() =>
-      expect(screen.queryByRole('button', { name: /^Rename Project Project 00$/u })).toBeNull(),
+      expect(screen.queryByRole('button', { name: /^Collapse Project Project 00$/u })).toBeNull(),
     )
     expect(nav.contains(document.activeElement)).toBe(true)
   } finally {

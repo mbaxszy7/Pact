@@ -19,10 +19,10 @@ async function addProject(
   }, directory)
   await window.getByRole('button', { name: 'Add project', exact: true }).click()
   await expect(
-    window.getByRole('button', { name: `Rename Project ${name}`, exact: true }),
+    window.getByRole('button', { name: `Collapse Project ${name}`, exact: true }),
   ).toBeVisible()
   await expect(
-    window.getByRole('button', { name: `Rename Project ${name}`, exact: true }),
+    window.getByRole('button', { name: `Collapse Project ${name}`, exact: true }),
   ).toHaveText(name)
 }
 
@@ -53,11 +53,11 @@ test(
       await window.getByRole('button', { name: 'Create Session' }).click()
 
       const firstProjectId = await window
-        .getByRole('button', { name: 'Rename Project project-one', exact: true })
+        .getByRole('button', { name: 'Collapse Project project-one', exact: true })
         .locator('../..')
         .getAttribute('data-project-menu')
       const secondProjectId = await window
-        .getByRole('button', { name: 'Rename Project project-two', exact: true })
+        .getByRole('button', { name: 'Collapse Project project-two', exact: true })
         .locator('../..')
         .getAttribute('data-project-menu')
       if (!firstProjectId || !secondProjectId) throw new Error('Expected Project navigation rows.')

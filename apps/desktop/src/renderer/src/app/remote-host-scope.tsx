@@ -5,7 +5,11 @@ import { createContext, useContext, type ReactNode } from 'react'
 import { clearConversationImageCaches } from '../components/conversation/image-client'
 import { clearWorkspaceImageCache } from '../components/conversation/rich-media/WorkspaceImageEmbed'
 import { disposeAllTerminalViews } from '../components/terminal/terminal-view-cache'
-import { projectCatalogQueryKeys, sessionWorkspaceQueryKeys } from '../query-client'
+import {
+  foundationQueryKeys,
+  projectCatalogQueryKeys,
+  sessionWorkspaceQueryKeys,
+} from '../query-client'
 
 const WorkspaceHostKeyContext = createContext<string>('local')
 
@@ -19,8 +23,9 @@ export function useIsRemoteHost(): boolean {
  * terminal surfaces can leak across host boundaries.
  *
  * Local project & session catalog sidebar queries (`projectCatalogQueryKeys`,
- * `sessionWorkspaceQueryKeys`) are intentionally preserved so local projects remain
- * immediately navigable in the unified sidebar.
+ * `sessionWorkspaceQueryKeys`), `appInfo`, and the local `runtimePreparation` snapshot
+ * (2-element key) are intentionally preserved so local projects remain navigable and
+ * switching hosts never flashes the first-use CLI preparation gate.
  */
 export function clearRendererHostCaches(queryClient: QueryClient): void {
   const preserveLocalSidebar = new Set<string>([
@@ -29,8 +34,18 @@ export function clearRendererHostCaches(queryClient: QueryClient): void {
   ])
   queryClient.removeQueries({
     predicate: (query) => {
-      const root = query.queryKey[0]
-      return typeof root !== 'string' || !preserveLocalSidebar.has(root)
+      const [root, scope] = query.queryKey
+      if (typeof root === 'string' && preserveLocalSidebar.has(root)) {
+        return false
+      }
+      if (
+        root === foundationQueryKeys.appInfo[0] &&
+        (scope === foundationQueryKeys.appInfo[1] ||
+          (scope === foundationQueryKeys.runtimePreparation[1] && query.queryKey.length === 2))
+      ) {
+        return false
+      }
+      return true
     },
   })
   clearConversationImageCaches()

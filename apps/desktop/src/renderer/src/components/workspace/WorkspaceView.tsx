@@ -2407,6 +2407,11 @@ function WorkspaceContent({
                 onRecreateWorktree={props.onRecreateSessionWorktree}
                 onArchiveSession={props.onArchiveSession}
                 onJumpToSession={props.onSelectSession}
+                remoteHostName={
+                  props.remoteControl?.isRemoteActive
+                    ? props.remoteControl.activeHost?.hostName
+                    : undefined
+                }
                 remoteConnectionNotice={
                   props.remoteControl?.isRemoteActive ? (
                     <RemoteComposerConnectionNotice

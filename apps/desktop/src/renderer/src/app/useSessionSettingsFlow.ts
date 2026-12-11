@@ -28,6 +28,7 @@ import { foundationQueryKeys, projectCatalogQueryKeys, unwrapRpcResult } from '.
 export interface RuntimePreparationFlow {
   appInfo: AppInfo | undefined
   preparation: RuntimePreparation | undefined
+  workspaceBootstrapped: boolean
   loading: boolean
   preparationError: string | undefined
   readyAgentSet: Set<RuntimeAgentId>
@@ -48,15 +49,21 @@ export interface RuntimePreparationFlow {
 export function useRuntimePreparationFlow({
   documentVisible,
   settingsPage,
+  activeHostKey = 'local',
 }: {
   documentVisible: boolean
   settingsPage: SettingsPage
+  activeHostKey?: string | undefined
 }): RuntimePreparationFlow {
   const queryClient = useQueryClient()
   const [isRuntimePreparationOpen, setIsRuntimePreparationOpen] = useState(false)
   const [showFirstUseDefaults, setShowFirstUseDefaults] = useState(false)
   const [choosingAgent, setChoosingAgent] = useState<RuntimeAgentId | undefined>()
   const forceNextRuntimeRefreshRef = useRef(false)
+  const isRemoteHost = activeHostKey !== 'local'
+  const runtimePreparationQueryKey = isRemoteHost
+    ? ([...foundationQueryKeys.runtimePreparation, activeHostKey] as const)
+    : foundationQueryKeys.runtimePreparation
 
   const appInfoQuery = useQuery({
     queryKey: foundationQueryKeys.appInfo,
@@ -65,7 +72,7 @@ export function useRuntimePreparationFlow({
   })
 
   const runtimePreparationQuery = useQuery({
-    queryKey: foundationQueryKeys.runtimePreparation,
+    queryKey: runtimePreparationQueryKey,
     queryFn: async () => {
       const forceRefresh = forceNextRuntimeRefreshRef.current
       forceNextRuntimeRefreshRef.current = false
@@ -77,9 +84,15 @@ export function useRuntimePreparationFlow({
     },
     retry: 0,
     staleTime: 15_000,
+    gcTime: isRemoteHost ? 5 * 60_000 : Number.POSITIVE_INFINITY,
     refetchOnWindowFocus: true,
     refetchInterval: documentVisible ? 60_000 : false,
   })
+
+  const localPreparation = isRemoteHost
+    ? queryClient.getQueryData<RuntimePreparation>(foundationQueryKeys.runtimePreparation)
+    : runtimePreparationQuery.data
+  const workspaceBootstrapped = localPreparation?.firstUse === false
 
   const defaultSessionSettings = useDefaultSessionSettings(
     showFirstUseDefaults || settingsPage === 'session-defaults',
@@ -91,10 +104,7 @@ export function useRuntimePreparationFlow({
     try {
       const result = await window.pact.chooseRuntimeExecutable(agentId)
       if (result.ok) {
-        queryClient.setQueryData<RuntimePreparation>(
-          foundationQueryKeys.runtimePreparation,
-          result.value,
-        )
+        queryClient.setQueryData<RuntimePreparation>(runtimePreparationQueryKey, result.value)
       } else {
         await runtimePreparationQuery.refetch()
       }
@@ -122,12 +132,10 @@ export function useRuntimePreparationFlow({
       await runtimePreparationQuery.refetch()
       setShowFirstUseDefaults(false)
     } else {
-      queryClient.setQueryData<RuntimePreparation>(
-        foundationQueryKeys.runtimePreparation,
-        (current) =>
-          current
-            ? { ...current, defaultConfiguredAgents: resolveConfiguredAgents(nextSettings) }
-            : current,
+      queryClient.setQueryData<RuntimePreparation>(runtimePreparationQueryKey, (current) =>
+        current
+          ? { ...current, defaultConfiguredAgents: resolveConfiguredAgents(nextSettings) }
+          : current,
       )
     }
   }
@@ -135,6 +143,7 @@ export function useRuntimePreparationFlow({
   return {
     appInfo: appInfoQuery.data,
     preparation,
+    workspaceBootstrapped,
     loading: runtimePreparationQuery.isFetching,
     preparationError,
     readyAgentSet,

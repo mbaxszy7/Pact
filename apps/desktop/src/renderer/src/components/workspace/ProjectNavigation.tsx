@@ -23,6 +23,7 @@ import {
   Reply,
   Search,
   Settings,
+  SlidersHorizontal,
   Trash2,
   X,
 } from 'lucide-react'
@@ -175,7 +176,7 @@ type NavigationRow =
   | RemoteSidebarNavRow
 
 interface GroupEditorState {
-  anchor: HTMLButtonElement
+  anchor: HTMLElement
   error?: string | undefined
   projectId: string
   id?: string
@@ -192,7 +193,8 @@ type MenuTarget =
 interface MenuState {
   target: MenuTarget
   key: string
-  anchor: HTMLButtonElement
+  anchor: HTMLElement
+  point?: { x: number; y: number } | undefined
   picker?: boolean
   page?: SessionGroupPage
   pending?: boolean
@@ -207,12 +209,24 @@ const MENU_ITEM_DANGER =
   'flex min-h-8 w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-caption text-danger transition-colors duration-150 hover:bg-danger-muted focus:bg-danger-muted disabled:opacity-50'
 
 function anchoredOverlayStyle(
-  anchor: HTMLButtonElement,
+  anchor: HTMLElement,
   preferredWidth: number,
   preferredHeight: number,
+  point?: { x: number; y: number },
 ): React.CSSProperties {
-  const bounds = anchor.getBoundingClientRect()
   const width = Math.min(preferredWidth, window.innerWidth - 16)
+  if (point) {
+    const below = window.innerHeight - point.y - 12
+    const above = point.y - 12
+    const openAbove = below < preferredHeight && above > below
+    return {
+      width,
+      maxHeight: Math.max(0, openAbove ? above : below),
+      left: Math.max(8, Math.min(point.x, window.innerWidth - width - 8)),
+      ...(openAbove ? { bottom: window.innerHeight - point.y + 4 } : { top: point.y + 4 }),
+    }
+  }
+  const bounds = anchor.getBoundingClientRect()
   const below = window.innerHeight - bounds.bottom - 12
   const above = bounds.top - 12
   const openAbove = below < preferredHeight && above > below
@@ -266,6 +280,7 @@ export function ProjectNavigation({
 }: ProjectNavigationProps): React.JSX.Element {
   const { t, tKey } = useI18n()
   const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(() => new Set())
+  const [editingProjectId, setEditingProjectId] = useState<string>()
   const [revealedGroupId, setRevealedGroupId] = useState<string>()
   const [editor, setEditor] = useState<GroupEditorState>()
   const [menu, setMenu] = useState<MenuState>()
@@ -946,9 +961,32 @@ export function ProjectNavigation({
     if (editorAnchor && !editorAnchor.isConnected && !busy) setEditor(undefined)
   }, [menu, editorAnchor, busy, viewKey])
 
+  const openContextMenu = (
+    event: React.MouseEvent<HTMLElement>,
+    key: string,
+    target: MenuTarget,
+  ): void => {
+    event.preventDefault()
+    drag.cancel()
+    if (editorAnchor) {
+      if (busy) return
+      closeEditor(false)
+    }
+    const trigger =
+      event.currentTarget.closest('li')?.querySelector<HTMLButtonElement>('[data-menu-trigger]') ??
+      event.currentTarget
+    setMenu({
+      key,
+      target,
+      anchor: trigger,
+      point: { x: event.clientX, y: event.clientY },
+    })
+  }
+
   const menuButton = (key: string, target: MenuTarget, label: string) => (
     <button
       type="button"
+      data-menu-trigger
       className={ACTION}
       aria-label={label}
       title={label}
@@ -1093,22 +1131,48 @@ export function ProjectNavigation({
     )
     let content: React.ReactNode
     if (target.kind === 'project') {
+      const projectActionsPending = Boolean(
+        renamingProjectId || archivingProjectId || quickCreatingProjectId,
+      )
+      const archivingThisProject = archivingProjectId === target.project.id
       content = (
         <>
-          {target.project.hasCustomSessionDefaults
-            ? item(
-                t('nav.menu.new_session_custom'),
-                () => {
-                  closeMenu(false)
-                  onStartSession(target.project.id, undefined, { forceForm: true })
-                },
-                busy || Boolean(quickCreatingProjectId),
-              )
-            : null}
-          {item(t('nav.menu.new_session_group'), () => {
-            closeMenu(false)
-            setEditor({ anchor, projectId: target.project.id, name: '', color: 'gray' })
-          })}
+          {target.project.hasCustomSessionDefaults ? (
+            <button
+              type="button"
+              role="menuitem"
+              className={MENU_ITEM}
+              disabled={busy || Boolean(quickCreatingProjectId)}
+              onClick={() => {
+                closeMenu(false)
+                onStartSession(target.project.id, undefined, { forceForm: true })
+              }}
+            >
+              <Plus
+                aria-hidden="true"
+                className="size-3.5 shrink-0 text-tertiary"
+                strokeWidth={1.8}
+              />
+              <span className="min-w-0 flex-1 truncate">{t('nav.menu.new_session_custom')}</span>
+            </button>
+          ) : null}
+          <button
+            type="button"
+            role="menuitem"
+            className={MENU_ITEM}
+            disabled={busy}
+            onClick={() => {
+              closeMenu(false)
+              setEditor({ anchor, projectId: target.project.id, name: '', color: 'gray' })
+            }}
+          >
+            <FolderPlus
+              aria-hidden="true"
+              className="size-3.5 shrink-0 text-tertiary"
+              strokeWidth={1.75}
+            />
+            <span className="min-w-0 flex-1 truncate">{t('nav.menu.new_session_group')}</span>
+          </button>
           {onOpenProjectDefaults ? (
             <button
               type="button"
@@ -1120,6 +1184,11 @@ export function ProjectNavigation({
                 onOpenProjectDefaults(target.project.id)
               }}
             >
+              <SlidersHorizontal
+                aria-hidden="true"
+                className="size-3.5 shrink-0 text-tertiary"
+                strokeWidth={1.75}
+              />
               <span className="min-w-0 flex-1 truncate">{t('nav.menu.project_defaults')}</span>
               {target.project.hasCustomSessionDefaults ? (
                 <span className="shrink-0 rounded-full bg-status-info-muted px-1.5 py-0.5 text-[10.5px] font-medium text-status-info-foreground">
@@ -1128,6 +1197,45 @@ export function ProjectNavigation({
               ) : null}
             </button>
           ) : null}
+          <button
+            type="button"
+            role="menuitem"
+            className={MENU_ITEM}
+            disabled={projectActionsPending}
+            onClick={() => {
+              closeMenu(false)
+              setEditingProjectId(target.project.id)
+            }}
+          >
+            <Pencil
+              aria-hidden="true"
+              className="size-3.5 shrink-0 text-tertiary"
+              strokeWidth={1.75}
+            />
+            <span className="min-w-0 flex-1 truncate">{t('nav.project.edit_title')}</span>
+          </button>
+          <hr className="my-1 border-0 border-t border-border" />
+          <button
+            type="button"
+            role="menuitem"
+            className={MENU_ITEM_DANGER}
+            disabled={projectActionsPending}
+            onClick={() => {
+              closeMenu(false)
+              onArchiveProject(target.project.id)
+            }}
+          >
+            {archivingThisProject ? (
+              <LoaderCircle aria-hidden="true" className="size-3.5 shrink-0 animate-spin" />
+            ) : (
+              <Archive aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.75} />
+            )}
+            <span className="min-w-0 flex-1 truncate">
+              {archivingThisProject
+                ? t('nav.project.archiving_title')
+                : t('nav.project.archive_title')}
+            </span>
+          </button>
         </>
       )
     } else if (target.kind === 'group') {
@@ -1322,7 +1430,7 @@ export function ProjectNavigation({
         tabIndex={-1}
         aria-label={t('nav.actions_aria')}
         className={`fixed z-50 max-h-60 overflow-auto rounded-panel border border-border bg-menu-surface p-1 shadow-popover ${state.picker ? 'space-y-1' : ''}`}
-        style={anchoredOverlayStyle(anchor, 242, 240)}
+        style={anchoredOverlayStyle(anchor, 242, 240, state.point)}
         onKeyDown={(event) => {
           if (event.key === 'Escape') {
             event.preventDefault()
@@ -1629,8 +1737,9 @@ export function ProjectNavigation({
                   <ProjectNavigationHeader
                     project={project}
                     collapsed={collapsed}
+                    editing={editingProjectId === project.id}
+                    menuOpen={menu?.key === row.key}
                     saving={renamingProjectId === project.id}
-                    archiving={archivingProjectId === project.id}
                     creatingSession={quickCreatingProjectId === project.id}
                     actionsPending={Boolean(
                       renamingProjectId || archivingProjectId || quickCreatingProjectId,
@@ -1639,14 +1748,21 @@ export function ProjectNavigation({
                       if (collapsed) expandProject(project.id)
                       else setCollapsedProjects((current) => new Set([...current, project.id]))
                     }}
+                    onContextMenu={(event) =>
+                      openContextMenu(event, row.key, { kind: 'project', project })
+                    }
                     onRename={(name) => onRenameProject(project.id, name)}
+                    onFinishEditing={() =>
+                      setEditingProjectId((current) =>
+                        current === project.id ? undefined : current,
+                      )
+                    }
                     onStartSession={() => onStartSession(project.id)}
                     menuButton={menuButton(
                       row.key,
                       { kind: 'project', project },
                       t('nav.project_actions_aria', { name: project.name }),
                     )}
-                    onArchive={() => onArchiveProject(project.id)}
                   />
                 </li>
               )
@@ -1664,6 +1780,7 @@ export function ProjectNavigation({
                   {...attributes}
                   className="pact-nav-group-heading group/group relative ml-group h-11 pt-2"
                   data-group-menu={group.id}
+                  data-menu-open={menu?.key === row.key || undefined}
                   data-drop-project={group.projectId}
                   data-drop-group={group.id}
                   data-drop-collapsed={collapsed}
@@ -1690,6 +1807,9 @@ export function ProjectNavigation({
                           : t('nav.group.collapse_aria', { name: group.name })
                     }
                     className="flex h-8 w-full min-w-0 touch-pan-y select-none items-center gap-1.5 rounded-xl px-2 text-left text-caption font-medium transition-colors duration-150 pr-8"
+                    onContextMenu={(event) =>
+                      openContextMenu(event, row.key, { kind: 'group', group })
+                    }
                     onClick={() => {
                       setHighlight(undefined)
                       setRevealedGroupId(undefined)
@@ -1714,7 +1834,7 @@ export function ProjectNavigation({
                       </span>
                     )}
                   </button>
-                  <div className="pointer-events-none absolute right-0.5 top-2.5 opacity-0 transition-opacity duration-150 ease-out group-hover/group:pointer-events-auto group-hover/group:opacity-100 group-focus-within/group:pointer-events-auto group-focus-within/group:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
+                  <div className="pointer-events-none absolute right-0.5 top-2.5 opacity-0 transition-opacity duration-150 ease-out group-hover/group:pointer-events-auto group-hover/group:opacity-100 group-focus-within/group:pointer-events-auto group-focus-within/group:opacity-100 group-data-[menu-open=true]/group:pointer-events-auto group-data-[menu-open=true]/group:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
                     {menuButton(
                       row.key,
                       { kind: 'group', group },
@@ -1742,7 +1862,6 @@ export function ProjectNavigation({
             if (row.kind === 'session') {
               const { session, group } = row
               const isPinned = Boolean(row.pinned || session.pinnedAt)
-              const pinningThis = workspace.pinningSessionId === session.id
               const sessionTitle = resolveDisplayTitle(
                 session.title,
                 session.titlePlaceholderKind,
@@ -1757,6 +1876,7 @@ export function ProjectNavigation({
                   {...attributes}
                   className={`group/session relative ml-group ${group ? 'pact-nav-group-body h-8 pl-2' : 'h-[34px] rounded-xl'}`}
                   data-session-menu={session.id}
+                  data-menu-open={menu?.key === row.key || undefined}
                   data-session-pinned={isPinned || undefined}
                   data-session-located={highlight === session.id}
                   data-drop-project={session.projectId}
@@ -1776,7 +1896,7 @@ export function ProjectNavigation({
                   }}
                 >
                   <button
-                    className={`relative flex h-8 w-full touch-pan-y select-none items-center gap-2 rounded-xl px-2 text-left text-caption text-secondary transition-colors duration-150 hover:bg-row-hover hover:text-primary group-hover/session:pr-[5.5rem] group-focus-within/session:pr-[5.5rem] data-[selected=true]:bg-navigation-selected data-[selected=true]:font-medium data-[selected=true]:text-primary ${hasIndicator ? 'pr-9 [@media(hover:none)]:pr-[7.25rem] [@media(hover:none)]:group-hover/session:pr-[7.25rem] [@media(hover:none)]:group-focus-within/session:pr-[7.25rem]' : '[@media(hover:none)]:pr-[5.5rem]'}`}
+                    className={`relative flex h-8 w-full touch-pan-y select-none items-center gap-2 rounded-xl px-2 text-left text-caption text-secondary transition-colors duration-150 hover:bg-row-hover hover:text-primary group-data-[menu-open=true]/session:bg-row-hover group-data-[menu-open=true]/session:text-primary data-[selected=true]:bg-navigation-selected data-[selected=true]:font-medium data-[selected=true]:text-primary ${hasIndicator ? 'pr-9 [@media(hover:none)]:pr-[5.5rem]' : '[@media(hover:none)]:pr-[4rem]'}`}
                     data-selected={selected}
                     aria-disabled={row.pending || undefined}
                     aria-current={selected ? 'page' : undefined}
@@ -1790,6 +1910,9 @@ export function ProjectNavigation({
                     }
                     data-nav-primary
                     type="button"
+                    onContextMenu={(event) =>
+                      openContextMenu(event, row.key, { kind: 'session', session })
+                    }
                     onClick={() => {
                       if (row.pending) return
                       intentGeneration.current++
@@ -1826,7 +1949,8 @@ export function ProjectNavigation({
                       />
                     )}
                     <span
-                      className="min-w-0 flex-1 truncate"
+                      className="pact-nav-fade-title min-w-0 flex-1 truncate"
+                      data-has-indicator={hasIndicator || undefined}
                       title={
                         session.worktree
                           ? t('nav.session.worktree_title', {
@@ -1844,27 +1968,7 @@ export function ProjectNavigation({
                       selected={selected}
                     />
                   </button>
-                  <div className="pointer-events-none absolute right-0.5 top-0.5 flex items-center opacity-0 transition-opacity duration-150 ease-out group-hover/session:pointer-events-auto group-hover/session:opacity-100 group-focus-within/session:pointer-events-auto group-focus-within/session:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
-                    <button
-                      className={`${ACTION} ${isPinned ? 'text-focus hover:text-focus' : ''}`}
-                      type="button"
-                      aria-label={
-                        isPinned
-                          ? t('nav.session.unpin_aria', { title: sessionTitle })
-                          : t('nav.session.pin_aria', { title: sessionTitle })
-                      }
-                      title={isPinned ? t('nav.session.unpin_title') : t('nav.session.pin_title')}
-                      disabled={busy}
-                      onClick={() => void togglePinSession(session)}
-                    >
-                      {pinningThis ? (
-                        <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" />
-                      ) : isPinned ? (
-                        <PinOff aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-                      ) : (
-                        <Pin aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-                      )}
-                    </button>
+                  <div className="pointer-events-none absolute right-0.5 top-0.5 flex items-center gap-0.5 opacity-0 transition-opacity duration-150 ease-out group-hover/session:pointer-events-auto group-hover/session:opacity-100 group-focus-within/session:pointer-events-auto group-focus-within/session:opacity-100 group-data-[menu-open=true]/session:pointer-events-auto group-data-[menu-open=true]/session:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
                     <button
                       className={ACTION}
                       type="button"
@@ -2018,69 +2122,55 @@ export function ProjectNavigation({
 interface ProjectNavigationHeaderProps {
   project: Project
   collapsed: boolean
+  editing: boolean
+  menuOpen: boolean
   saving: boolean
-  archiving: boolean
   creatingSession: boolean
   actionsPending: boolean
   onToggle: () => void
+  onContextMenu: (event: React.MouseEvent<HTMLButtonElement>) => void
   onRename: (name: string) => Promise<RpcResult<ProjectNameChange>>
+  onFinishEditing: () => void
   onStartSession: () => void
   menuButton: React.ReactNode
-  onArchive: () => void
 }
 
-function ProjectNavigationHeader({
+function ProjectInlineRenameForm({
   project,
-  collapsed,
   saving,
-  archiving,
-  creatingSession,
   actionsPending,
-  onToggle,
   onRename,
-  onStartSession,
-  menuButton,
-  onArchive,
-}: ProjectNavigationHeaderProps): React.JSX.Element {
+  onCancel,
+}: {
+  project: Project
+  saving: boolean
+  actionsPending: boolean
+  onRename: (name: string) => Promise<RpcResult<ProjectNameChange>>
+  onCancel: () => void
+}): React.JSX.Element {
   const { t } = useI18n()
-  const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState(project.name)
   const [error, setError] = useState<string>()
   const inputRef = useRef<HTMLInputElement>(null)
-  const nameRef = useRef<HTMLButtonElement>(null)
   const savePending = useRef(false)
-  const returnFocus = useRef(false)
   const errorId = useId()
 
   useLayoutEffect(() => {
-    if (editing) inputRef.current?.select()
-    else if (returnFocus.current) {
-      returnFocus.current = false
-      nameRef.current?.focus({ preventScroll: true })
-    }
-  }, [editing])
+    inputRef.current?.focus({ preventScroll: true })
+    inputRef.current?.select()
+  }, [])
 
-  const beginEditing = (): void => {
-    if (actionsPending) return
-    setDraft(project.name)
-    setError(undefined)
-    setEditing(true)
-  }
-  const finishEditing = (): void => {
-    returnFocus.current = true
-    setError(undefined)
-    setEditing(false)
-  }
   const handleEditorKeyDown = (
     event: React.KeyboardEvent<HTMLInputElement | HTMLButtonElement>,
   ): void => {
     if (event.key === 'Escape' && !saving && !savePending.current) {
       event.preventDefault()
-      finishEditing()
+      onCancel()
     }
     // IME confirmation must not submit the Project name.
     if (event.key === 'Enter' && event.nativeEvent.isComposing) event.preventDefault()
   }
+
   const save = async (): Promise<void> => {
     if (actionsPending || savePending.current) return
     const parsed = projectNameChangeSchema.safeParse({ projectId: project.id, name: draft })
@@ -2094,14 +2184,14 @@ function ProjectNavigationHeader({
       return
     }
     if (parsed.data.name === project.name) {
-      finishEditing()
+      onCancel()
       return
     }
     savePending.current = true
     setError(undefined)
     try {
       const result = await onRename(parsed.data.name)
-      if (result.ok) finishEditing()
+      if (result.ok) onCancel()
       else {
         setError(result.error.message)
         inputRef.current?.focus()
@@ -2115,166 +2205,187 @@ function ProjectNavigationHeader({
   }
 
   return (
-    <div className="group/project-header relative flex h-9 items-center gap-1 rounded-xl pl-0.5 pr-1 transition-colors duration-150 hover:bg-row-hover">
+    <form
+      className="relative flex h-8 min-w-0 flex-1 items-center gap-0.5 rounded-control border border-focus bg-surface-raised p-px focus-within:outline-2 focus-within:outline-focus focus-within:outline-offset-1"
+      aria-label={t('nav.project.rename_aria', { name: project.name })}
+      aria-busy={saving}
+      onSubmit={(event) => {
+        event.preventDefault()
+        void save()
+      }}
+    >
+      <input
+        ref={inputRef}
+        className="h-full min-w-0 flex-1 rounded-control bg-transparent px-1.5 text-body text-primary caret-focus focus-visible:outline-none"
+        aria-label={t('nav.project.name_aria')}
+        aria-invalid={Boolean(error)}
+        aria-describedby={error ? errorId : undefined}
+        autoComplete="off"
+        spellCheck={false}
+        maxLength={PROJECT_NAME_LIMIT}
+        readOnly={saving}
+        value={draft}
+        onKeyDown={handleEditorKeyDown}
+        onChange={(event) => {
+          setDraft(event.target.value)
+          setError(undefined)
+        }}
+      />
       <button
-        className="grid size-7 shrink-0 place-items-center rounded-lg text-secondary transition-colors duration-150 hover:bg-row-hover hover:text-primary"
+        className="grid size-7 shrink-0 place-items-center rounded-control bg-focus/10 text-focus transition-colors duration-150 hover:bg-focus/20 disabled:cursor-wait disabled:opacity-55"
+        type="submit"
+        aria-label={t('nav.project.save_name_aria')}
+        title={t('nav.project.save_name_title')}
+        disabled={actionsPending}
+        onKeyDown={handleEditorKeyDown}
+      >
+        {saving ? (
+          <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" strokeWidth={1.75} />
+        ) : (
+          <Check aria-hidden="true" className="size-4" strokeWidth={1.75} />
+        )}
+      </button>
+      <button
+        className="grid size-7 shrink-0 place-items-center rounded-control text-secondary transition-colors duration-150 hover:bg-surface-muted hover:text-primary disabled:cursor-wait disabled:opacity-55"
+        type="button"
+        aria-label={t('nav.project.cancel_rename_aria')}
+        title={t('nav.project.cancel_rename_title')}
+        disabled={saving}
+        onKeyDown={handleEditorKeyDown}
+        onClick={onCancel}
+      >
+        <X aria-hidden="true" className="size-4" strokeWidth={1.75} />
+      </button>
+      {error ? (
+        <p
+          id={errorId}
+          role="alert"
+          className="absolute left-0 right-0 top-full z-20 mt-1 flex items-start gap-1.5 rounded-control border border-border bg-surface-raised px-2 py-1.5 text-caption text-danger"
+        >
+          <CircleAlert aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" strokeWidth={1.75} />
+          <span>{error}</span>
+        </p>
+      ) : null}
+    </form>
+  )
+}
+
+function ProjectNavigationHeader({
+  project,
+  collapsed,
+  editing,
+  menuOpen,
+  saving,
+  creatingSession,
+  actionsPending,
+  onToggle,
+  onContextMenu,
+  onRename,
+  onFinishEditing,
+  onStartSession,
+  menuButton,
+}: ProjectNavigationHeaderProps): React.JSX.Element {
+  const { t } = useI18n()
+  const rowButtonRef = useRef<HTMLButtonElement>(null)
+  const returnFocus = useRef(false)
+
+  useLayoutEffect(() => {
+    if (!editing && returnFocus.current) {
+      returnFocus.current = false
+      rowButtonRef.current?.focus({ preventScroll: true })
+    }
+  }, [editing])
+
+  const folderIcons = (
+    <span className="relative size-4" aria-hidden="true">
+      <FolderOpen
+        className={`absolute inset-0 size-4 transition-[opacity,transform] duration-150 ease-out ${collapsed ? 'scale-90 opacity-0' : 'scale-100 opacity-100'}`}
+        strokeWidth={1.75}
+      />
+      <FolderClosed
+        className={`absolute inset-0 size-4 transition-[opacity,transform] duration-150 ease-out ${collapsed ? 'scale-100 opacity-100' : 'scale-90 opacity-0'}`}
+        strokeWidth={1.75}
+      />
+    </span>
+  )
+
+  if (editing) {
+    return (
+      <div className="group/project-header relative flex h-9 items-center gap-1 rounded-xl pl-0.5 pr-1">
+        <button
+          className="grid size-7 shrink-0 place-items-center rounded-lg text-secondary transition-colors duration-150 hover:bg-row-hover hover:text-primary"
+          aria-label={
+            collapsed
+              ? t('nav.project.expand_aria', { name: project.name })
+              : t('nav.project.collapse_aria', { name: project.name })
+          }
+          aria-expanded={!collapsed}
+          title={collapsed ? t('nav.project.expand_title') : t('nav.project.collapse_title')}
+          type="button"
+          onClick={onToggle}
+        >
+          {folderIcons}
+        </button>
+        <ProjectInlineRenameForm
+          key={project.id}
+          project={project}
+          saving={saving}
+          actionsPending={actionsPending}
+          onRename={onRename}
+          onCancel={() => {
+            returnFocus.current = true
+            onFinishEditing()
+          }}
+        />
+      </div>
+    )
+  }
+
+  return (
+    <div
+      className="pact-nav-project-header group/project-header relative flex h-9 items-center gap-1 rounded-xl pl-0.5 pr-1 transition-colors duration-150 hover:bg-row-hover data-[menu-open=true]:bg-row-hover"
+      data-menu-open={menuOpen || undefined}
+    >
+      <button
+        ref={rowButtonRef}
+        className="flex h-9 min-w-0 flex-1 cursor-pointer items-center gap-1 rounded-xl text-left text-body font-medium text-primary [@media(hover:none)]:pr-16"
         aria-label={
           collapsed
             ? t('nav.project.expand_aria', { name: project.name })
             : t('nav.project.collapse_aria', { name: project.name })
         }
         aria-expanded={!collapsed}
-        title={collapsed ? t('nav.project.expand_title') : t('nav.project.collapse_title')}
+        title={project.directoryPath}
         data-nav-primary
         type="button"
+        onContextMenu={onContextMenu}
         onClick={onToggle}
       >
-        <span className="relative size-4" aria-hidden="true">
-          <FolderOpen
-            className={`absolute inset-0 size-4 transition-[opacity,transform] duration-150 ease-out ${collapsed ? 'scale-90 opacity-0' : 'scale-100 opacity-100'}`}
-            strokeWidth={1.75}
-          />
-          <FolderClosed
-            className={`absolute inset-0 size-4 transition-[opacity,transform] duration-150 ease-out ${collapsed ? 'scale-100 opacity-100' : 'scale-90 opacity-0'}`}
-            strokeWidth={1.75}
-          />
-        </span>
-      </button>
-      {editing ? (
-        <form
-          className="relative flex h-8 min-w-0 flex-1 items-center gap-0.5 rounded-control border border-focus bg-surface-raised p-px focus-within:outline-2 focus-within:outline-focus focus-within:outline-offset-1"
-          aria-label={t('nav.project.rename_aria', { name: project.name })}
-          aria-busy={saving}
-          onSubmit={(event) => {
-            event.preventDefault()
-            void save()
-          }}
+        <span
+          className="grid size-7 shrink-0 place-items-center rounded-lg text-secondary"
+          aria-hidden="true"
         >
-          <input
-            ref={inputRef}
-            className="h-full min-w-0 flex-1 rounded-control bg-transparent px-1.5 text-body text-primary caret-focus focus-visible:outline-none"
-            aria-label={t('nav.project.name_aria')}
-            aria-invalid={Boolean(error)}
-            aria-describedby={error ? errorId : undefined}
-            autoComplete="off"
-            spellCheck={false}
-            maxLength={PROJECT_NAME_LIMIT}
-            readOnly={saving}
-            value={draft}
-            onKeyDown={handleEditorKeyDown}
-            onChange={(event) => {
-              setDraft(event.target.value)
-              setError(undefined)
-            }}
-          />
-          <button
-            className="grid size-7 shrink-0 place-items-center rounded-control bg-focus/10 text-focus transition-colors duration-150 hover:bg-focus/20 disabled:cursor-wait disabled:opacity-55"
-            type="submit"
-            aria-label={t('nav.project.save_name_aria')}
-            title={t('nav.project.save_name_title')}
-            disabled={actionsPending}
-            onKeyDown={handleEditorKeyDown}
-          >
-            {saving ? (
-              <LoaderCircle
-                aria-hidden="true"
-                className="size-3.5 animate-spin"
-                strokeWidth={1.75}
-              />
-            ) : (
-              <Check aria-hidden="true" className="size-4" strokeWidth={1.75} />
-            )}
-          </button>
-          <button
-            className="grid size-7 shrink-0 place-items-center rounded-control text-secondary transition-colors duration-150 hover:bg-surface-muted hover:text-primary disabled:cursor-wait disabled:opacity-55"
-            type="button"
-            aria-label={t('nav.project.cancel_rename_aria')}
-            title={t('nav.project.cancel_rename_title')}
-            disabled={saving}
-            onKeyDown={handleEditorKeyDown}
-            onClick={finishEditing}
-          >
-            <X aria-hidden="true" className="size-4" strokeWidth={1.75} />
-          </button>
-          {error ? (
-            <p
-              id={errorId}
-              role="alert"
-              className="absolute left-0 right-0 top-full z-20 mt-1 flex items-start gap-1.5 rounded-control border border-border bg-surface-raised px-2 py-1.5 text-caption text-danger"
-            >
-              <CircleAlert
-                aria-hidden="true"
-                className="mt-0.5 size-3.5 shrink-0"
-                strokeWidth={1.75}
-              />
-              <span>{error}</span>
-            </p>
-          ) : null}
-        </form>
-      ) : (
-        <>
-          <button
-            ref={nameRef}
-            className="h-8 min-w-0 flex-1 truncate rounded-control text-left text-body text-primary group-hover/project-header:mr-28 group-focus-within/project-header:mr-28 disabled:cursor-wait [@media(hover:none)]:mr-28"
-            type="button"
-            aria-label={t('nav.project.rename_aria', { name: project.name })}
-            title={t('nav.project.click_to_rename', { path: project.directoryPath })}
-            disabled={actionsPending}
-            onClick={beginEditing}
-          >
-            {project.name}
-          </button>
-          <div className="pointer-events-none absolute right-1 top-1 flex items-center opacity-0 transition-opacity duration-150 ease-out group-hover/project-header:pointer-events-auto group-hover/project-header:opacity-100 group-focus-within/project-header:pointer-events-auto group-focus-within/project-header:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
-            <button
-              className="grid size-7 place-items-center rounded-lg text-tertiary transition-colors duration-150 hover:bg-row-hover hover:text-primary disabled:cursor-wait disabled:opacity-55"
-              type="button"
-              aria-label={t('nav.project.new_session_aria', { name: project.name })}
-              title={t('nav.project.new_session_title')}
-              disabled={actionsPending}
-              onClick={onStartSession}
-            >
-              {creatingSession ? (
-                <LoaderCircle
-                  aria-hidden="true"
-                  className="size-4 animate-spin"
-                  strokeWidth={1.75}
-                />
-              ) : (
-                <Plus aria-hidden="true" className="size-4" strokeWidth={1.75} />
-              )}
-            </button>
-            <button
-              className="grid size-7 place-items-center rounded-lg text-tertiary transition-colors duration-150 hover:bg-row-hover hover:text-primary disabled:cursor-wait disabled:opacity-55"
-              type="button"
-              aria-label={t('nav.project.edit_aria', { name: project.name })}
-              title={t('nav.project.edit_title')}
-              disabled={actionsPending}
-              onClick={beginEditing}
-            >
-              <Pencil aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-            </button>
-            <button
-              className="grid size-7 place-items-center rounded-lg text-tertiary transition-colors duration-150 hover:bg-row-hover hover:text-danger disabled:cursor-wait disabled:opacity-55"
-              type="button"
-              aria-label={t('nav.project.archive_aria', { name: project.name })}
-              title={archiving ? t('nav.project.archiving_title') : t('nav.project.archive_title')}
-              disabled={actionsPending}
-              onClick={onArchive}
-            >
-              {archiving ? (
-                <LoaderCircle
-                  aria-hidden="true"
-                  className="size-4 animate-spin"
-                  strokeWidth={1.75}
-                />
-              ) : (
-                <Archive aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-              )}
-            </button>
-            {menuButton}
-          </div>
-        </>
-      )}
+          {folderIcons}
+        </span>
+        <span className="pact-nav-fade-title min-w-0 flex-1 truncate pr-1">{project.name}</span>
+      </button>
+      <div className="pointer-events-none absolute right-1 top-1 flex items-center gap-0.5 opacity-0 transition-opacity duration-150 ease-out group-hover/project-header:pointer-events-auto group-hover/project-header:opacity-100 group-focus-within/project-header:pointer-events-auto group-focus-within/project-header:opacity-100 group-data-[menu-open=true]/project-header:pointer-events-auto group-data-[menu-open=true]/project-header:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
+        <button
+          className="grid size-7 place-items-center rounded-lg text-tertiary transition-colors duration-150 hover:bg-row-hover hover:text-primary disabled:cursor-wait disabled:opacity-55"
+          type="button"
+          aria-label={t('nav.project.new_session_aria', { name: project.name })}
+          title={t('nav.project.new_session_title')}
+          disabled={actionsPending}
+          onClick={onStartSession}
+        >
+          {creatingSession ? (
+            <LoaderCircle aria-hidden="true" className="size-4 animate-spin" strokeWidth={1.75} />
+          ) : (
+            <Plus aria-hidden="true" className="size-4" strokeWidth={1.75} />
+          )}
+        </button>
+        {menuButton}
+      </div>
     </div>
   )
 }
@@ -2290,7 +2401,7 @@ function SessionActivityIndicator({
 }): React.JSX.Element | null {
   const { t } = useI18n()
   const layoutClass =
-    'pointer-events-none absolute right-2 top-1/2 grid size-6 shrink-0 -translate-y-1/2 place-items-center transition-opacity duration-150 group-hover/session:opacity-0 group-focus-within/session:opacity-0 [@media(hover:none)]:right-[5.5rem] [@media(hover:none)]:opacity-100 [@media(hover:none)]:group-hover/session:opacity-100 [@media(hover:none)]:group-focus-within/session:opacity-100'
+    'pointer-events-none absolute right-2 top-1/2 grid size-6 shrink-0 -translate-y-1/2 place-items-center transition-opacity duration-150 group-hover/session:opacity-0 group-focus-within/session:opacity-0 group-data-[menu-open=true]/session:opacity-0 [@media(hover:none)]:right-[3.75rem] [@media(hover:none)]:opacity-100 [@media(hover:none)]:group-hover/session:opacity-100 [@media(hover:none)]:group-focus-within/session:opacity-100'
   if (activity.state === 'idle') {
     if (selected || !hasUnread) return null
     const newReply = t('nav.activity.new_reply')

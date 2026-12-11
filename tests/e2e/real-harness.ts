@@ -164,7 +164,7 @@ export async function launchRealWorkspace(
     }, projectDirectory)
     await page.getByRole('button', { name: 'Add project', exact: true }).click()
     await expect(
-      page.getByRole('button', { name: `Rename Project ${name}`, exact: true }),
+      page.getByRole('button', { name: `Collapse Project ${name}`, exact: true }),
     ).toBeVisible()
     const projectId = await page.evaluate(async (selectedPath) => {
       const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')

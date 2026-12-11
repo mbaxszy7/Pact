@@ -954,6 +954,9 @@ export function transcriptRowSpacing(
     return { paddingClass: 'pb-2.5', compactHoverSlot: false }
   }
   if (hasHoverSlot) {
+    if (nextRow.key.startsWith('changes:')) {
+      return { paddingClass: 'pb-2', compactHoverSlot: false }
+    }
     return { paddingClass: 'pb-0', compactHoverSlot: true }
   }
   return { paddingClass: 'pb-2.5', compactHoverSlot: false }

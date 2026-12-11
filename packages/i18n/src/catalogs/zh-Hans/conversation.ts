@@ -82,6 +82,10 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.empty.start_lead': '与主 Agent 开始对话',
   'conversation.empty.side_chat_hint': '可针对主对话继续追问，或输入 @Main 将结论发回主对话。',
   'conversation.empty.main_hint': '提出问题、描述需要修改的内容，或输入 @ 提及特定角色。',
+  'conversation.remote.version_mismatch_title': '远程主机「{host}」上的 Pact 版本与本机不一致',
+  'conversation.remote.version_mismatch_title_generic': '远程主机上的 Pact 版本与本机不一致',
+  'conversation.remote.version_mismatch_desc':
+    '请将两台设备上的 Pact 更新到同一最新版本后再重试加载该会话。',
 
   // Editorial messages, runs, work logs & hover actions
   'conversation.expert.working': '处理中…',
@@ -126,6 +130,12 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.run.recording.non_git_unavailable':
     '检查点、差异对比和撤销需要 Git 仓库。请在此项目中初始化 Git（如有需要请重新添加该项目）以启用这些功能。',
   'conversation.run.recording.legacy_unavailable': '此记录生成于升级至 Git 检查点之前。',
+  'conversation.run.recording.git_verify_unavailable':
+    '未能记录本轮文件变更（Git 仓库校验失败），可继续对话，但本轮修改无法在 Pact 内撤销。',
+  'conversation.run.recording.round_budget_unavailable':
+    '本轮变更超出 1 GiB 快照上限，已跳过文件变更记录。可继续对话，但本轮修改无法在 Pact 内撤销。',
+  'conversation.run.recording.slots_busy_unavailable':
+    '当前文件变更记录槽位已满，暂无法记录本轮变更。可继续对话，但本轮修改无法在 Pact 内撤销。',
   'conversation.context_receipt.included': {
     other: '已附带 {count} 条较早消息',
   },

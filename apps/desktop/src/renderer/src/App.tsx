@@ -118,13 +118,14 @@ function App(): React.JSX.Element {
   const runtime = useRuntimePreparationFlow({
     documentVisible: presence.documentVisible,
     settingsPage,
+    activeHostKey: remoteControl.activeHostKey,
   })
-  const projectCatalog = useProjectCatalog(runtime.preparation?.firstUse === false)
+  const projectCatalog = useProjectCatalog(runtime.workspaceBootstrapped)
   const handleSessionDeletedPushRef = useRef<(sessionId: string, projectId: string) => void>(
     () => undefined,
   )
   const sessionWorkspace = useSessionWorkspace(
-    runtime.preparation?.firstUse === false,
+    runtime.workspaceBootstrapped,
     projectCatalog.catalog?.projects,
     () => setUtilityRecovery((current) => current + 1),
     (event) => handleSessionDeletedPushRef.current(event.sessionId, event.projectId),
@@ -854,13 +855,12 @@ function App(): React.JSX.Element {
   ) : null
 
   const { preparation, readyAgentSet } = runtime
+  const showOnboardingGate =
+    !remoteControl.isRemoteActive &&
+    !runtime.workspaceBootstrapped &&
+    (!preparation || (preparation.firstUse && !runtime.showFirstUseDefaults))
 
-  if (
-    settingsPage !== 'updates' &&
-    (!preparation ||
-      (preparation.firstUse && !runtime.showFirstUseDefaults) ||
-      runtime.isRuntimePreparationOpen)
-  ) {
+  if (settingsPage !== 'updates' && (showOnboardingGate || runtime.isRuntimePreparationOpen)) {
     return (
       <>
         <RuntimePreparationView
@@ -868,7 +868,9 @@ function App(): React.JSX.Element {
           loading={runtime.loading}
           choosingAgent={runtime.choosingAgent}
           error={runtime.preparationError}
-          canReturnToWorkspace={Boolean(preparation && !preparation.firstUse)}
+          canReturnToWorkspace={Boolean(
+            runtime.workspaceBootstrapped || (preparation && !preparation.firstUse),
+          )}
           onBack={() => runtime.setIsRuntimePreparationOpen(false)}
           onRetry={() => void runtime.refetchRuntimePreparation()}
           onContinue={() => {
@@ -884,7 +886,13 @@ function App(): React.JSX.Element {
     )
   }
 
-  if (settingsPage !== 'updates' && preparation?.firstUse && runtime.showFirstUseDefaults) {
+  if (
+    settingsPage !== 'updates' &&
+    !remoteControl.isRemoteActive &&
+    !runtime.workspaceBootstrapped &&
+    preparation?.firstUse &&
+    runtime.showFirstUseDefaults
+  ) {
     return (
       <>
         <DefaultSessionOnboardingView
