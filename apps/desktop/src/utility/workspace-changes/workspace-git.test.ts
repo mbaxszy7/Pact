@@ -1,14 +1,19 @@
-import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 
 import {
+  acquireIsolatedGitNullFileLease,
+  buildHardenedGitConfigArgs,
   CancellableSemaphore,
+  disposeIsolatedGitNullFile,
+  formatGitConfigNativePath,
   isPathInsideRoot,
   readRepoDriverDisableArgs,
   resolveTrustedGitExecutable,
   workspaceGit,
+  workspaceGitBuffer,
 } from './workspace-git'
 
 it('releases CancellableSemaphore slot cleanly when a waiter aborts right as it is granted', async () => {
@@ -77,6 +82,166 @@ it('fails closed when a repository defines an unneutralizable Git filter or diff
     ).rejects.toThrow(/cannot be neutralized safely/i)
   } finally {
     await rm(directory, { recursive: true, force: true })
+  }
+})
+
+it('builds Windows-safe hardened Git config args with longpaths and native isolated null file path', () => {
+  expect(
+    formatGitConfigNativePath(
+      'C:\\Users\\alice\\AppData\\Local\\Temp\\pact-git-null\\empty',
+      'win32',
+    ),
+  ).toBe('C:/Users/alice/AppData/Local/Temp/pact-git-null/empty')
+  expect(
+    formatGitConfigNativePath(
+      '\\\\?\\C:\\Users\\alice\\AppData\\Local\\Temp\\pact-git-null\\empty',
+      'win32',
+    ),
+  ).toBe('C:/Users/alice/AppData/Local/Temp/pact-git-null/empty')
+
+  const winNullFile = 'C:/Users/alice/AppData/Local/Temp/pact-git-null-abc/empty'
+  const winArgs = buildHardenedGitConfigArgs('win32', winNullFile)
+  expect(winArgs).toContain('core.longpaths=true')
+  expect(winArgs).toContain(`core.hooksPath=${winNullFile}`)
+  expect(winArgs).toContain(`core.attributesFile=${winNullFile}`)
+  expect(winArgs).not.toContain('core.hooksPath=/dev/null')
+  expect(winArgs).not.toContain('core.attributesFile=/dev/null')
+
+  expect(() => buildHardenedGitConfigArgs('win32')).toThrow(/verified absolute native path/i)
+  expect(() => buildHardenedGitConfigArgs('win32', '/dev/null')).toThrow(
+    /verified absolute native path/i,
+  )
+  expect(() => buildHardenedGitConfigArgs('win32', '%(prefix)//dev/null')).toThrow(
+    /verified absolute native path/i,
+  )
+  expect(() => buildHardenedGitConfigArgs('win32', 'NUL')).toThrow(/verified absolute native path/i)
+
+  const macArgs = buildHardenedGitConfigArgs('darwin', winNullFile)
+  expect(macArgs).not.toContain('core.longpaths=true')
+  expect(macArgs).toContain('core.hooksPath=/dev/null')
+  expect(macArgs).toContain('core.attributesFile=/dev/null')
+})
+
+it('creates, verifies, leases, and safely cleans a zero-byte isolated null file without touching foreign files or excluded repos', async () => {
+  const repoDir = await realpath(await mkdtemp(join(tmpdir(), 'pact-workspace-git-nullfile-')))
+  let foreignCleanupDir: string | undefined
+  let swappedCleanupDir: string | undefined
+  try {
+    await disposeIsolatedGitNullFile()
+
+    // Cold-start rejection: when tmpdir() is inside an excluded root, fail BEFORE creating anything.
+    const canonicalTmp = await realpath(tmpdir())
+    const entriesBeforeColdReject = new Set(await readdir(canonicalTmp))
+    await expect(
+      acquireIsolatedGitNullFileLease(new Set([canonicalTmp]), new AbortController().signal),
+    ).rejects.toThrow(/inside a repository working tree/i)
+    const createdDuringColdReject = (await readdir(canonicalTmp)).filter(
+      (name) => name.startsWith('pact-git-null-') && !entriesBeforeColdReject.has(name),
+    )
+    expect(createdDuringColdReject).toEqual([])
+
+    expect(await workspaceGit(['init', '--quiet'], repoDir, new AbortController().signal)).toEqual({
+      code: 0,
+      output: '',
+    })
+
+    const lease1 = await acquireIsolatedGitNullFileLease(
+      new Set([repoDir]),
+      new AbortController().signal,
+    )
+    const nullFile = lease1.path
+    const nullDir = dirname(nullFile)
+    const info = await lstat(nullFile)
+    expect(info.isFile()).toBe(true)
+    expect(info.isSymbolicLink()).toBe(false)
+    expect(info.size).toBe(0)
+    expect(isPathInsideRoot(nullFile, repoDir)).toBe(false)
+
+    // Real Git resolves hook lookups beneath the 0-byte file (never inside repo) and honors repo .gitattributes.
+    const hookPathRes = await workspaceGitBuffer(
+      [
+        '-c',
+        `core.hooksPath=${nullFile}`,
+        '-c',
+        `core.attributesFile=${nullFile}`,
+        'rev-parse',
+        '--git-path',
+        'hooks/reference-transaction',
+      ],
+      repoDir,
+      new AbortController().signal,
+    )
+    expect(hookPathRes.stderr).toBe('')
+    const resolvedHookPath = hookPathRes.stdout.toString('utf8').trim()
+    expect(dirname(resolvedHookPath)).toBe(nullFile)
+    expect(isPathInsideRoot(resolvedHookPath, repoDir)).toBe(false)
+
+    await writeFile(join(repoDir, '.gitattributes'), '*.bin binary\n', 'utf8')
+    const attrRes = await workspaceGitBuffer(
+      [
+        '-c',
+        `core.hooksPath=${nullFile}`,
+        '-c',
+        `core.attributesFile=${nullFile}`,
+        'check-attr',
+        'binary',
+        '--',
+        'sample.bin',
+      ],
+      repoDir,
+      new AbortController().signal,
+    )
+    expect(attrRes.stderr).toBe('')
+    expect(attrRes.stdout.toString('utf8')).toContain('binary: set')
+
+    // Foreign file inside Pact's temp dir must NEVER be deleted on rotation/dispose;
+    // active lease1 must also defer unlinking nullFile until lease1 releases.
+    const foreignMarker = join(nullDir, 'keep-foreign.txt')
+    await writeFile(foreignMarker, 'do-not-delete\n', 'utf8')
+    foreignCleanupDir = nullDir
+    await chmod(nullFile, 0o600)
+    await writeFile(nullFile, '*.bin -binary\n', 'utf8')
+
+    const lease2 = await acquireIsolatedGitNullFileLease(
+      new Set([repoDir]),
+      new AbortController().signal,
+    )
+    expect(lease2.path).not.toBe(nullFile)
+    expect((await lstat(lease2.path)).size).toBe(0)
+    // While lease1 is still held, the retired file is not unlinked yet.
+    expect((await lstat(nullFile)).isFile()).toBe(true)
+    lease1.release()
+    // Wait a tick for async retired cleanup, then confirm Pact's file is gone while foreign marker remains.
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    await expect(lstat(nullFile)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect((await lstat(foreignMarker)).isFile()).toBe(true)
+
+    // Swapping Pact's directory with a different directory of the same path must NEVER delete the foreign dir.
+    const swappedDir = dirname(lease2.path)
+    swappedCleanupDir = swappedDir
+    lease2.release()
+    await rm(swappedDir, { recursive: true, force: true })
+    await mkdir(swappedDir, { recursive: true })
+    const swappedMarker = join(swappedDir, 'swapped-owner.txt')
+    await writeFile(swappedMarker, 'foreign-dir\n', 'utf8')
+
+    const lease3 = await acquireIsolatedGitNullFileLease(
+      new Set([repoDir]),
+      new AbortController().signal,
+    )
+    expect(dirname(lease3.path)).not.toBe(swappedDir)
+    expect((await lstat(swappedMarker)).isFile()).toBe(true)
+    lease3.release()
+
+    // Warm-cache rejection: excluded root enclosing tmpdir still fails closed.
+    await expect(
+      acquireIsolatedGitNullFileLease(new Set([canonicalTmp]), new AbortController().signal),
+    ).rejects.toThrow(/inside a repository working tree/i)
+  } finally {
+    await disposeIsolatedGitNullFile()
+    if (foreignCleanupDir) await rm(foreignCleanupDir, { recursive: true, force: true })
+    if (swappedCleanupDir) await rm(swappedCleanupDir, { recursive: true, force: true })
+    await rm(repoDir, { recursive: true, force: true })
   }
 })
 

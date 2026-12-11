@@ -603,8 +603,6 @@ export class SessionWorktreeManager {
             async () => {
               await workspaceGitBuffer(
                 [
-                  '-c',
-                  'core.hooksPath=/dev/null',
                   ...driverDisableArgs,
                   'worktree',
                   'add',
@@ -1035,8 +1033,6 @@ export class SessionWorktreeManager {
                 )
                 await workspaceGitBuffer(
                   [
-                    '-c',
-                    'core.hooksPath=/dev/null',
                     ...driverDisableArgs,
                     'worktree',
                     'add',
@@ -1854,28 +1850,13 @@ export class SessionWorktreeManager {
     try {
       // `init --cone` + `set -- <dir>` works across Git >= 2.25 (not just 2.37+ `set --cone`).
       await workspaceGitBuffer(
-        [
-          '-c',
-          'core.hooksPath=/dev/null',
-          ...driverDisableArgs,
-          'sparse-checkout',
-          'init',
-          '--cone',
-        ],
+        [...driverDisableArgs, 'sparse-checkout', 'init', '--cone'],
         worktreeTopLevel,
         signal,
         { timeoutMs: 15_000, excludeRoots: [sourceRepoTopLevel] },
       )
       await workspaceGitBuffer(
-        [
-          '-c',
-          'core.hooksPath=/dev/null',
-          ...driverDisableArgs,
-          'sparse-checkout',
-          'set',
-          '--',
-          repoPrefixNoSlash,
-        ],
+        [...driverDisableArgs, 'sparse-checkout', 'set', '--', repoPrefixNoSlash],
         worktreeTopLevel,
         signal,
         { timeoutMs: 15_000, excludeRoots: [sourceRepoTopLevel] },
@@ -1901,7 +1882,7 @@ export class SessionWorktreeManager {
     signal: AbortSignal,
   ): Promise<{ canonicalScopePath: string; envCopy: EnvCopyResult }> {
     await workspaceGitBuffer(
-      ['-c', 'core.hooksPath=/dev/null', ...driverDisableArgs, 'reset', '--hard', 'HEAD'],
+      [...driverDisableArgs, 'reset', '--hard', 'HEAD'],
       canonicalWorktreeTopLevel,
       signal,
       { timeoutMs: 15_000, excludeRoots: [verifiedRoot.topLevel] },

@@ -1,7 +1,27 @@
+import type { BigIntStats } from 'node:fs'
+
 import { spawn } from 'node:child_process'
-import { createWriteStream } from 'node:fs'
-import { access, lstat, readFile, realpath, stat } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import {
+  chmodSync,
+  constants as fsConstants,
+  createWriteStream,
+  lstatSync,
+  rmdirSync,
+  unlinkSync,
+} from 'node:fs'
+import {
+  access,
+  chmod,
+  lstat,
+  mkdtemp,
+  open,
+  readFile,
+  realpath,
+  rmdir,
+  stat,
+  unlink,
+} from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import {
   basename,
   delimiter,
@@ -23,6 +43,135 @@ const EXIT_CONFIRM_MS = 1_000
 const PIPE_DRAIN_GRACE_MS = 500
 const MAX_GIT_CHILDREN = 5
 const MAX_GIT_WAITERS = 32
+const GIT_NULL_PATH_POSIX = '/dev/null'
+const WINDOWS_ABSOLUTE_NULL_FILE_PATTERN = /^(?:[A-Za-z]:\/|\\\\[^\\/]+\\[^\\/]+)/u
+
+interface VerifiedGitNullFile {
+  dir: string
+  file: string
+  dirDev: bigint
+  dirIno: bigint
+  fileDev: bigint
+  fileIno: bigint
+  activeUsers: number
+  retired: boolean
+  cleaned: boolean
+}
+
+export interface IsolatedGitNullFileLease {
+  path: string
+  release: () => void
+}
+
+let cachedIsolatedGitNullFile: VerifiedGitNullFile | null = null
+let inFlightIsolatedGitNullFile: Promise<VerifiedGitNullFile> | null = null
+const retiredIsolatedGitNullFiles = new Set<VerifiedGitNullFile>()
+let nullFileExitCleanupRegistered = false
+
+function matchesOwnedDir(info: BigIntStats, entry: VerifiedGitNullFile): boolean {
+  return (
+    !info.isSymbolicLink() &&
+    info.isDirectory() &&
+    info.dev === entry.dirDev &&
+    info.ino === entry.dirIno
+  )
+}
+
+function matchesOwnedFile(info: BigIntStats, entry: VerifiedGitNullFile): boolean {
+  return (
+    !info.isSymbolicLink() &&
+    info.isFile() &&
+    info.dev === entry.fileDev &&
+    info.ino === entry.fileIno
+  )
+}
+
+function cleanupIsolatedGitNullFileSync(entry: VerifiedGitNullFile): void {
+  if (entry.cleaned) return
+  entry.cleaned = true
+  try {
+    if (!matchesOwnedDir(lstatSync(entry.dir, { bigint: true }), entry)) return
+    try {
+      if (matchesOwnedFile(lstatSync(entry.file, { bigint: true }), entry)) {
+        try {
+          chmodSync(entry.file, 0o600)
+        } catch {
+          /* ignore */
+        }
+        unlinkSync(entry.file)
+      }
+    } catch {
+      /* file already absent */
+    }
+    // Non-recursive rmdir preserves the directory if any non-Pact entry appeared inside it.
+    rmdirSync(entry.dir)
+  } catch {
+    /* best-effort process exit cleanup */
+  }
+}
+
+async function cleanupIsolatedGitNullFile(entry: VerifiedGitNullFile): Promise<void> {
+  if (entry.cleaned || entry.activeUsers > 0) return
+  entry.cleaned = true
+  try {
+    if (!matchesOwnedDir(await lstat(entry.dir, { bigint: true }), entry)) return
+    try {
+      if (matchesOwnedFile(await lstat(entry.file, { bigint: true }), entry)) {
+        await chmod(entry.file, 0o600).catch(() => undefined)
+        await unlink(entry.file).catch(() => undefined)
+      }
+    } catch {
+      /* file already absent */
+    }
+    // Non-recursive rmdir preserves the directory if any non-Pact entry appeared inside it.
+    await rmdir(entry.dir).catch(() => undefined)
+  } catch {
+    /* dir already absent or inaccessible */
+  }
+}
+
+function retireIsolatedGitNullFile(entry: VerifiedGitNullFile): Promise<void> {
+  entry.retired = true
+  if (cachedIsolatedGitNullFile === entry) {
+    cachedIsolatedGitNullFile = null
+  }
+  if (entry.activeUsers > 0) {
+    retiredIsolatedGitNullFiles.add(entry)
+    return Promise.resolve()
+  }
+  retiredIsolatedGitNullFiles.delete(entry)
+  return cleanupIsolatedGitNullFile(entry)
+}
+
+function registerNullFileExitCleanup(): void {
+  if (nullFileExitCleanupRegistered) return
+  nullFileExitCleanupRegistered = true
+  process.once('exit', () => {
+    const entries = new Set<VerifiedGitNullFile>(retiredIsolatedGitNullFiles)
+    if (cachedIsolatedGitNullFile) entries.add(cachedIsolatedGitNullFile)
+    cachedIsolatedGitNullFile = null
+    retiredIsolatedGitNullFiles.clear()
+    for (const entry of entries) {
+      cleanupIsolatedGitNullFileSync(entry)
+    }
+  })
+}
+
+/** Disposes Pact's process-scoped isolated Git null file (intended for tests/shutdown). */
+export async function disposeIsolatedGitNullFile(): Promise<void> {
+  const inFlight = inFlightIsolatedGitNullFile
+  if (inFlight) {
+    await inFlight.catch(() => undefined)
+  }
+  const toRetire: VerifiedGitNullFile[] = []
+  if (cachedIsolatedGitNullFile) {
+    toRetire.push(cachedIsolatedGitNullFile)
+  }
+  for (const retired of retiredIsolatedGitNullFiles) {
+    toRetire.push(retired)
+  }
+  await Promise.all(toRetire.map((entry) => retireIsolatedGitNullFile(entry)))
+}
 
 const BASE_ENV_ALLOWLIST = new Set([
   'PATH',
@@ -300,6 +449,211 @@ export class WorkspaceGitTimeoutError extends Error {
   }
 }
 
+/**
+ * Formats a canonical native path for Git `-c` pathname options (`core.hooksPath`,
+ * `core.attributesFile`). On Windows, normalizes drive-letter paths to `C:/...` (stripping any
+ * `\\?\` extended prefix) so Git never sees a leading `/` or `%(prefix)/` token.
+ */
+export function formatGitConfigNativePath(
+  canonicalPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform !== 'win32') return canonicalPath
+  const stripped = /^\\\\\?\\[A-Za-z]:\\/u.test(canonicalPath)
+    ? canonicalPath.slice(4)
+    : canonicalPath
+  if (/^[A-Za-z]:[/\\]/u.test(stripped)) {
+    return stripped.replace(/\\/gu, '/')
+  }
+  return stripped
+}
+
+/**
+ * Returns the hardened `-c key=value` Git configuration arguments applied to every Pact Git
+ * subprocess. Because `buildMinimalGitEnv()` sets `GIT_CONFIG_NOSYSTEM=1` and isolates
+ * `GIT_CONFIG_GLOBAL`, Windows invocations explicitly restore `core.longpaths=true` so Git does
+ * not fail with Win32 `MAX_PATH` (`Filename too long`) on deep monorepo paths, and point both
+ * `core.hooksPath` and `core.attributesFile` to Pact's verified zero-byte regular file outside the
+ * repository (works identically across Git for Windows 2.25–2.50+ with zero warnings and prevents
+ * hook-name appends from ever targeting any repository or drive-root path).
+ */
+export function buildHardenedGitConfigArgs(
+  platform: NodeJS.Platform = process.platform,
+  windowsNullFilePath?: string,
+): string[] {
+  let effectiveNullPath: string
+  if (platform === 'win32') {
+    if (!windowsNullFilePath || !WINDOWS_ABSOLUTE_NULL_FILE_PATTERN.test(windowsNullFilePath)) {
+      throw new Error(
+        'Windows Git isolation requires a verified absolute native path to an empty regular file.',
+      )
+    }
+    effectiveNullPath = windowsNullFilePath
+  } else {
+    effectiveNullPath = GIT_NULL_PATH_POSIX
+  }
+  const entries = [
+    `core.hooksPath=${effectiveNullPath}`,
+    `core.attributesFile=${effectiveNullPath}`,
+    'commit.gpgsign=false',
+    'tag.gpgsign=false',
+    'core.quotepath=false',
+    'core.autocrlf=false',
+    'core.fsmonitor=false',
+    'core.sshCommand=false',
+    ...(platform === 'win32' ? ['core.longpaths=true'] : []),
+    'safe.bareRepository=explicit',
+    'maintenance.auto=false',
+    'gc.auto=0',
+    'submodule.recurse=false',
+    'diff.external=',
+    'add.ignoreErrors=false',
+  ]
+  return entries.flatMap((kv) => ['-c', kv])
+}
+
+async function verifyIsolatedGitNullFile(entry: VerifiedGitNullFile): Promise<boolean> {
+  try {
+    const [dirInfo, fileInfo, canonicalFile] = await Promise.all([
+      lstat(entry.dir, { bigint: true }),
+      lstat(entry.file, { bigint: true }),
+      realpath(entry.file),
+    ])
+    return (
+      matchesOwnedDir(dirInfo, entry) &&
+      matchesOwnedFile(fileInfo, entry) &&
+      fileInfo.size === 0n &&
+      canonicalFile === entry.file
+    )
+  } catch {
+    return false
+  }
+}
+
+async function createIsolatedGitNullFile(baseTmp: string): Promise<VerifiedGitNullFile> {
+  const dir = await realpath(await mkdtemp(join(baseTmp, 'pact-git-null-')))
+  const file = join(dir, 'empty')
+  let createdByUs = false
+  try {
+    const handle = await open(
+      file,
+      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
+      0o600,
+    )
+    createdByUs = true
+    try {
+      // Leave at 0 bytes: reading it as `core.attributesFile` yields empty attributes, and
+      // looking up `<file>/<hook-name>` under `core.hooksPath` always fails because it is a file.
+    } finally {
+      await handle.close()
+    }
+    await chmod(file, 0o400).catch(() => undefined)
+    const [dirInfo, fileInfo, canonicalFile] = await Promise.all([
+      lstat(dir, { bigint: true }),
+      lstat(file, { bigint: true }),
+      realpath(file),
+    ])
+    if (
+      dirInfo.isSymbolicLink() ||
+      !dirInfo.isDirectory() ||
+      fileInfo.isSymbolicLink() ||
+      !fileInfo.isFile() ||
+      fileInfo.size !== 0n ||
+      canonicalFile !== file
+    ) {
+      throw new Error('Failed to verify Pact isolated Git null file identity.')
+    }
+    return {
+      dir,
+      file,
+      dirDev: dirInfo.dev,
+      dirIno: dirInfo.ino,
+      fileDev: fileInfo.dev,
+      fileIno: fileInfo.ino,
+      activeUsers: 0,
+      retired: false,
+      cleaned: false,
+    }
+  } catch (error) {
+    if (createdByUs) {
+      await chmod(file, 0o600).catch(() => undefined)
+      await unlink(file).catch(() => undefined)
+    }
+    await rmdir(dir).catch(() => undefined)
+    throw error
+  }
+}
+
+function assertOutsideExcludedRoots(candidate: string, excludedRoots: ReadonlySet<string>): void {
+  for (const excluded of excludedRoots) {
+    if (isPathInsideRoot(candidate, excluded)) {
+      throw new Error('Pact isolated Git null file resolved inside a repository working tree.')
+    }
+  }
+}
+
+/**
+ * Acquires a refcounted lease on Pact's process-scoped zero-byte regular file outside
+ * `excludedRoots`, verifying non-symlink regular-file identity (`dev`, `ino`, `size === 0`,
+ * `realpath`) before returning. Cold-start checks the temp base directory against `excludedRoots`
+ * BEFORE creating anything on disk, and retired files wait until all active leases release before
+ * performing non-recursive, identity-verified cleanup.
+ */
+export async function acquireIsolatedGitNullFileLease(
+  excludedRoots: ReadonlySet<string>,
+  signal: AbortSignal,
+  platform: NodeJS.Platform = process.platform,
+): Promise<IsolatedGitNullFileLease> {
+  signal.throwIfAborted()
+  let entry = cachedIsolatedGitNullFile
+  if (entry && !(await verifyIsolatedGitNullFile(entry))) {
+    await retireIsolatedGitNullFile(entry)
+    entry = null
+  }
+  signal.throwIfAborted()
+  if (!entry) {
+    const baseTmp = await realpath(tmpdir())
+    assertOutsideExcludedRoots(baseTmp, excludedRoots)
+    signal.throwIfAborted()
+    let pending = inFlightIsolatedGitNullFile
+    if (!pending) {
+      pending = createIsolatedGitNullFile(baseTmp)
+        .then((created) => {
+          cachedIsolatedGitNullFile = created
+          registerNullFileExitCleanup()
+          return created
+        })
+        .finally(() => {
+          inFlightIsolatedGitNullFile = null
+        })
+      inFlightIsolatedGitNullFile = pending
+    }
+    entry = await pending
+    signal.throwIfAborted()
+    if (!(await verifyIsolatedGitNullFile(entry))) {
+      await retireIsolatedGitNullFile(entry)
+      throw new Error('Failed to verify Pact isolated Git null file identity.')
+    }
+  }
+  assertOutsideExcludedRoots(entry.dir, excludedRoots)
+  assertOutsideExcludedRoots(entry.file, excludedRoots)
+  const leased = entry
+  leased.activeUsers += 1
+  let released = false
+  return {
+    path: formatGitConfigNativePath(leased.file, platform),
+    release: () => {
+      if (released) return
+      released = true
+      leased.activeUsers = Math.max(0, leased.activeUsers - 1)
+      if (leased.retired && leased.activeUsers === 0) {
+        retiredIsolatedGitNullFiles.delete(leased)
+        void cleanupIsolatedGitNullFile(leased)
+      }
+    },
+  }
+}
+
 /** Hardened, bounded Git subprocess returning raw bytes (safe for binary blobs and `-z` output). */
 export async function workspaceGitBuffer(
   args: string[],
@@ -317,20 +671,36 @@ export async function workspaceGitBuffer(
   )
   const deadline = setTimeout(() => controller.abort(new WorkspaceGitTimeoutError()), timeoutMs)
   let releaseSlot: (() => void) | undefined
+  let nullFileLease: IsolatedGitNullFileLease | undefined
   let spawned = false
   try {
     const operationSignal = controller.signal
     operationSignal.throwIfAborted()
-    const executable = await findGit(
-      options.trustRoot ?? cwd,
+    const trustRoot = options.trustRoot ?? cwd
+    const extraExcludeRoots =
+      options.trustRoot && options.trustRoot !== cwd
+        ? [cwd, ...(options.excludeRoots ?? [])]
+        : options.excludeRoots
+    const excludedRoots = await collectExcludedGitRoots(
+      trustRoot,
       operationSignal,
-      options.excludeRoots,
+      extraExcludeRoots,
+    )
+    operationSignal.throwIfAborted()
+    const executable = await resolveTrustedGitExecutableWithExcludedRoots(
+      excludedRoots,
+      operationSignal,
     )
     operationSignal.throwIfAborted()
     releaseSlot = await gitChildSemaphore.acquire(
       operationSignal,
       options.priority ?? 'interactive',
     )
+    operationSignal.throwIfAborted()
+    nullFileLease =
+      process.platform === 'win32'
+        ? await acquireIsolatedGitNullFileLease(excludedRoots, operationSignal, 'win32')
+        : undefined
     operationSignal.throwIfAborted()
 
     const env = buildMinimalGitEnv(cwd, options.env)
@@ -341,22 +711,7 @@ export async function workspaceGitBuffer(
     const gitArgs = [
       '--no-pager',
       '--no-replace-objects',
-      ...[
-        'core.hooksPath=/dev/null',
-        'core.attributesFile=/dev/null',
-        'commit.gpgsign=false',
-        'tag.gpgsign=false',
-        'core.quotepath=false',
-        'core.autocrlf=false',
-        'core.fsmonitor=false',
-        'core.sshCommand=false',
-        'safe.bareRepository=explicit',
-        'maintenance.auto=false',
-        'gc.auto=0',
-        'submodule.recurse=false',
-        'diff.external=',
-        'add.ignoreErrors=false',
-      ].flatMap((kv) => ['-c', kv]),
+      ...buildHardenedGitConfigArgs(process.platform, nullFileLease?.path),
       ...args,
     ]
     const child = hasStdin
@@ -382,6 +737,9 @@ export async function workspaceGitBuffer(
       const fn = releaseSlot
       releaseSlot = undefined
       fn?.()
+      const lease = nullFileLease
+      nullFileLease = undefined
+      lease?.release()
     }
 
     const destroyPipes = (): void => {
@@ -505,10 +863,17 @@ export async function workspaceGitBuffer(
     }
   } finally {
     // Only release here if setup threw before `spawn()` returned a physical child process.
-    if (!spawned && releaseSlot) {
-      const fn = releaseSlot
-      releaseSlot = undefined
-      fn()
+    if (!spawned) {
+      if (nullFileLease) {
+        const lease = nullFileLease
+        nullFileLease = undefined
+        lease.release()
+      }
+      if (releaseSlot) {
+        const fn = releaseSlot
+        releaseSlot = undefined
+        fn()
+      }
     }
     clearTimeout(deadline)
     signal.removeEventListener('abort', aborted)
@@ -608,17 +973,11 @@ async function findEnclosingGitMarkerRoots(
   return roots
 }
 
-/**
- * Resolves the first trusted Git executable from `explicitCandidates` (or the default platform
- * candidate list), rejecting any executable located inside `cwd`, any enclosing repository or
- * linked main repository, or any explicitly excluded root.
- */
-export async function resolveTrustedGitExecutable(
+async function collectExcludedGitRoots(
   cwd: string,
   signal: AbortSignal,
-  explicitCandidates?: readonly string[],
   extraExcludeRoots?: readonly string[],
-): Promise<string> {
+): Promise<Set<string>> {
   const canonicalCwd = cwd ? await realpath(cwd).catch(() => resolvePath(cwd)) : null
   const excludedRoots = new Set<string>()
   if (canonicalCwd) {
@@ -630,11 +989,23 @@ export async function resolveTrustedGitExecutable(
   if (extraExcludeRoots) {
     for (const extra of extraExcludeRoots) {
       if (!extra) continue
-      // oxlint-disable-next-line no-await-in-loop -- Tiny explicit exclusion list (<= 4 roots).
+      // oxlint-disable-next-line no-await-in-loop -- Tiny explicit exclusion list (<= 5 roots).
       const canonicalExtra = await realpath(extra).catch(() => resolvePath(extra))
       excludedRoots.add(canonicalExtra)
+      // oxlint-disable-next-line no-await-in-loop -- Check enclosing markers for extra roots too.
+      for (const root of await findEnclosingGitMarkerRoots(canonicalExtra, signal)) {
+        excludedRoots.add(root)
+      }
     }
   }
+  return excludedRoots
+}
+
+async function resolveTrustedGitExecutableWithExcludedRoots(
+  excludedRoots: ReadonlySet<string>,
+  signal: AbortSignal,
+  explicitCandidates?: readonly string[],
+): Promise<string> {
   let candidates: readonly string[]
   if (explicitCandidates) {
     candidates = explicitCandidates
@@ -675,10 +1046,21 @@ export async function resolveTrustedGitExecutable(
   throw new Error('Git is required for protected file changes. Install Git and try again.')
 }
 
-async function findGit(
+/**
+ * Resolves the first trusted Git executable from `explicitCandidates` (or the default platform
+ * candidate list), rejecting any executable located inside `cwd`, any enclosing repository or
+ * linked main repository, or any explicitly excluded root.
+ */
+export async function resolveTrustedGitExecutable(
   cwd: string,
   signal: AbortSignal,
+  explicitCandidates?: readonly string[],
   extraExcludeRoots?: readonly string[],
 ): Promise<string> {
-  return resolveTrustedGitExecutable(cwd, signal, undefined, extraExcludeRoots)
+  const excludedRoots = await collectExcludedGitRoots(cwd, signal, extraExcludeRoots)
+  return await resolveTrustedGitExecutableWithExcludedRoots(
+    excludedRoots,
+    signal,
+    explicitCandidates,
+  )
 }
