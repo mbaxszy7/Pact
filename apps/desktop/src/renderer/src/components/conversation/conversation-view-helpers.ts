@@ -901,63 +901,199 @@ function rowHasBottomHoverSlot(
   return !isDelegatedSpecialistRow(row, runsById)
 }
 
+function isSubstantiveAssistantRow(
+  row: import('./EditorialMessageItem').ConversationTranscriptRow,
+  runsById: ReadonlyMap<string, AgentRun>,
+): row is import('./EditorialMessageItem').ConversationTranscriptRow & {
+  message: import('@pact/contracts').ConversationMessage
+} {
+  const { message } = row
+  if (!message || message.role !== 'assistant' || isConversationBackgroundReport(message)) {
+    return false
+  }
+  return !isDelegatedSpecialistRow(row, runsById)
+}
+
+function canShareAssistantTurnGroup(
+  ownerMessage: import('@pact/contracts').ConversationMessage,
+  candidateMessage: import('@pact/contracts').ConversationMessage,
+  runsById: ReadonlyMap<string, AgentRun>,
+): boolean {
+  const ownerRun = ownerMessage.runId ? runsById.get(ownerMessage.runId) : undefined
+  const candidateRun = candidateMessage.runId ? runsById.get(candidateMessage.runId) : undefined
+  const ownerRoleId = ownerMessage.roleId ?? ownerRun?.roleId ?? LEAD_ROLE_ID
+  const candidateRoleId = candidateMessage.roleId ?? candidateRun?.roleId ?? LEAD_ROLE_ID
+  if (ownerRoleId === LEAD_ROLE_ID && candidateRoleId === LEAD_ROLE_ID) return true
+  const ownerAgentId = ownerMessage.agentId ?? ownerRun?.agentId
+  const candidateAgentId = candidateMessage.agentId ?? candidateRun?.agentId
+  return ownerRoleId === candidateRoleId && ownerAgentId === candidateAgentId
+}
+
+export interface TranscriptTurnFooterPlacement {
+  readonly turnKey?: string | undefined
+  readonly suppressInlineActions: boolean
+  readonly footerMessage?: import('@pact/contracts').ConversationMessage | undefined
+  readonly hasBottomHoverActions: boolean
+}
+
+export function buildTurnFooterPlacements(
+  rows: readonly import('./EditorialMessageItem').ConversationTranscriptRow[],
+  runsById: ReadonlyMap<string, AgentRun>,
+): TranscriptTurnFooterPlacement[] {
+  const placements: TranscriptTurnFooterPlacement[] = rows.map(() => ({
+    suppressInlineActions: false,
+    hasBottomHoverActions: false,
+  }))
+
+  let groupStart = -1
+  let ownerIndex = -1
+  let ownerMessage: import('@pact/contracts').ConversationMessage | undefined
+
+  const flushGroup = (groupEnd: number): void => {
+    if (groupStart < 0 || groupEnd < groupStart) return
+    if (ownerIndex < 0 || !ownerMessage) {
+      groupStart = -1
+      ownerIndex = -1
+      ownerMessage = undefined
+      return
+    }
+    if (groupStart === groupEnd) {
+      placements[groupStart] = {
+        suppressInlineActions: false,
+        hasBottomHoverActions: true,
+      }
+    } else {
+      const turnKey = rows[groupStart]!.key
+      for (let index = groupStart; index <= groupEnd; index += 1) {
+        if (index === groupEnd) {
+          placements[index] =
+            index === ownerIndex
+              ? {
+                  turnKey,
+                  suppressInlineActions: false,
+                  hasBottomHoverActions: true,
+                }
+              : {
+                  turnKey,
+                  suppressInlineActions: false,
+                  footerMessage: ownerMessage,
+                  hasBottomHoverActions: true,
+                }
+        } else {
+          placements[index] = {
+            turnKey,
+            suppressInlineActions: isSubstantiveAssistantRow(rows[index]!, runsById),
+            hasBottomHoverActions: false,
+          }
+        }
+      }
+    }
+    groupStart = -1
+    ownerIndex = -1
+    ownerMessage = undefined
+  }
+
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index]!
+    const { message } = row
+    if (message?.role === 'user') {
+      flushGroup(index - 1)
+      placements[index] = {
+        suppressInlineActions: false,
+        hasBottomHoverActions: !message.workflowHandoff,
+      }
+      continue
+    }
+    if (message?.role === 'system') {
+      flushGroup(index - 1)
+      placements[index] = {
+        suppressInlineActions: false,
+        hasBottomHoverActions: false,
+      }
+      continue
+    }
+    if (message && isConversationBackgroundReport(message)) {
+      flushGroup(index - 1)
+      placements[index] = {
+        suppressInlineActions: false,
+        hasBottomHoverActions: true,
+      }
+      continue
+    }
+
+    if (isSubstantiveAssistantRow(row, runsById)) {
+      if (groupStart < 0) {
+        groupStart = index
+        ownerIndex = index
+        ownerMessage = row.message
+      } else if (ownerMessage && !canShareAssistantTurnGroup(ownerMessage, row.message, runsById)) {
+        flushGroup(index - 1)
+        groupStart = index
+        ownerIndex = index
+        ownerMessage = row.message
+      } else {
+        ownerIndex = index
+        ownerMessage = row.message
+      }
+      continue
+    }
+
+    if (groupStart < 0) {
+      groupStart = index
+    }
+  }
+
+  flushGroup(rows.length - 1)
+  return placements
+}
+
 export function transcriptRowSpacing(
   row: import('./EditorialMessageItem').ConversationTranscriptRow,
   nextRow: import('./EditorialMessageItem').ConversationTranscriptRow | undefined,
   runsById: ReadonlyMap<string, AgentRun>,
-): { paddingClass: string; compactHoverSlot: boolean } {
-  if (row.fanout) return { paddingClass: 'pb-3', compactHoverSlot: false }
-  if (!nextRow) return { paddingClass: 'pb-4', compactHoverSlot: false }
+  placement?: TranscriptTurnFooterPlacement,
+): string {
+  if (!nextRow) return 'pb-4'
 
   const isUser = row.message?.role === 'user'
   const nextIsUser = nextRow.message?.role === 'user'
   const isSystem = row.message?.role === 'system'
   const nextIsSystem = nextRow.message?.role === 'system'
-  const hasHoverSlot = rowHasBottomHoverSlot(row, runsById)
-
-  if (row.preStartDelegation || row.postSteerTailRun) {
-    return {
-      paddingClass: nextIsUser ? 'pb-8' : 'pb-2.5',
-      compactHoverSlot: false,
-    }
-  }
+  const hasHoverSlot = placement
+    ? placement.hasBottomHoverActions
+    : rowHasBottomHoverSlot(row, runsById)
 
   // Clear round boundary: generous breathing room before the next user turn.
   if (nextIsUser) {
-    if (isUser) return { paddingClass: 'pb-5', compactHoverSlot: false }
-    return {
-      paddingClass: hasHoverSlot ? 'pb-9' : 'pb-11',
-      compactHoverSlot: false,
-    }
+    if (isUser) return 'pb-5'
+    return hasHoverSlot ? 'pb-9' : 'pb-11'
   }
 
   // User prompt coupled cleanly to the first assistant response of the same round.
   if (isUser) {
-    return {
-      paddingClass: row.message?.workflowHandoff ? 'pb-3' : 'pb-2',
-      compactHoverSlot: false,
-    }
+    return row.message?.workflowHandoff ? 'pb-3' : 'pb-2'
   }
 
   // System dividers keep neutral editorial rhythm.
   if (isSystem || nextIsSystem) {
-    return { paddingClass: 'pb-4', compactHoverSlot: false }
+    return 'pb-4'
   }
 
-  // Same-turn cluster (Lead ↔ delegated Role rows ↔ resumed Lead / reviewer).
+  // Same-turn cluster (Lead ↔ delegated Role rows ↔ fanout / pre-start / file changes).
+  if (row.fanout || row.preStartDelegation || row.postSteerTailRun) {
+    return hasHoverSlot ? 'pb-3' : 'pb-2.5'
+  }
+
   const isSpecialist = isDelegatedSpecialistRow(row, runsById)
   const nextIsSpecialist = isDelegatedSpecialistRow(nextRow, runsById)
   if (isSpecialist && nextIsSpecialist) {
-    return { paddingClass: 'pb-2', compactHoverSlot: false }
+    return 'pb-2'
   }
   if (isSpecialist) {
-    return { paddingClass: 'pb-2.5', compactHoverSlot: false }
+    return hasHoverSlot ? 'pb-3' : 'pb-2.5'
   }
   if (hasHoverSlot) {
-    if (nextRow.key.startsWith('changes:')) {
-      return { paddingClass: 'pb-2', compactHoverSlot: false }
-    }
-    return { paddingClass: 'pb-0', compactHoverSlot: true }
+    return 'pb-3'
   }
-  return { paddingClass: 'pb-2.5', compactHoverSlot: false }
+  return 'pb-2.5'
 }

@@ -5012,4 +5012,423 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     ).toBeTruthy()
     expect(hoverActions!.className).toContain('mt-0.5 h-5')
   })
+
+  it('moves MessageHoverActions to the bottom of trailing delegation cards and links whole-turn hover', async () => {
+    const base = fixture()
+    const sessionId = base.session.id
+    const createdAt = base.session.createdAt
+    const userMessageId = crypto.randomUUID()
+    const leadRunId = crypto.randomUUID()
+    const leadMessageId = crypto.randomUUID()
+    const failedDelegationId = crypto.randomUUID()
+    const fanoutBatchId = crypto.randomUUID()
+    const triageRunId = crypto.randomUUID()
+    const advisorRunId = crypto.randomUUID()
+    const triageDelegationId = crypto.randomUUID()
+    const advisorDelegationId = crypto.randomUUID()
+    const triageRoleId = crypto.randomUUID()
+    const writeText = vi.fn<(text: string) => Promise<void>>(async () => undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+
+    base.onForkSessionCreated =
+      vi.fn<NonNullable<ComponentProps<typeof ConversationView>['onForkSessionCreated']>>()
+    base.snapshot!.forkBlocked = false
+    base.snapshot!.messages = [
+      {
+        id: userMessageId,
+        sessionId,
+        role: 'user',
+        content: 'Run parallel checks on the failing CI traces.',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 1,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: leadMessageId,
+        sessionId,
+        runId: leadRunId,
+        role: 'assistant',
+        agentId: 'codex',
+        roleId: LEAD_ROLE_ID,
+        replyToMessageId: userMessageId,
+        content: 'Dispatching @triage and @advisor; please decide on the logout pattern.',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 2,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: crypto.randomUUID(),
+        sessionId,
+        runId: triageRunId,
+        role: 'assistant',
+        agentId: 'agy',
+        roleId: triageRoleId,
+        roleSlug: 'triage',
+        roleDisplayName: 'Triage',
+        roleCapability: 'read_only',
+        delegationId: triageDelegationId,
+        replyToMessageId: userMessageId,
+        content: 'Status: Blocked',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 3,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: crypto.randomUUID(),
+        sessionId,
+        runId: advisorRunId,
+        role: 'assistant',
+        agentId: 'claude',
+        roleId: BUILTIN_ADVISOR_ROLE_ID,
+        roleSlug: BUILTIN_ADVISOR_SLUG,
+        roleDisplayName: 'Advisor',
+        roleCapability: 'read_only',
+        delegationId: advisorDelegationId,
+        replyToMessageId: userMessageId,
+        content: 'Confirmed cookie-only state causes falcon undefined user ID.',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 4,
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+    base.snapshot!.runs = [
+      {
+        id: leadRunId,
+        sessionId,
+        userMessageId,
+        responseMessageId: leadMessageId,
+        agentId: 'codex',
+        roleId: LEAD_ROLE_ID,
+        status: 'completed',
+        dispatchPhase: 'ended',
+        nativeEffectsState: 'settled',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: triageRunId,
+        sessionId,
+        userMessageId,
+        agentId: 'agy',
+        roleId: triageRoleId,
+        roleSlug: 'triage',
+        roleDisplayName: 'Triage',
+        roleCapability: 'read_only',
+        delegationId: triageDelegationId,
+        fanoutBatchId,
+        status: 'completed',
+        dispatchPhase: 'ended',
+        nativeEffectsState: 'settled',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: advisorRunId,
+        sessionId,
+        userMessageId,
+        agentId: 'claude',
+        roleId: BUILTIN_ADVISOR_ROLE_ID,
+        roleSlug: BUILTIN_ADVISOR_SLUG,
+        roleDisplayName: 'Advisor',
+        roleCapability: 'read_only',
+        delegationId: advisorDelegationId,
+        fanoutBatchId,
+        status: 'completed',
+        dispatchPhase: 'ended',
+        nativeEffectsState: 'settled',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+    base.snapshot!.terminalPreStartDelegations = [
+      {
+        id: failedDelegationId,
+        sessionId,
+        rootUserMessageId: userMessageId,
+        parentRunId: leadRunId,
+        turnSequenceOrdinal: 1,
+        targetRoleId: triageRoleId,
+        targetRoleSlug: 'triage',
+        targetRoleDisplayName: 'Triage',
+        targetRoleRevision: 1,
+        targetAgentId: 'agy',
+        capability: 'read_only',
+        turnWriteAccess: 'read_only',
+        contextMode: 'clean_brief',
+        goal: 'Re-classify 8 unfinished E2E cases',
+        doneCriteria: 'List verdicts',
+        status: 'failed',
+        specialistRunId: null,
+        declineReason: 'Role runtime failed to attach.',
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+
+    const view = render(<ConversationView {...base} />)
+    const leadArticle = view.container.querySelector(`[data-pact-message-id="${leadMessageId}"]`)
+    const leadLi = leadArticle?.closest('li')
+    const preStartLi = view.container
+      .querySelector(`[data-pact-pre-start-delegation="${failedDelegationId}"]`)
+      ?.closest('li')
+    const fanoutLi = view.container
+      .querySelector(`[data-pact-fanout-card="${fanoutBatchId}"]`)
+      ?.closest('li')
+
+    expect(leadArticle).not.toBeNull()
+    expect(leadArticle!.querySelector('[data-pact-message-actions]')).toBeNull()
+    expect(leadLi?.className).toBe('pb-2.5')
+    expect(preStartLi?.className).toBe('pb-2.5')
+    expect(leadLi?.dataset.pactTurnKey).toBeTruthy()
+    expect(preStartLi?.dataset.pactTurnKey).toBe(leadLi?.dataset.pactTurnKey)
+    expect(fanoutLi?.dataset.pactTurnKey).toBe(leadLi?.dataset.pactTurnKey)
+
+    const footerActions = fanoutLi?.querySelector('[data-pact-message-actions]')
+    expect(footerActions).not.toBeNull()
+    expect(footerActions!.className).toContain('opacity-0')
+    expect(footerActions!.className).toContain('mt-1.5 h-6')
+
+    // Hovering the Lead prose row reveals the bottom footer attached to ParallelFanoutCard.
+    fireEvent.pointerEnter(leadLi!)
+    expect(footerActions!.className).toContain('opacity-100')
+    expect(footerActions!.className).toContain('delay-0')
+
+    // Copy action targets the Lead message content cleanly.
+    fireEvent.click(within(fanoutLi!).getByRole('button', { name: 'Copy Lead message' }))
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith(
+        'Dispatching @triage and @advisor; please decide on the logout pattern.',
+      )
+    })
+
+    // Fork button is mounted and enabled on the bottom footer.
+    expect(
+      within(fanoutLi!)
+        .getByRole('button', { name: 'Fork conversation from this reply' })
+        .hasAttribute('disabled'),
+    ).toBe(false)
+
+    // Moving the pointer out of the turn fades the footer back to hidden.
+    fireEvent.pointerLeave(leadLi!)
+    await waitFor(() => {
+      expect(footerActions!.className).toContain('opacity-0')
+    })
+  })
+
+  it('anchors a single footer below trailing file changes for multi-hop Lead turns and targets the final synthesis', async () => {
+    const base = fixture()
+    const sessionId = base.session.id
+    const createdAt = base.session.createdAt
+    const later = '2026-09-25T00:05:00.000Z'
+    const userMessageId = crypto.randomUUID()
+    const leadRun1Id = crypto.randomUUID()
+    const leadMsg1Id = crypto.randomUUID()
+    const leadRun2Id = crypto.randomUUID()
+    const leadMsg2Id = crypto.randomUUID()
+    const changeSetId = crypto.randomUUID()
+    const writeText = vi.fn<(text: string) => Promise<void>>(async () => undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+
+    const changeSet: WorkspaceChangeSet = {
+      id: changeSetId,
+      sessionId,
+      projectId: base.session.projectId,
+      runId: leadRun2Id,
+      agentId: 'codex',
+      state: 'ready',
+      revision: 1,
+      fileCount: 1,
+      additions: 4,
+      deletions: 1,
+      undoUnavailableReason: null,
+      finalizedAt: later,
+      createdAt: later,
+    }
+
+    base.snapshot!.messages = [
+      {
+        id: userMessageId,
+        sessionId,
+        role: 'user',
+        content: 'Fix the cache guard.',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 1,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: leadMsg1Id,
+        sessionId,
+        runId: leadRun1Id,
+        role: 'assistant',
+        agentId: 'codex',
+        roleId: LEAD_ROLE_ID,
+        replyToMessageId: userMessageId,
+        content: 'Inspecting the cache guard first.',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 2,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: leadMsg2Id,
+        sessionId,
+        runId: leadRun2Id,
+        role: 'assistant',
+        agentId: 'codex',
+        roleId: LEAD_ROLE_ID,
+        replyToMessageId: userMessageId,
+        content: 'Patched the cache guard and verified.',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 3,
+        createdAt: later,
+        updatedAt: later,
+      },
+    ]
+    base.snapshot!.runs = [
+      {
+        id: leadRun1Id,
+        sessionId,
+        userMessageId,
+        responseMessageId: leadMsg1Id,
+        agentId: 'codex',
+        roleId: LEAD_ROLE_ID,
+        status: 'completed',
+        dispatchPhase: 'ended',
+        nativeEffectsState: 'settled',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: leadRun2Id,
+        sessionId,
+        userMessageId,
+        responseMessageId: leadMsg2Id,
+        agentId: 'codex',
+        roleId: LEAD_ROLE_ID,
+        status: 'completed',
+        dispatchPhase: 'ended',
+        nativeEffectsState: 'settled',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        workspaceChanges: changeSet,
+        createdAt: later,
+        updatedAt: later,
+      },
+    ]
+
+    const view = render(<ConversationView {...base} />)
+    const msg1Article = view.container.querySelector(`[data-pact-message-id="${leadMsg1Id}"]`)
+    const msg2Article = view.container.querySelector(`[data-pact-message-id="${leadMsg2Id}"]`)
+    const changesArticle = view.container.querySelector<HTMLElement>(
+      `[data-pact-change-run-id="${leadRun2Id}"]`,
+    )
+
+    expect(msg1Article?.querySelector('[data-pact-message-actions]')).toBeNull()
+    expect(msg2Article?.querySelector('[data-pact-message-actions]')).toBeNull()
+    expect(changesArticle?.querySelector('[data-pact-message-actions]')).not.toBeNull()
+
+    fireEvent.click(within(changesArticle!).getByRole('button', { name: 'Copy Lead message' }))
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith('Patched the cache guard and verified.')
+    })
+  })
+
+  it('keeps ordinary single-row replies and distinct non-Lead direct replies with their own inline actions', () => {
+    const base = fixture()
+    const sessionId = base.session.id
+    const createdAt = base.session.createdAt
+    const userMessageId = crypto.randomUUID()
+    const leadMsgId = crypto.randomUUID()
+    const advisorMsgId = crypto.randomUUID()
+
+    base.snapshot!.messages = [
+      {
+        id: userMessageId,
+        sessionId,
+        role: 'user',
+        content: '@all compare approaches',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 1,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: leadMsgId,
+        sessionId,
+        role: 'assistant',
+        agentId: 'codex',
+        roleId: LEAD_ROLE_ID,
+        replyToMessageId: userMessageId,
+        content: 'Lead perspective.',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 2,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: advisorMsgId,
+        sessionId,
+        role: 'assistant',
+        agentId: 'claude',
+        roleId: BUILTIN_ADVISOR_ROLE_ID,
+        roleSlug: BUILTIN_ADVISOR_SLUG,
+        roleDisplayName: 'Advisor',
+        replyToMessageId: userMessageId,
+        content: 'Advisor perspective.',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 3,
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+    base.snapshot!.runs = []
+
+    const view = render(<ConversationView {...base} />)
+    const leadArticle = view.container.querySelector(`[data-pact-message-id="${leadMsgId}"]`)
+    const advisorArticle = view.container.querySelector(`[data-pact-message-id="${advisorMsgId}"]`)
+
+    expect(leadArticle?.querySelector('[data-pact-message-actions]')).not.toBeNull()
+    expect(advisorArticle?.querySelector('[data-pact-message-actions]')).not.toBeNull()
+    expect(leadArticle?.closest('li')?.dataset.pactTurnKey).toBeUndefined()
+    expect(advisorArticle?.closest('li')?.dataset.pactTurnKey).toBeUndefined()
+  })
 })

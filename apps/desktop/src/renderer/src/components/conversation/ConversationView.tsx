@@ -54,6 +54,7 @@ import {
   agentName,
   buildLastAssistantMessageIdByRun,
   buildMentionOptions,
+  buildTurnFooterPlacements,
   CONVERSATION_WIDTH,
   EMPTY_COMMENTS,
   EMPTY_IMAGES,
@@ -384,9 +385,20 @@ export function ConversationView({
     query: MentionQuery | undefined
     activeIndex: number
   }>({ sessionId: session.id, query: undefined, activeIndex: 0 })
+  const [turnHoverState, setTurnHoverState] = useState<{
+    sessionId: string
+    turnKey: string
+  }>()
+  const [turnFocusState, setTurnFocusState] = useState<{
+    sessionId: string
+    turnKey: string
+  }>()
+  const turnLeaveTimerRef = useRef<number | undefined>(undefined)
   if (prevSessionId !== session.id) {
     setPrevSessionId(session.id)
     if (forkPoint !== undefined) setForkPoint(undefined)
+    if (turnHoverState !== undefined) setTurnHoverState(undefined)
+    if (turnFocusState !== undefined) setTurnFocusState(undefined)
     if (
       mentionState.sessionId !== session.id ||
       mentionState.query !== undefined ||
@@ -395,6 +407,74 @@ export function ConversationView({
       setMentionState({ sessionId: session.id, query: undefined, activeIndex: 0 })
     }
   }
+  const hoveredTurnKey =
+    turnHoverState?.sessionId === session.id ? turnHoverState.turnKey : undefined
+  const focusedTurnKey =
+    turnFocusState?.sessionId === session.id ? turnFocusState.turnKey : undefined
+  useEffect(() => {
+    return () => {
+      if (turnLeaveTimerRef.current !== undefined) {
+        window.clearTimeout(turnLeaveTimerRef.current)
+        turnLeaveTimerRef.current = undefined
+      }
+    }
+  }, [])
+  const handleTurnPointerEnter = useCallback(
+    (turnKey: string): void => {
+      if (turnLeaveTimerRef.current !== undefined) {
+        window.clearTimeout(turnLeaveTimerRef.current)
+        turnLeaveTimerRef.current = undefined
+      }
+      setTurnHoverState({ sessionId: session.id, turnKey })
+    },
+    [session.id],
+  )
+  const handleTurnPointerLeave = useCallback(
+    (turnKey: string): void => {
+      if (turnLeaveTimerRef.current !== undefined) {
+        window.clearTimeout(turnLeaveTimerRef.current)
+      }
+      const leavingSessionId = session.id
+      turnLeaveTimerRef.current = window.setTimeout(() => {
+        turnLeaveTimerRef.current = undefined
+        setTurnHoverState((current) =>
+          current?.sessionId === leavingSessionId && current.turnKey === turnKey
+            ? undefined
+            : current,
+        )
+      }, 40)
+    },
+    [session.id],
+  )
+  const handleTurnFocusCapture = useCallback(
+    (turnKey: string, event: React.FocusEvent<HTMLElement>): void => {
+      if (event.target instanceof Element) {
+        try {
+          if (!event.target.matches(':focus-visible')) return
+        } catch {
+          // Environments without :focus-visible fall back to revealing on focus.
+        }
+      }
+      setTurnFocusState({ sessionId: session.id, turnKey })
+    },
+    [session.id],
+  )
+  const handleTurnBlurCapture = useCallback(
+    (turnKey: string, event: React.FocusEvent<HTMLElement>): void => {
+      const nextTurnKey =
+        event.relatedTarget instanceof Element
+          ? event.relatedTarget.closest<HTMLElement>('[data-pact-turn-key]')?.dataset.pactTurnKey
+          : undefined
+      if (nextTurnKey === turnKey) return
+      const leavingSessionId = session.id
+      setTurnFocusState((current) =>
+        current?.sessionId === leavingSessionId && current.turnKey === turnKey
+          ? undefined
+          : current,
+      )
+    },
+    [session.id],
+  )
   const mentionQuery = mentionState.sessionId === session.id ? mentionState.query : undefined
   const activeMentionIndex = mentionState.sessionId === session.id ? mentionState.activeIndex : 0
   const setMentionQuery = useCallback<
@@ -1001,6 +1081,10 @@ export function ConversationView({
     isNavigationApplied,
     markNavigationApplied,
   })
+  const turnFooterPlacements = useMemo(
+    () => buildTurnFooterPlacements(rows, runsById),
+    [rows, runsById],
+  )
 
   const reviewRepair = useConversationReviewRepair({
     session,
@@ -1458,10 +1542,11 @@ export function ConversationView({
                 {virtualRows.map((virtualRow, position) => {
                   const row = rows[virtualRow.index]!
                   const nextRow = rows[virtualRow.index + 1]
-                  const { paddingClass, compactHoverSlot } = transcriptRowSpacing(
-                    row,
-                    nextRow,
-                    runsById,
+                  const placement = turnFooterPlacements[virtualRow.index]
+                  const turnKey = placement?.turnKey
+                  const paddingClass = transcriptRowSpacing(row, nextRow, runsById, placement)
+                  const turnActionsVisible = Boolean(
+                    turnKey && (hoveredTurnKey === turnKey || focusedTurnKey === turnKey),
                   )
                   const previousEnd = position === 0 ? listOffset : virtualRows[position - 1]!.end
                   return (
@@ -1474,14 +1559,25 @@ export function ConversationView({
                         ref={measureRow}
                         data-index={virtualRow.index}
                         data-pact-row-key={virtualRow.key}
+                        data-pact-turn-key={turnKey}
                         aria-posinset={virtualRow.index + 1}
                         aria-setsize={-1}
                         className={paddingClass}
+                        onPointerEnter={turnKey ? () => handleTurnPointerEnter(turnKey) : undefined}
+                        onPointerLeave={turnKey ? () => handleTurnPointerLeave(turnKey) : undefined}
+                        onFocusCapture={
+                          turnKey ? (event) => handleTurnFocusCapture(turnKey, event) : undefined
+                        }
+                        onBlurCapture={
+                          turnKey ? (event) => handleTurnBlurCapture(turnKey, event) : undefined
+                        }
                       >
                         <EditorialMessageItem
                           row={row}
                           rows={rows}
-                          compactBottom={compactHoverSlot}
+                          suppressInlineActions={placement?.suppressInlineActions}
+                          turnFooterMessage={placement?.footerMessage}
+                          turnActionsVisible={turnActionsVisible}
                           session={session}
                           snapshot={snapshot}
                           history={history}
