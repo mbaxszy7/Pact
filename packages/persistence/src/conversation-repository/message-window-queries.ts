@@ -37,11 +37,9 @@ import {
   frozenSkillInvocationSchema,
   isConversationBackgroundReport,
   LEAD_ROLE_ID,
-  MAX_DELEGATION_PATCH_ITEMS,
   MAX_NATIVE_CONTEXT_PATCH_ITEMS,
   stripOversizedPatchRunFields,
   workspaceChangeSetSchema,
-  writeApprovalGrantSchema,
   type AgentRun,
   type CollaborationDocument,
   type ConversationActivityChange,
@@ -54,11 +52,10 @@ import {
   type ConversationSnapshot,
   type FrozenSkillInvocation,
   type NativeAgentContext,
-  type RoleDelegationSummary,
   type RuntimeAgentId,
   type SessionWorktreeSummary,
+  type WorkLogSegmentSummary,
   type WorkflowHandoffMessageMeta,
-  type WriteApprovalGrant,
 } from '@pact/contracts'
 
 import type { ConversationRepositoryHost } from './context.js'
@@ -68,10 +65,10 @@ import {
   afterOutputOrder,
   beforeOutputOrder,
   hasArchivedBackgroundReports,
-  outputRunContext,
-  outputSnapshotMetadata,
   outputTimelineSql,
-  parseOutputSnapshotSummary,
+  parseSteerSummary,
+  segmentMetadata,
+  segmentMetadataBatch,
   type OutputTimelineItem,
 } from '../conversation-output-snapshots.js'
 import {
@@ -86,9 +83,7 @@ import {
   conversationBodyParts,
   conversationInputBatches,
   conversationMessages,
-  conversationOutputSnapshots,
   nativeAgentContexts,
-  roleDelegations,
   sessionRoles,
   sessions,
   sessionWorktrees,
@@ -124,7 +119,6 @@ import {
   toTerminalAttachments,
   toWorkspaceRestore,
 } from './helpers.js'
-import { toDelegationSummary } from './role-delegation-queries.js'
 import {
   BODY_CHUNK_CHARS,
   BODY_INTERNAL_READ_BYTES,
@@ -142,6 +136,15 @@ import {
   type BeginRunResult,
   type PatchInput,
 } from './types.js'
+import {
+  activeDelegationSummaries,
+  projectSessionDelegationPolicy,
+  readTerminalPreStartDelegationsForCandidates,
+  readWorkLogSummariesBatch,
+  readWorkLogSummaryForSegment,
+  recentTerminalPreStartDelegations,
+  workLogSegmentKey,
+} from './work-log-and-delegation-queries.js'
 
 function resolveProjectedSessionWorktree(
   database: ConversationRepositoryHost['database'],
@@ -434,74 +437,6 @@ function boundedHeaderNativeContexts(
     return right.updatedAt.localeCompare(left.updatedAt)
   })
   return prioritized.slice(0, MAX_NATIVE_CONTEXT_PATCH_ITEMS)
-}
-
-function projectSessionDelegationPolicy(session: {
-  readonly autoApproveReadOnlyDelegations: boolean
-  readonly autoApproveWriteGrantsJson: string
-  readonly delegationLimitDisabled: boolean
-}): Pick<
-  ConversationSnapshot['session'],
-  'autoApproveReadOnlyDelegations' | 'autoApproveWriteGrants' | 'delegationLimitDisabled'
-> {
-  let grants: WriteApprovalGrant[] = []
-  try {
-    const parsed: unknown = JSON.parse(session.autoApproveWriteGrantsJson || '[]')
-    if (Array.isArray(parsed)) {
-      grants = parsed
-        .map((entry) => writeApprovalGrantSchema.safeParse(entry))
-        .filter((item): item is { success: true; data: WriteApprovalGrant } => item.success)
-        .map((item) => item.data)
-    }
-  } catch {
-    grants = []
-  }
-  return {
-    autoApproveReadOnlyDelegations: session.autoApproveReadOnlyDelegations,
-    autoApproveWriteGrants: grants,
-    delegationLimitDisabled: session.delegationLimitDisabled,
-  }
-}
-
-function activeDelegationSummaries(
-  repo: ConversationRepositoryHost,
-  sessionId: string,
-): RoleDelegationSummary[] {
-  const unsettledRows = repo.database
-    .select()
-    .from(roleDelegations)
-    .where(
-      and(
-        eq(roleDelegations.sessionId, sessionId),
-        isNull(roleDelegations.resumeClaimedAt),
-        ne(roleDelegations.status, 'cancelled'),
-      ),
-    )
-    .orderBy(desc(roleDelegations.createdAt), desc(roleDelegations.id))
-    .limit(MAX_DELEGATION_PATCH_ITEMS)
-    .all()
-  const remaining = MAX_DELEGATION_PATCH_ITEMS - unsettledRows.length
-  const settledClarificationRows =
-    remaining > 0
-      ? repo.database
-          .select()
-          .from(roleDelegations)
-          .where(
-            and(
-              eq(roleDelegations.sessionId, sessionId),
-              isNotNull(roleDelegations.fanoutBatchId),
-              isNotNull(roleDelegations.clarificationJson),
-              isNotNull(roleDelegations.resumeClaimedAt),
-              inArray(roleDelegations.status, ['completed', 'failed', 'declined']),
-            ),
-          )
-          .orderBy(desc(roleDelegations.updatedAt), desc(roleDelegations.id))
-          .limit(remaining)
-          .all()
-      : []
-  return [...unsettledRows, ...settledClarificationRows].map((delegation) =>
-    toDelegationSummary(delegation),
-  )
 }
 
 export function readPage(
@@ -877,58 +812,7 @@ export function readPage(
           )
           .get()
       : undefined
-    const targetSnapshot = target ? outputSnapshotMetadata(repo.database, target.id) : undefined
-    const preserveRunId =
-      input.preserveRunId ??
-      (input.snapshotView?.mode === 'preserve' ? input.snapshotView.runId : undefined)
-    if (
-      preserveRunId &&
-      !repo.database
-        .select({ id: conversationOutputSnapshots.runId })
-        .from(conversationOutputSnapshots)
-        .where(
-          and(
-            eq(conversationOutputSnapshots.sessionId, input.sessionId),
-            eq(conversationOutputSnapshots.runId, preserveRunId),
-            eq(conversationOutputSnapshots.ordinal, 0),
-          ),
-        )
-        .get()
-    )
-      throw new RunOperationConflictError('The preserved response is unavailable in this Session.')
-    const snapshotView =
-      targetSnapshot && input.includeHistoricalSource
-        ? {
-            runId: repo.database
-              .select({ runId: conversationMessages.runId })
-              .from(conversationMessages)
-              .where(eq(conversationMessages.id, target!.id))
-              .get()!.runId!,
-            mode: 'expanded' as const,
-          }
-        : input.snapshotView
-    if (
-      snapshotView &&
-      !repo.database
-        .select({ runId: conversationOutputSnapshots.runId })
-        .from(conversationOutputSnapshots)
-        .where(
-          and(
-            eq(conversationOutputSnapshots.runId, snapshotView.runId),
-            eq(conversationOutputSnapshots.sessionId, input.sessionId),
-          ),
-        )
-        .limit(1)
-        .get()
-    )
-      throw new Error('The selected output snapshots are unavailable.')
-    if (
-      target &&
-      !targetSnapshot &&
-      !target.visible &&
-      !input.includeHistoricalSource &&
-      target.replyTo
-    ) {
+    if (target && !target.visible && !input.includeHistoricalSource && target.replyTo) {
       target = repo.database
         .select({
           id: conversationMessages.id,
@@ -961,31 +845,16 @@ export function readPage(
     // For a direct Comment jump, admit the target first. Filling context before the
     // target could exhaust the byte budget and return a page that never contains it.
     const goingNewer = targetSequence !== undefined
-    const legacy = !repo.database
-      .select({ runId: conversationOutputSnapshots.runId })
-      .from(conversationOutputSnapshots)
-      .where(eq(conversationOutputSnapshots.sessionId, input.sessionId))
-      .limit(1)
-      .get()
     const archivedBackground = hasArchivedBackgroundReports(repo.database, input.sessionId)
     const timelineFor = (filter: ReturnType<typeof sql>, newer: boolean) =>
-      outputTimelineSql(input.sessionId, snapshotView, {
+      outputTimelineSql(input.sessionId, {
         filter,
         newer,
-        legacy,
-        preserveRunId,
         archivedBackground,
       })
-    const snapshotOrder = target
-      ? outputSnapshotMetadata(repo.database, target.id, snapshotView, preserveRunId)?.order
-      : undefined
-    const targetOrder = target
-      ? (snapshotOrder ?? { sequence: target.sequence, rank: 1, id: target.id })
-      : undefined
+    const targetOrder = target ? { sequence: target.sequence, rank: 1, id: target.id } : undefined
     const oldHistoricalSource =
-      target && input.includeHistoricalSource && !targetSnapshot && !target.visible
-        ? target
-        : undefined
+      target && input.includeHistoricalSource && !target.visible ? target : undefined
     const directionCondition = input.beforeDisplay
       ? beforeOutputOrder(input.beforeDisplay)
       : input.beforeSequence !== undefined
@@ -998,16 +867,16 @@ export function readPage(
     const pageCondition = oldHistoricalSource
       ? oldHistoricalSource.replyTo && oldHistoricalSource.roleId
         ? sql`${directionCondition} AND id<>${oldHistoricalSource.id}
-          AND (kind='context' OR id NOT IN (SELECT id FROM conversation_messages
-            WHERE reply_to_message_id=${oldHistoricalSource.replyTo} AND role_id=${oldHistoricalSource.roleId}))`
+          AND id NOT IN (SELECT id FROM conversation_messages
+            WHERE reply_to_message_id=${oldHistoricalSource.replyTo} AND role_id=${oldHistoricalSource.roleId})`
         : oldHistoricalSource.replyTo && oldHistoricalSource.agentId
           ? sql`${directionCondition} AND id<>${oldHistoricalSource.id}
-            AND (kind='context' OR id NOT IN (SELECT id FROM conversation_messages
-              WHERE reply_to_message_id=${oldHistoricalSource.replyTo} AND agent_id=${oldHistoricalSource.agentId}))`
+            AND id NOT IN (SELECT id FROM conversation_messages
+              WHERE reply_to_message_id=${oldHistoricalSource.replyTo} AND agent_id=${oldHistoricalSource.agentId})`
           : oldHistoricalSource.runId
             ? sql`${directionCondition} AND id<>${oldHistoricalSource.id}
-              AND (kind='context' OR id NOT IN (SELECT id FROM conversation_messages
-                WHERE run_id=${oldHistoricalSource.runId}))`
+              AND id NOT IN (SELECT id FROM conversation_messages
+                WHERE run_id=${oldHistoricalSource.runId})`
             : sql`${directionCondition} AND id<>${oldHistoricalSource.id}`
       : directionCondition
     const timeline = timelineFor(pageCondition, goingNewer)
@@ -1052,7 +921,6 @@ export function readPage(
           contentRevision: conversationMessages.contentRevision,
           // The outer column must remain qualified: a raw interpolated column here
           // renders unqualified and SQLite resolves it against the inner table.
-          hasActivities: sql<number>`EXISTS (SELECT 1 FROM agent_run_activities a WHERE a.run_id = "conversation_messages"."run_id" LIMIT 1)`,
           hasComments: sql<number>`EXISTS (SELECT 1 FROM anchored_comments c WHERE c.sent_with_message_id = "conversation_messages"."id" LIMIT 1)`,
           content: sql<string>`CASE WHEN length(CAST(${conversationMessages.content} AS BLOB)) <= ${INLINE_CONTENT_BYTES} THEN ${conversationMessages.content} ELSE substr(${conversationMessages.content}, 1, ${BODY_PREVIEW_CHARS}) END`,
         })
@@ -1144,9 +1012,6 @@ export function readPage(
       observation,
       header,
       messages: [],
-      runContexts: [],
-      ...(snapshotView ? { snapshotView } : {}),
-      ...(preserveRunId ? { preserveRunId } : {}),
       runs: [],
       runArtifacts: [],
       hasOlder: false,
@@ -1167,7 +1032,16 @@ export function readPage(
       ).map((run) => [run.id, run]),
     )
     const pageUserIds = [
-      ...new Set(candidates.map((candidate) => candidate.replyToMessageId ?? candidate.id)),
+      ...new Set(
+        candidates.flatMap((candidate) => {
+          const ids = [candidate.replyToMessageId ?? candidate.id]
+          const runUserId = candidate.runId
+            ? candidateRuns.get(candidate.runId)?.userMessageId
+            : undefined
+          if (runUserId) ids.push(runUserId)
+          return ids
+        }),
+      ),
     ]
     const candidateArtifacts = repo.readRunArtifacts(input.sessionId, pageUserIds)
     const progressStepRunsByUser = new Map<
@@ -1190,34 +1064,43 @@ export function readPage(
       }),
     )
     const candidateImages = repo.imagesForMessages(candidates.map((row) => row.id))
+    const segmentMetas = segmentMetadataBatch(
+      repo.database,
+      candidates.filter((row) => row.role === 'assistant').map((row) => row.id),
+    )
+    const workLogSummaries = readWorkLogSummariesBatch(
+      repo.database,
+      input.sessionId,
+      candidateRunIds,
+    )
+    const candidatePreStartDelegations = readTerminalPreStartDelegationsForCandidates(
+      repo.database,
+      input.sessionId,
+      candidateRunIds,
+      pageUserIds,
+    )
+    const candidateAssistantRunIds = new Set(
+      candidates
+        .filter((candidate) => candidate.role === 'assistant' && candidate.runId !== null)
+        .map((candidate) => candidate.runId!),
+    )
     const liveSideChatTitles = liveOriginSideChatTitles(repo, candidates)
     const liveCrossSessionSources = liveOriginCrossSessionSources(repo.database, candidates)
     const liveProtectiveIds = liveProtectiveCheckpointIds(repo, candidates)
     const liveHandoffs = liveWorkflowHandoffs(repo, candidates)
     const runIds = new Set<string>()
+    const admittedPreStartDelegationIds = new Set<string>()
     const admitted: OutputTimelineItem[] = []
     for (const item of timelineItems.slice(0, CONVERSATION_PAGE_ITEMS)) {
-      if (item.kind === 'context') {
-        const context = outputRunContext(repo.database, item.id)!
-        const candidate = candidateRuns.get(item.id)
-        const addRun = candidate && !runIds.has(item.id)
-        page.runContexts!.push(context)
-        if (addRun) page.runs.push(toRun(repo, candidate))
-        if (page.runs.length > CONVERSATION_PAGE_ITEMS || !fitsPage(page)) {
-          page.runContexts!.pop()
-          if (addRun) page.runs.pop()
-          if (!admitted.length) throw new OversizedConversationEntityError()
-          break
-        }
-        if (addRun) runIds.add(item.id)
-        admitted.push(item)
-        continue
-      }
       const row = candidateMap.get(item.id)!
       const previousRuns = [...page.runs]
       const previousArtifacts = [...page.runArtifacts!]
+      const previousPreStartDelegations = page.terminalPreStartDelegations
+        ? [...page.terminalPreStartDelegations]
+        : undefined
+      const segMeta = segmentMetas.get(row.id)
       const projectedMessage = {
-        outputSnapshot: outputSnapshotMetadata(repo.database, row.id, snapshotView, preserveRunId),
+        ...(segMeta ? segMeta : {}),
         id: row.id,
         sessionId: row.sessionId,
         role: row.role,
@@ -1251,6 +1134,10 @@ export function readPage(
         ...toTerminalAttachments(row),
         ...(liveHandoffs.get(row.id) ? { workflowHandoff: liveHandoffs.get(row.id)! } : {}),
       }
+      const workLogSummary =
+        row.role === 'assistant' && row.runId
+          ? workLogSummaries.get(workLogSegmentKey(row.runId, segMeta?.segmentOrdinal ?? 0))
+          : undefined
       const pageMessage =
         row.contentBytes > INLINE_CONTENT_BYTES
           ? ({
@@ -1259,25 +1146,28 @@ export function readPage(
               contentBytes: row.contentBytes,
               preview: row.content,
               previewChars: Array.from(row.content).length,
-              hasActivities: Boolean(row.hasActivities),
+              ...(workLogSummary ? { workLogSummary } : {}),
               hasComments: Boolean(row.hasComments),
             } as const)
           : ({
               kind: 'complete',
               message: { ...projectedMessage, content: row.content },
-              hasActivities: Boolean(row.hasActivities),
+              ...(workLogSummary ? { workLogSummary } : {}),
               hasComments: Boolean(row.hasComments),
             } as const)
       const candidateRun =
         row.runId && !runIds.has(row.runId) ? candidateRuns.get(row.runId) : undefined
       page.messages.push(pageMessage)
       if (candidateRun) {
-        const runSummary = toRun(repo, candidateRun)
+        const runSummary = toRun(repo, candidateRun, workLogSummaries)
         delete runSummary.failureMessage
         page.runs.push(runSummary)
         runIds.add(candidateRun.id)
       }
-      const userId = row.replyToMessageId ?? row.id
+      const userId =
+        (row.runId ? candidateRuns.get(row.runId)?.userMessageId : undefined) ??
+        row.replyToMessageId ??
+        row.id
       for (const group of candidateArtifacts.filter(
         (artifact) => artifact.userMessageId === userId,
       )) {
@@ -1299,22 +1189,48 @@ export function readPage(
         page.runs.push(summary)
         runIds.add(stepRun.id)
       }
-      if (page.runs.length > CONVERSATION_PAGE_ITEMS || !fitsPage(page)) {
+      const newlyMatchedDelegations = candidatePreStartDelegations.filter(
+        (delegation) =>
+          !admittedPreStartDelegationIds.has(delegation.id) &&
+          (row.role === 'assistant'
+            ? row.runId !== null && delegation.parentRunId === row.runId
+            : (row.runId !== null && delegation.parentRunId === row.runId) ||
+              (delegation.rootUserMessageId === row.id &&
+                !candidateAssistantRunIds.has(delegation.parentRunId))),
+      )
+      if (newlyMatchedDelegations.length > 0) {
+        page.terminalPreStartDelegations = [
+          ...(page.terminalPreStartDelegations ?? []),
+          ...newlyMatchedDelegations,
+        ]
+      }
+      if (
+        page.runs.length > CONVERSATION_PAGE_ITEMS ||
+        (page.terminalPreStartDelegations?.length ?? 0) > CONVERSATION_PAGE_ITEMS ||
+        !fitsPage(page)
+      ) {
         // A rejected candidate is not passed by the cursor. The caller can retry it on
         // the next page, and a first-item failure is visible instead of an empty loop.
         page.messages.pop()
         page.runs = previousRuns
         page.runArtifacts = previousArtifacts
+        if (previousPreStartDelegations) {
+          page.terminalPreStartDelegations = previousPreStartDelegations
+        } else {
+          delete page.terminalPreStartDelegations
+        }
         runIds.clear()
         for (const run of previousRuns) runIds.add(run.id)
         if (admitted.length === 0) throw new OversizedConversationEntityError()
         break
       }
+      for (const delegation of newlyMatchedDelegations) {
+        admittedPreStartDelegationIds.add(delegation.id)
+      }
       admitted.push(item)
     }
     if (!goingNewer) {
       page.messages.reverse()
-      page.runContexts!.reverse()
       admitted.reverse()
     }
     const first = admitted[0]
@@ -1437,6 +1353,7 @@ export function readPage(
       toolName: agentRunActivities.toolName,
       title: agentRunActivities.title,
       status: agentRunActivities.status,
+      segmentOrdinal: agentRunActivities.segmentOrdinal,
       sequence: agentRunActivities.sequence,
       createdAt: agentRunActivities.createdAt,
       updatedAt: agentRunActivities.updatedAt,
@@ -1451,6 +1368,9 @@ export function readPage(
       and(
         eq(agentRunActivities.sessionId, input.sessionId),
         eq(agentRunActivities.runId, input.runId),
+        ...(input.segmentOrdinal !== undefined
+          ? [eq(agentRunActivities.segmentOrdinal, input.segmentOrdinal)]
+          : []),
       ),
     )
     .orderBy(desc(agentRunActivities.sequence))
@@ -1461,6 +1381,7 @@ export function readPage(
     sessionId: input.sessionId,
     observation,
     runId: input.runId,
+    ...(input.segmentOrdinal !== undefined ? { segmentOrdinal: input.segmentOrdinal } : {}),
     activities: [],
     truncated: false,
   }
@@ -1705,7 +1626,6 @@ export function messageChange(
       replacementText: sql<string | null>`CASE WHEN ${readReplacement ? 1 : 0} = 1 AND
           length(CAST(${conversationMessages.content} AS BLOB)) <= ${CONVERSATION_PATCH_TEXT_BYTES}
           THEN ${conversationMessages.content} ELSE NULL END`,
-      hasActivities: sql<number>`EXISTS (SELECT 1 FROM agent_run_activities a WHERE a.run_id = "conversation_messages"."run_id" LIMIT 1)`,
       hasComments: sql<number>`EXISTS (SELECT 1 FROM anchored_comments c WHERE c.sent_with_message_id = "conversation_messages"."id" LIMIT 1)`,
     })
     .from(conversationMessages)
@@ -1725,9 +1645,16 @@ export function messageChange(
   const liveCrossSessionSources = liveOriginCrossSessionSources(repo.database, [row])
   const liveProtectiveIds = liveProtectiveCheckpointIds(repo, [row])
   const liveHandoffs = liveWorkflowHandoffs(repo, [row])
+  const segMeta = row.role === 'assistant' ? segmentMetadata(repo.database, row.id) : undefined
+  // Pure streaming text deltas (`append`) do not mutate activities; skip full-segment SQL
+  // aggregation on text deltas so streaming cost stays O(1) independent of Work Log length.
+  const workLogSummary =
+    row.role === 'assistant' && row.runId && requestedMode !== 'append'
+      ? readWorkLogSummaryForSegment(repo.database, row.runId, segMeta?.segmentOrdinal ?? 0)
+      : undefined
   return {
     message: {
-      outputSnapshot: outputSnapshotMetadata(repo.database, row.id),
+      ...(segMeta ? segMeta : {}),
       id: row.id,
       sessionId: row.sessionId,
       role: row.role,
@@ -1767,7 +1694,7 @@ export function messageChange(
       ? { previousRevision }
       : {}),
     contentBytes: row.contentBytes,
-    hasActivities: Boolean(row.hasActivities),
+    ...(workLogSummary ? { workLogSummary } : {}),
     hasComments: Boolean(row.hasComments),
   }
 }
@@ -1828,9 +1755,10 @@ export function createPatch(
       ),
     )
     .get()
+  const terminalPreStartDelegations =
+    input.terminalPreStartDelegations ?? recentTerminalPreStartDelegations(repo.database, sessionId)
   const patch: ConversationPatch = {
     version: 'conversation-patch-v1',
-    ...(input.runContexts ? { runContexts: input.runContexts } : {}),
     queue: repo.queueState(sessionId),
     ...(input.receivedInputIds
       ? { receivedInputIds: input.receivedInputIds }
@@ -1850,6 +1778,7 @@ export function createPatch(
     nativeContexts: boundedHeaderNativeContexts(repo, sessionId),
     rebuildOperations: repo.rebuildOperations(sessionId),
     delegations: activeDelegationSummaries(repo, sessionId),
+    ...(terminalPreStartDelegations.length > 0 ? { terminalPreStartDelegations } : {}),
     ...(input.sessionControlActions?.length
       ? { sessionControlActions: input.sessionControlActions }
       : {}),
@@ -1876,7 +1805,6 @@ export function createPatch(
 
   const bounded: ConversationPatch = {
     version: 'conversation-patch-v1',
-    ...(patch.runContexts ? { runContexts: patch.runContexts } : {}),
     sessionId,
     observation,
     session: patch.session,
@@ -1894,6 +1822,9 @@ export function createPatch(
     nativeContexts: patch.nativeContexts,
     rebuildOperations: patch.rebuildOperations,
     ...(patch.delegations ? { delegations: patch.delegations } : {}),
+    ...(patch.terminalPreStartDelegations
+      ? { terminalPreStartDelegations: patch.terminalPreStartDelegations }
+      : {}),
     ...(patch.sessionControlActions ? { sessionControlActions: patch.sessionControlActions } : {}),
     rebuildInputRecovery: patch.rebuildInputRecovery,
     forkOperation: patch.forkOperation,
@@ -1927,9 +1858,9 @@ export function createPatch(
   stripOversizedPatchRunFields(bounded, fits)
 
   const sheddableKeys = [
-    'runContexts',
     'comments',
     'queue',
+    'terminalPreStartDelegations',
     'sessionControlActions',
     'delegations',
     'rebuildInputRecovery',
@@ -2176,12 +2107,13 @@ function toMessage(
   const resolvedCrossSessionSources = liveOriginCrossSessionSources(repo.database, [row])
   const resolvedProtectiveIds = liveProtectiveIds ?? liveProtectiveCheckpointIds(repo, [row])
   const resolvedHandoffs = liveHandoffs ?? liveWorkflowHandoffs(repo, [row])
+  const segMeta = row.role === 'assistant' ? segmentMetadata(repo.database, row.id) : undefined
   return {
     id: row.id,
     sessionId: row.sessionId,
     role: row.role,
     content: row.content,
-    outputSnapshot: outputSnapshotMetadata(repo.database, row.id),
+    ...(segMeta ? segMeta : {}),
     ...repo.messageImageMetadata(row.id),
     contentRevision: row.contentRevision,
     state: row.state,
@@ -2375,8 +2307,9 @@ export function toRun(
     responseMessageId?: string | null
     workflowTaskId?: string | null
     collaborationPlanVersion?: number | null
-    outputSnapshotsJson?: string | null
+    steerSummaryJson?: string | null
   },
+  preloadedWorkLogSummaries?: ReadonlyMap<string, WorkLogSegmentSummary>,
 ): AgentRun {
   const handoffSourceAgents =
     row.handoffMessageCount > 0
@@ -2390,8 +2323,18 @@ export function toRun(
           row.rolePersistence,
         )
       : undefined
+  const steerSummary = row.steerSummaryJson
+    ? (() => {
+        const parsed = parseSteerSummary(row.steerSummaryJson)
+        if (!parsed || parsed.hasActiveSegmentBody) return parsed
+        const tailWorkLog = preloadedWorkLogSummaries
+          ? preloadedWorkLogSummaries.get(workLogSegmentKey(row.id, parsed.activeSegmentOrdinal))
+          : readWorkLogSummaryForSegment(repo.database, row.id, parsed.activeSegmentOrdinal)
+        return tailWorkLog ? { ...parsed, workLogSummary: tailWorkLog } : parsed
+      })()
+    : undefined
   return {
-    outputSnapshots: parseOutputSnapshotSummary(row.outputSnapshotsJson),
+    ...(steerSummary ? { steerSummary } : {}),
     ...(row.workflowTaskId === row.collaborationTaskId &&
     row.collaborationTaskId &&
     row.collaborationKind &&

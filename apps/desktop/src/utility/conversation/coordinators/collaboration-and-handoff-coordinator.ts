@@ -80,7 +80,7 @@ function deriveCollaborationNotification(
   const currentRun = conversations.findRun(task.runId)
   const runSettled =
     currentRun?.status === 'completed' &&
-    currentRun.outputSnapshots?.settled !== false &&
+    currentRun.steerSummary?.settled !== false &&
     currentRun.nativeEffectsState !== 'pending' &&
     currentRun.nativeEffectsState !== 'unknown'
   if (

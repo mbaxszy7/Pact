@@ -36,7 +36,7 @@ import {
   OLDER_HISTORY_SCROLL_THRESHOLD,
   TRANSCRIPT_OVERSCAN,
 } from './conversation-view-helpers'
-import { conversationWindowStartOrder, isRunResponseComplete } from './conversation-window'
+import { activitySegmentKey, conversationWindowStartOrder } from './conversation-window'
 import {
   clearProjectionHighlight,
   focusProjectionRange,
@@ -278,39 +278,6 @@ export function useConversationTranscriptVirtualizer(
     setSelectionMessageIds([])
   }, [selectionMessageIds, selectionPlan])
 
-  const snapshotFoldGuard = useCallback(
-    (): boolean =>
-      visible &&
-      stickToBottomRef.current &&
-      !hasProtectedSelection() &&
-      !history.gapRecoveryPending &&
-      !Object.values(history.window?.messageMeta ?? {}).some((meta) => meta.bodyResync),
-    [visible, hasProtectedSelection, history.gapRecoveryPending, history.window?.messageMeta],
-  )
-  useLayoutEffect(() => {
-    history.setSnapshotFoldGuard?.(snapshotFoldGuard)
-    return () => history.setSnapshotFoldGuard?.(undefined)
-  }, [history, snapshotFoldGuard])
-
-  const collapseCompletedOutput = useCallback(() => {
-    const runId = history.window?.preserveRunId
-    if (!runId) return
-    const run = runsById.get(runId)
-    if (
-      !run?.outputSnapshots?.settled ||
-      history.loadingPage ||
-      history.pageError ||
-      !snapshotFoldGuard()
-    )
-      return
-    const canonical = snapshot?.messages.find(
-      (message) => message.runId === run.id && message.outputSnapshot?.canonical,
-    )
-    if (!canonical || canonical.state !== 'complete') return
-    void history.collapseEarlierResponses?.(run.id)
-  }, [history, runsById, snapshotFoldGuard, snapshot?.messages])
-  useEffect(collapseCompletedOutput, [collapseCompletedOutput])
-
   const rows = useMemo<ConversationTranscriptRow[]>(() => {
     const hasArchivedLeadProgress = (run: AgentRun | undefined): boolean =>
       Boolean(
@@ -348,11 +315,8 @@ export function useConversationTranscriptVirtualizer(
       )
       const entries: ParallelFanoutEntry[] = ordered.map((run) => {
         groupedRunToBatch.set(run.id, batchId)
-        const canonicalMsg = (snapshot?.messages ?? []).find(
-          (candidate) =>
-            candidate.role === 'assistant' &&
-            candidate.runId === run.id &&
-            candidate.outputSnapshot?.canonical !== false,
+        const canonicalMsg = (snapshot?.messages ?? []).findLast(
+          (candidate) => candidate.role === 'assistant' && candidate.runId === run.id,
         )
         const matchingDelegation = snapshot?.delegations?.find(
           (candidate) =>
@@ -387,7 +351,7 @@ export function useConversationTranscriptVirtualizer(
     })
     const result: ConversationTranscriptRow[] = messages.map((message) => ({
       key:
-        message.outputSnapshot && message.outputSnapshot.ordinal > 0
+        message.segmentOrdinal !== undefined && message.segmentOrdinal > 0
           ? `message:${message.id}`
           : history.window?.sourceMessageId === message.id
             ? `source:${message.id}`
@@ -396,30 +360,44 @@ export function useConversationTranscriptVirtualizer(
               : `message:${message.id}`,
       message,
       run: undefined,
-      context: undefined,
     }))
-    for (const context of history.window?.runContexts ?? []) {
-      const run = runsById.get(context.runId)
-      if (run && !isSilentClarificationLeadRun(run) && !isRunResponseComplete(run))
-        result.push({ key: `run-context:${context.runId}`, message: undefined, run, context })
-    }
     result.sort((left, right) =>
       compareConversationDisplayOrder(
-        left.message ? conversationMessageOrder(left.message) : left.context!.order,
-        right.message ? conversationMessageOrder(right.message) : right.context!.order,
+        conversationMessageOrder(left.message!),
+        conversationMessageOrder(right.message!),
       ),
     )
+    for (const run of snapshot?.runs ?? []) {
+      if (
+        !run.steerSummary ||
+        run.steerSummary.hasActiveSegmentBody ||
+        ['starting', 'running', 'recovering'].includes(run.status)
+      )
+        continue
+      const needsTailRow =
+        run.status === 'interrupted' ||
+        run.status === 'failed' ||
+        Boolean(run.steerSummary.workLogSummary)
+      if (!needsTailRow) continue
+      const steerAnchorIndex = result.findIndex(
+        (row) => row.message?.id === run.steerSummary?.lastInputMessageId,
+      )
+      if (steerAnchorIndex < 0) continue
+      result.splice(steerAnchorIndex + 1, 0, {
+        key: `post-steer-tail:${run.id}`,
+        message: undefined,
+        run: undefined,
+        postSteerTailRun: run,
+      })
+    }
     const artifactGroups = history.window?.runArtifacts ?? []
     const latestArtifactIds = new Set(artifactGroups.map((group) => group.latestRunId))
     for (const run of snapshot?.runs ?? []) {
       if (!hasVisibleChanges(run) && !hasRecordingWarning(run)) continue
       const isDelegatedSpecialistRun =
         Boolean(run.delegationId) && (run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID
-      const exactRunRowIndex = result.findIndex(
-        (row) =>
-          row.message?.role === 'assistant' &&
-          row.message.runId === run.id &&
-          row.message.outputSnapshot?.canonical !== false,
+      const exactRunRowIndex = result.findLastIndex(
+        (row) => row.message?.role === 'assistant' && row.message.runId === run.id,
       )
       // Preserve completed non-abandoned Lead turn segments along a multi-turn delegation chain
       // so earlier Lead file edits remain visible right under their own Lead message.
@@ -432,19 +410,25 @@ export function useConversationTranscriptVirtualizer(
       // Delegated specialist runs render their borderless WorkspaceChangesCard inside
       // their Collapsible Expert Row rather than duplicating a separate changes row.
       if (isDelegatedSpecialistRun && exactRunRowIndex >= 0) continue
+      const tailRowIndex = result.findIndex((row) => row.postSteerTailRun?.id === run.id)
+      const steerAnchorIndex = run.steerSummary
+        ? result.findIndex((row) => row.message?.id === run.steerSummary?.lastInputMessageId)
+        : -1
       const replyIndex =
-        exactRunRowIndex >= 0
-          ? exactRunRowIndex
-          : result.findIndex(
-              (row) =>
-                row.message?.replyToMessageId === run.userMessageId &&
-                row.message.agentId === run.agentId &&
-                (row.message.roleId ?? LEAD_ROLE_ID) === (run.roleId ?? LEAD_ROLE_ID) &&
-                !row.message.delegationId &&
-                !run.delegationId &&
-                row.message.outputSnapshot?.canonical !== false,
-            )
-      if (run.outputSnapshots?.count && replyIndex < 0) continue
+        tailRowIndex >= 0
+          ? tailRowIndex
+          : exactRunRowIndex >= 0 && exactRunRowIndex > steerAnchorIndex
+            ? exactRunRowIndex
+            : steerAnchorIndex >= 0
+              ? steerAnchorIndex
+              : result.findLastIndex(
+                  (row) =>
+                    row.message?.replyToMessageId === run.userMessageId &&
+                    row.message.agentId === run.agentId &&
+                    (row.message.roleId ?? LEAD_ROLE_ID) === (run.roleId ?? LEAD_ROLE_ID) &&
+                    !row.message.delegationId &&
+                    !run.delegationId,
+                )
       const userIndex =
         replyIndex >= 0
           ? replyIndex
@@ -459,7 +443,8 @@ export function useConversationTranscriptVirtualizer(
         const next = result[index]!
         if (
           next.message?.replyToMessageId !== run.userMessageId &&
-          next.run?.userMessageId !== run.userMessageId
+          next.run?.userMessageId !== run.userMessageId &&
+          next.message?.runId !== run.id
         )
           break
         const nextRun =
@@ -492,14 +477,119 @@ export function useConversationTranscriptVirtualizer(
       activeRun &&
       !activeRunHasMessage &&
       !isSilentClarificationLeadRun(activeRun) &&
-      !groupedRunToBatch.has(activeRun.id) &&
-      !result.some((row) => row.context?.runId === activeRun.id)
-    )
-      result.push({
-        key: `reply:${activeRun.userMessageId}:${activeRun.agentId}:${activeRun.id}`,
+      !groupedRunToBatch.has(activeRun.id)
+    ) {
+      const activeAnchorId = activeRun.steerSummary?.lastInputMessageId ?? activeRun.userMessageId
+      const placeholder: ConversationTranscriptRow = {
+        key: `reply:${activeAnchorId}:${activeRun.agentId}:${activeRun.id}`,
         message: undefined,
         run: activeRun,
+      }
+      const anchorIndex = activeRun.steerSummary
+        ? result.findIndex((row) => row.message?.id === activeAnchorId)
+        : -1
+      if (anchorIndex >= 0) {
+        result.splice(anchorIndex + 1, 0, placeholder)
+      } else {
+        result.push(placeholder)
+      }
+    }
+
+    const renderedDelegationIds = new Set<string>(
+      (snapshot?.runs ?? []).flatMap((run) => (run.delegationId ? [run.delegationId] : [])),
+    )
+    const rowBelongsToTurnBeforeDelegation = (
+      candidate: ConversationTranscriptRow,
+      delegation: NonNullable<ConversationViewProjection['terminalPreStartDelegations']>[number],
+      parentRunCreatedAt: string | undefined,
+    ): boolean => {
+      if (candidate.preStartDelegation) {
+        if (candidate.preStartDelegation.parentRunId === delegation.parentRunId) return true
+        if (candidate.preStartDelegation.rootUserMessageId !== delegation.rootUserMessageId)
+          return false
+        return (
+          candidate.preStartDelegation.createdAt < delegation.createdAt ||
+          (candidate.preStartDelegation.createdAt === delegation.createdAt &&
+            candidate.preStartDelegation.turnSequenceOrdinal <= delegation.turnSequenceOrdinal)
+        )
+      }
+      if (candidate.postSteerTailRun) {
+        if (candidate.postSteerTailRun.id === delegation.parentRunId) return true
+        if (candidate.postSteerTailRun.userMessageId !== delegation.rootUserMessageId) return false
+        const cutoff = parentRunCreatedAt ?? delegation.createdAt
+        return candidate.postSteerTailRun.createdAt <= cutoff
+      }
+      if (candidate.run) {
+        if (candidate.key === `changes:${delegation.parentRunId}`) return true
+        if (candidate.run.userMessageId !== delegation.rootUserMessageId) return false
+        const cutoff = parentRunCreatedAt ?? delegation.createdAt
+        return candidate.run.createdAt <= cutoff
+      }
+      if (candidate.message) {
+        if (candidate.message.role === 'user') {
+          const msgRun = candidate.message.runId ? runsById.get(candidate.message.runId) : undefined
+          if (msgRun?.userMessageId !== delegation.rootUserMessageId) return false
+          return candidate.message.createdAt <= delegation.createdAt
+        }
+        const msgRun = candidate.message.runId ? runsById.get(candidate.message.runId) : undefined
+        const sameRoot =
+          candidate.message.replyToMessageId === delegation.rootUserMessageId ||
+          msgRun?.userMessageId === delegation.rootUserMessageId
+        if (!sameRoot) return false
+        const cutoff = parentRunCreatedAt ?? delegation.createdAt
+        return (msgRun?.createdAt ?? candidate.message.createdAt) <= cutoff
+      }
+      return false
+    }
+    for (const delegation of snapshot?.terminalPreStartDelegations ?? []) {
+      if (
+        delegation.specialistRunId != null ||
+        renderedDelegationIds.has(delegation.id) ||
+        !['failed', 'declined', 'cancelled'].includes(delegation.status)
+      ) {
+        continue
+      }
+      const parentMessageIndex = result.findLastIndex(
+        (row) => row.message?.role === 'assistant' && row.message.runId === delegation.parentRunId,
+      )
+      const parentTailIndex =
+        parentMessageIndex < 0
+          ? result.findIndex((row) => row.postSteerTailRun?.id === delegation.parentRunId)
+          : -1
+      const fallbackRootIndex =
+        parentMessageIndex < 0 && parentTailIndex < 0
+          ? result.findIndex((row) => row.message?.id === delegation.rootUserMessageId)
+          : -1
+      const anchorIndex =
+        parentMessageIndex >= 0
+          ? parentMessageIndex
+          : parentTailIndex >= 0
+            ? parentTailIndex
+            : fallbackRootIndex
+      if (anchorIndex < 0) continue
+      const parentRunCreatedAt = runsById.get(delegation.parentRunId)?.createdAt
+      let insertAt = anchorIndex + 1
+      while (insertAt < result.length) {
+        const next = result[insertAt]!
+        if (
+          next.key === `changes:${delegation.parentRunId}` ||
+          next.preStartDelegation?.parentRunId === delegation.parentRunId ||
+          (parentMessageIndex < 0 &&
+            parentTailIndex < 0 &&
+            rowBelongsToTurnBeforeDelegation(next, delegation, parentRunCreatedAt))
+        ) {
+          insertAt += 1
+          continue
+        }
+        break
+      }
+      result.splice(insertAt, 0, {
+        key: `pre-start-delegation:${delegation.id}`,
+        message: undefined,
+        run: undefined,
+        preStartDelegation: delegation,
       })
+    }
 
     if (groupedFanoutBatches.size === 0) return result
 
@@ -546,13 +636,13 @@ export function useConversationTranscriptVirtualizer(
   }, [
     snapshot?.messages,
     snapshot?.delegations,
+    snapshot?.terminalPreStartDelegations,
     history.window?.messageMeta,
     history.window?.sourceMessageId,
     activeRun,
     activeRunHasMessage,
     snapshot?.runs,
     history.window?.runArtifacts,
-    history.window?.runContexts,
     isSideChat,
     runsById,
   ])
@@ -565,11 +655,10 @@ export function useConversationTranscriptVirtualizer(
   const getRowKey = useCallback((index: number) => rowKeys[index]!, [rowKeys])
   const pinnedIndexes = useMemo(() => {
     const ids = new Set(selectionMessageIds)
-    const workLogRunId = history.window?.activityView?.manual
-      ? history.window.activityView.runId
-      : undefined
-    const workLogComplete = isRunResponseComplete(
-      workLogRunId ? runsById.get(workLogRunId) : undefined,
+    const manualSegmentKeys = new Set(
+      Object.values(history.window?.activitySegments ?? {})
+        .filter((segment) => segment.manual)
+        .map((segment) => segment.key),
     )
     const planRunId =
       selectionPlan?.runId ??
@@ -582,27 +671,39 @@ export function useConversationTranscriptVirtualizer(
     for (const id of restorationMessageIds) ids.add(id)
     if (messageNavigation && dismissedNavigation !== messageNavigation)
       ids.add(messageNavigation.messageId)
-    return rows.flatMap((row, index) =>
-      row.key === focusedRowKey ||
-      (row.message && ids.has(row.message.id)) ||
-      Boolean(
-        planRunId &&
-        !row.context &&
-        row.message?.outputSnapshot?.canonical !== false &&
-        (row.run?.id === planRunId || row.message?.runId === planRunId),
-      ) ||
-      Boolean(
-        workLogRunId &&
-        (workLogComplete
-          ? row.message?.id === activityOwnerMessageByRun.get(workLogRunId)
-          : row.context?.runId === workLogRunId ||
-            (!history.window?.runContexts?.some((context) => context.runId === workLogRunId) &&
-              (row.run?.id === workLogRunId ||
-                row.message?.id === activityOwnerMessageByRun.get(workLogRunId)))),
-      )
+    return rows.flatMap((row, index) => {
+      const rowManualWorkLog =
+        manualSegmentKeys.size > 0 &&
+        Boolean(
+          (row.message?.role === 'assistant' &&
+            row.message.runId &&
+            manualSegmentKeys.has(
+              activitySegmentKey(row.message.runId, row.message.segmentOrdinal ?? 0),
+            )) ||
+          (row.run &&
+            manualSegmentKeys.has(
+              activitySegmentKey(row.run.id, row.run.steerSummary?.activeSegmentOrdinal ?? 0),
+            )) ||
+          (row.postSteerTailRun &&
+            manualSegmentKeys.has(
+              activitySegmentKey(
+                row.postSteerTailRun.id,
+                row.postSteerTailRun.steerSummary?.activeSegmentOrdinal ?? 1,
+              ),
+            )),
+        )
+      return row.key === focusedRowKey ||
+        (row.message && ids.has(row.message.id)) ||
+        Boolean(
+          planRunId &&
+          (row.run?.id === planRunId ||
+            (row.message?.runId === planRunId &&
+              row.message.id === activityOwnerMessageByRun.get(planRunId))),
+        ) ||
+        rowManualWorkLog
         ? [index]
-        : [],
-    )
+        : []
+    })
   }, [
     selectionMessageIds,
     selectionPlan,
@@ -614,10 +715,8 @@ export function useConversationTranscriptVirtualizer(
     messageNavigation,
     dismissedNavigation,
     rows,
-    history.window?.activityView,
-    history.window?.runContexts,
+    history.window?.activitySegments,
     activityOwnerMessageByRun,
-    runsById,
   ])
 
   // oxlint-disable-next-line react/incompatible-library -- The transcript viewport owner consumes this mutable instance directly, never through memoized props.
@@ -1231,8 +1330,7 @@ export function useConversationTranscriptVirtualizer(
   const loadOlder = useCallback(async (): Promise<void> => {
     if (
       snapshot &&
-      snapshot.messages.length + (history.window?.runContexts?.length ?? 0) >=
-        CONVERSATION_WINDOW_MESSAGES &&
+      snapshot.messages.length >= CONVERSATION_WINDOW_MESSAGES &&
       hasProtectedSelection()
     ) {
       return
@@ -1532,18 +1630,11 @@ export function useConversationTranscriptVirtualizer(
           element.scrollHeight - element.scrollTop - element.clientHeight < 36
       if (stickToBottomRef.current && !hasProtectedSelection()) {
         protectReading(undefined)
-        collapseCompletedOutput()
       }
       if ((intent === 'older' || intent === 'start' || intent === 'drag') && scrollingUp)
         requestOlderAtTop(element.scrollTop)
     },
-    [
-      clearOffscreenOrdinarySelection,
-      collapseCompletedOutput,
-      hasProtectedSelection,
-      protectReading,
-      requestOlderAtTop,
-    ],
+    [clearOffscreenOrdinarySelection, hasProtectedSelection, protectReading, requestOlderAtTop],
   )
 
   const handleRetryHistoryPage = useCallback((): void => {

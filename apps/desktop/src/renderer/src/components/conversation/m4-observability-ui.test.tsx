@@ -810,15 +810,12 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
       sequence: 2,
       sourceMessageId: 'msg-user-1',
     }
-    const nonCanonical: ConversationMessage = {
+    const frozenSegment: ConversationMessage = {
       ...canonical,
-      id: 'msg-noncanon',
-      outputSnapshot: {
-        ordinal: 1,
-        frozen: false,
-        canonical: false,
-        order: { sequence: 3, rank: 1, id: 'msg-noncanon' },
-      },
+      id: 'msg-frozen-segment',
+      sequence: 3,
+      segmentOrdinal: 0,
+      segmentFrozen: true,
     }
     expect(
       findLatestForkableMessageId({
@@ -827,7 +824,7 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
         forkBlocked: false,
         busy: false,
         hasNewer: false,
-        messages: [canonical, bgReport, nonCanonical],
+        messages: [canonical, bgReport, frozenSegment],
       }),
     ).toBe('msg-canonical')
     expect(

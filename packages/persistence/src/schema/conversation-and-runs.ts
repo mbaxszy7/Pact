@@ -75,8 +75,8 @@ export const conversationMessages = sqliteTable(
       .where(
         sql`${table.isVisible} = 0 AND ${table.role} = 'assistant' AND ${table.runId} IS NULL AND ${table.sourceMessageId} IS NOT NULL`,
       ),
-    uniqueIndex('conversation_messages_visible_reply_unique')
-      .on(table.runId)
+    uniqueIndex('conversation_messages_visible_segment_reply_unique')
+      .on(table.runId, table.replyToMessageId)
       .where(
         sql`${table.role} = 'assistant' AND ${table.isVisible} = 1 AND ${table.runId} IS NOT NULL`,
       ),
@@ -328,6 +328,9 @@ export const conversationOutputSnapshots = sqliteTable(
     afterSequence: integer('after_sequence').notNull().default(0),
     hasBody: integer('has_body', { mode: 'boolean' }).notNull().default(false),
     frozen: integer('frozen', { mode: 'boolean' }).notNull().default(false),
+    prefixChars: integer('prefix_chars').notNull().default(0),
+    seamChars: integer('seam_chars').notNull().default(0),
+    frozenAt: text('frozen_at'),
     contextSequence: integer('context_sequence').notNull(),
     contextRank: integer('context_rank').notNull(),
   },
@@ -512,6 +515,7 @@ export const agentRunActivities = sqliteTable(
     detail: text('detail'),
     detailRevision: integer('detail_revision').notNull().default(0),
     status: text('status', { enum: ['running', 'completed', 'failed', 'interrupted'] }).notNull(),
+    segmentOrdinal: integer('segment_ordinal').notNull().default(0),
     sequence: integer('sequence').notNull(),
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),
@@ -524,6 +528,11 @@ export const agentRunActivities = sqliteTable(
     ),
     uniqueIndex('agent_run_activities_session_sequence_unique').on(table.sessionId, table.sequence),
     index('agent_run_activities_run_sequence_idx').on(table.runId, table.sequence),
+    index('agent_run_activities_run_segment_sequence_idx').on(
+      table.runId,
+      table.segmentOrdinal,
+      table.sequence,
+    ),
     index('agent_run_activities_run_status_idx').on(table.runId, table.status),
   ],
 )
@@ -759,6 +768,16 @@ export const roleDelegations = sqliteTable(
       table.rootUserMessageId,
       table.turnSequenceOrdinal,
     ),
+    index('role_delegations_session_parent_ordinal_idx').on(
+      table.sessionId,
+      table.parentRunId,
+      table.turnSequenceOrdinal,
+    ),
+    index('role_delegations_session_prestart_terminal_idx')
+      .on(table.sessionId, table.updatedAt, table.id)
+      .where(
+        sql`${table.specialistRunId} IS NULL AND ${table.status} IN ('failed', 'declined', 'cancelled')`,
+      ),
     index('role_delegations_specialist_run_idx')
       .on(table.specialistRunId)
       .where(sql`${table.specialistRunId} IS NOT NULL`),

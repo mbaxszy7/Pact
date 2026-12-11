@@ -679,7 +679,6 @@ export function registerConversationIpcHandlers(
               .map((change) => ({
                 mode: 'metadata' as const,
                 message: change.message,
-                hasActivities: change.hasActivities,
                 hasComments: change.hasComments,
               })),
             // A terminal context rejection is a body-free fact. Keep its

@@ -536,6 +536,16 @@ export interface NativeBackground {
   connection?: CodexAppServerConnection
   steering?: boolean
   steeringDone?: Promise<void>
+  waitForBufferedStreamDrain?:
+    | ((signal?: AbortSignal, inputId?: string) => Promise<boolean>)
+    | undefined
+  foregroundHandedOffCleanly?: boolean | undefined
+  receivedRootForegroundSeq: number
+  processedRootForegroundSeq: number
+  observedSteerConsumptions: Map<
+    string,
+    { threadId: string; turnId: string; executorId: string; afterSeq: number }
+  >
   steerInputIds: Set<string>
   steeringInput?: { id: string; consumed: boolean } | undefined
 }

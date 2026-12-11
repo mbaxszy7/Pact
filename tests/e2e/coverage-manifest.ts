@@ -847,6 +847,38 @@ function journey(
           ],
         }
       : {}),
+    ...(file === 'conversation-visibility.spec.ts' &&
+    title ===
+      'Settings and minimization pause progress without losing reading position or Selection'
+      ? {
+          contractUpdates: [
+            {
+              originalLine: 92,
+              reason:
+                'Calm Work Log replaces the legacy "Working · 1 step" pill with the single-entry bottom LiveActivityBar toggle ([data-pact-live-activity-toggle]), which renders only once live activity arrives; preserve the exact live-activity-arrived visibility obligation.',
+              replacementAssertions: [
+                `expect(window.locator('[data-pact-live-activity-toggle]')).toBeVisible()`,
+              ],
+            },
+          ],
+        }
+      : {}),
+    ...(file === 'conversation-interest-performance.spec.ts' &&
+    title ===
+      'suppresses inactive Session progress upstream while retaining completion, unread and latest content'
+      ? {
+          contractUpdates: [
+            {
+              originalLine: 162,
+              reason:
+                'Calm Work Log replaces the legacy "Working · N steps" button inside the active reply with the single-entry bottom LiveActivityBar toggle ([data-pact-live-activity-toggle]); preserve active-reply live activity visibility upon returning to the streaming Session.',
+              replacementAssertions: [
+                `expect(activeReply.locator('[data-pact-live-activity-toggle]')).toBeVisible()`,
+              ],
+            },
+          ],
+        }
+      : {}),
     classification,
     status: 'planned',
     targets,

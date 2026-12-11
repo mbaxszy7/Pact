@@ -32,7 +32,7 @@ import {
   type UserInformationDeclaration,
 } from '@pact/contracts'
 
-import { outputSnapshotSummarySql } from '../conversation-output-snapshots.js'
+import { steerSummarySql } from '../conversation-output-snapshots.js'
 import {
   agentRuns,
   type conversationImageAssets,
@@ -109,9 +109,9 @@ export const publicRunColumns = {
   nativeOutcome: agentRuns.nativeOutcome,
   responseMessageId: sql<
     string | null
-  >`(SELECT id FROM conversation_messages WHERE run_id = "agent_runs"."id" AND role = 'assistant' ORDER BY sequence DESC LIMIT 1)`,
+  >`(SELECT id FROM conversation_messages WHERE run_id = "agent_runs"."id" AND role = 'assistant' AND is_visible = 1 ORDER BY sequence DESC LIMIT 1)`,
   // Keep the outer identity qualified inside correlated projection subqueries.
-  outputSnapshotsJson: outputSnapshotSummarySql(sql`"agent_runs"."id"`),
+  steerSummaryJson: steerSummarySql(sql`"agent_runs"."id"`),
   nativeEffectsState: agentRuns.nativeEffectsState,
   nativeEffectsReason: agentRuns.nativeEffectsReason,
   workspaceRecordingUnavailableReason: agentRuns.workspaceRecordingUnavailableReason,
@@ -396,7 +396,6 @@ export interface BeginRoutedContinuationInput {
 }
 
 export interface PatchInput {
-  runContexts?: ConversationPatch['runContexts']
   commentDraftReceipt?: ConversationPatch['commentDraftReceipt']
   receivedInputIds?: ConversationPatch['receivedInputIds']
   queuedInputIds?: ConversationPatch['queuedInputIds']
@@ -407,6 +406,7 @@ export interface PatchInput {
   activityStates?: ConversationPatch['activityStates']
   comments?: ConversationPatch['comments']
   sessionControlActions?: ConversationPatch['sessionControlActions']
+  terminalPreStartDelegations?: ConversationPatch['terminalPreStartDelegations']
   resync?: ConversationPatch['resync']
 }
 

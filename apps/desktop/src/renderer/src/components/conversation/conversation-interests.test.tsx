@@ -93,7 +93,6 @@ function replyPage(
         createdAt: timestamp,
         updatedAt: timestamp,
       },
-      hasActivities: false,
       hasComments: false,
     },
   ]
@@ -517,7 +516,14 @@ describe('Selected Session synchronization', () => {
           createdAt: timestamp,
           updatedAt: timestamp,
         },
-        hasActivities: true,
+        workLogSummary: {
+          segmentOrdinal: 0,
+          toolSteps: 1,
+          failedSteps: 0,
+          interruptedSteps: 0,
+          hasThinking: false,
+          startedAt: timestamp,
+        },
         hasComments: false,
       },
     ]
@@ -599,7 +605,6 @@ describe('Selected Session synchronization', () => {
               {
                 mode: 'replace',
                 text: budget === 'bytes' ? 'x'.repeat(16_000) : 'Small body',
-                hasActivities: false,
                 hasComments: false,
                 message: {
                   id: crypto.randomUUID(),
@@ -671,7 +676,6 @@ describe('Selected Session synchronization', () => {
         {
           mode: 'replace',
           text: 'Final body before page install',
-          hasActivities: false,
           hasComments: false,
           message: {
             id: randomUUID(),
@@ -726,7 +730,6 @@ describe('Selected Session synchronization', () => {
         messages: [
           {
             mode: 'metadata',
-            hasActivities: false,
             hasComments: false,
             message: {
               id: input.clientMessageId,

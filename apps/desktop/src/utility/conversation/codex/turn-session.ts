@@ -253,6 +253,9 @@ export class CodexTurnSession {
       untrackedWork: false,
       turns: new Map(),
       turnIds: new Set(),
+      receivedRootForegroundSeq: 0,
+      processedRootForegroundSeq: 0,
+      observedSteerConsumptions: new Map(),
       steerInputIds: new Set(),
       foregroundCommands: new Map(),
       foregroundCommandBytes: 0,
@@ -585,6 +588,9 @@ export class CodexTurnSession {
       onStateChanged: notifyStopWaiter,
     })
     observerRef = observer
+    let handoffForegroundStream = (): void => {
+      observer.handoffForegroundToBackground()
+    }
 
     try {
       const expectedRecovery = input.host?.recovery?.expected
@@ -1172,6 +1178,77 @@ export class CodexTurnSession {
           isTurnRootCurrent,
         )
       delivery.phase = 'accepted'
+      const activeConnection = connection
+      let lastForegroundMessage: object | undefined
+      let awaitingSteerAtTerminal = false
+      const streamDrainWaiters = new Set<{ target: number; resolve: (drained: boolean) => void }>()
+      const notifyStreamDrainWaiters = (): void => {
+        for (const waiter of streamDrainWaiters) {
+          if (background.processedRootForegroundSeq >= waiter.target) {
+            streamDrainWaiters.delete(waiter)
+            waiter.resolve(true)
+          }
+        }
+      }
+      const flushAllStreamDrainWaiters = (drained: boolean): void => {
+        for (const waiter of streamDrainWaiters) {
+          streamDrainWaiters.delete(waiter)
+          waiter.resolve(drained)
+        }
+      }
+      const finishForegroundNotification = (): void => {
+        if (!lastForegroundMessage) return
+        const completed = lastForegroundMessage
+        lastForegroundMessage = undefined
+        observer.markForegroundNotificationProcessed(completed)
+        notifyStreamDrainWaiters()
+      }
+      handoffForegroundStream = (): void => {
+        const clean = observer.handoffForegroundToBackground()
+        background.waitForBufferedStreamDrain = undefined
+        flushAllStreamDrainWaiters(clean)
+      }
+      // Install before yielding `turn.started` so any steer dispatched immediately after
+      // turn admission observes pre-response root outputs and terminal handoff cleanly.
+      background.waitForBufferedStreamDrain = async (
+        waitSignal?: AbortSignal,
+        inputId?: string,
+      ): Promise<boolean> => {
+        if (awaitingSteerAtTerminal) {
+          observer.flushReadySteerConsumptions(true)
+          return true
+        }
+        if (background.foregroundReleased) {
+          return background.foregroundHandedOffCleanly === true
+        }
+        if (waitSignal?.aborted || background.closed || !activeConnection.isOpen) {
+          return false
+        }
+        const observed = inputId ? background.observedSteerConsumptions.get(inputId) : undefined
+        const target = observed ? observed.afterSeq : background.receivedRootForegroundSeq
+        if (background.processedRootForegroundSeq >= target) {
+          observer.flushReadySteerConsumptions(false)
+          return true
+        }
+        return await new Promise<boolean>((resolveWait) => {
+          const finish = (drained: boolean): void => {
+            waitSignal?.removeEventListener('abort', onAbort)
+            streamDrainWaiters.delete(entry)
+            resolveWait(drained)
+          }
+          const onAbort = (): void => finish(false)
+          const entry = { target, resolve: finish }
+          streamDrainWaiters.add(entry)
+          waitSignal?.addEventListener('abort', onAbort, { once: true })
+          if (awaitingSteerAtTerminal || background.processedRootForegroundSeq >= target) {
+            observer.flushReadySteerConsumptions(false)
+            finish(true)
+          } else if (background.foregroundReleased) {
+            finish(background.foregroundHandedOffCleanly === true)
+          }
+        })
+      }
+
       yield {
         agentId: 'codex',
         type: 'run.speed.resolved',
@@ -1183,9 +1260,11 @@ export class CodexTurnSession {
 
       let streamObserver = input.host?.lifecycle?.observeNativeDelta
       while (delivery.phase !== 'terminal') {
+        finishForegroundNotification()
         // The Adapter consumes only provider notifications; RPC responses are routed independently.
         // oxlint-disable-next-line no-await-in-loop
         const message = await connection.nextNotification(undefined, signal)
+        lastForegroundMessage = message
         const method = Reflect.get(message, 'method')
         const params = Reflect.get(message, 'params')
         if (typeof method !== 'string' || !params || typeof params !== 'object') continue
@@ -1227,20 +1306,23 @@ export class CodexTurnSession {
             : undefined)
         const isCurrentRootMessage =
           notificationThreadId === threadId && notificationTurnId === turnId
-        if (background.steering && background.steeringDone && isCurrentRootMessage) {
-          const item = Reflect.get(params, 'item')
-          if (
-            method === 'turn/completed' ||
-            (method === 'item/completed' &&
-              item &&
-              typeof item === 'object' &&
-              Reflect.get(item, 'type') === 'agentMessage' &&
-              Reflect.get(item, 'phase') !== 'commentary')
-          )
-            // oxlint-disable-next-line no-await-in-loop -- One same-owner steering RPC has its existing absolute deadline.
-            await background.steeringDone
+        if (
+          background.steering &&
+          background.steeringDone &&
+          isCurrentRootMessage &&
+          method === 'turn/completed'
+        ) {
+          // Every pre-terminal foreground notification (including text deltas and exact
+          // userMessage consumption echoes) has already been processed; latch this state so
+          // a steer RPC response arriving while we await steeringDone never deadlocks.
+          awaitingSteerAtTerminal = true
+          observer.flushReadySteerConsumptions(true)
+          flushAllStreamDrainWaiters(true)
+          // oxlint-disable-next-line no-await-in-loop -- One same-owner steering RPC has its existing absolute deadline.
+          await background.steeringDone
+          awaitingSteerAtTerminal = false
         }
-        if (observer.handleOwnedNativeEvent(message)) continue
+        if (observer.handleOwnedNativeEvent(message, true)) continue
         if (typeof notificationThreadId === 'string' && notificationThreadId !== threadId) {
           const requestId = Reflect.get(message, 'id')
           if (typeof requestId === 'string' || typeof requestId === 'number')
@@ -1632,6 +1714,7 @@ export class CodexTurnSession {
             source: 'live_runtime',
             identity: this.runtime.runIdentity(input, threadId, turnId),
           })
+          flushAllStreamDrainWaiters(true)
           // oxlint-disable-next-line no-await-in-loop -- A native approval is one ordered request/reply exchange.
           await this.runtime.connections.relayPermission(
             connection,
@@ -1658,6 +1741,7 @@ export class CodexTurnSession {
           // This is native progress, not a Pact assertion that OAuth succeeded.
         }
       }
+      finishForegroundNotification()
     } catch (error) {
       // The frame writer wraps callback failures. Preserve the host's exact
       // proven-unsent reason instead of mistaking that wrapper for native work.
@@ -1695,10 +1779,8 @@ export class CodexTurnSession {
           return
         }
         if (connection?.isOpen && !background.closed && !this.runtime.disposed) {
-          // Hand off queued notifications to the observer BEFORE awaiting physical root Stop drain.
-          background.foregroundReleased = true
-          connection.replayBackgroundNotifications()
-          observer.drainPendingOwnedFacts(false)
+          // Hand off queued notifications and observed steer receipts BEFORE awaiting physical root Stop drain.
+          handoffForegroundStream()
           void observer.maybeInterruptRoot(stoppedCommands, false, true, stopAbort?.deadlineAt)
           const waitUntil = async (
             predicate: () => boolean,
@@ -1815,10 +1897,7 @@ export class CodexTurnSession {
       throw failure
     } finally {
       foregroundScope.dispose()
-      background.foregroundReleased = true
-      if (!background.primaryTurnId && delivery.phase === 'possibly_delivered') {
-        observer.drainPendingOwnedFacts(false)
-      }
+      handoffForegroundStream()
       observer.handoffUndeliveredTerminalSnapshot()
       if (background.closed) answer.dispose()
       if (

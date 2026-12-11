@@ -921,7 +921,8 @@ export class SendAndSteerCoordinator {
         this.refreshExecutionInputScope(execution)
         this.core.publish(this.core.conversations.metadataPatch(sessionId))
         const accepted = (): void => {
-          if (current()) this.core.executor.flushRunOutput(run)
+          if (!this.core.disposed && this.core.nativeObservations.get(run.id) === owner)
+            this.core.executor.flushRunOutput(run)
           markSteerCutoffs()
           this.core.resetBreakerOnUserInput(sessionId)
           this.core.publish(
@@ -967,7 +968,8 @@ export class SendAndSteerCoordinator {
             },
             recordConsumption: (id) => {
               if (id !== queued.id || this.core.nativeObservations.get(run.id) !== owner) return
-              if (current()) this.core.executor.flushRunOutput(run)
+              if (!this.core.disposed && this.core.nativeObservations.get(run.id) === owner)
+                this.core.executor.flushRunOutput(run)
               markSteerCutoffs()
               this.core.publish(
                 this.core.conversations.markQueuedSteerConsumed(input.operationId, id, invocation),

@@ -740,6 +740,7 @@ export class AgyNotificationProjector {
     signal: AbortSignal
   }): Generator<NormalizedAgentEvent> {
     const emitted: NormalizedAgentEvent[] = []
+    let deferredSteerConsumptionId: string | undefined
     const processFrame = (): void => {
       const { validated, input, activeRun } = context
       if (validated.method !== 'session/update') return
@@ -914,11 +915,7 @@ export class AgyNotificationProjector {
             steerEntry.candidateExecutionId = updateExecId
             if (activeRun.providerExecutionId) {
               if (this.tryPromoteStagedSteerCandidate(activeRun, steerId, steerEntry)) {
-                input.host?.lifecycle?.recordInputConsumption?.(steerId, {
-                  nativeSessionId: activeRun.nativeSessionId,
-                  nativeTurnId: activeRun.nativeTurnId,
-                  executorId: activeRun.executorId,
-                })
+                deferredSteerConsumptionId = steerId
               }
             }
           }
@@ -1645,21 +1642,72 @@ export class AgyNotificationProjector {
       context.mcpServer.endWakeBatch()
     }
     yield* emitted
-  }
-
-  bindRootExecutionId(activeRun: ActiveAgyRun, input: AgentRunInput, executionId: string): void {
-    if (!executionId || activeRun.providerExecutionId) return
-    activeRun.providerExecutionId = executionId
-    for (const [steerId, entry] of activeRun.steeredInputs) {
-      if (!entry.consumed && this.tryPromoteStagedSteerCandidate(activeRun, steerId, entry)) {
+    if (deferredSteerConsumptionId) {
+      const steerId = deferredSteerConsumptionId
+      const { activeRun, input } = context
+      const steerEntry = activeRun.steeredInputs.get(steerId)
+      const emitConsumption = (): void => {
         input.host?.lifecycle?.recordInputConsumption?.(steerId, {
           nativeSessionId: activeRun.nativeSessionId,
           nativeTurnId: activeRun.nativeTurnId,
           executorId: activeRun.executorId,
         })
+        if (steerEntry) steerEntry.consumptionPersisted = true
+      }
+      if (steerEntry) steerEntry.consumptionBarrierQueued = true
+      if (activeRun.scheduleSteerBarrier) {
+        activeRun.scheduleSteerBarrier(emitConsumption)
+      } else {
+        emitConsumption()
       }
     }
-    this.notifyRootExecutionWaiters(activeRun)
+  }
+
+  bindRootExecutionId(
+    activeRun: ActiveAgyRun,
+    input: AgentRunInput,
+    executionId: string,
+    options?: { readonly deferSteerPromotion?: boolean | undefined },
+  ): void {
+    if (!executionId || activeRun.providerExecutionId) return
+    activeRun.providerExecutionId = executionId
+    if (!options?.deferSteerPromotion) {
+      this.promoteStagedSteerCandidates(activeRun, input)
+      this.notifyRootExecutionWaiters(activeRun)
+    }
+  }
+
+  promoteStagedSteerCandidates(
+    activeRun: ActiveAgyRun,
+    input: AgentRunInput,
+    maxReplySeq?: number,
+  ): void {
+    if (!activeRun.providerExecutionId) return
+    for (const [steerId, entry] of activeRun.steeredInputs) {
+      if (
+        maxReplySeq !== undefined &&
+        entry.replySeq !== undefined &&
+        entry.replySeq > maxReplySeq
+      ) {
+        continue
+      }
+      if (!entry.consumed && this.tryPromoteStagedSteerCandidate(activeRun, steerId, entry)) {
+        const emitConsumption = (): void => {
+          input.host?.lifecycle?.recordInputConsumption?.(steerId, {
+            nativeSessionId: activeRun.nativeSessionId,
+            nativeTurnId: activeRun.nativeTurnId,
+            executorId: activeRun.executorId,
+          })
+          entry.consumptionPersisted = true
+        }
+        entry.consumptionBarrierQueued = true
+        if (activeRun.scheduleSteerBarrier) {
+          activeRun.scheduleSteerBarrier(emitConsumption)
+        } else {
+          emitConsumption()
+        }
+      }
+    }
   }
 
   notifyRootExecutionWaiters(activeRun: ActiveAgyRun): void {
@@ -1763,7 +1811,20 @@ export class AgyNotificationProjector {
             nativeTurnId: activeRun.nativeTurnId,
             executorId: activeRun.executorId,
           })
+          entry.consumptionPersisted = true
         }
+      } else if (
+        entry.consumed &&
+        !entry.consumptionPersisted &&
+        activeRun.providerExecutionId &&
+        entry.executionId === activeRun.providerExecutionId
+      ) {
+        input.host?.lifecycle?.recordInputConsumption?.(inputId, {
+          nativeSessionId: activeRun.nativeSessionId,
+          nativeTurnId: activeRun.nativeTurnId,
+          executorId: activeRun.executorId,
+        })
+        entry.consumptionPersisted = true
       }
       if (!entry.consumed && this.runtime.options.storageClient?.verifySteerConsumption) {
         // oxlint-disable-next-line no-await-in-loop -- Bounded in-Turn steer verification before root release.
@@ -1800,11 +1861,13 @@ export class AgyNotificationProjector {
               nativeTurnId: activeRun.nativeTurnId,
               executorId: activeRun.executorId,
             })
+            entry.consumptionPersisted = true
           }
         }
       }
       if (
         !entry.consumed ||
+        !entry.consumptionPersisted ||
         !activeRun.providerExecutionId ||
         entry.executionId !== activeRun.providerExecutionId ||
         typeof entry.stepIdx !== 'number' ||

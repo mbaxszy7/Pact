@@ -394,18 +394,6 @@ export const conversationDisplayOrderSchema = z.strictObject({
   id: z.string().uuid(),
 })
 export type ConversationDisplayOrder = z.infer<typeof conversationDisplayOrderSchema>
-export const conversationSnapshotViewSchema = z.strictObject({
-  runId: z.string().uuid(),
-  mode: z.enum(['preserve', 'expanded']),
-})
-export type ConversationSnapshotView = z.infer<typeof conversationSnapshotViewSchema>
-export const conversationRunContextSchema = z.strictObject({
-  runId: z.string().uuid(),
-  order: conversationDisplayOrderSchema,
-  earlierResponseCount: z.number().int().nonnegative().max(64),
-  settled: z.boolean(),
-})
-export type ConversationRunContext = z.infer<typeof conversationRunContextSchema>
 
 export const workflowHandoffMessageMetaSchema = z.strictObject({
   fromAgentId: runtimeAgentIdSchema,
@@ -415,14 +403,8 @@ export type WorkflowHandoffMessageMeta = z.infer<typeof workflowHandoffMessageMe
 
 const conversationMessageBaseSchema = z.strictObject({
   historicalBackgroundReport: z.literal(true).optional(),
-  outputSnapshot: z
-    .strictObject({
-      ordinal: z.number().int().nonnegative().max(63),
-      frozen: z.boolean(),
-      canonical: z.boolean(),
-      order: conversationDisplayOrderSchema,
-    })
-    .optional(),
+  segmentOrdinal: z.number().int().nonnegative().max(63).optional(),
+  segmentFrozen: z.boolean().optional(),
   skills: skillSelectionsSchema.optional(),
   images: conversationImagesSchema.optional(),
   terminalAttachments: terminalAttachmentSnapshotsSchema.optional(),
@@ -506,9 +488,9 @@ export function isConversationBackgroundReport(message: {
 }
 
 export function conversationMessageOrder(
-  message: Pick<ConversationMessage, 'id' | 'sequence' | 'outputSnapshot'>,
+  message: Pick<ConversationMessage, 'id' | 'sequence'>,
 ): ConversationDisplayOrder {
-  return message.outputSnapshot?.order ?? { sequence: message.sequence, rank: 1, id: message.id }
+  return { sequence: message.sequence, rank: 1, id: message.id }
 }
 export function compareConversationDisplayOrder(
   left: ConversationDisplayOrder,
@@ -538,6 +520,7 @@ export const agentActivitySchema = z.strictObject({
   detail: z.string().optional(),
   detailRevision: z.number().int().nonnegative(),
   status: z.enum(['running', 'completed', 'failed', 'interrupted']),
+  segmentOrdinal: z.number().int().nonnegative().max(63).optional(),
   sequence: z.number().int().nonnegative(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
@@ -709,13 +692,27 @@ export const pendingNativeInteractionSchema = z.strictObject({
 })
 export type PendingNativeInteraction = z.infer<typeof pendingNativeInteractionSchema>
 
+export const workLogSegmentSummarySchema = z.strictObject({
+  segmentOrdinal: z.number().int().nonnegative().max(63),
+  toolSteps: z.number().int().nonnegative(),
+  failedSteps: z.number().int().nonnegative(),
+  interruptedSteps: z.number().int().nonnegative(),
+  hasThinking: z.boolean(),
+  startedAt: z.string().datetime(),
+  endedAt: z.string().datetime().optional(),
+  latestTitle: z.string().min(1).max(200).optional(),
+})
+export type WorkLogSegmentSummary = z.infer<typeof workLogSegmentSummarySchema>
+
 export const agentRunSchema = z.strictObject({
-  outputSnapshots: z
+  steerSummary: z
     .strictObject({
-      count: z.number().int().nonnegative().max(64),
+      settled: z.boolean(),
       lastInputMessageId: z.string().uuid(),
       lastInputSequence: z.number().int().nonnegative(),
-      settled: z.boolean(),
+      activeSegmentOrdinal: z.number().int().nonnegative().max(63),
+      hasActiveSegmentBody: z.boolean(),
+      workLogSummary: workLogSegmentSummarySchema.optional(),
     })
     .optional(),
   collaboration: z
@@ -1176,8 +1173,6 @@ export const conversationGetInputSchema = z.discriminatedUnion('scope', [
     scope: z.literal('messages'),
     beforeSequence: z.number().int().nonnegative().optional(),
     beforeDisplay: conversationDisplayOrderSchema.optional(),
-    snapshotView: conversationSnapshotViewSchema.optional(),
-    preserveRunId: z.string().uuid().optional(),
     aroundMessageId: z.string().uuid().optional(),
     includeHistoricalSource: z.boolean().optional(),
     incarnation: z.string().uuid().optional(),
@@ -1199,6 +1194,7 @@ export const conversationGetInputSchema = z.discriminatedUnion('scope', [
   conversationPageBaseInputSchema.extend({
     scope: z.literal('activities'),
     runId: z.string().uuid(),
+    segmentOrdinal: z.number().int().nonnegative().max(63).optional(),
   }),
   conversationPageBaseInputSchema.extend({
     scope: z.literal('run-artifacts'),
@@ -1227,7 +1223,7 @@ const conversationPageMessageSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('complete'),
     message: conversationMessageSchema,
-    hasActivities: z.boolean(),
+    workLogSummary: workLogSegmentSummarySchema.optional(),
     hasComments: z.boolean(),
   }),
   z.strictObject({
@@ -1236,7 +1232,7 @@ const conversationPageMessageSchema = z.discriminatedUnion('kind', [
     contentBytes: z.number().int().positive(),
     preview: z.string(),
     previewChars: z.number().int().nonnegative(),
-    hasActivities: z.boolean(),
+    workLogSummary: workLogSegmentSummarySchema.optional(),
     hasComments: z.boolean(),
   }),
 ])
@@ -1278,219 +1274,210 @@ const conversationPageHeaderSchema = z.strictObject({
   loopBreaker: loopBreakerStateSchema.optional(),
 })
 
-export const conversationPageSchema = z
-  .discriminatedUnion('scope', [
-    z
-      .strictObject({
-        scope: z.literal('collaboration-quote'),
-        sessionId: z.string().uuid(),
-        document: collaborationDocumentSchema,
-        basis: z.enum(['markdown-visible-v2', 'plain-visible-v1']),
-        startOffset: z.number().int().nonnegative(),
-        endOffset: z.number().int().nonnegative(),
-        offset: z.number().int().nonnegative(),
-        text: z.string().min(1).max(4096),
-        nextOffset: z.number().int().nonnegative().nullable(),
-      })
-      .refine(
-        (value) =>
-          value.endOffset > value.startOffset &&
-          value.endOffset - value.startOffset <= 20_000 &&
-          value.offset >= value.startOffset &&
-          value.offset + value.text.length <= value.endOffset &&
-          value.nextOffset ===
-            (value.offset + value.text.length < value.endOffset
-              ? value.offset + value.text.length
-              : null) &&
-          new TextEncoder().encode(JSON.stringify(value)).byteLength <= 48 * 1024,
-        'Invalid document selection page.',
-      ),
-    z.strictObject({
-      scope: z.literal('collaboration-markdown-pending'),
+export const conversationPageSchema = z.discriminatedUnion('scope', [
+  z
+    .strictObject({
+      scope: z.literal('collaboration-quote'),
       sessionId: z.string().uuid(),
-      runId: z.string().uuid(),
       document: collaborationDocumentSchema,
-      preparationId: z.string().uuid(),
-      deadline: z.number().int().positive(),
-    }),
-    z
-      .strictObject({
-        scope: z.literal('collaboration-markdown'),
-        basis: z.enum(['markdown-visible-v2', 'plain-visible-v1']),
-        sessionId: z.string().uuid(),
-        document: collaborationDocumentSchema,
-        offset: z.number().int().nonnegative(),
-        visibleStart: z.number().int().nonnegative(),
-        visibleEnd: z.number().int().nonnegative(),
-        tree: collaborationMarkdownNodeSchema,
-        nextOffset: z.number().int().nonnegative().nullable(),
-        previousOffset: z.number().int().nonnegative().nullable(),
-      })
-      .refine(
-        (v) => new TextEncoder().encode(JSON.stringify(v)).byteLength <= 48 * 1024,
-        'Collaboration Markdown page exceeds its byte budget.',
-      )
-      .refine(
-        (page) => collaborationMarkdownTreeWithinBudget(page.tree),
-        'Markdown page exceeds its node or stack budget.',
-      ),
-    z
-      .strictObject({
-        scope: z.literal('collaboration-text'),
-        sessionId: z.string().uuid(),
-        document: collaborationDocumentSchema,
-        offset: z.number().int().nonnegative(),
-        text: z.string(),
-        nextOffset: z.number().int().nonnegative().nullable(),
-      })
-      .refine(
-        (v) => new TextEncoder().encode(JSON.stringify(v)).byteLength <= 48 * 1024,
-        'Collaboration text page exceeds its byte budget.',
-      ),
-    z.strictObject({
-      scope: z.literal('collaboration'),
-      sessionId: z.string().uuid(),
-      view: collaborationViewSchema,
-    }),
-    z
-      .strictObject({
-        scope: z.literal('collaboration-findings'),
-        sessionId: z.string().uuid(),
-        runId: z.string().uuid(),
-        stage: z.enum(['plan_review', 'code_review']).optional(),
-        verdict: collaborationReviewVerdictSchema.optional(),
-        currency: reviewFindingsCurrencySchema,
-        workspaceState: reviewFindingsWorkspaceStateSchema,
-        totalCount: z.number().int().nonnegative().max(MAX_REVIEW_FINDINGS),
-        blockingCount: z.number().int().nonnegative().max(MAX_REVIEW_FINDINGS),
-        truncated: z.boolean(),
-        droppedCount: z.number().int().nonnegative().max(MAX_REVIEW_FINDINGS_SCAN),
-        findings: z.array(settledReviewFindingSchema).max(MAX_REVIEW_FINDINGS),
-        repairDispatch: reviewFindingsRepairDispatchSchema.optional(),
-      })
-      .refine(
-        (v) => new TextEncoder().encode(JSON.stringify(v)).byteLength <= COLLABORATION_BYTES,
-        'Collaboration findings page exceeds its byte budget.',
-      ),
-    z.strictObject({
-      scope: z.literal('queued-input'),
-      source: z.enum(['queued', 'returned']),
+      basis: z.enum(['markdown-visible-v2', 'plain-visible-v1']),
+      startOffset: z.number().int().nonnegative(),
+      endOffset: z.number().int().nonnegative(),
       offset: z.number().int().nonnegative(),
+      text: z.string().min(1).max(4096),
+      nextOffset: z.number().int().nonnegative().nullable(),
+    })
+    .refine(
+      (value) =>
+        value.endOffset > value.startOffset &&
+        value.endOffset - value.startOffset <= 20_000 &&
+        value.offset >= value.startOffset &&
+        value.offset + value.text.length <= value.endOffset &&
+        value.nextOffset ===
+          (value.offset + value.text.length < value.endOffset
+            ? value.offset + value.text.length
+            : null) &&
+        new TextEncoder().encode(JSON.stringify(value)).byteLength <= 48 * 1024,
+      'Invalid document selection page.',
+    ),
+  z.strictObject({
+    scope: z.literal('collaboration-markdown-pending'),
+    sessionId: z.string().uuid(),
+    runId: z.string().uuid(),
+    document: collaborationDocumentSchema,
+    preparationId: z.string().uuid(),
+    deadline: z.number().int().positive(),
+  }),
+  z
+    .strictObject({
+      scope: z.literal('collaboration-markdown'),
+      basis: z.enum(['markdown-visible-v2', 'plain-visible-v1']),
       sessionId: z.string().uuid(),
-      inputId: z.string().uuid(),
-      operationId: z.string().uuid().optional(),
-      text: z.string().max(8192),
-      nextOffset: z.number().int().nonnegative(),
-      hasMore: z.boolean(),
-      comments: z.array(anchoredCommentSchema).max(CONVERSATION_PAGE_ITEMS),
-      commentsNextPosition: z.number().int().nonnegative().nullable(),
-      images: conversationImagesSchema.optional(),
-      skills: skillSelectionsSchema.optional(),
-      terminalAttachments: terminalAttachmentSnapshotsSchema.optional(),
-      route: conversationMessageRouteSchema,
-      batchId: z.string().uuid().optional(),
-    }),
-    z.strictObject({
-      scope: z.literal('rebuild-input'),
-      images: conversationImagesSchema.optional(),
-      skills: skillSelectionsSchema.optional(),
-      terminalAttachments: terminalAttachmentSnapshotsSchema.optional(),
+      document: collaborationDocumentSchema,
+      offset: z.number().int().nonnegative(),
+      visibleStart: z.number().int().nonnegative(),
+      visibleEnd: z.number().int().nonnegative(),
+      tree: collaborationMarkdownNodeSchema,
+      nextOffset: z.number().int().nonnegative().nullable(),
+      previousOffset: z.number().int().nonnegative().nullable(),
+    })
+    .refine(
+      (v) => new TextEncoder().encode(JSON.stringify(v)).byteLength <= 48 * 1024,
+      'Collaboration Markdown page exceeds its byte budget.',
+    )
+    .refine(
+      (page) => collaborationMarkdownTreeWithinBudget(page.tree),
+      'Markdown page exceeds its node or stack budget.',
+    ),
+  z
+    .strictObject({
+      scope: z.literal('collaboration-text'),
       sessionId: z.string().uuid(),
-      operationId: z.string().uuid(),
-      messageId: z.string().uuid(),
-      text: z.string().max(8192),
-      nextOffset: z.number().int().nonnegative(),
-      hasMore: z.boolean(),
-      route: conversationMessageRouteSchema,
-    }),
-    z.strictObject({
-      scope: z.literal('messages'),
-      sessionId: z.string().uuid(),
-      observation: conversationObservationSchema,
-      header: conversationPageHeaderSchema,
-      messages: z.array(conversationPageMessageSchema).max(CONVERSATION_PAGE_ITEMS),
-      runContexts: z.array(conversationRunContextSchema).max(CONVERSATION_PAGE_ITEMS).optional(),
-      snapshotView: conversationSnapshotViewSchema.optional(),
-      preserveRunId: z.string().uuid().optional(),
-      runs: z.array(agentRunSchema).max(CONVERSATION_PAGE_ITEMS),
-      sessionControlActions: z
-        .array(sessionControlActionSummarySchema)
-        .max(SESSION_CONTROL_PAGE_ACTIONS_MAX_ITEMS)
-        .optional(),
-      runArtifacts: z
-        .array(
-          z.strictObject({
-            userMessageId: z.string().uuid(),
-            agentId: runtimeAgentIdSchema,
-            roleId: roleIdSchema.optional(),
-            totalCount: z.number().int().nonnegative(),
-            latestRunId: z.string().uuid(),
-          }),
-        )
-        .max(50)
-        .optional(),
-      hasOlder: z.boolean(),
-      hasNewer: z.boolean(),
-      sourceMessageId: z.string().uuid().optional(),
-    }),
-    z.strictObject({
-      scope: z.literal('drafts'),
-      sessionId: z.string().uuid(),
-      observation: conversationObservationSchema,
-      commentsRevision: z.number().int().nonnegative(),
-      comments: z.array(anchoredCommentSchema).max(CONVERSATION_PAGE_ITEMS),
-      hasMore: z.boolean(),
-    }),
-    z.strictObject({
-      scope: z.literal('comments'),
-      sessionId: z.string().uuid(),
-      observation: conversationObservationSchema,
-      comments: z.array(anchoredCommentSchema).max(CONVERSATION_PAGE_ITEMS),
-      hasMore: z.boolean(),
-    }),
-    z.strictObject({
-      scope: z.literal('activities'),
-      sessionId: z.string().uuid(),
-      observation: conversationObservationSchema,
-      runId: z.string().uuid(),
-      activities: z.array(conversationPageActivitySchema).max(CONVERSATION_WORK_LOG_ITEMS),
-      truncated: z.boolean(),
-    }),
-    z.strictObject({
-      scope: z.literal('run-artifacts'),
-      sessionId: z.string().uuid(),
-      observation: conversationObservationSchema,
-      userMessageId: z.string().uuid(),
-      agentId: runtimeAgentIdSchema,
-      roleId: roleIdSchema.optional(),
-      runs: z.array(agentRunSchema).max(3),
-      totalCount: z.number().int().nonnegative(),
-      latestRunId: z.string().uuid().optional(),
-      nextBefore: z
-        .strictObject({ createdAt: z.string().datetime(), id: z.string().uuid() })
-        .optional(),
-    }),
-    z.strictObject({
-      scope: z.literal('activity-body'),
-      sessionId: z.string().uuid(),
-      observation: conversationObservationSchema,
-      activityId: z.string().uuid(),
-      detailRevision: z.number().int().nonnegative(),
+      document: collaborationDocumentSchema,
       offset: z.number().int().nonnegative(),
       text: z.string(),
-      nextOffset: z.number().int().nonnegative().optional(),
-    }),
-  ])
-  .superRefine((page, context) => {
-    if (
-      page.scope === 'messages' &&
-      page.messages.length + (page.runContexts?.length ?? 0) > CONVERSATION_PAGE_ITEMS
-    )
-      context.addIssue({
-        code: 'custom',
-        message: 'Message and Run context rows exceed the shared page limit.',
-      })
-  })
+      nextOffset: z.number().int().nonnegative().nullable(),
+    })
+    .refine(
+      (v) => new TextEncoder().encode(JSON.stringify(v)).byteLength <= 48 * 1024,
+      'Collaboration text page exceeds its byte budget.',
+    ),
+  z.strictObject({
+    scope: z.literal('collaboration'),
+    sessionId: z.string().uuid(),
+    view: collaborationViewSchema,
+  }),
+  z
+    .strictObject({
+      scope: z.literal('collaboration-findings'),
+      sessionId: z.string().uuid(),
+      runId: z.string().uuid(),
+      stage: z.enum(['plan_review', 'code_review']).optional(),
+      verdict: collaborationReviewVerdictSchema.optional(),
+      currency: reviewFindingsCurrencySchema,
+      workspaceState: reviewFindingsWorkspaceStateSchema,
+      totalCount: z.number().int().nonnegative().max(MAX_REVIEW_FINDINGS),
+      blockingCount: z.number().int().nonnegative().max(MAX_REVIEW_FINDINGS),
+      truncated: z.boolean(),
+      droppedCount: z.number().int().nonnegative().max(MAX_REVIEW_FINDINGS_SCAN),
+      findings: z.array(settledReviewFindingSchema).max(MAX_REVIEW_FINDINGS),
+      repairDispatch: reviewFindingsRepairDispatchSchema.optional(),
+    })
+    .refine(
+      (v) => new TextEncoder().encode(JSON.stringify(v)).byteLength <= COLLABORATION_BYTES,
+      'Collaboration findings page exceeds its byte budget.',
+    ),
+  z.strictObject({
+    scope: z.literal('queued-input'),
+    source: z.enum(['queued', 'returned']),
+    offset: z.number().int().nonnegative(),
+    sessionId: z.string().uuid(),
+    inputId: z.string().uuid(),
+    operationId: z.string().uuid().optional(),
+    text: z.string().max(8192),
+    nextOffset: z.number().int().nonnegative(),
+    hasMore: z.boolean(),
+    comments: z.array(anchoredCommentSchema).max(CONVERSATION_PAGE_ITEMS),
+    commentsNextPosition: z.number().int().nonnegative().nullable(),
+    images: conversationImagesSchema.optional(),
+    skills: skillSelectionsSchema.optional(),
+    terminalAttachments: terminalAttachmentSnapshotsSchema.optional(),
+    route: conversationMessageRouteSchema,
+    batchId: z.string().uuid().optional(),
+  }),
+  z.strictObject({
+    scope: z.literal('rebuild-input'),
+    images: conversationImagesSchema.optional(),
+    skills: skillSelectionsSchema.optional(),
+    terminalAttachments: terminalAttachmentSnapshotsSchema.optional(),
+    sessionId: z.string().uuid(),
+    operationId: z.string().uuid(),
+    messageId: z.string().uuid(),
+    text: z.string().max(8192),
+    nextOffset: z.number().int().nonnegative(),
+    hasMore: z.boolean(),
+    route: conversationMessageRouteSchema,
+  }),
+  z.strictObject({
+    scope: z.literal('messages'),
+    sessionId: z.string().uuid(),
+    observation: conversationObservationSchema,
+    header: conversationPageHeaderSchema,
+    messages: z.array(conversationPageMessageSchema).max(CONVERSATION_PAGE_ITEMS),
+    runs: z.array(agentRunSchema).max(CONVERSATION_PAGE_ITEMS),
+    sessionControlActions: z
+      .array(sessionControlActionSummarySchema)
+      .max(SESSION_CONTROL_PAGE_ACTIONS_MAX_ITEMS)
+      .optional(),
+    terminalPreStartDelegations: z
+      .array(roleDelegationSummarySchema)
+      .max(CONVERSATION_PAGE_ITEMS)
+      .optional(),
+    runArtifacts: z
+      .array(
+        z.strictObject({
+          userMessageId: z.string().uuid(),
+          agentId: runtimeAgentIdSchema,
+          roleId: roleIdSchema.optional(),
+          totalCount: z.number().int().nonnegative(),
+          latestRunId: z.string().uuid(),
+        }),
+      )
+      .max(50)
+      .optional(),
+    hasOlder: z.boolean(),
+    hasNewer: z.boolean(),
+    sourceMessageId: z.string().uuid().optional(),
+  }),
+  z.strictObject({
+    scope: z.literal('drafts'),
+    sessionId: z.string().uuid(),
+    observation: conversationObservationSchema,
+    commentsRevision: z.number().int().nonnegative(),
+    comments: z.array(anchoredCommentSchema).max(CONVERSATION_PAGE_ITEMS),
+    hasMore: z.boolean(),
+  }),
+  z.strictObject({
+    scope: z.literal('comments'),
+    sessionId: z.string().uuid(),
+    observation: conversationObservationSchema,
+    comments: z.array(anchoredCommentSchema).max(CONVERSATION_PAGE_ITEMS),
+    hasMore: z.boolean(),
+  }),
+  z.strictObject({
+    scope: z.literal('activities'),
+    sessionId: z.string().uuid(),
+    observation: conversationObservationSchema,
+    runId: z.string().uuid(),
+    segmentOrdinal: z.number().int().nonnegative().max(63).optional(),
+    activities: z.array(conversationPageActivitySchema).max(CONVERSATION_WORK_LOG_ITEMS),
+    truncated: z.boolean(),
+  }),
+  z.strictObject({
+    scope: z.literal('run-artifacts'),
+    sessionId: z.string().uuid(),
+    observation: conversationObservationSchema,
+    userMessageId: z.string().uuid(),
+    agentId: runtimeAgentIdSchema,
+    roleId: roleIdSchema.optional(),
+    runs: z.array(agentRunSchema).max(3),
+    totalCount: z.number().int().nonnegative(),
+    latestRunId: z.string().uuid().optional(),
+    nextBefore: z
+      .strictObject({ createdAt: z.string().datetime(), id: z.string().uuid() })
+      .optional(),
+  }),
+  z.strictObject({
+    scope: z.literal('activity-body'),
+    sessionId: z.string().uuid(),
+    observation: conversationObservationSchema,
+    activityId: z.string().uuid(),
+    detailRevision: z.number().int().nonnegative(),
+    offset: z.number().int().nonnegative(),
+    text: z.string(),
+    nextOffset: z.number().int().nonnegative().optional(),
+  }),
+])
 export type ConversationPage = z.infer<typeof conversationPageSchema>
 
 const conversationPatchTextEncoder = new TextEncoder()
@@ -1510,7 +1497,7 @@ const conversationMessageChangeSchema = z
     text: patchTextSchema.optional(),
     previousRevision: z.number().int().nonnegative().optional(),
     contentBytes: z.number().int().nonnegative().optional(),
-    hasActivities: z.boolean(),
+    workLogSummary: workLogSegmentSummarySchema.optional(),
     hasComments: z.boolean(),
   })
   .superRefine((change, context) => {
@@ -1577,7 +1564,6 @@ export const conversationPatchSchema = z
       })
       .optional(),
     version: z.literal('conversation-patch-v1'),
-    runContexts: z.array(conversationRunContextSchema).max(1).optional(),
     queue: conversationQueueStateSchema.optional(),
     commentDraftReceipt: z
       .strictObject({ requestId: z.string().uuid(), commentId: z.string().uuid() })
@@ -1607,6 +1593,10 @@ export const conversationPatchSchema = z
       .max(MAX_NATIVE_CONTEXT_PATCH_ITEMS)
       .optional(),
     delegations: z.array(roleDelegationSummarySchema).max(MAX_DELEGATION_PATCH_ITEMS).optional(),
+    terminalPreStartDelegations: z
+      .array(roleDelegationSummarySchema)
+      .max(MAX_DELEGATION_PATCH_ITEMS)
+      .optional(),
     sessionControlActions: z
       .array(sessionControlActionSummarySchema)
       .max(SESSION_CONTROL_PATCH_ACTIONS_MAX_ITEMS)

@@ -6,6 +6,7 @@ import {
   desc,
   eq,
   getTableColumns,
+  gt,
   gte,
   inArray,
   isNull,
@@ -48,6 +49,7 @@ import {
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
 import { appendAgentEvent } from './agent-event-journal.js'
+import { hasCompletedRunOutput } from './conversation-output-snapshots.js'
 import { refreshNativeSessionMetadata } from './native-presence-metadata.js'
 import {
   collaborationTasks,
@@ -204,6 +206,87 @@ export function selectForkSource(
       isConversationBackgroundReport(selected)
     )
       throw new Error('Only a completed Agent message can be forked.')
+    if (selected.runId) {
+      const owningRun = database
+        .select({
+          status: agentRuns.status,
+          nativeOutcome: agentRuns.nativeOutcome,
+        })
+        .from(agentRuns)
+        .where(eq(agentRuns.id, selected.runId))
+        .get()
+      if (
+        !owningRun ||
+        owningRun.status !== 'completed' ||
+        (owningRun.nativeOutcome !== null &&
+          (owningRun.nativeOutcome !== 'completed' ||
+            !hasCompletedRunOutput(database, selected.runId)))
+      ) {
+        throw new Error('Only a completed Agent message can be forked.')
+      }
+      const laterAssistantSegment = database
+        .select({ id: conversationMessages.id })
+        .from(conversationMessages)
+        .where(
+          and(
+            eq(conversationMessages.sessionId, sourceSessionId),
+            eq(conversationMessages.runId, selected.runId),
+            eq(conversationMessages.role, 'assistant'),
+            eq(conversationMessages.isVisible, true),
+            gt(conversationMessages.sequence, selected.sequence),
+          ),
+        )
+        .limit(1)
+        .get()
+      if (laterAssistantSegment)
+        throw new Error('Only the final completed reply of a steered turn can be forked.')
+      const selectedCut = database
+        .select({
+          ordinal: conversationOutputSnapshots.ordinal,
+          frozen: conversationOutputSnapshots.frozen,
+          prefixChars: conversationOutputSnapshots.prefixChars,
+        })
+        .from(conversationOutputSnapshots)
+        .where(eq(conversationOutputSnapshots.sourceMessageId, selected.id))
+        .get()
+      if (selectedCut) {
+        const hasPrefixMismatchReset = Boolean(
+          database
+            .select({ ordinal: conversationOutputSnapshots.ordinal })
+            .from(conversationOutputSnapshots)
+            .where(
+              and(
+                eq(conversationOutputSnapshots.runId, selected.runId),
+                lte(conversationOutputSnapshots.ordinal, selectedCut.ordinal),
+                sql`${conversationOutputSnapshots.prefixChars} < 0`,
+              ),
+            )
+            .limit(1)
+            .get(),
+        )
+        if (hasPrefixMismatchReset) {
+          throw new Error(
+            'A steered turn whose authoritative answer revised earlier text cannot be forked.',
+          )
+        }
+        if (selectedCut.frozen) {
+          const laterCut = database
+            .select({ ordinal: conversationOutputSnapshots.ordinal })
+            .from(conversationOutputSnapshots)
+            .where(
+              and(
+                eq(conversationOutputSnapshots.runId, selected.runId),
+                gt(conversationOutputSnapshots.ordinal, selectedCut.ordinal),
+              ),
+            )
+            .limit(1)
+            .get()
+          if (laterCut) {
+            throw new Error('Only the final completed reply of a steered turn can be forked.')
+          }
+        }
+      }
+    }
     // A Steer User is appended after the root assistant's reserved sequence.
     // The selected complete answer includes those inputs, so its frozen bundle
     // extends through its own last User and never through a later Run's answer.
@@ -293,7 +376,12 @@ export function selectForkSource(
       .orderBy(desc(conversationMessages.sequence))
       .limit(1)
       .get()
-    if (!result?.run.nativeSessionId || !result.run.nativeTurnId || !result.run.nativeOutcome) {
+    if (
+      !result?.run.nativeSessionId ||
+      !result.run.nativeTurnId ||
+      result.run.status !== 'completed' ||
+      (result.run.nativeOutcome !== null && result.run.nativeOutcome !== 'completed')
+    ) {
       const label =
         leadAgentId === 'claude' ? 'Claude' : leadAgentId === 'codex' ? 'Codex' : 'Antigravity'
       throw new Error(
@@ -473,22 +561,71 @@ export function forkResponse(
   runId: string,
   throughSequence: number,
 ): { responseHash: string; sequence: number; deliveryCursor: number } {
-  const row = database
-    .select({ content: conversationMessages.content, sequence: conversationMessages.sequence })
-    .from(conversationMessages)
-    .where(
-      and(
-        eq(conversationMessages.runId, runId),
-        eq(conversationMessages.role, 'assistant'),
-        eq(conversationMessages.isVisible, true),
-        eq(conversationMessages.state, 'complete'),
-        lte(conversationMessages.sequence, throughSequence),
-      ),
+  const cuts = database
+    .select({
+      ordinal: conversationOutputSnapshots.ordinal,
+      sourceMessageId: conversationOutputSnapshots.sourceMessageId,
+      seamChars: conversationOutputSnapshots.seamChars,
+      content: conversationMessages.content,
+      sequence: conversationMessages.sequence,
+      isVisible: conversationMessages.isVisible,
+      state: conversationMessages.state,
+    })
+    .from(conversationOutputSnapshots)
+    .leftJoin(
+      conversationMessages,
+      eq(conversationOutputSnapshots.sourceMessageId, conversationMessages.id),
     )
-    .orderBy(desc(conversationMessages.sequence))
-    .limit(1)
-    .get()
-  if (!row) throw new Error('The completed native response is unavailable at the selected cutoff.')
+    .where(eq(conversationOutputSnapshots.runId, runId))
+    .orderBy(asc(conversationOutputSnapshots.ordinal))
+    .all()
+  let fullContent = ''
+  let lastRowSequence: number | undefined
+  if (cuts.length > 0) {
+    let emittedAny = false
+    for (const cut of cuts) {
+      if (cut.sequence !== null && cut.sequence > throughSequence) break
+      if (emittedAny && cut.seamChars > 0) {
+        fullContent += '\n'.repeat(cut.seamChars)
+      }
+      if (
+        cut.sourceMessageId &&
+        cut.isVisible &&
+        cut.state === 'complete' &&
+        cut.content !== null
+      ) {
+        fullContent += cut.content
+        lastRowSequence = cut.sequence ?? lastRowSequence
+        emittedAny = true
+      }
+    }
+  } else {
+    const rows = database
+      .select({
+        content: conversationMessages.content,
+        sequence: conversationMessages.sequence,
+      })
+      .from(conversationMessages)
+      .where(
+        and(
+          eq(conversationMessages.runId, runId),
+          eq(conversationMessages.role, 'assistant'),
+          eq(conversationMessages.isVisible, true),
+          eq(conversationMessages.state, 'complete'),
+          lte(conversationMessages.sequence, throughSequence),
+        ),
+      )
+      .orderBy(asc(conversationMessages.sequence))
+      .all()
+    const lastRow = rows.at(-1)
+    if (lastRow) {
+      fullContent = rows.map((row) => row.content).join('')
+      lastRowSequence = lastRow.sequence
+    }
+  }
+  if (lastRowSequence === undefined)
+    throw new Error('The completed native response is unavailable at the selected cutoff.')
+  const lastRow = { sequence: lastRowSequence }
   const cursor = database.get<{ sequence: number }>(sql`
     SELECT max(sequence) AS sequence FROM ${conversationMessages}
     WHERE session_id=(SELECT session_id FROM ${agentRuns} WHERE id=${runId})
@@ -501,8 +638,8 @@ export function forkResponse(
   if (cursor?.sequence === undefined || cursor.sequence === null)
     throw new Error('The source native delivery cursor is unavailable.')
   return {
-    responseHash: createHash('sha256').update(row.content).digest('hex'),
-    sequence: Math.max(row.sequence, cursor.sequence),
+    responseHash: createHash('sha256').update(fullContent).digest('hex'),
+    sequence: Math.max(lastRow.sequence, cursor.sequence),
     deliveryCursor: cursor.sequence,
   }
 }
@@ -680,7 +817,7 @@ export function commitFork(
     const messageSet = new Set(messageIds)
     const runPredicate = and(
       eq(agentRuns.sessionId, source.id),
-      sql`NOT EXISTS (SELECT 1 FROM ${conversationMessages} m WHERE m.run_id=${agentRuns.id} AND m.role='assistant' AND m.sequence>${prepared.sequence}) AND (EXISTS (SELECT 1 FROM ${conversationMessages} m WHERE m.run_id = ${agentRuns.id} AND m.sequence <= ${prepared.sequence}) OR (${agentRuns.userMessageId} IN (SELECT id FROM ${conversationMessages} WHERE session_id=${source.id} AND sequence<=${prepared.sequence}) AND ${agentRuns.createdAt} < ${messages.at(-1)?.updatedAt ?? now} AND NOT EXISTS (SELECT 1 FROM ${conversationMessages} m WHERE m.run_id=${agentRuns.id} AND m.role='assistant' AND m.sequence>${prepared.sequence})))`,
+      sql`NOT EXISTS (SELECT 1 FROM ${conversationMessages} m WHERE m.run_id=${agentRuns.id} AND m.is_visible=1 AND m.sequence>${prepared.sequence}) AND (EXISTS (SELECT 1 FROM ${conversationMessages} m WHERE m.run_id = ${agentRuns.id} AND m.sequence <= ${prepared.sequence}) OR (${agentRuns.userMessageId} IN (SELECT id FROM ${conversationMessages} WHERE session_id=${source.id} AND sequence<=${prepared.sequence}) AND ${agentRuns.createdAt} < ${messages.at(-1)?.updatedAt ?? now} AND NOT EXISTS (SELECT 1 FROM ${conversationMessages} m WHERE m.run_id=${agentRuns.id} AND m.is_visible=1 AND m.sequence>${prepared.sequence})))`,
     )
     preflight(agentRuns, runPredicate)
     const runs = bound(
@@ -750,7 +887,8 @@ export function commitFork(
         const base = collaborationTurnAuthorizationSchema.parse(JSON.parse(row.authorizationJson))
         const run = runById.get(row.runId)
         const effective =
-          run?.status === 'completed' && run.nativeOutcome === 'completed'
+          run?.status === 'completed' &&
+          (run.nativeOutcome === 'completed' || run.nativeOutcome === null)
             ? authorizationForRun?.(row.runId)
             : undefined
         const appended = effective && effective.inputSequence > base.inputSequence
@@ -826,21 +964,22 @@ export function commitFork(
               .all(),
         )
       : []
+    const outputSnapshotPredicate = and(
+      inArray(conversationOutputSnapshots.runId, runIds),
+      lte(conversationOutputSnapshots.afterSequence, prepared.sequence),
+    )
     const outputSnapshotRows = runIds.length
-      ? readBounded(
-          conversationOutputSnapshots,
-          inArray(conversationOutputSnapshots.runId, runIds),
-          () =>
-            database
-              .select()
-              .from(conversationOutputSnapshots)
-              .where(inArray(conversationOutputSnapshots.runId, runIds))
-              .orderBy(
-                asc(conversationOutputSnapshots.runId),
-                asc(conversationOutputSnapshots.ordinal),
-              )
-              .limit(MAX_ENTITIES + 1)
-              .all(),
+      ? readBounded(conversationOutputSnapshots, outputSnapshotPredicate, () =>
+          database
+            .select()
+            .from(conversationOutputSnapshots)
+            .where(outputSnapshotPredicate)
+            .orderBy(
+              asc(conversationOutputSnapshots.runId),
+              asc(conversationOutputSnapshots.ordinal),
+            )
+            .limit(MAX_ENTITIES + 1)
+            .all(),
         )
       : []
     const identity = (
@@ -1502,31 +1641,66 @@ export function commitFork(
         })
         .run()
     for (const row of messages) {
-      if (!isConversationBackgroundReport(row) || row.state !== 'complete') continue
-      const body = database
-        .select()
-        .from(conversationBodyInputs)
-        .where(eq(conversationBodyInputs.id, row.id))
-        .get()
-      if (
-        body?.committedMessageId !== row.id ||
-        !body.sealed ||
-        !body.hash ||
-        body.purpose !== 'answer'
-      )
-        throw new Error('The background update body is outside the frozen Fork history.')
-      const copied = remapDocument({
-        id: body.id,
-        sha256: body.hash,
-        bytes: body.bytes,
-        chars: body.chars,
-      })
-      if (!copied) throw new Error('The background update body could not be copied.')
-      database
-        .update(conversationBodyInputs)
-        .set({ committedMessageId: copied.id })
-        .where(eq(conversationBodyInputs.id, copied.id))
-        .run()
+      if (row.state !== 'complete') continue
+      if (isConversationBackgroundReport(row)) {
+        const body = database
+          .select()
+          .from(conversationBodyInputs)
+          .where(eq(conversationBodyInputs.id, row.id))
+          .get()
+        if (
+          body?.committedMessageId !== row.id ||
+          !body.sealed ||
+          !body.hash ||
+          body.purpose !== 'answer'
+        )
+          throw new Error('The background update body is outside the frozen Fork history.')
+        const copied = remapDocument({
+          id: body.id,
+          sha256: body.hash,
+          bytes: body.bytes,
+          chars: body.chars,
+        })
+        if (!copied) throw new Error('The background update body could not be copied.')
+        database
+          .update(conversationBodyInputs)
+          .set({ committedMessageId: copied.id })
+          .where(eq(conversationBodyInputs.id, copied.id))
+          .run()
+      } else if (row.role === 'assistant' && row.runId && runSet.has(row.runId)) {
+        const segBody = database
+          .select()
+          .from(conversationBodyInputs)
+          .where(
+            and(
+              eq(conversationBodyInputs.sessionId, source.id),
+              eq(conversationBodyInputs.committedMessageId, row.id),
+              eq(conversationBodyInputs.sourceRunId, row.runId),
+              eq(conversationBodyInputs.sealed, true),
+            ),
+          )
+          .orderBy(desc(conversationBodyInputs.updatedAt), desc(conversationBodyInputs.createdAt))
+          .limit(1)
+          .get()
+        if (segBody?.hash) {
+          const copied = remapDocument({
+            id: segBody.id,
+            sha256: segBody.hash,
+            bytes: segBody.bytes,
+            chars: segBody.chars,
+          })
+          if (copied) {
+            database
+              .update(conversationBodyInputs)
+              .set({
+                committedMessageId: forkId(sessionId, 'message', row.id),
+                sourceRunId: identity('run', row.runId),
+              })
+              .where(eq(conversationBodyInputs.id, copied.id))
+              .run()
+          }
+        }
+      }
     }
     for (const row of outputSnapshotRows) {
       if (
@@ -1543,7 +1717,10 @@ export function commitFork(
           sessionId,
           runId: identity('run', row.runId),
           afterMessageId: identity('message', row.afterMessageId),
-          sourceMessageId: row.sourceMessageId ? identity('message', row.sourceMessageId) : null,
+          sourceMessageId:
+            row.sourceMessageId && messageSet.has(row.sourceMessageId)
+              ? identity('message', row.sourceMessageId)
+              : null,
         })
         .run()
     }

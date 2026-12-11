@@ -1,3 +1,4 @@
+import { and, asc, eq } from 'drizzle-orm'
 import { createHash, randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 
@@ -11,6 +12,7 @@ import {
 } from '@pact/contracts'
 
 import { PactDatabase } from './pact-database.js'
+import { conversationMessages, conversationOutputSnapshots } from './schema/index.js'
 
 const settings: DefaultSessionSettings = {
   lead: { agentId: 'codex', model: null, effort: null },
@@ -204,13 +206,47 @@ export async function createQueueFixture(filePath = ':memory:', directoryPath = 
     repo().recordQueuedSteerConsumption(proof(run), request.inputId)
     return request
   }
-  const finish = (run: QueueRootRun) => {
+  const finish = (run: QueueRootRun, finalText = 'Full final response.') => {
+    const cuts = db.drizzle
+      .select({
+        ordinal: conversationOutputSnapshots.ordinal,
+        sourceMessageId: conversationOutputSnapshots.sourceMessageId,
+        prefixChars: conversationOutputSnapshots.prefixChars,
+        seamChars: conversationOutputSnapshots.seamChars,
+        frozen: conversationOutputSnapshots.frozen,
+      })
+      .from(conversationOutputSnapshots)
+      .where(eq(conversationOutputSnapshots.runId, run.id))
+      .orderBy(asc(conversationOutputSnapshots.ordinal))
+      .all()
+    const latestCut = cuts.at(-1)
+    let completedText = finalText
+    if (latestCut && latestCut.prefixChars > 0) {
+      const priorParts: string[] = []
+      for (const cut of cuts) {
+        if (!cut.frozen || !cut.sourceMessageId) continue
+        const row = db.drizzle
+          .select({ content: conversationMessages.content })
+          .from(conversationMessages)
+          .where(
+            and(
+              eq(conversationMessages.id, cut.sourceMessageId),
+              eq(conversationMessages.runId, run.id),
+            ),
+          )
+          .get()
+        if (cut.seamChars > 0) priorParts.push('\n'.repeat(cut.seamChars))
+        if (row?.content) priorParts.push(row.content)
+      }
+      const prefix = priorParts.join('')
+      completedText = `${prefix}${'\n'.repeat(latestCut.seamChars || 2)}${finalText}`
+    }
     repo().applyEvent(sessionId, run.id, {
       type: 'text.completed',
       agentId: 'codex',
       turnId: run.nativeTurnId,
       outputId: 'answer',
-      text: 'Full final response.',
+      text: completedText,
     })
     repo().recordNativeEvidence({
       kind: 'ended',

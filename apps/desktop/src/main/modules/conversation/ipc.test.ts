@@ -112,7 +112,6 @@ function patch(sessionId: string): ConversationPatch {
       {
         mode: 'replace',
         text: 'Transcript body',
-        hasActivities: false,
         hasComments: false,
         message: {
           id: randomUUID(),

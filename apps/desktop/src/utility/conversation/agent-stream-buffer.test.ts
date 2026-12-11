@@ -157,7 +157,6 @@ describe('AgentStreamBuffer', () => {
         value.messages = Array.from({ length: 4 }, (_, sequence) => ({
           mode: 'replace',
           text: 'a'.repeat(15 * 1024),
-          hasActivities: false,
           hasComments: false,
           message: {
             id: randomUUID(),

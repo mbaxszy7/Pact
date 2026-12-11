@@ -104,7 +104,6 @@ function makePatch(
         mode,
         text,
         ...(previousRevision !== undefined ? { previousRevision } : {}),
-        hasActivities: false,
         hasComments: false,
       },
     ],

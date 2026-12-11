@@ -201,7 +201,6 @@ function makeMessagePage(
     messages: messages.map((message) => ({
       kind: 'complete' as const,
       message,
-      hasActivities: false,
       hasComments: false,
       bodyBytes: new TextEncoder().encode(message.content).byteLength,
       bodyChars: message.content.length,

@@ -237,7 +237,6 @@ function makeBasePatch(sessionId: string, text: string): ConversationPatch {
         mode: 'append',
         previousRevision: 11,
         text,
-        hasActivities: false,
         hasComments: false,
       },
     ],
@@ -406,7 +405,6 @@ describe('Wire-protocol byte budgets (Iteration A M5 gate)', () => {
         mode: 'append' as const,
         previousRevision: 11,
         text: idx < 3 ? 'x'.repeat(16 * 1024) : '',
-        hasActivities: false,
         hasComments: false,
       })),
     }
@@ -449,7 +447,6 @@ describe('Wire-protocol byte budgets (Iteration A M5 gate)', () => {
         mode: 'append' as const,
         previousRevision: 12,
         text: '"\\'.repeat(4500), // 9,000 chars each, but 18,000 JSON bytes each -> > 72 KiB total
-        hasActivities: false,
         hasComments: false,
       })),
     }
@@ -983,7 +980,6 @@ describe('Wire-protocol byte budgets (Iteration A M5 gate)', () => {
         {
           mode: 'replace',
           text: 'M'.repeat(40_000),
-          hasActivities: false,
           hasComments: false,
           message: {
             id: userMessageId,
@@ -1260,7 +1256,16 @@ describe('Wire-protocol byte budgets (Iteration A M5 gate)', () => {
         mode: 'append' as const,
         previousRevision: 3,
         text: 'd'.repeat(8 * 1024),
-        hasActivities: true,
+        workLogSummary: {
+          segmentOrdinal: idx,
+          toolSteps: 12,
+          failedSteps: 1,
+          interruptedSteps: 0,
+          hasThinking: true,
+          startedAt: fixedTimestamp,
+          endedAt: fixedTimestamp,
+          latestTitle: 'Run pnpm test',
+        },
         hasComments: false,
       })),
     }

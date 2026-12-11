@@ -559,7 +559,7 @@ export interface ConversationRepositoryHost {
       responseMessageId?: string | null
       workflowTaskId?: string | null
       collaborationPlanVersion?: number | null
-      outputSnapshotsJson?: string | null
+      steerSummaryJson?: string | null
     },
   ): AgentRun
   rebuildOperations(sessionId: string): PendingNativeRebuild[]

@@ -63,7 +63,7 @@ test(
       expect(firstPage.bytes).toBeLessThanOrEqual(CONVERSATION_PAGE_BYTES)
       expect(firstPage.hasOlder).toBe(true)
 
-      await window.getByRole('button', { name: 'Show work log' }).click()
+      await window.locator('[data-pact-work-log-segment="0"] > button').click()
       await expect(window.getByText('Showing the latest 50 steps.')).toBeVisible()
       await expect(window.getByText('Step 10', { exact: true })).toBeVisible()
       await expect(window.getByText('Step 9', { exact: true })).toHaveCount(0)

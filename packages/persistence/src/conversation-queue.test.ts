@@ -350,7 +350,7 @@ describe('Steer receipts against the original native execution', () => {
     value.finish(root)
     value.repo.recordNativeEffects(root.id, 'settled')
     expect(operation(value, request.operationId).state).toBe('accepted')
-    expect(value.repo.findRun(root.id)?.outputSnapshots?.settled).toBe(false)
+    expect(value.repo.findRun(root.id)?.steerSummary?.settled).toBe(false)
     expect(value.repo.unresolvedSteerInputs(root.id).map((item) => item.inputId)).toEqual([
       request.inputId,
     ])
@@ -360,7 +360,7 @@ describe('Steer receipts against the original native execution', () => {
     value.repo.recordQueuedSteerConsumption(value.proof(root), request.inputId)
     expect(operation(value, request.operationId).state).toBe('consumed')
     expect(value.repo.unresolvedSteerInputs(root.id)).toEqual([])
-    expect(value.repo.findRun(root.id)?.outputSnapshots?.settled).toBe(true)
+    expect(value.repo.findRun(root.id)?.steerSummary?.settled).toBe(true)
   })
 
   it('makes event-before-ACK consumption and duplicate recovery idempotent', async () => {
@@ -397,7 +397,7 @@ describe('Steer receipts against the original native execution', () => {
       expect(operation(value, request.operationId).state).toBe(
         phase === 'accepted' ? 'accepted' : 'unknown',
       )
-      expect(value.repo.findRun(root.id)?.outputSnapshots?.settled ?? false).toBe(false)
+      expect(value.repo.findRun(root.id)?.steerSummary?.settled ?? false).toBe(false)
       const newer = value.root(),
         newerBefore = value.repo.findRun(newer.id)
       expect(() =>
@@ -477,108 +477,80 @@ describe('Steer receipts against the original native execution', () => {
   })
 })
 
-describe('settled snapshot projection and independent live preservation', () => {
-  it('reopens frozen sources when a late native effects observation becomes unknown', async () => {
+describe('segmented steer projection and permanent pre-steer visibility', () => {
+  it('keeps pre-steer segment visible in place and tracks steerSummary.settled across native effect transitions', async () => {
     const value = await fixture(),
       root = value.root()
     value.consume(root)
     value.finish(root)
-    expect(value.repo.findRun(root.id)?.outputSnapshots?.settled).toBe(false)
+    expect(value.repo.findRun(root.id)?.steerSummary?.settled).toBe(false)
     value.repo.recordNativeEffects(root.id, 'settled')
-    expect(value.repo.findRun(root.id)?.outputSnapshots?.settled).toBe(true)
-    const expanded = value.page({ snapshotView: { runId: root.id, mode: 'expanded' } }),
-      source = completeMessage(
-        expanded.messages.find(({ message }) => message.outputSnapshot?.canonical === false),
-      ),
-      hash = queueBodyHash(source.content)
-    expect(value.page().messages.some(({ message }) => message.id === source.id)).toBe(false)
+    expect(value.repo.findRun(root.id)?.steerSummary).toMatchObject({
+      settled: true,
+      activeSegmentOrdinal: 1,
+      hasActiveSegmentBody: true,
+    })
+    const segments = value
+      .page()
+      .messages.filter(({ message }) => message.runId === root.id && message.role === 'assistant')
+      .map((entry) => completeMessage(entry))
+    expect(segments).toHaveLength(2)
+    expect(segments[0]).toMatchObject({
+      content: 'Initial response.',
+      state: 'complete',
+      segmentOrdinal: 0,
+      segmentFrozen: true,
+    })
+    expect(segments[1]).toMatchObject({
+      content: 'Full final response.',
+      state: 'complete',
+      segmentOrdinal: 1,
+    })
+    const hash = queueBodyHash(segments[0]!.content)
     const reversal = value.repo.recordNativeEffects(root.id, 'unknown')
-    expect(reversal.runs?.find((run) => run.id === root.id)?.outputSnapshots?.settled).toBe(false)
-    const recovered = completeMessage(
-      value.page().messages.find(({ message }) => message.id === source.id),
+    expect(reversal.runs?.find((run) => run.id === root.id)?.steerSummary?.settled).toBe(false)
+    const afterReversal = completeMessage(
+      value.page().messages.find(({ message }) => message.id === segments[0]!.id),
     )
-    expect(queueBodyHash(recovered.content)).toBe(hash)
-    expect(recovered.outputSnapshot?.canonical).toBe(false)
+    expect(queueBodyHash(afterReversal.content)).toBe(hash)
+    expect(afterReversal.segmentFrozen).toBe(true)
     value.repo.recordNativeEffects(root.id, 'settled')
-    expect(value.page().messages.some(({ message }) => message.id === source.id)).toBe(false)
+    expect(value.repo.findRun(root.id)?.steerSummary?.settled).toBe(true)
+    expect(value.page().messages.some(({ message }) => message.id === segments[0]!.id)).toBe(true)
   })
 
-  it('keeps historical Run A expanded independently of live preserved Run B', async () => {
+  it('keeps segments from multiple steered Runs independently visible in chronological order', async () => {
     const value = await fixture(),
       a = value.root()
     value.consume(a, 'A supplement')
-    value.finish(a)
+    value.finish(a, 'Run A post-steer reply.')
     value.repo.recordNativeEffects(a.id, 'settled')
-    const aSource = completeMessage(
-      value
-        .page({ snapshotView: { runId: a.id, mode: 'expanded' } })
-        .messages.find(({ message }) => message.outputSnapshot?.canonical === false),
-    )
     const b = value.root()
     value.consume(b, 'B supplement')
-    value.finish(b)
+    value.finish(b, 'Run B post-steer reply.')
     value.repo.recordNativeEffects(b.id, 'settled')
-    const both = value.page({
-      snapshotView: { runId: a.id, mode: 'expanded' },
-      preserveRunId: b.id,
-    })
-    expect(both.messages.some(({ message }) => message.id === aSource.id)).toBe(true)
-    expect(
-      both.messages.some(
-        ({ message }) => message.runId === b.id && message.outputSnapshot?.canonical === false,
-      ),
-    ).toBe(true)
-    expect(both.preserveRunId).toBe(b.id)
-    const foldedB = value.page({ snapshotView: { runId: a.id, mode: 'expanded' } })
-    expect(foldedB.messages.some(({ message }) => message.id === aSource.id)).toBe(true)
-    expect(
-      foldedB.messages.some(
-        ({ message }) => message.runId === b.id && message.outputSnapshot?.canonical === false,
-      ),
-    ).toBe(false)
-    expect(
-      queueBodyHash(
-        completeMessage(foldedB.messages.find(({ message }) => message.id === aSource.id)).content,
-      ),
-    ).toBe(queueBodyHash(aSource.content))
-    expect(
-      value.page().messages.some(({ message }) => message.outputSnapshot?.canonical === false),
-    ).toBe(false)
+
+    const visible = value.page().messages.map((entry) => completeMessage(entry))
+    const aSegments = visible.filter((m) => m.runId === a.id && m.role === 'assistant')
+    const bSegments = visible.filter((m) => m.runId === b.id && m.role === 'assistant')
+    expect(aSegments.map((m) => [m.segmentOrdinal, m.content])).toEqual([
+      [0, 'Initial response.'],
+      [1, 'Run A post-steer reply.'],
+    ])
+    expect(bSegments.map((m) => [m.segmentOrdinal, m.content])).toEqual([
+      [0, 'Initial response.'],
+      [1, 'Run B post-steer reply.'],
+    ])
+    expect(visible.every((m) => m.state === 'complete')).toBe(true)
   })
 
-  it('does not allow a preserved Run to expose a source owned by another Session', async () => {
-    const owner = await fixture(),
-      root = owner.root()
-    owner.consume(root)
-    const sessionId = randomUUID()
-    owner.db.sessionRepository.create(
-      {
-        id: sessionId,
-        projectId: owner.db.sessionRepository.find(owner.sessionId)!.projectId,
-        title: 'Another Session in the same database',
-        createdAt: new Date().toISOString(),
-      },
-      owner.db.sessionRepository.findSettingsRevision(owner.sessionId, 1)!,
-    )
-    expect(() =>
-      owner.repo.readPage({ scope: 'messages', sessionId, preserveRunId: root.id }),
-    ).toThrow(/unavailable in this Session/)
-    expect(() =>
-      owner.repo.readPage({
-        scope: 'messages',
-        sessionId,
-        snapshotView: { runId: root.id, mode: 'expanded' },
-      }),
-    ).toThrow(/unavailable/)
-  })
-
-  it('settles hidden pre-steer output snapshot rows out of streaming on replacement and turn completion', async () => {
+  it('seals pre-steer segments in place as complete and strips cumulative prefix without duplication across multiple steers', async () => {
     const value = await fixture(),
       root = value.root()
 
-    // First steer freezes the initial streaming row; post-steer delta replaces it.
+    // First steer freezes the initial streaming segment in place as complete.
     value.consume(root, 'First steer')
-    const delta1Patch = value.repo.applyEvent(value.sessionId, root.id, {
+    value.repo.applyEvent(value.sessionId, root.id, {
       type: 'text.delta',
       agentId: 'codex',
       turnId: root.nativeTurnId,
@@ -591,6 +563,7 @@ describe('settled snapshot projection and independent live preservation', () => 
         id: conversationMessages.id,
         isVisible: conversationMessages.isVisible,
         state: conversationMessages.state,
+        content: conversationMessages.content,
         sequence: conversationMessages.sequence,
       })
       .from(conversationMessages)
@@ -601,17 +574,18 @@ describe('settled snapshot projection and independent live preservation', () => 
       .toSorted((a, b) => a.sequence - b.sequence)
 
     expect(rowsAfterFirstSteer).toHaveLength(2)
-    expect(rowsAfterFirstSteer[0]).toMatchObject({ isVisible: false, state: 'incomplete' })
-    expect(rowsAfterFirstSteer[1]).toMatchObject({ isVisible: true, state: 'streaming' })
-    expect(
-      delta1Patch.messages.find((change) => change.message.id === rowsAfterFirstSteer[0]!.id)
-        ?.message,
-    ).toMatchObject({
-      state: 'incomplete',
-      outputSnapshot: expect.objectContaining({ frozen: true, canonical: false }),
+    expect(rowsAfterFirstSteer[0]).toMatchObject({
+      isVisible: true,
+      state: 'complete',
+      content: 'Initial response.',
+    })
+    expect(rowsAfterFirstSteer[1]).toMatchObject({
+      isVisible: true,
+      state: 'streaming',
+      content: 'After first steer.',
     })
 
-    // Second steer freezes the second streaming row; simulate a legacy lingering hidden streaming row too.
+    // Second steer freezes the second segment in place and opens segment 2.
     value.consume(root, 'Second steer')
     value.repo.applyEvent(value.sessionId, root.id, {
       type: 'text.delta',
@@ -620,13 +594,8 @@ describe('settled snapshot projection and independent live preservation', () => 
       outputId: 'answer',
       text: '\n\nAfter second steer.',
     })
-    value.db.drizzle
-      .update(conversationMessages)
-      .set({ state: 'streaming' })
-      .where(eq(conversationMessages.id, rowsAfterFirstSteer[0]!.id))
-      .run()
 
-    value.finish(root)
+    value.finish(root, 'After second steer.')
     value.repo.recordNativeEffects(root.id, 'settled')
 
     const rowsAfterCompletion = value.db.drizzle
@@ -634,6 +603,7 @@ describe('settled snapshot projection and independent live preservation', () => 
         id: conversationMessages.id,
         isVisible: conversationMessages.isVisible,
         state: conversationMessages.state,
+        content: conversationMessages.content,
         sequence: conversationMessages.sequence,
       })
       .from(conversationMessages)
@@ -644,10 +614,26 @@ describe('settled snapshot projection and independent live preservation', () => 
       .toSorted((a, b) => a.sequence - b.sequence)
 
     expect(rowsAfterCompletion).toHaveLength(3)
-    expect(rowsAfterCompletion[0]).toMatchObject({ isVisible: false, state: 'incomplete' })
-    expect(rowsAfterCompletion[1]).toMatchObject({ isVisible: false, state: 'incomplete' })
-    expect(rowsAfterCompletion[2]).toMatchObject({ isVisible: true, state: 'complete' })
+    expect(rowsAfterCompletion[0]).toMatchObject({
+      isVisible: true,
+      state: 'complete',
+      content: 'Initial response.',
+    })
+    expect(rowsAfterCompletion[1]).toMatchObject({
+      isVisible: true,
+      state: 'complete',
+      content: 'After first steer.',
+    })
+    expect(rowsAfterCompletion[2]).toMatchObject({
+      isVisible: true,
+      state: 'complete',
+      content: 'After second steer.',
+    })
     expect(rowsAfterCompletion.some((row) => row.state === 'streaming')).toBe(false)
-    expect(value.repo.findRun(root.id)?.outputSnapshots?.settled).toBe(true)
+    expect(value.repo.findRun(root.id)?.steerSummary).toMatchObject({
+      settled: true,
+      activeSegmentOrdinal: 2,
+      hasActiveSegmentBody: true,
+    })
   })
 })

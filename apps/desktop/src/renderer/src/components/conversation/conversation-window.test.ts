@@ -12,6 +12,7 @@ import type {
 import { CONVERSATION_WINDOW_MESSAGES, conversationPatchSchema } from '@pact/contracts'
 
 import {
+  activitySegmentKey,
   mergeActivityPage,
   mergeConversationPatch,
   mergeMessagePage,
@@ -144,8 +145,10 @@ const sessionId = crypto.randomUUID()
 const incarnation = crypto.randomUUID()
 const timestamp = '2026-09-26T00:00:00.000Z'
 
-it('requests authoritative history again when settled output becomes uncertain without replacing frozen facts', () => {
+it('keeps pre-steer frozen segment visible alongside post-steer segment across settled transitions', () => {
   const user = message(0),
+    frozen = message(1, 'Frozen response'),
+    steerUser = message(2, 'Follow-up steer'),
     answer = message(3, 'Complete answer')
   const run: AgentRun = {
     id: crypto.randomUUID(),
@@ -158,23 +161,22 @@ it('requests authoritative history again when settled output becomes uncertain w
     model: null,
     effort: null,
     nativeEffectsState: 'settled',
-    outputSnapshots: {
-      count: 2,
-      lastInputMessageId: crypto.randomUUID(),
-      lastInputSequence: 2,
+    steerSummary: {
       settled: true,
+      lastInputMessageId: steerUser.id,
+      lastInputSequence: 2,
+      activeSegmentOrdinal: 1,
+      hasActiveSegmentBody: true,
     },
     createdAt: timestamp,
     updatedAt: timestamp,
   }
+  frozen.runId = run.id
+  frozen.segmentOrdinal = 0
+  frozen.segmentFrozen = true
   answer.runId = run.id
-  answer.outputSnapshot = {
-    ordinal: 1,
-    frozen: false,
-    canonical: true,
-    order: { sequence: 3, rank: 1, id: answer.id },
-  }
-  const initial = page([user, answer])
+  answer.segmentOrdinal = 1
+  const initial = page([user, frozen, steerUser, answer])
   initial.runs = [run]
   const current = windowFromPage(initial)
   const update = patch(2)
@@ -182,32 +184,22 @@ it('requests authoritative history again when settled output becomes uncertain w
     {
       ...run,
       nativeEffectsState: 'unknown',
-      outputSnapshots: { ...run.outputSnapshots!, settled: false },
+      steerSummary: { ...run.steerSummary!, settled: false },
     },
   ]
   const changed = mergeConversationPatch(current, update)
-  expect(changed.resyncMessages).toBe(true)
+  expect(changed.window.view.messages.map((item) => item.id)).toEqual([
+    user.id,
+    frozen.id,
+    steerUser.id,
+    answer.id,
+  ])
+  expect(changed.window.view.messages.find((item) => item.id === frozen.id)?.content).toBe(
+    'Frozen response',
+  )
   expect(changed.window.view.messages.find((item) => item.id === answer.id)?.content).toBe(
     'Complete answer',
   )
-  const frozen = message(1, 'Frozen response')
-  frozen.runId = run.id
-  frozen.outputSnapshot = {
-    ordinal: 0,
-    frozen: true,
-    canonical: false,
-    order: { sequence: 1, rank: 1, id: frozen.id },
-  }
-  const recovered = page([user, frozen, answer], { observationSequence: 2 })
-  recovered.runs = update.runs
-  const restored = mergeMessagePage(changed.window, recovered, 'around')
-  expect(restored.view.messages.map((item) => item.content)).toContain('Frozen response')
-  const canonical = page([user, answer], { observationSequence: 3 })
-  canonical.runs = [run]
-  const folded = mergeMessagePage(restored, canonical, 'around')
-  expect(folded.view.messages.map((item) => item.id)).toEqual([user.id, answer.id])
-  expect(folded.messageMeta[frozen.id]).toBeUndefined()
-  expect(frozen.content).toBe('Frozen response')
 })
 
 function message(sequence: number, content = `Message ${sequence}`): ConversationMessage {
@@ -255,7 +247,6 @@ function page(
     messages: messages.map((item) => ({
       kind: 'complete',
       message: item,
-      hasActivities: false,
       hasComments: false,
     })),
     runs: [],
@@ -328,7 +319,6 @@ function messageChange(
     mode,
     ...(text === undefined ? {} : { text }),
     ...(previousRevision === undefined ? {} : { previousRevision }),
-    hasActivities: false,
     hasComments: false,
   }
 }
@@ -365,7 +355,14 @@ describe('Conversation resident window', () => {
     initialPage.messages.push({
       kind: 'complete',
       message: nextUser,
-      hasActivities: true,
+      workLogSummary: {
+        segmentOrdinal: 0,
+        toolSteps: 1,
+        failedSteps: 0,
+        interruptedSteps: 0,
+        hasThinking: false,
+        startedAt: timestamp,
+      },
       hasComments: false,
     })
     const next: AgentRun = {
@@ -378,11 +375,17 @@ describe('Conversation resident window', () => {
     initialPage.runs.push(next)
     initialPage.header.latestRun = next
     const source = windowFromPage(initialPage)
-    source.activityView = {
-      runId: oldId,
-      manual: true,
-      truncated: false,
-      observation: source.view.observation,
+    const oldKey = activitySegmentKey(oldId, 0)
+    source.activitySegments = {
+      [oldKey]: {
+        key: oldKey,
+        runId: oldId,
+        segmentOrdinal: 0,
+        manual: true,
+        truncated: false,
+        observation: source.view.observation,
+        lastUsedAt: 1,
+      },
     }
     const activity: AgentActivity = {
       id: crypto.randomUUID(),
@@ -402,6 +405,7 @@ describe('Conversation resident window', () => {
       scope: 'activities',
       sessionId,
       runId: oldId,
+      segmentOrdinal: 0,
       observation: { incarnation, sequence: 1 },
       activities: [{ kind: 'complete', activity }],
       truncated: false,
@@ -410,21 +414,22 @@ describe('Conversation resident window', () => {
     update.runs = [next]
     update.latestRunId = nextId
     const retained = mergeConversationPatch(opened, update).window
-    expect(retained.activityView).toMatchObject({ runId: oldId, manual: true })
+    expect(retained.activitySegments[oldKey]).toMatchObject({ runId: oldId, manual: true })
     expect(retained.view.activities).toEqual([activity])
     expect(
       mergeActivityPage(retained, {
         scope: 'activities',
         sessionId,
         runId: nextId,
-        observation: { incarnation, sequence: 2 },
+        segmentOrdinal: 0,
+        observation: { incarnation: crypto.randomUUID(), sequence: 2 },
         activities: [],
         truncated: false,
       }),
     ).toBeUndefined()
     const around = withActivityRun(page([nextUser], { observationSequence: 3 }), nextId)
     const evicted = mergeMessagePage(retained, around, 'around')
-    expect(evicted.activityView).toBeUndefined()
+    expect(evicted.activitySegments[oldKey]).toBeUndefined()
     expect(evicted.view.activities).toEqual([])
     expect(evicted.activityMeta).toEqual({})
     expect(
@@ -432,6 +437,7 @@ describe('Conversation resident window', () => {
         scope: 'activities',
         sessionId,
         runId: oldId,
+        segmentOrdinal: 0,
         observation: { incarnation, sequence: 1 },
         activities: [{ kind: 'complete', activity }],
         truncated: false,
@@ -491,7 +497,7 @@ describe('Conversation resident window', () => {
       const next = mergeMessagePage(initial, updated, 'around')
       const expected = status === 'completed' ? 'completed' : 'failed'
       expect(next.view.activities).toHaveLength(1)
-      expect(next.activityView?.runId).toBe(runId)
+      expect(next.activitySegments[activitySegmentKey(runId, 0)]?.runId).toBe(runId)
       expect(next.view.activities[0]?.status).toBe(expected)
       expect(next.activityMeta[activityId]?.activity.status).toBe(expected)
       const reset = { ...updated, observation: { incarnation: crypto.randomUUID(), sequence: 1 } }
@@ -513,7 +519,6 @@ describe('Conversation resident window', () => {
           message: next,
           mode: 'replace',
           text: next.content,
-          hasActivities: false,
           hasComments: false,
         },
       ]),
@@ -761,7 +766,6 @@ describe('Conversation resident window', () => {
     const current = windowFromPage(page([oversized]))
     const metadataPatch = patch(2, [messageChange(oversized, 'metadata')])
     current.messageMeta[oversized.id] = {
-      hasActivities: false,
       hasComments: false,
       oversized: {
         kind: 'oversized',
@@ -772,7 +776,6 @@ describe('Conversation resident window', () => {
         contentBytes: 200_000,
         preview: 'Preview only',
         previewChars: 12,
-        hasActivities: false,
         hasComments: false,
       },
     }
@@ -789,7 +792,6 @@ describe('Conversation resident window', () => {
     const current = windowFromPage(page([oversized]))
     current.view.messages[0] = { ...oversized, content: '' }
     current.messageMeta[oversized.id] = {
-      hasActivities: false,
       hasComments: false,
       oversized: {
         kind: 'oversized',
@@ -800,7 +802,6 @@ describe('Conversation resident window', () => {
         contentBytes: 200_000,
         preview: 'Preview only',
         previewChars: 12,
-        hasActivities: false,
         hasComments: false,
       },
     }
@@ -825,7 +826,6 @@ describe('Conversation resident window', () => {
         contentBytes: 200_000,
         preview: 'Message preview',
         previewChars: 16,
-        hasActivities: false,
         hasComments: false,
       },
     ]
@@ -921,7 +921,6 @@ describe('Conversation resident window', () => {
         contentBytes: 150_000,
         preview: 'Original body',
         previewChars: 13,
-        hasActivities: false,
         hasComments: false,
       },
     ]
@@ -991,7 +990,7 @@ describe('Conversation resident window', () => {
         ]),
       ),
     )
-    expect(advanced.resyncActivityRunIds).toEqual([])
+    expect(advanced.resyncActivitySegments).toEqual([])
     expect(advanced.window.activityMeta[activity.id]?.activity.detailRevision).toBe(2)
     const replaced = mergeConversationPatch(
       advanced.window,

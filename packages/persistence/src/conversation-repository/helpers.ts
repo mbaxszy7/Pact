@@ -465,6 +465,7 @@ export function toActivity(row: typeof agentRunActivities.$inferSelect): AgentAc
     title: row.title,
     detailRevision: row.detailRevision,
     status: row.status,
+    segmentOrdinal: row.segmentOrdinal,
     sequence: row.sequence,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,

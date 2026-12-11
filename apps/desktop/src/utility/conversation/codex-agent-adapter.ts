@@ -526,7 +526,32 @@ export class CodexAgentAdapter implements AgentAdapter {
       )
       const error = Reflect.get(response, 'error')
       if (receipt.consumed) return { status: 'accepted' }
+      // Drain buffered pre-response foreground notifications (including any exact userMessage
+      // consumption receipt or pre-steer text deltas) before evaluating RPC error or accepted ACK.
+      const drained = owner.waitForBufferedStreamDrain
+        ? await owner.waitForBufferedStreamDrain(signal, input.inputId)
+        : owner.foregroundHandedOffCleanly === true
+      if (receipt.consumed) return { status: 'accepted' }
+      const observedSteer = owner.observedSteerConsumptions.get(input.inputId)
+      if (observedSteer) {
+        owner.observedSteerConsumptions.delete(input.inputId)
+        owner.steerInputIds.delete(input.inputId)
+        receipt.consumed = true
+        owner.input.host?.lifecycle?.recordInputConsumption?.(input.inputId, {
+          nativeSessionId: observedSteer.threadId,
+          nativeTurnId: observedSteer.turnId,
+          executorId: observedSteer.executorId,
+        })
+        return { status: 'accepted' }
+      }
       if (error) {
+        if (!drained && sent) {
+          throw new AgentExecutionError(
+            'unknown_delivery',
+            'Codex steering response arrived while foreground stream drain was interrupted. Do not resend automatically.',
+            false,
+          )
+        }
         owner.steerInputIds.delete(input.inputId)
         input.recordDispatch('rejected')
         return {

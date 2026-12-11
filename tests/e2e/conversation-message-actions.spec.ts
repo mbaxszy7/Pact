@@ -262,8 +262,9 @@ test(
       await expect(addComment.locator('svg')).toHaveCSS('height', '16px')
       await window.evaluate(() => getSelection()?.removeAllRanges())
 
-      await window.getByRole('button', { name: 'Show work log' }).click()
-      const workLog = window.getByRole('button', { name: 'Work log · 50 steps' })
+      const workLog = window.locator('[data-pact-work-log-segment="0"] > button')
+      await workLog.click()
+      await expect(workLog).toHaveText('Worked for 1s · 25 steps')
       await expect(workLog).toHaveAttribute('aria-expanded', 'true')
       await expect(window.locator('.agent-activity-reveal li')).toHaveCount(50)
       const collapse = window.getByRole('button', { name: 'Collapse work log' })

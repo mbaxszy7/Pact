@@ -82,8 +82,6 @@ export interface ConversationHistoryControls {
   decisionDraft?: DecisionAnswerDraft | undefined
   setDecisionDraft?: ((draft: DecisionAnswerDraft) => boolean) | undefined
   clearDecisionDraft?: ((keepInMessage: boolean) => boolean) | undefined
-  collapseEarlierResponses?: ((runId: string) => Promise<void>) | undefined
-  setSnapshotFoldGuard?: ((guard: (() => boolean) | undefined) => void) | undefined
   queueActions?: {
     pending: boolean
     steer: () => Promise<boolean>
@@ -105,7 +103,7 @@ export interface ConversationHistoryControls {
   window?: ConversationWindow | undefined
   loadingPage: boolean
   gapRecoveryPending: boolean
-  loadingActivityRunId?: string | undefined
+  loadingActivityKey?: string | undefined
   draftLimitExceeded: boolean
   draftPage?: { hasMore: boolean; hasEarlier: boolean } | undefined
   loadMoreDrafts?: (() => void) | undefined
@@ -120,15 +118,19 @@ export interface ConversationHistoryControls {
   loadCommentPage?: ((messageId: string, first?: boolean) => void) | undefined
   oversizedActivities: ConversationWindow['activityMeta']
   pageError?: string | undefined
-  activityError?: { runId: string; message: string } | undefined
+  activityError?:
+    | { key: string; runId: string; segmentOrdinal: number; message: string }
+    | undefined
   loadOlder: () => Promise<void>
   loadLatest: () => Promise<void>
   recoverLatest?: (() => Promise<void>) | undefined
   recoverFromGap: (messageId: string) => Promise<void>
   historyResyncToken: number
   ensureMessage: (messageId: string) => Promise<void>
-  loadActivities: (runId: string, automatic?: boolean) => Promise<void>
-  setActivityReading?: ((runId: string, reading: boolean) => void) | undefined
+  loadActivities: (runId: string, segmentOrdinal?: number, automatic?: boolean) => Promise<void>
+  setActivityReading?:
+    | ((runId: string, reading: boolean, segmentOrdinal?: number) => void)
+    | undefined
   loadRunArtifacts: (
     userMessageId: string,
     agentId: RuntimeAgentId,

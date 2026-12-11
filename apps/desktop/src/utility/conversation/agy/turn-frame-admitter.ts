@@ -33,18 +33,29 @@ const ORDER_SENSITIVE_UPDATES = new Set<string>([
   'background_task_completed',
 ])
 
-/** Bounded foreground event queue with backpressure & control-drain discard mode. */
+type AgyPendingQueueEntry =
+  | {
+      readonly kind: 'event'
+      readonly event: NormalizedAgentEvent
+      readonly bytes: number
+    }
+  | {
+      readonly kind: 'barrier'
+      readonly run: () => void
+    }
+
+/** Bounded foreground event queue with backpressure, FIFO steer barriers, & control-drain discard mode. */
 export class AgyPendingEventQueue {
-  private readonly entries: Array<{
-    readonly event: NormalizedAgentEvent
-    readonly bytes: number
-  }> = []
+  private readonly entries: AgyPendingQueueEntry[] = []
   private bytes = 0
   private discardAllFlag = false
   wakeEventLoop: (() => void) | undefined
   wakePumpForBackpressure: (() => void) | undefined
 
-  constructor(private readonly getReservation: () => NativeMemoryReservation | undefined) {}
+  constructor(
+    private readonly getReservation: () => NativeMemoryReservation | undefined,
+    private readonly onBarrierError?: (error: unknown) => void,
+  ) {}
 
   get length(): number {
     return this.entries.length
@@ -94,26 +105,77 @@ export class AgyPendingEventQueue {
     }
     this.getReservation()?.resize(nextBytes)
     this.bytes = nextBytes
-    this.entries.push({ event: ev, bytes: evBytes })
+    this.entries.push({ kind: 'event', event: ev, bytes: evBytes })
+    this.notifyEventLoop()
+  }
+
+  /**
+   * Queue an ordered causal barrier after every currently queued event so steer segment
+   * cuts never outrun unyielded pre-steer `text.delta` frames in the foreground generator.
+   */
+  pushBarrier(run: () => void): void {
+    if (this.discardAllFlag) {
+      try {
+        run()
+      } catch {
+        // Isolate teardown barrier errors when discarding queued output.
+      }
+      return
+    }
+    if (this.entries.length === 0) {
+      try {
+        run()
+      } catch (error) {
+        if (this.onBarrierError) this.onBarrierError(error)
+        else throw error
+      }
+      return
+    }
+    this.entries.push({ kind: 'barrier', run })
     this.notifyEventLoop()
   }
 
   shift(): NormalizedAgentEvent | undefined {
-    const entry = this.entries.shift()
-    if (!entry) return undefined
-    this.bytes = Math.max(0, this.bytes - entry.bytes)
-    this.getReservation()?.resize(this.bytes)
-    if (!this.isAtSoftCap()) {
-      this.notifyPumpForBackpressure()
+    while (this.entries.length > 0) {
+      const entry = this.entries.shift()!
+      if (entry.kind === 'barrier') {
+        try {
+          entry.run()
+        } catch (error) {
+          if (this.onBarrierError) {
+            this.onBarrierError(error)
+            return undefined
+          }
+          throw error
+        }
+        continue
+      }
+      this.bytes = Math.max(0, this.bytes - entry.bytes)
+      this.getReservation()?.resize(this.bytes)
+      if (!this.isAtSoftCap()) {
+        this.notifyPumpForBackpressure()
+      }
+      return entry.event
     }
-    return entry.event
+    return undefined
   }
 
   clear(): void {
+    const barriers: Array<() => void> = []
+    for (const entry of this.entries) {
+      if (entry.kind === 'barrier') barriers.push(entry.run)
+    }
     this.entries.length = 0
     this.bytes = 0
     this.getReservation()?.resize(0)
     this.notifyPumpForBackpressure()
+    for (const run of barriers) {
+      try {
+        run()
+      } catch {
+        // Isolate teardown barrier errors so waiters never hang.
+      }
+    }
   }
 }
 
@@ -280,9 +342,27 @@ export class AgyTurnFrameAdmitter {
     yield* projectValidatedFrame(frame)
   }
 
+  private minPendingSteerReplyCutSeq(): number | undefined {
+    let minSeq: number | undefined
+    for (const entry of this.host.activeRun.steeredInputs.values()) {
+      if (
+        !entry.consumptionBarrierQueued &&
+        !entry.consumptionPersisted &&
+        !entry.settled &&
+        entry.replySeq !== undefined
+      ) {
+        if (minSeq === undefined || entry.replySeq < minSeq) {
+          minSeq = entry.replySeq
+        }
+      }
+    }
+    return minSeq
+  }
+
   private *drainResolvedPreBindPrefix(): Generator<NormalizedAgentEvent> {
     if (this.closedFlag) return
     const { activeRun } = this.host
+    const pendingSteerCutSeq = this.minPendingSteerReplyCutSeq()
     while (!this.closedFlag && activeRun.stagedPreBindNotifications.length > 0) {
       const head = activeRun.stagedPreBindNotifications[0]!
       const headExecId = head.frame.executionId
@@ -293,6 +373,9 @@ export class AgyTurnFrameAdmitter {
         this.host.getStagedPreBindReservation()?.resize(this.stagedPreBindBytes)
         continue
       }
+      if (pendingSteerCutSeq !== undefined && head.frame.seq > pendingSteerCutSeq) {
+        break
+      }
       activeRun.stagedPreBindNotifications.shift()
       this.stagedPreBindBytes = Math.max(0, this.stagedPreBindBytes - head.bytes)
       this.host.getStagedPreBindReservation()?.resize(this.stagedPreBindBytes)
@@ -301,7 +384,7 @@ export class AgyTurnFrameAdmitter {
     }
   }
 
-  *drainStagedPreBindNotes(): Generator<NormalizedAgentEvent> {
+  *drainStagedPreBindNotes(maxSeq?: number): Generator<NormalizedAgentEvent> {
     if (this.closedFlag) return
     const { activeRun } = this.host
     const boundExecId = activeRun.providerExecutionId
@@ -310,7 +393,15 @@ export class AgyTurnFrameAdmitter {
       return
     }
     if (activeRun.stagedPreBindNotifications.length === 0) return
+    const pendingSteerCutSeq = this.minPendingSteerReplyCutSeq()
+    const seqLimit =
+      maxSeq !== undefined && pendingSteerCutSeq !== undefined
+        ? Math.min(maxSeq, pendingSteerCutSeq)
+        : (maxSeq ?? pendingSteerCutSeq)
     while (!this.closedFlag && activeRun.stagedPreBindNotifications.length > 0) {
+      if (seqLimit !== undefined && activeRun.stagedPreBindNotifications[0]!.frame.seq > seqLimit) {
+        break
+      }
       const staged = activeRun.stagedPreBindNotifications.shift()!
       this.stagedPreBindBytes = Math.max(0, this.stagedPreBindBytes - staged.bytes)
       this.host.getStagedPreBindReservation()?.resize(this.stagedPreBindBytes)
@@ -484,10 +575,7 @@ export class AgyTurnFrameAdmitter {
     // Explicit outOfTurn frames are background reports/task completions, NEVER foreground root answers (S2-F4).
     // B-F10: When pre-bind frames are staged, preserve order so a staged tool_call registers aliases first.
     if (update.outOfTurn === true) {
-      if (
-        activeRun.providerExecutionId === undefined &&
-        activeRun.stagedPreBindNotifications.length > 0
-      ) {
+      if (activeRun.stagedPreBindNotifications.length > 0) {
         stagePreBindFrame(validated)
         return
       }
@@ -560,7 +648,19 @@ export class AgyTurnFrameAdmitter {
       ) {
         return
       }
+      const pendingSteerCutSeq = this.minPendingSteerReplyCutSeq()
+      if (
+        pendingSteerCutSeq !== undefined &&
+        validated.seq > pendingSteerCutSeq &&
+        ORDER_SENSITIVE_UPDATES.has(sessionUpdate)
+      ) {
+        stagePreBindFrame(validated)
+        return
+      }
       yield* projectValidatedFrame(validated)
+      if (activeRun.stagedPreBindNotifications.length > 0) {
+        yield* this.drainStagedPreBindNotes()
+      }
       return
     }
 
@@ -579,6 +679,21 @@ export class AgyTurnFrameAdmitter {
     // Before root `providerExecutionId` is bound:
     if (sessionUpdate === 'user_message_chunk') {
       if (steerId && !validated.contradictsRootBoundary) {
+        if (
+          activeRun.stagedPreBindNotifications.length > 0 ||
+          updateExecId !== undefined ||
+          this.minPendingSteerReplyCutSeq() !== undefined
+        ) {
+          // Record only that an unverified staged echo is awaiting root binding + replay
+          // trajectory re-validation; never populate candidateStepIdx/candidateExecutionId
+          // before replayStagedFrame confirms root trajectory ownership.
+          const steerEntry = activeRun.steeredInputs.get(steerId)
+          if (steerEntry && !steerEntry.consumed) {
+            steerEntry.hasStagedEcho = true
+          }
+          stagePreBindFrame(validated)
+          return
+        }
         yield* projectValidatedFrame(validated)
         return
       }
@@ -601,10 +716,42 @@ export class AgyTurnFrameAdmitter {
         (hasExactHostRunReceipt || hasExactFullPromptProof || hasExactPlainPromptProof)
       if (matchesRootPrompt) {
         activeRun.foreignTurnActiveUntilRootBound = false
+        if (
+          (hasExactHostRunReceipt || hasExactFullPromptProof) &&
+          validated.stepIdx !== undefined &&
+          (activeRun.rootStepIdx === undefined || validated.stepIdx > activeRun.rootStepIdx)
+        ) {
+          // Monotonically tighten rootStepIdx (never lower a host snapshot lower bound) BEFORE
+          // replaying staged frames or promoting staged steer candidates.
+          activeRun.rootStepIdx = validated.stepIdx
+          mcpServer.notifyRootProofUpdated()
+        }
         if (updateExecId && (hasExactHostRunReceipt || hasExactFullPromptProof)) {
-          runtime.projector.bindRootExecutionId(activeRun, input, updateExecId)
+          // Pin the trusted root frame's trajectory BEFORE replaying staged frames
+          // so any staged steer echo carrying a foreign trajectory fails boundary re-validation.
+          if (validated.trajectoryId !== undefined) {
+            mcpServer.pinRootTrajectoryId(validated.trajectoryId)
+          } else if (
+            validated.tokens.resolvedToken?.structured &&
+            !validated.tokens.resolvedToken.structured.hasLeadingZeros
+          ) {
+            mcpServer.pinRootTrajectoryId(validated.tokens.resolvedToken.structured.trajectoryId)
+          }
+          runtime.projector.bindRootExecutionId(activeRun, input, updateExecId, {
+            deferSteerPromotion: true,
+          })
           this.host.onExecutionOwnershipChanged?.()
+          const preBindSteerReplySeqs = [...activeRun.steeredInputs.values()]
+            .filter((entry) => !entry.consumed && !entry.settled && entry.replySeq !== undefined)
+            .map((entry) => entry.replySeq!)
+            .toSorted((a, b) => a - b)
+          for (const cutSeq of preBindSteerReplySeqs) {
+            yield* this.drainStagedPreBindNotes(cutSeq)
+            runtime.projector.promoteStagedSteerCandidates(activeRun, input, cutSeq)
+          }
           yield* this.drainStagedPreBindNotes()
+          runtime.projector.promoteStagedSteerCandidates(activeRun, input)
+          runtime.projector.notifyRootExecutionWaiters(activeRun)
         }
         yield* projectValidatedFrame(validated)
         return
@@ -629,19 +776,25 @@ export class AgyTurnFrameAdmitter {
       !hasConcurrentRun
 
     if (canBindFromInitialUpdate) {
-      runtime.projector.bindRootExecutionId(activeRun, input, updateExecId)
+      runtime.projector.bindRootExecutionId(activeRun, input, updateExecId, {
+        deferSteerPromotion: true,
+      })
       this.host.onExecutionOwnershipChanged?.()
       yield* this.drainStagedPreBindNotes()
+      runtime.projector.promoteStagedSteerCandidates(activeRun, input)
+      runtime.projector.notifyRootExecutionWaiters(activeRun)
       yield* projectValidatedFrame(validated)
       return
     }
 
     if (activeRun.foreignTurnActiveUntilRootBound && updateExecId === undefined) return
 
-    // S2-F8: Stage both candidate execution_id frames AND subsequent order-sensitive frames
-    // behind any pending staged frame so mixed-ID chunks strictly preserve ACP seq order.
+    // S2-F8: Stage candidate execution_id frames AND subsequent order-sensitive frames
+    // behind any pending staged frame or unresolved steer reply so ACP seq order is strictly preserved.
     const mustStageToPreserveOrder =
-      activeRun.stagedPreBindNotifications.length > 0 && ORDER_SENSITIVE_UPDATES.has(sessionUpdate)
+      ORDER_SENSITIVE_UPDATES.has(sessionUpdate) &&
+      (activeRun.stagedPreBindNotifications.length > 0 ||
+        this.minPendingSteerReplyCutSeq() !== undefined)
     if (updateExecId !== undefined || mustStageToPreserveOrder) {
       stagePreBindFrame(validated)
       return

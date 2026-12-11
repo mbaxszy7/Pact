@@ -219,7 +219,6 @@ describe('B-P4 Weak-network (~200ms RTT + injected WAN drops), cross-OS & deploy
               createdAt: NOW,
               updatedAt: NOW,
             },
-            hasActivities: false,
             hasComments: false,
           })),
           runs: [],
