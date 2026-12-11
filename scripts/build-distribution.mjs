@@ -379,6 +379,7 @@ export async function main(args = process.argv.slice(2)) {
   const profileIdentity = identities[profile]
   const productName = profileIdentity.name
   const appId = profileIdentity.appId
+  const macSigning = options.platform === 'darwin' ? 'ad-hoc' : undefined
   const identity = {
     smokeProtocolVersion: 2,
     profile,
@@ -392,6 +393,7 @@ export async function main(args = process.argv.slice(2)) {
     buildNumber: options.buildNumber,
     productName,
     appId,
+    ...(macSigning ? { macSigning } : {}),
   }
   const output = resolve(
     options.output ??

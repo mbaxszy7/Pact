@@ -272,10 +272,10 @@ export class ActiveHostRouter {
       return true
     }
 
-    this.hostService.store.ensureSecretsUnlocked()
+    const unlocked = this.hostService.store.ensureSecretsUnlocked()
     const snap = this.hostService.store.getSnapshot()
     const target = snap.addedHosts.find((h) => h.hostId === hostId)
-    if (!target || !snap.relayUrl) {
+    if (!unlocked || !target || !snap.relayUrl) {
       this.resetToLocalSync()
       return false
     }
@@ -323,7 +323,7 @@ export class ActiveHostRouter {
     if (this.disposed) {
       return { ok: false, error: { code: 'RUNTIME_UNAVAILABLE', message: 'Router disposed.' } }
     }
-    this.hostService.store.ensureSecretsUnlocked()
+    const unlocked = this.hostService.store.ensureSecretsUnlocked()
     const snap = this.hostService.store.getSnapshot()
     const target = snap.addedHosts.find((h) => h.hostId === hostId)
     if (!target) {
@@ -333,6 +333,15 @@ export class ActiveHostRouter {
       return {
         ok: false,
         error: { code: 'RUNTIME_UNAVAILABLE', message: 'Relay server is not configured.' },
+      }
+    }
+    if (!unlocked) {
+      return {
+        ok: false,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE',
+          message: 'Remote credentials could not be unlocked.',
+        },
       }
     }
 

@@ -1,5 +1,20 @@
-import { safeStorage } from 'electron'
-import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { app, safeStorage } from 'electron'
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
+import {
+  closeSync,
+  constants as fsConstants,
+  fchmodSync,
+  fstatSync,
+  linkSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+  chmodSync,
+} from 'node:fs'
 import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -20,11 +35,199 @@ import {
 } from '@pact/contracts'
 import { deriveDeviceId, generateDeviceIdentity } from '@pact/remote-relay/crypto'
 
+import type { MacSigningKind } from '../../application-identity'
+
+export interface SecretStorageEncryptOptions {
+  readonly allowCreateKey?: boolean | undefined
+}
+
 export interface SecretStorageAdapter {
   isEncryptionAvailable(): boolean
   getSelectedStorageBackend?(): string
-  encryptString(plainText: string): Buffer
+  isCompatibleCiphertext?(encrypted: Buffer): boolean
+  encryptString(plainText: string, options?: SecretStorageEncryptOptions): Buffer
   decryptString(encrypted: Buffer): string
+}
+
+const LOCAL_SECRET_KEY_FILENAME = 'remote-control.key'
+const LOCAL_SECRET_CIPHER_MAGIC = Buffer.from('PACTLOC1', 'ascii')
+const LOCAL_SECRET_KEY_BYTES = 32
+const LOCAL_SECRET_IV_BYTES = 12
+const LOCAL_SECRET_TAG_BYTES = 16
+const LOCAL_SECRET_HEADER_BYTES =
+  LOCAL_SECRET_CIPHER_MAGIC.length + LOCAL_SECRET_IV_BYTES + LOCAL_SECRET_TAG_BYTES
+
+function isCompatibleLocalCiphertext(encrypted: Buffer): boolean {
+  return (
+    encrypted.length >= LOCAL_SECRET_HEADER_BYTES &&
+    encrypted.subarray(0, LOCAL_SECRET_CIPHER_MAGIC.length).equals(LOCAL_SECRET_CIPHER_MAGIC)
+  )
+}
+
+function verifyPrivateKeyFd(fd: number): void {
+  const stats = fstatSync(fd)
+  if (!stats.isFile()) {
+    throw new Error('Refusing non-regular local secret key file.')
+  }
+  if (stats.size !== LOCAL_SECRET_KEY_BYTES) {
+    throw new Error('Invalid local secret key length.')
+  }
+  if (typeof process.getuid === 'function') {
+    if (stats.uid !== process.getuid()) {
+      throw new Error('Refusing local secret key owned by another user.')
+    }
+    if ((stats.mode & 0o7777) !== 0o600) {
+      fchmodSync(fd, 0o600)
+      const tightened = fstatSync(fd)
+      if ((tightened.mode & 0o7777) !== 0o600) {
+        throw new Error('Refusing local secret key with non-0600 permissions.')
+      }
+    }
+  }
+}
+
+function readExistingLocalKey(keyFilePath: string): Buffer {
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0
+  const nonBlock = fsConstants.O_NONBLOCK ?? 0
+  const fd = openSync(keyFilePath, fsConstants.O_RDONLY | noFollow | nonBlock)
+  try {
+    verifyPrivateKeyFd(fd)
+    const existing = readFileSync(fd)
+    if (existing.length !== LOCAL_SECRET_KEY_BYTES) {
+      throw new Error('Invalid local secret key length.')
+    }
+    return existing
+  } finally {
+    closeSync(fd)
+  }
+}
+
+function loadLocalKey(keyFilePath: string, createIfMissing: boolean): Buffer {
+  try {
+    return readExistingLocalKey(keyFilePath)
+  } catch (error) {
+    const code =
+      error && typeof error === 'object' && 'code' in error ? String(error.code) : undefined
+    if (code !== 'ENOENT' || !createIfMissing) {
+      throw error
+    }
+  }
+
+  const key = randomBytes(LOCAL_SECRET_KEY_BYTES)
+  const tmpPath = `${keyFilePath}.${String(process.pid)}.${randomBytes(4).toString('hex')}.tmp`
+  try {
+    mkdirSync(dirname(keyFilePath), { recursive: true, mode: 0o700 })
+    const noFollow = fsConstants.O_NOFOLLOW ?? 0
+    const fd = openSync(
+      tmpPath,
+      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_RDWR | noFollow,
+      0o600,
+    )
+    try {
+      let written = 0
+      while (written < key.length) {
+        written += writeSync(fd, key, written, key.length - written, written)
+      }
+      verifyPrivateKeyFd(fd)
+    } finally {
+      closeSync(fd)
+    }
+    try {
+      linkSync(tmpPath, keyFilePath)
+    } catch (linkError) {
+      const code =
+        linkError && typeof linkError === 'object' && 'code' in linkError
+          ? String(linkError.code)
+          : undefined
+      if (code === 'EEXIST') {
+        return readExistingLocalKey(keyFilePath)
+      }
+      throw linkError
+    }
+    return key
+  } finally {
+    try {
+      unlinkSync(tmpPath)
+    } catch {
+      // Ignore if tmp was already cleaned up.
+    }
+  }
+}
+
+/**
+ * Per-profile 0o600 AES-256-GCM secret adapter used on macOS for unpackaged dev (`pnpm dev`)
+ * and ad-hoc signed (`identity: '-'`) builds, where changing ad-hoc CDHashes otherwise break
+ * macOS Keychain ACLs and trigger blocking password prompts on every rebuild or update.
+ * Same-user protection relies on POSIX 0o600 permissions + FileVault; Apple Developer ID signed
+ * macOS builds, Windows (DPAPI), and Linux (Secret Service) use OS `safeStorage`.
+ */
+export function createLocalFileSecretStorage(keyFilePath: string): SecretStorageAdapter {
+  return {
+    isEncryptionAvailable: () => true,
+    getSelectedStorageBackend: () => 'local_file',
+    isCompatibleCiphertext: isCompatibleLocalCiphertext,
+    encryptString: (plainText: string, options?: SecretStorageEncryptOptions) => {
+      const key = loadLocalKey(keyFilePath, options?.allowCreateKey ?? true)
+      const iv = randomBytes(LOCAL_SECRET_IV_BYTES)
+      const cipher = createCipheriv('aes-256-gcm', key, iv)
+      cipher.setAAD(LOCAL_SECRET_CIPHER_MAGIC)
+      const ciphertext = Buffer.concat([cipher.update(plainText, 'utf8'), cipher.final()])
+      const tag = cipher.getAuthTag()
+      return Buffer.concat([LOCAL_SECRET_CIPHER_MAGIC, iv, tag, ciphertext])
+    },
+    decryptString: (encrypted: Buffer) => {
+      if (!isCompatibleLocalCiphertext(encrypted)) {
+        throw new Error('Incompatible local secret ciphertext format.')
+      }
+      const key = loadLocalKey(keyFilePath, false)
+      const ivStart = LOCAL_SECRET_CIPHER_MAGIC.length
+      const tagStart = ivStart + LOCAL_SECRET_IV_BYTES
+      const bodyStart = tagStart + LOCAL_SECRET_TAG_BYTES
+      const decipher = createDecipheriv('aes-256-gcm', key, encrypted.subarray(ivStart, tagStart))
+      decipher.setAAD(LOCAL_SECRET_CIPHER_MAGIC)
+      decipher.setAuthTag(encrypted.subarray(tagStart, bodyStart))
+      return Buffer.concat([
+        decipher.update(encrypted.subarray(bodyStart)),
+        decipher.final(),
+      ]).toString('utf8')
+    },
+  }
+}
+
+function shouldUseMacAdHocLocalSecretStorage(
+  platform: NodeJS.Platform = process.platform,
+  macSigning?: MacSigningKind,
+  isPackaged?: boolean,
+): boolean {
+  if (platform !== 'darwin') return false
+  if (macSigning === 'ad-hoc') return true
+  if (macSigning === 'developer-id') return false
+  if (typeof isPackaged === 'boolean') return !isPackaged
+  try {
+    const electronApp: unknown = app
+    return (
+      typeof electronApp === 'object' &&
+      electronApp !== null &&
+      Reflect.get(electronApp, 'isPackaged') === false
+    )
+  } catch {
+    return false
+  }
+}
+
+export function resolveDefaultSecretStorage(
+  userDataDir: string,
+  env?: {
+    readonly platform?: NodeJS.Platform | undefined
+    readonly macSigning?: MacSigningKind | undefined
+    readonly isPackaged?: boolean | undefined
+    readonly osStorage?: SecretStorageAdapter | undefined
+  },
+): SecretStorageAdapter {
+  if (shouldUseMacAdHocLocalSecretStorage(env?.platform, env?.macSigning, env?.isPackaged)) {
+    return createLocalFileSecretStorage(join(userDataDir, LOCAL_SECRET_KEY_FILENAME))
+  }
+  return env?.osStorage ?? defaultSecretStorage
 }
 
 const defaultSecretStorage: SecretStorageAdapter = {
@@ -75,6 +278,7 @@ export interface RemoteControlStoreSnapshot {
   readonly relayOrigin: string | undefined
   readonly relayToken: string | undefined
   readonly hasEncryptedRelayToken: boolean
+  readonly hasPersistedRelayToken: boolean
   readonly hostEnabled: boolean
   readonly hostDeviceName: string
   readonly hostPlatform: RemoteDevicePlatform
@@ -190,22 +394,47 @@ export class RemoteControlStore {
 
   constructor(options: {
     readonly userDataDir: string
+    readonly macSigning?: MacSigningKind | undefined
     readonly secretStorage?: SecretStorageAdapter | undefined
     readonly hostDeviceName?: string | undefined
     readonly hostPlatform?: RemoteDevicePlatform | undefined
   }) {
     this.filePath = join(options.userDataDir, 'remote-control.json')
-    this.secretStorage = options.secretStorage ?? defaultSecretStorage
+    this.secretStorage =
+      options.secretStorage ??
+      resolveDefaultSecretStorage(options.userDataDir, { macSigning: options.macSigning })
     this.hostDeviceName = options.hostDeviceName ?? resolveHostDeviceName()
     this.hostPlatform = options.hostPlatform ?? resolvePlatform()
     this.loadInitialState()
+  }
+
+  private shouldAutoUnlockSecrets(): boolean {
+    return Boolean(this.relayUrl && this.hostEnabled)
+  }
+
+  private isStoredCiphertextCompatible(encoded: string | undefined): boolean {
+    if (!encoded) return false
+    if (!this.secretStorage.isCompatibleCiphertext) return true
+    try {
+      return this.secretStorage.isCompatibleCiphertext(Buffer.from(encoded, 'base64'))
+    } catch {
+      return false
+    }
+  }
+
+  private hasAnyCompatibleCachedIdentityField(): boolean {
+    return Boolean(
+      this.cachedIdentityEnc &&
+      (this.isStoredCiphertextCompatible(this.cachedIdentityEnc.ed25519PrivateKeyEnc) ||
+        this.isStoredCiphertextCompatible(this.cachedIdentityEnc.x25519PrivateKeyEnc)),
+    )
   }
 
   private resolveSecretSafety(): {
     readonly safe: boolean
     readonly warning: RemoteSafeStorageWarning | undefined
   } {
-    if (!this.secretSafety) {
+    if (!this.secretSafety || this.secretSafety.warning === 'encryption_failed') {
       this.secretSafety = canSafelyPersistSecrets(this.secretStorage)
     }
     return this.secretSafety
@@ -277,7 +506,10 @@ export class RemoteControlStore {
       relayUrl: this.relayUrl,
       relayOrigin: this.relayOrigin,
       relayToken: this.relayToken,
-      hasEncryptedRelayToken: Boolean(this.relayToken || this.cachedRelayTokenEnc),
+      hasEncryptedRelayToken: Boolean(
+        this.relayToken || this.isStoredCiphertextCompatible(this.cachedRelayTokenEnc),
+      ),
+      hasPersistedRelayToken: Boolean(this.relayToken || this.cachedRelayTokenEnc),
       hostEnabled: this.hostEnabled,
       hostDeviceName: this.hostDeviceName,
       hostPlatform: this.hostPlatform,
@@ -292,7 +524,7 @@ export class RemoteControlStore {
 
   private resolveSnapshotIdentity(): RemoteDeviceIdentityMaterial {
     if (this.identity) return this.identity
-    if (this.relayUrl || this.hostEnabled) {
+    if (this.shouldAutoUnlockSecrets()) {
       this.ensureSecretsUnlocked()
       if (this.identity) return this.identity
     }
@@ -317,9 +549,27 @@ export class RemoteControlStore {
       relayToken: this.relayToken,
       cachedRelayTokenEnc: this.cachedRelayTokenEnc,
       relayTokenUnlocked: this.relayTokenUnlocked,
+      identity: this.identity,
+      ephemeralIdentity: this.ephemeralIdentity,
+      cachedIdentityEnc: this.cachedIdentityEnc,
     }
     if (!keepEncrypted && (normalizedToken !== this.relayToken || !normalizedToken)) {
       this.cachedRelayTokenEnc = undefined
+    }
+    // Explicitly saving new Relay credentials on an unpaired profile whose persisted identity
+    // belongs to an incompatible legacy backend (e.g. old macOS Keychain v10 under dev file store)
+    // rotates cleanly to a fresh identity encrypted by the active backend.
+    if (
+      !keepEncrypted &&
+      !this.identity &&
+      this.cachedIdentityEnc &&
+      !this.hasAnyCompatibleCachedIdentityField() &&
+      this.authorizedClients.length === 0 &&
+      this.addedHosts.length === 0
+    ) {
+      this.cachedIdentityEnc = undefined
+      this.identity = generateDeviceIdentity()
+      this.ephemeralIdentity = undefined
     }
     this.relayUrl = validated.value.normalizedUrl
     this.relayOrigin = validated.value.relayOrigin
@@ -333,6 +583,9 @@ export class RemoteControlStore {
       this.relayToken = prev.relayToken
       this.cachedRelayTokenEnc = prev.cachedRelayTokenEnc
       this.relayTokenUnlocked = prev.relayTokenUnlocked
+      this.identity = prev.identity
+      this.ephemeralIdentity = prev.ephemeralIdentity
+      this.cachedIdentityEnc = prev.cachedIdentityEnc
       return false
     }
     return true
@@ -487,8 +740,8 @@ export class RemoteControlStore {
 
       this.cachedIdentityEnc = parseOpaqueIdentity(parsed.identity)
 
-      // Zero Keychain / safeStorage calls when Relay is unconfigured (including after clearRelayConfig).
-      if (this.relayUrl || this.hostEnabled) {
+      // Zero Keychain / safeStorage calls when Remote Control is unconfigured or host is disabled.
+      if (this.shouldAutoUnlockSecrets()) {
         this.ensureSecretsUnlocked()
       }
     } catch {
@@ -496,46 +749,98 @@ export class RemoteControlStore {
     }
   }
 
-  private ensureEncryptedSecrets(): void {
+  private collectPreservedCompatibleCiphertexts(): Buffer[] {
+    if (!this.secretStorage.isCompatibleCiphertext) return []
+    const candidates = [
+      this.cachedRelayTokenEnc,
+      this.cachedIdentityEnc?.ed25519PrivateKeyEnc,
+      this.cachedIdentityEnc?.x25519PrivateKeyEnc,
+    ]
+    const preserved: Buffer[] = []
+    for (const encoded of candidates) {
+      if (!encoded) continue
+      try {
+        const buf = Buffer.from(encoded, 'base64')
+        if (this.secretStorage.isCompatibleCiphertext(buf)) {
+          preserved.push(buf)
+        }
+      } catch {
+        // Ignore malformed base64; handled by compatibility checks.
+      }
+    }
+    return preserved
+  }
+
+  private ensureEncryptedSecrets(): boolean {
+    if (!this.cachedIdentityEnc && !this.identity && (this.relayUrl || this.hostEnabled)) {
+      this.identity = generateDeviceIdentity()
+    }
     const needTokenEncrypt = Boolean(this.relayToken && !this.cachedRelayTokenEnc)
     const needIdentityEncrypt = Boolean(!this.cachedIdentityEnc && this.identity)
-    if (!needTokenEncrypt && !needIdentityEncrypt) return
+    if (!needTokenEncrypt && !needIdentityEncrypt) return true
 
     const safety = this.resolveSecretSafety()
-    if (!safety.safe) return
+    if (!safety.safe) return true
 
-    if (needTokenEncrypt && this.relayToken) {
+    // Never silently mint a new profile key or mix two keys when any preserved field already uses this backend.
+    const preservedCompatible = this.collectPreservedCompatibleCiphertexts()
+    const preservesExisting =
+      preservedCompatible.length > 0 ||
+      this.isStoredCiphertextCompatible(this.cachedRelayTokenEnc) ||
+      this.hasAnyCompatibleCachedIdentityField()
+    const allowCreateKey = !preservesExisting
+
+    for (const preservedBlob of preservedCompatible) {
       try {
-        this.cachedRelayTokenEnc = this.secretStorage
-          .encryptString(this.relayToken)
-          .toString('base64')
+        this.secretStorage.decryptString(preservedBlob)
       } catch {
         this.secretSafety = { safe: false, warning: 'encryption_failed' }
-        // Preserve existing identity ciphertext untouched if only token encryption failed.
+        return false
       }
     }
 
-    if (needIdentityEncrypt && this.identity && this.secretSafety?.safe) {
+    let nextRelayTokenEnc = this.cachedRelayTokenEnc
+    let nextIdentityEnc = this.cachedIdentityEnc
+
+    if (needTokenEncrypt && this.relayToken) {
       try {
-        this.cachedIdentityEnc = {
+        nextRelayTokenEnc = this.secretStorage
+          .encryptString(this.relayToken, { allowCreateKey })
+          .toString('base64')
+      } catch {
+        this.secretSafety = { safe: false, warning: 'encryption_failed' }
+        return false
+      }
+    }
+
+    if (needIdentityEncrypt && this.identity) {
+      try {
+        nextIdentityEnc = {
           deviceId: this.identity.deviceId,
           ed25519PublicKey: this.identity.ed25519PublicKey,
           x25519PublicKey: this.identity.x25519PublicKey,
           ed25519PrivateKeyEnc: this.secretStorage
-            .encryptString(this.identity.ed25519PrivateKeyDer)
+            .encryptString(this.identity.ed25519PrivateKeyDer, { allowCreateKey })
             .toString('base64'),
           x25519PrivateKeyEnc: this.secretStorage
-            .encryptString(this.identity.x25519PrivateKeyDer)
+            .encryptString(this.identity.x25519PrivateKeyDer, { allowCreateKey })
             .toString('base64'),
         }
       } catch {
         this.secretSafety = { safe: false, warning: 'encryption_failed' }
+        return false
       }
     }
+
+    this.cachedRelayTokenEnc = nextRelayTokenEnc
+    this.cachedIdentityEnc = nextIdentityEnc
+    return true
   }
 
   private persist(): boolean {
-    this.ensureEncryptedSecrets()
+    if (!this.ensureEncryptedSecrets()) {
+      return false
+    }
     const payload: PersistedRemoteControlFile = {
       version: 1,
       ...(this.relayUrl ? { relayUrl: this.relayUrl } : {}),

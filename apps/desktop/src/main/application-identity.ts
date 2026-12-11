@@ -5,12 +5,15 @@ import { join, resolve } from 'node:path'
 
 import identities from '../../app-identities.json'
 
+export type MacSigningKind = 'ad-hoc' | 'developer-id'
+
 export interface ApplicationIdentity {
   readonly kind: keyof typeof identities
   readonly name: string
   readonly appId: string
   readonly packageName: string
   readonly profileDirectory: string
+  readonly macSigning?: MacSigningKind | undefined
   readonly distribution?: {
     readonly channel: 'dev' | 'stable'
     readonly version: string
@@ -36,7 +39,11 @@ function isIdentityKind(value: unknown): value is keyof typeof identities {
 /** Packaged identity belongs to the immutable package, never the launch environment. */
 export function resolveApplicationIdentity(): ApplicationIdentity {
   if (!app.isPackaged)
-    return Object.freeze({ kind: 'development-local' as const, ...identities['development-local'] })
+    return Object.freeze({
+      kind: 'development-local' as const,
+      ...identities['development-local'],
+      ...(process.platform === 'darwin' ? { macSigning: 'ad-hoc' as const } : {}),
+    })
 
   const metadataPath = join(app.getAppPath(), 'package.json')
   if (statSync(metadataPath).size > 16 * 1024) throw new Error('Package metadata is too large.')
@@ -70,7 +77,25 @@ export function resolveApplicationIdentity(): ApplicationIdentity {
     (productName !== undefined && productName !== identity.name)
   )
     throw new Error('Package identity metadata does not match the application.')
-  if (distribution === undefined) return Object.freeze({ kind, ...identity })
+  if (distribution === undefined)
+    return Object.freeze({
+      kind,
+      ...identity,
+      ...(process.platform === 'darwin' && kind.endsWith('-local')
+        ? { macSigning: 'ad-hoc' as const }
+        : {}),
+    })
+  const rawMacSigning: unknown = Reflect.get(distribution, 'macSigning')
+  if (
+    rawMacSigning !== undefined &&
+    rawMacSigning !== 'ad-hoc' &&
+    rawMacSigning !== 'developer-id'
+  ) {
+    throw new Error('Packaged distribution macOS signing identity is invalid.')
+  }
+  if (rawMacSigning !== undefined && process.platform !== 'darwin') {
+    throw new Error('Packaged macOS signing metadata does not match this platform.')
+  }
   const sourceSha: unknown = Reflect.get(distribution, 'sourceSha')
   const buildNumber: unknown = Reflect.get(distribution, 'buildNumber')
   const version: unknown = Reflect.get(metadata, 'version')
@@ -90,6 +115,7 @@ export function resolveApplicationIdentity(): ApplicationIdentity {
   return Object.freeze({
     kind,
     ...identity,
+    ...(rawMacSigning ? { macSigning: rawMacSigning } : {}),
     distribution: Object.freeze({ channel, version, sourceSha, buildNumber }),
   })
 }
