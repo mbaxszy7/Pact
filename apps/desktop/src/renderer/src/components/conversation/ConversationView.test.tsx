@@ -4922,4 +4922,94 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     fireEvent.click(within(notice).getByRole('button', { name: 'Retry loading messages' }))
     expect(retryRead).toHaveBeenCalledTimes(1)
   })
+
+  it('places the active LiveActivityBar directly beneath the streaming message bubble and before MessageHoverActions', () => {
+    const base = fixture()
+    const sessionId = base.session.id
+    const createdAt = base.session.createdAt
+    const userMessageId = crypto.randomUUID()
+    const replyMessageId = crypto.randomUUID()
+    const runId = crypto.randomUUID()
+    base.snapshot!.messages = [
+      {
+        id: userMessageId,
+        sessionId,
+        role: 'user',
+        content: 'Inspect the failing trace',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 1,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: replyMessageId,
+        sessionId,
+        role: 'assistant',
+        agentId: 'codex',
+        roleId: LEAD_ROLE_ID,
+        runId,
+        replyToMessageId: userMessageId,
+        content: 'Reading the console lines now:',
+        contentRevision: 0,
+        state: 'streaming',
+        sequence: 2,
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+    base.snapshot!.runs = [
+      {
+        id: runId,
+        sessionId,
+        userMessageId,
+        responseMessageId: replyMessageId,
+        agentId: 'codex',
+        roleId: LEAD_ROLE_ID,
+        status: 'running',
+        dispatchPhase: 'accepted',
+        nativeEffectsState: 'pending',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+    base.snapshot!.activities = [
+      {
+        id: crypto.randomUUID(),
+        sessionId,
+        runId,
+        agentId: 'codex',
+        nativeId: 'cmd-1',
+        kind: 'tool',
+        toolName: 'bash',
+        title: 'Using bash',
+        detailRevision: 0,
+        status: 'running',
+        sequence: 0,
+        segmentOrdinal: 0,
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+
+    const view = render(<ConversationView {...base} />)
+    const article = view.container.querySelector(`[data-pact-message-id="${replyMessageId}"]`)
+    const bubble = article?.querySelector('[data-pact-message-bubble]')
+    const liveBar = article?.querySelector('[data-pact-live-activity-bar]')
+    const hoverActions = article?.querySelector('[data-pact-message-actions]')
+    expect(bubble).not.toBeNull()
+    expect(liveBar).not.toBeNull()
+    expect(hoverActions).not.toBeNull()
+    expect(
+      bubble!.compareDocumentPosition(liveBar!) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+    expect(
+      liveBar!.compareDocumentPosition(hoverActions!) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+    expect(hoverActions!.className).toContain('mt-0.5 h-5')
+  })
 })
