@@ -18,6 +18,7 @@ export interface ComposerRoleSummary {
   readonly agentId: RuntimeAgentId
   readonly cliShort: string
   readonly modelLabel: string
+  readonly effortLabel?: string | undefined
   readonly capability?: RoleCapability | undefined
 }
 
@@ -27,10 +28,16 @@ function shortCliName(agentId: RuntimeAgentId): string {
   return 'Antigravity'
 }
 
+function normalizeEffortLabel(effort: string | null | undefined): string | undefined {
+  const trimmed = effort?.trim()
+  return trimmed ? trimmed : undefined
+}
+
 export function buildComposerRoleSummaries(
   settings: SessionSettings,
   labels: { readonly lead: string; readonly defaultModel: string },
 ): ComposerRoleSummary[] {
+  const leadEffort = normalizeEffortLabel(settings.lead.effort)
   const items: ComposerRoleSummary[] = [
     {
       id: LEAD_ROLE_ID,
@@ -38,10 +45,12 @@ export function buildComposerRoleSummaries(
       agentId: settings.lead.agentId,
       cliShort: shortCliName(settings.lead.agentId),
       modelLabel: settings.lead.model ?? labels.defaultModel,
+      ...(leadEffort ? { effortLabel: leadEffort } : {}),
     },
   ]
   for (const role of settings.roles) {
     if (role.retiredAt) continue
+    const roleEffort = normalizeEffortLabel(role.effort)
     items.push({
       id: role.id,
       slug: role.slug,
@@ -49,6 +58,7 @@ export function buildComposerRoleSummaries(
       agentId: role.agentId,
       cliShort: shortCliName(role.agentId),
       modelLabel: role.model ?? labels.defaultModel,
+      ...(roleEffort ? { effortLabel: roleEffort } : {}),
       capability: role.capability,
     })
   }
@@ -116,7 +126,9 @@ export function ComposerRoleStrip({
         }
         aria-expanded={popoverOpen}
         aria-haspopup="dialog"
-        title={`${leadRole.label} · ${leadRole.cliShort} · ${leadRole.modelLabel}`}
+        title={[leadRole.label, leadRole.cliShort, leadRole.modelLabel, leadRole.effortLabel]
+          .filter(Boolean)
+          .join(' · ')}
         className={`group pact-pressable inline-flex h-8 max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-caption transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus ${popoverOpen ? 'bg-surface-muted text-primary' : 'text-secondary hover:bg-surface-muted hover:text-primary'}`}
       >
         <span
@@ -159,7 +171,7 @@ export function ComposerRoleStrip({
           bottom: 'anchor(top)',
           top: 'auto',
           margin: '0 0 8px',
-          width: 'min(360px, calc(100vw - 32px))',
+          width: 'min(420px, calc(100vw - 32px))',
         }}
         className="pact-composer-popover overflow-hidden p-0 text-caption"
       >
@@ -193,7 +205,9 @@ export function ComposerRoleStrip({
                 : role.capability === 'read_only'
                   ? t('session_settings.read_only')
                   : undefined
-            const modelMeta = `${role.cliShort} · ${role.modelLabel}`
+            const modelMeta = role.effortLabel
+              ? `${role.cliShort} · ${role.modelLabel} · ${role.effortLabel}`
+              : `${role.cliShort} · ${role.modelLabel}`
 
             if (role.slug && canInsertRole && onInsertRoleMention) {
               const slug = role.slug
