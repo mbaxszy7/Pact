@@ -847,6 +847,7 @@ export function EditorialMessageItem({
     message.agentId !== pendingRoutedAgentId
       ? pendingRoutedAgentId
       : undefined
+  const hasLiveBottomRow = Boolean((!isUser && runActive && activityRunId) || pendingPeerAgentId)
   const showUserSideChatBadge = Boolean(
     !isSideChat && isUser && message.originSideChat && onOpenSideChat,
   )
@@ -1281,6 +1282,26 @@ export function EditorialMessageItem({
             </div>
           </div>
 
+          {!isUser && runActive && activityRunId ? (
+            <RunWorkLog
+              runId={activityRunId}
+              segmentOrdinal={segmentOrdinal}
+              summary={messageMeta?.workLogSummary}
+              startedAt={
+                messageMeta?.workLogSummary?.startedAt ??
+                (segmentOrdinal === 0 ? messageRun?.createdAt : undefined) ??
+                message.createdAt
+              }
+              agentId={resolvedAgentId}
+              activities={segmentActivities}
+              active
+              history={history}
+              onRead={onBeginDetailRead}
+            />
+          ) : pendingPeerAgentId ? (
+            <MessageResponseIndicator agentId={pendingPeerAgentId} />
+          ) : null}
+
           <MessageHoverActions
             messageId={message.id}
             content={visibleContent}
@@ -1288,7 +1309,7 @@ export function EditorialMessageItem({
             createdAt={message.createdAt}
             speaker={speaker}
             isUser={isUser}
-            compact={compactBottom}
+            compact={compactBottom || hasLiveBottomRow}
             copyResult={copyFeedback?.messageId === message.id ? copyFeedback.result : undefined}
             onCopy={onCopyMessage}
             onFork={
@@ -1311,26 +1332,6 @@ export function EditorialMessageItem({
             }
           />
         </div>
-
-        {!isUser && runActive && activityRunId ? (
-          <RunWorkLog
-            runId={activityRunId}
-            segmentOrdinal={segmentOrdinal}
-            summary={messageMeta?.workLogSummary}
-            startedAt={
-              messageMeta?.workLogSummary?.startedAt ??
-              (segmentOrdinal === 0 ? messageRun?.createdAt : undefined) ??
-              message.createdAt
-            }
-            agentId={resolvedAgentId}
-            activities={segmentActivities}
-            active
-            history={history}
-            onRead={onBeginDetailRead}
-          />
-        ) : pendingPeerAgentId ? (
-          <MessageResponseIndicator agentId={pendingPeerAgentId} />
-        ) : null}
       </div>
 
       {!isUser &&
@@ -1626,7 +1627,7 @@ function MessageResponseIndicator({
   const { t } = useI18n()
   const name = label ?? t('conversation.role.lead')
   return (
-    <div className="mt-2 flex justify-start">
+    <div className="mt-1.5 flex justify-start">
       <output
         className={`inline-flex h-5 items-center gap-1 rounded-pill px-2.5 ${speakerCrestClasses(agentId)}`}
         aria-label={t('conversation.message.responding_aria', { name })}

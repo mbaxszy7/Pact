@@ -512,7 +512,7 @@ export function LiveActivityBar({
     <div
       data-pact-live-activity-bar
       aria-label={t('conversation.work_log.live_aria')}
-      className="mt-2 flex flex-col gap-1.5"
+      className="mt-1.5 flex flex-col gap-1.5"
     >
       <div className="flex items-center">
         {canExpand ? (
