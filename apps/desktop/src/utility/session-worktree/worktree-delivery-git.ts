@@ -62,14 +62,12 @@ export const DURABLE_GIT_WRITE_ARGS = [
     : []),
 ] as const
 
-export const SAFE_WRITE_CONFIG_ARGS = [
-  '-c',
-  'core.hooksPath=/dev/null',
-  '-c',
-  'commit.gpgsign=false',
-  '-c',
-  'gc.auto=0',
-] as const
+/**
+ * Write-safety overrides layered atop `workspaceGitBuffer`'s central hardened config
+ * (`core.hooksPath` and `core.attributesFile` are owned exclusively by `workspaceGitBuffer` so
+ * callers never override its isolated null-path configuration).
+ */
+export const SAFE_WRITE_CONFIG_ARGS = ['-c', 'commit.gpgsign=false', '-c', 'gc.auto=0'] as const
 
 export interface ParsedPorcelainCounts {
   total: number
