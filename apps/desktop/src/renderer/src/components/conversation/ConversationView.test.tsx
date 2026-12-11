@@ -30,6 +30,7 @@ import {
   defaultBuiltInSessionAdvisorRole,
 } from '@pact/contracts'
 
+import { WorkspaceHostScope } from '../../app/remote-host-scope'
 import { LocaleProvider } from '../../i18n/LocaleProvider'
 import { collaborationFixture, reportPage, markdownPage } from './collaboration.test-helper'
 import { composerBridgeFixture } from './composer.test-helper'
@@ -4824,5 +4825,101 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     )
     expect(view.getByRole('region', { name: 'Role delegation approval' })).toBeTruthy()
     expect(view.queryByRole('region', { name: 'Workflow next step' })).toBeNull()
+  })
+
+  it('hides redundant run metadata on completed attached replies and localizes Git recording warnings', () => {
+    const base = fixture()
+    const sessionId = base.session.id
+    const createdAt = base.session.createdAt
+    const userMessageId = crypto.randomUUID()
+    const replyMessageId = crypto.randomUUID()
+    const runId = crypto.randomUUID()
+    base.snapshot!.messages = [
+      {
+        id: userMessageId,
+        sessionId,
+        role: 'user',
+        content: 'Check Jenkins results',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 1,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: replyMessageId,
+        sessionId,
+        role: 'assistant',
+        agentId: 'codex',
+        roleId: LEAD_ROLE_ID,
+        runId,
+        replyToMessageId: userMessageId,
+        content: 'Ready to inspect the 57 builds.',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 2,
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+    base.snapshot!.runs = [
+      {
+        id: runId,
+        sessionId,
+        userMessageId,
+        responseMessageId: replyMessageId,
+        agentId: 'codex',
+        roleId: LEAD_ROLE_ID,
+        status: 'completed',
+        dispatchPhase: 'ended',
+        nativeOutcome: 'completed',
+        nativeEffectsState: 'settled',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        workspaceRecordingUnavailableReason:
+          'File change recording could not verify this Git repository. The native Agent can continue; these edits cannot be undone in Pact.',
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+
+    const view = render(<ConversationView {...base} />)
+    const warning = view.container.querySelector(`[data-pact-workspace-warning="${runId}"]`)
+    expect(warning).not.toBeNull()
+    expect(warning?.textContent).toContain(
+      'Couldn’t record file changes for this turn (Git verification failed).',
+    )
+    // Duplicate "Lead · date · Completed" metadata line is suppressed when directly attached to the completed reply.
+    expect(view.queryByText(/Completed/u)).toBeNull()
+  })
+
+  it('renders the centered remote version-mismatch notice instead of the Lead empty state on remote schema errors', () => {
+    const base = fixture()
+    const retryRead = vi.fn<() => void>()
+    base.snapshot!.messages = []
+    base.snapshot!.runs = []
+    base.history = {
+      ...base.history,
+      readError: 'Remote host returned an invalid response for conversation.get.request.',
+      retryRead,
+    }
+
+    const view = render(
+      <WorkspaceHostScope hostKey="remote:host-1">
+        <ConversationView {...base} remoteHostName="SHGWF268" />
+      </WorkspaceHostScope>,
+    )
+
+    const notice = view.getByTestId('remote-version-mismatch-notice')
+    expect(notice.textContent).toContain('Pact on “SHGWF268” is on a different version')
+    expect(view.queryByRole('heading', { name: 'Start with Lead' })).toBeNull()
+    expect(
+      view.queryByText('Remote host returned an invalid response for conversation.get.request.'),
+    ).toBeNull()
+
+    fireEvent.click(within(notice).getByRole('button', { name: 'Retry loading messages' }))
+    expect(retryRead).toHaveBeenCalledTimes(1)
   })
 })

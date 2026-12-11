@@ -73,8 +73,12 @@ export function useWindowPresence({
     updateVisibility()
     const refreshRuntime = (): void => {
       if (document.hidden) return
+      const activeQuery = queryClient.getQueryCache().findAll({
+        queryKey: foundationQueryKeys.runtimePreparation,
+        type: 'active',
+      })[0]
       const state = queryClient.getQueryState<RuntimePreparation>(
-        foundationQueryKeys.runtimePreparation,
+        activeQuery ? activeQuery.queryKey : foundationQueryKeys.runtimePreparation,
       )
       const allReady =
         state?.data !== undefined && state.data.agents.every((agent) => agent.state === 'ready')
@@ -82,7 +86,7 @@ export function useWindowPresence({
         return
       }
       void queryClient.refetchQueries(
-        { queryKey: foundationQueryKeys.runtimePreparation, exact: true },
+        { queryKey: foundationQueryKeys.runtimePreparation, type: 'active' },
         { cancelRefetch: false },
       )
     }

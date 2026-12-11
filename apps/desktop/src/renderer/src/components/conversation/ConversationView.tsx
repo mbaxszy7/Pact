@@ -1,4 +1,4 @@
-import { BookOpen, Info, MessageSquareText } from 'lucide-react'
+import { BookOpen, Globe, Info, MessageSquareText, RefreshCw } from 'lucide-react'
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 
@@ -41,6 +41,7 @@ import type {
   DecisionReplyContext,
 } from './useConversation'
 
+import { useIsRemoteHost } from '../../app/remote-host-scope'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { CollaborationActionBar, PlanRecoveryTakeoverCard } from './CollaborationActionBar'
 import {
@@ -103,6 +104,14 @@ import {
 
 const EMPTY_TERMINAL_DRAFTS: readonly ComposerTerminalAttachmentDraft[] = []
 const EMPTY_PROJECT_TERMINALS: readonly TerminalSummary[] = []
+const REMOTE_INVALID_RESPONSE_PATTERN = /^Remote host returned an invalid response for /i
+
+function isRemoteSchemaMismatchError(
+  readError: string | undefined,
+  isRemoteHost: boolean,
+): boolean {
+  return Boolean(isRemoteHost && readError && REMOTE_INVALID_RESPONSE_PATTERN.test(readError))
+}
 
 export interface ConversationViewProps {
   planPanelHost?: HTMLElement | null | undefined
@@ -240,6 +249,7 @@ export interface ConversationViewProps {
       }
     | undefined
   messageNavigation?: ConversationMessageNavigation | undefined
+  remoteHostName?: string | undefined
   remoteConnectionNotice?: React.ReactNode | undefined
 }
 
@@ -342,9 +352,12 @@ export function ConversationView({
   onJumpToSession,
   worktreeDelivery,
   messageNavigation,
+  remoteHostName,
   remoteConnectionNotice,
 }: ConversationViewProps): React.JSX.Element {
   const { t } = useI18n()
+  const isRemoteHost = useIsRemoteHost()
+  const isRemoteSchemaMismatch = isRemoteSchemaMismatchError(history.readError, isRemoteHost)
   const [prevSessionId, setPrevSessionId] = useState(session.id)
   const [forkPoint, setForkPoint] = useState<{
     sourceSessionId: string
@@ -1546,6 +1559,40 @@ export function ConversationView({
                   }}
                 />
               </ol>
+            ) : isRemoteSchemaMismatch ? (
+              <div className="my-auto py-spacious">
+                <div
+                  className="mx-auto max-w-[26rem] rounded-panel border border-status-warning-foreground/25 bg-status-warning-muted/60 px-5 py-5 text-center"
+                  role="alert"
+                  data-testid="remote-version-mismatch-notice"
+                >
+                  <div className="mx-auto mb-3 grid size-10 place-items-center rounded-xl bg-status-warning-muted text-status-warning-foreground">
+                    <Globe aria-hidden="true" className="size-5" strokeWidth={1.75} />
+                  </div>
+                  <h2 className="text-balance text-subtitle font-medium text-primary">
+                    {remoteHostName
+                      ? t('conversation.remote.version_mismatch_title', { host: remoteHostName })
+                      : t('conversation.remote.version_mismatch_title_generic')}
+                  </h2>
+                  <p className="mx-auto mt-1.5 max-w-[38ch] text-caption leading-relaxed text-secondary">
+                    {t('conversation.remote.version_mismatch_desc')}
+                  </p>
+                  <button
+                    className="pact-pressable mt-4 inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-control border border-border bg-surface-raised px-3 text-caption font-medium text-primary transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50"
+                    type="button"
+                    aria-label={t('conversation.transcript.retry_loading_aria')}
+                    disabled={loading}
+                    onClick={history.retryRead}
+                  >
+                    <RefreshCw
+                      aria-hidden="true"
+                      className={`size-3.5 ${loading ? 'animate-spin' : ''}`}
+                      strokeWidth={1.8}
+                    />
+                    <span>{t('side_chats.retry')}</span>
+                  </button>
+                </div>
+              </div>
             ) : (
               <div className="my-auto py-spacious text-center">
                 <MessageSquareText
@@ -1615,9 +1662,20 @@ export function ConversationView({
               </div>
             ) : null}
 
-            {history.readError ? (
-              <p className="mt-group flex items-center gap-2 text-caption text-danger" role="alert">
-                <span>{history.readError}</span>
+            {history.readError && !(isRemoteSchemaMismatch && rows.length === 0) ? (
+              <p
+                className={`mt-group flex items-center gap-2 text-caption ${
+                  isRemoteSchemaMismatch ? 'text-status-warning-foreground' : 'text-danger'
+                }`}
+                role="alert"
+              >
+                <span>
+                  {isRemoteSchemaMismatch
+                    ? remoteHostName
+                      ? t('conversation.remote.version_mismatch_title', { host: remoteHostName })
+                      : t('conversation.remote.version_mismatch_title_generic')
+                    : history.readError}
+                </span>
                 <button
                   className="min-h-8 cursor-pointer font-medium hover:underline disabled:opacity-50"
                   type="button"

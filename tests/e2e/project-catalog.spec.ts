@@ -29,18 +29,13 @@ test(
       const projectRow = window.getByRole('button', {
         name: /^(?:Collapse|Expand) Project sample-project$/,
       })
-      const projectName = window.getByRole('button', {
-        name: 'Rename Project sample-project',
-        exact: true,
-      })
       await expect(projectRow).toBeVisible()
-      await expect(projectName).toBeVisible()
-      await expect(projectName).toHaveText('sample-project')
+      await expect(projectRow).toHaveText('sample-project')
       await expect(projectRow).toHaveAttribute('aria-expanded', 'true')
       await projectRow.click()
       await expect(projectRow).toHaveAttribute('aria-expanded', 'false')
       await expect(projectRow).toHaveAccessibleName('Expand Project sample-project')
-      await expect(projectName).toHaveText('sample-project')
+      await expect(projectRow).toHaveText('sample-project')
       await projectRow.click()
       await expect(projectRow).toHaveAttribute('aria-expanded', 'true')
       await expect(projectRow).toHaveAccessibleName('Collapse Project sample-project')
@@ -49,22 +44,26 @@ test(
       app = await fixture.launch()
       window = await app.firstWindow()
       const restoredProject = window.getByRole('button', {
-        name: 'Rename Project sample-project',
+        name: 'Collapse Project sample-project',
         exact: true,
       })
       await expect(restoredProject).toBeVisible()
       await expect(restoredProject).toHaveText('sample-project')
 
-      const archive = window.getByRole('button', { name: 'Archive Project sample-project' })
-      const projectActions = archive.locator('..')
+      const projectMenuTrigger = window.getByRole('button', {
+        name: 'Project sample-project actions',
+        exact: true,
+      })
+      const projectActions = projectMenuTrigger.locator('..')
       await expect(projectActions).toHaveCSS('opacity', '0')
       await restoredProject.hover()
       await expect(projectActions).toHaveCSS('opacity', '1')
       await expect(window.getByRole('menu')).toHaveCount(0)
-      await expect(archive.locator('svg')).toHaveCSS('width', '14px')
-      await archive.focus()
-      await expect(archive).toBeFocused()
+      await expect(projectMenuTrigger.locator('svg')).toHaveCSS('width', '16px')
+      await projectMenuTrigger.focus()
+      await expect(projectMenuTrigger).toBeFocused()
       await window.keyboard.press('Enter')
+      await window.getByRole('menuitem', { name: 'Archive Project', exact: true }).click()
 
       await expect(window.getByRole('heading', { name: 'Start with a project' })).toBeVisible()
       await expect(window.getByRole('button', { name: 'Hide navigation panel' })).toHaveCount(0)
@@ -83,7 +82,8 @@ test(
       await expect(restoredProject).toHaveText('sample-project')
 
       await restoredProject.hover()
-      await archive.click()
+      await projectMenuTrigger.click()
+      await window.getByRole('menuitem', { name: 'Archive Project', exact: true }).click()
       await window.getByRole('button', { name: 'Dismiss completed archive results' }).click()
       await app.evaluate(({ dialog }, directoryPath) => {
         Reflect.set(dialog, 'showOpenDialog', async () => ({

@@ -86,8 +86,9 @@ test(
       }
       const results = page.getByRole('region', { name: 'Archive results', exact: true })
       await expect(results.getByRole('status')).toHaveText('2 archived')
-      await page.getByRole('button', { name: 'Archive Project Other Project', exact: true }).focus()
-      await page.getByRole('button', { name: 'Archive Project Other Project', exact: true }).click()
+      await page.getByRole('button', { name: 'Project Other Project actions', exact: true }).focus()
+      await page.getByRole('button', { name: 'Project Other Project actions', exact: true }).click()
+      await page.getByRole('menuitem', { name: 'Archive Project', exact: true }).click()
       await expect(results.getByRole('status')).toHaveText('3 archived')
       await undo(page, 'First archive Session')
       await expect(results.getByRole('status')).toHaveText('2 archived')
@@ -106,7 +107,7 @@ test(
       await undo(page, 'Other Project')
       await expect(results.getByRole('status')).toHaveText('1 archived')
       await expect(
-        page.getByRole('button', { name: 'Rename Project Other Project', exact: true }),
+        page.getByRole('button', { name: 'Collapse Project Other Project', exact: true }),
       ).toBeVisible()
       expect(f.database.sessionRepository.find(f.first)?.status).not.toBe('archived')
       expect(f.database.sessionRepository.find(f.second)?.status).toBe('archived')
@@ -254,12 +255,13 @@ test(
       const original = f.database.conversationRepository.read(f.first)
       const run = original.runs[0]!
       const answer = original.messages.find((item) => item.role === 'assistant')!
-      const archive = page.getByRole('button', {
-        name: 'Archive Project Archive Project',
+      const projectActions = page.getByRole('button', {
+        name: 'Project Archive Project actions',
         exact: true,
       })
-      await archive.focus()
-      await archive.click()
+      await projectActions.focus()
+      await projectActions.click()
+      await page.getByRole('menuitem', { name: 'Archive Project', exact: true }).click()
       const confirmation = page.getByRole('dialog', { name: 'Stop and archive?', exact: true })
       await expect(confirmation).toBeVisible()
       await confirmation.getByRole('button', { name: 'Cancel', exact: true }).click()
@@ -267,13 +269,14 @@ test(
       expect(
         (await fixture.readCodexFacts()).methods.filter((method) => method === 'turn/interrupt'),
       ).toHaveLength(0)
-      await archive.focus()
-      await archive.click()
+      await projectActions.focus()
+      await projectActions.click()
+      await page.getByRole('menuitem', { name: 'Archive Project', exact: true }).click()
       await expect(confirmation).toBeVisible()
       await confirmation.getByRole('button', { name: 'Stop and archive', exact: true }).click()
       await expect(results.getByRole('status')).toHaveText('2 archived', { timeout: 25_000 })
       await expect(
-        page.getByRole('button', { name: 'Rename Project Archive Project', exact: true }),
+        page.getByRole('button', { name: 'Collapse Project Archive Project', exact: true }),
       ).toHaveCount(0)
       const stopped = f.database.conversationRepository.read(f.first)
       expect(stopped.runs).toHaveLength(1)
@@ -292,7 +295,7 @@ test(
       expect(f.database.sessionRepository.find(f.second)?.status).toBe('archived')
       await undo(page, 'Archive Project')
       await expect(
-        page.getByRole('button', { name: 'Rename Project Archive Project', exact: true }),
+        page.getByRole('button', { name: 'Collapse Project Archive Project', exact: true }),
       ).toBeVisible()
       await expect(page.locator(`[data-session-menu="${f.first}"]`)).toBeVisible()
       await expect(page.locator(`[data-session-menu="${f.second}"]`)).toHaveCount(0)

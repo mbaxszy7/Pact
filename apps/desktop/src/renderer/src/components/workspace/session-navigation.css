@@ -104,8 +104,33 @@
   background: transparent;
   border-radius: inherit;
 }
-.pact-nav-group-body[data-session-menu]:is(:hover, :focus-within) > button[data-nav-primary] {
-  padding-inline-end: 5.5rem;
+@media (hover: hover) {
+  .pact-nav-project-header:is(:hover, :focus-within, [data-menu-open='true']) .pact-nav-fade-title {
+    mask-image: linear-gradient(to right, #000 calc(100% - 76px), transparent calc(100% - 58px));
+    -webkit-mask-image: linear-gradient(
+      to right,
+      #000 calc(100% - 76px),
+      transparent calc(100% - 58px)
+    );
+  }
+  li[data-session-menu]:is(:hover, :focus-within, [data-menu-open='true'])
+    .pact-nav-fade-title:not([data-has-indicator='true']) {
+    mask-image: linear-gradient(to right, #000 calc(100% - 82px), transparent calc(100% - 62px));
+    -webkit-mask-image: linear-gradient(
+      to right,
+      #000 calc(100% - 82px),
+      transparent calc(100% - 62px)
+    );
+  }
+  li[data-session-menu]:is(:hover, :focus-within, [data-menu-open='true'])
+    .pact-nav-fade-title[data-has-indicator='true'] {
+    mask-image: linear-gradient(to right, #000 calc(100% - 44px), transparent calc(100% - 26px));
+    -webkit-mask-image: linear-gradient(
+      to right,
+      #000 calc(100% - 44px),
+      transparent calc(100% - 26px)
+    );
+  }
 }
 .pact-nav-group-body:has(> button[data-selected='true']) {
   background: color-mix(in srgb, var(--pact-group-accent) 20%, var(--pact-surface-muted));

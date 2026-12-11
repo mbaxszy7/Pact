@@ -853,4 +853,174 @@ describe('M5-2: ProjectDefaultsView & SessionCreationView', () => {
     expect(create).not.toHaveBeenCalled()
     expect(result.current.creatingProjectId).toBe(projectId)
   })
+
+  it('toggles Project collapse on title click and triggers rename/archive/pin from menus and right-click', async () => {
+    const alphaProject: Project = {
+      id: projectId,
+      name: 'Alpha Repo',
+      directoryPath: '/tmp/alpha-repo',
+      kind: 'git',
+      createdAt: '2026-12-08T00:00:00.000Z',
+    }
+    const session = makeSession(1)
+    const catalog = installNavigationPages(undefined, [
+      {
+        page: {
+          kind: 'page',
+          projectId,
+          scope: UNGROUPED,
+          revision: 1,
+          groupRevision: 0,
+          hasGroups: false,
+          hasPinned: false,
+          sessions: [session],
+        },
+      },
+    ])
+    const setPinned = vi.fn<SessionWorkspaceFlow['setPinned']>(async () => undefined)
+    const onArchiveProject = vi.fn<(id: string) => void>()
+    const onRenameProject = vi.fn<
+      (
+        id: string,
+        name: string,
+      ) => Promise<{ ok: true; value: { projectId: string; name: string } }>
+    >(async (id, name) => ({ ok: true, value: { projectId: id, name } }))
+    const workspace: SessionWorkspaceFlow = {
+      catalog,
+      loading: false,
+      creating: false,
+      writingOrganization: false,
+      checkingWrite: false,
+      savingSettings: false,
+      renamingSessionId: undefined,
+      archivingSessionId: undefined,
+      restoringSessionId: undefined,
+      pinningSessionId: undefined,
+      error: undefined,
+      retry: vi.fn<() => void>(),
+      setVisibleWindows: vi.fn<SessionWorkspaceFlow['setVisibleWindows']>(),
+      retainSelected: vi.fn<SessionWorkspaceFlow['retainSelected']>(),
+      loadPage: vi.fn<SessionWorkspaceFlow['loadPage']>(async () => true),
+      loadGroups: vi.fn<SessionWorkspaceFlow['loadGroups']>(async () => true),
+      browseGroups: vi.fn<SessionWorkspaceFlow['browseGroups']>(async () => ({
+        kind: 'groups',
+        projectId,
+        revision: 0,
+        groups: [],
+      })),
+      locate: vi.fn<SessionWorkspaceFlow['locate']>(async () => true),
+      createGroup: vi.fn<SessionWorkspaceFlow['createGroup']>(async () => undefined),
+      updateGroup: vi.fn<SessionWorkspaceFlow['updateGroup']>(async () => undefined),
+      moveGroup: vi.fn<SessionWorkspaceFlow['moveGroup']>(async () => undefined),
+      dissolveGroup: vi.fn<SessionWorkspaceFlow['dissolveGroup']>(async () => undefined),
+      setGroup: vi.fn<SessionWorkspaceFlow['setGroup']>(async () => undefined),
+      prepareCreation: vi.fn<SessionWorkspaceFlow['prepareCreation']>(async () => undefined),
+      create: vi.fn<SessionWorkspaceFlow['create']>(async () => undefined),
+      setPinned,
+      rename: vi.fn<SessionWorkspaceFlow['rename']>(async () => true),
+      archive: vi.fn<SessionWorkspaceFlow['archive']>(async () => true),
+      restore: vi.fn<SessionWorkspaceFlow['restore']>(async () => undefined),
+      bindWorktree: vi.fn<SessionWorkspaceFlow['bindWorktree']>(async () => undefined),
+      recreateWorktree: vi.fn<SessionWorkspaceFlow['recreateWorktree']>(async () => undefined),
+      setSidebarHidden: vi.fn<SessionWorkspaceFlow['setSidebarHidden']>(async () => session),
+      loadSettings: vi.fn<SessionWorkspaceFlow['loadSettings']>(async () => undefined),
+      saveSettings: vi.fn<SessionWorkspaceFlow['saveSettings']>(async () => undefined),
+      savePermission: vi.fn<SessionWorkspaceFlow['savePermission']>(async () => true),
+      saveSpeed: vi.fn<SessionWorkspaceFlow['saveSpeed']>(async () => true),
+    }
+
+    const originalMatchMedia = window.matchMedia
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: vi.fn<(query: string) => MediaQueryList>(() => ({
+        matches: true,
+        media: '',
+        onchange: null,
+        addListener: vi.fn<() => void>(),
+        removeListener: vi.fn<() => void>(),
+        addEventListener: vi.fn<() => void>(),
+        removeEventListener: vi.fn<() => void>(),
+        dispatchEvent: vi.fn<() => boolean>(() => false),
+      })),
+    })
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      width: 240,
+      height: 600,
+      top: 0,
+      left: 0,
+      bottom: 600,
+      right: 240,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    })
+    const originalOffsetHeight = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      'offsetHeight',
+    )
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+      configurable: true,
+      value: 600,
+    })
+
+    try {
+      render(
+        <ProjectNavigation
+          projects={[alphaProject]}
+          sessions={[session]}
+          workspace={workspace}
+          loading={false}
+          adding={false}
+          settingsButtonRef={{ current: null }}
+          onAddProject={vi.fn<() => void>()}
+          onArchiveProject={onArchiveProject}
+          onRenameProject={onRenameProject}
+          onOpenSettings={vi.fn<() => void>()}
+          onRetrySessions={vi.fn<() => void>()}
+          onStartSession={vi.fn<() => void>()}
+          onSelectSession={vi.fn<() => void>()}
+          onArchiveSession={vi.fn<() => void>()}
+        />,
+      )
+
+      // Clicking project title toggles collapse instead of opening inline rename.
+      const projectBtn = screen.getByRole('button', { name: 'Collapse Project Alpha Repo' })
+      expect(projectBtn.getAttribute('title')).toBe('/tmp/alpha-repo')
+      expect(screen.queryByRole('button', { name: 'Rename Project Alpha Repo' })).toBeNull()
+      expect(screen.queryByRole('button', { name: 'Archive Project Alpha Repo' })).toBeNull()
+      fireEvent.click(projectBtn)
+      expect(screen.getByRole('button', { name: 'Expand Project Alpha Repo' })).toBeTruthy()
+      fireEvent.click(screen.getByRole('button', { name: 'Expand Project Alpha Repo' }))
+
+      // Session hover tray has only Archive + More (Pin moved into menu).
+      expect(screen.queryByRole('button', { name: `Pin Session ${session.title}` })).toBeNull()
+      const sessionBtn = screen.getByRole('button', { name: session.title })
+      fireEvent.contextMenu(sessionBtn, { clientX: 80, clientY: 120 })
+      const pinMenuItem = screen.getByRole('menuitem', { name: 'Pin' })
+      fireEvent.click(pinMenuItem)
+      expect(setPinned).toHaveBeenCalledWith(session.id, true)
+
+      // Right-clicking Project row opens menu with Rename Project and Archive Project.
+      fireEvent.contextMenu(screen.getByRole('button', { name: 'Collapse Project Alpha Repo' }), {
+        clientX: 64,
+        clientY: 48,
+      })
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Rename Project' }))
+      const renameInput = screen.getByRole('textbox', { name: 'Project name' })
+      expect(renameInput).toHaveProperty('value', 'Alpha Repo')
+      fireEvent.keyDown(renameInput, { key: 'Escape' })
+      expect(screen.queryByRole('textbox', { name: 'Project name' })).toBeNull()
+
+      fireEvent.click(screen.getByRole('button', { name: 'Project Alpha Repo actions' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Archive Project' }))
+      expect(onArchiveProject).toHaveBeenCalledWith(projectId)
+    } finally {
+      rectSpy.mockRestore()
+      Object.defineProperty(window, 'matchMedia', { configurable: true, value: originalMatchMedia })
+      if (originalOffsetHeight) {
+        Object.defineProperty(HTMLElement.prototype, 'offsetHeight', originalOffsetHeight)
+      }
+    }
+  })
 })

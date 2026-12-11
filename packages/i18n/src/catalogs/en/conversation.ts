@@ -86,6 +86,11 @@ export const enConversationCatalog = {
   'conversation.empty.side_chat_hint':
     'Ask about the main chat, or type @Main to send a takeaway back.',
   'conversation.empty.main_hint': 'Ask a question, describe a change, or type @ to mention a role.',
+  'conversation.remote.version_mismatch_title': 'Pact on “{host}” is on a different version',
+  'conversation.remote.version_mismatch_title_generic':
+    'Pact on the remote host is on a different version',
+  'conversation.remote.version_mismatch_desc':
+    'Update Pact to the latest version on both devices, then retry loading this session.',
 
   // Editorial messages, runs, work logs & hover actions
   'conversation.expert.working': 'Working…',
@@ -135,6 +140,12 @@ export const enConversationCatalog = {
   'conversation.run.recording.non_git_unavailable':
     'Checkpoints, Diff, and Undo require a Git repository. Initialize Git in this Project (and re-add it if needed) to enable them.',
   'conversation.run.recording.legacy_unavailable': 'Recorded before upgrading to Git Checkpoints.',
+  'conversation.run.recording.git_verify_unavailable':
+    'Couldn’t record file changes for this turn (Git verification failed). The Agent can continue, but these edits can’t be undone in Pact.',
+  'conversation.run.recording.round_budget_unavailable':
+    'Skipped file change recording for this turn because changes exceed the 1 GiB snapshot budget. The Agent can continue, but these edits can’t be undone in Pact.',
+  'conversation.run.recording.slots_busy_unavailable':
+    'File change recording is temporarily unavailable because recording slots are busy. The Agent can continue, but these edits can’t be undone in Pact.',
   'conversation.context_receipt.included': {
     one: 'Included {count} earlier message',
     other: 'Included {count} earlier messages',

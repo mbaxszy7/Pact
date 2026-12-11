@@ -1404,6 +1404,12 @@ function ChangeMetadata({ target }: { target: AgentRun }): React.JSX.Element {
 const NON_GIT_RECORDING_UNAVAILABLE_SENTINEL =
   'Checkpoints, Diff, and Undo require a Git repository. Initialize Git in this Project (and re-add it if needed) to enable them.'
 const LEGACY_0107_RECORDING_UNAVAILABLE_SENTINEL = 'Recorded before upgrading to Git Checkpoints.'
+const GIT_VERIFY_RECORDING_UNAVAILABLE_SENTINEL =
+  'File change recording could not verify this Git repository. The native Agent can continue; these edits cannot be undone in Pact.'
+const ROUND_BUDGET_RECORDING_UNAVAILABLE_SENTINEL =
+  'File change recording skipped this round because changes exceed the 1 GiB snapshot budget. The native Agent can continue; these edits cannot be undone in Pact.'
+const SLOTS_BUSY_RECORDING_UNAVAILABLE_SENTINEL =
+  'File change recording is unavailable because its bounded recording slots are occupied. The native Agent can continue; these edits cannot be undone in Pact.'
 
 function formatRecordingWarningReason(reason: string | undefined, t: I18nRuntime['t']): string {
   if (reason === NON_GIT_RECORDING_UNAVAILABLE_SENTINEL) {
@@ -1412,17 +1418,28 @@ function formatRecordingWarningReason(reason: string | undefined, t: I18nRuntime
   if (reason === LEGACY_0107_RECORDING_UNAVAILABLE_SENTINEL) {
     return t('conversation.run.recording.legacy_unavailable')
   }
+  if (reason === GIT_VERIFY_RECORDING_UNAVAILABLE_SENTINEL) {
+    return t('conversation.run.recording.git_verify_unavailable')
+  }
+  if (reason === ROUND_BUDGET_RECORDING_UNAVAILABLE_SENTINEL) {
+    return t('conversation.run.recording.round_budget_unavailable')
+  }
+  if (reason === SLOTS_BUSY_RECORDING_UNAVAILABLE_SENTINEL) {
+    return t('conversation.run.recording.slots_busy_unavailable')
+  }
   return reason ?? ''
 }
 
 function renderRecordingWarning(target: AgentRun, t: I18nRuntime['t']): React.JSX.Element | null {
   return hasRecordingWarning(target) ? (
     <output
-      className="flex items-start gap-2 px-1 py-1 text-caption text-status-warning-foreground"
+      className="flex items-start gap-2 rounded-lg border border-status-warning-foreground/20 bg-status-warning-muted/55 px-3 py-1.5 text-caption leading-relaxed text-status-warning-foreground"
       data-pact-workspace-warning={target.id}
     >
       <TriangleAlert aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" strokeWidth={1.75} />
-      <span>{formatRecordingWarningReason(target.workspaceRecordingUnavailableReason, t)}</span>
+      <span className="min-w-0 break-words">
+        {formatRecordingWarningReason(target.workspaceRecordingUnavailableReason, t)}
+      </span>
     </output>
   ) : null
 }
@@ -1443,6 +1460,15 @@ function EditorialChangeGroup({
   onViewSavedResponse: (messageId: string) => void
 }): React.JSX.Element {
   const { t } = useI18n()
+  const rowIndex = rows.findIndex((entry) => entry.key === `changes:${run.id}`)
+  const previousRow = rowIndex > 0 ? rows[rowIndex - 1] : undefined
+  const attachedToCompletedReply =
+    previousRow?.message?.role === 'assistant' &&
+    previousRow.message.runId === run.id &&
+    run.status === 'completed' &&
+    run.controlDisposition !== 'abandoned' &&
+    run.nativeEffectsState !== 'pending' &&
+    run.nativeEffectsState !== 'unknown'
   const group = history.window?.runArtifacts?.find((item) => item.latestRunId === run.id)
   const runRoleId = run.roleId ?? LEAD_ROLE_ID
   const visibleSiblingChangeRows = rows.filter(
@@ -1491,8 +1517,8 @@ function EditorialChangeGroup({
 
   return (
     <div className="flex w-full min-w-0 flex-col gap-2">
-      <div className="min-w-0">
-        <ChangeMetadata target={run} />
+      <div className="flex min-w-0 flex-col gap-2">
+        {!attachedToCompletedReply ? <ChangeMetadata target={run} /> : null}
         {hasVisibleChanges(run) && run.workspaceChanges
           ? renderWorkspaceChanges(run.workspaceChanges)
           : null}
