@@ -1290,6 +1290,7 @@ function App(): React.JSX.Element {
           fileNavigationToken={panels.fileNavigationToken}
           inspectorNavigationEpoch={inspectorNavigationEpoch}
           overlayCloseToken={panels.overlayCloseToken}
+          inspectionResetToken={panels.inspectionResetToken}
           sideChatActiveCount={sideChatFlow.sideChats.activeCount}
           sideChatAttentionCount={sideChatFlow.sideChats.attentionCount}
           sideChatUnreadCount={sideChatFlow.sideChats.unreadCount}

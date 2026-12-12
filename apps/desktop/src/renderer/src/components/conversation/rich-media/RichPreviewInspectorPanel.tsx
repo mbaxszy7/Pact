@@ -22,6 +22,16 @@ function hashPayloadKey(text: string): string {
   return (hash >>> 0).toString(36)
 }
 
+const payloadKeyCache = new WeakMap<RichPreviewPayload, string>()
+
+export function richPreviewPayloadKey(payload: RichPreviewPayload): string {
+  const cached = payloadKeyCache.get(payload)
+  if (cached !== undefined) return cached
+  const computed = `${payload.kind}:${payload.title ?? ''}:${payload.sourcePath ?? ''}:${payload.code.length}:${hashPayloadKey(payload.code)}`
+  payloadKeyCache.set(payload, computed)
+  return computed
+}
+
 export function RichPreviewInspectorPanel({
   payload,
   expanded,
@@ -107,7 +117,7 @@ export function RichPreviewInspectorPanel({
       </header>
       <div className="min-h-0 flex-1 overflow-hidden">
         <RichBlockFrame
-          key={`${payload.kind}:${payload.title ?? ''}:${payload.sourcePath ?? ''}:${payload.code.length}:${hashPayloadKey(payload.code)}`}
+          key={richPreviewPayloadKey(payload)}
           kind={payload.kind}
           code={payload.code}
           title={title}

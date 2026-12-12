@@ -1242,3 +1242,276 @@ it('does not re-run specialist activity loading when a caller passes unstable hi
   await waitFor(() => expect(releaseCalls).toEqual([specialistRunId]))
   expect(loadCalls).toEqual([specialistRunId])
 })
+
+it('clears inspected specialist on session switch and search jump, and isolates specialist pane crashes with immediate activity lease release', async () => {
+  vi.spyOn(console, 'error').mockImplementation(() => undefined)
+  const props = fixture()
+  const sessionA = props.sessions[0]!
+  const sessionB: CollaborationSession = {
+    ...sessionA,
+    id: crypto.randomUUID(),
+    title: 'Second Session',
+  }
+  const timestamp = '2026-12-12T10:30:00.000Z'
+  const incarnation = crypto.randomUUID()
+  const specialistRunId = crypto.randomUUID()
+  const loadCalls: string[] = []
+  const releaseCalls: string[] = []
+
+  const specialistRun: AgentRun = {
+    id: specialistRunId,
+    sessionId: sessionA.id,
+    userMessageId: crypto.randomUUID(),
+    agentId: 'codex',
+    status: 'completed',
+    attemptCount: 1,
+    settingsRevision: 1,
+    model: null,
+    effort: null,
+    roleSlug: 'advisor',
+    roleDisplayName: 'Chief Advisor',
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  }
+
+  const makeConversation = (sid: string, options?: { throwOnMessageContent?: boolean }) => {
+    const message: {
+      id: string
+      sessionId: string
+      runId: string
+      role: 'assistant'
+      agentId: 'codex'
+      content: string
+      contentRevision: number
+      state: 'complete'
+      sequence: number
+      createdAt: string
+      updatedAt: string
+    } = {
+      id: crypto.randomUUID(),
+      sessionId: sid,
+      runId: specialistRunId,
+      role: 'assistant',
+      agentId: 'codex',
+      content: 'Specialist report content',
+      contentRevision: 1,
+      state: 'complete',
+      sequence: 2,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    }
+    if (options?.throwOnMessageContent) {
+      Object.defineProperty(message, 'content', {
+        configurable: true,
+        enumerable: true,
+        get() {
+          throw new Error('Simulated specialist pane render crash')
+        },
+      })
+    }
+    return {
+      sessionId: sid,
+      session: {
+        id: sid,
+        title: sid === sessionA.id ? sessionA.title : sessionB.title,
+        titleSource: 'local' as const,
+        status: 'idle' as const,
+        activity: { state: 'idle' as const },
+        hasUnread: false,
+        updatedAt: timestamp,
+      },
+      observation: { incarnation, sequence: 1 },
+      commentsRevision: 0,
+      messages: sid === sessionA.id ? [message] : [],
+      draftComments: [],
+      nativeContexts: [],
+      activities: [],
+      runs: sid === sessionA.id ? [specialistRun] : [],
+    }
+  }
+
+  const history = {
+    ...props.conversationHistory,
+    loadActivities: (runId: string) => {
+      loadCalls.push(runId)
+      return Promise.resolve()
+    },
+    setActivityReading: (runId: string, reading: boolean) => {
+      if (!reading) releaseCalls.push(runId)
+    },
+  }
+
+  const onInspectorNavigate = vi.fn<() => void>()
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const renderWith = (overrides: Partial<Props> = {}) => (
+    <QueryClientProvider client={client}>
+      <WorkspaceFixture
+        {...props}
+        sessions={[sessionA, sessionB]}
+        selectedSessionId={sessionA.id}
+        conversation={makeConversation(sessionA.id)}
+        conversationHistory={history}
+        onInspectorNavigate={onInspectorNavigate}
+        {...overrides}
+      />
+    </QueryClientProvider>
+  )
+
+  const view = render(renderWith())
+  await waitFor(() => expect(conversationHookCapture.onSelectSpecialistRun).toBeDefined())
+
+  // 1. Open specialist panel on Session A, switch to Session B, then return to Session A:
+  //    selecting a specialist advances inspectorNavigationEpoch (fencing stale async searches)
+  //    and session switch clears inspectedSpecialist (never pops back open on return).
+  act(() => {
+    conversationHookCapture.onSelectSpecialistRun?.(specialistRunId)
+  })
+  await screen.findByText('Specialist report content')
+  expect(onInspectorNavigate).toHaveBeenCalledTimes(1)
+  expect(
+    view.container.querySelector(`[data-pact-specialist-panel="${specialistRunId}"]`),
+  ).not.toBeNull()
+
+  view.rerender(
+    renderWith({
+      selectedSessionId: sessionB.id,
+      conversation: makeConversation(sessionB.id),
+    }),
+  )
+  await waitFor(() =>
+    expect(
+      view.container.querySelector(`[data-pact-specialist-panel="${specialistRunId}"]`),
+    ).toBeNull(),
+  )
+  view.rerender(
+    renderWith({
+      selectedSessionId: sessionA.id,
+      conversation: makeConversation(sessionA.id),
+    }),
+  )
+  expect(
+    view.container.querySelector(`[data-pact-specialist-panel="${specialistRunId}"]`),
+  ).toBeNull()
+
+  // 2. Global search jump (`overlayCloseToken` or independent `inspectionResetToken` increment)
+  //    closes the open specialist panel and releases its activity lease immediately.
+  act(() => {
+    conversationHookCapture.onSelectSpecialistRun?.(specialistRunId)
+  })
+  await screen.findByText('Specialist report content')
+  view.rerender(renderWith({ overlayCloseToken: 1 }))
+  await waitFor(() =>
+    expect(
+      view.container.querySelector(`[data-pact-specialist-panel="${specialistRunId}"]`),
+    ).toBeNull(),
+  )
+
+  releaseCalls.length = 0
+  act(() => {
+    conversationHookCapture.onSelectSpecialistRun?.(specialistRunId)
+  })
+  await screen.findByText('Specialist report content')
+  view.rerender(renderWith({ overlayCloseToken: 1, inspectionResetToken: 1 }))
+  await waitFor(() =>
+    expect(
+      view.container.querySelector(`[data-pact-specialist-panel="${specialistRunId}"]`),
+    ).toBeNull(),
+  )
+  await waitFor(() => expect(releaseCalls).toContain(specialistRunId))
+
+  // 3. Switching from specialist tab to a healthy file tab releases the activity reading lease immediately.
+  releaseCalls.length = 0
+  act(() => {
+    conversationHookCapture.onSelectSpecialistRun?.(specialistRunId)
+  })
+  await screen.findByText('Specialist report content')
+  view.rerender(
+    renderWith({
+      overlayCloseToken: 1,
+      sideChatsOpen: true,
+      sideChatNavigationToken: 1,
+      sideChatsPanel: <div data-testid="healthy-sidechats-pane">Healthy Side Chats</div>,
+    }),
+  )
+  await screen.findByTestId('healthy-sidechats-pane')
+  await waitFor(() => expect(releaseCalls).toContain(specialistRunId))
+
+  // 4. Crashing inside an already-open SpecialistDetailPanel isolates inside the specialist pane's
+  //    PanelErrorBoundary, immediately releases setActivityReading(runId, false), AND still allows
+  //    switching to another healthy inspector tab!
+  releaseCalls.length = 0
+  view.rerender(
+    renderWith({
+      overlayCloseToken: 2,
+      conversation: makeConversation(sessionA.id),
+    }),
+  )
+  act(() => {
+    conversationHookCapture.onSelectSpecialistRun?.(specialistRunId)
+  })
+  await screen.findByText('Specialist report content')
+  expect(releaseCalls).toEqual([])
+
+  view.rerender(
+    renderWith({
+      overlayCloseToken: 2,
+      conversation: makeConversation(sessionA.id, { throwOnMessageContent: true }),
+    }),
+  )
+  await waitFor(() =>
+    expect(view.container.querySelector('[data-pact-panel-recovery]')).not.toBeNull(),
+  )
+  await waitFor(() => expect(releaseCalls).toContain(specialistRunId))
+  expect(view.container.textContent).not.toContain('Simulated specialist pane render crash')
+  // Switching to healthy Side Chats tab while specialist pane stays crashed renders cleanly!
+  view.rerender(
+    renderWith({
+      overlayCloseToken: 2,
+      conversation: makeConversation(sessionA.id, { throwOnMessageContent: true }),
+      sideChatsOpen: true,
+      sideChatNavigationToken: 2,
+      sideChatsPanel: <div data-testid="healthy-after-crash">Recovered Side Chats Tab</div>,
+    }),
+  )
+  await screen.findByTestId('healthy-after-crash')
+
+  // 5. Same-kind, same-default-title rich previews with distinct content do not share PanelErrorBoundary failure state.
+  const crashingPreviewA = {
+    kind: 'svg' as const,
+    code: '<svg><text>A</text></svg>',
+    get sourcePath(): string | undefined {
+      const stack = new Error('probe').stack ?? ''
+      // Throw only when rendered inside RichPreviewInspectorPanel (inside PanelErrorBoundary),
+      // never during WorkspaceView's fileResetKey calculation.
+      if (stack.includes('RichPreviewInspectorPanel') && !stack.includes('richPreviewPayloadKey')) {
+        throw new Error('Simulated rich preview A crash')
+      }
+      return undefined
+    },
+  }
+  view.rerender(
+    renderWith({
+      overlayCloseToken: 2,
+      fileNavigationToken: 1,
+      richPreviewPanel: crashingPreviewA,
+    }),
+  )
+  await waitFor(() =>
+    expect(
+      view.container.querySelector('[data-inspector-pane="file"] [data-pact-panel-recovery]'),
+    ).not.toBeNull(),
+  )
+  view.rerender(
+    renderWith({
+      overlayCloseToken: 2,
+      fileNavigationToken: 2,
+      richPreviewPanel: { kind: 'svg', code: '<svg><text>Healthy Preview B</text></svg>' },
+    }),
+  )
+  await waitFor(() =>
+    expect(view.container.querySelector('[data-pact-rich-preview-panel="svg"]')).not.toBeNull(),
+  )
+  expect(
+    view.container.querySelector('[data-inspector-pane="file"] [data-pact-panel-recovery]'),
+  ).toBeNull()
+})

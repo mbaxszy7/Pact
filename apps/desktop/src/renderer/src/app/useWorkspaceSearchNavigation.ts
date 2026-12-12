@@ -43,6 +43,7 @@ export interface WorkspaceSearchNavigationDeps {
   panels: Pick<
     WorkspacePanelsFlow,
     | 'clearContextPanels'
+    | 'clearInspectionTargets'
     | 'dismissInspectorForMainFocus'
     | 'setMessageNavigation'
     | 'navigateMainMessageTarget'
@@ -178,6 +179,7 @@ export function useWorkspaceSearchNavigation(
         } else {
           deps.bumpInspectorNavigationEpoch()
           deps.panels.clearContextPanels({ clearMessageNavigation: true })
+          deps.panels.clearInspectionTargets()
           deps.clearSessionSettingsState()
           deps.setPreviewBackToSideChatId(undefined)
         }
@@ -293,6 +295,7 @@ export function useWorkspaceSearchNavigation(
               path: hit.filePath,
               ...(hit.line ? { lineStart: hit.line, lineEnd: hit.line, clampLineRange: true } : {}),
             }
+            deps.panels.clearInspectionTargets()
             if (hit.parentSessionId) {
               deps.panels.openSideChatProjectFile(target, targetSessionId)
             } else {
@@ -392,6 +395,7 @@ export function useWorkspaceSearchNavigation(
         seq,
         ({ targetSessionId, switched, isCurrent }) => {
           if (hit.filePath) {
+            deps.panels.clearInspectionTargets()
             deps.panels.openProjectFile(
               {
                 path: hit.filePath,
@@ -490,6 +494,7 @@ export function useWorkspaceSearchNavigation(
       )
       if (currentSession?.projectId === hit.projectId) {
         deps.beginUserSelection()
+        deps.panels.clearInspectionTargets()
         deps.panels.openProjectFile({ path: filePath }, currentSession.id)
         return
       }

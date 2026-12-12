@@ -69,6 +69,8 @@ export interface WorkspacePanelsFlow {
   messageNavigation: MessageNavigationState | undefined
   setMessageNavigation: React.Dispatch<React.SetStateAction<MessageNavigationState | undefined>>
   overlayCloseToken: number
+  inspectionResetToken: number
+  clearInspectionTargets: () => void
   invalidateContextRead: () => number
   clearContextPanels: (options?: { clearMessageNavigation?: boolean }) => void
   dismissInspectorForMainFocus: (options?: {
@@ -208,8 +210,13 @@ export function useWorkspacePanels({
     MessageNavigationState | undefined
   >()
   const [overlayCloseToken, setOverlayCloseToken] = useState(0)
+  const [inspectionResetToken, setInspectionResetToken] = useState(0)
   const [changesNavigationToken, setChangesNavigationToken] = useState(0)
   const [fileNavigationToken, setFileNavigationToken] = useState(0)
+
+  const clearInspectionTargets = useCallback((): void => {
+    setInspectionResetToken((current) => current + 1)
+  }, [])
 
   const projectFileRequestRef = useRef(0)
   const skillDocumentRequestRef = useRef<string | undefined>(undefined)
@@ -426,6 +433,7 @@ export function useWorkspacePanels({
     setSessionSettingsOpen(false)
     setSessionSettingsEditorState(undefined)
     clearContextPanels(options)
+    clearInspectionTargets()
     if (options?.closePlanOverlay !== false) {
       setOverlayCloseToken((current) => current + 1)
     }
@@ -442,6 +450,7 @@ export function useWorkspacePanels({
       isCurrent?: (() => boolean) | undefined
       sideChatBackId?: string | undefined
       dismissSideChatOnSuccess?: boolean | undefined
+      clearInspectionTargetsOnSuccess?: boolean | undefined
     },
   ): Promise<void> => {
     cancelPendingNavigationTimer()
@@ -520,6 +529,9 @@ export function useWorkspacePanels({
       }
       setProjectFileSessionId(sessionId)
       setProjectFilePanel({ target, requestId, file: result.value, loading: false })
+      if (options?.clearInspectionTargetsOnSuccess) {
+        clearInspectionTargets()
+      }
       if (commentNavigation) {
         onInspectorNavigateRef.current?.()
         setFileNavigationToken((current) => current + 1)
@@ -923,6 +935,7 @@ export function useWorkspacePanels({
           },
           {
             isCurrent: options?.isCurrent,
+            clearInspectionTargetsOnSuccess: Boolean(options?.dismissPanels),
             ...(isSideChatComment
               ? { sideChatBackId: requestedSessionId }
               : { dismissSideChatOnSuccess: true }),
@@ -962,6 +975,7 @@ export function useWorkspacePanels({
           options.onOpenCutoffSideChat(anchor.sourceSessionId, applySideChatNavigation)
           return
         }
+        if (options?.dismissPanels) clearInspectionTargets()
         openSideChatDetail(anchor.sourceSessionId)
         applySideChatNavigation(anchor.sourceSessionId)
         return
@@ -1062,6 +1076,8 @@ export function useWorkspacePanels({
     messageNavigation,
     setMessageNavigation,
     overlayCloseToken,
+    inspectionResetToken,
+    clearInspectionTargets,
     invalidateContextRead,
     clearContextPanels,
     dismissInspectorForMainFocus,

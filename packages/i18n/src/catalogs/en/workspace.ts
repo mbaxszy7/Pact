@@ -25,13 +25,22 @@ export const enWorkspaceCatalog = {
   'workspace.ready.new_session': 'New Session',
   'workspace.loading_projects': 'Loading projects',
 
-  // Conversation error boundary
+  // Conversation, panel, and root error boundaries
   'workspace.error_boundary.title': 'Couldn’t display this conversation',
   'workspace.error_boundary.desc_locked':
     'This view keeps failing. You can switch Sessions or reload the app.',
   'workspace.error_boundary.desc_retryable': 'Your draft is still here.',
   'workspace.error_boundary.reload_app': 'Reload app',
   'workspace.error_boundary.reload_hint': 'Reloading may discard unsent text.',
+  'workspace.panel_error_boundary.title': 'Couldn’t display this panel',
+  'workspace.panel_error_boundary.desc_retryable':
+    'This panel ran into an unexpected error. Your conversation and draft are unaffected.',
+  'workspace.panel_error_boundary.desc_locked':
+    'This panel keeps running into an error. Close it or reload the app.',
+  'workspace.panel_error_boundary.close_panel': 'Close panel',
+  'workspace.root_error_boundary.title': 'Couldn’t display this window',
+  'workspace.root_error_boundary.desc':
+    'An unexpected display error occurred. Reloading recovers the window; saved conversations remain intact.',
 
   // WorkspaceShell chrome
   'workspace.shell.workspace_aria': 'Workspace',

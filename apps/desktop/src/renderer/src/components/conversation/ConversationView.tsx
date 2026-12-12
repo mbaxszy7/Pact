@@ -51,6 +51,7 @@ import type {
 
 import { useIsRemoteHost } from '../../app/remote-host-scope'
 import { useI18n } from '../../i18n/LocaleProvider'
+import { PanelErrorBoundary } from '../workspace/ConversationErrorBoundary'
 import { CollaborationActionBar, PlanRecoveryTakeoverCard } from './CollaborationActionBar'
 import {
   composerHasContent,
@@ -1526,75 +1527,80 @@ export function ConversationView({
       <main className="@container/conversation flex h-full min-h-0 flex-col">
         {planPanelHost
           ? createPortal(
-              <CurrentPlanPanel
-                expanded={planPanelExpanded}
-                onExpandedChange={onPlanPanelExpandedChange}
-                comments={
-                  planPanelExpanded &&
-                  (commentEditor ||
-                    draftComments.length ||
-                    history.draftPage?.hasMore ||
-                    history.draftPage?.hasEarlier) ? (
-                    <div className="flex flex-col gap-group">
-                      {commentEditorView}
-                      {commentDraftsView}
-                      {error ? (
-                        <p role="alert" className="text-caption text-danger">
-                          {error}
-                        </p>
-                      ) : null}
-                    </div>
-                  ) : undefined
-                }
-                plan={
-                  planSourceKey
-                    ? planSourcePreview?.key === planSourceKey
-                      ? planSourcePreview.plan
-                      : undefined
-                    : planningTask?.planReference && currentPlan?.source
-                      ? {
-                          taskId: planningTask.id,
-                          runId: currentPlan.source.runId,
-                          messageId: currentPlan.source.messageId,
-                          version: planningTask.planVersion,
-                          author:
-                            planningTask.planReference.author ??
-                            planningTask.planAuthor ??
-                            collaborationActor(planningTask, 'plan'),
-                          content: '',
-                          document: planningTask.planReference.document,
-                          sessionId: session.id,
-                          status: resolvePlanStatusLabel(planningTask, currentPlan.planSync, t),
-                          statusTone: resolvePlanStatusTone(planningTask, currentPlan.planSync),
-                        }
-                      : undefined
-                }
-                source={Boolean(planSourceKey)}
-                latestVersion={latestPlanVersion}
-                onOpenLatest={showCurrentPlan}
-                onPlanReady={handlePanelPlanReady}
-                onRevealApplied={handlePlanRevealApplied}
-                loading={
-                  planSourceKey
-                    ? planSourcePreview?.key !== planSourceKey
-                    : !currentPlan || currentPlan.sessionId !== session.id
-                }
-                error={
-                  planSourceKey
-                    ? planSourcePreview?.key === planSourceKey
-                      ? planSourcePreview.error
-                      : undefined
-                    : currentPlan?.sessionId === session.id
-                      ? currentPlan.error
-                      : undefined
-                }
-                onClose={handleClosePlanPanel}
-                onRetry={refreshTaskPlan}
-                onOpenProjectFile={openProjectFile}
-                onCreatePlanComment={
-                  recoveryLocked || inputTakeover ? undefined : handleCreatePlanComment
-                }
-              />,
+              <PanelErrorBoundary
+                resetKey={`${session.id}:${planPanelOpen ? 'open' : 'closed'}:plan:${planSourceKey ?? planningTask?.planVersion ?? ''}`}
+                onClosePanel={handleClosePlanPanel}
+              >
+                <CurrentPlanPanel
+                  expanded={planPanelExpanded}
+                  onExpandedChange={onPlanPanelExpandedChange}
+                  comments={
+                    planPanelExpanded &&
+                    (commentEditor ||
+                      draftComments.length ||
+                      history.draftPage?.hasMore ||
+                      history.draftPage?.hasEarlier) ? (
+                      <div className="flex flex-col gap-group">
+                        {commentEditorView}
+                        {commentDraftsView}
+                        {error ? (
+                          <p role="alert" className="text-caption text-danger">
+                            {error}
+                          </p>
+                        ) : null}
+                      </div>
+                    ) : undefined
+                  }
+                  plan={
+                    planSourceKey
+                      ? planSourcePreview?.key === planSourceKey
+                        ? planSourcePreview.plan
+                        : undefined
+                      : planningTask?.planReference && currentPlan?.source
+                        ? {
+                            taskId: planningTask.id,
+                            runId: currentPlan.source.runId,
+                            messageId: currentPlan.source.messageId,
+                            version: planningTask.planVersion,
+                            author:
+                              planningTask.planReference.author ??
+                              planningTask.planAuthor ??
+                              collaborationActor(planningTask, 'plan'),
+                            content: '',
+                            document: planningTask.planReference.document,
+                            sessionId: session.id,
+                            status: resolvePlanStatusLabel(planningTask, currentPlan.planSync, t),
+                            statusTone: resolvePlanStatusTone(planningTask, currentPlan.planSync),
+                          }
+                        : undefined
+                  }
+                  source={Boolean(planSourceKey)}
+                  latestVersion={latestPlanVersion}
+                  onOpenLatest={showCurrentPlan}
+                  onPlanReady={handlePanelPlanReady}
+                  onRevealApplied={handlePlanRevealApplied}
+                  loading={
+                    planSourceKey
+                      ? planSourcePreview?.key !== planSourceKey
+                      : !currentPlan || currentPlan.sessionId !== session.id
+                  }
+                  error={
+                    planSourceKey
+                      ? planSourcePreview?.key === planSourceKey
+                        ? planSourcePreview.error
+                        : undefined
+                      : currentPlan?.sessionId === session.id
+                        ? currentPlan.error
+                        : undefined
+                  }
+                  onClose={handleClosePlanPanel}
+                  onRetry={refreshTaskPlan}
+                  onOpenProjectFile={openProjectFile}
+                  onCreatePlanComment={
+                    recoveryLocked || inputTakeover ? undefined : handleCreatePlanComment
+                  }
+                />
+              </PanelErrorBoundary>,
               planPanelHost,
             )
           : null}
