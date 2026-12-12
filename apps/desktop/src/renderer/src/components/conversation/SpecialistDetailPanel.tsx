@@ -138,7 +138,7 @@ export function SpecialistDetailPanel({
             ) : null}
             {completedOutcome ? (
               <span
-                data-pact-specialist-outcome={delegation?.outcomeKind ?? 'verified'}
+                data-pact-specialist-outcome={delegation?.outcomeKind ?? 'done'}
                 className={`inline-flex items-center gap-1 rounded-pill px-2 py-0.5 text-[11px] font-medium ${completedOutcome.className}`}
               >
                 {completedOutcome.icon === 'check' ? (

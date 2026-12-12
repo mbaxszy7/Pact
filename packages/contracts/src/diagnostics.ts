@@ -289,7 +289,12 @@ export const diagnosticEventSchema = z.strictObject({
   sourceRead: sourceReadDiagnosticSchema.optional(),
   planStage: z.enum(['capture', 'submission']).optional(),
   delegationStage: z
-    .enum(['evaluate', 'dispatch', 'settlement', 'resume', 'retry_resume'])
+    .enum(['evaluate', 'dispatch', 'settlement', 'resume', 'retry_resume', 'readonly_audit'])
+    .optional(),
+  readonlyAuditStage: z.enum(['baseline', 'final']).optional(),
+  readonlyAuditReason: z
+    .string()
+    .regex(/^[a-z0-9_]{1,64}$/u)
     .optional(),
   readinessReason: z
     .enum([

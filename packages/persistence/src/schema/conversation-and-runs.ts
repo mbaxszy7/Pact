@@ -741,7 +741,7 @@ export const roleDelegations = sqliteTable(
         'cancelled',
       ],
     }).notNull(),
-    outcomeKind: text('outcome_kind', { enum: ['verified', 'partial', 'blocked'] }),
+    outcomeKind: text('outcome_kind', { enum: ['done', 'partial', 'blocked'] }),
     repoModifiedPathsJson: text('repo_modified_paths_json'),
     approvalKind: text('approval_kind', {
       enum: ['read_only_ask', 'write_git', 'write_non_git', 'limit_read_only', 'limit_write'],

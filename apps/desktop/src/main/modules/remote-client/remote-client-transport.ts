@@ -20,9 +20,11 @@ import type {
 import {
   appErrorSchema,
   conversationPageSchema,
+  conversationPatchSchema,
   imageReadPartSchema,
   nativeInteractionDetailsSchema,
   projectCatalogStateSchema,
+  REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST,
   REMOTE_HOST_AUTH_MAX_SKEW_MS,
   REMOTE_OUTBOUND_BUFFER_MAX_BYTES,
   REMOTE_PROTOCOL_VERSION,
@@ -144,14 +146,19 @@ export const REMOTE_MUTATION_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new 
   'worktree-delivery.undo-merge.request',
 ])
 
-const RESPONSE_VALIDATORS: Partial<
-  Record<RemoteAllowedRpcMethod, { safeParse: (value: unknown) => { success: boolean } }>
-> = {
+type ResponseValidator = {
+  safeParse: (value: unknown) => { success: true; data: unknown } | { success: false }
+}
+
+const RESPONSE_VALIDATORS: Partial<Record<RemoteAllowedRpcMethod, ResponseValidator>> = {
   'native-input.read.request': nativeInteractionDetailsSchema,
   'conversation.image.read.request': imageReadPartSchema,
   'conversation.get.request': conversationPageSchema,
   'project-catalog.get.request': projectCatalogStateSchema,
   'session-catalog.get.request': sessionCatalogPageSchema,
+  ...Object.fromEntries(
+    REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST.map((method) => [method, conversationPatchSchema]),
+  ),
 }
 
 function timeoutForRemoteMethod(method: RemoteAllowedRpcMethod): number {
@@ -731,8 +738,8 @@ export class RemoteClientTransport {
       if (msg.ok) {
         const validator = RESPONSE_VALIDATORS[pending.method]
         const missingValue = msg.value === undefined
-        const schemaFailed = validator ? !validator.safeParse(msg.value).success : false
-        if (missingValue || schemaFailed) {
+        const parsed = validator && !missingValue ? validator.safeParse(msg.value) : undefined
+        if (missingValue || (parsed && !parsed.success)) {
           const isMutation = REMOTE_MUTATION_METHODS.has(pending.method)
           pending.resolve({
             ok: false,
@@ -743,7 +750,7 @@ export class RemoteClientTransport {
           })
           return
         }
-        pending.resolve({ ok: true, value: msg.value })
+        pending.resolve({ ok: true, value: parsed ? parsed.data : msg.value })
       } else {
         const parsedCode = appErrorSchema.shape.code.safeParse(msg.error?.code)
         const rawCode = parsedCode.success ? parsedCode.data : 'RUNTIME_UNAVAILABLE'

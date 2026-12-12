@@ -1047,7 +1047,7 @@ export function EditorialMessageItem({
       !runActive &&
       messageRun?.status === 'completed' &&
       matchingDelegation?.outcomeKind &&
-      matchingDelegation.outcomeKind !== 'verified'
+      matchingDelegation.outcomeKind !== 'done'
         ? outcomeBadgeMeta(matchingDelegation.outcomeKind, t).label
         : undefined
     const baseMeta = formatExpertRowMeta(

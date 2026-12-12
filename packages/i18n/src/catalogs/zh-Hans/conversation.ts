@@ -160,7 +160,6 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.fanout.expand': '展开明细',
   'conversation.fanout.status.running': '运行中',
   'conversation.fanout.status.done': '已完成',
-  'conversation.fanout.status.verified': '已验证',
   'conversation.fanout.status.partial': '部分完成',
   'conversation.fanout.status.blocked': '受阻',
   'conversation.fanout.status.needs_approval': '待审批',

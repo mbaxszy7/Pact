@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   BUILTIN_ADVISOR_ROLE_ID,
   REMOTE_ALLOWED_RPC_METHODS,
+  remoteEncryptedAppMessageSchema,
   remoteRelayServerMessageSchema,
   remoteSessionHandshakeMessageSchema,
   type ConversationPatch,
@@ -1212,5 +1213,161 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       hostService.dispose()
       await relay.close()
     }
+  })
+
+  it('normalizes legacy remote host outcomeKind=verified to done across conversation.get, patch RPCs, and push messages', async () => {
+    const clientIdentity = generateDeviceIdentity()
+    const hostIdentity = generateDeviceIdentity()
+    const transport = new RemoteClientTransport({
+      relayUrl: 'wss://relay.example.invalid/ws',
+      relayToken: 'test-token',
+      clientIdentity,
+      host: {
+        hostId: hostIdentity.deviceId,
+        name: 'LegacyWinHost',
+        platform: 'win32',
+        ed25519PublicKey: hostIdentity.ed25519PublicKey,
+        x25519PublicKey: hostIdentity.x25519PublicKey,
+        pairedAt: '2026-12-12T10:00:00.000Z',
+      },
+      onStateChange: () => undefined,
+      onConversationPatch: () => undefined,
+      onSessionCatalogPush: () => undefined,
+    })
+
+    const sessionId = '22222222-2222-4222-8222-222222222222'
+    const runId = '33333333-3333-4333-8333-333333333333'
+    const msgId = '44444444-4444-4444-8444-444444444444'
+    const now = '2026-12-12T10:00:00.000Z'
+    const legacyDelegation = {
+      id: '55555555-5555-4555-8555-555555555555',
+      sessionId,
+      rootUserMessageId: msgId,
+      parentRunId: runId,
+      turnSequenceOrdinal: 1,
+      targetRoleId: BUILTIN_ADVISOR_ROLE_ID,
+      targetRoleSlug: 'advisor',
+      targetRoleDisplayName: 'Chief Advisor',
+      targetRoleRevision: 1,
+      targetAgentId: 'codex',
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      contextMode: 'clean_brief',
+      goal: 'Inspect logs',
+      doneCriteria: 'Summarize findings',
+      status: 'completed',
+      outcomeKind: 'verified',
+      createdAt: now,
+      updatedAt: now,
+    }
+
+    const pendingRpcs: unknown = Reflect.get(transport, 'pendingRpcs')
+    const handleMsg: unknown = Reflect.get(transport, 'handleEncryptedAppMessage')
+    if (!(pendingRpcs instanceof Map) || typeof handleMsg !== 'function') {
+      throw new Error('expected RemoteClientTransport internals')
+    }
+
+    const resolveRpc = async (method: string, rawValue: unknown) =>
+      await new Promise<{ ok: boolean; value?: unknown }>((resolve) => {
+        const requestId = `req-${method}`
+        const timer = setTimeout(() => undefined, 10_000)
+        pendingRpcs.set(requestId, { method, resolve, timer })
+        Reflect.apply(handleMsg, transport, [
+          { kind: 'rpc.response', requestId, ok: true, value: rawValue },
+        ])
+      })
+
+    // 1. conversation.get.request (ConversationPage) normalizes legacy 'verified' -> 'done'
+    const pageRes = await resolveRpc('conversation.get.request', {
+      scope: 'messages',
+      sessionId,
+      observation: { incarnation: runId, sequence: 1 },
+      header: {
+        session: {
+          id: sessionId,
+          title: 'Legacy',
+          titleSource: 'user',
+          status: 'idle',
+          activity: { state: 'idle' },
+          hasUnread: false,
+          updatedAt: now,
+        },
+        commentsRevision: 0,
+        delegations: [legacyDelegation],
+      },
+      messages: [],
+      runs: [],
+      pageDelegations: [legacyDelegation],
+      terminalPreStartDelegations: [legacyDelegation],
+      hasOlder: false,
+      hasNewer: false,
+    })
+    expect(pageRes.ok).toBe(true)
+    expect(pageRes.value).toMatchObject({
+      scope: 'messages',
+      header: { delegations: [{ outcomeKind: 'done' }] },
+      pageDelegations: [{ outcomeKind: 'done' }],
+      terminalPreStartDelegations: [{ outcomeKind: 'done' }],
+    })
+
+    // 2. Patch-returning RPCs (conversation.send.request & delegation.respond.request) normalize 'verified' -> 'done'
+    const rawPatch = {
+      version: 'conversation-patch-v1',
+      observation: { incarnation: runId, sequence: 2 },
+      sessionId,
+      session: {
+        id: sessionId,
+        title: 'Legacy',
+        titleSource: 'user',
+        status: 'idle',
+        activity: { state: 'idle' },
+        hasUnread: false,
+        updatedAt: now,
+      },
+      messages: [],
+      runs: [],
+      activities: [],
+      activityStates: [],
+      delegations: [legacyDelegation],
+      terminalPreStartDelegations: [legacyDelegation],
+    }
+    const sendRes = await resolveRpc('conversation.send.request', rawPatch)
+    expect(sendRes.ok).toBe(true)
+    expect(sendRes.value).toMatchObject({
+      delegations: [{ outcomeKind: 'done' }],
+      terminalPreStartDelegations: [{ outcomeKind: 'done' }],
+    })
+
+    const respondRes = await resolveRpc('delegation.respond.request', rawPatch)
+    expect(respondRes.ok).toBe(true)
+    expect(respondRes.value).toMatchObject({
+      delegations: [{ outcomeKind: 'done' }],
+      terminalPreStartDelegations: [{ outcomeKind: 'done' }],
+    })
+
+    // native-input.opened.request normalizes legacy 'verified' -> 'done' and rejects invalid payloads as UNCERTAIN.
+    const openedRes = await resolveRpc('native-input.opened.request', rawPatch)
+    expect(openedRes.ok).toBe(true)
+    expect(openedRes.value).toMatchObject({
+      delegations: [{ outcomeKind: 'done' }],
+      terminalPreStartDelegations: [{ outcomeKind: 'done' }],
+    })
+    const invalidOpenedRes = await resolveRpc('native-input.opened.request', { broken: true })
+    expect(invalidOpenedRes).toMatchObject({
+      ok: false,
+      error: { code: 'UNCERTAIN' },
+    })
+
+    // 3. Push conversation patch envelope schema normalizes legacy 'verified' -> 'done'
+    const parsedPush = remoteEncryptedAppMessageSchema.parse({
+      kind: 'push.conversation_patch',
+      patch: rawPatch,
+    })
+    if (parsedPush.kind !== 'push.conversation_patch') {
+      throw new Error('expected push.conversation_patch')
+    }
+    expect(parsedPush.patch.delegations?.[0]?.outcomeKind).toBe('done')
+
+    transport.dispose()
   })
 })

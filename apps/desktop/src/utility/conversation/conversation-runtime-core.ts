@@ -230,7 +230,6 @@ export class ConversationRuntimeCore {
   readonly unrecordedArchiveFailures = new Map<string, { sessionId: string; error: unknown }>()
   unrecordedArchiveFailureOverflow = false
   readonly nativeChecks = new Map<string, ActiveNativeCheck>()
-  private readonly runPermissionDeniedCounts = new Map<string, number>()
   adapterSlotTail: Promise<void> = Promise.resolve()
   pendingContinuationScheduled = false
   pendingContinuationWakeAgain = false
@@ -2231,24 +2230,6 @@ export class ConversationRuntimeCore {
     }
     set.add(key)
     return true
-  }
-
-  recordRunPermissionDenied(runId: string): void {
-    if (!this.runPermissionDeniedCounts.has(runId) && this.runPermissionDeniedCounts.size >= 256) {
-      const oldest = this.runPermissionDeniedCounts.keys().next().value
-      if (oldest !== undefined) this.runPermissionDeniedCounts.delete(oldest)
-    }
-    this.runPermissionDeniedCounts.set(runId, (this.runPermissionDeniedCounts.get(runId) ?? 0) + 1)
-  }
-
-  consumeRunPermissionDeniedCount(runId: string): number {
-    const count = this.runPermissionDeniedCounts.get(runId) ?? 0
-    this.runPermissionDeniedCounts.delete(runId)
-    return count
-  }
-
-  clearRunPermissionDeniedCount(runId: string): void {
-    this.runPermissionDeniedCounts.delete(runId)
   }
 
   observeBreakerEvent(

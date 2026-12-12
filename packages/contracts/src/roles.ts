@@ -638,8 +638,8 @@ function parseTrailingOutcomeTagSlice(text: string): {
       return { stripped: text }
     }
   }
-  const checkedStatus = delegationOutcomeKindSchema.safeParse(parsedStatus ?? '')
-  if (!checkedStatus.success) return { stripped: text }
+  const normalizedStatus = normalizeDelegationOutcomeKind(parsedStatus)
+  if (!normalizedStatus) return { stripped: text }
   const reason = parsedReason
     ? parsedReason.replaceAll(/\s+/gu, ' ').slice(0, MAX_SPECIALIST_OUTCOME_REASON_CHARS)
     : undefined
@@ -647,15 +647,16 @@ function parseTrailingOutcomeTagSlice(text: string): {
   return {
     stripped,
     tag: {
-      status: checkedStatus.data,
+      status: normalizedStatus,
       ...(reason ? { reason } : {}),
     },
   }
 }
 
 /**
- * Safely parses an optional trailing `<pact_outcome status="verified|partial|blocked" reason="..."/>`
- * tag emitted at the very end of a delegated specialist reply. Mid-body examples are ignored.
+ * Safely parses an optional trailing `<pact_outcome status="done|verified|partial|blocked" reason="..."/>`
+ * tag emitted at the very end of a delegated specialist reply. Legacy `verified` tags normalize to `'done'`.
+ * Mid-body examples are ignored.
  */
 export function parseSpecialistOutcomeTag(text: string): SpecialistOutcomeTag | undefined {
   return parseTrailingOutcomeTagSlice(text).tag
@@ -668,61 +669,6 @@ export function stripSpecialistOutcomeTag(text: string): string {
   const { stripped, tag } = parseTrailingOutcomeTagSlice(text)
   return tag ? stripped : text
 }
-
-const LEADING_STATUS_LABEL_RE =
-  /^(?:[-•]\s*|\*\s+)?(\*{1,3}|_{1,3})?(?:status|状态)(\*{1,3}|_{1,3})?\s*[:：](\*{1,3}|_{1,3})?\s*(.*)$/iu
-const PAIRED_EMPHASIS_PREFIX_RE =
-  /^(\*\*\*|\*\*|\*|___|__|_)([^\r\n]+?)\1(?=$|[\s：:，,。.;；!！(（)）【】—–/\\-])/u
-const BLOCKED_STATUS_VALUE_RE =
-  /^(?:(?:blocked|unverified)(?=$|[^a-z0-9_])|(?:受阻|被阻|未验证|无法验证)(?=$|[\s：:，,。.;；!！(（)）【】—–/\\-]))/iu
-const PARTIAL_STATUS_VALUE_RE =
-  /^(?:(?:partial|partially\s+verified|incomplete)(?=$|[^a-z0-9_])|(?:部分完成|部分验证|部分)(?=$|[\s：:，,。.;；!！(（)）【】—–/\\-]))/iu
-
-function unwrapLeadingStatusValue(rawValue: string, unclosedLabelMark?: string): string {
-  let value = rawValue.trim()
-  let pendingClose = unclosedLabelMark
-  if (pendingClose && value.startsWith(pendingClose)) {
-    value = value.slice(pendingClose.length).trimStart()
-    pendingClose = undefined
-  }
-  for (let i = 0; i < 2; i += 1) {
-    const paired = PAIRED_EMPHASIS_PREFIX_RE.exec(value)
-    if (!paired) break
-    value = paired[2]!.trim()
-  }
-  if (pendingClose) {
-    const escaped = pendingClose.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    const closeRe = new RegExp(
-      `^([^\\r\\n]+?)${escaped}(?=$|[\\s：:，,。.;；!！(（)）【】—–/\\\\-])`,
-      'u',
-    )
-    const closed = closeRe.exec(value)
-    if (closed) value = closed[1]!.trim()
-  }
-  return value
-}
-
-function matchLeadingExplicitStatus(line: string): 'blocked' | 'partial' | undefined {
-  const labelMatch = LEADING_STATUS_LABEL_RE.exec(line)
-  if (!labelMatch) return undefined
-  const openMark = labelMatch[1]
-  const closeBeforeColon = labelMatch[2]
-  const afterColonMark = labelMatch[3]
-  const consumesAfterColonAsLabelClose = Boolean(
-    openMark && !closeBeforeColon && afterColonMark && afterColonMark === openMark,
-  )
-  const unclosedLabelMark =
-    openMark && !closeBeforeColon && !consumesAfterColonAsLabelClose ? openMark : undefined
-  const rawValue = consumesAfterColonAsLabelClose
-    ? (labelMatch[4] ?? '')
-    : `${afterColonMark ?? ''}${labelMatch[4] ?? ''}`
-  const valueRest = unwrapLeadingStatusValue(rawValue, unclosedLabelMark)
-  if (BLOCKED_STATUS_VALUE_RE.test(valueRest)) return 'blocked'
-  if (PARTIAL_STATUS_VALUE_RE.test(valueRest)) return 'partial'
-  return undefined
-}
-
-const MARKDOWN_FENCE_LINE_RE = /^(`{3,}|~{3,})(.*)$/u
 
 export const CONFIRMED_UNSTARTED_SETTLED_EFFECTS_REASONS = [
   'workflow_input_withheld',
@@ -772,17 +718,16 @@ export function isConfirmedUnstartedRunFields(
 }
 
 /**
- * Honest specialist outcome classification with strict precedence:
- * 1. Explicit trailing `<pact_outcome status="blocked|partial|verified" .../>`
- * 2. Explicit leading `Status: Blocked|Unverified|Partial` body line (first 8 non-empty lines outside Markdown code fences)
- * 3. `permissionDeniedCount > 0` fallback -> `'partial'`
- * 4. Default -> `'verified'`
+ * Specialist delivery outcome classification strictly derived from the explicit trailing
+ * `<pact_outcome status="blocked|partial|done|verified" .../>` protocol tag:
+ * - Explicit trailing `blocked` -> `'blocked'`
+ * - Explicit trailing `partial` -> `'partial'`
+ * - Explicit trailing `done` / legacy `verified`, or normal completion without a tag -> `'done'`
  */
-export function classifySpecialistOutcome(input: {
-  readonly headText?: string | undefined
-  readonly tailText?: string | undefined
-  readonly permissionDeniedCount?: number | undefined
-}): { readonly outcomeKind: DelegationOutcomeKind; readonly reason?: string | undefined } {
+export function classifySpecialistOutcome(input: { readonly tailText?: string | undefined }): {
+  readonly outcomeKind: DelegationOutcomeKind
+  readonly reason?: string | undefined
+} {
   const tail = input.tailText ?? ''
   if (tail) {
     const tag = parseSpecialistOutcomeTag(tail)
@@ -793,46 +738,7 @@ export function classifySpecialistOutcome(input: {
       }
     }
   }
-  const head = input.headText ?? tail
-  if (head) {
-    let activeFence: { readonly char: '`' | '~'; readonly len: number } | undefined
-    let scannedBodyLines = 0
-    for (const rawLine of head.split(/\r?\n/u)) {
-      const line = rawLine.trim()
-      if (line.length === 0) continue
-      const fenceMatch = MARKDOWN_FENCE_LINE_RE.exec(line)
-      if (activeFence) {
-        if (
-          fenceMatch &&
-          fenceMatch[1]![0] === activeFence.char &&
-          fenceMatch[1]!.length >= activeFence.len &&
-          fenceMatch[2]!.trim().length === 0
-        ) {
-          activeFence = undefined
-        }
-        continue
-      }
-      if (fenceMatch) {
-        const marker = fenceMatch[1]!
-        const info = fenceMatch[2] ?? ''
-        const fenceChar: '`' | '~' = marker[0] === '~' ? '~' : '`'
-        if (fenceChar === '~' || !info.includes('`')) {
-          activeFence = { char: fenceChar, len: marker.length }
-          continue
-        }
-      }
-      scannedBodyLines += 1
-      const matched = matchLeadingExplicitStatus(line)
-      if (matched) {
-        return { outcomeKind: matched }
-      }
-      if (scannedBodyLines >= 8) break
-    }
-  }
-  if ((input.permissionDeniedCount ?? 0) > 0) {
-    return { outcomeKind: 'partial' }
-  }
-  return { outcomeKind: 'verified' }
+  return { outcomeKind: 'done' }
 }
 
 /**
@@ -909,8 +815,24 @@ export function parseLeadClarificationTag(text: string): LeadClarificationTagRes
   return undefined
 }
 
-export const delegationOutcomeKindSchema = z.enum(['verified', 'partial', 'blocked'])
+export const delegationOutcomeKindSchema = z.enum(['done', 'partial', 'blocked'])
 export type DelegationOutcomeKind = z.infer<typeof delegationOutcomeKindSchema>
+
+/**
+ * Normalizes stored or legacy wire outcome strings (`'verified'` -> `'done'`).
+ * Historical `'partial'` and `'blocked'` values are preserved verbatim.
+ */
+export function normalizeDelegationOutcomeKind(
+  raw: string | null | undefined,
+): DelegationOutcomeKind | undefined {
+  if (raw === 'done' || raw === 'verified') return 'done'
+  if (raw === 'partial' || raw === 'blocked') return raw
+  return undefined
+}
+
+const wireDelegationOutcomeKindSchema = z
+  .enum(['done', 'verified', 'partial', 'blocked'])
+  .transform((value): DelegationOutcomeKind => (value === 'verified' ? 'done' : value))
 
 export const delegationResumeFailureCodeSchema = z.enum([
   'loop_breaker_paused',
@@ -982,7 +904,7 @@ export const roleDelegationSummarySchema = z
     turnWriteAccess: turnWriteAccessSchema,
     contextMode: contextModeSchema.optional(),
     status: roleDelegationStatusSchema,
-    outcomeKind: delegationOutcomeKindSchema.nullable().optional(),
+    outcomeKind: wireDelegationOutcomeKindSchema.nullable().optional(),
     approvalKind: roleDelegationApprovalKindSchema.nullable().optional(),
     goal: z.string().min(1).max(240),
     doneCriteria: z.string().min(1).max(240),
@@ -1245,7 +1167,7 @@ export function buildBoundedDelegationSummary(
     readonly fanoutBatchId?: string | null | undefined
     readonly hasBrief?: boolean | null | undefined
     readonly contextMode?: ContextMode | null | undefined
-    readonly outcomeKind?: DelegationOutcomeKind | null | undefined
+    readonly outcomeKind?: DelegationOutcomeKind | 'verified' | null | undefined
     readonly approvalKind?: RoleDelegationApprovalKind | null | undefined
     readonly specialistRunId?: string | null | undefined
     readonly resumeLeadRunId?: string | null | undefined
@@ -1316,6 +1238,7 @@ export function buildBoundedDelegationSummary(
       }
     : undefined
 
+  const normalizedOutcomeKind = normalizeDelegationOutcomeKind(input.outcomeKind)
   const summary: RoleDelegationSummary = {
     id: input.id,
     sessionId: input.sessionId,
@@ -1335,7 +1258,7 @@ export function buildBoundedDelegationSummary(
     turnWriteAccess: input.turnWriteAccess,
     ...(input.contextMode ? { contextMode: input.contextMode } : {}),
     status: input.status,
-    ...(input.outcomeKind ? { outcomeKind: input.outcomeKind } : {}),
+    ...(normalizedOutcomeKind ? { outcomeKind: normalizedOutcomeKind } : {}),
     ...(input.approvalKind ? { approvalKind: input.approvalKind } : {}),
     goal: baseGoal,
     doneCriteria: baseDone,

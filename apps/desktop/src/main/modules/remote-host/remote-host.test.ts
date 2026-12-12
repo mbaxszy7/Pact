@@ -1,18 +1,22 @@
+import { readFile } from 'node:fs/promises'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve as resolvePath } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { ConversationPatch, RemoteEncryptedAppMessage, RpcResult } from '@pact/contracts'
 
 import {
+  BUILTIN_ADVISOR_ROLE_ID,
   conversationPatchSchema,
+  REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST,
   REMOTE_MAX_FRAME_BYTES,
   remoteEncryptedAppMessageSchema,
   remoteRelayClientMessageSchema,
   remoteRelayServerMessageSchema,
   remoteSessionHandshakeMessageSchema,
   validateRemoteWorkspaceRelativePath,
+  type RoleDelegationSummary,
 } from '@pact/contracts'
 import { createRemoteRelayServer } from '@pact/remote-relay'
 import {
@@ -31,7 +35,11 @@ import {
 import type { UtilityProcessClient } from '../../utility-process/client'
 
 import { RemoteControlStore, type SecretStorageAdapter } from './remote-control-store'
-import { RemoteHostService } from './remote-host-service'
+import {
+  RemoteHostService,
+  sanitizeConversationPatchForRemoteWire,
+  sanitizeRemoteRpcValueForRemoteWire,
+} from './remote-host-service'
 import { RemotePatchCoalescer } from './remote-patch-coalescer'
 import { createRemoteConnectionQuotaState, RemoteRpcExecutor } from './remote-rpc-executor'
 
@@ -975,5 +983,131 @@ describe('B-P2 RemoteHost regression invariants', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('omits neutral outcomeKind=done on outbound wire pages and patches while preserving partial/blocked and local immutability', () => {
+    const now = '2026-12-12T10:00:00.000Z'
+    const makeSummary = (
+      id: string,
+      outcomeKind: 'done' | 'partial' | 'blocked',
+    ): RoleDelegationSummary => ({
+      id,
+      sessionId: UUID_SESSION,
+      rootUserMessageId: UUID_MSG,
+      parentRunId: UUID_OWNER,
+      turnSequenceOrdinal: 1,
+      targetRoleId: BUILTIN_ADVISOR_ROLE_ID,
+      targetRoleSlug: 'advisor',
+      targetRoleDisplayName: 'Chief Advisor',
+      targetRoleRevision: 1,
+      targetAgentId: 'codex',
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      contextMode: 'clean_brief',
+      goal: 'Check logs',
+      doneCriteria: 'Report findings',
+      status: 'completed',
+      outcomeKind,
+      createdAt: now,
+      updatedAt: now,
+    })
+
+    const doneSummary = makeSummary('11111111-1111-4111-8111-000000000001', 'done')
+    const partialSummary = makeSummary('11111111-1111-4111-8111-000000000002', 'partial')
+    const blockedSummary = makeSummary('11111111-1111-4111-8111-000000000003', 'blocked')
+
+    // 1. Outbound push patch sanitization
+    const patch: ConversationPatch = {
+      version: 'conversation-patch-v1',
+      observation: { incarnation: UUID_OWNER, sequence: 1 },
+      sessionId: UUID_SESSION,
+      session: {
+        id: UUID_SESSION,
+        title: 'Wire Compat',
+        titleSource: 'user',
+        status: 'idle',
+        activity: { state: 'idle' },
+        hasUnread: false,
+        updatedAt: now,
+      },
+      messages: [],
+      runs: [],
+      activities: [],
+      activityStates: [],
+      delegations: [doneSummary, partialSummary],
+      terminalPreStartDelegations: [doneSummary, blockedSummary],
+    }
+    const sanitizedPatch = sanitizeConversationPatchForRemoteWire(patch)
+    expect(sanitizedPatch.delegations?.[0]?.outcomeKind).toBeUndefined()
+    expect('outcomeKind' in (sanitizedPatch.delegations?.[0] ?? {})).toBe(false)
+    expect(sanitizedPatch.delegations?.[1]?.outcomeKind).toBe('partial')
+    expect(sanitizedPatch.terminalPreStartDelegations?.[0]?.outcomeKind).toBeUndefined()
+    expect(sanitizedPatch.terminalPreStartDelegations?.[1]?.outcomeKind).toBe('blocked')
+    // Local source objects are never mutated in place.
+    expect(doneSummary.outcomeKind).toBe('done')
+
+    // 2. Outbound conversation.get.request messages page sanitization (header + page + terminalPreStart)
+    const messagesPage = {
+      scope: 'messages',
+      sessionId: UUID_SESSION,
+      header: { delegations: [doneSummary, blockedSummary] },
+      pageDelegations: [doneSummary, partialSummary],
+      terminalPreStartDelegations: [doneSummary],
+    }
+    const sanitizedPage = sanitizeRemoteRpcValueForRemoteWire(
+      'conversation.get.request',
+      messagesPage,
+    )
+    expect(sanitizedPage).toMatchObject({
+      header: { delegations: [{ id: doneSummary.id }, { outcomeKind: 'blocked' }] },
+      pageDelegations: [{ id: doneSummary.id }, { outcomeKind: 'partial' }],
+      terminalPreStartDelegations: [{ id: doneSummary.id }],
+    })
+    expect(JSON.stringify(sanitizedPage)).not.toContain('"outcomeKind":"done"')
+
+    // 3. Outbound ConversationPatch-returning RPCs (e.g. conversation.send.request, delegation.respond.request)
+    const sanitizedSend = sanitizeRemoteRpcValueForRemoteWire('conversation.send.request', patch)
+    expect(sanitizedSend).toMatchObject({
+      delegations: [{ id: doneSummary.id }, { outcomeKind: 'partial' }],
+      terminalPreStartDelegations: [{ id: doneSummary.id }, { outcomeKind: 'blocked' }],
+    })
+    expect(JSON.stringify(sanitizedSend)).not.toContain('"outcomeKind":"done"')
+
+    const sanitizedRespond = sanitizeRemoteRpcValueForRemoteWire(
+      'delegation.respond.request',
+      patch,
+    )
+    expect(sanitizedRespond).toMatchObject({
+      delegations: [{ id: doneSummary.id }, { outcomeKind: 'partial' }],
+      terminalPreStartDelegations: [{ id: doneSummary.id }, { outcomeKind: 'blocked' }],
+    })
+    expect(JSON.stringify(sanitizedRespond)).not.toContain('"outcomeKind":"done"')
+
+    // 4. native-input.opened.request is included in REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST
+    const sanitizedOpened = sanitizeRemoteRpcValueForRemoteWire(
+      'native-input.opened.request',
+      patch,
+    )
+    expect(sanitizedOpened).toMatchObject({
+      delegations: [{ id: doneSummary.id }, { outcomeKind: 'partial' }],
+      terminalPreStartDelegations: [{ id: doneSummary.id }, { outcomeKind: 'blocked' }],
+    })
+    expect(JSON.stringify(sanitizedOpened)).not.toContain('"outcomeKind":"done"')
+  })
+
+  it('keeps REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST in exact parity with utility rpc-dispatcher conversation.patch.response routes', async () => {
+    const dispatcherPath = resolvePath(import.meta.dirname, '../../../utility/rpc-dispatcher.ts')
+    const source = await readFile(dispatcherPath, 'utf8')
+    const matches = [
+      ...source.matchAll(
+        /case '([^']+)':\s*\n\s*reply(?:Async|Sync|TrackedSync)\(\s*'conversation\.patch\.response'/gu,
+      ),
+    ]
+    const dispatchedPatchMethods = matches.map((m) => m[1]!).toSorted((a, b) => a.localeCompare(b))
+    const contractPatchMethods = [...REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST].toSorted((a, b) =>
+      a.localeCompare(b),
+    )
+    expect(dispatchedPatchMethods.length).toBeGreaterThanOrEqual(19)
+    expect(contractPatchMethods).toEqual(dispatchedPatchMethods)
   })
 })

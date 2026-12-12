@@ -737,6 +737,33 @@ export type RemoteAllowedRpcMethod = (typeof REMOTE_ALLOWED_RPC_METHOD_LIST)[num
 
 export const REMOTE_ALLOWED_RPC_METHODS = new Set<string>(REMOTE_ALLOWED_RPC_METHOD_LIST)
 
+/** Remote RPC methods whose success value is a `ConversationPatch`. */
+export const REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST = [
+  'conversation.send.request',
+  'conversation.stop.request',
+  'conversation.retry.request',
+  'conversation.queue.steer.request',
+  'conversation.queue.return.request',
+  'conversation.queue.remove.request',
+  'conversation.queue.resume.request',
+  'conversation.queue.enabled.request',
+  'conversation.resolve-lead-handoff.request',
+  'collaboration.action.request',
+  'delegation.respond.request',
+  'delegation.policy.revoke.request',
+  'native-permission.respond.request',
+  'native-input.respond.request',
+  'native-input.opened.request',
+  'native-context.rebuild.request',
+  'comment-draft.save.request',
+  'comment-draft.remove.request',
+  'workspace-changes.undo.request',
+] as const satisfies readonly RemoteAllowedRpcMethod[]
+
+export const REMOTE_CONVERSATION_PATCH_RPC_METHODS = new Set<string>(
+  REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST,
+)
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu
 
 const REMOTE_WORKSPACE_PATH_METHODS = new Set<string>([

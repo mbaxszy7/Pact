@@ -12,6 +12,7 @@ import {
   readlink,
   realpath,
   rm,
+  stat,
   writeFile,
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -21,7 +22,13 @@ import {
   resolveHeadSubtreeOid,
   verifyGitWorktreeRoot,
 } from '../../workspace-changes/git-checkpoint-store'
-import { isPathInsideRoot, workspaceGitBuffer } from '../../workspace-changes/workspace-git'
+import {
+  isPathInsideRoot,
+  resolveTrustedGitExecutable,
+  workspaceGitBuffer,
+  WorkspaceGitCommandError,
+  WorkspaceGitTimeoutError,
+} from '../../workspace-changes/workspace-git'
 
 const READ_ONLY_GIT_STATUS_TIMEOUT_MS = 4_000
 const READ_ONLY_GIT_STATUS_MAX_BYTES = 256 * 1024
@@ -30,8 +37,12 @@ const READ_ONLY_GIT_EXCLUDE_MAX_BYTES = 64 * 1024
 const READ_ONLY_GIT_STATUS_MAX_ENTRIES = 512
 const READ_ONLY_GIT_MAX_SUBMODULES = 8
 const READ_ONLY_GIT_MAX_PATH_DEPTH = 64
-const READ_ONLY_GIT_MAX_FILE_HASH_BYTES = 256 * 1024
+const READ_ONLY_GIT_FILE_CHUNK_BYTES = 64 * 1024
 const READ_ONLY_GIT_MAX_TOTAL_HASH_BYTES = 4 * 1024 * 1024
+const ATTR_SOURCE_SUPPORTED_TTL_MS = 30 * 60 * 1000
+const ATTR_SOURCE_UNSUPPORTED_TTL_MS = 30 * 60 * 1000
+const ATTR_SOURCE_CACHE_MAX_ENTRIES = 8
+const ATTR_SOURCE_PROBE_TIMEOUT_MS = 2_000
 const MAX_DISPLAY_MODIFIED_PATHS = 32
 const EMPTY_TREE_SHA1 = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
 const EMPTY_TREE_SHA256 = '6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321'
@@ -40,6 +51,7 @@ const BACKSLASH_BYTE = 0x5c
 const SLASH_BUF = Buffer.from([SLASH_BYTE])
 
 export type ReadOnlyGitEntryType = 'file' | 'symlink' | 'other' | 'absent'
+export type ReadOnlyGitDigestCoverage = 'hashed' | 'metadata_only' | 'none'
 
 export interface ReadOnlyGitEntry {
   /** Injective display projection of the project-relative path (never trimmed). */
@@ -49,8 +61,12 @@ export interface ReadOnlyGitEntry {
   readonly entryType: ReadOnlyGitEntryType
   readonly modeBits: number
   readonly size: number
-  /** Bounded SHA-256 of raw file bytes (regular file) or raw symlink target bytes (`symlink`). */
+  /** Whether full content/symlink digest was hashed, degraded to anchored metadata only, or N/A. */
+  readonly digestCoverage: ReadOnlyGitDigestCoverage
+  /** Bounded SHA-256 of raw file bytes (regular file) or raw symlink target bytes (`symlink`), or `''` when not hashed. */
   readonly contentDigest: string
+  /** Anchored filesystem metadata fingerprint (`dev:ino:size:mtimeNs:mode`) for regular files. */
+  readonly metadataFingerprint?: string | undefined
   /** Staged index `mode:oid` signature from `diff-index --cached --raw` when staged vs HEAD. */
   readonly indexSignature: string
 }
@@ -61,6 +77,7 @@ export interface ReadOnlyGitSubmoduleEntry {
   readonly initialized: boolean
   readonly nestedSnapshot?: ReadOnlyGitSnapshot | undefined
   readonly unavailableReason?: string | undefined
+  readonly unavailableExitCode?: number | undefined
 }
 
 export interface ReadOnlyGitSnapshot {
@@ -78,13 +95,18 @@ export interface ReadOnlyGitSnapshot {
 
 export type ReadOnlyGitSnapshotResult =
   | { readonly status: 'captured'; readonly snapshot: ReadOnlyGitSnapshot }
-  | { readonly status: 'unavailable'; readonly reason: string }
+  | {
+      readonly status: 'unavailable'
+      readonly reason: string
+      readonly exitCode?: number | undefined
+    }
 
 export interface ReadOnlyGitDiffResult {
   readonly paths: string[]
   readonly pathHashes: string[]
   readonly totalCount: number
   readonly auditGapReason?: string | undefined
+  readonly auditGapExitCode?: number | undefined
 }
 
 export type ReadOnlyGitAuditOutcome =
@@ -94,12 +116,213 @@ export type ReadOnlyGitAuditOutcome =
       readonly status: 'unavailable'
       readonly reason: string
       readonly stage: 'baseline' | 'final'
+      readonly exitCode?: number | undefined
     }
 
 interface SamplingBudget {
   readonly signal: AbortSignal
   readonly deadlineAt: number
   totalHashedBytes: number
+}
+
+type AttrSourceProbeOutcome = 'supported' | 'unsupported' | 'indeterminate'
+
+interface AttrSourceCacheEntry {
+  readonly supported: boolean
+  readonly expiresAt: number
+}
+
+const attrSourceSupportCache = new Map<string, AttrSourceCacheEntry>()
+const attrSourceProbeInFlight = new Map<string, Promise<AttrSourceProbeOutcome>>()
+
+/** Clears the process-scoped `--attr-source` capability cache (intended for tests). */
+export function resetReadOnlyGitAttrSourceProbeCacheForTests(): void {
+  attrSourceSupportCache.clear()
+  attrSourceProbeInFlight.clear()
+}
+
+function setAttrSourceSupportCache(key: string, entry: AttrSourceCacheEntry): void {
+  if (
+    !attrSourceSupportCache.has(key) &&
+    attrSourceSupportCache.size >= ATTR_SOURCE_CACHE_MAX_ENTRIES
+  ) {
+    const oldest = attrSourceSupportCache.keys().next().value
+    if (oldest !== undefined) attrSourceSupportCache.delete(oldest)
+  }
+  attrSourceSupportCache.set(key, entry)
+}
+
+function awaitWithAbort<T>(promise: Promise<T>, signal: AbortSignal, onAbortValue: T): Promise<T> {
+  if (signal.aborted) return Promise.resolve(onAbortValue)
+  return new Promise<T>((resolve) => {
+    const onAbort = (): void => resolve(onAbortValue)
+    signal.addEventListener('abort', onAbort, { once: true })
+    void (async () => {
+      try {
+        const value = await promise
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      } catch {
+        signal.removeEventListener('abort', onAbort)
+        resolve(onAbortValue)
+      }
+    })()
+  })
+}
+
+async function readExecutableIdentity(path: string): Promise<string | undefined> {
+  try {
+    const info = await stat(path, { bigint: true })
+    return `${path}\0${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}`
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Bounded, single-flight probe checking whether the resolved Git binary supports `--attr-source`
+ * (Git 2.41+). Keyed by executable path + `(dev, ino, size, mtimeNs)` and verified against the
+ * actual executable spawned by `workspaceGitBuffer` so upgrades or PATH priority drift never
+ * misattribute capability, with a 30-minute bounded TTL for both positive and negative results.
+ */
+async function probeGitAttrSourceSupport(
+  topLevel: string,
+  cwd: string,
+  signal: AbortSignal,
+): Promise<AttrSourceProbeOutcome> {
+  if (signal.aborted) return 'indeterminate'
+  let executable: string
+  let cacheKey: string
+  try {
+    executable = await resolveTrustedGitExecutable(
+      topLevel,
+      signal,
+      undefined,
+      cwd !== topLevel ? [cwd] : undefined,
+    )
+    const initialIdentity = await readExecutableIdentity(executable)
+    if (!initialIdentity) return 'indeterminate'
+    cacheKey = initialIdentity
+  } catch {
+    return 'indeterminate'
+  }
+  const verifyExecutedIdentity = async (
+    resolvedExecutable: string | undefined,
+  ): Promise<boolean> => {
+    if (resolvedExecutable !== executable) return false
+    return (await readExecutableIdentity(executable)) === cacheKey
+  }
+  const cached = attrSourceSupportCache.get(cacheKey)
+  if (cached) {
+    if (cached.expiresAt > Date.now()) {
+      return cached.supported ? 'supported' : 'unsupported'
+    }
+    attrSourceSupportCache.delete(cacheKey)
+  }
+  let inFlight = attrSourceProbeInFlight.get(cacheKey)
+  if (!inFlight) {
+    inFlight = (async (): Promise<AttrSourceProbeOutcome> => {
+      const probeController = new AbortController()
+      const probeTimer = setTimeout(() => probeController.abort(), ATTR_SOURCE_PROBE_TIMEOUT_MS)
+      probeTimer.unref?.()
+      try {
+        const res = await workspaceGitBuffer(
+          ['--no-optional-locks', `--attr-source=${EMPTY_TREE_SHA1}`, '--version'],
+          topLevel,
+          probeController.signal,
+          {
+            trustRoot: topLevel,
+            ...(cwd !== topLevel ? { excludeRoots: [cwd] } : {}),
+            timeoutMs: ATTR_SOURCE_PROBE_TIMEOUT_MS,
+            maxOutputBytes: 4 * 1024,
+            priority: 'background',
+            allowedExitCodes: [0, 129],
+          },
+        )
+        if (res.code === 0) {
+          if (!(await verifyExecutedIdentity(res.resolvedExecutable))) {
+            return 'indeterminate'
+          }
+          setAttrSourceSupportCache(cacheKey, {
+            supported: true,
+            expiresAt: Date.now() + ATTR_SOURCE_SUPPORTED_TTL_MS,
+          })
+          return 'supported'
+        }
+        if (res.code === 129) {
+          const baselineRes = await workspaceGitBuffer(
+            ['--no-optional-locks', '--version'],
+            topLevel,
+            probeController.signal,
+            {
+              trustRoot: topLevel,
+              ...(cwd !== topLevel ? { excludeRoots: [cwd] } : {}),
+              timeoutMs: ATTR_SOURCE_PROBE_TIMEOUT_MS,
+              maxOutputBytes: 4 * 1024,
+              priority: 'background',
+              allowedExitCodes: [0],
+            },
+          )
+          if (baselineRes.code === 0) {
+            if (
+              !(await verifyExecutedIdentity(res.resolvedExecutable)) ||
+              !(await verifyExecutedIdentity(baselineRes.resolvedExecutable))
+            ) {
+              return 'indeterminate'
+            }
+            setAttrSourceSupportCache(cacheKey, {
+              supported: false,
+              expiresAt: Date.now() + ATTR_SOURCE_UNSUPPORTED_TTL_MS,
+            })
+            return 'unsupported'
+          }
+        }
+        return 'indeterminate'
+      } catch {
+        return 'indeterminate'
+      } finally {
+        clearTimeout(probeTimer)
+        attrSourceProbeInFlight.delete(cacheKey)
+      }
+    })()
+    attrSourceProbeInFlight.set(cacheKey, inFlight)
+  }
+  return awaitWithAbort(inFlight, signal, 'indeterminate')
+}
+
+function buildFileMetadataFingerprint(info: BigIntStats): string {
+  return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.mode & 0o777n}`
+}
+
+function sampleSymlinkLeaf(
+  target: Buffer,
+  named: BigIntStats,
+  budget: SamplingBudget,
+): SampledLeafResult {
+  const remainingBudget = Math.max(0, READ_ONLY_GIT_MAX_TOTAL_HASH_BYTES - budget.totalHashedBytes)
+  const metadataFingerprint = buildFileMetadataFingerprint(named)
+  if (target.length > remainingBudget) {
+    return {
+      kind: 'present',
+      entryType: 'symlink',
+      modeBits: 0,
+      size: target.length,
+      digestCoverage: 'metadata_only',
+      contentDigest: '',
+      metadataFingerprint,
+    }
+  }
+  budget.totalHashedBytes += target.length
+  const digest = createHash('sha256').update(target).digest('hex')
+  return {
+    kind: 'present',
+    entryType: 'symlink',
+    modeBits: 0,
+    size: target.length,
+    digestCoverage: 'hashed',
+    contentDigest: digest,
+    metadataFingerprint,
+  }
 }
 
 function sameFsObject(left: BigIntStats, right: BigIntStats): boolean {
@@ -222,7 +445,9 @@ type SampledLeafResult =
       readonly entryType: Exclude<ReadOnlyGitEntryType, 'absent'>
       readonly modeBits: number
       readonly size: number
+      readonly digestCoverage: ReadOnlyGitDigestCoverage
       readonly contentDigest: string
+      readonly metadataFingerprint?: string | undefined
     }
   | { readonly kind: 'enoent'; readonly missingDepth: number }
   | { readonly kind: 'unsafe'; readonly reason: string }
@@ -234,20 +459,15 @@ async function hashBoundedRegularFile(
 ): Promise<
   | {
       readonly ok: true
+      readonly digestCoverage: 'hashed' | 'metadata_only'
       readonly modeBits: number
       readonly size: number
       readonly contentDigest: string
+      readonly metadataFingerprint: string
     }
   | { readonly ok: false; readonly reason: string }
 > {
   if (isBudgetExpired(budget)) return { ok: false, reason: 'snapshot_timeout_or_aborted' }
-  if (expectedStat.size > BigInt(READ_ONLY_GIT_MAX_FILE_HASH_BYTES)) {
-    return { ok: false, reason: 'dirty_file_read_budget_exceeded' }
-  }
-  const expectedSize = Number(expectedStat.size)
-  if (budget.totalHashedBytes + expectedSize > READ_ONLY_GIT_MAX_TOTAL_HASH_BYTES) {
-    return { ok: false, reason: 'dirty_file_read_budget_exceeded' }
-  }
   const openFlags =
     process.platform === 'win32'
       ? constants.O_RDONLY
@@ -259,27 +479,43 @@ async function hashBoundedRegularFile(
     if (!preStat.isFile() || !sameFsObject(expectedStat, preStat)) {
       return { ok: false, reason: 'leaf_identity_mismatch' }
     }
-    if (preStat.size > BigInt(READ_ONLY_GIT_MAX_FILE_HASH_BYTES)) {
-      return { ok: false, reason: 'dirty_file_read_budget_exceeded' }
+    const remainingBudget = Math.max(
+      0,
+      READ_ONLY_GIT_MAX_TOTAL_HASH_BYTES - budget.totalHashedBytes,
+    )
+    if (preStat.size > BigInt(remainingBudget)) {
+      // File exceeds remaining shared content-hash budget: preserve anchored metadata and let the
+      // caller continue auditing remaining dirty entries while propagating an explicit audit gap.
+      return {
+        ok: true,
+        digestCoverage: 'metadata_only',
+        modeBits: Number(preStat.mode & 0o777n),
+        size: Number(preStat.size),
+        contentDigest: '',
+        metadataFingerprint: buildFileMetadataFingerprint(preStat),
+      }
     }
-    const maxRead = READ_ONLY_GIT_MAX_FILE_HASH_BYTES + 1
-    const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, maxRead))
+    const chunk = Buffer.allocUnsafe(READ_ONLY_GIT_FILE_CHUNK_BYTES)
     const hasher = createHash('sha256')
     let totalRead = 0
+    let exceededBudget = false
     while (true) {
       if (isBudgetExpired(budget)) return { ok: false, reason: 'snapshot_timeout_or_aborted' }
-      const remaining = maxRead - totalRead
-      if (remaining <= 0) return { ok: false, reason: 'dirty_file_read_budget_exceeded' }
-      // oxlint-disable-next-line no-await-in-loop -- Bounded chunked read capped at 256 KiB per file.
+      const remaining = READ_ONLY_GIT_MAX_TOTAL_HASH_BYTES - budget.totalHashedBytes
+      if (remaining <= 0) {
+        // Probe 1 byte to distinguish exact EOF at the 4 MiB boundary from a file exceeding budget.
+        // oxlint-disable-next-line no-await-in-loop -- Bounded 1-byte EOF probe at shared budget edge.
+        const probe = await fh.read(chunk, 0, 1, null)
+        if (probe.bytesRead === 0) break
+        budget.totalHashedBytes += probe.bytesRead
+        exceededBudget = true
+        break
+      }
+      // oxlint-disable-next-line no-await-in-loop -- Bounded 64 KiB chunked read under shared 4 MiB budget.
       const { bytesRead } = await fh.read(chunk, 0, Math.min(chunk.length, remaining), null)
       if (bytesRead === 0) break
       totalRead += bytesRead
-      if (totalRead > READ_ONLY_GIT_MAX_FILE_HASH_BYTES) {
-        return { ok: false, reason: 'dirty_file_read_budget_exceeded' }
-      }
-      if (budget.totalHashedBytes + totalRead > READ_ONLY_GIT_MAX_TOTAL_HASH_BYTES) {
-        return { ok: false, reason: 'dirty_file_read_budget_exceeded' }
-      }
+      budget.totalHashedBytes += bytesRead
       hasher.update(chunk.subarray(0, bytesRead))
     }
     const postStat = await fh.stat({ bigint: true })
@@ -288,16 +524,27 @@ async function hashBoundedRegularFile(
       !sameFsObject(preStat, postStat) ||
       postStat.size !== preStat.size ||
       postStat.mtimeNs !== preStat.mtimeNs ||
-      BigInt(totalRead) !== postStat.size
+      (!exceededBudget && BigInt(totalRead) !== postStat.size)
     ) {
       return { ok: false, reason: 'file_mutated_during_read' }
     }
-    budget.totalHashedBytes += totalRead
+    if (exceededBudget) {
+      return {
+        ok: true,
+        digestCoverage: 'metadata_only',
+        modeBits: Number(postStat.mode & 0o777n),
+        size: Number(postStat.size),
+        contentDigest: '',
+        metadataFingerprint: buildFileMetadataFingerprint(postStat),
+      }
+    }
     return {
       ok: true,
+      digestCoverage: 'hashed',
       modeBits: Number(postStat.mode & 0o777n),
       size: totalRead,
       contentDigest: hasher.digest('hex'),
+      metadataFingerprint: buildFileMetadataFingerprint(postStat),
     }
   } catch {
     return { ok: false, reason: 'leaf_read_failed' }
@@ -381,16 +628,9 @@ async function sampleAnchoredEntryUnderScope(
           if (named.isSymbolicLink()) {
             // oxlint-disable-next-line no-await-in-loop -- Read symlink target without following.
             const target = await readlink(nextPath, { encoding: 'buffer' })
-            const digest = createHash('sha256').update(target).digest('hex')
-            result = {
-              kind: 'present',
-              entryType: 'symlink',
-              modeBits: 0,
-              size: target.length,
-              contentDigest: digest,
-            }
+            result = sampleSymlinkLeaf(target, named, budget)
           } else if (named.isFile()) {
-            // oxlint-disable-next-line no-await-in-loop -- Bounded raw content hash.
+            // oxlint-disable-next-line no-await-in-loop -- Bounded raw content hash under shared 4 MiB budget.
             const hashed = await hashBoundedRegularFile(nextPath, named, budget)
             if (!hashed.ok) return { kind: 'unsafe', reason: hashed.reason }
             result = {
@@ -398,7 +638,9 @@ async function sampleAnchoredEntryUnderScope(
               entryType: 'file',
               modeBits: hashed.modeBits,
               size: hashed.size,
+              digestCoverage: hashed.digestCoverage,
               contentDigest: hashed.contentDigest,
+              metadataFingerprint: hashed.metadataFingerprint,
             }
           } else {
             result = {
@@ -406,6 +648,7 @@ async function sampleAnchoredEntryUnderScope(
               entryType: 'other',
               modeBits: Number(named.mode & 0o777n),
               size: Number(named.size),
+              digestCoverage: 'none',
               contentDigest: '',
             }
           }
@@ -483,14 +726,7 @@ async function sampleAnchoredEntryUnderScope(
         if (named.isSymbolicLink()) {
           // oxlint-disable-next-line no-await-in-loop -- Read symlink target bytes without following.
           const target = await readlink(nextBuf, { encoding: 'buffer' })
-          const digest = createHash('sha256').update(target).digest('hex')
-          result = {
-            kind: 'present',
-            entryType: 'symlink',
-            modeBits: 0,
-            size: target.length,
-            contentDigest: digest,
-          }
+          result = sampleSymlinkLeaf(target, named, budget)
         } else if (named.isFile()) {
           // oxlint-disable-next-line no-await-in-loop -- Bounded raw content hash with O_NOFOLLOW | O_NONBLOCK + fstat verification.
           const hashed = await hashBoundedRegularFile(nextBuf, named, budget)
@@ -500,7 +736,9 @@ async function sampleAnchoredEntryUnderScope(
             entryType: 'file',
             modeBits: hashed.modeBits,
             size: hashed.size,
+            digestCoverage: hashed.digestCoverage,
             contentDigest: hashed.contentDigest,
+            metadataFingerprint: hashed.metadataFingerprint,
           }
         } else {
           result = {
@@ -508,6 +746,7 @@ async function sampleAnchoredEntryUnderScope(
             entryType: 'other',
             modeBits: Number(named.mode & 0o777n),
             size: Number(named.size),
+            digestCoverage: 'none',
             contentDigest: '',
           }
         }
@@ -806,6 +1045,59 @@ async function isDirectoryEmptyBounded(dirPath: string): Promise<boolean> {
   }
 }
 
+function createIsolatedDirLease(dir: string, expectedStat: BigIntStats) {
+  let activeUsers = 1
+  let ownerReleased = false
+  let cleanupPromise: Promise<void> | undefined
+  const startCleanupIfIdle = (): Promise<void> => {
+    if (activeUsers > 0) return Promise.resolve()
+    if (!cleanupPromise) {
+      cleanupPromise = (async () => {
+        try {
+          const currentStat = await lstat(dir, { bigint: true })
+          if (
+            currentStat.isSymbolicLink() ||
+            !currentStat.isDirectory() ||
+            !sameFsObject(currentStat, expectedStat)
+          ) {
+            return
+          }
+          await rm(dir, { recursive: true, force: true })
+        } catch {
+          /* Ignore already-removed temp dir. */
+        }
+      })()
+    }
+    return cleanupPromise
+  }
+  return {
+    acquire(): () => void {
+      activeUsers += 1
+      let released = false
+      return () => {
+        if (released) return
+        released = true
+        activeUsers = Math.max(0, activeUsers - 1)
+        void startCleanupIfIdle()
+      }
+    },
+    releaseOwner(): Promise<void> {
+      if (ownerReleased) return cleanupPromise ?? Promise.resolve()
+      ownerReleased = true
+      activeUsers = Math.max(0, activeUsers - 1)
+      return startCleanupIfIdle()
+    },
+  }
+}
+
+function emitUnavailable(reason: string, exitCode?: number): ReadOnlyGitSnapshotResult {
+  return {
+    status: 'unavailable',
+    reason,
+    ...(exitCode !== undefined ? { exitCode } : {}),
+  }
+}
+
 export async function captureReadOnlyGitSnapshot(
   cwd: string,
   signal?: AbortSignal,
@@ -815,8 +1107,8 @@ export async function captureReadOnlyGitSnapshot(
     readonly sharedBudget?: SamplingBudget | undefined
   },
 ): Promise<ReadOnlyGitSnapshotResult> {
-  if (signal?.aborted) return { status: 'unavailable', reason: 'snapshot_aborted' }
   const depth = options?.depth ?? 0
+  if (signal?.aborted) return emitUnavailable('snapshot_aborted')
   const sharedBudget = options?.sharedBudget
   const deadlineAt =
     sharedBudget?.deadlineAt ?? options?.deadlineAt ?? Date.now() + READ_ONLY_GIT_STATUS_TIMEOUT_MS
@@ -831,8 +1123,7 @@ export async function captureReadOnlyGitSnapshot(
     totalHashedBytes: 0,
   }
   let rootHandle: FileHandle | undefined
-  let isolatedGitDir: string | undefined
-  let isolatedGitDirStat: BigIntStats | undefined
+  let isolatedDirLease: ReturnType<typeof createIsolatedDirLease> | undefined
   try {
     // Bind pre-check directly to the caller's registered `cwd` before invoking Git.
     const [preRootStat, preCanonical] = await Promise.all([
@@ -840,19 +1131,19 @@ export async function captureReadOnlyGitSnapshot(
       realpath(cwd),
     ])
     if (preRootStat.isSymbolicLink() || !preRootStat.isDirectory() || preCanonical !== cwd) {
-      return { status: 'unavailable', reason: 'worktree_root_redirected' }
+      return emitUnavailable('worktree_root_redirected')
     }
     const verified = await verifyGitWorktreeRoot(cwd, controller.signal, {
       allowSubdirectory: true,
       requireCanonicalMatch: true,
     })
     if (verified.scopeRoot !== cwd) {
-      return { status: 'unavailable', reason: 'worktree_root_redirected' }
+      return emitUnavailable('worktree_root_redirected')
     }
     const expectedRootDev = BigInt(verified.rootDevice)
     const expectedRootIno = BigInt(verified.rootInode)
     if (preRootStat.dev !== expectedRootDev || preRootStat.ino !== expectedRootIno) {
-      return { status: 'unavailable', reason: 'worktree_root_identity_mismatch' }
+      return emitUnavailable('worktree_root_identity_mismatch')
     }
     if (process.platform !== 'win32') {
       rootHandle = await open(
@@ -865,13 +1156,26 @@ export async function captureReadOnlyGitSnapshot(
         anchoredRoot.dev !== expectedRootDev ||
         anchoredRoot.ino !== expectedRootIno
       ) {
-        return { status: 'unavailable', reason: 'worktree_root_identity_mismatch' }
+        return emitUnavailable('worktree_root_identity_mismatch')
       }
     }
 
     const rem = (): number => Math.max(250, deadlineAt - Date.now())
     if (isBudgetExpired(budget)) {
-      return { status: 'unavailable', reason: 'snapshot_timeout_or_aborted' }
+      return emitUnavailable('snapshot_timeout_or_aborted')
+    }
+
+    // Verify Git supports `--attr-source` (Git 2.41+) before creating an isolated GIT_DIR.
+    const attrSourceSupport = await probeGitAttrSourceSupport(
+      verified.topLevel,
+      cwd,
+      controller.signal,
+    )
+    if (attrSourceSupport === 'unsupported') {
+      return emitUnavailable('git_attr_source_unsupported')
+    }
+    if (isBudgetExpired(budget)) {
+      return emitUnavailable('snapshot_timeout_or_aborted')
     }
 
     // Pure metadata reads (zero content conversion filters): Git's own prefix bytes, object format,
@@ -886,7 +1190,7 @@ export async function captureReadOnlyGitSnapshot(
           timeoutMs: rem(),
           maxOutputBytes: 16 * 1024,
           priority: 'background',
-          allowedExitCodes: [0],
+          allowNonZero: true,
         },
       ),
       workspaceGitBuffer(
@@ -903,13 +1207,13 @@ export async function captureReadOnlyGitSnapshot(
       readSafeRepoBooleanConfig(verified.topLevel, controller.signal, rem()),
     ])
     if (metaRes.code !== 0) {
-      return { status: 'unavailable', reason: 'git_metadata_failed' }
+      return emitUnavailable('git_metadata_failed', metaRes.code)
     }
     const metaLines = metaRes.stdout.toString('binary').split(/\r?\n/u)
     const gitPrefixBinary = metaLines[0] ?? ''
     const objectFormat = (metaLines[1] ?? '').trim()
     if (objectFormat !== 'sha1' && objectFormat !== 'sha256') {
-      return { status: 'unavailable', reason: 'unsupported_git_object_format' }
+      return emitUnavailable('unsupported_git_object_format')
     }
     const emptyTreeOid = objectFormat === 'sha256' ? EMPTY_TREE_SHA256 : EMPTY_TREE_SHA1
     const headCommitOid = headRes.code === 0 ? headRes.stdout.toString('utf8').trim() || null : null
@@ -930,7 +1234,7 @@ export async function captureReadOnlyGitSnapshot(
         : null
 
     if (isBudgetExpired(budget)) {
-      return { status: 'unavailable', reason: 'snapshot_timeout_or_aborted' }
+      return emitUnavailable('snapshot_timeout_or_aborted')
     }
 
     // Verify system temp directory is strictly outside the audited worktree and Git metadata
@@ -941,7 +1245,7 @@ export async function captureReadOnlyGitSnapshot(
       isPathInsideRoot(canonicalTmp, verified.gitDir) ||
       isPathInsideRoot(canonicalTmp, verified.gitCommonDir)
     ) {
-      return { status: 'unavailable', reason: 'temp_dir_inside_repo' }
+      return emitUnavailable('temp_dir_inside_repo')
     }
 
     // Always enable Git executable-bit tracking on POSIX regardless of repo core.filemode.
@@ -951,8 +1255,9 @@ export async function captureReadOnlyGitSnapshot(
 
     // Build ephemeral immutable GIT_DIR so repo `.git/config`, `.git/config.worktree`, and
     // `.git/info/attributes` are NEVER opened by status / diff-index / ls-files.
-    isolatedGitDir = await mkdtemp(join(canonicalTmp, 'pact-ro-git-'))
-    isolatedGitDirStat = await lstat(isolatedGitDir, { bigint: true })
+    const isolatedGitDir = await mkdtemp(join(canonicalTmp, 'pact-ro-git-'))
+    const isolatedGitDirStat = await lstat(isolatedGitDir, { bigint: true })
+    isolatedDirLease = createIsolatedDirLease(isolatedGitDir, isolatedGitDirStat)
     await mkdir(join(isolatedGitDir, 'refs'), { recursive: true, mode: 0o700 })
     const configLines = [
       '[core]',
@@ -962,7 +1267,7 @@ export async function captureReadOnlyGitSnapshot(
       ...(objectFormat === 'sha256' ? ['[extensions]', '\tobjectformat = sha256'] : []),
       '',
     ]
-    await Promise.all([
+    const prepResults = await Promise.allSettled([
       writeFile(
         join(isolatedGitDir, 'HEAD'),
         headCommitOid ? `${headCommitOid}\n` : 'ref: refs/heads/__pact_unborn__\n',
@@ -971,6 +1276,11 @@ export async function captureReadOnlyGitSnapshot(
       writeFile(join(isolatedGitDir, 'config'), configLines.join('\n'), { mode: 0o600 }),
       copyBoundedInfoExclude(verified.gitCommonDir, isolatedGitDir, budget),
     ])
+    for (const prep of prepResults) {
+      if (prep.status === 'rejected') {
+        throw prep.reason
+      }
+    }
 
     const isolatedPrefixArgs = [
       '--no-optional-locks',
@@ -984,92 +1294,149 @@ export async function captureReadOnlyGitSnapshot(
     }
 
     if (isBudgetExpired(budget)) {
-      return { status: 'unavailable', reason: 'snapshot_timeout_or_aborted' }
+      return emitUnavailable('snapshot_timeout_or_aborted')
     }
 
-    const [indexScanRes, statusRes, diffIndexRes] = await Promise.all([
-      workspaceGitBuffer(
-        [...isolatedPrefixArgs, 'ls-files', '-v', '-s', '-z', '--full-name', '--', '.'],
-        cwd,
-        controller.signal,
-        {
+    // Run all 3 isolated Git scans under a shared child AbortController and wait for ALL 3
+    // child processes to settle before returning so `finally` never removes `isolatedGitDir`
+    // while a sibling Git process is still running.
+    const scanController = new AbortController()
+    const onOuterAbort = (): void => scanController.abort(controller.signal.reason)
+    if (controller.signal.aborted) scanController.abort(controller.signal.reason)
+    else controller.signal.addEventListener('abort', onOuterAbort, { once: true })
+    let firstScanFailure: { readonly reason: string; readonly exitCode?: number } | undefined
+    const noteScanFailure = (reason: string, exitCode?: number): void => {
+      if (!firstScanFailure) {
+        firstScanFailure = { reason, ...(exitCode !== undefined ? { exitCode } : {}) }
+      }
+      if (!scanController.signal.aborted) scanController.abort()
+    }
+    const classifyScanError = (
+      error: unknown,
+      fallbackReason: string,
+    ): { readonly reason: string; readonly exitCode?: number } => {
+      if (error instanceof WorkspaceGitTimeoutError) {
+        return { reason: 'snapshot_timeout_or_aborted' }
+      }
+      if (error instanceof WorkspaceGitCommandError) {
+        if (error.kind === 'output_budget_exceeded') {
+          return { reason: 'git_output_budget_exceeded' }
+        }
+        return {
+          reason: fallbackReason,
+          ...(error.exitCode !== undefined ? { exitCode: error.exitCode } : {}),
+        }
+      }
+      if (controller.signal.aborted || Date.now() >= deadlineAt) {
+        return { reason: 'snapshot_timeout_or_aborted' }
+      }
+      return { reason: fallbackReason }
+    }
+    const runScanStep = async (
+      args: string[],
+      maxOutputBytes: number,
+      failureReason: string,
+      stderrReason: string,
+    ) => {
+      const releaseDirUser = isolatedDirLease?.acquire()
+      try {
+        const res = await workspaceGitBuffer(args, cwd, scanController.signal, {
           trustRoot: verified.topLevel,
           env: isolatedEnv,
           timeoutMs: rem(),
-          maxOutputBytes: READ_ONLY_GIT_MODE_SCAN_MAX_BYTES,
+          maxOutputBytes,
           priority: 'background',
-          allowedExitCodes: [0],
-        },
-      ),
-      workspaceGitBuffer(
-        [
-          ...isolatedPrefixArgs,
-          'status',
-          '--porcelain=v1',
-          '-z',
-          '-uall',
-          '--no-renames',
-          '--ignore-submodules=all',
-          '--',
-          '.',
-        ],
-        cwd,
-        controller.signal,
-        {
-          trustRoot: verified.topLevel,
-          env: isolatedEnv,
-          timeoutMs: rem(),
-          maxOutputBytes: READ_ONLY_GIT_STATUS_MAX_BYTES,
-          priority: 'background',
-          allowedExitCodes: [0],
-        },
-      ),
-      workspaceGitBuffer(
-        [
-          ...isolatedPrefixArgs,
-          'diff-index',
-          '--cached',
-          '--raw',
-          '--no-renames',
-          '--ignore-submodules=all',
-          '-z',
-          headCommitOid ?? emptyTreeOid,
-          '--',
-          '.',
-        ],
-        cwd,
-        controller.signal,
-        {
-          trustRoot: verified.topLevel,
-          env: isolatedEnv,
-          timeoutMs: rem(),
-          maxOutputBytes: READ_ONLY_GIT_STATUS_MAX_BYTES,
-          priority: 'background',
-          allowedExitCodes: [0],
-        },
-      ),
-    ])
+          allowNonZero: true,
+          onPhysicalExit: releaseDirUser,
+        })
+        if (res.code !== 0) {
+          noteScanFailure(failureReason, res.code)
+          return undefined
+        }
+        if (res.stderr.trim().length > 0) {
+          noteScanFailure(stderrReason)
+          return undefined
+        }
+        return res
+      } catch (error) {
+        const classified = classifyScanError(error, failureReason)
+        noteScanFailure(classified.reason, classified.exitCode)
+        return undefined
+      }
+    }
 
-    if (indexScanRes.code !== 0 || indexScanRes.stderr.trim().length > 0) {
-      return { status: 'unavailable', reason: 'git_index_scan_failed' }
+    let indexScanRes: Awaited<ReturnType<typeof workspaceGitBuffer>> | undefined
+    let statusRes: Awaited<ReturnType<typeof workspaceGitBuffer>> | undefined
+    let diffIndexRes: Awaited<ReturnType<typeof workspaceGitBuffer>> | undefined
+    try {
+      const settled = await Promise.allSettled([
+        runScanStep(
+          [...isolatedPrefixArgs, 'ls-files', '-v', '-s', '-z', '--full-name', '--', '.'],
+          READ_ONLY_GIT_MODE_SCAN_MAX_BYTES,
+          'git_index_scan_failed',
+          'git_index_scan_failed',
+        ),
+        runScanStep(
+          [
+            ...isolatedPrefixArgs,
+            'status',
+            '--porcelain=v1',
+            '-z',
+            '-uall',
+            '--no-renames',
+            '--ignore-submodules=all',
+            '--',
+            '.',
+          ],
+          READ_ONLY_GIT_STATUS_MAX_BYTES,
+          'git_status_failed',
+          'git_status_stderr_warning',
+        ),
+        runScanStep(
+          [
+            ...isolatedPrefixArgs,
+            'diff-index',
+            '--cached',
+            '--raw',
+            '--no-renames',
+            '--ignore-submodules=all',
+            '-z',
+            headCommitOid ?? emptyTreeOid,
+            '--',
+            '.',
+          ],
+          READ_ONLY_GIT_STATUS_MAX_BYTES,
+          'git_diff_index_failed',
+          'git_diff_index_failed',
+        ),
+      ])
+      indexScanRes = settled[0].status === 'fulfilled' ? settled[0].value : undefined
+      statusRes = settled[1].status === 'fulfilled' ? settled[1].value : undefined
+      diffIndexRes = settled[2].status === 'fulfilled' ? settled[2].value : undefined
+    } finally {
+      controller.signal.removeEventListener('abort', onOuterAbort)
+    }
+
+    if (firstScanFailure) {
+      return emitUnavailable(firstScanFailure.reason, firstScanFailure.exitCode)
+    }
+    if (!indexScanRes) {
+      return emitUnavailable('git_index_scan_failed')
     }
     const parsedIndexScan = parseScopedIndexScan(indexScanRes.stdout, gitPrefixBytes, depth)
     if (!parsedIndexScan.ok) {
-      return { status: 'unavailable', reason: parsedIndexScan.reason }
+      return emitUnavailable(parsedIndexScan.reason)
     }
-    if (statusRes.code !== 0) {
-      return { status: 'unavailable', reason: 'git_status_failed' }
+    if (!statusRes) {
+      return emitUnavailable('git_status_failed')
     }
-    if (statusRes.stderr.trim().length > 0) {
-      return { status: 'unavailable', reason: 'git_status_stderr_warning' }
-    }
-    if (diffIndexRes.code !== 0 || diffIndexRes.stderr.trim().length > 0) {
-      return { status: 'unavailable', reason: 'git_diff_index_failed' }
+    if (!diffIndexRes) {
+      return emitUnavailable('git_diff_index_failed')
     }
 
     const parsedIndex = parseDiffIndexCachedRaw(diffIndexRes.stdout, gitPrefixBytes)
     if (!parsedIndex.ok) {
-      return { status: 'unavailable', reason: parsedIndex.reason }
+      return emitUnavailable(parsedIndex.reason)
     }
 
     const rawBuf = statusRes.stdout
@@ -1101,40 +1468,40 @@ export async function captureReadOnlyGitSnapshot(
     // silently omit worktree mutations on hidden-flag index entries.
     for (const hiddenPathBytes of parsedIndexScan.scan.hiddenFlagPaths) {
       const err = recordRawEntry(hiddenPathBytes, 'HF')
-      if (err) return { status: 'unavailable', reason: err }
+      if (err) return emitUnavailable(err)
     }
 
     let cursor = 0
     while (cursor < rawBuf.length) {
       const nul = rawBuf.indexOf(0, cursor)
       if (nul < 0) {
-        return { status: 'unavailable', reason: 'status_output_truncated' }
+        return emitUnavailable('status_output_truncated')
       }
       const record = rawBuf.subarray(cursor, nul)
       cursor = nul + 1
       if (record.length < 4 || record[2] !== 0x20) {
-        return { status: 'unavailable', reason: 'status_output_malformed' }
+        return emitUnavailable('status_output_malformed')
       }
       const xy = record.subarray(0, 2).toString('latin1')
       const filePathBytes = record.subarray(3)
       if (xy.includes('R') || xy.includes('C')) {
         const origNul = rawBuf.indexOf(0, cursor)
         if (origNul < 0) {
-          return { status: 'unavailable', reason: 'status_output_truncated' }
+          return emitUnavailable('status_output_truncated')
         }
         const origBytes = rawBuf.subarray(cursor, origNul)
         cursor = origNul + 1
         const origErr = recordRawEntry(origBytes, `${xy}:orig`)
-        if (origErr) return { status: 'unavailable', reason: origErr }
+        if (origErr) return emitUnavailable(origErr)
       }
       const err = recordRawEntry(filePathBytes, xy)
-      if (err) return { status: 'unavailable', reason: err }
+      if (err) return emitUnavailable(err)
     }
 
     const snapshot = new Map<string, ReadOnlyGitEntry>()
     for (const [pathHash, item] of entries) {
       if (isBudgetExpired(budget)) {
-        return { status: 'unavailable', reason: 'snapshot_timeout_or_aborted' }
+        return emitUnavailable('snapshot_timeout_or_aborted')
       }
       // oxlint-disable-next-line no-await-in-loop -- Bounded <= 512 anchored local stat/hash calls for dirty entries only.
       const sampled = await sampleAnchoredEntryUnderScope(
@@ -1145,7 +1512,7 @@ export async function captureReadOnlyGitSnapshot(
         budget,
       )
       if (sampled.kind === 'unsafe') {
-        return { status: 'unavailable', reason: sampled.reason }
+        return emitUnavailable(sampled.reason)
       }
       const indexSignature = parsedIndex.indexSignatures.get(pathHash) ?? ''
       if (sampled.kind === 'present') {
@@ -1155,12 +1522,16 @@ export async function captureReadOnlyGitSnapshot(
           entryType: sampled.entryType,
           modeBits: sampled.modeBits,
           size: sampled.size,
+          digestCoverage: sampled.digestCoverage,
           contentDigest: sampled.contentDigest,
+          ...(sampled.metadataFingerprint
+            ? { metadataFingerprint: sampled.metadataFingerprint }
+            : {}),
           indexSignature,
         })
       } else {
         if (!expectsWorktreeAbsence(item.xy) && item.xy !== 'HF') {
-          return { status: 'unavailable', reason: 'sampling_drift_enoent' }
+          return emitUnavailable('sampling_drift_enoent')
         }
         snapshot.set(pathHash, {
           displayPath: item.displayPath,
@@ -1168,6 +1539,7 @@ export async function captureReadOnlyGitSnapshot(
           entryType: 'absent',
           modeBits: 0,
           size: -1,
+          digestCoverage: 'none',
           contentDigest: '',
           indexSignature,
         })
@@ -1238,6 +1610,7 @@ export async function captureReadOnlyGitSnapshot(
             gitlinkOid: gitlink.gitlinkOid,
             initialized: true,
             unavailableReason: subSnap.reason,
+            ...(subSnap.exitCode !== undefined ? { unavailableExitCode: subSnap.exitCode } : {}),
           })
         }
       }
@@ -1245,26 +1618,26 @@ export async function captureReadOnlyGitSnapshot(
 
     // Re-verify registered cwd canonical path, identity, and deadline BEFORE publishing `captured`.
     if (isBudgetExpired(budget)) {
-      return { status: 'unavailable', reason: 'snapshot_timeout_or_aborted' }
+      return emitUnavailable('snapshot_timeout_or_aborted')
     }
     const [postCanonical, postRoot] = await Promise.all([
       realpath(cwd),
       lstat(cwd, { bigint: true }),
     ])
     if (postCanonical !== cwd || postRoot.isSymbolicLink() || !postRoot.isDirectory()) {
-      return { status: 'unavailable', reason: 'worktree_root_redirected' }
+      return emitUnavailable('worktree_root_redirected')
     }
     if (postRoot.dev !== expectedRootDev || postRoot.ino !== expectedRootIno) {
-      return { status: 'unavailable', reason: 'worktree_root_swapped' }
+      return emitUnavailable('worktree_root_swapped')
     }
     if (rootHandle) {
       const postAnchored = await rootHandle.stat({ bigint: true })
       if (postAnchored.dev !== expectedRootDev || postAnchored.ino !== expectedRootIno) {
-        return { status: 'unavailable', reason: 'worktree_root_swapped' }
+        return emitUnavailable('worktree_root_swapped')
       }
     }
     if (isBudgetExpired(budget)) {
-      return { status: 'unavailable', reason: 'snapshot_timeout_or_aborted' }
+      return emitUnavailable('snapshot_timeout_or_aborted')
     }
 
     return {
@@ -1280,36 +1653,33 @@ export async function captureReadOnlyGitSnapshot(
     }
   } catch (error) {
     const msg = error instanceof Error ? error.message : ''
-    const reason = /redirected/i.test(msg)
-      ? 'worktree_root_redirected'
-      : controller.signal.aborted || Date.now() >= deadlineAt
+    const exitCode = error instanceof WorkspaceGitCommandError ? error.exitCode : undefined
+    const reason =
+      error instanceof WorkspaceGitTimeoutError
         ? 'snapshot_timeout_or_aborted'
-        : 'snapshot_failed'
-    return { status: 'unavailable', reason }
+        : error instanceof WorkspaceGitCommandError && error.kind === 'output_budget_exceeded'
+          ? 'git_output_budget_exceeded'
+          : /redirected/i.test(msg)
+            ? 'worktree_root_redirected'
+            : controller.signal.aborted || Date.now() >= deadlineAt
+              ? 'snapshot_timeout_or_aborted'
+              : 'snapshot_failed'
+    return emitUnavailable(reason, exitCode)
   } finally {
     clearTimeout(timer)
     signal?.removeEventListener('abort', onAbort)
     await Promise.all([
       rootHandle?.close().catch(() => undefined),
-      isolatedGitDir
-        ? (async () => {
-            try {
-              const currentStat = await lstat(isolatedGitDir, { bigint: true })
-              if (
-                currentStat.isSymbolicLink() ||
-                !currentStat.isDirectory() ||
-                (isolatedGitDirStat && !sameFsObject(currentStat, isolatedGitDirStat))
-              ) {
-                return
-              }
-              await rm(isolatedGitDir, { recursive: true, force: true })
-            } catch {
-              /* Ignore already-removed temp dir. */
-            }
-          })()
-        : Promise.resolve(),
+      isolatedDirLease ? isolatedDirLease.releaseOwner() : Promise.resolve(),
     ])
   }
+}
+
+function snapshotHasMetadataOnlyEntry(snapshot: ReadOnlyGitSnapshot): boolean {
+  for (const entry of snapshot.entries.values()) {
+    if (entry.digestCoverage === 'metadata_only') return true
+  }
+  return false
 }
 
 /**
@@ -1328,6 +1698,10 @@ export function diffReadOnlyGitSnapshots(
   if (before.subtreeTreeOid !== after.subtreeTreeOid) {
     return { status: 'unavailable', reason: 'head_subtree_changed', stage: 'final' }
   }
+  const entryAuditGapReason =
+    snapshotHasMetadataOnlyEntry(before) || snapshotHasMetadataOnlyEntry(after)
+      ? 'dirty_file_read_budget_exceeded'
+      : undefined
   const changed = new Map<string, string>()
   for (const [pathHash, afterEntry] of after.entries) {
     const beforeEntry = before.entries.get(pathHash)
@@ -1337,10 +1711,27 @@ export function diffReadOnlyGitSnapshots(
       beforeEntry.entryType !== afterEntry.entryType ||
       beforeEntry.modeBits !== afterEntry.modeBits ||
       beforeEntry.size !== afterEntry.size ||
-      beforeEntry.contentDigest !== afterEntry.contentDigest ||
       beforeEntry.indexSignature !== afterEntry.indexSignature
     ) {
       changed.set(pathHash, afterEntry.displayPath)
+      continue
+    }
+    const beforeCoverage = beforeEntry.digestCoverage
+    const afterCoverage = afterEntry.digestCoverage
+    if (beforeCoverage === 'hashed' && afterCoverage === 'hashed') {
+      if (beforeEntry.contentDigest !== afterEntry.contentDigest) {
+        changed.set(pathHash, afterEntry.displayPath)
+      }
+      continue
+    }
+    if (beforeCoverage === 'metadata_only' || afterCoverage === 'metadata_only') {
+      if (
+        beforeEntry.metadataFingerprint &&
+        afterEntry.metadataFingerprint &&
+        beforeEntry.metadataFingerprint !== afterEntry.metadataFingerprint
+      ) {
+        changed.set(pathHash, afterEntry.displayPath)
+      }
     }
   }
   for (const [pathHash, beforeEntry] of before.entries) {
@@ -1351,6 +1742,12 @@ export function diffReadOnlyGitSnapshots(
   const beforeSubmodules = before.submodules
   const afterSubmodules = after.submodules
   let submoduleUnavailableReason: string | undefined
+  let submoduleUnavailableExitCode: number | undefined
+  const noteSubmoduleGap = (reason: string | undefined, exitCode?: number): void => {
+    if (!reason || submoduleUnavailableReason !== undefined) return
+    submoduleUnavailableReason = reason
+    submoduleUnavailableExitCode = exitCode
+  }
   if (beforeSubmodules || afterSubmodules) {
     const subKeys = new Set<string>([
       ...(beforeSubmodules?.keys() ?? []),
@@ -1362,6 +1759,11 @@ export function diffReadOnlyGitSnapshots(
       if (!prevSub || !nextSub) {
         const entry = nextSub ?? prevSub!
         changed.set(subKey, entry.displayPath)
+        if (entry.unavailableReason) {
+          noteSubmoduleGap(entry.unavailableReason, entry.unavailableExitCode)
+        } else if (entry.nestedSnapshot && snapshotHasMetadataOnlyEntry(entry.nestedSnapshot)) {
+          noteSubmoduleGap('dirty_file_read_budget_exceeded')
+        }
         continue
       }
       if (
@@ -1369,11 +1771,27 @@ export function diffReadOnlyGitSnapshots(
         prevSub.initialized !== nextSub.initialized
       ) {
         changed.set(subKey, nextSub.displayPath)
+        if (nextSub.unavailableReason) {
+          noteSubmoduleGap(nextSub.unavailableReason, nextSub.unavailableExitCode)
+        } else if (prevSub.unavailableReason) {
+          noteSubmoduleGap(prevSub.unavailableReason, prevSub.unavailableExitCode)
+        } else if (
+          (prevSub.nestedSnapshot && snapshotHasMetadataOnlyEntry(prevSub.nestedSnapshot)) ||
+          (nextSub.nestedSnapshot && snapshotHasMetadataOnlyEntry(nextSub.nestedSnapshot))
+        ) {
+          noteSubmoduleGap('dirty_file_read_budget_exceeded')
+        }
         continue
       }
       if (prevSub.nestedSnapshot && nextSub.nestedSnapshot) {
         if (prevSub.nestedSnapshot.headCommitOid !== nextSub.nestedSnapshot.headCommitOid) {
           changed.set(subKey, nextSub.displayPath)
+          if (
+            snapshotHasMetadataOnlyEntry(prevSub.nestedSnapshot) ||
+            snapshotHasMetadataOnlyEntry(nextSub.nestedSnapshot)
+          ) {
+            noteSubmoduleGap('dirty_file_read_budget_exceeded')
+          }
           continue
         }
         const subDiff = diffReadOnlyGitSnapshots(prevSub.nestedSnapshot, nextSub.nestedSnapshot)
@@ -1383,20 +1801,36 @@ export function diffReadOnlyGitSnapshots(
         ) {
           changed.set(subKey, nextSub.displayPath)
           if (subDiff.status === 'modified' && subDiff.diff.auditGapReason) {
-            submoduleUnavailableReason ??= subDiff.diff.auditGapReason
+            noteSubmoduleGap(subDiff.diff.auditGapReason, subDiff.diff.auditGapExitCode)
+          } else if (
+            subDiff.status === 'unavailable' &&
+            (snapshotHasMetadataOnlyEntry(prevSub.nestedSnapshot) ||
+              snapshotHasMetadataOnlyEntry(nextSub.nestedSnapshot))
+          ) {
+            noteSubmoduleGap('dirty_file_read_budget_exceeded')
           }
         } else if (subDiff.status === 'unavailable') {
-          submoduleUnavailableReason ??= `submodule_${subDiff.reason}`
+          noteSubmoduleGap(`submodule_${subDiff.reason}`, subDiff.exitCode)
         }
-      } else if (prevSub.unavailableReason || nextSub.unavailableReason) {
-        submoduleUnavailableReason ??= nextSub.unavailableReason ?? prevSub.unavailableReason
+      } else if (nextSub.unavailableReason) {
+        noteSubmoduleGap(nextSub.unavailableReason, nextSub.unavailableExitCode)
+      } else if (prevSub.unavailableReason) {
+        noteSubmoduleGap(prevSub.unavailableReason, prevSub.unavailableExitCode)
       }
     }
   }
+  const effectiveAuditGapReason = entryAuditGapReason ?? submoduleUnavailableReason
+  const effectiveAuditGapExitCode =
+    entryAuditGapReason !== undefined ? undefined : submoduleUnavailableExitCode
   const pathHashes = [...changed.keys()].toSorted()
   if (pathHashes.length === 0) {
-    if (submoduleUnavailableReason) {
-      return { status: 'unavailable', reason: submoduleUnavailableReason, stage: 'final' }
+    if (effectiveAuditGapReason) {
+      return {
+        status: 'unavailable',
+        reason: effectiveAuditGapReason,
+        stage: 'final',
+        ...(effectiveAuditGapExitCode !== undefined ? { exitCode: effectiveAuditGapExitCode } : {}),
+      }
     }
     return { status: 'clean' }
   }
@@ -1407,7 +1841,10 @@ export function diffReadOnlyGitSnapshots(
       paths,
       pathHashes,
       totalCount: pathHashes.length,
-      ...(submoduleUnavailableReason ? { auditGapReason: submoduleUnavailableReason } : {}),
+      ...(effectiveAuditGapReason ? { auditGapReason: effectiveAuditGapReason } : {}),
+      ...(effectiveAuditGapExitCode !== undefined
+        ? { auditGapExitCode: effectiveAuditGapExitCode }
+        : {}),
     },
   }
 }

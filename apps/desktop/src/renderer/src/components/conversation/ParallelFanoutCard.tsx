@@ -63,13 +63,6 @@ export function outcomeBadgeMeta(
       icon: 'warn',
     }
   }
-  if (outcomeKind === 'verified') {
-    return {
-      label: t('conversation.fanout.status.verified'),
-      className: 'bg-status-ready-muted text-status-ready-foreground',
-      icon: 'check',
-    }
-  }
   return {
     label: t('conversation.fanout.status.done'),
     className: 'bg-surface-muted text-secondary',

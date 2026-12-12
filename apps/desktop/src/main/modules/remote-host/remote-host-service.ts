@@ -15,6 +15,7 @@ import type {
   RemotePairingSessionState,
   RemoteRelayErrorCode,
   RemoteRelaySettingsInput,
+  RoleDelegationSummary,
   RpcResult,
   RuntimePreparationInvalidatedEvent,
   SessionCatalogPushEvent,
@@ -26,6 +27,7 @@ import {
   imageReadPartSchema,
   parsePairingCode,
   REMOTE_CLIENT_IMAGE_ITEM_MAX_BYTES,
+  REMOTE_CONVERSATION_PATCH_RPC_METHODS,
   REMOTE_HOST_AUTH_MAX_SKEW_MS,
   REMOTE_IMAGE_PREFETCH_CHUNK_BYTES,
   REMOTE_MAX_PAIRED_DEVICES,
@@ -109,6 +111,90 @@ const defaultPowerSave: PowerSaveAdapter = {
       // Ignore shutdown races
     }
   },
+}
+
+function omitNeutralDoneOutcome(
+  items: readonly RoleDelegationSummary[] | undefined,
+): RoleDelegationSummary[] | undefined {
+  if (!items || !items.some((item) => item.outcomeKind === 'done')) return undefined
+  return items.map((item) => {
+    if (item.outcomeKind !== 'done') return item
+    const { outcomeKind: _omitted, ...rest } = item
+    return rest
+  })
+}
+
+function omitNeutralDoneFromUnknownArray(raw: unknown): unknown[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  let changed = false
+  const mapped = raw.map((item: unknown) => {
+    if (!item || typeof item !== 'object' || Reflect.get(item, 'outcomeKind') !== 'done') {
+      return item
+    }
+    changed = true
+    const copy: Record<string, unknown> = { ...item }
+    delete copy['outcomeKind']
+    return copy
+  })
+  return changed ? mapped : undefined
+}
+
+/**
+ * Omits neutral `outcomeKind: 'done'` on remote wire delegation summaries so older remote clients
+ * with strict pre-`done` enum validation parse cleanly and render their existing neutral "Done"
+ * fallback, while preserving explicit `'partial'` and `'blocked'` outcomes verbatim.
+ */
+export function sanitizeConversationPatchForRemoteWire(
+  patch: ConversationPatch,
+): ConversationPatch {
+  const nextDelegations = omitNeutralDoneOutcome(patch.delegations)
+  const nextTerminalPreStart = omitNeutralDoneOutcome(patch.terminalPreStartDelegations)
+  if (!nextDelegations && !nextTerminalPreStart) return patch
+  return {
+    ...patch,
+    ...(nextDelegations ? { delegations: nextDelegations } : {}),
+    ...(nextTerminalPreStart ? { terminalPreStartDelegations: nextTerminalPreStart } : {}),
+  }
+}
+
+export function sanitizeRemoteRpcValueForRemoteWire(method: string, value: unknown): unknown {
+  if (!value || typeof value !== 'object') return value
+  if (method === 'conversation.get.request') {
+    if (Reflect.get(value, 'scope') !== 'messages') return value
+    const rawHeader: unknown = Reflect.get(value, 'header')
+    const nextHeaderDelegations =
+      rawHeader && typeof rawHeader === 'object'
+        ? omitNeutralDoneFromUnknownArray(Reflect.get(rawHeader, 'delegations'))
+        : undefined
+    const nextPageDelegations = omitNeutralDoneFromUnknownArray(
+      Reflect.get(value, 'pageDelegations'),
+    )
+    const nextTerminalPreStart = omitNeutralDoneFromUnknownArray(
+      Reflect.get(value, 'terminalPreStartDelegations'),
+    )
+    if (!nextHeaderDelegations && !nextPageDelegations && !nextTerminalPreStart) return value
+    return {
+      ...value,
+      ...(nextHeaderDelegations && rawHeader && typeof rawHeader === 'object'
+        ? { header: { ...rawHeader, delegations: nextHeaderDelegations } }
+        : {}),
+      ...(nextPageDelegations ? { pageDelegations: nextPageDelegations } : {}),
+      ...(nextTerminalPreStart ? { terminalPreStartDelegations: nextTerminalPreStart } : {}),
+    }
+  }
+  if (REMOTE_CONVERSATION_PATCH_RPC_METHODS.has(method)) {
+    const nextDelegations = omitNeutralDoneFromUnknownArray(Reflect.get(value, 'delegations'))
+    const nextTerminalPreStart = omitNeutralDoneFromUnknownArray(
+      Reflect.get(value, 'terminalPreStartDelegations'),
+    )
+    if (!nextDelegations && !nextTerminalPreStart) return value
+    return {
+      ...value,
+      ...(nextDelegations ? { delegations: nextDelegations } : {}),
+      ...(nextTerminalPreStart ? { terminalPreStartDelegations: nextTerminalPreStart } : {}),
+    }
+  }
+  return value
 }
 
 function openRelayWebSocket(url: string, token?: string): WebSocket {
@@ -1920,11 +2006,12 @@ export class RemoteHostService {
     }
     if (this.peers.get(peer.peerId) !== peer) return
     if (result.ok) {
+      const responseValue = sanitizeRemoteRpcValueForRemoteWire(method, result.value)
       this.sendEncryptedToPeer(peer.peerId, {
         kind: 'rpc.response',
         requestId,
         ok: true,
-        value: result.value,
+        value: responseValue,
       })
       if (method === 'conversation.image.read.request') {
         const rawImageInput =
@@ -2000,10 +2087,11 @@ export class RemoteHostService {
 
   private broadcastConversationPatch(patch: ConversationPatch, progress: boolean): void {
     if (this.peers.size === 0) return
+    const wirePatch = sanitizeConversationPatchForRemoteWire(patch)
     for (const peer of this.peers.values()) {
       if (!peer.confirmed) continue
       if (progress && !peer.interestedSessionIds.has(patch.sessionId)) continue
-      peer.coalescer.enqueue(patch, progress)
+      peer.coalescer.enqueue(wirePatch, progress)
     }
   }
 

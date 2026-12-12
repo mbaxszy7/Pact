@@ -334,6 +334,12 @@ function buildMinimalGitEnv(cwd: string, extraEnv?: Record<string, string>): Nod
     }
   }
   env['GIT_CONFIG_NOSYSTEM'] = '1'
+  env['GIT_ATTR_NOSYSTEM'] = '1'
+  env['LC_ALL'] = 'C'
+  env['GIT_LITERAL_PATHSPECS'] = '0'
+  env['GIT_GLOB_PATHSPECS'] = '0'
+  env['GIT_NOGLOB_PATHSPECS'] = '0'
+  env['GIT_ICASE_PATHSPECS'] = '0'
   // Git for Windows maps /dev/null itself; its config reader can reject the NUL device.
   env['GIT_CONFIG_GLOBAL'] = '/dev/null'
   env['GIT_OPTIONAL_LOCKS'] = '0'
@@ -371,12 +377,20 @@ export interface WorkspaceGitBufferOptions {
   excludeRoots?: readonly string[]
   /** Scheduling tier within the fixed 5-child Git budget (defaults to `'interactive'`). */
   priority?: GitOperationPriority
+  /**
+   * Optional one-shot callback invoked ONLY once no physical OS child process remains running
+   * (either setup failed before `spawn()` started a child, or the spawned child emitted `'exit'`).
+   * Used by isolated temporary `GIT_DIR` leases so directory cleanup never races a still-exiting child.
+   */
+  onPhysicalExit?: (() => void) | undefined
 }
 
 export interface WorkspaceGitBufferResult {
   code: number
   stdout: Buffer
   stderr: string
+  /** Canonical path of the trusted Git executable actually spawned for this invocation. */
+  readonly resolvedExecutable?: string | undefined
 }
 
 /**
@@ -446,6 +460,23 @@ export class WorkspaceGitTimeoutError extends Error {
   constructor(message = 'Git exceeded its workspace deadline.') {
     super(message)
     this.name = 'WorkspaceGitTimeoutError'
+  }
+}
+
+export type WorkspaceGitCommandErrorKind =
+  | 'nonzero_exit'
+  | 'output_budget_exceeded'
+  | 'exit_unconfirmed'
+
+export class WorkspaceGitCommandError extends Error {
+  readonly kind: WorkspaceGitCommandErrorKind
+  readonly exitCode?: number | undefined
+
+  constructor(kind: WorkspaceGitCommandErrorKind, message: string, exitCode?: number) {
+    super(message)
+    this.name = 'WorkspaceGitCommandError'
+    this.kind = kind
+    this.exitCode = exitCode
   }
 }
 
@@ -673,6 +704,16 @@ export async function workspaceGitBuffer(
   let releaseSlot: (() => void) | undefined
   let nullFileLease: IsolatedGitNullFileLease | undefined
   let spawned = false
+  let physicalExitNotified = false
+  const notifyPhysicalExit = (): void => {
+    if (physicalExitNotified) return
+    physicalExitNotified = true
+    try {
+      options.onPhysicalExit?.()
+    } catch {
+      /* Cleanup callbacks must never break Git command settlement. */
+    }
+  }
   try {
     const operationSignal = controller.signal
     operationSignal.throwIfAborted()
@@ -719,10 +760,6 @@ export async function workspaceGitBuffer(
       : spawn(executable, gitArgs, { cwd, env, shell: false, stdio: ['ignore', 'pipe', 'pipe'] })
     spawned = true
     let childStarted = false
-    child.once('spawn', () => {
-      childStarted = true
-    })
-
     let stdoutBytes = 0
     let stderrBytes = 0
     const output: Buffer[] = []
@@ -740,10 +777,12 @@ export async function workspaceGitBuffer(
       const lease = nullFileLease
       nullFileLease = undefined
       lease?.release()
+      notifyPhysicalExit()
     }
 
     const destroyPipes = (): void => {
       for (const stream of [child.stdout, child.stderr]) {
+        if (!stream) continue
         try {
           stream.destroy()
         } catch {
@@ -759,7 +798,17 @@ export async function workspaceGitBuffer(
         destroyPipes()
         return
       }
-      child.kill()
+      // If OS never assigned a PID or started the child (e.g. UV_EMFILE/UV_ENFILE pre-spawn
+      // failure), there is no running process to signal; wait for its scheduled `error` event.
+      if (!childStarted && child.pid === undefined) {
+        destroyPipes()
+        return
+      }
+      try {
+        child.kill()
+      } catch {
+        /* ignore */
+      }
       forceExit = setTimeout(() => {
         try {
           child.kill('SIGKILL')
@@ -769,45 +818,33 @@ export async function workspaceGitBuffer(
         exitConfirmation = setTimeout(() => {
           // Physical process exit not confirmed: quarantine its slot until `exit` eventually fires.
           destroyPipes()
-          rejectExit?.(new Error('Git exit could not be confirmed after forced termination.'))
+          rejectExit?.(
+            new WorkspaceGitCommandError(
+              'exit_unconfirmed',
+              'Git exit could not be confirmed after forced termination.',
+            ),
+          )
         }, EXIT_CONFIRM_MS)
         exitConfirmation.unref?.()
       }, EXIT_GRACE_MS)
       forceExit.unref?.()
     }
 
-    operationSignal.addEventListener('abort', terminate, { once: true })
-    if (hasStdin && child.stdin) {
-      child.stdin.on('error', () => undefined)
-      child.stdin.end(options.stdin)
-    }
-    child.stderr.on('data', (bytes: Buffer) => {
-      const remaining = STDERR_BYTES - stderrBytes
-      if (remaining > 0) errors.push(bytes.subarray(0, remaining))
-      stderrBytes += bytes.length
+    // Attach spawn/error/exit listeners IMMEDIATELY after `spawn()` before touching stdio streams.
+    // Under UV_EMFILE/UV_ENFILE, Node/Electron returns a ChildProcess with null stdout/stderr and
+    // schedules `error` on process.nextTick; registering listeners first avoids unhandled 'error'
+    // crashes and guarantees physical slots and isolated leases release once pre-spawn settles.
+    child.once('spawn', () => {
+      childStarted = true
     })
-    const boundedOutput = new Transform({
-      transform(bytes: Buffer, _encoding, callback) {
-        stdoutBytes += bytes.length
-        if (stdoutBytes > maxOutputBytes) {
-          terminate()
-          callback(new Error('Git output exceeded the workspace operation budget.'))
-          return
-        }
-        if (outputFile) callback(null, bytes)
-        else {
-          output.push(bytes)
-          callback()
-        }
-      },
-    })
-
     const exit = new Promise<number>((resolve, reject) => {
       rejectExit = reject
       child.once('error', (err) => {
         // Release immediately ONLY when OS never started the child; post-spawn errors (e.g. kill
         // signal failure) must keep holding the physical slot until `exit` confirms process death.
         if (!childStarted) {
+          if (forceExit) clearTimeout(forceExit)
+          if (exitConfirmation) clearTimeout(exitConfirmation)
           releasePhysicalSlot()
         } else {
           terminate()
@@ -824,16 +861,59 @@ export async function workspaceGitBuffer(
         resolve(code ?? 255)
       })
     })
-    const drain = outputFile
-      ? pipeline(
-          child.stdout,
-          boundedOutput,
-          createWriteStream(outputFile, { flags: 'wx', mode: 0o600 }),
-          { signal: operationSignal },
-        )
-      : pipeline(child.stdout, boundedOutput, { signal: operationSignal })
 
+    operationSignal.addEventListener('abort', terminate, { once: true })
     try {
+      const childStdout = child.stdout
+      const childStderr = child.stderr
+      const childStdin = child.stdin
+      if (!childStdout || !childStderr || (hasStdin && !childStdin)) {
+        if (child.pid !== undefined) terminate()
+        const missingStreamCode = await exit
+        throw new WorkspaceGitCommandError(
+          'nonzero_exit',
+          `Git process exited (${missingStreamCode}) without required stdio streams.`,
+          missingStreamCode,
+        )
+      }
+      if (hasStdin && childStdin) {
+        childStdin.on('error', () => undefined)
+        childStdin.end(options.stdin)
+      }
+      childStderr.on('data', (bytes: Buffer) => {
+        const remaining = STDERR_BYTES - stderrBytes
+        if (remaining > 0) errors.push(bytes.subarray(0, remaining))
+        stderrBytes += bytes.length
+      })
+      const boundedOutput = new Transform({
+        transform(bytes: Buffer, _encoding, callback) {
+          stdoutBytes += bytes.length
+          if (stdoutBytes > maxOutputBytes) {
+            terminate()
+            callback(
+              new WorkspaceGitCommandError(
+                'output_budget_exceeded',
+                'Git output exceeded the workspace operation budget.',
+              ),
+            )
+            return
+          }
+          if (outputFile) callback(null, bytes)
+          else {
+            output.push(bytes)
+            callback()
+          }
+        },
+      })
+      const drain = outputFile
+        ? pipeline(
+            childStdout,
+            boundedOutput,
+            createWriteStream(outputFile, { flags: 'wx', mode: 0o600 }),
+            { signal: operationSignal },
+          )
+        : pipeline(childStdout, boundedOutput, { signal: operationSignal })
+
       const [code] = await Promise.all([exit, drain])
       operationSignal.throwIfAborted()
       const stderr = Buffer.concat(errors).toString('utf8').trim()
@@ -844,9 +924,13 @@ export async function workspaceGitBuffer(
           ? code < 128
           : code === 0
       if (!codeOk) {
-        throw new Error(stderr || `Git command exited with code ${code}.`)
+        throw new WorkspaceGitCommandError(
+          'nonzero_exit',
+          stderr || `Git command exited with code ${code}.`,
+          code,
+        )
       }
-      return { code, stdout: Buffer.concat(output), stderr }
+      return { code, stdout: Buffer.concat(output), stderr, resolvedExecutable: executable }
     } catch (error) {
       terminate()
       await exit.catch(() => undefined)
@@ -858,8 +942,8 @@ export async function workspaceGitBuffer(
         if (exitConfirmation) clearTimeout(exitConfirmation)
       }
       if (pipeDrainTimer) clearTimeout(pipeDrainTimer)
-      child.stderr.removeAllListeners('data')
-      if (!child.stderr.destroyed) child.stderr.destroy()
+      child.stderr?.removeAllListeners('data')
+      if (child.stderr && !child.stderr.destroyed) child.stderr.destroy()
     }
   } finally {
     // Only release here if setup threw before `spawn()` returned a physical child process.
@@ -874,6 +958,7 @@ export async function workspaceGitBuffer(
         releaseSlot = undefined
         fn()
       }
+      notifyPhysicalExit()
     }
     clearTimeout(deadline)
     signal.removeEventListener('abort', aborted)

@@ -1,7 +1,22 @@
+import { EventEmitter } from 'node:events'
 import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { expect, it, vi } from 'vitest'
+
+const spawnOverride = vi.hoisted(() => ({
+  fn: undefined as ((...args: unknown[]) => unknown) | undefined,
+}))
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>()
+  return {
+    ...actual,
+    spawn: (...args: Parameters<typeof actual.spawn>) =>
+      spawnOverride.fn ? spawnOverride.fn(...args) : actual.spawn(...args),
+  }
+})
 
 import {
   acquireIsolatedGitNullFileLease,
@@ -306,5 +321,131 @@ it('excludes repo-internal Git candidates outside a Monorepo subdirectory before
     expect(selectedFromLinkedWt).toBe(await realpath(trustedGit))
   } finally {
     await rm(base, { recursive: true, force: true })
+  }
+})
+
+it('invokes onPhysicalExit exactly once on normal Git exit and on pre-spawn failure', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'pact-git-exit-cb-')))
+  try {
+    let normalExits = 0
+    const versionRes = await workspaceGitBuffer(['--version'], dir, new AbortController().signal, {
+      onPhysicalExit: () => {
+        normalExits += 1
+      },
+    })
+    expect(versionRes.code).toBe(0)
+    expect(normalExits).toBe(1)
+
+    let failedSpawnExits = 0
+    const missingDir = join(dir, 'does-not-exist')
+    await expect(
+      workspaceGitBuffer(['--version'], missingDir, new AbortController().signal, {
+        onPhysicalExit: () => {
+          failedSpawnExits += 1
+        },
+      }),
+    ).rejects.toThrow(/.+/)
+    expect(failedSpawnExits).toBe(1)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('handles UV_EMFILE null-stdio pre-spawn failure without unhandled error or slot leak, and quarantines exit_unconfirmed until late exit', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'pact-git-emfile-')))
+  try {
+    // 1. Simulate 6 consecutive Node/Electron UV_EMFILE pre-spawn failures (> 5-slot semaphore cap):
+    //    spawn returns ChildProcess with stdout/stderr=null and schedules `error` on process.nextTick.
+    let emfileExits = 0
+    spawnOverride.fn = () => {
+      const fakeChild = Object.assign(new EventEmitter(), {
+        pid: undefined,
+        exitCode: null,
+        signalCode: null,
+        stdout: null,
+        stderr: null,
+        stdin: null,
+        kill: vi.fn<() => boolean>(() => false),
+      })
+      process.nextTick(() => {
+        const err = Object.assign(new Error('spawn git EMFILE'), { code: 'EMFILE' })
+        fakeChild.emit('error', err)
+      })
+      return fakeChild
+    }
+
+    for (let i = 0; i < 6; i += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Sequential exhaustion check past 5-slot cap.
+      await expect(
+        workspaceGitBuffer(['--version'], dir, new AbortController().signal, {
+          onPhysicalExit: () => {
+            emfileExits += 1
+          },
+        }),
+      ).rejects.toThrow(/EMFILE/)
+    }
+    expect(emfileExits).toBe(6)
+
+    // Subsequent real Git call succeeds cleanly (proves zero semaphore slots or leases leaked).
+    spawnOverride.fn = undefined
+    const healthy = await workspaceGitBuffer(['--version'], dir, new AbortController().signal)
+    expect(healthy.code).toBe(0)
+    expect(healthy.resolvedExecutable).toBeTruthy()
+
+    // 2. Post-spawn child that ignores SIGTERM/SIGKILL rejects with exit_unconfirmed while keeping
+    //    onPhysicalExit quarantined until physical `exit` finally arrives.
+    vi.useFakeTimers()
+    try {
+      let lateExits = 0
+      let markSpawned!: () => void
+      const spawnedPromise = new Promise<void>((resolve) => {
+        markSpawned = resolve
+      })
+      const stuckChild = Object.assign(new EventEmitter(), {
+        pid: 999_999,
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        stdin: null,
+        kill: vi.fn<() => boolean>(() => true),
+      })
+      spawnOverride.fn = () => {
+        queueMicrotask(() => {
+          stuckChild.emit('spawn')
+          markSpawned()
+        })
+        return stuckChild
+      }
+
+      const ac = new AbortController()
+      const stuckPromise = workspaceGitBuffer(['--version'], dir, ac.signal, {
+        onPhysicalExit: () => {
+          lateExits += 1
+        },
+      })
+      const capturedRejection = stuckPromise.then(
+        () => undefined,
+        (err: unknown) => err,
+      )
+      await spawnedPromise
+      ac.abort()
+      await vi.advanceTimersByTimeAsync(10_000)
+
+      const err = await capturedRejection
+      expect(err).toMatchObject({ name: 'AbortError' })
+      expect(stuckChild.kill).toHaveBeenCalledWith('SIGKILL')
+      expect(lateExits).toBe(0)
+
+      // Late physical exit finally releases the quarantined slot and notifies onPhysicalExit once.
+      stuckChild.exitCode = 137
+      stuckChild.emit('exit', 137, null)
+      expect(lateExits).toBe(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  } finally {
+    spawnOverride.fn = undefined
+    await rm(dir, { recursive: true, force: true })
   }
 })

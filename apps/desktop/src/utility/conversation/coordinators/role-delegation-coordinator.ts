@@ -988,13 +988,6 @@ export class RoleDelegationCoordinator {
     const repoAudit = reconcileReadOnlyRepoAuditOutcome(memAudit, cumulativePersisted)
     return {
       repoAudit,
-      permissionDeniedCount: cumulativePersisted.permissionDeniedCount,
-      hasAuditGap: Boolean(
-        currentRunAudit?.status === 'unavailable' ||
-        repoAudit?.status === 'unavailable' ||
-        (repoAudit?.status === 'modified' && repoAudit.diff.auditGapReason) ||
-        cumulativePersisted.hasAuditGap,
-      ),
     }
   }
 
@@ -1576,7 +1569,6 @@ export class RoleDelegationCoordinator {
           this.core.conversations.hasCommittedUserStop(freshRun.id) ||
           freshRun.failureKind === 'user_stopped'
         if (userStopped) {
-          this.core.clearRunPermissionDeniedCount(freshRun.id)
           const settled = this.core.conversations.settleDelegatedSpecialistRun({
             delegationId: delegation.id,
             status: 'cancelled',
@@ -1665,46 +1657,19 @@ export class RoleDelegationCoordinator {
               }
             }
           }
-          const permissionDeniedCount = Math.max(
-            this.core.consumeRunPermissionDeniedCount(freshRun.id),
-            resolvedAudit?.permissionDeniedCount ?? 0,
-          )
-          const headResponse = freshRun.responseMessageId
-            ? (() => {
-                try {
-                  return this.core.conversations.messagePreview(
-                    freshRun.responseMessageId,
-                    freshRun.sessionId,
-                    1_024,
-                  )
-                } catch {
-                  return undefined
-                }
-              })()
-            : undefined
           const classified = classifySpecialistOutcome({
-            headText: headResponse,
             tailText: fullResponse,
-            ...(delegation.turnWriteAccess === 'read_only' ? { permissionDeniedCount } : {}),
           })
-          // If Layer-3 read-only Git verification could not complete on ANY attempt, never claim `'verified'`.
-          const finalOutcomeKind =
-            delegation.turnWriteAccess === 'read_only' &&
-            (repoAudit?.status === 'unavailable' || resolvedAudit?.hasAuditGap) &&
-            classified.outcomeKind === 'verified'
-              ? 'partial'
-              : classified.outcomeKind
           const resultSummary = this.summarizeSpecialistRun(freshRun)
           this.settleDelegationAndObserveBreaker({
             delegationId: delegation.id,
             status: 'completed',
-            outcomeKind: finalOutcomeKind,
+            outcomeKind: classified.outcomeKind,
             expectedSpecialistRunId: freshRun.id,
             ...repoEvidenceFields,
             resultSummary,
           })
         } else {
-          this.core.clearRunPermissionDeniedCount(freshRun.id)
           const failureReason =
             freshRun.failureMessage?.trim().slice(0, 140) ||
             freshRun.failureKind ||
