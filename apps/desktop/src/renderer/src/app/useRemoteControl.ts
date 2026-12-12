@@ -3,14 +3,136 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 
 import type {
   CollaborationSession,
+  ConversationPatch,
   RemoteActiveHostContext,
   RemoteControlStatus,
+  RemoteHostCatalogEvent,
   RemoteHostCatalogSnapshot,
   RemoteRelaySettingsInput,
   RpcResult,
+  WriteApprovalGrant,
 } from '@pact/contracts'
 
 import { clearRendererHostCaches } from './remote-host-scope'
+
+const MAX_REMOTE_CATALOG_SESSIONS = 256
+
+function sameRemoteWriteGrants(
+  a: readonly WriteApprovalGrant[] | undefined,
+  b: readonly WriteApprovalGrant[] | undefined,
+): boolean {
+  const left = a ?? []
+  const right = b ?? []
+  if (left.length !== right.length) return false
+  return left.every(
+    (entry, idx) =>
+      entry.roleId === right[idx]?.roleId &&
+      entry.definitionRevision === right[idx]?.definitionRevision &&
+      entry.agentId === right[idx]?.agentId,
+  )
+}
+
+function sameRemoteWorktree(
+  a: CollaborationSession['worktree'],
+  b: CollaborationSession['worktree'],
+): boolean {
+  if (!a && !b) return true
+  if (!a || !b) return false
+  return (
+    a.id === b.id &&
+    a.status === b.status &&
+    a.branchName === b.branchName &&
+    a.baseRef === b.baseRef &&
+    a.canonicalPath === b.canonicalPath &&
+    a.mergedCommitOid === b.mergedCommitOid &&
+    a.mergedAt === b.mergedAt
+  )
+}
+
+export function mergeRemoteSessionPatch(
+  current: RemoteHostCatalogSnapshot | undefined,
+  hostId: string,
+  patch: ConversationPatch['session'],
+): RemoteHostCatalogSnapshot | undefined {
+  if (!current || current.hostId !== hostId) return current
+  const index = current.sessions.findIndex((item) => item.id === patch.id)
+  if (index < 0) return current
+  const existing = current.sessions[index]
+  if (!existing) return current
+  if (patch.updatedAt && patch.updatedAt < existing.updatedAt) return current
+  const unchanged =
+    existing.activity.state === patch.activity.state &&
+    existing.activity.agentId === patch.activity.agentId &&
+    existing.activity.attemptCount === patch.activity.attemptCount &&
+    existing.status === patch.status &&
+    existing.title === patch.title &&
+    existing.titleSource === patch.titleSource &&
+    existing.titlePlaceholderKind === patch.titlePlaceholderKind &&
+    existing.hasUnread === patch.hasUnread &&
+    sameRemoteWorktree(existing.worktree, patch.worktree) &&
+    Boolean(existing.autoApproveReadOnlyDelegations) ===
+      Boolean(patch.autoApproveReadOnlyDelegations) &&
+    Boolean(existing.delegationLimitDisabled) === Boolean(patch.delegationLimitDisabled) &&
+    sameRemoteWriteGrants(existing.autoApproveWriteGrants, patch.autoApproveWriteGrants)
+  if (unchanged) return current
+
+  const nextSession: CollaborationSession = { ...existing, ...patch }
+  if (patch.titlePlaceholderKind === undefined) {
+    delete nextSession.titlePlaceholderKind
+  }
+  if (patch.worktree === undefined) {
+    delete nextSession.worktree
+  }
+  if (patch.autoApproveReadOnlyDelegations !== true) {
+    delete nextSession.autoApproveReadOnlyDelegations
+  }
+  if (patch.delegationLimitDisabled !== true) {
+    delete nextSession.delegationLimitDisabled
+  }
+  if (!patch.autoApproveWriteGrants || patch.autoApproveWriteGrants.length === 0) {
+    delete nextSession.autoApproveWriteGrants
+  }
+  const nextSessions = current.sessions.slice()
+  nextSessions[index] = nextSession
+  return { ...current, sessions: nextSessions }
+}
+
+export function applyRemoteHostCatalogEvent(
+  current: RemoteHostCatalogSnapshot | undefined,
+  event: RemoteHostCatalogEvent,
+): RemoteHostCatalogSnapshot | undefined {
+  if (!current || current.hostId !== event.hostId) return current
+  if (event.kind === 'session-patch') {
+    return mergeRemoteSessionPatch(current, event.hostId, event.session)
+  }
+  if (event.event.kind === 'session-deleted') {
+    const deletedSessionId = event.event.sessionId
+    const nextSessions = current.sessions.filter((item) => item.id !== deletedSessionId)
+    if (nextSessions.length === current.sessions.length) return current
+    return { ...current, sessions: nextSessions }
+  }
+  if (event.event.kind === 'session-change') {
+    const incoming = event.event.change.session
+    if (incoming.parentSessionId !== null) return current
+    const idx = current.sessions.findIndex((item) => item.id === incoming.id)
+    if (idx >= 0) {
+      const existing = current.sessions[idx]
+      if (existing && incoming.updatedAt < existing.updatedAt && incoming.status !== 'archived') {
+        return current
+      }
+      const nextSessions = current.sessions.slice()
+      nextSessions[idx] = incoming
+      return { ...current, sessions: nextSessions }
+    }
+    if (incoming.status === 'archived' || incoming.sidebarHidden) return current
+    if (!current.projects.some((project) => project.id === incoming.projectId)) return current
+    return {
+      ...current,
+      sessions: [incoming, ...current.sessions].slice(0, MAX_REMOTE_CATALOG_SESSIONS),
+    }
+  }
+  return current
+}
 
 export interface RemoteControlFlow {
   readonly status: RemoteControlStatus | undefined
@@ -48,6 +170,7 @@ export interface RemoteControlFlow {
     hostId: string,
   ) => Promise<RemoteHostCatalogSnapshot | undefined>
   readonly upsertRemoteSession: (session: CollaborationSession) => void
+  readonly patchRemoteSession: (hostId: string, session: ConversationPatch['session']) => void
   readonly removeRemoteSession: (sessionId: string) => void
 }
 
@@ -123,9 +246,14 @@ export function useRemoteControl(): RemoteControlFlow {
         setRemoteCatalog(undefined)
       }
     })
+    const unsubscribeHostCatalog = window.pact.onRemoteHostCatalogChanged?.((event) => {
+      if (!active) return
+      setRemoteCatalog((current) => applyRemoteHostCatalogEvent(current, event))
+    })
     return () => {
       active = false
       unsubscribe?.()
+      unsubscribeHostCatalog?.()
     }
   }, [])
 
@@ -241,10 +369,17 @@ export function useRemoteControl(): RemoteControlFlow {
       const nextSessions =
         idx >= 0
           ? current.sessions.map((item, i) => (i === idx ? session : item))
-          : [session, ...current.sessions]
+          : [session, ...current.sessions].slice(0, MAX_REMOTE_CATALOG_SESSIONS)
       return { ...current, sessions: nextSessions }
     })
   }, [])
+
+  const patchRemoteSession = useCallback(
+    (hostId: string, session: ConversationPatch['session']): void => {
+      setRemoteCatalog((current) => mergeRemoteSessionPatch(current, hostId, session))
+    },
+    [],
+  )
 
   const removeRemoteSession = useCallback((sessionId: string): void => {
     setRemoteCatalog((current) => {
@@ -366,6 +501,7 @@ export function useRemoteControl(): RemoteControlFlow {
     reconnectHost,
     refreshRemoteHostCatalog,
     upsertRemoteSession,
+    patchRemoteSession,
     removeRemoteSession,
   }
 }

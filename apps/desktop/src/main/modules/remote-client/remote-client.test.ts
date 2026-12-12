@@ -9,6 +9,8 @@ import {
   remoteRelayServerMessageSchema,
   remoteSessionHandshakeMessageSchema,
   type ConversationPatch,
+  type RemoteHostCatalogEvent,
+  type SessionCatalogPushEvent,
 } from '@pact/contracts'
 import { createRemoteRelayServer } from '@pact/remote-relay'
 import {
@@ -1020,6 +1022,195 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
     } finally {
       router.dispose()
       clientService.dispose()
+    }
+  })
+
+  it('forwards remote session activity transitions and catalog pushes via subscribeRemoteHostCatalog without polluting local sidebar streams', async () => {
+    const relay = await createRemoteRelayServer({
+      host: '127.0.0.1',
+      port: 0,
+      relayToken: 'remote-catalog-sync-token',
+    })
+    const hostDir = await makeTempDir()
+    const clientDir = await makeTempDir()
+    const PROJECT_ID = '11111111-1111-4111-8111-111111111111'
+    const SESSION_ID = '22222222-2222-4222-8222-222222222222'
+    const NOW = '2026-12-12T06:00:00.000Z'
+
+    let hostPatchListener: ((patch: ConversationPatch, progress: boolean) => void) | undefined
+    let hostCatalogPushListener: ((event: SessionCatalogPushEvent) => void) | undefined
+    const hostUtility = stubUtility({
+      subscribeConversation: (listener) => {
+        hostPatchListener = listener
+        return () => {
+          hostPatchListener = undefined
+        }
+      },
+      subscribeSessionCatalogPush: (listener) => {
+        hostCatalogPushListener = listener
+        return () => {
+          hostCatalogPushListener = undefined
+        }
+      },
+      getRuntimePreparation: async () => ({
+        ok: true,
+        value: {
+          firstUse: false,
+          agents: [{ agentId: 'claude', state: 'ready', checkedAt: NOW }],
+        },
+      }),
+      getProjectCatalog: async () => ({
+        ok: true,
+        value: {
+          projects: [
+            {
+              id: PROJECT_ID,
+              name: 'Pact',
+              directoryPath: '/Users/studio/Pact',
+              kind: 'git',
+              createdAt: NOW,
+            },
+          ],
+        },
+      }),
+      getSessionCatalog: async () => ({
+        ok: true,
+        value: { kind: 'page', projectId: PROJECT_ID, revision: 1, sessions: [] },
+      }),
+    })
+
+    const clientUtility = stubUtility({
+      subscribeConversation: () => () => undefined,
+      subscribeSessionCatalogPush: () => () => undefined,
+    })
+
+    const hostService = new RemoteHostService({
+      userDataDir: hostDir,
+      utilityClient: hostUtility,
+      secretStorage: memStorage,
+      hostDeviceName: 'SHGWF268',
+      powerSave: { start: () => 1, stop: () => undefined },
+    })
+
+    let routerRef: ActiveHostRouter | undefined
+    const clientService = new RemoteHostService({
+      userDataDir: clientDir,
+      utilityClient: clientUtility,
+      secretStorage: memStorage,
+      hostDeviceName: 'MacBook',
+      powerSave: { start: () => 1, stop: () => undefined },
+      onActiveHostChangeRequested: (hostId) =>
+        routerRef ? routerRef.activateHost(hostId) : Promise.resolve(false),
+      onHostDisconnectRequested: (hostId) => {
+        routerRef?.disconnectHost(hostId)
+      },
+    })
+    routerRef = new ActiveHostRouter(clientUtility, clientService)
+
+    try {
+      await hostService.saveRelaySettings({
+        relayUrl: relay.url,
+        relayToken: 'remote-catalog-sync-token',
+      })
+      hostService.setHostEnabled(true)
+      await clientService.saveRelaySettings({
+        relayUrl: relay.url,
+        relayToken: 'remote-catalog-sync-token',
+      })
+      expect(await waitFor(() => hostService.getStatus().relayConnected)).toBe(true)
+
+      const hostSnap = hostService.store.getSnapshot()
+      const clientSnap = clientService.store.getSnapshot()
+      hostService.store.upsertAuthorizedClient({
+        deviceId: clientSnap.identity.deviceId,
+        name: 'MacBook',
+        platform: 'darwin',
+        ed25519PublicKey: clientSnap.identity.ed25519PublicKey,
+        x25519PublicKey: clientSnap.identity.x25519PublicKey,
+        pairedAt: NOW,
+      })
+      clientService.store.upsertAddedHost({
+        hostId: hostSnap.identity.deviceId,
+        name: 'SHGWF268',
+        platform: 'win32',
+        ed25519PublicKey: hostSnap.identity.ed25519PublicKey,
+        x25519PublicKey: hostSnap.identity.x25519PublicKey,
+        pairedAt: NOW,
+      })
+
+      const routed = routerRef.createRoutedWorkspaceClient()
+      const localCatalogEvents: SessionCatalogPushEvent[] = []
+      const localConversationPatches: ConversationPatch[] = []
+      const remoteCatalogEvents: RemoteHostCatalogEvent[] = []
+      const unsubLocalCat = routed.subscribeSessionCatalogPush?.((event) => {
+        localCatalogEvents.push(event)
+      })
+      const unsubLocalConv = routed.subscribeConversation((patch) => {
+        localConversationPatches.push(patch)
+      })
+      const unsubRemoteCat = routerRef.subscribeRemoteHostCatalog((event) => {
+        remoteCatalogEvents.push(event)
+      })
+
+      // Open preview transport while local workspace remains active (activeHostId === null).
+      const catalogRes = await routerRef.readRemoteHostCatalog(hostSnap.identity.deviceId)
+      expect(catalogRes.ok).toBe(true)
+      expect(routerRef.getActiveHostId()).toBeNull()
+
+      // Remote host finishes a turn (working -> idle): non-progress patch MUST reach remote catalog
+      // subscribers immediately even while viewing local workspace, WITHOUT polluting local streams!
+      hostPatchListener?.(
+        {
+          version: 'conversation-patch-v1',
+          observation: { incarnation: PROJECT_ID, sequence: 10 },
+          sessionId: SESSION_ID,
+          session: {
+            id: SESSION_ID,
+            title: 'Remote Session',
+            titleSource: 'user',
+            status: 'idle',
+            activity: { state: 'idle' },
+            hasUnread: true,
+            updatedAt: '2026-12-12T06:00:01.000Z',
+          },
+          messages: [],
+          runs: [],
+          activities: [],
+          activityStates: [],
+        },
+        false,
+      )
+      hostCatalogPushListener?.({
+        kind: 'session-deleted',
+        sessionId: '55555555-5555-4555-8555-555555555555',
+        projectId: PROJECT_ID,
+        revision: 2,
+      })
+
+      expect(
+        await waitFor(
+          () =>
+            remoteCatalogEvents.some(
+              (ev) => ev.kind === 'session-patch' && ev.session.activity.state === 'idle',
+            ) &&
+            remoteCatalogEvents.some(
+              (ev) => ev.kind === 'catalog-push' && ev.event.kind === 'session-deleted',
+            ),
+          4_000,
+        ),
+      ).toBe(true)
+      expect(localCatalogEvents).toHaveLength(0)
+      expect(localConversationPatches).toHaveLength(0)
+      expect(remoteCatalogEvents.every((ev) => ev.hostId === hostSnap.identity.deviceId)).toBe(true)
+
+      unsubLocalCat?.()
+      unsubLocalConv()
+      unsubRemoteCat()
+    } finally {
+      routerRef.dispose()
+      clientService.dispose()
+      hostService.dispose()
+      await relay.close()
     }
   })
 })

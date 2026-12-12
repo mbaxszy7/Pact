@@ -217,6 +217,8 @@ function App(): React.JSX.Element {
     dismissSessionReminder: notifications.dismissSessionReminder,
   })
 
+  const activeRemoteHostId =
+    remoteControl.activeHost?.kind === 'remote' ? remoteControl.activeHost.hostId : undefined
   const remoteSelectedSession = remoteControl.isRemoteActive
     ? remoteControl.remoteCatalog?.sessions.find(
         (session) => session.id === selectedSessionId && session.status !== 'archived',
@@ -253,7 +255,16 @@ function App(): React.JSX.Element {
     conversationVisible,
     notifications.showError,
     notifications.showToast,
-    { disableAutoInterest: true, ensureSessionInterest },
+    {
+      disableAutoInterest: true,
+      ensureSessionInterest,
+      onCatalogSessionPatch: activeRemoteHostId
+        ? (session) => remoteControl.patchRemoteSession(activeRemoteHostId, session)
+        : undefined,
+      onCatalogSessionRead: activeRemoteHostId
+        ? (change) => remoteControl.patchRemoteSession(activeRemoteHostId, change.session)
+        : undefined,
+    },
   )
 
   const sideChatFlow = useSideChatFlow({
@@ -317,10 +328,12 @@ function App(): React.JSX.Element {
     : undefined
   const subscribedSideChatId = sideChatFlow.subscribedSideChatId
 
+  const [remoteReconnectRecovery, setRemoteReconnectRecovery] = useState(0)
+
   const mainInterest = useActiveSessionInterest(
     [selectedSessionId, subscribedSideChatId],
     conversationVisible && Boolean(selectedSessionId),
-    utilityRecovery,
+    utilityRecovery + remoteReconnectRecovery,
   )
   useLayoutEffect(() => {
     ensureSessionInterestRef.current = mainInterest.ensureSessionInterest
@@ -342,6 +355,9 @@ function App(): React.JSX.Element {
   const retryAfterRemoteReconnect = useEffectEvent(() => {
     conversation.history.retryRead()
     if (activeSideChatId) sideChatFlow.conversation.history.retryRead()
+    if (activeRemoteHostId) {
+      void remoteControl.refreshRemoteHostCatalog(activeRemoteHostId)
+    }
   })
   const clearRemoteSelectionOnExit = useEffectEvent(() => {
     panels.clearContextPanels({ clearMessageNavigation: true })
@@ -382,9 +398,12 @@ function App(): React.JSX.Element {
       prevState !== undefined &&
       prevState !== 'connected'
     ) {
-      retryAfterRemoteReconnect()
+      setRemoteReconnectRecovery((n) => n + 1)
     }
   }, [remoteControl.isRemoteActive, remoteControl.activeHost?.connectionState])
+  useEffect(() => {
+    if (remoteReconnectRecovery > 0) retryAfterRemoteReconnect()
+  }, [remoteReconnectRecovery])
 
   const exitNoticeCheckedRef = useRef(false)
   useEffect(() => {
@@ -1060,8 +1079,6 @@ function App(): React.JSX.Element {
     setSideChatsOpen(false)
   }
   const relevantWorkspaceAgents = mainRequiredAgents
-  const activeRemoteHostId =
-    remoteControl.activeHost?.kind === 'remote' ? remoteControl.activeHost.hostId : undefined
   const matchingRemoteCatalogReadyAgents =
     remoteControl.isRemoteActive &&
     activeRemoteHostId &&

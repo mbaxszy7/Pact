@@ -651,8 +651,11 @@ export function registerConversationIpcHandlers(
       const strippedProjection =
         Boolean(payload.sessionControlActions?.length) ||
         payload.queue !== undefined ||
+        Boolean(payload.delegations?.length) ||
+        Boolean(payload.terminalPreStartDelegations?.length) ||
+        payload.messages.some((change) => change.message.role !== 'user') ||
         payload.runs.some(
-          (run) => run.leadHandoffProposal !== undefined || run.leadHandoffState !== undefined,
+          (run) => !(run.status === 'failed' && run.failureKind === 'context_limit'),
         )
       const filteredResync = strippedProjection
         ? {

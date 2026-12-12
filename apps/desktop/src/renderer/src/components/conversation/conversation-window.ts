@@ -148,6 +148,50 @@ const MAX_SESSION_CONTROL_ACTIONS = 128
 
 const MAX_HISTORICAL_DELEGATION_SUMMARIES = 50
 
+const ACTIVE_RUN_STATUSES = new Set<ConversationSnapshot['runs'][number]['status']>([
+  'starting',
+  'running',
+  'recovering',
+])
+
+function isLiveDelegation(item: RoleDelegationSummary): boolean {
+  return (
+    !isSettledHistoricalDelegation(item) ||
+    item.clarification?.status === 'pending_lead' ||
+    item.clarification?.status === 'pending_user'
+  )
+}
+
+function collectLiveRetainedRunIds(
+  runs: readonly ConversationSnapshot['runs'][number][],
+  delegations?: readonly RoleDelegationSummary[],
+): Set<string> {
+  const activeFanoutBatchIds = new Set<string>()
+  const retained = new Set<string>()
+  for (const run of runs) {
+    const isActive = ACTIVE_RUN_STATUSES.has(run.status) && run.controlDisposition !== 'abandoned'
+    if (isActive) {
+      retained.add(run.id)
+      if (run.fanoutBatchId) activeFanoutBatchIds.add(run.fanoutBatchId)
+    }
+    if (run.leadHandoffState === 'pending') retained.add(run.id)
+  }
+  for (const delegation of delegations ?? []) {
+    if (!isLiveDelegation(delegation)) continue
+    if (delegation.specialistRunId) retained.add(delegation.specialistRunId)
+    if (delegation.parentRunId) retained.add(delegation.parentRunId)
+    if (delegation.fanoutBatchId) activeFanoutBatchIds.add(delegation.fanoutBatchId)
+  }
+  if (activeFanoutBatchIds.size > 0) {
+    for (const run of runs) {
+      if (run.fanoutBatchId && activeFanoutBatchIds.has(run.fanoutBatchId)) {
+        retained.add(run.id)
+      }
+    }
+  }
+  return retained
+}
+
 function isSettledHistoricalDelegation(item: RoleDelegationSummary): boolean {
   return (
     item.specialistRunId != null &&
@@ -497,7 +541,7 @@ function boundRunArtifacts(
       ...groups.map((group) => group.latestRunId),
       ...(opened?.runIds ?? []),
       ...(window.latestRun ? [window.latestRun.id] : []),
-      ...allRuns.filter((run) => run.leadHandoffState === 'pending').map((run) => run.id),
+      ...collectLiveRetainedRunIds(allRuns, window.view.delegations),
     ])
     runs = allRuns.filter((run) => retainedIds.has(run.id))
     const artifacts = runs.filter(artifactRun)
@@ -658,6 +702,7 @@ export function closeRunArtifacts(current: ConversationWindow): ConversationWind
   const messageIds = new Set(
     current.view.messages.flatMap((message) => (message.runId ? [message.runId] : [])),
   )
+  const liveRunIds = collectLiveRetainedRunIds(current.view.runs, current.view.delegations)
   return {
     ...current,
     artifactHistory: undefined,
@@ -668,6 +713,7 @@ export function closeRunArtifacts(current: ConversationWindow): ConversationWind
           !ids.has(run.id) ||
           latestIds.has(run.id) ||
           messageIds.has(run.id) ||
+          liveRunIds.has(run.id) ||
           current.latestRun?.id === run.id,
       ),
     },
@@ -938,9 +984,20 @@ export function mergeMessagePage(
     ? current.latestRun
     : (page.header.latestRun ?? (sameIncarnation ? current.latestRun : undefined))
   if (latestRun) runIds.add(latestRun.id)
+  const effectiveLiveDelegations = keepCurrentValues
+    ? current.view.delegations
+    : (page.header.delegations ?? current.view.delegations)
   const runs = new Map((replacing ? page.runs : current.view.runs).map((run) => [run.id, run]))
   for (const run of page.runs) {
     if (!keepCurrentValues || !runs.has(run.id)) runs.set(run.id, run)
+  }
+  const liveCandidateRuns = [
+    ...(latestRun ? [latestRun] : []),
+    ...runs.values(),
+    ...(keepCurrentValues || !replacing ? current.view.runs : []),
+  ]
+  for (const id of collectLiveRetainedRunIds(liveCandidateRuns, effectiveLiveDelegations)) {
+    runIds.add(id)
   }
   if (keepCurrentValues && replacing) {
     for (const run of current.view.runs) if (runIds.has(run.id)) runs.set(run.id, run)
@@ -1320,6 +1377,13 @@ export function mergeConversationPatch(
           (run) =>
             run.id === incoming.latestRunId ||
             run.id === current.latestRun?.id ||
+            (ACTIVE_RUN_STATUSES.has(run.status) && run.controlDisposition !== 'abandoned') ||
+            Boolean(
+              incoming.delegations?.some(
+                (delegation) =>
+                  isLiveDelegation(delegation) && delegation.specialistRunId === run.id,
+              ),
+            ) ||
             current.view.runs.some((known) => known.id === run.id) ||
             current.view.messages.some(
               (message) =>
@@ -1832,8 +1896,11 @@ export function mergeConversationPatch(
   for (const group of artifactGroups.values()) retainedRunIds.add(group.latestRunId)
   for (const id of current.artifactHistory?.runIds ?? []) retainedRunIds.add(id)
   if (latestRun) retainedRunIds.add(latestRun.id)
-  for (const run of runs.values()) {
-    if (run.leadHandoffState === 'pending') retainedRunIds.add(run.id)
+  for (const id of collectLiveRetainedRunIds(
+    [...runs.values()],
+    patch.delegations ?? current.view.delegations,
+  )) {
+    retainedRunIds.add(id)
   }
   const prunedActivities = pruneResidentActivityState({
     activities: retainedActivitiesPool,

@@ -5,7 +5,16 @@ import { QueryClientProvider } from '@tanstack/react-query'
 import { act, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import type { DesktopBridge, RuntimePreparation } from '@pact/contracts'
+import type {
+  CollaborationSession,
+  DesktopBridge,
+  RemoteControlStatus,
+  RemoteHostCatalogEvent,
+  RemoteHostCatalogSnapshot,
+  RuntimePreparation,
+} from '@pact/contracts'
+
+import { defaultBuiltInAdvisorRole } from '@pact/contracts'
 
 import {
   conversationQueryKeys,
@@ -15,6 +24,7 @@ import {
   sessionWorkspaceQueryKeys,
 } from '../query-client'
 import { clearRendererHostCaches } from './remote-host-scope'
+import { useRemoteControl } from './useRemoteControl'
 import { useRuntimePreparationFlow } from './useSessionSettingsFlow'
 
 const timestamp = '2026-12-11T06:00:00.000Z'
@@ -250,5 +260,224 @@ describe('remote host cache isolation and zero-flash switching', () => {
     await waitFor(() => expect(getRuntimePreparation).toHaveBeenCalledTimes(1))
     expect(getRuntimePreparation).toHaveBeenCalledWith({ expectedHostKey: 'remote:host-B' })
     expect(queryClient.getQueryData(foundationQueryKeys.runtimePreparation)).toBeUndefined()
+  })
+
+  it('clears Working status in remoteCatalog on live session-patch, patchRemoteSession, and catalog-push while isolating foreign hosts and side chats', async () => {
+    const queryClient = createRendererQueryClient()
+    const hostId = 'host-shgwf268'
+    const projectId = '11111111-1111-4111-8111-111111111111'
+    const sessionId = '22222222-2222-4222-8222-222222222222'
+    const sideChatId = '33333333-3333-4333-8333-333333333333'
+    const secondSessionId = '44444444-4444-4444-8444-444444444444'
+
+    const makeRemoteSession = (
+      id: string,
+      overrides: Partial<CollaborationSession> = {},
+    ): CollaborationSession => ({
+      id,
+      projectId,
+      parentSessionId: null,
+      title: 'Remote handoff session',
+      titleSource: 'user',
+      status: 'idle',
+      activity: { state: 'agent_working', agentId: 'claude', attemptCount: 1 },
+      hasUnread: false,
+      settings: {
+        lead: {
+          agentId: 'claude',
+          model: 'claude-opus-4-5',
+          effort: 'high',
+          permissionMode: 'full',
+          speed: 'native',
+          capability: 'write',
+        },
+        roles: [{ ...defaultBuiltInAdvisorRole('codex'), definitionRevision: 1 }],
+      },
+      settingsRevision: 1,
+      createdAt: timestamp,
+      updatedAt: '2026-12-12T06:00:00.000Z',
+      ...overrides,
+    })
+
+    const initialCatalog: RemoteHostCatalogSnapshot = {
+      hostId,
+      hostName: 'SHGWF268',
+      hostPlatform: 'win32',
+      connectionState: 'connected',
+      projects: [
+        {
+          id: projectId,
+          name: 'ei-web',
+          directoryPath: 'C:\\repo\\ei-web',
+          kind: 'git',
+          createdAt: timestamp,
+        },
+      ],
+      sessions: [makeRemoteSession(sessionId)],
+    }
+
+    const status: RemoteControlStatus = {
+      relayConfigured: true,
+      relayUrl: 'wss://relay.example.com/v1',
+      hasRelayToken: true,
+      relayConnected: true,
+      hostEnabled: false,
+      hostPlatform: 'darwin',
+      authorizedClients: [],
+      addedHosts: [
+        {
+          hostId,
+          name: 'SHGWF268',
+          platform: 'win32',
+          ed25519PublicKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+          x25519PublicKey: 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+          pairedAt: timestamp,
+          connectionState: 'connected',
+        },
+      ],
+      activeHost: {
+        hostKey: `remote:${hostId}`,
+        kind: 'remote',
+        hostId,
+        hostName: 'SHGWF268',
+        hostPlatform: 'win32',
+        connectionState: 'connected',
+      },
+    }
+
+    let catalogEventCb: ((event: RemoteHostCatalogEvent) => void) | undefined
+    vi.stubGlobal('pact', {
+      getRemoteControlStatus: vi.fn<NonNullable<DesktopBridge['getRemoteControlStatus']>>(
+        async () => ({ ok: true, value: status }),
+      ),
+      onRemoteControlChanged: vi.fn<NonNullable<DesktopBridge['onRemoteControlChanged']>>(
+        () => () => undefined,
+      ),
+      onRemoteHostCatalogChanged: vi.fn<NonNullable<DesktopBridge['onRemoteHostCatalogChanged']>>(
+        (cb) => {
+          catalogEventCb = cb
+          return () => {
+            catalogEventCb = undefined
+          }
+        },
+      ),
+      readRemoteHostCatalog: vi.fn<NonNullable<DesktopBridge['readRemoteHostCatalog']>>(
+        async () => ({ ok: true, value: initialCatalog }),
+      ),
+    })
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    )
+    const { result } = renderHook(() => useRemoteControl(), { wrapper })
+    await waitFor(() => expect(result.current.hostResolved).toBe(true))
+
+    await act(async () => {
+      await result.current.refreshRemoteHostCatalog(hostId)
+    })
+    expect(result.current.remoteCatalog?.sessions[0]?.activity.state).toBe('agent_working')
+
+    // Foreign host patch must be ignored.
+    act(() => {
+      catalogEventCb?.({
+        kind: 'session-patch',
+        hostId: 'foreign-host',
+        session: {
+          id: sessionId,
+          title: 'Foreign',
+          titleSource: 'user',
+          status: 'idle',
+          activity: { state: 'idle' },
+          hasUnread: false,
+          updatedAt: '2026-12-12T06:00:05.000Z',
+        },
+      })
+    })
+    expect(result.current.remoteCatalog?.sessions[0]?.activity.state).toBe('agent_working')
+
+    // Matching host session-patch clears Working -> idle immediately.
+    act(() => {
+      catalogEventCb?.({
+        kind: 'session-patch',
+        hostId,
+        session: {
+          id: sessionId,
+          title: 'Remote handoff session',
+          titleSource: 'user',
+          status: 'idle',
+          activity: { state: 'idle' },
+          hasUnread: true,
+          updatedAt: '2026-12-12T06:00:05.000Z',
+        },
+      })
+    })
+    expect(result.current.remoteCatalog?.sessions[0]?.activity.state).toBe('idle')
+    expect(result.current.remoteCatalog?.sessions[0]?.hasUnread).toBe(true)
+
+    // Stale older updatedAt patch must NOT revert idle back to agent_working.
+    act(() => {
+      result.current.patchRemoteSession(hostId, {
+        id: sessionId,
+        title: 'Remote handoff session',
+        titleSource: 'user',
+        status: 'idle',
+        activity: { state: 'agent_working', agentId: 'claude', attemptCount: 1 },
+        hasUnread: false,
+        updatedAt: '2026-12-12T06:00:01.000Z',
+      })
+    })
+    expect(result.current.remoteCatalog?.sessions[0]?.activity.state).toBe('idle')
+
+    // Side-chat session-change push must NOT leak into top-level sidebar sessions,
+    // while main-session change & deletion keep remoteCatalog live.
+    act(() => {
+      catalogEventCb?.({
+        kind: 'catalog-push',
+        hostId,
+        event: {
+          kind: 'session-change',
+          change: {
+            kind: 'change',
+            revision: 2,
+            session: makeRemoteSession(sideChatId, { parentSessionId: sessionId }),
+          },
+        },
+      })
+      catalogEventCb?.({
+        kind: 'catalog-push',
+        hostId,
+        event: {
+          kind: 'session-change',
+          change: {
+            kind: 'change',
+            revision: 3,
+            session: makeRemoteSession(secondSessionId, {
+              title: 'Created remotely',
+              status: 'idle',
+              activity: { state: 'idle' },
+              updatedAt: '2026-12-12T06:00:06.000Z',
+            }),
+          },
+        },
+      })
+    })
+    expect(result.current.remoteCatalog?.sessions.map((s) => s.id)).toEqual([
+      secondSessionId,
+      sessionId,
+    ])
+
+    act(() => {
+      catalogEventCb?.({
+        kind: 'catalog-push',
+        hostId,
+        event: {
+          kind: 'session-deleted',
+          sessionId: secondSessionId,
+          projectId,
+          revision: 4,
+        },
+      })
+    })
+    expect(result.current.remoteCatalog?.sessions.map((s) => s.id)).toEqual([sessionId])
   })
 })

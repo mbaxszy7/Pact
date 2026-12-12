@@ -9,6 +9,7 @@ import type {
   RemoteActiveHostContext,
   RemoteAddedHost,
   RemoteAllowedRpcMethod,
+  RemoteHostCatalogEvent,
   RemoteHostCatalogSnapshot,
   RemoteHostConnectionState,
   RpcResult,
@@ -174,6 +175,31 @@ export const REMOTE_WORKSPACE_RPC_METHODS: Readonly<
   cancelProviderUsage: { rpc: 'provider-usage.cancel.request', wrapInput: true },
 }
 
+const MAX_REMOTE_SESSION_SIGNATURES = 256
+
+function remoteSessionMetadataSignature(session: ConversationPatch['session']): string {
+  return JSON.stringify([
+    session.activity.state,
+    session.activity.agentId ?? null,
+    session.activity.attemptCount ?? null,
+    session.status,
+    session.title,
+    session.titleSource,
+    session.titlePlaceholderKind ?? null,
+    session.hasUnread,
+    session.worktree?.id ?? null,
+    session.worktree?.status ?? null,
+    session.worktree?.branchName ?? null,
+    session.worktree?.baseRef ?? null,
+    session.worktree?.canonicalPath ?? null,
+    session.worktree?.mergedCommitOid ?? null,
+    session.worktree?.mergedAt ?? null,
+    Boolean(session.autoApproveReadOnlyDelegations),
+    session.autoApproveWriteGrants ?? null,
+    Boolean(session.delegationLimitDisabled),
+  ])
+}
+
 export interface ActiveHostRouterOptions {
   readonly onInterestsResyncNeeded?: (() => void) | undefined
 }
@@ -207,6 +233,8 @@ export class ActiveHostRouter {
     (patch: ConversationPatch, progress: boolean) => void
   >()
   private readonly catalogPushListeners = new Set<(event: SessionCatalogPushEvent) => void>()
+  private readonly remoteHostCatalogListeners = new Set<(event: RemoteHostCatalogEvent) => void>()
+  private readonly emittedRemoteSessionSignatures = new Map<string, string>()
   private readonly runtimePreparationInvalidatedListeners = new Set<
     (event: RuntimePreparationInvalidatedEvent) => void
   >()
@@ -263,6 +291,13 @@ export class ActiveHostRouter {
 
   hasActiveTransport(): boolean {
     return this.activeTransport !== undefined
+  }
+
+  subscribeRemoteHostCatalog(listener: (event: RemoteHostCatalogEvent) => void): () => void {
+    this.remoteHostCatalogListeners.add(listener)
+    return () => {
+      this.remoteHostCatalogListeners.delete(listener)
+    }
   }
 
   /**
@@ -740,6 +775,8 @@ export class ActiveHostRouter {
     this.unsubscribeLocalRuntimePreparationInvalidated()
     this.conversationListeners.clear()
     this.catalogPushListeners.clear()
+    this.remoteHostCatalogListeners.clear()
+    this.emittedRemoteSessionSignatures.clear()
     this.runtimePreparationInvalidatedListeners.clear()
   }
 
@@ -804,7 +841,24 @@ export class ActiveHostRouter {
         }
       },
       onConversationPatch: (patch, progress) => {
-        if (this.activeTransport !== transport || this.activeHostId !== target.hostId) return
+        if (this.activeTransport !== transport) return
+        const signature = remoteSessionMetadataSignature(patch.session)
+        const previousSignature = this.emittedRemoteSessionSignatures.get(patch.session.id)
+        if (!progress || signature !== previousSignature) {
+          this.emittedRemoteSessionSignatures.delete(patch.session.id)
+          this.emittedRemoteSessionSignatures.set(patch.session.id, signature)
+          if (this.emittedRemoteSessionSignatures.size > MAX_REMOTE_SESSION_SIGNATURES) {
+            const oldestKey = this.emittedRemoteSessionSignatures.keys().next().value
+            if (oldestKey) this.emittedRemoteSessionSignatures.delete(oldestKey)
+          }
+          const catalogEvent: RemoteHostCatalogEvent = {
+            kind: 'session-patch',
+            hostId: target.hostId,
+            session: patch.session,
+          }
+          for (const listener of this.remoteHostCatalogListeners) listener(catalogEvent)
+        }
+        if (this.activeHostId !== target.hostId) return
         for (const listener of this.conversationListeners) listener(patch, progress)
         const hardFailedRun = patch.runs.find(
           (run) =>
@@ -819,9 +873,19 @@ export class ActiveHostRouter {
           })
         }
       },
-      onSessionCatalogPush: (_event) => {
-        // Remote host session catalog updates are isolated from local `sessionWorkspaceQueryKeys.catalog`
-        // so remote session IDs never pollute local sidebar state.
+      onSessionCatalogPush: (event) => {
+        if (this.activeTransport !== transport) return
+        if (event.kind === 'session-deleted') {
+          this.emittedRemoteSessionSignatures.delete(event.sessionId)
+        }
+        // Remote host session catalog pushes stay strictly isolated from local
+        // `sessionWorkspaceQueryKeys.catalog` and flow through the host-scoped remote channel.
+        const catalogEvent: RemoteHostCatalogEvent = {
+          kind: 'catalog-push',
+          hostId: target.hostId,
+          event,
+        }
+        for (const listener of this.remoteHostCatalogListeners) listener(catalogEvent)
       },
       onRuntimePreparationInvalidated: (event) => {
         this.scheduleRemoteReadinessInvalidation(transport, target.hostId, event)
@@ -870,6 +934,7 @@ export class ActiveHostRouter {
       this.remoteReadinessInvalidationTimer = undefined
     }
     this.pendingRemoteReadinessAgent = undefined
+    this.emittedRemoteSessionSignatures.clear()
     const existing = this.activeTransport
     this.activeTransport = undefined
     existing?.dispose()

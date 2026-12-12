@@ -175,6 +175,7 @@ export const IPC_CHANNELS = {
   workspaceSearchFiles: 'pact:workspace-search:files',
   remoteControlGetStatus: 'pact:remote-control:get-status',
   remoteControlChanged: 'pact:remote-control:changed',
+  remoteHostCatalogChanged: 'pact:remote-control:host-catalog-changed',
   remoteControlSaveRelay: 'pact:remote-control:save-relay',
   remoteControlClearRelay: 'pact:remote-control:clear-relay',
   remoteControlSetHostEnabled: 'pact:remote-control:set-host-enabled',

@@ -113,6 +113,7 @@ import {
   remoteControlSasConfirmInputSchema,
   remoteControlSidebarOrderInputSchema,
   remoteControlStatusSchema,
+  remoteHostCatalogEventSchema,
   remoteHostCatalogSnapshotSchema,
   remoteRelaySettingsInputSchema,
 } from '@pact/contracts'
@@ -243,6 +244,11 @@ const onLocaleChanged = eventSubscription(
 const onRemoteControlChanged = eventSubscription(
   IPC_CHANNELS.remoteControlChanged,
   remoteControlStatusSchema,
+  'business',
+)
+const onRemoteHostCatalogChanged = eventSubscription(
+  IPC_CHANNELS.remoteHostCatalogChanged,
+  remoteHostCatalogEventSchema,
   'business',
 )
 
@@ -861,6 +867,7 @@ const bridge: DesktopBridge = {
       await invoke(IPC_CHANNELS.remoteControlGetStatus),
     ),
   onRemoteControlChanged,
+  onRemoteHostCatalogChanged,
   saveRemoteRelaySettings: async (input) =>
     rpcResultSchema(remoteControlStatusSchema).parse(
       await invoke(
